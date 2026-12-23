@@ -154,7 +154,23 @@ async fn a_copy_that_does_not_read_is_said_to_no_owner_as_a_short_one() {
     for q in 0..4 {
         node.owned_control(own(q)).await.unwrap();
     }
-    // (as after a restart: nothing found before says how far the log is held)
+    // (how far the log is held was last found before its last batches, and the sealed segment's
+    // index, which says what came since, is cut short under the node)
+    crate::test_util::dormant(&node).await;
+    node.wal.reader.wait_indexed();
+    let idx = std::fs::read_dir(d.path().join("n/log")).unwrap();
+    let idx = (idx.flatten().map(|e| e.path())).find(|p| p.extension().is_some_and(|x| x == "idx"));
+    let idx = idx.unwrap();
+    let whole = std::fs::read(&idx).unwrap();
+    let cut = std::fs::File::options().write(true).open(&idx).unwrap();
+    cut.set_len(0).unwrap();
+    let last_found = |at| node.held.lock().get_mut("s").unwrap().1 = at;
+    last_found(2);
+    let handed = node.handed_copy("s");
+    assert!(handed.is_err(), "{handed:?}");
+    std::fs::write(&idx, &whole).unwrap();
+    assert!(node.handed_copy("s").is_ok());
+    // (as after a restart: nothing found before says it)
     node.held.lock().clear();
     crate::test_util::unreadable(&node, "s").await;
     let handed = node.handed_copy("s");

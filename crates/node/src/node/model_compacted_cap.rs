@@ -199,3 +199,35 @@ proptest! {
         prop_assert!(est <= 2 * real + 200, "{est} far past {real}");
     }
 }
+
+/// Why: a node replays its compacted streams at its start, by what their summaries list. One
+/// that does not read was replayed as empty: its keys were gone, and the node said nothing. The
+/// start is refused, with the stream's name and what to do; done, the keys are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compacted_stream_that_does_not_read_refuses_the_start_and_says_what_to_do() {
+    let d = tempfile::tempdir().unwrap();
+    let config = || {
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        let compacted = StreamConfig {
+            compacted: true,
+            ..Default::default()
+        };
+        c.streams.insert("s".into(), compacted);
+        c
+    };
+    let node = Node::open(config()).await.unwrap();
+    let log = crate::test_util::log("s");
+    let b = Batch::encode_keyed(&log, 0, &[(1, &b"k"[..], &b"v"[..])]).unwrap();
+    assert!(node.append(1, b).await.is_success());
+    crate::test_util::unreadable(&node, "s").await;
+    node.shutdown().await;
+    drop(node);
+    let refused = Node::open(config()).await.map(|_| ());
+    let said = format!("{:#}", refused.unwrap_err());
+    let file = d.path().join("streams.redb");
+    assert!(said.contains("compacted stream \"s\""), "{said}");
+    assert!(said.contains(&format!("{}", file.display())), "{said}");
+    std::fs::remove_file(&file).unwrap();
+    let node = Node::open(config()).await.unwrap();
+    assert_eq!(node.store.lsns("s").unwrap().len(), 1);
+}

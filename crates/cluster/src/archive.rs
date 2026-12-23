@@ -2029,6 +2029,16 @@ mod model {
             let _ = node.archive_pass().await;
         }
         assert_eq!(sweeps(), 1, "the store is listed once");
+        // a delete whose log does not read waits, as does a log another node put: how far each
+        // goes is not known. Taken for done, the log's chunks stayed in the store for good
+        let good = leader0_node::test_util::log("good");
+        leader0_node::test_util::unreadable(&node.local, "good").await;
+        d.deleted.note(&good.stream);
+        d.pass.lock().await.tier.insert(good.clone());
+        let said = format!("{:#}", node.archive_pass().await.unwrap_err());
+        assert!(said.contains("\"good\""), "{said}");
+        assert!(d.deleted.noted().1.contains_key(&good.stream), "forgotten");
+        assert!(d.pass.lock().await.tier.contains(&good), "forgotten");
     }
 
     /// Why: a drain that cannot remove its heartbeat (the store refuses) still drains: the
