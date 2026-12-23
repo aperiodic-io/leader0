@@ -48,6 +48,26 @@ fn a_node_at_twice_what_its_streams_retain_is_not_warned() {
 }
 
 proptest! {
+    /// Why: a node whose cap takes more segments than the write gate leaves the log refuses
+    /// every write once it holds them, and its cap drops none: it says so at its start, and a
+    /// node whose cap drops segments before then does not.
+    #[test]
+    fn a_node_whose_cap_the_gate_closes_before_is_warned(
+        segment in 5u64..64,
+        segments in 1_290u64..1_310,
+        rest in 0u64..4096,
+    ) {
+        let mut c = NodeConfig::single(0, "a", "/tmp/x".into(), "t".into());
+        c.segment_size = segment << 10;
+        prop_assert_eq!(c.segments_warning(), None, "no cap");
+        let holds = c.segment_size - 4096;
+        c.retention_bytes = Some(segments * holds + rest % holds);
+        let w = c.segments_warning();
+        prop_assert_eq!(w.is_some(), segments + 2 > 1_300, "{:?}", w);
+        let says = format!("{} segments", segments + 2);
+        prop_assert!(w.is_none_or(|w| w.contains(&says)));
+    }
+
     /// Why: what streams retain of a dropped segment is written again, so the share of
     /// the node's cap they may retain says how much a node at its cap rewrites (issue
     /// an earlier change: 8 GB copied for a 1 GB log at a share of 0.9). The share an operator is

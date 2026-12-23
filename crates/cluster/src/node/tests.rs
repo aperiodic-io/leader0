@@ -7713,6 +7713,151 @@ mod model_acked {
         assert_eq!(kept("c"), 0, "kept again past an acknowledged one");
     }
 
+    /// Why: a log with no room for another segment refuses the append that needs one, and a
+    /// local write that fails once the batch is on its way to a peer fences the node
+    /// (`local_failed`): it exited, and exited again at every start whose clients appended
+    /// before its first retention pass. The write gate refuses new writes, a client's and a
+    /// peer's, while the log still has room for what is under way and for what retention
+    /// writes: neither node is fenced, both hold what they acknowledged, and a pass that has to
+    /// copy forward what a stream retains reopens the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = configured_pair(dir.path(), None, |c| {
+            (c.segment_size, c.retention_interval_ms) = (8 << 10, 3_600_000);
+            c.retention_bytes = Some(4 << 20);
+            let kept = StreamConfig {
+                retention_bytes: Some(1 << 20),
+                ..Default::default()
+            };
+            c.streams.insert("kept".into(), kept);
+        })
+        .await;
+        let b = |stream: &str, q: u64| {
+            let log = LogId {
+                stream: stream.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            Batch::encode(&log, q, &[(q, &[7; 3000][..])]).unwrap()
+        };
+        let send = |stream: &'static str, q| {
+            let f = Frame::new(Kind::Append, 1, encode_append(2, &b(stream, q)));
+            let node = nodes[0].clone();
+            async move { parse_frame_ack(&node.handle(f, Ident::Client).await.unwrap()).unwrap() }
+        };
+        for q in 0..5 {
+            assert_eq!(send("kept", q).await.status, AckStatus::Ok);
+        }
+        let mut acked = 0;
+        let refused = loop {
+            let ack = send("s", acked).await;
+            if !ack.is_success() {
+                break ack;
+            }
+            acked += 1;
+            assert!(acked < 1_400, "the log never fills");
+        };
+        assert_eq!((refused.status, refused.copies), (AckStatus::Unknown, 0));
+        let held = |n: &Node, stream: &str, q: u64| {
+            let b = Batch::parse(b(stream, q)).unwrap();
+            n.local.store.has(&b.id, b.ident())
+        };
+        for n in &nodes {
+            assert!(!n.local.is_fatal(), "fenced");
+            assert!(held(n, "s", acked - 1) && !held(n, "s", acked));
+        }
+        // an owner's append is a new write too: refused at the door, its claim as it was
+        let owner = |req: OwnerReq, tail: Bytes| {
+            let f = Frame::new(Kind::Owner, 1, encode_owner(&req, &tail));
+            let node = nodes[0].clone();
+            async move {
+                let f = node.handle(f, Ident::Client).await.unwrap();
+                decode_owner::<OwnerResp>(&f.body).unwrap().0
+            }
+        };
+        let own = |q: u64| {
+            let log = LogId {
+                stream: "o".into(),
+                writer: OWNER.into(),
+                epoch: 1,
+            };
+            let req = OwnerReq::Append {
+                stream: "o".into(),
+                epoch: 1,
+                expect: Some(q),
+                ckpt: false,
+                told: false,
+            };
+            (req, Batch::encode(&log, q, &[(q, &[7; 3000][..])]).unwrap())
+        };
+        let claim = OwnerReq::Claim {
+            stream: "o".into(),
+            epoch: 1,
+        };
+        let r = owner(claim, Bytes::new()).await;
+        assert!(matches!(r, OwnerResp::Claimed { len: 0, .. }), "{r:?}");
+        let segments = |n: &Node| n.local.wal.stats.segments.load(Ordering::Relaxed);
+        let was = nodes.iter().map(|n| segments(n)).collect::<Vec<_>>();
+        let (req, batch) = own(0);
+        let r = owner(req, batch).await;
+        assert!(
+            matches!(&r, OwnerResp::Refused { code: OwnerCode::Unknown, why, .. } if why.contains("log")),
+            "{r:?}"
+        );
+        let now = nodes.iter().map(|n| segments(n)).collect::<Vec<_>>();
+        assert_eq!(now, was, "nothing stored");
+        // its peer full, this node not: the peer refuses the copy, and no ack says two
+        nodes[0].local.apply_retention().await.unwrap();
+        let ack = send("s", acked).await;
+        assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 1));
+        assert!(!nodes[1].local.is_fatal() && !held(&nodes[1], "s", acked));
+        nodes[1].local.apply_retention().await.unwrap();
+        let ack = send("s", acked).await;
+        assert!(ack.is_success() && ack.copies == 2, "{ack:?}");
+        let (req, batch) = own(0);
+        let r = owner(req, batch).await;
+        assert!(matches!(r, OwnerResp::Stored { seq: 0 }), "{r:?}");
+        // nor does this node, of its own owner: a fork admitted while the gate was open copies on
+        let room = &nodes[0].local.wal.stats;
+        let less = room.room.load(Ordering::Relaxed) - 18;
+        room.room_less.store(less, Ordering::Relaxed);
+        let own_copy = Control::Own {
+            stream: "o".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: Some(own(1).1.to_vec()),
+            gone: 0,
+            acked: 1,
+            ckpt: None,
+            handed: false,
+        };
+        let r = nodes[0].local.owner_call(own_copy).await;
+        let e = r.map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("floor"), "{e}");
+        room.room_less.store(0, Ordering::Relaxed);
+        // a peer under its floor takes no owner's batch: refused before any side effect
+        nodes[1].local.wal.stats.room.store(0, Ordering::Relaxed);
+        let was = segments(&nodes[1]);
+        let (req, batch) = own(1);
+        let r = owner(req, batch).await;
+        assert!(
+            matches!(
+                r,
+                OwnerResp::Refused {
+                    code: OwnerCode::Unknown,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert_eq!(segments(&nodes[1]), was);
+        for n in &nodes {
+            assert!(!n.local.is_fatal());
+            assert!((0..5).all(|q| held(n, "kept", q)), "copied forward");
+        }
+    }
+
     /// Why: the write gate (crates/models/src/gate.rs). A fresh replicate is a new write here:
     /// under the reserve it is refused before any side effect, as a client's append (`Unknown`,
     /// no copy: the origin answers its client `Unknown` and the client retries; the

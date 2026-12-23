@@ -612,6 +612,24 @@ impl NodeConfig {
         ))
     }
 
+    /// What an operator is told at the start when the log fills its manifest before its cap
+    /// (`retention_bytes`) drops any: the write gate then closes for good.
+    pub fn segments_warning(&self) -> Option<String> {
+        let most = leader0_storage::log::MAX_SEGMENTS as u64 - crate::gate::LOG_RESERVE;
+        let holds = self
+            .segment_size
+            .saturating_sub(leader0_storage::SEG_HEADER);
+        // (the cap's own, the active one and one a pass waits for)
+        let cap = self.retention_bytes? / holds.max(1) + 2;
+        (cap > most).then(|| {
+            format!(
+                "the node's cap (retention_bytes) takes {cap} segments of segment_size, and new \
+                 writes are refused past {most} (docs/MEMORY.md, \"A full manifest\"): lower the \
+                 cap or raise segment_size"
+            )
+        })
+    }
+
     /// How the list of this config places streams (`Rules`).
     pub fn rules(&self) -> Rules {
         let copies = |(k, c): (&String, &StreamConfig)| Some((k.clone(), c.copies?));

@@ -2003,7 +2003,7 @@ pub mod fuzz {
 }
 
 #[cfg(test)]
-mod model_iceberg {
+pub(super) mod model_iceberg {
     use super::*;
     use crate::node::{NodeConfig, StreamConfig};
     use async_trait::async_trait;
@@ -2015,9 +2015,11 @@ mod model_iceberg {
     };
 
     #[derive(Debug, Clone, Copy)]
-    enum Fault {
+    pub(crate) enum Fault {
         Precondition,
         Fail,
+        /// Another writer's PUT lands just before this one, which the store then answers.
+        Taken,
     }
 
     impl Fault {
@@ -2027,7 +2029,7 @@ mod model_iceberg {
                     path: path.into(),
                     source: std::io::Error::other("fault").into(),
                 },
-                Fault::Fail => object_store::Error::Generic {
+                Fault::Fail | Fault::Taken => object_store::Error::Generic {
                     store: "script",
                     source: std::io::Error::other("fault").into(),
                 },
@@ -2046,13 +2048,13 @@ mod model_iceberg {
     /// An InMemory store with scripted list/get/put answers, to reach conflict and retry paths
     /// deterministically.
     #[derive(Debug, Clone)]
-    struct ScriptStore {
+    pub(crate) struct ScriptStore {
         inner: object_store::memory::InMemory,
         script: Arc<parking_lot::Mutex<Script>>,
     }
 
     impl ScriptStore {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 inner: object_store::memory::InMemory::new(),
                 script: Arc::new(parking_lot::Mutex::new(Script::default())),
@@ -2066,7 +2068,7 @@ mod model_iceberg {
             }
         }
 
-        fn put_fault(&self, path: &str, fault: Fault) {
+        pub(crate) fn put_fault(&self, path: &str, fault: Fault) {
             self.script
                 .lock()
                 .put_faults
@@ -2101,7 +2103,9 @@ mod model_iceberg {
                     None
                 }
             };
-            if let Some(f) = fault {
+            if let Some(Fault::Taken) = fault {
+                (self.inner.put_opts(location, payload.clone(), opts.clone())).await?;
+            } else if let Some(f) = fault {
                 return Err(f.err(location.as_ref()));
             }
             self.inner.put_opts(location, payload, opts).await
