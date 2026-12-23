@@ -1,6 +1,7 @@
 # Proposal: a node that uses a large machine, and keeps what it promised to retain
 
-Status: proposed. Nothing here is built unless it says so. Line numbers are of `77dc67c`
+Status: proposed; the owner's decisions are [recorded](#decisions) (2026-12-23). Nothing here is
+built unless it says so. Line numbers are of `77dc67c`
 (2026-12-23). No benchmark was run for this plan: a number is from the code, from the docs, or
 marked *estimate*.
 
@@ -159,9 +160,12 @@ and the node says so at its start.
 No file or wire format changes. The manifest has listed gaps since format 2, and the release before
 reads them. **That release's store does not understand them, though.** It takes a range as gone only
 below the first LSN, so after a rollback it could derive a floor too low and have repair fetch old
-batches again: the model's `gone_by_listing` rule. So the store's change ships in one release and
-the node's first middle drop in the next. Each node retains on its own, so mixed versions need
-nothing more.
+batches again: the model's `gone_by_listing` rule. **Decided: one release** (see
+[Decisions](#decisions)). The store's change and the node's first middle drop ship together, and a
+log's first middle drop also marks its manifest so that the release before refuses the log by name
+and writes nothing, instead of misreading it. A node that has dropped from the middle cannot go back;
+the runbook says so, and the way back is a backup or a fresh node. Each node retains on its own, so
+mixed versions need nothing more.
 
 `reserve_bytes` and `retention_strict` are config fields. The release before ignores a field it does
 not know (`NodeConfig::parse`), so it starts with them and keeps no shares. A tenant's class is not
@@ -242,16 +246,13 @@ early, so streams stay in RAM longer (MEMORY.md, finding 5). Lowering `segment_s
 ### Invariants, versions and rollback
 
 It touches *directory entries*, *formats are versioned*, and through the caching flag *ack means
-durable*. Two releases:
-
-- The first reads format 4, and keeps writing it for a log that already has it, but never starts
-  one. Reading alone would not do: a node rolled back to it writes the manifest at its next roll.
-- The second starts format 4 when a log needs it.
+durable*. **Decided: one release** (see [Decisions](#decisions)): it reads format 4 and starts it
+when a log needs it.
 
 A log that never passed 1,336 segments (1,335 with write caching) never has format 4, so it rolls
-back as today. A larger one can go back one release. To go back further it must first drop to 1,000
-and return to the older format; until then the older node refuses
-its manifest by name and writes nothing. There is no migration.
+back as today. A larger one cannot go back: the release before refuses its manifest by name and
+writes nothing. The runbook says so, and the way back is a backup or a fresh node. There is no
+migration.
 
 ### Verification
 
@@ -472,9 +473,9 @@ Safety first, then capacity, then speed.
 | 1 | `test(models)`: `Emptiest` with bytes and repair over a hole; `RetainShare` | 900 | | safety |
 | 2 | `feat(node)`: shares copied first; `reserve_bytes`, `retention_strict` | 900 | 1 | safety |
 | 3 | `feat(node)`: the store reads a dropped segment as gone wherever it was | 700 | 1 | safety |
-| 4 | `feat(node)`: drop the emptiest segment, copies in segments of their own | 1,000 | 3, a release later; the restart window fix (in progress) | safety |
-| 5 | `feat(storage)`: read manifest format 4 and keep one; warn and close the write gate near the bound | 700 | | capacity |
-| 6 | `feat(storage)`: start manifest format 4 when a log needs it | 600 | 5, a release later | capacity |
+| 4 | `feat(node)`: drop the emptiest segment, copies in segments of their own; the release before refuses such a log | 1,000 | 3; the restart window fix (in progress) | safety |
+| 5 | `feat(storage)`: read manifest format 4; warn and close the write gate near the bound | 700 | | capacity |
+| 6 | `feat(storage)`: start manifest format 4 when a log needs it | 600 | 5 (same release) | capacity |
 | 7 | `perf(node)`: no dedup lock with dedup off, compaction by name, lock wait metrics | 300 | | speed |
 | 8 | `perf(node)`: dedup in stripes | 500 | 7, #123 | speed |
 | 9 | `feat(cluster)`: lists of streams asked at once, silent domains counted | 500 | #148 | speed |
@@ -539,7 +540,10 @@ Groups make a loss rarer and larger; the expected amount is the same.
 
 - **A middle drop is a new state for everything that reads the log**: repair, the archive, exports,
   backup and compaction. PR 3 has to look for each comparison with `first_lsn`, each step by LSN and
-  each "LSNs are dense", not only the places named here.
+  each "LSNs are dense", not only the places named here. One is known: the dedup index's rebuild at
+  start (`crates/node/src/node/start.rs`) steps by 64Ki LSNs, while `Reader::entries(from, limit)`
+  returns the next `limit` entries, so past a hole its chunks would overlap and record batches twice.
+  PR 3 fixes it.
 - **More, smaller segments.** PR 4 may land before PR 6. Near 1,000 segments the node makes no extra
   seals, so it drops the oldest first again, within the copy credit as now.
 - **More seals can wait for each other.** A roll and a drop each wait for the last segment's index to
@@ -551,14 +555,15 @@ Groups make a loss rarer and larger; the expected amount is the same.
   B).
 - **A node per disk shares one machine's memory and network** with no arbiter between processes.
 
-## Questions for the owner
+## Decisions
 
-Each has the answer this plan assumes.
+The owner's answers, 2026-12-23:
 
-1. **When shares exceed what can be reserved, cut or refuse?** Assumed: scale down and say so, with
-   refusal opt-in. Refusing by default would stop nodes that run today.
-2. **Is a node per disk acceptable to operate**, or is one process per machine a requirement?
-Assumed: acceptable. If not, section 4's C moves up, after PR 6.
-3. **Two releases for middle drops and for the manifest?** Assumed: yes, so each can be rolled back.
-4. **Which rate or machine is the target?** Without one, shards have no test for being needed.
-   Assumed: decide from PR 7's metrics.
+1. **Shares that exceed what can be reserved are scaled down**, and the start says so;
+   `retention_strict` (off by default) refuses instead.
+2. **A node per disk is acceptable to operate.** Section 4's C stays designed and unscheduled.
+3. **One release each** for middle drops (PRs 3 and 4) and for manifest format 4 (PRs 5 and 6), not
+   two. A log that has dropped from the middle, or has format 4, cannot be rolled back: the release
+   before refuses it by name and writes nothing, so old data is refused loudly, never misread
+   (AGENTS.md: *formats are versioned*). The runbook says how to go back: a backup or a fresh node.
+4. **The target is set by measurement:** PR 7's lock wait metrics decide what is split next.
