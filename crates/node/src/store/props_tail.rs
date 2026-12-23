@@ -389,7 +389,8 @@ fn a_log_whose_index_does_not_read_is_an_error_not_a_short_answer() {
 }
 
 /// Why: the same of a dormant stream's summary: one that does not read left the stream's logs
-/// out of the inventory a peer's repair follows, and answered a fetch of them with nothing.
+/// out of the inventory a peer's repair follows, and answered a fetch of them, and a hand-off's
+/// look at what it holds (`ids`), with nothing.
 #[test]
 fn a_stream_whose_summary_does_not_read_is_an_error_to_repair() {
     let dir = tempfile::tempdir().unwrap();
@@ -411,9 +412,14 @@ fn a_stream_whose_summary_does_not_read_is_an_error_to_repair() {
     s.db.set_failpoint(Some("summary:read"));
     let named = s.inventory(0, 256, 256, |_, _| false);
     let read = s.log_batches(&b.id.log, 0, 1 << 20);
+    let ids = s.ids(&b.id.log, 0, 10);
     let cursor = s.read_cursor("s", &Cursor::new(), 1 << 20);
     s.db.set_failpoint(None);
-    assert!(named.is_err(), "{named:?}");
+    // (named up to its record, so that a peer that lacks it asks for it, and others go on)
+    let (_, _, named) = named.unwrap();
+    assert_eq!(named.len(), 1, "left out: a peer goes past it");
+    assert_eq!((named[0].contiguous, named[0].high), (0, 1));
+    assert!(ids.is_err(), "{ids:?}");
     assert!(read.is_err(), "{read:?}");
     assert!(cursor.is_err(), "{cursor:?}");
     // and once it reads, all of it

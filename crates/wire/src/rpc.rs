@@ -451,6 +451,18 @@ impl Drop for RpcClient {
     }
 }
 
+/// The error a node answered a request with (`Kind::Error`): it is up, and may answer the next.
+#[derive(Debug)]
+pub struct Remote(pub String);
+
+impl std::fmt::Display for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote error: {}", self.0)
+    }
+}
+
+impl std::error::Error for Remote {}
+
 impl RpcClient {
     pub fn start(r: BoxRead, w: BoxWrite) -> RpcClient {
         let (tx, rx) = mpsc::channel::<Frame>(4096);
@@ -625,7 +637,7 @@ impl RpcClient {
     /// A node's answer, or the error it answered with.
     pub fn answer(f: Frame) -> Result<Frame> {
         if f.kind == Kind::Error {
-            bail!("remote error: {}", String::from_utf8_lossy(&f.body));
+            return Err(Remote(String::from_utf8_lossy(&f.body).into()).into());
         }
         Ok(f)
     }

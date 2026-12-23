@@ -7190,6 +7190,18 @@ mod model_acked {
                 assert_eq!(nodes[1].local.take(&[b]).await.unwrap(), [Ok(true)]);
             }
             nodes[1].local.wal.seal_when_ready().await.unwrap();
+            let sealed = nodes[1].local.wal.reader.next_lsn() as usize;
+            // (other streams' past them, more than a page names: what does not read is not in
+            // their way)
+            let other = |i: usize| LogId {
+                stream: format!("t{i}"),
+                ..log.clone()
+            };
+            let others = INVENTORY_FEW + 1;
+            let b = |i| Batch::encode(&other(i), 0, &[(1, b"x")]).unwrap();
+            let b: Vec<_> = (0..others).map(|i| Batch::parse(b(i)).unwrap()).collect();
+            let took = nodes[1].local.take(&b).await.unwrap();
+            assert!(took.iter().all(|r| *r == Ok(true)));
             nodes[1].local.store.absorb(); // (out of RAM: a fetch walks the segment's index)
             nodes[1].local.checkpoint().await.unwrap();
             // (its index is written behind the seal, under another name until it is whole)
@@ -7209,7 +7221,7 @@ mod model_acked {
             if damage == "index" {
                 // its entries by key: each names a record the segment does not have. Those by
                 // LSN, which the inventory reads, are whole (the header, 40 bytes; 52 an entry)
-                let n = nodes[1].local.wal.reader.next_lsn() as usize;
+                let n = sealed;
                 let mut b = whole.clone();
                 b[40 + n * 52..40 + 2 * n * 52].fill(0xff);
                 std::fs::write(&idx, b).unwrap();
@@ -7225,6 +7237,9 @@ mod model_acked {
             let (_, errors) = nodes[0].repair_pass().await;
             assert_eq!(held(), 0, "{damage}: the peer read none");
             assert!(!errors.is_empty(), "{damage}: a pass that missed batches");
+            let lacks = |i: &usize| nodes[0].local.store.frontier(&other(*i)).contiguous == 0;
+            let lacks: Vec<_> = (0..others).filter(lacks).collect();
+            assert!(lacks.is_empty(), "{damage}: not repaired: {lacks:?}");
             nodes[1].local.store.set_failpoint(None);
             std::fs::write(&idx, &whole).unwrap();
             assert_eq!(nodes[0].repair_pass().await.1, Vec::<String>::new());
@@ -8503,6 +8518,16 @@ mod model_replicate_many {
                 None,
                 "nothing logged"
             );
+        }
+        // (an answer this node does not take, as none at all, ends it: a peer that hangs would
+        // be waited for once a log; one that answers an error is asked for the next)
+        for (kind, asked) in [(Kind::Ack, 1), (Kind::Error, 2)] {
+            *answer.lock() = (kind, a.clone(), 0);
+            let before = node.fetch_requests.load(Ordering::Relaxed);
+            let both = vec![frontier(&a), frontier(&b)];
+            assert!(node.fetch_missing(&p, both).await.is_err());
+            let after = node.fetch_requests.load(Ordering::Relaxed);
+            assert_eq!(after - before, asked, "{kind:?}");
         }
         // with its time: logged with it; with 0, as accepted now
         let before = crate::store::now_ms();
