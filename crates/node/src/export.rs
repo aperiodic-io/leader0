@@ -2389,7 +2389,7 @@ impl<X: Ext> Exporter<X> {
             return Ok(back);
         }
         // (a compacted stream's keys are no dedup ids: each put of one is a row)
-        let w = self.window(node).filter(|_| !class.compacted);
+        let w = self.window(node).filter(|_| !node.compacts(&log.stream));
         // (a batch that starts before `at`: its events from `at` on)
         for (seq, t, key, payload) in b.keyed()?.into_iter().filter(|e| e.0 >= at) {
             if let Some(w) = w.filter(|_| !key.is_empty())
@@ -5395,19 +5395,24 @@ mod model_export {
     async fn every_put_of_a_compacted_stream_s_key_is_a_row() {
         let (data, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut c = config(data.path(), dir.path());
+        let class = c.streams["s"].clone();
         c.streams.get_mut("s").unwrap().compacted = true;
+        // (the readers' positions are one the node keeps itself)
+        c.streams.insert(crate::node::POSITIONS.into(), class);
         let node = LocalNode::open(c).await.unwrap();
-        let log = LogId {
-            stream: "s".into(),
-            writer: "w".into(),
-            epoch: 1,
-        };
-        for (seq, v) in [(0, b"{\"n\":1}"), (1, b"{\"n\":2}")] {
-            let b = Batch::encode_keyed(&log, seq, &[(1, b"k1", v)]).unwrap();
-            assert!(node.append(1, b).await.is_success());
+        for stream in ["s", crate::node::POSITIONS] {
+            let log = LogId {
+                stream: stream.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            for (seq, v) in [(0, b"{\"n\":1}"), (1, b"{\"n\":2}")] {
+                let b = Batch::encode_keyed(&log, seq, &[(1, b"k1", v)]).unwrap();
+                assert!(node.append(1, b).await.is_success());
+            }
         }
         node.export_pass_at(crate::store::now_ms()).await.unwrap();
-        assert_eq!(table(dir.path()).await.len(), 2);
+        assert_eq!(table(dir.path()).await.len(), 4);
     }
 
     async fn run(steps: Vec<Step>) {
