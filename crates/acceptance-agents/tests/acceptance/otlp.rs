@@ -16,6 +16,8 @@ pub struct Exported {
     pub(crate) events: Vec<String>,
     /// Answers the network lost on the way back.
     lost: usize,
+    /// What the exporter was answered (`exports_two_conversations`), each time.
+    told: Vec<(u16, String)>,
     /// The trace of the span `otlp_full.py`'s span links to.
     pub(crate) link: String,
 }
@@ -401,4 +403,49 @@ async fn holds_the_claude_code_session(w: &mut Mesh, stream: String, tenant: Str
         .iter()
         .find(|e| e["signal"] == "log" && e["traceId"] == "");
     assert!(prompt.is_some(), "the prompt event of no trace: {held:?}");
+}
+
+#[when(
+    regex = r#"^an exporter sends a batch of a span of conversation "([\w-]+)" and a span of conversation "([\w-]+)" as tenant "(\w+)", twice$"#
+)]
+async fn exports_two_conversations(w: &mut Mesh, one: String, other: String, tenant: String) {
+    let span = |id: &str, conversation: &str| {
+        serde_json::json!({ "traceId": "7d".repeat(16), "spanId": id.repeat(8), "name": "chat",
+            "attributes": [{ "key": "gen_ai.conversation.id",
+                "value": { "stringValue": conversation } }] })
+    };
+    let batch = serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{
+        "spans": [span("01", &one), span("02", &other)] }] }] })
+    .to_string();
+    let json = [
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        &batch,
+    ];
+    for _ in 0..2 {
+        let told = curl(w, &tenant, &json, "/v1/traces");
+        w.ext.get::<Exported>().told.push(told);
+    }
+}
+
+#[then(regex = r#"^each time it is told that (\d+) span is refused, as "([\w/-]+)" has an owner$"#)]
+async fn told_of_an_owner(w: &mut Mesh, n: String, stream: String) {
+    let told = &w.ext.get::<Exported>().told;
+    assert_eq!(told.len(), 2);
+    for (status, said) in told {
+        assert_eq!(*status, 200, "{said}");
+        let said: serde_json::Value = serde_json::from_str(said).unwrap();
+        let partial = &said["partialSuccess"];
+        assert_eq!(partial["rejectedSpans"], n.as_str(), "{said}");
+        let why = partial["errorMessage"].as_str().unwrap();
+        assert!(why.contains(&format!("{stream} has an owner")), "{why}");
+    }
+}
+
+#[then(regex = r#"^stream "([\w/-]+)" holds its span once as tenant "(\w+)"$"#)]
+async fn holds_its_span_once(w: &mut Mesh, stream: String, tenant: String) {
+    let held = spans_of(w, &tenant, &stream);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["spanId"], "02".repeat(8), "{held:?}");
 }
