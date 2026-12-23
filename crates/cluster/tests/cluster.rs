@@ -4823,7 +4823,10 @@ mod props_move {
             assert!(n.adopt_list(1, list(&c, &all), by.clone()).await.unwrap());
         }
         for asked in 0..5 {
-            let q = mc.control(asked, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(asked, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(
                 matches!(&q, ControlResp::Placement { version: 1, nodes, rules, .. } if *nodes == want && *rules == by),
@@ -5243,7 +5246,10 @@ mod props_move {
             );
             let again = mc.control(i, &place).await.unwrap();
             assert!(matches!(again, ControlResp::Placed { adopted: false }));
-            let q = mc.control(i, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(i, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(matches!(q, ControlResp::Placement { version: 1, nodes, .. } if nodes == want));
         }
