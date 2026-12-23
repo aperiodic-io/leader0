@@ -18,8 +18,9 @@ on:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # (a newer push to the branch, main's too, ends the older run: its change holds the older one's)
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
@@ -260,7 +261,7 @@ jobs:
   #   `leader0-node-core-agents` for the `@cluster` ones.
   # Not the scenarios that need a cgroup, root, a previous release's build or hours (`@memory`,
   # `@lostwrites`, `@disk`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to
-  # add. `@upgrade` ones run in the `upgrade` job, below.
+  # add. Nor `@upgrade` ones: there is no rolling upgrade to keep before v1.0, and no job runs them.
   acceptance:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -272,7 +273,7 @@ jobs:
       SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      # (one cache of debug dependencies for the three suites, `upgrade` and `config-suite`, saved by
+      # (one cache of debug dependencies for the three suites and `config-suite`, saved by
       # one job, which builds what the others do too, on main alone: a repository has 10 GB)
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' && matrix.suite == 'agents' }}", shared-key: acceptance }
@@ -324,22 +325,6 @@ jobs:
           suite leader0-node-single-agents "not @cluster" || failed=1
           suite leader0-node-core-agents "@cluster" || failed=1
           [ -z "$failed" ]
-
-  # features/upgrade.feature: real nodes of this commit and of the newest release tag before it,
-  # which scripts/previous-node.sh builds (hence the whole history). All of it, `@nightly` too.
-  upgrade:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env: { LEADER0_ACCEPTANCE_PORT_BASE: "16100" }
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "false", shared-key: acceptance } # (what `acceptance` saves)
-      - run: scripts/previous-node.sh test
-      - run: scripts/previous-node.sh
-      - run: cargo build --locked --bin leader0-node
-      - run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node cargo test --locked -p leader0-cluster --test acceptance -- --tags '@upgrade'
 
   # The tools that need configuration only (integrations/config-suite): each at a pinned
   # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and

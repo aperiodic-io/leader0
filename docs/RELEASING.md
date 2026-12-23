@@ -34,9 +34,11 @@ licence file of its own gets the Apache-2.0 text if it offers that licence, else
 ## The workflow
 
 On a pull request that changes code (and by hand), the workflow is a dry run. It builds and checks
-every artifact above and publishes nothing. A documentation-only pull request runs only `check`;
-the build, crate, npm, Python and Go jobs are skipped, while `ci.yml` does not run (`pr.yml` checks
-the names and the sign-offs). Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
+every artifact above and publishes nothing. A pull request that can change no artifact runs only
+`check`, and the build, crate, npm, Python and Go jobs are skipped: documentation (Markdown files,
+`docs/`, `LICENSE` and `NOTICE`; `ci.yml` does not run for it either, and `pr.yml` checks the names
+and the sign-offs), or only crates no release ships, test trees and other workflows
+(`scripts/ci-paths.py released`).
 
 - `check`: every manifest is at the workspace's version (`scripts/release.sh versions`), runs
   `scripts/release.sh test` (including the README version references) and actionlint, and reports

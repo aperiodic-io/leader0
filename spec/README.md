@@ -3731,8 +3731,9 @@ node that wrote with write caching, whose MANIFEST 3 it refuses (that scenario s
 v0.9.0, the release that reads no MANIFEST 3). A release that writes another format by default
 fails the rollback steps, to be decided then. Not run: a rollback of a node that records one it
 settled without (placement format 5, which v0.9.0 refuses), and the control plane across
-releases. CI's `upgrade` job runs every
-`@upgrade` scenario, the `@nightly` one too.
+releases. No CI job runs the `@upgrade`
+scenarios: there is no backward compatibility or rolling upgrade before v1.0 (the owner's
+decision), so they are not a gate, and go with the old-version code.
 
 ### Power cuts: `features/lostwrites.feature`
 

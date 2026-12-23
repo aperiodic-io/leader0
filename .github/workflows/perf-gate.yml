@@ -1,10 +1,12 @@
 # The wall-clock perf gate, on the pull requests that change what it measures (the nodes, the SDKs,
-# the bench) or the gate. A workflow of its own, for its `paths` (ci.yml says why).
+# the bench) or the gate, and on any labelled `perf` (perf-label.yml calls this one). A workflow of
+# its own, for its `paths` (ci.yml says why).
 name: perf-gate
 on:
   pull_request:
-    # (less the crates that no measured binary is built from: scripts/ci-paths.py holds it to that)
-    paths: ["crates/**", "!crates/acceptance/**", "!crates/acceptance-agents/**", "!crates/agents/**", "!crates/cli/**", "!crates/durable/**", "!crates/gateway/**", "!crates/gateway-community/**", "!crates/kafka/**", "!crates/models/**", "!crates/otlp/**", "!crates/proxy/**", "!crates/router/**", "clients/go/**", "clients/rust/**", "clients/codec/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", ".github/workflows/perf-gate.yml"]
+    # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
+    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+  workflow_call:
   workflow_dispatch:
 concurrency:
   group: perf-gate-${{ github.ref }}
