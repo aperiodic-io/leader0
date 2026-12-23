@@ -6,6 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The model proxy ends a client's answer only once the call's recording holds its `end`: a
+  session exported right after a call could miss it (docs/PROXY.md). The answer's bytes come as
+  they did; its last chunk now waits for the appends still on their way.
+
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
   `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and
