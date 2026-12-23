@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The TypeScript client's gate, as CI's ts-native-client job runs it: from anywhere, with
+# The TypeScript client's gate, as CI's clients job runs it: from anywhere, with
 # $LEADER0_NODE the leader0-node the acceptance scenarios run.
 #   clients/typescript/ci.sh
 # Steps:

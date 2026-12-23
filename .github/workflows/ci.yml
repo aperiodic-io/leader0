@@ -1,9 +1,19 @@
 # The public repository's gates (AGENTS.md): every job on GitHub's hosted `ubuntu-latest`, and only
 # there (the export that writes this file fails on any other `runs-on`). A pull request from a fork
 # runs with a read-only token and no secrets.
+#
+# Every job starts at once, on no other's output, but `gates` (a minute, over what `test` wrote): a
+# job that `needs` another waits for a runner a second time, behind every other run's jobs
+# (measured: 30 to 144 minutes, after the 24 to 140 the first had waited). So a long job is split
+# into jobs side by side, each building what it runs from the cache. What a pull request does not touch is left out by `paths`, which take no
+# runner: documentation (as scripts/docs-only.sh has it) runs pr.yml alone, the protocol models
+# models.yml, the perf gate's inputs perf-gate.yml. A push to main runs ci.yml and models.yml whole.
 name: ci
 on:
   pull_request:
+    # (the last pattern that matches a file decides; docs/integrations/ is run as printed by the
+    # config suite. scripts/ci-paths.py holds these to docs-only.sh's answers)
+    paths: ["**", "!docs/**", "!**.md", "!LICENSE", "!NOTICE", "!crates/models/src/**", "!crates/models/tests/**", "docs/integrations/**"]
   push:
     branches: [main]
   workflow_dispatch:
@@ -14,67 +24,8 @@ permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
 jobs:
-  # Documentation-only pull requests and pushes (README, Markdown, docs/, LICENSE or NOTICE)
-  # keep the DCO check and skip the test, model, proof, fuzz and client jobs.
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      docs_only: ${{ steps.changed.outputs.docs_only }}
-      perf: ${{ steps.changed.outputs.perf }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
-      # A public repository names no non-public repository, product or plan: checked here, in
-      # the one job a documentation-only change runs too, where most such names were.
-      - name: No stale internal references
-        run: |
-          if git grep -inE 'dark[f]iber|pre[c]og|cel[e]sto|poly[f]orm'; then
-            echo "::error::stale internal reference (see above): rewrite it as plain prose"
-            exit 1
-          fi
-      - id: changed
-        env:
-          EVENT: "${{ github.event_name }}"
-          BASE: "${{ github.event.pull_request.base.sha || github.event.before }}"
-          HEAD: "${{ github.event.pull_request.head.sha || github.sha }}"
-        run: |
-          docs_only=false perf=false
-          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
-            if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
-              && scripts/docs-only.sh "$BASE" "$HEAD"; then
-              docs_only=true
-            fi
-            # the perf gate's inputs: the code it measures (the nodes, the SDKs, the bench) and the gate
-            if [ "$EVENT" = pull_request ] \
-              && git diff --name-only "$BASE...$HEAD" | grep -qE '^(crates/|clients/(go|rust)/|bench/perf-gate/|Cargo\.(toml|lock)$)'; then
-              perf=true
-            fi
-          fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
-          echo "perf=$perf" >> "$GITHUB_OUTPUT"
-
-  # Every commit of a pull request carries a Developer Certificate of Origin sign-off
-  # (CONTRIBUTING.md): `git commit -s`.
-  dco:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
-      - env: { BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.event.pull_request.head.sha }}" }
-        run: |
-          bad=0
-          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
-            git log -1 --format=%B "$c" | grep -qiE '^Signed-off-by: .+ <.+>$' \
-              || { echo "::error::$(git log -1 --format='%h %s' "$c"): no Signed-off-by (git commit -s)"; bad=1; }
-          done
-          exit $bad
-
   lint:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -83,67 +34,96 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: scripts/shipped-features.sh
-
-  deny:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
+      - if: ${{ !cancelled() }}
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: cargo-deny }
-      - run: cargo deny check advisories bans licenses sources
+      - if: ${{ !cancelled() }}
+        run: cargo deny check advisories bans licenses sources
 
-  # Unit, property and model tests. The property and model tests run first, for the
-  # formal-coverage gate (scripts/formal-gate.py: every changed line a formal check runs), then
-  # the rest over the same counts, for the line-coverage gate.
+  # Unit, property and model tests, in three shards, each a hash's third of every run below. The
+  # property and model tests run first, for the formal-coverage gate (scripts/formal-gate.py: every
+  # changed line a formal check runs), then the rest over the same counts, for the line-coverage
+  # gate. A line may be run in one shard alone, so both gates are the `gates` job's, over the
+  # shards' reports.
+  # The formal ones check logic against a reference, each append waiting for its fsync: 34 to 53
+  # of the job's minutes were those waits. They run on a tmpfs (scripts/tmpdir.sh; on disk where
+  # it has no room), but for the ones about the disk itself (DISK: the segment log and the WAL,
+  # the node's database, what times fsyncs, what `du`, `statvfs` and /sys say). Those, every
+  # test that is not formal and every acceptance scenario keep the disk and its fsync.
   test:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { shard: [1, 2, 3] }
     env:
-      RUN: cargo llvm-cov nextest --workspace --exclude leader0-models --no-report --no-fail-fast
+      RUN: "cargo llvm-cov nextest --workspace --exclude leader0-models --no-report --no-fail-fast --partition hash:${{ matrix.shard }}/3"
+      FORMAL: "test(/(^|::)(props|model)(_[a-z_]+)?::/)"
+      DISK: "package(leader0-storage) | (package(leader0-node) & test(/^(wal|summary|owned::model_group|node::props_metrics|node::props_volume)::/))"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: llvm-cov }
       - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: "cargo-nextest,cargo-llvm-cov" }
-      - run: scripts/formal-gate.py test && scripts/coverage-gate.sh test
       # (the restored cache holds the workspace's test binaries as main built them: a report
       # over them maps main's lines onto this tree's, each 0, and the gates count a declaration
       # the change added where main had code as a line no test runs)
       - run: cargo llvm-cov clean --workspace
-      - run: $RUN -E "$FORMAL" && cargo llvm-cov report --lcov --output-path formal.lcov
-      - if: github.event_name == 'pull_request'
-        run: scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref }}"
-      - run: $RUN -E "not ($FORMAL)" && cargo llvm-cov report --lcov --output-path lcov.info
-      - run: scripts/coverage-gate.sh lcov.info
+      # (each run says what fails in it, whatever the one before said)
+      - run: $RUN -E "($FORMAL) and ($DISK)"
+      # (four tests at a time, each with 1 to 4 GB of preallocated log at its most: 5 to 9 GB seen)
+      - if: ${{ !cancelled() }}
+        run: scripts/tmpdir.sh set formal 11264
+      - if: ${{ !cancelled() }}
+        run: $RUN -E "($FORMAL) and not ($DISK)"
+      - if: always()
+        run: scripts/tmpdir.sh clean formal
+      - run: mkdir lcov-${{ matrix.shard }} && cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/formal
+      - if: ${{ !cancelled() }}
+        run: $RUN -E "not ($FORMAL)"
+      - run: cargo llvm-cov report --lcov --output-path lcov-${{ matrix.shard }}/all
       # (the tests of a node built without `enterprise`, which leader0-cluster turns on for every
       # build of the workspace)
-      - run: cargo nextest run --locked -p leader0-node -E 'test(/a_community_node_refuses/)'
+      - if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: cargo nextest run --locked -p leader0-node -E 'test(/a_community_node_refuses/)'
+      # (what the gates read, whether each line ran: 2.3 MB, 0.4 compressed, of 25)
+      - run: sed -i -nE '/^(SF:|end_of_record)/p; s/^(DA:[0-9]+,)0$/\10/p; s/^(DA:[0-9]+,)[1-9][0-9]*$/\11/p' lcov-${{ matrix.shard }}/*
+      # (through the cache, not an artifact: the repository's artifacts have a quota)
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: "lcov-${{ matrix.shard }}", key: "lcov-${{ github.run_id }}-${{ matrix.shard }}-${{ github.run_attempt }}" }
 
-  # The protocol models (crates/models), their configs at the pull request's bounds
-  models:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+  # The formal-coverage and line-coverage gates, over the `test` shards' reports (without one of
+  # them it does not run, and the run is red). A dispatched run of a branch is gated as its pull
+  # request is.
+  gates:
+    needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: models }
-      - run: cargo build --release --locked -p leader0-models
-      - run: target/release/leader0-models test
-      - run: target/release/leader0-models pr
-      - run: cargo test --release --locked -p leader0-models
+        with: { fetch-depth: 0 }
+      - run: scripts/formal-gate.py test && scripts/coverage-gate.sh test
+      # (this run's alone. The attempt's own, or the newest: a run again of what failed leaves the
+      # shard that passed as it was)
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: lcov-1, key: "lcov-${{ github.run_id }}-1-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-1-" }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: lcov-2, key: "lcov-${{ github.run_id }}-2-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-2-" }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: lcov-3, key: "lcov-${{ github.run_id }}-3-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-3-" }
+      - run: |
+          for f in lcov-{1,2,3}/{formal,all}; do
+            [ -s "$f" ] || { echo "::error::a shard's coverage report is not in the cache (evicted, or the shard did not pass): re-run the whole workflow ($f)"; exit 1; }
+          done
+      - if: github.ref != 'refs/heads/main'
+        run: |
+          cat lcov-{1,2,3}/formal > formal.lcov
+          scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref || 'main' }}"
+      - run: scripts/coverage-gate.sh lcov-{1,2,3}/all
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -153,148 +133,182 @@ jobs:
       - env: { RUSTFLAGS: "-D warnings --cfg shuttle", SHUTTLE_ITERATIONS: "1000" }
         run: cargo test --locked -p leader0-storage -p leader0-node --lib model_shuttle
 
+  # Kani's proofs, a crate's harnesses two at a time (two have taken 10.7 GB
+  # of the runner's 16), in three jobs
   kani:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        crate: ["leader0-storage -Z stubbing", leader0-wire, "leader0-kafka -Z stubbing", leader0-cluster --lib, leader0-node --lib --features export, leader0-codec, leader0-otlp --lib]
-    name: kani (${{ matrix.crate }})
-    env: { KANI: 0.68.0 }
+        include:
+          - { name: kafka, crates: "leader0-kafka -Z stubbing" }
+          - { name: "storage, node, codec", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export;leader0-codec" }
+          - { name: "otlp, cluster, wire", crates: "leader0-otlp --lib;leader0-cluster --lib;leader0-wire" }
+    name: kani (${{ matrix.name }})
+    env: { KANI: 0.68.0, CRATES: "${{ matrix.crates }}" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: kani }
       - run: rustup set auto-self-update disable && cargo install --locked kani-verifier --version "$KANI" && cargo kani setup
-      - run: env -u RUSTFLAGS cargo kani -p ${{ matrix.crate }}
+      # (every crate, whatever an earlier one says)
+      - run: |
+          failed=
+          while read -r args; do
+            echo "::group::cargo kani -p $args"
+            env -u RUSTFLAGS cargo kani -p $args -j 2 --output-format=terse < /dev/null || { failed=1; echo "::error::kani: $args"; }
+            echo "::endgroup::"
+          done < <(tr ';' '\n' <<< "$CRATES")
+          [ -z "$failed" ]
 
   fuzz:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env: { FUZZ_SECONDS: 20, CARGO_BUILD_JOBS: 2 }
+    env: { FUZZ_SECONDS: 20 }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: fuzz, workspaces: fuzz }
       - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
         with: { tool: cargo-fuzz }
-      - run: rustup toolchain install nightly --profile minimal --no-self-update
+      - id: nightly
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          echo "rustc=$(rustc +nightly --version | tr -c 'a-z0-9.\n' -)" >> "$GITHUB_OUTPUT"
+      # (the nightly in the key: a cache of an older one's is restored whole, is never saved again,
+      # and every dependency builds anyway)
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: "fuzz-${{ steps.nightly.outputs.rustc }}", workspaces: fuzz }
+      # Every target built once, then two at a time (a runner's 4 CPUs are 2 cores), each for its
+      # whole FUZZ_SECONDS
       - working-directory: fuzz
         run: |
-          for t in $(cargo fuzz list); do
-            mkdir -p "corpus/$t"
+          fuzz() { env -u RUSTFLAGS cargo +nightly fuzz "$1" --codegen-units 16 --target x86_64-unknown-linux-gnu "${@:2}"; }
+          one() {
+            mkdir -p "corpus/$1"
             max_len=4096
-            case "$t" in delta_log|iceberg_manifest|iceberg_metadata) max_len=16384 ;; esac
-            env -u RUSTFLAGS cargo +nightly fuzz run --codegen-units 16 --target x86_64-unknown-linux-gnu "$t" "corpus/$t" $(ls -d "seeds/$t" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len="$max_len"
-          done
+            case "$1" in delta_log|iceberg_manifest|iceberg_metadata) max_len=16384 ;; esac
+            ok=0
+            fuzz run "$1" "corpus/$1" $(ls -d "seeds/$1" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len="$max_len" > "$RUNNER_TEMP/fuzz-$1.log" 2>&1 || ok=$?
+            { echo "::group::$1: exit $ok"; cat "$RUNNER_TEMP/fuzz-$1.log"; echo "::endgroup::"; } | flock "$RUNNER_TEMP/fuzz.lock" cat
+            return "$ok"
+          }
+          export -f fuzz one
+          fuzz build
+          targets=$(cargo fuzz list)
+          [ -n "$targets" ]
+          xargs -P 2 -I{} bash -c 'one {}' <<< "$targets"
 
-  # The C and C++ SDKs (clients/c, clients/cpp) against real leader0-node processes on loopback:
-  # clients/c/ci.sh (ASan and UBSan, valgrind, the build on libc alone, the coverage floors, the
-  # C++ types, an install read by pkg-config, the fuzz targets 30 s each).
-  c-client:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
-      - run: cargo build --release --locked --bin leader0-node
-      - run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
-            cmake clang libclang-rt-dev g++ pkg-config libssl-dev libzstd-dev valgrind gcovr openssl
-      - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", C_FUZZ_SECONDS: "30" }
-        run: clients/c/ci.sh "$RUNNER_TEMP/c"
-
-  # The TypeScript client (clients/typescript) against real leader0-node processes
-  # on loopback: clients/typescript/ci.sh (types, the build, every suite with the coverage
-  # floors, the fuzz test, every suite again under Bun, the package and its exports).
-  ts-native-client:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
-      - run: cargo build --release --locked --bin leader0-node
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", TS_FUZZ_ITERS: "200000" }
-        run: clients/typescript/ci.sh
-
-  # The Python SDK (clients/python), pure Python, against real leader0-node
-  # processes on loopback: clients/python/ci.sh (ruff and mypy --strict, the corpus and
-  # the conformance suite of clients/conformance, hypothesis's property, model and fuzz tests,
-  # fake nodes, scenarios.json's acceptance scenarios, the coverage floors, the wheel). Python
-  # 3.10 (the oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched
-  # by uv.
-  python-client:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+  # The SDKs in other languages against real leader0-node processes on loopback, in two
+  # jobs of about the same length, each SDK's gate run whatever the others say:
+  # - clients/c/ci.sh, the C and C++ SDKs: ASan and UBSan, valgrind, the build on libc alone, the
+  #   coverage floors, the C++ types, an install read by pkg-config, the fuzz targets 30 s each;
+  # - clients/typescript/ci.sh: types, the build, every suite with the coverage floors, the fuzz
+  #   test, every suite again under Bun, the package and its exports;
+  # - clients/python/ci.sh, pure Python: ruff and mypy --strict, the corpus and the conformance
+  #   suite of clients/conformance, hypothesis's property, model and fuzz tests, fake nodes,
+  #   scenarios.json's acceptance scenarios, the coverage floors, the wheel. Python 3.10 (the
+  #   oldest it takes; zstd by zstandard) and 3.14 (the standard library's zstd), fetched by uv.
+  clients:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        python: ["3.10", "3.14"]
-    name: python-client (${{ matrix.python }})
+      matrix: { sdks: ["C, C++, TypeScript", Python] }
+    name: clients (${{ matrix.sdks }})
+    env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: node-release }
-      - run: cargo build --release --locked --bin leader0-node
-      - run: pipx install uv==0.11.32
-      - env: { LEADER0_NODE: "${{ github.workspace }}/target/release/leader0-node", PYTHON: "${{ matrix.python }}" }
-        run: clients/python/ci.sh "$RUNNER_TEMP/py"
+      - if: matrix.sdks != 'Python'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with: { node-version: "22", cache: npm, cache-dependency-path: clients/typescript/package-lock.json }
+      - if: matrix.sdks != 'Python'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - if: matrix.sdks == 'Python'
+        run: pipx install uv==0.11.32
+      - if: matrix.sdks != 'Python'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
+            cmake clang libclang-rt-dev g++ pkg-config libssl-dev libzstd-dev valgrind gcovr openssl
+      - id: node
+        run: cargo build --release --locked --bin leader0-node
+      - name: C and C++
+        if: matrix.sdks != 'Python'
+        env: { C_FUZZ_SECONDS: "30" }
+        run: clients/c/ci.sh "$RUNNER_TEMP/c"
+      - name: TypeScript
+        if: ${{ !cancelled() && matrix.sdks != 'Python' && steps.node.outcome == 'success' }}
+        env: { TS_FUZZ_ITERS: "200000" }
+        run: clients/typescript/ci.sh
+      - name: Python 3.10
+        if: ${{ !cancelled() && matrix.sdks == 'Python' && steps.node.outcome == 'success' }}
+        env: { PYTHON: "3.10" }
+        run: clients/python/ci.sh "$RUNNER_TEMP/py310"
+      - name: Python 3.14
+        if: ${{ !cancelled() && matrix.sdks == 'Python' && steps.node.outcome == 'success' }}
+        env: { PYTHON: "3.14" }
+        run: clients/python/ci.sh "$RUNNER_TEMP/py314"
 
-  # The acceptance scenarios (crates/cluster/tests/acceptance/features) against the node's
-  # binaries: the one-node binary's (`@node`, `@community`), then the cluster's (`@cluster`, `@core`), and the
-  # agents' (crates/acceptance-agents/features) against theirs: `leader0-node-single-agents`, and
-  # `leader0-node-core-agents` for the `@cluster` ones. Not the scenarios that need
-  # a cgroup, root, a previous release's build or hours (`@memory`, `@lostwrites`, `@disk`,
-  # `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to add. `@upgrade` ones
-  # run in the `upgrade` job, below.
+  # The acceptance scenarios, a suite a job:
+  # - node: crates/cluster/tests/acceptance/features against the one-node binary (`@node`,
+  #   `@community`), built with its test hooks, as the cluster's is in its test build: the
+  #   scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise` and `export`
+  #   as the release's build has them, from leader0-cluster's;
+  # - cluster: the same features against the cluster's binary (`@cluster`, `@core`);
+  # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`, and
+  #   `leader0-node-core-agents` for the `@cluster` ones.
+  # Not the scenarios that need a cgroup, root, a previous release's build or hours (`@memory`,
+  # `@lostwrites`, `@disk`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to
+  # add. `@upgrade` ones run in the `upgrade` job, below.
   acceptance:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env: { LEADER0_ACCEPTANCE_PORT_BASE: "16100" }
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { suite: [node, cluster, agents] }
+    env:
+      LEADER0_ACCEPTANCE_PORT_BASE: "16100"
+      SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # (one cache of debug dependencies for the three suites, `upgrade` and `config-suite`, saved by
+      # one job, which builds what the others do too, on main alone: a repository has 10 GB)
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: acceptance }
-      # (the one-node binary with its test hooks, as the cluster's is in its test build: the
-      # `@node` scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise`
-      # and `export` as the release's build has them, from leader0-cluster's)
-      - run: |
-          cargo build --locked && cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
-          cargo test --locked -p leader0-cluster --test acceptance --no-run
-          cargo build --locked -p leader0-cluster --features agents --bin leader0-node-core-agents
-          cargo test --locked -p leader0-acceptance-agents --test acceptance --no-run
-      - run: scripts/duckdb.sh
-      - env: { SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade" }
+        with: { save-if: "${{ github.ref == 'refs/heads/main' && matrix.suite == 'agents' }}", shared-key: acceptance }
+      - run: cargo build --locked
+      - if: matrix.suite == 'node'
+        run: cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+      - if: matrix.suite == 'agents'
+        run: cargo build --locked -p leader0-cluster --features agents --bin leader0-node-core-agents
+      - run: cargo test --locked -p ${{ matrix.suite == 'agents' && 'leader0-acceptance-agents' || 'leader0-cluster' }} --test acceptance --no-run
+      - if: github.ref == 'refs/heads/main' && matrix.suite == 'agents'
         run: |
-          suite() { LEADER0_NODE_BIN=$PWD/target/debug/$1 cargo test --locked -p leader0-cluster --test acceptance -- --tags "$2 and $SKIP"; }
-          # (both, whatever the first says)
-          failed=
-          suite leader0-node-single "(@community or @node) and not @community_build" || failed=1
-          suite leader0-node "(@core or @cluster) and not @node" || failed=1
-          [ -z "$failed" ]
+          cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+          cargo test --locked -p leader0-cluster --test acceptance --no-run
+      # (the S3 stand-in, a workspace of its own the suites build where they find none: 35 s)
+      - id: s3
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/debug/packs-s3-server, key: "s3-server-${{ hashFiles('crates/acceptance/s3-server/**', 'rust-toolchain.toml') }}" }
+      - if: steps.s3.outputs.cache-hit != 'true'
+        run: |
+          (cd crates/acceptance/s3-server && cargo build --release --locked --target-dir "$GITHUB_WORKSPACE/target/s3-server")
+          cp target/s3-server/release/packs-s3-server target/debug/
+      - if: steps.s3.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && matrix.suite == 'agents'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/debug/packs-s3-server, key: "${{ steps.s3.outputs.cache-primary-key }}" }
+      - run: scripts/duckdb.sh
+      - if: matrix.suite == 'node'
+        run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node-single cargo test --locked -p leader0-cluster --test acceptance -- --tags "(@community or @node) and not @community_build and $SKIP"
+      - if: matrix.suite == 'cluster'
+        run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node cargo test --locked -p leader0-cluster --test acceptance -- --tags "(@core or @cluster) and not @node and $SKIP"
       # (the agents' scenarios run the SDKs and other tools' clients against the gateway: the SDKs'
       # codec, node, and python3 with the OpenTelemetry SDK, what docs/QUERY-TRACES.md's examples
       # import, the A2A SDK, the OpenAI and Claude Agent SDKs and LangGraph, all pinned and hashed whole)
-      - run: clients/codec/build.sh
-      - run: |
+      - if: matrix.suite == 'agents'
+        run: clients/codec/build.sh
+      - if: matrix.suite == 'agents'
+        run: |
           python3 -m venv "$RUNNER_TEMP/agents" && export PATH="$RUNNER_TEMP/agents/bin:$PATH"
           echo "$RUNNER_TEMP/agents/bin" >> "$GITHUB_PATH"
           python3 -m pip install opentelemetry-sdk==1.45.3 opentelemetry-exporter-otlp-proto-http==1.45.3 \
@@ -302,7 +316,9 @@ jobs:
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/a2a-requirements.txt
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/agents-requirements.txt
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/langgraph-requirements.txt
-      - run: |
+      # (both, whatever the first says)
+      - if: matrix.suite == 'agents'
+        run: |
           suite() { LEADER0_NODE_BIN=$PWD/target/debug/$1 LEADER0_GATEWAY_BIN=$PWD/target/debug/leader0-gateway-community cargo test --locked -p leader0-acceptance-agents --test acceptance -- --tags "$2 and not @nightly"; }
           failed=
           suite leader0-node-single-agents "not @cluster" || failed=1
@@ -312,8 +328,6 @@ jobs:
   # features/upgrade.feature: real nodes of this commit and of the newest release tag before it,
   # which scripts/previous-node.sh builds (hence the whole history). All of it, `@nightly` too.
   upgrade:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env: { LEADER0_ACCEPTANCE_PORT_BASE: "16100" }
@@ -321,7 +335,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 0 }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: upgrade }
+        with: { save-if: "false", shared-key: acceptance } # (what `acceptance` saves)
       - run: scripts/previous-node.sh test
       - run: scripts/previous-node.sh
       - run: cargo build --locked --bin leader0-node
@@ -331,70 +345,15 @@ jobs:
   # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and
   # what it sent read back.
   config-suite:
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: config-suite }
+        with: { save-if: "false", shared-key: acceptance } # (what `acceptance` saves)
       - run: cargo build --locked -p leader0-gateway-community
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22" }
       - run: pipx install uv==0.11.32
       - run: python3 integrations/config-suite/test_run.py
       - run: integrations/config-suite/run.py
-
-  # Wall-clock throughput, the pull request against its merge base on this one runner, runs
-  # alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
-  # write caching, one record a batch through the SDK's window from one producer and from 16,
-  # follows and a catch-up reader, owned healthy appends and cold takeovers, one owned stream
-  # against one plain stream (one producer, batches of 100, durable: msg/s and ack p99), and the
-  # Go SDK's batch path. Catches what instruction counts
-  # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
-  # binaries are kept per merge base and workflow: the next push with the same base builds only the
-  # head's.
-  # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
-  perf-gate:
-    needs: changes
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.perf == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
-      - run: python3 bench/perf-gate/test_gate.py
-      - id: base
-        run: |
-          base=$(git merge-base HEAD origin/"${{ github.base_ref }}")
-          { echo "sha=$base"; echo "key=perf-base-v1-$base-${{ hashFiles('.github/workflows/ci.yml') }}"; } >> "$GITHUB_OUTPUT"
-      - id: kept
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "false", shared-key: perf-gate }
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with: { go-version-file: clients/go/go.mod, cache: false }
-      - id: build
-        run: |
-          build() { # <dir>
-            mkdir -p "$1"
-            cargo build --release --locked -p leader0-cluster --bin leader0-node
-            cargo build --release --locked -p leader0-storage --example throughput
-            # (a merge base from before the bench has none: the gate runs it with the head's)
-            if [ -d crates/bench ]; then cargo build --release --locked -p leader0-bench; cp target/release/leader0-bench "$1"/; fi
-            cp target/release/leader0-node target/release/examples/throughput "$1"/
-            (cd clients/go && go test -c -o "$1/go-sdk.test" .)
-          }
-          if [ "${{ steps.kept.outputs.cache-hit }}" != true ]; then
-            git checkout -q ${{ steps.base.outputs.sha }}
-            build "$RUNNER_TEMP/base"
-            echo "built=true" >> "$GITHUB_OUTPUT"
-            git checkout -q ${{ github.sha }}
-          fi
-          build "$RUNNER_TEMP/head"
-      - if: steps.build.outputs.built == 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
-      - run: python3 bench/perf-gate/gate.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head"
