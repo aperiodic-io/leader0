@@ -882,6 +882,44 @@ mod model_copy {
         assert!(format!("{e:#}").contains("is not this node's"), "{e:#}");
     }
 
+    /// Why: what the command prints is all an operator has to compare with what the source holds,
+    /// over all its streams. A batch that retention took in the target is not sent there again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_counts_what_it_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, a) = alone(&dir.path().join("a")).await;
+        let (to, b) = alone(&dir.path().join("b")).await;
+        let sizes = |s: &str| -> Vec<u64> {
+            let held = from.log_batches_shared(&log(s, 1), 0, 1 << 20, leader0_storage::Lsn::MAX);
+            held.unwrap().iter().map(|b| b.0.len() as u64).collect()
+        };
+        for s in ["a/1", "a/2"] {
+            // (2 and 6 are still to come: the target asks for all after them each time)
+            for seq in [0, 4, 8] {
+                assert!(append(&from, &log(s, 1), seq).await);
+            }
+        }
+        let (one, two) = (sizes("a/1"), sizes("a/2"));
+        let all = Copied {
+            streams: 2,
+            batches: 6,
+            bytes: one.iter().chain(&two).sum(),
+            refused: 0,
+            positions: 0,
+        };
+        assert_eq!(copy(&a, &b, "a/", None).await.unwrap(), all);
+        for (s, of) in [("a/1", &one), ("a/2", &two)] {
+            to.store.trim_stream(s, Some(of[0]), None, 0);
+        }
+        // (the last alone is above what the target's node dropped)
+        let again = Copied {
+            batches: 2,
+            bytes: one[2] + two[2],
+            ..all
+        };
+        assert_eq!(copy(&a, &b, "a/", None).await.unwrap(), again);
+    }
+
     /// Why: a node refuses for good what is below the epoch its stream was deleted at, as it does
     /// what retention took. A copy into such a target, of nothing, would end as one that is done.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
