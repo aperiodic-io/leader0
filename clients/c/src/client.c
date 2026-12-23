@@ -781,7 +781,9 @@ static void home(l0_producer *p) {
     size_t *its = calloc(c->n, sizeof *its), k, total;
     bool dedup;
     if (!its) return;
-    if (!readers(c, p->stream, p->home, its, &k, &total, &dedup)) {
+    bool named = readers(c, p->stream, p->home, its, &k, &total, &dedup);
+    p->copies = (uint8_t)(total < 2 ? total : 2); /* (by whatever names; of no answer, the client's nodes) */
+    if (!named) {
         free(its);
         return; /* (asked again by the next flush) */
     }
@@ -791,7 +793,6 @@ static void home(l0_producer *p) {
     key[sl] = 0;
     memcpy(key + sl + 1, p->writer, wl);
     p->home = dedup || k < 2 ? its[0] : its[l0_xxh3_64(key, sl + 1 + wl) % k];
-    p->copies = (uint8_t)(total < 2 ? total : 2);
     p->asked = true;
     free(its);
 }

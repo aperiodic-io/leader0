@@ -8,3 +8,6 @@
   answer before a poll is empty or `latest` answers. Too few is an error, where the client was told it
   is caught up. Give a client every node's address, each node once (one given by two addresses counts
   as two). A node that does not hold a stream no longer answers `latest` for one that does.
+
+- A Go, Python, TypeScript or C producer given one address of a cluster, by another name than its nodes
+  give, asks for two copies of a stream on two nodes or more, as any other; it asked for one.

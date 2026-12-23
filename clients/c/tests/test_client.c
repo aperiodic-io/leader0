@@ -201,6 +201,12 @@ static action acks_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t
     }
     return REPLY;
 }
+/* (its answer to where a stream is, the test's) */
+static action acks_named(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    if (kind != K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
+    buf_str(out, f->json);
+    return REPLY;
+}
 /* (one ack in each layout) */
 static action acks_old_then_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
     if (kind == K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
@@ -862,6 +868,17 @@ static void consumers(void) {
     CHECK(l0_consumer_poll(u, 1 << 20, &ev) == L0_OK && ev.n == 0);
     CHECK(l0_latest(all, "s", &es) == L0_OK && es.n == 0);
     l0_consumer_free(u);
+    /* ... and a producer asks two copies of it, though given one address: a batch on one node alone is
+     * one a reader caught up by the two others never gets */
+    fake *one_of = fake_new(acks_named);
+    one_of->json = five[0]->json;
+    l0_client *alone = client_of(&one_of, 1, 200, 1000);
+    l0_producer *pr;
+    REQUIRE(l0_producer_new(alone, "s", "w", &pr) == L0_OK);
+    CHECK(l0_producer_send(pr, 1, NULL, 0, (const uint8_t *)"x", 1) == L0_OK && l0_producer_flush(pr) == L0_OK);
+    CHECK(l0_producer_sync(pr) == L0_OK && one_of->appends == 1 && one_of->bodies[0].p[0] == 2);
+    l0_producer_free(pr);
+    l0_close(alone);
     /* its other nodes are asked only while too few of the stream's answered: each may be slow */
     char some[512];
     snprintf(some, sizeof some,

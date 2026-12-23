@@ -154,11 +154,11 @@ class Producer:
             return
         c = self._c
         its, total, dedup, ok = await c._readers(self.stream, c.preferred(self.stream))
+        self._copies = min(total, 2)  # (by whatever names)
         if not ok:
             return  # (asked again by the next flush)
         key = self.stream.encode() + b"\0" + self.writer.encode()
         self._home = its[0] if dedup or len(its) < 2 else its[codec.xxh3_64(key) % len(its)]
-        self._copies = min(total, 2)
         self._asked = True
 
     def _lost(self) -> None:

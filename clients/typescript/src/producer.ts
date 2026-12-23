@@ -176,8 +176,8 @@ export class Producer {
     if (this.#asked) return;
     const c = this.#c;
     this.#home = c.preferred(this.stream);
-    this.#copies = Math.min(c.size, 2);
     const r = await c.readers(this.stream, this.#home);
+    this.#copies = Math.min(r.total, 2); // (by whatever names; of no answer, the client's nodes)
     if (!r.answered) return; // (asked again by the next flush)
     const s = utf8(this.stream);
     const w = utf8(this.writer);
@@ -185,7 +185,6 @@ export class Producer {
     key.set(s);
     key.set(w, s.length + 1);
     this.#home = r.dedup || r.its.length < 2 ? r.its[0] : r.its[Number(xxh3_64(key) % BigInt(r.its.length))];
-    this.#copies = Math.min(r.total, 2);
     this.#asked = true;
   }
 

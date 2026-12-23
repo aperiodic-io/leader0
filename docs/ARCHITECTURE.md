@@ -1322,8 +1322,8 @@ Limits.
   round trip; a request to any other node is still passed on, as before. Nodes of a version
   that does not say where a stream is: producers and consumers work as before, and
   `Client::end` is an error. Upgrade nodes before clients. The Go client's consumer reads
-  from the stream's nodes as the Rust one does (a node it was not given is left out); its
-  producer asks where the stream is too.
+  from the stream's nodes as the Rust one does (a node it was not given is not read from, and
+  counts in how many must answer); its producer asks where the stream is too.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer
   holders per stream than `copies`, as it had fewer copies per ack.
 

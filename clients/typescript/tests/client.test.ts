@@ -691,9 +691,10 @@ describe("reads", () => {
     const few = client(ns.slice(0, 2));
     await assert.rejects(few.consumerAt("s").poll(1024), /needs 2 nodes, 1 answered/);
     await assert.rejects(few.latest("s"), /1 of the 2 nodes/);
-    streamOfThree(ns, named);
+    const asked = streamOfThree(ns, named);
     const all = client(ns);
     assert.deepEqual(await all.consumerAt("s").poll(1024), []);
+    assert.equal(asked[0] + asked[1] + asked[2], 2); // (and no more of them than must answer)
     assert.deepEqual(await all.latest("s"), []);
   });
 
@@ -1219,6 +1220,16 @@ describe("edges (what mutation testing found the suites let live)", () => {
       homes.add(home);
     }
     assert.ok(homes.size > 1, "every writer on one node: no spread");
+    // three nodes, none by a name this client has: two copies, though it was given one address (a
+    // batch on one node alone is one a reader caught up by the two others never gets)
+    const one = await cluster(1, (r) =>
+      r.kind === K.Control ? json({ op: "nodes", nodes: [0, 1, 2].map((id) => ({ id, domain: "", addr: `tcp://in:${id}` })) }) : { kind: K.Ack, body: ack(0) },
+    );
+    const q = client(one).producer("s", "w", { codec: Codec.None });
+    q.send(1n, "", "x");
+    await q.flush();
+    await q.sync();
+    assert.deepEqual(one[0].of(K.Append).map((r) => r.body[0]), [2]);
     // a stream of one node: one copy asked
     const two = await cluster(2, (r) => (r.kind === K.Control ? json({ op: "nodes", nodes: [{ id: 0, domain: "", addr: "" }] }) : { kind: K.Ack, body: ack(0) }));
     const p = client(two).producer("t", "w", { codec: Codec.None });

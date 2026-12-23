@@ -1283,8 +1283,9 @@ func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) (
 			continue
 		}
 		for i, a := range cl.addrs {
-			if a == m.Addr {
+			if a == m.Addr { // (once: an address given twice is one node)
 				its = append(its, i)
+				break
 			}
 		}
 	}
@@ -1737,12 +1738,16 @@ func (p *Producer) Flush(ctx context.Context) error {
 	// node does not take every origin append; with dedup, all writers stay on its[0].
 	if !p.asked {
 		p.home = p.cl.preferred(p.log.Stream)
-		if its, n, dedup, err := p.cl.nodesAndDedup(ctx, p.log.Stream, p.home); err == nil {
+		its, n, dedup, err := p.cl.nodesAndDedup(ctx, p.log.Stream, p.home)
+		if n > 0 { // (by whatever names)
+			p.copies = byte(min(n, 2))
+		}
+		if err == nil {
 			home := its[0]
 			if dedup == nil && len(its) > 1 {
 				home = its[xxh3.HashString(p.log.Stream+"\x00"+p.log.Writer)%uint64(len(its))]
 			}
-			p.home, p.copies = home, byte(min(n, 2))
+			p.home = home
 		}
 		p.asked = true
 	}

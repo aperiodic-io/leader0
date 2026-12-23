@@ -882,10 +882,33 @@ def test_a_stream_s_nodes_are_as_many_as_they_say_under_any_name() -> None:
                 await c.consumer_at("s", None).poll()
             with pytest.raises(errors.TransportError):
                 await c.latest("s")
-        _stream_of_three(ns, named)
+        asked = _stream_of_three(ns, named)
         async with client(ns) as c:
             assert await c.consumer_at("s", None).poll() == []
+            assert sum(asked[:3]) == 2  # (and no more of them than must answer)
             assert await c.latest("s") == []
+
+    run(go)
+
+
+def test_a_producer_asks_the_copies_of_a_stream_whose_nodes_have_other_names() -> None:
+    """Why: a client that knew none of a stream's nodes by the name they give asked for as many
+    copies as it had addresses: with one, a batch acknowledged on one node alone, which a reader
+    caught up by the two others never got."""
+
+    async def go() -> None:
+        def answer(n: FakeNode, k: int, body: bytes) -> Reply:
+            if k == codec.K_CONTROL:
+                return [ctl({"op": "nodes", "nodes": [{"addr": f"tcp://in:{i}"} for i in range(3)]})]
+            return acks_ok(n, k, body)
+
+        ns = await nodes(1, answer)
+        async with client(ns) as c:
+            p = c.producer("s", "w")
+            p.send(1, b"", b"x")
+            await p.flush()
+            await p.sync()
+        assert [b[0] for b in ns[0].of(codec.K_APPEND)] == [2]
 
     run(go)
 
