@@ -6,7 +6,9 @@
 //! while the list of nodes changes, `need` of the stream's nodes by each list
 //! (`Node::joint`, Placement rule `joint_ack`). The acknowledgement names the holders, and a
 //! door tells them to a client in the layout its hello reads (`acks_for`): by id from peer
-//! protocol 12, a bit for each id below 32 before it.
+//! protocol 12, a bit for each id below 32 before it. An owner counts what its nodes took the
+//! same way: `need` of each list their answers name (`owner::decide::of_list`), told by id where
+//! a list has one past 31 (`proto::node_lists`).
 //!
 //! Invariants:
 //! - `JointHeld`: an acknowledged batch is held by `need` of the stream's nodes by each list, so
@@ -196,4 +198,58 @@ pub fn cases() -> Vec<Case> {
             || run(List, Omit, &[], 2, 0),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The holding cases pinned to the states they reach: a step left out breaks no invariant,
+    /// and reaches fewer.
+    #[test]
+    fn the_design_holds_and_each_rule_is_needed() {
+        let reached = [
+            ("holders/MC_holders", 673),
+            ("holders/MC_holders_moved", 801),
+            ("holders/MC_holders_moved_all", 625),
+        ];
+        for c in cases() {
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{}", c.name);
+            if let Some((_, n)) = reached.iter().find(|(name, _)| *name == c.name) {
+                assert_eq!(r.distinct, *n, "{}", c.name);
+            }
+        }
+    }
+
+    /// Each invariant says what it is for: a state that breaks it alone.
+    #[test]
+    fn each_invariant_refuses_its_own_state() {
+        let m = Holders {
+            counted: Ids::List,
+            named: Ids::List,
+            copies: 2,
+            lists: MOVED,
+            need: 1,
+        };
+        let said = |held, ack| {
+            let s = State {
+                held,
+                sent: 0,
+                confirmed: 0,
+                ack,
+            };
+            m.check_inv(&s, true)
+        };
+        let of = |nodes| Ids::List.of(nodes);
+        assert_eq!(said(0b0101, Some((2, of(0b0101)))), Ok(()));
+        assert_eq!(said(0b0011, Some((2, of(0b0011)))), Err("JointHeld"));
+        assert_eq!(said(0b0101, Some((1, of(0b0001)))), Err("CopiesHeld"));
+        assert_eq!(said(0b0101, Some((3, of(0b0101)))), Err("CopiesHeld"));
+        assert_eq!(said(0b0101, Some((2, of(0b0110)))), Err("NamedHolds"));
+        assert_eq!(said(0b0101, Some((2, of(0b0001)))), Err("EveryHolderNamed"));
+        // (34 is 2's bit in a mask of 32, once; past it, none)
+        assert_eq!(Ids::Wrap.of(0b0110), 1 << 2);
+        assert_eq!(Ids::Omit.of(0b0110), 1 << 2);
+    }
 }

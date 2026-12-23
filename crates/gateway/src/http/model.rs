@@ -2018,7 +2018,8 @@ proptest::proptest! {
     /// deletes reached the two of them that acknowledge one, any majority with one node silent
     /// at most says so exactly when a claim took since the last delete, a node that missed the
     /// delete and still holds the log of an owner before it among them; and fewer never do
-    /// (of five nodes, three may all have missed the delete).
+    /// (of five nodes, three may all have missed the delete). Whatever the nodes' ids: past 31
+    /// they were bits of no mask, and such a node was not counted.
     #[test]
     fn a_majority_says_whether_a_stream_has_an_owner(
         n in 1usize..6,
@@ -2026,6 +2027,7 @@ proptest::proptest! {
         steps in proptest::collection::vec((0u8..3, 0usize..6, 0usize..6), 0..8),
         (asked, first) in (0usize..6, 0usize..6),
         moved in proptest::option::of(0usize..6),
+        base in proptest::sample::select(vec![0u32, 29, 32, 1 << 30]),
     ) {
         use super::owned::{CopySaid, owned_by};
         // (each node: its owner's log and its floor; a promise's fence is not asked for)
@@ -2048,16 +2050,17 @@ proptest::proptest! {
                 _ => owned,
             };
         }
+        let ids = |of: std::ops::Range<usize>| of.map(|i| base + i as u32).collect::<Vec<_>>();
         let said: Vec<_> = some(asked, first)
             .map(|i| CopySaid {
-                node: i as u32,
+                node: base + i as u32,
                 log: copies[i].0.clone(),
                 floor: copies[i].1,
                 // (one node may go by a list of nodes the others do not know, a stream that
                 // moves: a majority of that one, too, must have answered)
                 lists: match (listed, moved) {
-                    (true, Some(m)) if m == i => vec![(1 << n) - 1, 0b111 << n | 1 << i],
-                    (true, _) => vec![(1 << n) - 1],
+                    (true, Some(m)) if m == i => vec![ids(0..n), [ids(i..i + 1), ids(n..n + 3)].concat()],
+                    (true, _) => vec![ids(0..n)],
                     _ => vec![],
                 },
             })

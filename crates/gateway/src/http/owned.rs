@@ -1,18 +1,19 @@
 //! Owned streams: claims, an owner's appends, control events and forks.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// The bytes a node's fork copies in one append (`leader0_node::owner`'s): the room a fork
 /// holds at the door while it runs.
 const FORK_BATCH_BYTES: usize = 256 << 10;
 
 /// What a node of a stream says of its copy of it (`ControlResp::Copy`): its owner's log, the
-/// stream's delete floor, and the lists of the stream's nodes it goes by, masks of node ids.
+/// stream's delete floor, and the lists of the stream's nodes it goes by, each its nodes' ids.
 pub(super) struct CopySaid {
     pub node: u32,
     pub log: Vec<(u64, u64)>,
     pub floor: u64,
-    pub lists: Vec<u32>,
+    pub lists: Vec<Vec<u32>>,
 }
 
 /// Whether the stream whose copies `said` this has an owner: enough of its `nodes` answered,
@@ -24,12 +25,10 @@ pub(super) struct CopySaid {
 /// (OwnedWriter rules `owned_log` and `live_log`, OwnedCopies rule `joint`, as a claim reads its
 /// promises: `owned_above`).
 pub(super) fn owned_by(said: &[CopySaid], nodes: usize) -> bool {
-    let id = |c: &CopySaid| 1u32.checked_shl(c.node).unwrap_or(0);
-    let from = said.iter().fold(0, |m, c| m | id(c));
-    let mut lists = said.iter().flat_map(|c| &c.lists);
-    let met = |said: u32, of: u32| said * 2 > of && said + 1 >= of;
-    let enough = met(said.len() as u32, nodes as u32)
-        && lists.all(|&l| met((from & l).count_ones(), l.count_ones()));
+    let from: BTreeSet<u32> = said.iter().map(|c| c.node).collect();
+    let met = |said: usize, of: usize| said * 2 > of && said + 1 >= of;
+    let of = |l: &Vec<u32>| met(l.iter().filter(|n| from.contains(n)).count(), l.len());
+    let enough = met(said.len(), nodes) && said.iter().flat_map(|c| &c.lists).all(of);
     let floor = said.iter().map(|c| c.floor).max().unwrap_or(0);
     enough && (said.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= floor))
 }
