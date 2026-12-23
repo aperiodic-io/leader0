@@ -5288,6 +5288,17 @@ and librdkafka (`bench/kafka`).
 Not modelled: a collision of the 64-bit hash (two lists of one version); a config's list (version 0),
 which is named without its addresses, and which no node takes from another.
 
+## Repair of several peers at once: `ParallelRepair` (`crates/models/src/parallel_repair.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| A pass that follows two peers at once, which hold any of the same batches of two logs and log more meanwhile; either follow fails at any step | `leader0-models` (`ParallelRepair`: one pass in `pr`, two in `nightly`) | `Skipped`: no position is past a batch the node lacks once the follow is over. `Settled`: a pass with no error brought every batch a peer held as it began. `Leaked`: no log is held for a follow that ended. `HeldUp`: a follow whose peer answers is never left with nothing to do. Rules off that fail: `wait`, `after`, `every`, `release`, `patience` | `crates/models/src/parallel_repair.rs` |
+| The same, in the code | cluster tests against scripted and real peers, proptest | A peer that hangs holds up its own follow alone, and no more than 8 are followed at once; a log another follow fetches is waited for, after the page's others; whatever each of three peers holds and whether one is down, a pass brings every batch one that is up holds and asks for a log once for each length of it at most; a log held by a follow that hangs is fetched all the same, and of several waited for the first let go of goes first | `node::follow::model_follow`, `features/mesh.feature` |
+
+Not modelled: two logs whose hashes share a lock (a follow holds one at a time, so none waits in a
+circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
+in which order a follow takes the logs it waited for (the code's tests have these).
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
 
 `spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each

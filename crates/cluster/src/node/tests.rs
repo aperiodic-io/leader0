@@ -8428,6 +8428,10 @@ mod model_replicate_many {
             contiguous: 1,
             high: 1,
         };
+        // (a batch of no bytes is none, not the answer's end)
+        *answer.lock() = (Kind::TimedBatches, Bytes::new(), 5);
+        let empty = node.fetch_missing(&p, vec![frontier(&a)]).await;
+        assert!(empty.is_err(), "{empty:?}");
         let sent = Batch::parse(a.clone()).unwrap().id;
         for (kind, x) in [(Kind::Batches, a.clone()), (Kind::Ack, b.clone())] {
             // (`a`'s bytes whatever is asked: never logged)
