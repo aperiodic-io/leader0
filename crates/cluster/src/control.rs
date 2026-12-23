@@ -811,8 +811,9 @@ pub(crate) mod test_edition {
 
     impl Tenancy for Tenanted {
         type Addon = leader0_node::addon::NoAddon;
-        fn serves(_: &Command) -> bool {
-            true
+        // (an edition knows its own commands, and the cluster what holds them)
+        fn serves(c: &Command) -> bool {
+            !matches!(c, Command::Under { .. })
         }
         fn apply(&mut self, c: &Command, base: usize) -> Result<(), &'static str> {
             let has = |t: &Self, id: &str| t.tenants.contains_key(id);
