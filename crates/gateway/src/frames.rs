@@ -1760,6 +1760,32 @@ mod model_append_many {
         }
     }
 
+    /// Why: a large event takes a node a while to give. The door, whose tenant waits 1.5 s, waits
+    /// two thirds of that for it past another node's "gone".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_door_waits_for_a_node_that_takes_a_while_to_give_an_event() {
+        let (gone, _) = props::fake_node(|id| {
+            let said = serde_json::to_vec(&ControlResp::Event { gone: true }).unwrap();
+            Frame::new(Kind::ControlResp, id, said.into())
+        })
+        .await;
+        let (holds, _) = props::fake_node(|id| {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(600)));
+            Frame::new(Kind::Batches, id, "the event".into())
+        })
+        .await;
+        let log = LogId {
+            stream: "acme/s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let ask = serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap();
+        let (c, _) = open_door(&format!("{gone}\", \"{holds}")).await;
+        let t = Duration::from_secs(10);
+        let got = c.raw(Kind::Control, ask.into(), t).await.unwrap();
+        assert_eq!(got.kind, Kind::Batches, "{:?}", got.body);
+    }
+
     /// Why: a tenant's SDK waits for the door as long as the door waited for a node
     /// (`rpc_timeout`, 1.5 s for both), and gives up on it before the door reached a second one:
     /// with the node the door asks first frozen (it takes a dial and answers nothing), no append
