@@ -574,6 +574,24 @@ pub fn load_node_config(path: &std::path::Path, member_from_hostname: bool) -> R
     Ok(cfg)
 }
 
+/// The clients of several clusters, for what copies from one to another: each is given the time a
+/// large answer takes, and the CA of each is trusted beside the others'.
+pub fn clients_from(paths: &[&std::path::Path]) -> Result<Vec<std::sync::Arc<MeshClient>>> {
+    let (mut all, mut cas) = (vec![], vec![]);
+    for path in paths {
+        let mut c = client_from(path)?;
+        let own = std::sync::Arc::get_mut(&mut c).expect("not shared");
+        own.rpc_timeout = std::time::Duration::from_secs(30);
+        all.push(c);
+        cas.extend(read_json::<ClusterFile>(path)?.ca);
+    }
+    if !cas.is_empty() {
+        let cas: Vec<&std::path::Path> = cas.iter().map(|c| c.as_ref()).collect();
+        crate::transport::trust_all(&cas)?;
+    }
+    Ok(all)
+}
+
 pub fn client_from(path: &std::path::Path) -> Result<std::sync::Arc<MeshClient>> {
     let c: ClusterFile = read_json(path)?;
     if let Some(ca) = &c.ca {
@@ -826,26 +844,11 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             prefix,
             token,
         } => {
-            let client = |path| -> Result<_> {
-                let mut c = client_from(path)?;
-                // (what a node answers may wait for its disk)
-                let c1 = std::sync::Arc::get_mut(&mut c).expect("not shared");
-                c1.rpc_timeout = std::time::Duration::from_secs(30);
-                Ok(c)
+            let [from, to] = &clients_from(&[&from, &cluster])?[..] else {
+                unreachable!("two paths, two clients")
             };
-            let (source, target) = (client(&from)?, client(&cluster)?);
-            // (each file's CA, once both clients have set their own)
-            let mut cas = vec![];
-            for f in [&from, &cluster] {
-                cas.extend(read_json::<ClusterFile>(f)?.ca);
-            }
-            if !cas.is_empty() {
-                let cas: Vec<&std::path::Path> = cas.iter().map(|c| c.as_ref()).collect();
-                crate::transport::trust_all(&cas)?;
-            }
-            let (from, to) = (source, target);
             for p in prefix {
-                let c = crate::import::copy(&from, &to, &p, token).await?;
+                let c = crate::import::copy(from, to, &p, token).await?;
                 println!(
                     "{p}: {} streams, {} batches of {} bytes and {} positions copied",
                     c.streams, c.batches, c.bytes, c.positions

@@ -3886,10 +3886,8 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             // (by no run: `LocalNode::import` goes through none)
             None => {
                 let level = (self.consensus.get()).and_then(|c| c.suspended_unconfirmed(stream));
-                level.map(|l| crate::control::Suspension {
-                    token: 0,
-                    level: Some(l),
-                })
+                let (token, level) = (0, Some(level?));
+                Some(crate::control::Suspension { token, level })
             }
         }
     }

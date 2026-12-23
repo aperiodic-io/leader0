@@ -193,6 +193,7 @@ async fn held_by(c: &MeshClient, node: usize, stream: &str) -> Result<Held> {
             bail!("not what a node holds");
         };
         all.extend((logs.into_iter()).map(|l| ((l.writer.clone(), l.epoch), l)));
+        after = all.last_key_value().map(|(k, _)| k.clone());
         if !more {
             return Ok(Held {
                 node,
@@ -201,7 +202,6 @@ async fn held_by(c: &MeshClient, node: usize, stream: &str) -> Result<Held> {
                 own,
             });
         }
-        after = all.last_key_value().map(|(k, _)| k.clone());
     }
 }
 
@@ -259,9 +259,11 @@ async fn copy_stream(
     let (source, target) = (held(from, stream).await?, held(to, stream).await?);
     let own = || source.iter().filter_map(|h| h.own.as_ref());
     // (the target's retention keeps an owned stream as the source's: from its checkpoint on)
-    let keep = own().filter_map(|c| match &**c {
-        Control::Own { ckpt, .. } => *ckpt,
-        _ => None,
+    let keep = own().filter_map(|c| {
+        let Control::Own { ckpt, .. } = &**c else {
+            return None;
+        };
+        *ckpt
     });
     let keep = keep.min();
     let mut floor = 0;
@@ -686,6 +688,56 @@ mod model_copy {
         }
         let both = MeshClient::new(at, "t".into()).unwrap();
         settled(&both).await.unwrap_err();
+    }
+
+    /// Why: an answer that is another request's (a node of another version, a proxy between) is an
+    /// error of the copy, and never taken for a list that is empty.
+    #[tokio::test]
+    async fn a_node_that_answers_with_something_else_fails_the_copy() {
+        use crate::proto::Frame;
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (mut r, mut w) = s.into_split();
+            let mut buf = BytesMut::new();
+            while let Ok(Some(f)) = crate::rpc::read_frame(&mut r, &mut buf).await {
+                let said = |v: &serde_json::Value| (Kind::ControlResp, v.to_string().into_bytes());
+                let (kind, body) = match f.kind {
+                    Kind::Hello => (
+                        Kind::Ack,
+                        crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                    ),
+                    Kind::Control => {
+                        said(&serde_json::to_value(ControlResp::Deleted { epoch: 7 }).unwrap())
+                    }
+                    _ => said(&serde_json::to_value(Imported::Done).unwrap()),
+                };
+                let mut out = BytesMut::new();
+                Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                w.write_all(&out).await.unwrap();
+            }
+        });
+        let c = MeshClient::new(vec![at.parse().unwrap()], "t".into()).unwrap();
+        let says = [
+            settled(&c).await.map(|_| ()),
+            streams(&c, "a/").await.map(|_| ()),
+            positions(&c, "a/").await.map(|_| ()),
+            held_by(&c, 0, "a/s").await.map(|_| ()),
+            take(&c, 0, None, None, &Bytes::new()).await.map(|_| ()),
+        ];
+        let says = says.map(|r| r.unwrap_err().to_string());
+        let want = [
+            "unexpected",
+            "not a list of",
+            "not a list of",
+            "not what",
+            "unexpected",
+        ];
+        for (said, want) in says.iter().zip(want) {
+            assert!(said.contains(want), "{says:?}");
+        }
     }
 
     /// Why: an owned stream's next owner reads its log from the copies its nodes hold, and one

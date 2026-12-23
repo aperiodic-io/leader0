@@ -203,23 +203,18 @@ impl<A: Addon> LocalNode<A> {
             std::ops::Bound::Unbounded,
         );
         let (mut of, mut bytes, mut more) = (vec![], 0, false);
-        for (key, (_, _, payload)) in g
-            .get(POSITIONS)
-            .into_iter()
-            .flat_map(|m| m.range(past.clone()))
-        {
-            let Some((group, stream)) = std::str::from_utf8(key)
-                .ok()
-                .and_then(|k| k.split_once('\0'))
-            else {
-                continue;
-            };
+        let all = (g.get(POSITIONS).into_iter()).flat_map(|m| m.range(past.clone()));
+        let named = all.filter_map(|(key, (_, _, payload))| {
+            let (group, stream) = std::str::from_utf8(key).ok()?.split_once('\0')?;
+            Some((group, stream, payload))
+        });
+        for (group, stream, payload) in named {
             if stream.starts_with(prefix) {
                 more = of.len() == PAGE || bytes > MAX_FRAME_BYTES / 4;
                 if more {
                     break;
                 }
-                bytes += key.len() + payload.len();
+                bytes += group.len() + stream.len() + payload.len();
                 let (generation, cursor) = decode_position(payload)?;
                 of.push(Position {
                     group: group.into(),
@@ -451,6 +446,38 @@ mod model {
             logs.iter()
                 .all(|l| (l.whole, l.end) == (1, 1) && l.gone.is_empty())
         );
+    }
+
+    /// Why: a request that is not a copy's, a batch that is another under its identity, and a range
+    /// of a log below the stream's delete are none of a copy's to take: the first two are said,
+    /// and the last, whose log the delete took with it, brings nothing back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_copy_cannot_be_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let own = Import::Own {
+            token: None,
+            own: Box::new(Control::Repair),
+        };
+        let e = ask(&node, own, &[]).await.unwrap_err().to_string();
+        assert!(e.contains("hands over"), "{e}");
+        let l = log("a/s", "w");
+        append(&node, &l, &[0]).await;
+        let other = Batch::encode(&l, 0, &[(0, b"another")]).unwrap();
+        let e = ask(&node, TAKE, &[other]).await.unwrap_err().to_string();
+        assert!(e.contains("a copied batch is refused"), "{e}");
+        let settle = Import::Settle {
+            token: None,
+            stream: "a/s".into(),
+            with: Settle {
+                floor: 2,
+                gone: vec![("w".into(), 1, 0, 4)],
+            },
+        };
+        ask(&node, settle, &[]).await.unwrap();
+        assert_eq!(node.store.floor("a/s"), 2);
+        let logs = held(&node, "a/s").await;
+        assert!(logs.iter().all(|l| l.end == 1), "{logs:?}");
     }
 
     /// Why (the Import model, `gap_stays`): retention goes by when a batch arrived, so what it
