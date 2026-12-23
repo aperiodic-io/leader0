@@ -980,7 +980,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     .append(&[(demo_time(i, count), payload.as_bytes())])
                     .await?;
                 println!(
-                    "seq {} -> node {} copies {} nodes {:#b}",
+                    "seq {} -> node {} copies {} nodes {:?}",
                     w.next_seq - 1,
                     r.node,
                     r.ack.copies,

@@ -1379,7 +1379,7 @@ mod props {
                         let ack = Ack {
                             status: AckStatus::Ok,
                             copies: 1,
-                            nodes: 2,
+                            nodes: vec![1],
                             crc: 0,
                         };
                         let mut out = bytes::BytesMut::new();
@@ -1554,7 +1554,7 @@ mod props {
                             let ack = Ack {
                                 status,
                                 copies: 1,
-                                nodes: 1,
+                                nodes: vec![0],
                                 crc: 0,
                             };
                             let mut out = bytes::BytesMut::new();
@@ -2156,7 +2156,7 @@ mod model_append_many {
                                         _ => AckStatus::Ok,
                                     },
                                     copies: 1,
-                                    nodes: 1,
+                                    nodes: vec![0],
                                     crc: ack_crc(batch_ident(&decode_append(p.clone()).unwrap().1)),
                                 })
                                 .collect();
