@@ -10,8 +10,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   one of 40.
   `leader0-node init --nodes N` writes the configs, and a node refuses more by name. Upgrade every
   node to this release before you give the cluster a list of more than 32 nodes or with an id past
-  31: a node of the release before refuses it. A rollback needs a list within the old limits first.
-  A stream asks for at most 64 copies, one a failure domain.
+  31: a node of the release before refuses it. To roll back, first give the cluster a
+  list within the old limits and wait until every node has settled under it: until then a node
+  that still keeps a list with an id past 31 writes its record of the list in format 6, which the
+  release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
+  list of more domains than that whose rules ask for more copies is refused.
 
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a

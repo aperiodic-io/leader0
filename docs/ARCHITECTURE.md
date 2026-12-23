@@ -1434,7 +1434,8 @@ the nodes the list adds, and off the nodes it leaves out.
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. Of two lists given one version, every node
-  ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, `Db::placement`;
+  ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, or 6 while it or an earlier list the node has not
+  settled from names an id past 31, `Db::placement`;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of

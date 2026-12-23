@@ -131,12 +131,27 @@ struct Listed {
     rules: Rules,
 }
 
+/// The format a record of the list `nodes`, and what the node keeps beside it, is written in.
+fn placement_format(nodes: &[Member], since: &[Listed], forgot: &Forgot) -> u8 {
+    let lists = since.iter().chain(&forgot.lists).map(|l| &l.nodes);
+    let named = lists.flatten().chain(nodes).map(|n| n.id);
+    match forgot.is_empty() {
+        _ if named.chain(forgot.nodes.iter().copied()).any(|id| id > 31) => PLACEMENT_FORMAT,
+        true => PLACEMENT_UNFORGOT,
+        false => PLACEMENT_FORGOT,
+    }
+}
+
 /// 3: the lists since the node last settled (`since`). 4: each of them says its version
 /// (`Listed::version`); one of format 3 (the N-1 release's) reads as its config's. 5: the
 /// nodes the node settled without (`forgot`), written only while there are some, so that the
 /// release before reads every other record, and refuses by name one whose nodes it would claim
-/// streams without. 2 (no `since`) is refused by name.
-const PLACEMENT_FORMAT: u8 = 5;
+/// streams without. 6: a list of it, the node's or an earlier one, names an id past 31, which
+/// the release before cannot tell an owner (it shifted a mask by the id, and named another
+/// node); written only while one does, so it goes as the node settles under a list without
+/// one. 2 (no `since`) is refused by name.
+const PLACEMENT_FORMAT: u8 = 6;
+const PLACEMENT_FORGOT: u8 = 5;
 const PLACEMENT_UNFORGOT: u8 = 4;
 const PLACEMENT_OLDEST: u8 = 3;
 
@@ -453,7 +468,7 @@ pub fn short_export<A: Addon>(local: &LocalNode<A>) -> Result<Option<String>> {
     if !members_of(local)?.0.all_hold {
         return Ok(Some(
             "the list of nodes does not give this node every stream: give the nodes one with as \
-             many copies as nodes, and let it settle"
+             many copies as nodes (at most 64), and let it settle"
                 .into(),
         ));
     }
@@ -510,9 +525,11 @@ impl Members {
         );
         let none = rules.target_copies == 0 || rules.copies.values().any(|&c| c == 0);
         anyhow::ensure!(!none, "a stream on no node: 0 copies");
+        // (as many domains as the list has, at most: copies past them ask for them all)
         let most = rules.copies.values().chain([&rules.target_copies]).max();
+        let domains: BTreeSet<&str> = nodes.iter().map(|n| n.domain.as_str()).collect();
         anyhow::ensure!(
-            most.is_none_or(|&c| c as usize <= MAX_DOMAINS),
+            domains.len() <= MAX_DOMAINS || most.is_none_or(|&c| c as usize <= MAX_DOMAINS),
             "a stream on more than {MAX_DOMAINS} failure domains: ask for fewer copies"
         );
         // (a class is owned, or not named: a `false` under an owned class would let its
@@ -2681,10 +2698,7 @@ impl<T: Tenancy> NodeOf<T> {
         forgot: &Forgot,
     ) -> Result<()> {
         let f = PlacementFile {
-            format: match forgot.is_empty() {
-                true => PLACEMENT_UNFORGOT,
-                false => PLACEMENT_FORMAT,
-            },
+            format: placement_format(&m.nodes, since, forgot),
             version: m.version,
             nodes: m.nodes.clone(),
             rules: m.rules.clone(),

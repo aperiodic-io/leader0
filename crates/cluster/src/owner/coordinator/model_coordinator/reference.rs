@@ -40,7 +40,7 @@ pub struct Owner<T: Tenancy = Edition> {
     held: Vec<(usize, u64)>,
     need: usize,
     /// The lists the nodes that answered this request named (`ControlResp::Copy`'s `lists`,
-    /// masks of node ids): the request is taken by a majority of each (`enough`).
+    /// node ids): the request is taken by a majority of each (`enough`).
     heard: std::sync::Mutex<Vec<Vec<u32>>>,
     /// An append's outcome is unknown: the owner takes no other until it takes over again.
     poisoned: bool,

@@ -1948,7 +1948,7 @@ mod props_since {
             v["format"] = 2.into();
             v.as_object_mut().unwrap().remove("since");
             let why = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err().map(|e| format!("{e:#}")).unwrap_or_default();
-            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 5") && why.contains("a release before"), "{}", why);
+            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 6") && why.contains("a release before"), "{}", why);
             v["format"] = (PLACEMENT_FORMAT + 1).into();
             prop_assert!(decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).is_err());
         }
@@ -2015,6 +2015,31 @@ mod props_since {
             prop_assert_eq!(v.get("forgot").is_some(), !forgot.is_empty());
             let (_, _, _, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
             prop_assert_eq!(got, forgot);
+        }
+
+        /// Why: the release before tells an owner the lists a node goes by as masks of 32 bits,
+        /// an id past 31 as another node's bit: rolled back while an earlier list names one, it
+        /// would have an owner count a majority of nodes that never held the stream. It refuses
+        /// a record of format 6, which is any that names such an id; any other is written as
+        /// before, for it to read, one settled under a list without such an id among them.
+        #[test]
+        fn a_record_that_names_an_id_past_31_is_one_the_release_before_refuses(
+            lists in prop::collection::vec(prop::collection::btree_set(prop_oneof![0u32..32, 0u32..34], 1..4), 1..4),
+            silent in prop::option::of(prop_oneof![0u32..32, 0u32..34]),
+        ) {
+            let rules = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into()).rules();
+            let listed: Vec<Listed> = (lists.iter())
+                .map(|l| Listed { version: 1, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
+                .collect();
+            let mut forgot = Forgot::default();
+            forgot.add(&silent.into_iter().collect::<Vec<_>>(), &listed[1..]);
+            let past = lists.iter().flatten().chain(&silent).any(|&id| id > 31);
+            let want = match (past, silent) {
+                (true, _) => 6,
+                (_, Some(_)) => 5,
+                _ => 4,
+            };
+            prop_assert_eq!(placement_format(&listed[0].nodes, &listed[1..], &forgot), want);
         }
 
         /// Why: a node asks an earlier list for a stream's nodes (`pull_copies`), and decides by
@@ -7949,6 +7974,8 @@ mod props_limits {
         /// Why: a node took no list past 32 nodes, nor any id past 31, which a cluster that
         /// replaces its nodes comes to with a few. It takes up to `MAX_NODES` of any ids a
         /// replicate can name (`HANDOFF` is its other bit), and refuses each limit by name.
+        /// Copies past the domains there are ask for them all, as they did: a small cluster
+        /// that asks for 255, in its config or its saved list, starts on this release too.
         #[test]
         fn a_list_is_held_to_its_nodes_ids_and_copies(
             n in prop_oneof![1usize..200, Just(MAX_NODES), Just(MAX_NODES + 1)],
@@ -7956,7 +7983,7 @@ mod props_limits {
             copies in prop_oneof![1u8..=255, Just(64), Just(65)],
         ) {
             let got = said(n, first, apart, copies);
-            if n <= MAX_NODES && copies as usize <= MAX_DOMAINS {
+            if n <= MAX_NODES && n.min(copies as usize) <= MAX_DOMAINS {
                 prop_assert_eq!(got.unwrap().peers.len(), n - 1);
             } else {
                 let e = got.err().unwrap().to_string();
