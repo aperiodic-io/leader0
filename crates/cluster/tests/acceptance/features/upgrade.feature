@@ -173,3 +173,14 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     And a consumer of stream "session-1" reading while the cluster settles is caught up only once it delivered every acknowledged batch
     And a cursor reads every batch of stream "session-1" from every node
     And every node's metrics say it goes by list 1 and hands off no stream
+
+  # Peer protocol 12: an ack names the nodes that hold a batch by id, not as a 32-bit mask. A
+  # node answers a client, and a peer, in the layout its hello reads, so either may be upgraded
+  # first; each append here crosses to nodes of both releases and back.
+  @cluster
+  Scenario: Clients and nodes of either release read each other's acknowledgements
+    Given nodes of the previous release
+    And a 3-node cluster with 1 MiB segments
+    When node 1 is restarted on this release
+    Then a client of the previous release appending with 3 copies is told nodes 0, 1 and 2 hold each batch, by every node
+    And a client of this release appending with 3 copies is told nodes 0, 1 and 2 hold each batch, by every node

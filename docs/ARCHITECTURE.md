@@ -33,7 +33,7 @@ on arrival play no part in read order.
 | Batch | Immutable, covers sequences `first_seq .. first_seq+count`, crc32c over the whole batch (`crates/wire/src/proto.rs`) |
 | Identity | `(stream, writer, epoch, first_seq)`. A retry with identical bytes is idempotent. Any other overlap is a **conflict**, even if only the timestamp differs. |
 | Event time | `u64` µs per event, used **only** for read order: `(event_time, writer, epoch, seq)`. Every node with the same content returns the same order. |
-| Durability receipt | `Ack { status, copies, nodes bitmask, crc }`. `copies` counts distinct failure-domain labels holding an fsynced copy. |
+| Durability receipt | `Ack { status, copies, nodes, crc }`. `copies` counts distinct failure-domain labels holding an fsynced copy; `nodes` are the ids of the nodes that hold it. |
 
 ## Components (all implemented, tested)
 
@@ -1760,7 +1760,8 @@ Not built, in the order they are worth building:
 4. **Reader positions on the stream's nodes**. Today every commit ends up on every node.
 5. **Weights and per-prefix pins**: new placement schemes, which is what the list's scheme
    number is for.
-6. **More than 32 nodes** (the ack's node bitmask).
+6. **More than 32 nodes**. An ack names its nodes by id (peer protocol 12); a node still keeps
+   its own sets of nodes as 32-bit masks, and refuses a list of more.
    A plan for it, proposed: scaling the mesh past 32 nodes.
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
 
@@ -1865,7 +1866,8 @@ a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
 `scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
 turn under a writer, with every acknowledged batch served by a node that is up while one is
 down and by every node after repair, then one rolled back; and a node that wrote with write
-caching, whose rollback the previous release refuses (MANIFEST 3). Not tested: an upgrade that
+caching, whose rollback the previous release refuses (MANIFEST 3); and clients of both releases
+reading each other's acks (peer protocol 12). Not tested: an upgrade that
 skips a release, the
 control plane and the gateway across versions, and
 a rollback with streams out of RAM at scale.

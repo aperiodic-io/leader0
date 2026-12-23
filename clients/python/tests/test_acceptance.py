@@ -599,6 +599,35 @@ def test_c16_outcome_unknown_at_a_stalled_node_an_owners_append(cluster: Cluster
     run(go)
 
 
+def test_a_claim_waits_out_peers_that_stall_for_a_moment(cluster: Cluster) -> None:
+    """The cluster's own bound, which every claim above relies on: a claim waits
+    ``rpc_timeout_ms`` for its peers' promises, and a busy runner stalls a node for hundreds of
+    ms (claims took up to 0.46 s on a loaded one). Peers stopped for 0.35 s: a new stream's
+    claim (every node) with one of them stopped, then a later one (a majority) with both."""
+    three(cluster)
+
+    async def go() -> None:
+        async with cluster.client() as cl:
+            node = cl.preferred("py.stall")
+
+            async def claim_past_a_stall(*after: int) -> None:
+                peers = [(node + k) % 3 for k in after]
+                for p in peers:
+                    cluster.freeze(p)
+                claim = asyncio.create_task(cl.own("py.stall"))
+                try:
+                    await asyncio.sleep(0.35)
+                finally:
+                    for p in peers:
+                        cluster.thaw(p)
+                await (await claim).append([OwnedEvent(1, b"e")])
+
+            await claim_past_a_stall(1)
+            await claim_past_a_stall(1, 2)
+
+    run(go)
+
+
 def test_c17_an_owner_whose_node_was_killed(cluster: Cluster) -> None:
     """R8: the owner's node killed; its append goes to the next node, which holds no owner of the
     claim: Reclaim (or Refused, fenced), storing nothing; the owner is not stopped by it; owned
