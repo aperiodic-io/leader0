@@ -26,7 +26,7 @@ enum {
 };
 
 /* the peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go) */
-#define PEER_PROTOCOL 11u
+#define PEER_PROTOCOL 12u
 #define OLDEST_PEER_PROTOCOL 9u
 #define MAX_FRAME_BYTES (16u << 20)
 #define MAX_BATCH_BYTES (8u << 20)
@@ -119,7 +119,14 @@ void cursor_clear(l0_cursor *c);
  * `skip` past each batch; *batches their number. */
 l0_status batches_take(const uint8_t *body, size_t n, bool timed, l0_cursor *skip, l0_events *out,
                        size_t *batches);
-/* Splits an AppendMany's answer into its n acks of 10 bytes. */
+/* set in the first byte of an ack that names its nodes by id (peer protocol 12); the rest of that
+ * byte is its status */
+#define ACK_BY_ID 0x80u
+/* The length of the ack b begins with, 0 if it begins with none (leader0's `ack_len`): u8 status |
+ * u8 copies, then from a node before peer protocol 12 a bit for each node below 32 and the batch's
+ * CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node ids, in ascending order. */
+size_t ack_len(const uint8_t *b, size_t n);
+/* Whether an AppendMany's answer is n acks, one after another, and no more. */
 bool acks_split(const uint8_t *body, size_t len, size_t n);
 
 /* a JSON object's parts as serde writes them: {"op":name, ,"k":"v" ,"k":n */
@@ -146,11 +153,10 @@ l0_status latest_merge(const jdoc *docs, size_t n, l0_entries *out);
 uint64_t epoch_now(void);
 /* A producer's epoch after a refusal: past its own (old) and past newest, the newest epoch of its
  * writer a node fences below (0: none known), and at least the clock (now); UINT64_MAX at most
- * (the CursorBound model, crates/models/src/cursor.rs, NewestPlusOne). */
+ * (the CursorBound model, crates/models/src/cursor.rs, NewestPlusOne). An owner's claim after a
+ * refusal is one of no old, past the fence named (the OwnedClockAhead model, crates/models/src/
+ * owned.rs, past_fence). */
 uint64_t next_epoch(uint64_t now, uint64_t old, uint64_t newest);
-/* An owner's claim after a refusal (fenced) naming `fence`: past it and at least the clock; saturates
- * at UINT64_MAX (the OwnedClockAhead model, crates/models/src/owned.rs, past_fence). */
-uint64_t next_claim(uint64_t now, uint64_t fence);
 
 /* sets a client's message */
 void seterr(l0_client *c, const char *fmt, ...)

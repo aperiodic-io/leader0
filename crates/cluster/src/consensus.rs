@@ -1046,39 +1046,18 @@ fn differs(answers: &[(u64, Probed)], beyond: &BTreeSet<u64>, first: &BTreeSet<u
         .any(|(_, a)| pristine(a) && !a.3.iter().eq(first.iter()))
 }
 
-/// Whom `settle` waits for, and since when, each node on its own: its log names those waited for
-/// `patience` or longer (nodes started one after another are not worth a line each), once, and
-/// again when there is one it has not named since it last waited for none so long.
-struct Waits {
-    patience: Duration,
-    since: BTreeMap<u64, tokio::time::Instant>,
-    said: BTreeSet<u64>,
-}
-
-impl Waits {
-    fn new(patience: Duration) -> Waits {
-        Waits {
-            patience,
-            since: BTreeMap::new(),
-            said: BTreeSet::new(),
-        }
+/// Whether `settle` says now whom it waits for, if it `waits`: once it has for `patience`, from
+/// `at` on, and each minute after.
+fn due(waits: bool, patience: Duration, at: &mut tokio::time::Instant) -> bool {
+    let now = crate::clock::tokio_now();
+    if !waits {
+        *at = now + patience;
     }
-
-    /// The nodes to name now, if any: those of `now` are waited for at `at`.
-    fn say(&mut self, now: BTreeSet<u64>, at: tokio::time::Instant) -> Option<BTreeSet<u64>> {
-        self.since.retain(|v, _| now.contains(v));
-        for v in now {
-            self.since.entry(v).or_insert(at);
-        }
-        let due = self.since.iter().filter(|(_, s)| at - **s >= self.patience);
-        let due: BTreeSet<u64> = due.map(|(v, _)| *v).collect();
-        if due.is_empty() {
-            self.said.clear();
-        }
-        let more = !due.is_subset(&self.said);
-        self.said.extend(&due);
-        more.then_some(due)
+    let due = now >= *at;
+    if due {
+        *at = now + Duration::from_secs(60);
     }
+    due
 }
 
 /// Whether a node behind `gate` takes a vote asked for (`ask`) or a leader's entries, of
@@ -1316,7 +1295,8 @@ impl<T: Tenancy> ConsensusOf<T> {
             .collect();
         // (None: a first start; else the floor it rejoins at)
         let mut said = false;
-        let mut waits = Waits::new(PATIENCE);
+        // (nodes started one after another are not worth a line each)
+        let mut say = crate::clock::tokio_now() + PATIENCE;
         // (a peer said there is a log, whether or not it answers now)
         let mut logged = false;
         let rejoin = loop {
@@ -1363,7 +1343,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             }
             logged |= answers.iter().any(|(_, a)| heard(a));
             let now = silent(others.iter().chain(&beyond), &answers, logged);
-            if let Some(now) = waits.say(now, crate::clock::tokio_now()) {
+            if due(!now.is_empty(), PATIENCE, &mut say) {
                 tracing::warn!(
                     "the control plane's directory is empty: whether the cluster has a log, and \
                      what this node may have promised in it, waits for nodes {now:?} (down, not \
@@ -1380,7 +1360,8 @@ impl<T: Tenancy> ConsensusOf<T> {
                 "the control plane's directory is empty and the cluster has a log: rejoining as a learner"
             );
             // (longer than an election takes, `Config::election_ms`: 10 s by default)
-            let mut leaderless = Waits::new(5 * self.lease);
+            let patience = 5 * self.lease;
+            let mut say = crate::clock::tokio_now() + patience;
             loop {
                 // (asked of every node: it took no leader's entries yet, and may know of none)
                 let last = {
@@ -1398,11 +1379,7 @@ impl<T: Tenancy> ConsensusOf<T> {
                 self.clears.fetch_add(1, Ordering::Relaxed);
                 self.unclear
                     .fetch_add(leader.is_none() as u64, Ordering::Relaxed);
-                let now = match leader {
-                    None => all,
-                    Some(_) => BTreeSet::new(),
-                };
-                if let Some(all) = leaderless.say(now, crate::clock::tokio_now()) {
+                if due(leader.is_none(), patience, &mut say) {
                     let term = floor.leader_id().term;
                     tracing::warn!(
                         "rejoining the control plane waits for a leader: none of nodes {all:?} \
@@ -5184,7 +5161,8 @@ mod model {
     /// Why (review): of two voters, a wiped one waits for every node it knows of, a node of the
     /// operator's list that is gone among them, and the operator's way out is a list without it:
     /// the list is read each time the node asks. A node that is stopping has no list to read,
-    /// which is not a list that names no one: settled on that, it had a floor on one answer.
+    /// which is not a list that names no one: settled on that, it had a floor on one answer. Its
+    /// log names the node it waits for each minute, and not one that answers at once.
     #[test]
     fn a_wiped_voter_of_two_waits_for_a_node_until_the_list_leaves_it_out() {
         paused(async {
@@ -5194,7 +5172,20 @@ mod model {
             let l = [1, 2].into_iter().find(leads).expect("a leader");
             let w = 3 - l;
             *c.listed.lock() = Some(vec![1, 2, 4]);
+            let said = Said::default();
+            let _sub = said.listen();
+            let lines = || said.count("waits for nodes {4}");
             c.wipe(w).await;
+            tokio::time::sleep(PATIENCE / 2).await;
+            assert_eq!(
+                said.count("waits for nodes"),
+                0,
+                "nodes that start together"
+            );
+            tokio::time::sleep(PATIENCE).await;
+            assert_eq!(lines(), 1);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!((lines(), said.count("waits for nodes")), (2, 2));
             for listed in [Some(vec![1, 2, 4]), None] {
                 *c.listed.lock() = listed.clone();
                 tokio::time::sleep(Duration::from_secs(20)).await;
@@ -5211,6 +5202,22 @@ mod model {
     #[derive(Clone, Default)]
     struct Said(Arc<Mutex<Vec<u8>>>);
 
+    impl Said {
+        /// Holds what this thread's nodes log until the guard is dropped.
+        fn listen(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            let sub = tracing_subscriber::fmt().with_writer(move || writer.clone());
+            tracing::subscriber::set_default(sub.finish())
+        }
+
+        /// How many times `text` was logged.
+        fn count(&self, text: &str) -> usize {
+            String::from_utf8_lossy(&self.0.lock())
+                .matches(text)
+                .count()
+        }
+    }
+
     impl std::io::Write for Said {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
             self.0.lock().extend_from_slice(b);
@@ -5223,8 +5230,8 @@ mod model {
 
     /// Why (review): the leader of two voters, wiped, has the other's word for its floor and
     /// waits for a leader that the other cannot become without its vote: a limit told in the
-    /// spec, not a floor passed over. Its log says so once, and not while an election may still
-    /// end the wait (review: it said so within one).
+    /// spec, not a floor passed over. Its log says so each minute, and not while an election may
+    /// still end the wait (review: it said so within one).
     #[test]
     fn a_wiped_leader_of_two_waits_for_a_leader_and_votes_for_none() {
         paused(async {
@@ -5233,26 +5240,39 @@ mod model {
             let leads = |id: &u64| c.node(*id).is_some_and(|n| n.led_term().is_some());
             let l = [1, 2].into_iter().find(leads).expect("a leader");
             let said = Said::default();
-            let writer = said.clone();
-            let sub = tracing_subscriber::fmt().with_writer(move || writer.clone());
-            let _sub = tracing::subscriber::set_default(sub.finish());
-            let lines = || {
-                said.0
-                    .lock()
-                    .windows(18)
-                    .filter(|w| w == b"waits for a leader")
-                    .count()
-            };
+            let _sub = said.listen();
+            let lines = || said.count("waits for a leader");
             c.wipe(l).await;
             tokio::time::sleep(Duration::from_secs(8)).await;
             assert_eq!(lines(), 0, "within an election");
             tokio::time::sleep(Duration::from_secs(52)).await;
             assert_eq!(lines(), 1);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(lines(), 2, "still waiting, a minute on");
             let n = c.node(l).unwrap();
             let gate = *n.gate.lock();
             assert!(matches!(gate, Gate::Floor { leader: None, .. }), "{gate:?}");
             assert!(n.unclear.load(Ordering::Relaxed) > 0);
             assert!([1, 2].iter().all(|id| !leads(id)), "a leader of one vote");
+        });
+    }
+
+    /// Why (review): a leader lost after one was found is an election's wait again, which the log
+    /// says nothing of until it has lasted: the time is counted from when the node last waited
+    /// for none.
+    #[test]
+    fn a_wait_that_ended_is_not_said_until_the_next_has_lasted() {
+        paused(async {
+            let mut at = crate::clock::tokio_now() + PATIENCE;
+            tokio::time::sleep(2 * PATIENCE).await;
+            assert!(!due(false, PATIENCE, &mut at), "it waits for none");
+            assert!(!due(true, PATIENCE, &mut at), "it waits since now");
+            tokio::time::sleep(PATIENCE).await;
+            assert!(due(true, PATIENCE, &mut at));
+            tokio::time::sleep(Duration::from_secs(59)).await;
+            assert!(!due(true, PATIENCE, &mut at), "said already");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(due(true, PATIENCE, &mut at));
         });
     }
 
@@ -5322,36 +5342,6 @@ mod model {
                 "gated: {vote} {last:?}"
             );
         }
-    }
-
-    /// Why (review): a line for each node of a cluster that starts says nothing, and one said
-    /// each pass buries the log: a node is named once it was waited for `PATIENCE`, whoever else
-    /// comes and goes, and again only after a time when none was.
-    #[test]
-    fn whom_a_node_waits_for_is_said_once_it_lasts_and_again_when_it_changes() {
-        paused(async {
-            let (t, mut w) = (crate::clock::tokio_now(), Waits::new(PATIENCE));
-            let step = Duration::from_millis(1);
-            assert_eq!(w.say(set([2, 3]), t), None);
-            assert_eq!(w.say(set([2, 3]), t + PATIENCE - step), None);
-            // (each node its own time: 2, which answers now and then, holds back no word of 3)
-            assert_eq!(w.say(set([3]), t + PATIENCE - step), None);
-            assert_eq!(w.say(set([2, 3]), t + PATIENCE), Some(set([3])));
-            assert_eq!(w.say(set([3]), t + PATIENCE + step), None);
-            assert_eq!(w.say(set([2, 3]), t + 2 * PATIENCE), None, "said already");
-            assert_eq!(w.say(set([2, 3]), t + 3 * PATIENCE), Some(set([2, 3])));
-            assert_eq!(w.say(set([3]), t + 9 * PATIENCE), None, "one fewer");
-            assert_eq!(w.say(set([2, 3]), t + 9 * PATIENCE), None);
-            assert_eq!(
-                w.say(set([2, 3]), t + 10 * PATIENCE),
-                None,
-                "2 comes and goes"
-            );
-            assert_eq!(w.say(set([]), t + 10 * PATIENCE), None);
-            assert_eq!(w.say(set([]), t + 12 * PATIENCE), None, "no one");
-            assert_eq!(w.say(set([2]), t + 12 * PATIENCE), None);
-            assert_eq!(w.say(set([2]), t + 13 * PATIENCE), Some(set([2])));
-        });
     }
 
     /// Why (second review): `--replace 3 --with 4` with 3 a learner (a typo for a voter)
