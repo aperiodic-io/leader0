@@ -790,13 +790,15 @@ file edited and no node restarted.
   `append_bytes_per_s` across the cluster (Fair shares).
 - **A batch sent again is metered once.** A node that held the batch answers `Duplicate` (as
   durable as `Ok`), and the frames door meters `Ok` alone: once an append, if any node it was
-  sent to says so, after the tenant was answered too. A
-  batch first stored by an attempt that ended `Unknown` (too few copies in time, or its answer to
-  the gateway lost), sent twice at once by its tenant, or that a repair pass brought to a peer before its
-  own replicate did, may be answered `Duplicate` every time, and is then never metered: the
-  tenant's favour. One acknowledged on fewer copies than a majority of the stream's nodes and sent
-  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again at the HTTP door with its `Idempotency-Key` is still
-  metered each time.
+  sent to says so, after the tenant was answered too. A batch may be answered `Duplicate` every
+  time, and is then never metered, the tenant's favour, if it was first stored by an attempt that
+  ended `Unknown` (too few copies in time, or its answer to the gateway lost), if two nodes were
+  sent it at once (by its tenant, or by the gateway when the first was slow) and each held it when
+  the other's copy came, if a repair pass brought it to a peer before its own replicate did, or if
+  the gateway stopped before a slower node's `Ok`. A node of a release before this one says `Ok`
+  each time: until every node is upgraded, a batch sent again is metered again. One acknowledged on fewer copies than a majority of the stream's nodes and sent
+  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again
+  at the HTTP door with its `Idempotency-Key` is still metered each time.
 - **A tenant's quota** is its class's `stored_bytes` (`leader0-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node

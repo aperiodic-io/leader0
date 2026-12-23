@@ -211,8 +211,10 @@ pub async fn loses_answer(w: &mut Mesh, tenant: String, size: usize, stream: Str
     let append = encode_append(w.n.min(2) as u8, &batch);
     Frame::new(Kind::Append, 2, append).encode_into(&mut out);
     c.write_all(&out).await.unwrap();
-    // (stored on every node: whichever takes the batch again held it)
-    tenant_reads(w, tenant, 1, stream).await;
+    // (asked of each node, past the gateway: whichever takes the batch again held it)
+    for i in 0..w.n {
+        comes_to_hold(w, stream.clone(), 1, i).await;
+    }
 }
 
 #[when(

@@ -20,8 +20,8 @@ pub enum Use {
     /// tenant's SDK sends again through the frames door is counted once: the node that held it
     /// says `Duplicate`, and only `Ok` is counted.
     /// Limitation: one that something else stored first (an attempt whose answer the gateway
-    /// did not get, or got as `Unknown`; a repair pass), and every answer calls held, is not
-    /// counted; one acknowledged on less than a majority, and sent again to a node without a
+    /// did not get, or got as `Unknown`; the same batch at another node at the same moment; a
+    /// repair pass), and every answer calls held, is not counted; one acknowledged on less than a majority, and sent again to a node without a
     /// copy, is counted again (docs/ARCHITECTURE.md). Remember the batches counted, at each
     /// gateway, if that adds up.
     /// An event sent again at the HTTP door with its `Idempotency-Key` is counted each time.
