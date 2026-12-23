@@ -232,5 +232,98 @@ mod model {
         let read = serde_json::json!({"op": "latest", "stream": "a"});
         assert_eq!(of(read), Some(("a".into(), Level::Reads)));
         assert_eq!(of(serde_json::json!({"op": "status"})), None);
+        // (one that reads, whoever may write may ask it; and one that writes, whoever may read)
+        let mut log = id("a")["log"].clone();
+        log["writer"] = crate::proto::OWNER.into();
+        let fetch = serde_json::json!({"op": "fetch_log", "log": log, "from_seq": 0,
+            "max_bytes": 1});
+        assert_eq!(of(fetch), Some(("a".into(), Level::Reads)));
+        let commit = serde_json::json!({"op": "commit", "stream": "a", "group": "g",
+            "cursor": []});
+        assert_eq!(of(commit), Some(("a".into(), Level::Writes)));
+    }
+
+    /// Whether `f` was let in (whatever it was answered then), or told to ask again later.
+    async fn admitted(node: &Arc<LocalNode>, f: Frame, ident: Ident) -> bool {
+        match node.handle(f, ident).await {
+            Ok(f) if f.kind == Kind::Ack => {
+                parse_frame_ack(&f).unwrap().status != AckStatus::Unknown
+            }
+            Ok(_) => true,
+            Err(e) => !format!("{e:#}").contains("is suspended: ask again later"),
+        }
+    }
+
+    /// Why: what a node lets in under a suspension is lost to whoever copies the prefix; and what
+    /// it refuses besides stops the cluster itself: the audit records its nodes write, and one
+    /// node's own requests to another, its repair's, though not a client's that a peer passes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_suspension_is_the_clients_and_waits_for_those_before_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = crate::test_util::single(0, "a", d.path().into(), "t".into());
+        (c.control, c.audit) = (true, true);
+        let node = LocalNode::open_with(c, Arc::default(), true).await.unwrap();
+        let x = fake_ext::Fake::default().attach(&node);
+        *x.stores_on.lock() = Some(Arc::downgrade(&node));
+        let append = |stream: &str| {
+            let (stream, writer) = (stream.to_string(), "w".to_string());
+            let b = Batch::encode(
+                &LogId {
+                    stream,
+                    writer,
+                    epoch: 1,
+                },
+                0,
+                &[(1, &b"x"[..])],
+            );
+            Frame::new(Kind::Append, 1, crate::proto::encode_append(1, &b.unwrap()))
+        };
+        let control = |c: serde_json::Value| {
+            Frame::new(Kind::Control, 1, serde_json::to_vec(&c).unwrap().into())
+        };
+        let own = |r: OwnerReq| Frame::new(Kind::Owner, 1, encode_owner(&r, &[]));
+
+        // (one under way as the prefix is suspended: an append waits at its gate once let in)
+        let held = node.hold_plain_writes().await;
+        assert_eq!(node.admissions_now(), 0);
+        let (n, f) = (node.clone(), append("a/s"));
+        let before = tokio::spawn(async move { admitted(&n, f, Ident::Client).await });
+        while node.admissions_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(node.admissions_now(), 1);
+        *x.suspended.lock() = Some(Level::Writes);
+        let now = Suspension {
+            token: 1,
+            level: Some(Level::Writes),
+        };
+        assert!(!node.drained("a/", now, Duration::from_millis(50)).await);
+        drop(held);
+        assert!(before.await.unwrap());
+        assert!(node.drained("a/", now, Duration::from_secs(10)).await);
+
+        let read = control(serde_json::json!({"op": "latest", "stream": "a/s"}));
+        let own_read = own(OwnerReq::Control {
+            stream: "a/o".into(),
+            epoch: 0,
+        });
+        let floor = control(serde_json::json!({"op": "floor", "stream": "a/s"}));
+        let delete = control(serde_json::json!({"op": "delete", "stream": "a/s"}));
+        let peer = || Ident::Peer(1, 0);
+        assert!(!admitted(&node, append("a/s"), Ident::Client).await);
+        assert!(admitted(&node, append("b/s"), Ident::Client).await);
+        assert!(admitted(&node, append("a/_audit"), Ident::Client).await);
+        assert!(
+            !admitted(&node, delete.clone(), peer()).await,
+            "a client's, passed on"
+        );
+        assert!(admitted(&node, read.clone(), Ident::Client).await);
+        assert!(admitted(&node, own_read.clone(), Ident::Client).await);
+        *x.suspended.lock() = Some(Level::Reads);
+        assert!(!admitted(&node, read, Ident::Client).await);
+        assert!(!admitted(&node, own_read, Ident::Client).await);
+        assert!(!admitted(&node, floor.clone(), Ident::Client).await);
+        assert!(admitted(&node, floor, peer()).await, "its own");
+        node.shutdown().await;
     }
 }
