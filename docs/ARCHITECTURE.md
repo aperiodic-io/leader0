@@ -1477,6 +1477,10 @@ the nodes the list adds, and off the nodes it leaves out.
   - **A list some nodes cannot go by** (they hold plain writes of a class it makes owned) stays the log's
     last: they say so in their log and stay on their own. The next list is given above it (the
     `logged` of an answer is the version the log gave last), and the leader replaces no node till then.
+  - **The log's last list counts before any node goes by it.** A node goes by it at its next confirmation,
+    and says until then that it settled under the one before. So the `logged` of the answers counts as the
+    newest list where `place` looks who has settled (`unsettled`, ListLog rule `gate`): a list that no node
+    goes by yet stands in the way of the next, as one that most nodes cannot go by does (`--force`).
   - A list is at most 16 KiB in the log (`control::LIST_BYTES`).
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no

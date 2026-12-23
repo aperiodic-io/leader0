@@ -60,7 +60,7 @@ Meanwhile no tenant's key is taken, and the control plane stays without a leader
 a majority of its voters is back (or, for a first start, until every node of the config and the list is up).
 
 **Turning `place_through_log` on, or off again:** every node up, on one list (`leader0_placement_version`) and
-settled, and none saying in its log that it cannot go by a list (give another first); then set it (or take it out) in each node's config and restart them one at a time, each once the
+settled, and none saying in its log that it cannot go by a list (give another first, with `--force` if more than one says so); then set it (or take it out) in each node's config and restart them one at a time, each once the
 one before is back. Until the last one is, `place` refuses and names the nodes that differ. A node added
 later has it in its config from the start.
 

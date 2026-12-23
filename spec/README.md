@@ -3518,7 +3518,8 @@ off at some node do not ask for `OneList`, only that no list differs from one th
 
 **Invariants.** `OneList` (no two lists of one version are ever committed or gone by); `LogKept` (none of a
 version that the log gave); `ToldRight` (a giver told that its list was refused does not have the log's
-last); `GivenKept` (one told that it was given has it in the log). **Liveness.** `Converge`: every node up
+last); `GivenKept` (one told that it was given has it in the log); `Overlap` (where the giver waits for the
+nodes, a list is committed only once all but one went by the one it is made from). **Liveness.** `Converge`: every node up
 ends on the log's last list.
 
 | Rule | Code | Off: fails |
@@ -3527,15 +3528,19 @@ ends on the log's last list.
 | `one_mode`: no list is given while the nodes that answer differ in the setting | `through_log` (cli.rs), `Placement`'s `logged` | `MC_list_log_two_modes`: `LogKept` |
 | `again`: the log's last list asked for again is answered given | `give` | `MC_list_log_asked_again`: `ToldRight` |
 | `applied`: every node goes by the list its log gives | `go_by_log`, after each confirmation | `MC_list_log_by_peers`: `Converge` |
+| `gate`: no list is given while more than one node does not go by the newest, the log's last among them | `unsettled` (cli.rs) | `MC_list_log_settled_by_lists`: `Overlap` |
 
-`MC_list_log`, 165,366 states: three nodes that vote, one down at a time, two stops, two givers, an answer
-lost. `MC_list_log_mixed`: on at two nodes of three (77,853). On at one, no list is ever committed: a
+`MC_list_log`, 554,580 states: three nodes that vote, one down at a time, two stops, two givers, an answer
+lost. `MC_list_log_mixed`: on at two nodes of three (165,507). On at one, no list is ever committed: a
 commit takes two nodes up, and `one_mode` refuses then.
 `MC_list_log_turned_on` and `MC_list_log_turned_off`: turned at one node after another, each once all are up
-and on one list and none is being given (415,866 and 424,321). At the code, over TCP:
+and on one list and none is being given (1,074,906 and 1,076,989).
+`MC_list_log_settled`: the giver waits as `place` does (416,736); in every other config it does not, as with
+`--force`. A node that goes by a list counts as settled under it: what settling takes is `Placement`'s. At the code, over TCP:
 `model_place_logged` in `crates/cluster/tests/cluster.rs` and `cli::model_place` (the first: each failed first: a second list of a version
 was taken, a list was taken without a majority, and a node not handed the list never had it), the
-answer's codec and the release before's reading of it
+gate (`cli::props::a_list_the_log_gave_and_no_node_goes_by_yet_stands_in_the_way_of_the_next`, failed
+first), the answer's codec and the release before's reading of it
 (`proto::props::a_placement_says_logged_and_the_version_before_reads_it`), and on real nodes
 `features/place-log.feature`.
 

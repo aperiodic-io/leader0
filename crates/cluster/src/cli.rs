@@ -404,8 +404,11 @@ async fn give_logged(
 /// list older than the newest, or have not settled under it. With more than one, a takeover of
 /// an owned stream while two lists' moves overlap can number over acknowledged events
 /// (crates/models/src/owned.rs, OwnedLists `gate`: all but one, as the controller replaces one).
-fn unsettled(said: &[Option<(u64, bool)>]) -> Vec<usize> {
-    let newest = said.iter().flatten().map(|s| s.0).max();
+/// The newest may be the one the control plane's log gave last (`logged`), which a node goes by
+/// only at its next confirmation, and has not settled under before (ListLog rule `gate`).
+fn unsettled(said: &[Option<(u64, bool)>], logged: &[Option<u64>]) -> Vec<usize> {
+    let gone_by = said.iter().flatten().map(|s| s.0);
+    let newest = gone_by.chain(logged.iter().flatten().copied()).max();
     (0..said.len())
         .filter(|&i| said[i].is_none_or(|(v, settled)| Some(v) < newest || !settled))
         .collect()
@@ -427,7 +430,7 @@ fn through_log(said: &[Option<(u64, bool)>], logged: &[Option<u64>]) -> Result<b
 }
 
 /// The version the next list is made from: the newest a node goes by, or that the control plane's log
-/// gave (`logged`), if none of them can go by that one: asked for again at its version, any other
+/// gave (`logged`), if none goes by that one yet or can: asked for again at its version, any other
 /// list is refused.
 fn newest(lists: &[(u64, crate::proto::Rules)], logged: &[Option<u64>]) -> u64 {
     let gone_by = lists.iter().map(|l| l.0);
@@ -936,7 +939,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     _ => None,
                 });
             }
-            let stand = unsettled(&said);
+            let stand = unsettled(&said, &logged);
             if stand.len() > 1 && !force {
                 anyhow::bail!(
                     "nodes {stand:?} have not settled under the list the cluster goes by: a new \
@@ -1253,12 +1256,26 @@ mod props {
             Some((2, true)),
             Some((3, true)),
         ];
-        assert_eq!(unsettled(&said), [1, 2, 3]);
+        assert_eq!(unsettled(&said, &[]), [1, 2, 3]);
         assert_eq!(
-            unsettled(&[Some((0, true)), Some((0, true))]),
+            unsettled(&[Some((0, true)), Some((0, true))], &[]),
             Vec::<usize>::new()
         );
-        assert_eq!(unsettled(&[None, None]), [0, 1]);
+        assert_eq!(unsettled(&[None, None], &[]), [0, 1]);
+    }
+
+    /// Why (ListLog rule `gate`, `MC_list_log_settled_by_lists`): a node says that it settled
+    /// under the list it goes by, while the control plane's log has given it a newer one that it
+    /// does not go by yet. The next list is made from that newer one (`newest`), so each such
+    /// node stands in its way, or two lists' moves overlap with no --force.
+    #[test]
+    fn a_list_the_log_gave_and_no_node_goes_by_yet_stands_in_the_way_of_the_next() {
+        let said = [Some((3, true)); 3];
+        assert_eq!(unsettled(&said, &[Some(3), Some(4), Some(3)]), [0, 1, 2]);
+        let said = [Some((4, true)), Some((3, true)), Some((4, true))];
+        assert_eq!(unsettled(&said, &[Some(4), Some(3), Some(4)]), [1]);
+        // (lists given before the log had any, and nodes that commit none)
+        assert_eq!(unsettled(&said, &[Some(0), None, None]), [1]);
     }
 
     /// Why: an operator reads from `owner` who holds the pen, and a script reads its JSON.

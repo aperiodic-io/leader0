@@ -7,11 +7,12 @@
 //! and what the operator is told.
 //!
 //! Two givers each have a list of their own to give (two operators, or an operator and the
-//! leader that replaces a node). Each reads the newest version among the nodes that are up, and
-//! asks a node for the version after it. That node commits it if the log holds none as new, goes
+//! leader that replaces a node). Each reads the newest version among the nodes that are up, of the
+//! lists they go by and of the last their logs gave, and asks a node for the version after it. That node commits it if the log holds none as new, goes
 //! by it and answers; the answer is lost if the node, or the leader it asked, stops first, and
-//! the same list is asked for again. Every node applies the log in its own time and goes by the
-//! newest list of it, and by a newer one a peer has (`Node::repair_peer`).
+//! the same list is asked for again. Every node applies the log in its own time, then goes by the
+//! newest list of it (`go_by_log`, at its next confirmation), and by a newer one a peer has
+//! (`Node::repair_peer`).
 //!
 //! That is a node with the setting on (`place_through_log`, `on`: a bit a node). One with it off, or
 //! of the release before, goes by a peer's list alone and takes a list handed to it directly. With it
@@ -31,11 +32,17 @@
 //!   (`ToldRight`).
 //! - `applied`: every node goes by the list the log gives it, not by its peers' alone. Off, a
 //!   node that stops once the log has the list leaves the others without it (`Converge`).
+//! - `gate`: no list is given while more than one node does not go by the newest there is, the
+//!   log's last among them (`unsettled` in cli.rs; here a node that goes by a list has settled).
+//!   Told by the lists that nodes go by alone (`Some(false)`), a list that the log has and no node
+//!   goes by yet stands in no one's way, and the next is given over it (`Overlap`). `None` is
+//!   `place --force`, which every other config is.
 //!
 //! Invariants: no two lists of one version are ever committed or gone by (`OneList`), and with the
 //! setting off at some nodes none of a version that the log gave (`LogKept`); a giver
 //! told that its list was refused has not the log's last (`ToldRight`), and one told that it was
-//! given has it in the log (`GivenKept`). Liveness (`Converge`): every node that is up ends on
+//! given has it in the log (`GivenKept`); and, with `gate`, a list is committed only once all nodes
+//! but one went by the one it is made from (`Overlap`). Liveness (`Converge`): every node that is up ends on
 //! the log's last list.
 //!
 //! The giver looks at the nodes' settings as it hands each its list. The command looks once: a node
@@ -88,6 +95,8 @@ struct ListLog {
     one_mode: bool,
     again: bool,
     applied: bool,
+    /// Whether the giver waits for the nodes (None: `--force`), and counts the log's last list.
+    gate: Option<bool>,
     /// The nodes with the setting on, at the start, and whether it is turned at each of them.
     on: u8,
     turns: bool,
@@ -100,6 +109,7 @@ const RULES: ListLog = ListLog {
     one_mode: true,
     again: true,
     applied: true,
+    gate: None,
     on: ALL,
     turns: false,
     strict: true,
@@ -142,6 +152,20 @@ impl State {
     fn is_on(&self, n: usize) -> bool {
         self.on & (1 << n) != 0
     }
+
+    /// The last list that node `n`'s log gave it (`Placement`'s `logged`).
+    fn logged(&self, n: usize) -> Option<List> {
+        let given = &self.log[..self.applied[n] as usize];
+        given.last().copied().filter(|_| self.is_on(n))
+    }
+
+    /// More than one node does not go by a list of this version or a newer.
+    fn overlaps(&self, version: u8, of: impl Fn(usize) -> bool) -> bool {
+        (0..N)
+            .filter(|&n| !of(n) || self.goes[n].0 < version)
+            .count()
+            > 1
+    }
 }
 
 impl ListLog {
@@ -160,7 +184,14 @@ impl ListLog {
             match *giver {
                 // Read: the newest version of the nodes that answer (`Control::Placement`).
                 Giver::New => {
-                    let from = ups().map(|n| s.goes[n].0).max().unwrap_or(0);
+                    let by = ups().map(|n| s.goes[n].0).max().unwrap_or(0);
+                    let logged = ups().filter_map(|n| s.logged(n)).map(|l| l.0).max();
+                    let from = by.max(logged.unwrap_or(0));
+                    // Wait: too many have not settled (one that does not answer is one).
+                    let newest = |log| if log { from } else { by };
+                    if (self.gate).is_some_and(|log| s.overlaps(newest(log), |n| s.is_up(n))) {
+                        continue;
+                    }
                     to(
                         with(&|ns| ns.giver[g] = Giver::Asks { from, lost: false }),
                         fair,
@@ -200,6 +231,9 @@ impl ListLog {
                             })
                         } else {
                             with(&|ns| {
+                                if self.gate.is_some() && s.overlaps(from, |_| true) {
+                                    ns.bad = "Overlap";
+                                }
                                 ns.log.push(mine(from));
                                 ns.see(mine(from));
                                 ns.giver[g] = Giver::Held {
@@ -246,15 +280,11 @@ impl ListLog {
             // Apply: the next entry, once a majority is up to say that it is committed.
             let next = s.applied[n] as usize;
             if commits && next < s.log.len() {
-                to(
-                    with(&|ns| {
-                        ns.applied[n] += 1;
-                        if self.applied && s.is_on(n) {
-                            ns.go_by(n, s.log[next]);
-                        }
-                    }),
-                    1 << n,
-                );
+                to(with(&|ns| ns.applied[n] += 1), 1 << n);
+            }
+            // Go: by the last list its log gave it.
+            if let Some(l) = s.logged(n).filter(|&l| self.applied && l > s.goes[n]) {
+                to(with(&|ns| ns.go_by(n, l)), 1 << (N + n));
             }
             // Pull: a peer's newer list.
             for m in ups().filter(|&m| s.goes[m] > s.goes[n]) {
@@ -337,7 +367,7 @@ impl FairModel for ListLog {
 
 type Row = (&'static str, Option<&'static str>, ListLog);
 
-const CASES: [Row; 9] = [
+const CASES: [Row; 11] = [
     ("list_log/MC_list_log", None, RULES),
     ("list_log/MC_list_log_mixed", None, MIXED),
     (
@@ -395,6 +425,22 @@ const CASES: [Row; 9] = [
             ..RULES
         },
     ),
+    (
+        "list_log/MC_list_log_settled",
+        None,
+        ListLog {
+            gate: Some(true),
+            ..RULES
+        },
+    ),
+    (
+        "list_log/MC_list_log_settled_by_lists",
+        Some("Overlap"),
+        ListLog {
+            gate: Some(false),
+            ..RULES
+        },
+    ),
 ];
 
 fn run<const K: usize>() -> CheckResult {
@@ -403,6 +449,7 @@ fn run<const K: usize>() -> CheckResult {
 
 const RUNS: [fn() -> CheckResult; CASES.len()] = [
     run::<0>, run::<1>, run::<2>, run::<3>, run::<4>, run::<5>, run::<6>, run::<7>, run::<8>,
+    run::<9>, run::<10>,
 ];
 
 pub fn cases() -> Vec<Case> {
@@ -436,7 +483,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                165_366, 77_853, 415_866, 424_321, 414, 442, 431, 364, 40_140
+                554_580, 165_507, 1_074_906, 1_076_989, 414, 425, 433, 350, 93_438, 416_736, 1_420
             ]
         );
     }
