@@ -46,7 +46,15 @@ fn appends(m: &str) -> Vec<&str> {
 async fn a_client_s_hello_is_answered_with_the_protocol_and_a_frame_of_appends_with_its_acks() {
     // Why: a client takes only a node whose hello answer says this protocol (a node of a
     // version before it closes the connection on `AppendMany`, failing every request on
-    // it), and a frame on a connection is answered on its req_id, one ack per append.
+    // it), and a frame on a connection is answered on its req_id, one ack per append, in the
+    // layout its hello's protocol reads: a client before 12 takes an ack of 10 bytes alone,
+    // and would send again, for good, what any other says is stored.
+    for (protocol, by_id) in [(None, false), (Some(11), false), (Some(12), true)] {
+        greeted(protocol, by_id).await;
+    }
+}
+
+async fn greeted(protocol: Option<u32>, by_id: bool) {
     let d = tempfile::tempdir().unwrap();
     let node = node(d.path()).await;
     let (client, server) = tokio::io::duplex(1 << 20);
@@ -69,7 +77,7 @@ async fn a_client_s_hello_is_answered_with_the_protocol_and_a_frame_of_appends_w
         token: "tok".into(),
         node_id: None,
         incarnation: None,
-        protocol: None,
+        protocol,
     };
     let hello = Bytes::from(serde_json::to_vec(&hello).unwrap());
     let answer = ask(Frame::new(Kind::Hello, 1, hello)).await;
@@ -77,7 +85,20 @@ async fn a_client_s_hello_is_answered_with_the_protocol_and_a_frame_of_appends_w
     let parts = [append(0, 0, false, false), append(3, 0, false, false)];
     let answer = ask(Frame::new(Kind::AppendMany, 7, encode_append_many(&parts))).await;
     assert_eq!((answer.kind, answer.req_id), (Kind::Ack, 7));
-    let acks = decode_acks(answer.body, 2).unwrap();
+    let ack = |status, copies: u8, nodes: Vec<u32>, crc| Ack {
+        status,
+        copies,
+        nodes,
+        crc,
+    };
+    let acks = decode_acks(answer.body.clone(), 2).unwrap();
+    let want = [
+        ack(AckStatus::Ok, 1, vec![node.cfg.id], acks[0].crc),
+        ack(AckStatus::Rejected, 0, vec![], acks[1].crc),
+    ];
+    let want = Frame::new(Kind::Ack, 7, encode_acks(&want));
+    assert_eq!(answer.body, acks_for(want, protocol.unwrap_or(0)).body);
+    assert_eq!(answer.body[0] & 0x80 != 0, by_id, "{protocol:?}");
     let status: Vec<_> = acks.iter().map(|a| a.status).collect();
     assert_eq!(status, [AckStatus::Ok, AckStatus::Rejected]);
 }

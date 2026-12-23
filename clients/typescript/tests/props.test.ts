@@ -327,7 +327,7 @@ test("model: nodes' newest values merged as a reference merges them", () => {
   assert.deepEqual(mergeLatest([old, now]).map((e) => [...e.value]), [[1]]);
 });
 
-test("props: frames round-trip their header; acks split one of 10 bytes an append", () => {
+test("props: frames round-trip their header; acks of both layouts split back, one an append", () => {
   fc.assert(
     fc.property(fc.integer({ min: 0, max: 255 }), fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }), bytes(100), (kind, id, body) => {
       const f = encodeFrame(kind, id, body);
@@ -336,9 +336,18 @@ test("props: frames round-trip their header; acks split one of 10 bytes an appen
     params,
   );
   fc.assert(
-    fc.property(fc.nat(20), fc.nat(250), (n, len) => {
-      if (len === 10 * n) assert.equal(splitAcks(new Uint8Array(len), n).length, n);
-      else assert.throws(() => splitAcks(new Uint8Array(len), n), ProtocolError);
+    fc.property(fc.array(fc.tuple(fc.nat(4), fc.boolean(), fc.uniqueArray(fc.nat(0xffffffff), { maxLength: 9 })), { maxLength: 9 }), fc.integer({ min: 1, max: 7 }), (acks, more) => {
+      const each = acks.map(([status, byId, ids]) => {
+        const b = new Uint8Array(byId ? 8 + 4 * ids.length : 10);
+        b[0] = byId ? 0x80 | status : status;
+        const v = new DataView(b.buffer);
+        if (byId) v.setUint16(6, ids.length, true);
+        if (byId) ids.sort((x, y) => x - y).forEach((id, i) => v.setUint32(8 + 4 * i, id, true));
+        return b;
+      });
+      const all = new Uint8Array(Buffer.concat(each));
+      assert.deepEqual(splitAcks(all, each.length).map((a) => [...a]), each.map((a) => [...a]));
+      assert.throws(() => splitAcks(new Uint8Array(Buffer.concat([all, new Uint8Array(more)])), each.length + 1), ProtocolError);
     }),
     params,
   );
