@@ -96,7 +96,7 @@ write and the node exits for its supervisor to restart it (diskfull.feature). A 
 up must therefore not be how a node finds out it is full. The write gate (`leader0_node::gate`;
 the WriteGate model, `crates/models/src/gate.rs`) refuses new writes before then:
 
-- a client's append, and a peer's fresh replicate of one (a new write here too), is refused
+- a client's append (an owner's and a fork too), and a peer's fresh replicate of one (a new write here too), is refused
   while the data directory's volume has less than `disk_reserve_bytes` free (default: two
   segments, what a roll that finds no spare ready, its seal's index and the checkpoints take),
   as the node looks at it every 100 ms, less what was written since and what the writes
@@ -108,10 +108,12 @@ the WriteGate model, `crates/models/src/gate.rs`) refuses new writes before then
   side effect and is the answer a client retries (`Unknown`, no copy: the SDK fails over and
   retries until its deadline); the origin of a refused replicate answers its client `Unknown`
   as for any copy short, so an ack still means `copies` durable copies (`short_is_unknown`);
-- repair and a hand-off's copies (of what is acknowledged already) pass the gate, and wait
+- repair, a hand-off's copies (of what is acknowledged already) and an owner's batch at a peer
+  (its coordinator admitted it) pass the gate, and wait
   only if their copy would leave less than half the disk's or the log's reserve, counted as an admission is
   (`repair_floor`): what is under it is for retention, which
-  needs room to copy forward and write its checkpoint;
+  needs room to copy forward and write its checkpoint. A pass makes no copies that the log has
+  no room for, and a delete's rewrite goes on a pass at a time in what there is;
 - retention and deletes are never refused, and free what reopens the gate.
 
 The model checks that no write finds the disk full while another writer on the volume takes
@@ -2029,7 +2031,7 @@ which compaction never puts again for space: the stream's retention removes it w
 quiet streams' packs are left as they were. **The upload limit** (§7.2): every background PUT
 of the node (packs, compaction, the export's files) keeps to `upload_bytes_per_sec` past a
 burst of `upload_burst_bytes` (two chunks), so a backlog does not take ingest's disk and
-network; it is lifted while the disk write gate is closed, as a tiered stream's disk then
+network; it is lifted while the write gate is closed for the disk or the memory (not the log's segments), as a tiered stream's disk then
 drains only by uploading. None (the default): no limit.
 
 **In a cluster** (U5) the archive's pass is the uploader: the first fresh node of each

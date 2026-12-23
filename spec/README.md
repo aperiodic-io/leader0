@@ -2240,14 +2240,19 @@ nothing acknowledged lost across a power cut.
 **The log's room.** The same rule guards the segments the log's manifest has room for (36 held back,
 18 from repair): the model with a unit a segment, which no other writer takes (`MC_gate_no_fills`).
 What the writes pending may begin is counted from their bytes (`Gate::log_short`), which
-`gate::props` checks against the same formula, not against a log.
+`gate::props` checks against the same formula, not against a log. A retention pass copies before it
+drops, so it makes only copies the log takes (`Gate::log_takes`), and a delete's rewrite what a share
+of the room holds (`Gate::log_share`):
+`model_followed::a_delete_in_a_log_near_its_room_reopens_the_gate_a_pass_at_a_time` (failed first: the
+first pass filled the log to its last segment). An owner's append is admitted at the door
+(`LocalNode::serve_write`, `Kind::Owner`), its copy at a peer under the floor's rule.
 `model_acked::a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced` fills two nodes' logs
 through the client's path and failed first, the origin fenced by `local_failed`; in it a pass that
 copies a stream's batches forward reopens the gate. `storage.feature` does it with processes, on one
 node and on two.
 
 **Not verified.** That the 36 segments cover what a retention pass copies forward before it drops
-any: one that needs more drops nothing (docs/MEMORY.md, "A full manifest"). That the default reserve (two segments) covers what a pass writes on a given
+any: one that needs more makes none and drops nothing (docs/MEMORY.md, "A full manifest"). That the default reserve (two segments) covers what a pass writes on a given
 disk: a retention pass's copies forward are bounded by `copy_ratio`, not by the reserve, and a
 node configured to copy more than the reserve between passes can still fill its disk. Another
 writer on the volume past the margin is the stated tolerance.

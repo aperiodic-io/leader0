@@ -287,7 +287,10 @@ impl<A: Addon> LocalNode<A> {
         {
             bail!("stream {k:?} export: that takes the node's export");
         }
-        if let Some(w) = cfg.retained_share_warning() {
+        for w in [cfg.retained_share_warning(), cfg.segments_warning()]
+            .into_iter()
+            .flatten()
+        {
             tracing::warn!("{w}");
         }
         #[cfg(feature = "export")]
@@ -510,7 +513,7 @@ impl<A: Addon> LocalNode<A> {
         let gate = crate::gate::Gate::new(
             cfg.disk_reserve(),
             cfg.memory_reserve(),
-            cfg.segment_size,
+            cfg.segment_size.saturating_sub(leader0_storage::SEG_HEADER),
             wal.stats.clone(),
         );
         gate.look(

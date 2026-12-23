@@ -2,8 +2,8 @@
 //! crates/models/src/gate.rs): before the data directory's volume, the memory or the segments
 //! the log's manifest has room for (docs/MEMORY.md, "A full manifest") run out the
 //! node refuses new writes, a client's append and a peer's fresh replicate, before any side
-//! effect and with the answer a client retries (`AckStatus::Unknown`, no copy). Repair,
-//! hand-offs, retention and deletes are never refused: a full disk is then no longer the fatal
+//! effect and with the answer a client retries (`AckStatus::Unknown`, no copy). Repair and
+//! hand-offs wait only under half its reserve, and retention and deletes are never refused: a full disk is then no longer the fatal
 //! write error that "ack means durable" makes of it, and retention frees what reopens the gate.
 
 use crate::wal::WalStats;
@@ -22,7 +22,7 @@ pub const RESOURCES: [&str; 3] = ["disk", "memory", "log"];
 /// drops any (its copies forward, a delete's seal). A log without room refuses the write itself
 /// (`leader0_storage::Error::Full`), and one that is on its way to a peer, or claimed its dedup
 /// ids, then fences the node.
-const LOG_RESERVE: u64 = 36;
+pub const LOG_RESERVE: u64 = 36;
 
 pub struct Gate {
     /// `disk_reserve_bytes` and `memory_reserve_bytes` (0: that half is open).
@@ -39,7 +39,8 @@ pub struct Gate {
     since: AtomicU64,
     /// The log's, as of its last step: the segments its manifest has room for (`WalStats::room`).
     log: Arc<WalStats>,
-    segment_size: u64,
+    /// The bytes of records a segment holds.
+    segment_room: u64,
     /// The node's log has said that this log is full (`warn_full`).
     said: AtomicBool,
     pub refused: [AtomicU64; 3],
@@ -60,14 +61,14 @@ impl Drop for Admitted<'_> {
 }
 
 impl Gate {
-    pub fn new(disk: u64, memory: u64, segment_size: u64, log: Arc<WalStats>) -> Gate {
+    pub fn new(disk: u64, memory: u64, segment_room: u64, log: Arc<WalStats>) -> Gate {
         Gate {
             reserve: [disk, memory],
             seen: [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)],
             pending: AtomicU64::new(0),
             since: AtomicU64::new(0),
             log,
-            segment_size,
+            segment_room,
             said: AtomicBool::new(false),
             refused: Default::default(),
         }
@@ -82,12 +83,32 @@ impl Gate {
         }
     }
 
-    /// Whether the log would have room for fewer than `reserve` segments once `pending` bytes
-    /// are written: they begin one, and at most two more a segment's worth (two begun one after
-    /// the other hold more than one's worth, or the second had not been).
-    fn log_short(&self, pending: u64, reserve: u64) -> bool {
-        let begin = pending.min(1) + pending.saturating_mul(2) / self.segment_size.max(1);
-        self.log.room.load(Ordering::Relaxed) < reserve + begin
+    /// The most segments writes of `bytes` begin: one, and two more a segment's worth (two begun
+    /// one after the other hold more than one's worth, or the second had not been).
+    fn begin(&self, bytes: u64) -> u64 {
+        bytes.min(1) + bytes.saturating_mul(2) / self.segment_room.max(1)
+    }
+
+    fn log_room(&self) -> u64 {
+        self.log.room.load(Ordering::Relaxed)
+    }
+
+    /// Whether the log would have room for fewer segments than its reserve once `pending` bytes
+    /// are written.
+    fn log_short(&self, pending: u64) -> bool {
+        self.log_room() < LOG_RESERVE + self.begin(pending)
+    }
+
+    /// Whether the log has room for the copies of a retention pass, `bytes` of them: one that
+    /// ran out of it would drop nothing, and leave none for the next.
+    pub fn log_takes(&self, bytes: u64) -> bool {
+        self.begin(bytes) <= self.log_room()
+    }
+
+    /// What a delete's rewrite copies a pass at most, for it to take about half the log's room
+    /// (`log_takes`).
+    pub fn log_share(&self) -> u64 {
+        (self.log_room() / 4).saturating_mul(self.segment_room)
     }
 
     /// What the gate is closed for (`RESOURCES`) with `pending` bytes admitted: the volume's
@@ -95,7 +116,7 @@ impl Gate {
     fn short(&self, pending: u64) -> Option<usize> {
         let disk = self.free(pending) < self.reserve[DISK];
         let memory = self.seen[MEMORY].load(Ordering::Relaxed) < self.reserve[MEMORY];
-        let log = self.log_short(pending, LOG_RESERVE);
+        let log = self.log_short(pending);
         [disk, memory, log].iter().position(|&s| s)
     }
 
@@ -109,7 +130,7 @@ impl Gate {
 
     /// Says, once each time it fills, that the log has no room for new writes: whether it did.
     pub fn warn_full(&self, node: u32) -> bool {
-        let full = self.log_short(0, LOG_RESERVE);
+        let full = self.log_short(0);
         if self.said.swap(full, Ordering::Relaxed) || !full {
             return false;
         }
@@ -161,11 +182,14 @@ impl Gate {
 
     /// The model's `repair_floor`: a copy repair or a hand-off makes of `len` bytes, counted
     /// as an admission is, or None (it waits for the next pass) if it would leave the volume
-    /// or the log under half the reserve, which is for what retention writes to free any.
+    /// or the log under half the reserve, which is for what retention writes to free any (a
+    /// copy that would begin more segments than that half waits for no more: a page larger than
+    /// a few small segments would never be taken).
     pub fn repair(&self, len: u64) -> Option<Admitted<'_>> {
         let before = self.pending.fetch_add(len, Ordering::Relaxed);
         let disk = self.free(before).saturating_sub(len) < self.reserve[DISK] / 2;
-        if disk || self.log_short(before + len, LOG_RESERVE / 2) {
+        let own = self.begin(len).min(LOG_RESERVE / 2);
+        if disk || self.log_room() < LOG_RESERVE / 2 + self.begin(before) + own {
             self.pending.fetch_sub(len, Ordering::Relaxed);
             return None;
         }
@@ -281,7 +305,8 @@ mod props {
         /// an admission (a repair's 4 MiB page uncounted wrote past a 1 MiB floor, review of
         /// this gate); the memory half refuses under its own reserve, and the log's while its
         /// manifest has room for less than 36 segments (18 for repair) and those the pending
-        /// writes may begin (one, and two more a segment's worth). Each step agrees
+        /// writes may begin (one, and two more a segment's worth; for a repair's own copies 18 at
+        /// most). Each step agrees
         /// with the reference.
         #[test]
         fn the_gate_admits_exactly_what_the_model_admits(
@@ -313,7 +338,7 @@ mod props {
                         }
                     }
                     Step::Repair(len) => {
-                        let waits = segments < 18 + begin(pending + len)
+                        let waits = segments < 18 + begin(pending) + begin(len).min(18)
                             || free.is_some_and(|f| room(f).saturating_sub(len) < disk / 2);
                         match gate.repair(len) {
                             Some(a) => { prop_assert!(!waits); live.push((a, len)); }
@@ -331,6 +356,11 @@ mod props {
                     Step::Room(n) => {
                         segments = n;
                         log.room.store(n, Ordering::Relaxed);
+                        // (a pass's copies: what fits, and a share of the room that does)
+                        prop_assert_eq!(gate.log_takes(100), n >= 4);
+                        prop_assert!(gate.log_takes(0));
+                        prop_assert_eq!(gate.log_share(), n / 4 * 64);
+                        prop_assert!(n < 2 || gate.log_takes(gate.log_share()));
                         prop_assert_eq!(gate.warn_full(0), n < 36 && !said);
                         said = n < 36;
                     }

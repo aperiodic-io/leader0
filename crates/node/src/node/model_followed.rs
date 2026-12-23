@@ -654,6 +654,83 @@ async fn a_long_rewrite_goes_a_pass_s_worth_at_a_time_and_waits_for_room() {
     );
 }
 
+/// Why: a rewrite copies before it drops, and in a log near its manifest's room (the write gate
+/// closed) a pass that copied more than was left filled it to the last segment, failed, and so
+/// did every pass after it: nothing was freed and the gate stayed closed for good. A pass copies
+/// what there is room for and drops what it copied, so a delete reopens the gate; one with no
+/// room for its copies copies none, and leaves what room there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_in_a_log_near_its_room_reopens_the_gate_a_pass_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(dir.path());
+    c.segment_size = 8 << 10;
+    let node = Node::open(c).await.unwrap();
+    let (gone, kept) = (log(STREAMS[1]), log(STREAMS[2]));
+    // (each batch a segment)
+    let b = |log: &LogId, q: u64| {
+        Batch::parse(Batch::encode(log, q, &[(q, &[7; 3000][..])]).unwrap()).unwrap()
+    };
+    let (mut held, mut at) = (0, 0);
+    while node.gate.closed().is_none() {
+        // (the deleted stream's first and last batches 60 segments apart, 6 of them)
+        if at < 60 && at % 11 == 0 {
+            node.take(&[b(&gone, at / 11)]).await.unwrap();
+        } else {
+            node.take(&[b(&kept, held)]).await.unwrap();
+            held += 1;
+        }
+        at += 1;
+    }
+    let first = node.wal.reader.first_lsn();
+    delete_at(&node, STREAMS[1], 2, T0).await;
+    let room = || node.wal.stats.room.load(Ordering::Relaxed);
+    let mut passes = 0;
+    while node.store.oldest_doomed().is_some() {
+        node.apply_retention_at(T0 + WITHIN).await.unwrap();
+        assert!(room() > 0, "pass {passes} filled the log");
+        passes += 1;
+        assert!(passes < 40, "the rewrite does not end: room {}", room());
+    }
+    assert!(passes > 1, "more than one pass has room for");
+    assert_eq!(node.gate.closed(), None);
+    assert!(node.wal.reader.first_lsn() > first);
+    assert!((0..held).all(|q| node.store.has(&b(&kept, q).id, b(&kept, q).ident())));
+}
+
+/// Why: the cap's pass copies what streams retain before it drops, and one the log has no room
+/// for would fill it to the last segment and fail, the next one too. It makes no copy and drops
+/// nothing, so what room there is stays for the node's own records; with room it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cap_s_pass_whose_copies_the_log_has_no_room_for_makes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(dir.path());
+    c.retention_bytes = Some(200 << 10);
+    let own = StreamConfig {
+        retention_ms: Some(1 << 40),
+        ..Default::default()
+    };
+    c.streams.insert(STREAMS[2].into(), own);
+    let node = Node::open(c).await.unwrap();
+    for q in 0..100 {
+        let other = batch(&log(STREAMS[1]), q);
+        node.take(&[other, batch(&log(STREAMS[2]), q)])
+            .await
+            .unwrap();
+    }
+    let held = read(&node, STREAMS[2]);
+    let first = node.wal.reader.first_lsn();
+    let next = node.wal.reader.next_lsn();
+    let room = node.wal.stats.room.swap(0, Ordering::Relaxed);
+    node.apply_retention_at(T0).await.unwrap();
+    let now = (node.wal.reader.first_lsn(), node.wal.reader.next_lsn());
+    assert_eq!(now, (first, next), "nothing copied, nothing dropped");
+    node.wal.stats.room.store(room, Ordering::Relaxed);
+    node.apply_retention_at(T0).await.unwrap();
+    assert!(node.wal.reader.first_lsn() > first, "dropped");
+    assert!(node.wal.reader.next_lsn() > next, "after its copies");
+    assert!(read(&node, STREAMS[2]) == held);
+}
+
 /// Why: a rewrite that waits for room must not hold back the cap: the cap's drop of the
 /// oldest segments goes on, with its copies of what streams retain in them (`kept_below`),
 /// and only the delete's segments wait.

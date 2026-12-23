@@ -478,12 +478,13 @@ a delete seals), so a log can reach the count with fewer bytes than that.
 The write gate (docs/ARCHITECTURE.md, "The write gate") closes before then, once the manifest has
 room for fewer than 36 more (past 1,300 segments):
 
-- A client's append and a peer's fresh replicate are refused before any side effect, with the
-  answer a client retries. The node's log says "the log is full", `leader0_write_gate_closed` is 1
-  for `resource="log"`, and `leader0_write_gate_refused_total` counts what was refused. Copies made
+- A client's append (an owned stream's and a fork too) and a peer's fresh replicate are refused
+  before any side effect, with the answer a client retries. The node's log says "the log is full", `leader0_write_gate_closed` is 1
+  for `resource="log"` (unless the disk or the memory closes the gate first), and `leader0_write_gate_refused_total` counts what was refused. Copies made
   by repair and hand-offs wait once there is room for fewer than 18.
 - Nothing already acknowledged is at risk, and the node is not fenced: reads, retention and deletes
-  go on, and it starts again with every batch as often as it is restarted.
+  go on, and so do the node's own small records (readers' positions, deletes), and it starts again
+  with every batch as often as it is restarted.
 - It takes appends again once a retention pass has dropped enough segments.
 
 To recover, let retention drop the oldest segments: set `retention_bytes` (or `retention_ms`)
@@ -494,15 +495,18 @@ set the node's `retention_bytes`: tiering by itself drops no segment.
 
 The room held back is for what retention writes before it drops anything: a batch that a stream
 still retains under its own `retention_bytes` or `retention_ms` is copied forward before its
-segment goes, and a delete seals the active segment. A pass that needs more room than there is
-drops nothing ("retention: storage: the log is full"), and so does one in a log that a release
-before this gate filled to the last segment. Then set the node's bound high enough that the
+segment goes, and a delete seals the active segment and copies what else is in the segments it
+rewrites, as much a pass as there is room for. A pass of the node's own bounds whose copies need
+more room than there is makes none and drops nothing ("retention: the log is full" in the node's
+log), and so does one in a log that a release before this gate filled to the last segment. Then set the node's bound high enough that the
 segments it drops hold nothing a stream still retains (a few dozen segments are enough to go on
 with, and the next passes can copy), or shorten what the streams retain. Deleting a stream frees
 nothing in a log without room for that seal.
 
-To stay clear of it, bound the log (`retention_bytes` well below 1,300 times `segment_size`) or
-use larger segments, and watch `leader0_segments`, which counts them: the bytes do not say how many
+To stay clear of it, bound the log (`retention_bytes` below 1,300 times `segment_size`) or use
+larger segments: with a cap above that the gate closes before the cap drops anything, and the node
+warns at its start. Lower such a cap before an upgrade from a release without this gate. In any
+case watch `leader0_segments`, which counts them: the bytes do not say how many
 short ones there are.
 
 Under the gate is the log's own check: an append that needs a segment the manifest has no room for
@@ -513,6 +517,7 @@ room to say so: the node warns, and writes with an fsync per group until a resta
 
 Checked by the `FullRoll` and `WriteGate` models (spec/README.md), `gate::props`,
 `props_full_manifest` (`crates/storage/tests/log.rs`),
+`node::model_followed::a_delete_in_a_log_near_its_room_reopens_the_gate_a_pass_at_a_time`,
 `node::tests::model_acked::a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced`
 (`crates/cluster`) and `features/storage.feature`.
 

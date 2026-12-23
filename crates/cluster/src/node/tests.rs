@@ -7348,6 +7348,46 @@ mod model_acked {
             assert!(!n.local.is_fatal(), "fenced");
             assert!(held(n, "s", acked - 1) && !held(n, "s", acked));
         }
+        // an owner's append is a new write too: refused at the door, its claim as it was
+        let owner = |req: OwnerReq, tail: Bytes| {
+            let f = Frame::new(Kind::Owner, 1, encode_owner(&req, &tail));
+            let node = nodes[0].clone();
+            async move {
+                let f = node.handle(f, Ident::Client).await.unwrap();
+                decode_owner::<OwnerResp>(&f.body).unwrap().0
+            }
+        };
+        let own = |q: u64| {
+            let log = LogId {
+                stream: "o".into(),
+                writer: OWNER.into(),
+                epoch: 1,
+            };
+            let req = OwnerReq::Append {
+                stream: "o".into(),
+                epoch: 1,
+                expect: Some(q),
+                ckpt: false,
+                told: false,
+            };
+            (req, Batch::encode(&log, q, &[(q, &[7; 3000][..])]).unwrap())
+        };
+        let claim = OwnerReq::Claim {
+            stream: "o".into(),
+            epoch: 1,
+        };
+        let r = owner(claim, Bytes::new()).await;
+        assert!(matches!(r, OwnerResp::Claimed { len: 0, .. }), "{r:?}");
+        let segments = |n: &Node| n.local.wal.stats.segments.load(Ordering::Relaxed);
+        let was = nodes.iter().map(|n| segments(n)).collect::<Vec<_>>();
+        let (req, batch) = own(0);
+        let r = owner(req, batch).await;
+        assert!(
+            matches!(&r, OwnerResp::Refused { code: OwnerCode::Unknown, why, .. } if why.contains("log")),
+            "{r:?}"
+        );
+        let now = nodes.iter().map(|n| segments(n)).collect::<Vec<_>>();
+        assert_eq!(now, was, "nothing stored");
         // its peer full, this node not: the peer refuses the copy, and no ack says two
         nodes[0].local.apply_retention().await.unwrap();
         let ack = send("s", acked).await;
@@ -7356,6 +7396,25 @@ mod model_acked {
         nodes[1].local.apply_retention().await.unwrap();
         let ack = send("s", acked).await;
         assert!(ack.is_success() && ack.copies == 2, "{ack:?}");
+        let (req, batch) = own(0);
+        let r = owner(req, batch).await;
+        assert!(matches!(r, OwnerResp::Stored { seq: 0 }), "{r:?}");
+        // a peer under its floor takes no owner's batch: refused before any side effect
+        nodes[1].local.wal.stats.room.store(0, Ordering::Relaxed);
+        let was = segments(&nodes[1]);
+        let (req, batch) = own(1);
+        let r = owner(req, batch).await;
+        assert!(
+            matches!(
+                r,
+                OwnerResp::Refused {
+                    code: OwnerCode::Unknown,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert_eq!(segments(&nodes[1]), was);
         for n in &nodes {
             assert!(!n.local.is_fatal());
             assert!((0..5).all(|q| held(n, "kept", q)), "copied forward");

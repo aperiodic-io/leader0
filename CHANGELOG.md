@@ -23,7 +23,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   refuses new writes with the answer a client retries ("the log is full" in its log,
   `leader0_write_gate_closed{resource="log"}`), serves what it holds, and takes them again once
   retention has dropped segments (docs/MEMORY.md, "A full manifest"). `leader0_segments` counts them:
-  segments sealed early are short, so a log can fill with fewer bytes.
+  segments sealed early are short, so a log can fill with fewer bytes. Before you upgrade, lower a
+  `retention_bytes` of more than about 1,298 times `segment_size`: the gate closes before such a cap drops
+  anything, and the node warns of it at its start. The gate now also refuses an owned stream's
+  appends and forks, which passed it whatever was short.
 
 - A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
   tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for

@@ -96,6 +96,8 @@ const MF_HEADER: usize = 24;
 const MF_FIELDS: usize = 28;
 const MF_SEG: usize = 49;
 const MF_CACHING: usize = 24;
+/// The segments a manifest has room for (one fewer with write caching).
+pub const MAX_SEGMENTS: usize = (MF_SLOT - MF_HEADER - MF_FIELDS) / MF_SEG;
 /// Largest write group. Bounds the recovery search window (2x this) on restart.
 pub const MAX_GROUP: usize = 32 << 20;
 

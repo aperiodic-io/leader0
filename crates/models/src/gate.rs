@@ -5,9 +5,9 @@
 //! Two nodes, each batch on both (`target_copies` 2). A node's disk is a count of free units,
 //! a batch takes one on each node that writes it, and an external writer may take some
 //! (`Fill`, another file on the volume). The actions and the code they are:
-//! - `Admit(b, o)`: a client's append reaches node `o` (`LocalNode::serve_write`, the
-//!   `Kind::Append` arm: `Gate::admit`). Refused while the gate is closed, before any side
-//!   effect (`AckStatus::Unknown`, no copy: the answer a client retries); otherwise its bytes
+//! - `Admit(b, o)`: a client's append (an owner's, a fork: the `Kind::Owner` arm) reaches node
+//!   `o` (`LocalNode::serve_write`, the `Kind::Append` arm: `Gate::admit`). Refused while the
+//!   gate is closed, before any side effect (`AckStatus::Unknown`, no copy: the answer a client retries); otherwise its bytes
 //!   are counted pending until written (`Gate::admit`'s `Admitted` guard).
 //! - `WriteOrigin(b)`: the origin's write (`Node::append_timed`, `store_local`).
 //! - `Replicate(b)`: the fresh replicate to its peer (`Node::replicate` with `fenced`), gated
