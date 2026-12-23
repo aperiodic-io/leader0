@@ -304,7 +304,7 @@ const LONG: u8 = 2;
 /// batches of a log are numbered from 0, and an answer holds one.
 ///
 /// `Ask(p)` is `Control::Inventory`: the peer names its logs and how far it holds each.
-/// `Request(p)` is a part of a log asked of peer `p` (`Control::FetchLogs`, to build): the first
+/// `Request(p)` is a part of a log asked of peer `p` (built: `Control::FetchLogs`, several logs a request): the first
 /// batch the node lacks that `p` named and no request under way is for (a claim). `Answer(p)`
 /// is what `p` holds of it then, perhaps nothing; `Lost(p)` a peer that is down. Parts come in
 /// any order, so the node may hold a batch and lack the one before. `Sync` is the group commit of

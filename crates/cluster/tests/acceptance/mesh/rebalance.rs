@@ -116,3 +116,37 @@ pub async fn killed_midway(w: &mut Mesh, i: usize) {
     w.start(i);
     w.wait_ready(i).await;
 }
+
+/// How many of the streams node `i` holds whole.
+async fn whole(w: &Mesh, i: usize) -> usize {
+    let mut whole = 0;
+    for ws in &w.writers {
+        let seqs: Vec<u64> = (0..ws.acked).collect();
+        whole += (w.fetch(i, ws, &seqs).await.len() as u64 == ws.acked) as usize;
+    }
+    whole
+}
+
+#[when(
+    regex = r"^node (\d+) is started, killed with some of the streams back and others not, and started again$"
+)]
+pub async fn killed_as_it_rebuilds(w: &mut Mesh, i: usize) {
+    w.start(i);
+    w.wait_ready(i).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while metric(w, i, "leader0_streams_hot").await == 0 {
+        assert!(Instant::now() < deadline, "node {i} gets nothing back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    w.kill(i);
+    w.start(i);
+    w.wait_ready(i).await;
+    let back = whole(w, i).await;
+    assert!(back < w.writers.len(), "it had all {back} streams back");
+}
+
+#[then(regex = r"^node (\d+) asked its peers for the streams in at most (\d+) requests$")]
+pub async fn asked_in(w: &mut Mesh, i: usize, most: u64) {
+    let asked = metric(w, i, "leader0_peer_requests_total{kind=\"FetchLogs\"}").await;
+    assert!((1..=most).contains(&asked), "{asked} requests");
+}

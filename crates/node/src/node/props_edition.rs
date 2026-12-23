@@ -947,7 +947,6 @@ async fn a_peer_fetches_what_readers_do_not_read_yet() {
         log: owner(1),
         from_seq: 0,
         max_bytes: 1 << 20,
-        times: false,
         end: None,
     };
     assert!(matches!(need(&by_seq), Need::Write("session")));
@@ -958,7 +957,6 @@ async fn a_peer_fetches_what_readers_do_not_read_yet() {
         },
         from_seq: 0,
         max_bytes: 1 << 20,
-        times: false,
         end: None,
     };
     assert!(matches!(need(&plain), Need::Read("session")));

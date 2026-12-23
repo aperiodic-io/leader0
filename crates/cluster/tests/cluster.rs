@@ -720,12 +720,11 @@ async fn a_cursor_read_over_rpc_answers_in_frames_that_fit() {
     let len = u32::from_le_bytes(f.body[..4].try_into().unwrap()) as usize;
     assert_eq!(f.body.len(), 4 + len, "one batch");
     assert_eq!(Batch::parse(f.body.slice(4..)).unwrap().id.first_seq, 19);
-    // repair's FetchLog answers within a frame the same way
+    // an owner's FetchLog answers within a frame the same way
     let fetch = Control::FetchLog {
         log,
         from_seq: 0,
         max_bytes: u32::MAX,
-        times: false,
         end: None,
     };
     let f = mc
@@ -744,7 +743,7 @@ async fn a_cursor_read_over_rpc_answers_in_frames_that_fit() {
     );
 }
 
-/// Forwards connections to `to`, counting the FetchLog requests that pass through.
+/// Forwards connections to `to`, counting the FetchLogs requests that pass through.
 async fn counting_proxy(to: std::net::SocketAddr) -> (String, Arc<AtomicU64>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = format!("tcp://{}", l.local_addr().unwrap());
@@ -763,7 +762,7 @@ async fn counting_proxy(to: std::net::SocketAddr) -> (String, Arc<AtomicU64>) {
                     if f.kind == Kind::Control
                         && matches!(
                             serde_json::from_slice(&f.body),
-                            Ok(Control::FetchLog { .. })
+                            Ok(Control::FetchLogs { .. })
                         )
                     {
                         count.fetch_add(1, Ordering::Relaxed);
@@ -3240,7 +3239,6 @@ mod props_placement {
             log: log.clone(),
             from_seq: 0,
             max_bytes: 1 << 20,
-            times: false,
             end: None,
         };
         let by_id = Control::Fetch {
@@ -6491,7 +6489,6 @@ mod props_move {
             },
             from_seq: 0,
             max_bytes: 1 << 20,
-            times: false,
             end: Some(3),
         };
         let body = Bytes::from(serde_json::to_vec(&fetch).unwrap());
@@ -7628,7 +7625,7 @@ mod model_metrics {
             0.0
         );
         assert_eq!(
-            one(&m, "leader0_peer_requests_total", r#"kind="FetchLog""#),
+            one(&m, "leader0_peer_requests_total", r#"kind="FetchLogs""#),
             0.0
         );
     }

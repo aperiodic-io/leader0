@@ -77,7 +77,7 @@ retention) drops its batches from RAM, 4096 at a time: it gives the store's lock
 slices, so an append (which takes that lock) waits for a slice, not for a segment's batches.
 Between two slices the segment is partly moved, in LSN order: its batches below `cold_end` are
 read from its index, the rest from RAM. A lookup of an older batch (a late retry, `has`/`get`,
-repair's `FetchLog`, a cursor reading old data, retention by stream) reads, per segment whose
+repair's `FetchLogs`, a cursor reading old data, retention by stream) reads, per segment whose
 range covers it, that log's run from the segment's index: one read. A consumer replaying old
 data (a cursor, a seek by time, the event-time read) does those reads on a copy of the stream's
 metadata, without the store's lock, so it does not stall appends. Recovery streams the index
@@ -225,9 +225,11 @@ lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`))
 crates/models/src/parallel_repair.rs), so one that takes requests and answers none holds up its own
 follow, not what the others have; past 8 such peers the others wait for their turn. The pass ends when
 every follow has: such a peer costs it a timeout for its list and one for its log. Peers hold the
-same logs: one follow fetches a log at a time, a page a turn, and one that meets a log being fetched
+same logs: one follow fetches a log at a time, and one that meets a log being fetched
 goes on with the others of its page, then takes whichever is let go of first and fetches what is
-still missing (the other's peer may have failed). It waits a quarter of `rpc_timeout_ms` at most,
+still missing (the other's peer may have failed). One request names up to 1,024 logs (`Control::FetchLogs`), twice as many as the last answer held, so that a
+follow holds no more of them than an answer of 4 MiB brings; the logs an answer did not get to are asked for
+again, and what it brought is committed together. It waits a quarter of `rpc_timeout_ms` at most,
 then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch each, at a time. A
 node's first pass after a start still hears every peer, or its timeout, before it follows any
 (`NodeOf::look`).
@@ -246,11 +248,11 @@ connections. Live feeds relayed to a peer are outside it, each within its connec
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
-`Placement`, `Inventory` (one per page) and `FetchLog` calls, failures included, from any caller),
+`Placement`, `Inventory` (one per page) and `FetchLogs` calls, failures included, from any caller),
 `leader0_lists_pulled_total` (answers to those `Placement` calls that brought a list of nodes: it
 stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
-because this node does not hold the stream; an interrupted scan leaves some unexamined).
+because this node does not hold the stream).
 While a peer cannot read a log this node lacks, the position in the peer's log stays before it, and
 a pass that goes on to the logs after it reads all of the peer's log from there: it does so again
 only after ten times as long as that took, at most a minute (`past_unread_wait`), and the passes
@@ -2195,10 +2197,12 @@ Not built, in the order they are worth building:
 
 ## Upgrading and rolling back
 
-A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
-until it answers and repair has brought it what it missed, then the next. Nodes of the
-release before and of this one serve one cluster together meanwhile. Rolling back is the same
-steps with the older binary.
+A cluster is upgraded all at once, until v1.0: stop every node, replace the binary, start them
+all. Rolling back is the same steps with the older binary. Nodes of the release before and of this
+one do serve one cluster together, but they do not repair from each other (v0.9.0 does not know
+`Control::FetchLogs`): upgraded one at a time, a node lacks what was written while it was down
+until the others run this release too, and a batch two nodes acknowledged may be on none that is up
+while the next one restarts.
 
 The release rule:
 
@@ -2292,12 +2296,10 @@ Config defaults that changed (a config that names the field keeps what it says):
 Tests: `features/upgrade.feature`, on real processes of both releases (no CI job runs it: before
 v1.0 there is no rolling upgrade to keep):
 a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
-`scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
-turn under a writer, with every acknowledged batch served by a node that is up while one is
-down and by every node after repair, then one rolled back; and a node that wrote with write
-caching, whose rollback the previous release refuses (MANIFEST 3); and clients of both releases
-reading each other's acks (peer protocol 12). Not tested: an upgrade that
-skips a release, the
+`scripts/previous-node.sh`), written and read through, and rolled back; and a node that wrote
+with write caching, whose rollback the previous release refuses (MANIFEST 3); and clients of both releases
+reading each other's acks (peer protocol 12). Not tested: every node rolled in
+turn under a writer, an upgrade that skips a release, the
 control plane and the gateway across versions, and
 a rollback with streams out of RAM at scale.
 

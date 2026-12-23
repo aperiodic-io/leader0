@@ -153,6 +153,7 @@ pub fn control_edition(c: &Control) -> Edition {
         }
         Control::Repair
         | Control::Inventory { .. }
+        | Control::FetchLogs { .. }
         | Control::Lacks { .. }
         | Control::Fences { .. } => {
             Edition::Cluster("repair between nodes")
@@ -966,7 +967,9 @@ const CURSOR_FEED_READ: usize = CURSOR_FEED_CHUNK + MAX_BATCH_BYTES;
 /// before it is read or built.
 pub fn answer_bound(c: &Control) -> usize {
     match c {
-        Control::ReadCursor { max_bytes, .. } | Control::FetchLog { max_bytes, .. } => {
+        Control::ReadCursor { max_bytes, .. }
+        | Control::FetchLog { max_bytes, .. }
+        | Control::FetchLogs { max_bytes, .. } => {
             (*max_bytes as usize).min(MAX_FRAME_BYTES / 2) + MAX_BATCH_BYTES
         }
         // a line each
@@ -1707,6 +1710,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::ScopeOf { .. }
         | Control::Admit { .. }
         | Control::Fences { .. }
+        | Control::FetchLogs { .. }
         | Control::Lacks { .. } => Need::All,
     }
 }
@@ -1752,6 +1756,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Suspension { .. }
         | Control::Voters { .. }
         | Control::Fences { .. }
+        | Control::FetchLogs { .. }
         | Control::Lacks { .. } => None,
     }
 }

@@ -224,7 +224,6 @@ async fn a_peer_s_repair_does_not_wait_for_the_tenants_classes() {
         log: Batch::parse(batch("s", 0)).unwrap().id.log,
         from_seq: 0,
         max_bytes: 1 << 10,
-        times: false,
         end: None,
     };
     assert!(control(&node, Ident::Peer(1, 7), &fetch).await.is_ok());

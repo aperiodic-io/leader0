@@ -364,7 +364,6 @@ async fn fetch<A: Addon>(
         },
         from_seq: seq,
         max_bytes,
-        times: false,
         end: Some(end),
     };
     // (`batches`: its refusal in its own words, if not batches)

@@ -82,7 +82,6 @@ async fn a_contested_batch_and_what_follows_it_in_its_log_go_to_no_one_until_set
             log: log("s"),
             from_seq: 0,
             max_bytes: 1 << 20,
-            times: false,
             end: None,
         };
         let body = Bytes::from(serde_json::to_vec(&c).unwrap());

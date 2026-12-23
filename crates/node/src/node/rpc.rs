@@ -4,6 +4,10 @@ use super::*;
 use crate::addon::Addon;
 use leader0_wire::control::Level;
 
+/// How long a node reads for one `Control::FetchLogs`: from a slow disk, the peer's timeout would
+/// pass before a thousand small logs were read.
+const FETCH_FOR: Duration = Duration::from_millis(250);
+
 impl<A: Addon> LocalNode<A> {
     /// A live feed's batches in log order: `b` if it is due, and the batches it releases, by id
     /// (held ones, and ones durable before the feed began that follow it); nothing while its
@@ -266,7 +270,9 @@ impl<A: Addon> LocalNode<A> {
         // classes: it trims by none it has not learnt, and the copies of a tenant's streams
         // must not wait for the control plane to have a leader
         match (&ident, &c) {
-            (Ident::Peer(..), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
+            (Ident::Peer(..), Control::FetchLog { .. } | Control::FetchLogs { .. }) => {
+                self.permit(ident, need(&c))?
+            }
             _ => self.allow(ident, need(&c))?,
         }
         // an owner's requests to the nodes are a node's, which runs the owner (`owner`): an
@@ -642,6 +648,57 @@ impl<A: Addon> LocalNode<A> {
         }
     }
 
+    /// A writer log's batches from `from`, about `max` bytes of them, for who asks: a reader's
+    /// stop at the first contested batch; a peer's repair takes it, settled with its peers after
+    /// (the Replication model's mesh/MC_contested_stalls, where a log with two contents hidden,
+    /// neither acknowledged, stalled for good).
+    fn log_batches_for(
+        &self,
+        ident: Ident,
+        log: &LogId,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<(Bytes, leader0_storage::Lsn)>> {
+        self.expire(&log.stream, crate::store::now_ms());
+        let end = leader0_storage::Lsn::MAX;
+        let batches = match self.peer_own(ident, &log.stream) {
+            true => self.store.log_batches_below(log, from, max, end),
+            false => self.log_batches_shared(log, from, max, end),
+        };
+        batches.map_err(anyhow::Error::msg)
+    }
+
+    /// The answer to a `Control::FetchLogs`: full at `max` bytes, and once it has taken `long` with
+    /// something to say.
+    pub(super) fn fetch_logs(
+        &self,
+        ident: Ident,
+        logs: Vec<(LogId, u64)>,
+        max: usize,
+        long: Duration,
+    ) -> Result<Bytes> {
+        ensure!(logs.len() <= FETCH_LOGS, "a fetch of {} logs", logs.len());
+        let (max, began) = (max.min(MAX_FRAME_BYTES / 2), crate::clock::now());
+        let (mut out, mut times) = (BytesMut::new(), vec![]);
+        for (log, from) in &logs {
+            if !out.is_empty() && (out.len() >= max || crate::clock::elapsed(began) >= long) {
+                break;
+            }
+            let batches = match self.log_batches_for(ident, log, *from, max - out.len()) {
+                Ok(batches) => batches,
+                // (an answer is whole up to its last batch: this log is asked for again)
+                Err(_) if !out.is_empty() => break,
+                Err(e) => return Err(e),
+            };
+            for (b, lsn) in batches {
+                times.push(self.store.time_at(lsn).unwrap_or(0));
+                out.put_u32_le(b.len() as u32);
+                out.put_slice(&b);
+            }
+        }
+        Ok(encode_timed_batches(&times, &out))
+    }
+
     /// Answers a control request `serve` has allowed.
     pub(super) async fn serve_control(
         self: &Arc<Self>,
@@ -686,31 +743,20 @@ impl<A: Addon> LocalNode<A> {
             log,
             from_seq,
             max_bytes,
-            times,
             end,
         } = &c
         {
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             let mut out = BytesMut::new();
-            self.expire(&log.stream, crate::store::now_ms());
-            // (a reader's stops at the first contested batch; a peer's repair takes it, settled
-            // with its peers after: the Replication model's mesh/MC_contested_stalls, where a log
-            // with two contents hidden, neither acknowledged, stalled for good)
-            let batches = match self.peer_own(ident, &log.stream) {
-                true => {
-                    (self.store).log_batches_below(log, *from_seq, max, leader0_storage::Lsn::MAX)
-                }
-                false => self.log_batches_shared(log, *from_seq, max, leader0_storage::Lsn::MAX),
-            };
-            let batches = batches.map_err(anyhow::Error::msg)?;
+            let batches = self.log_batches_for(ident, log, *from_seq, max)?;
             // An owner's fetch of an owner log is refused unless every number from it up to the
             // first batch answered (or the end the owner fetches to; with none named, the end of
             // the log here) is held here, or held as gone: the owner takes what the answer lacks
             // for this node's retention (`Control::Own`'s `gone`), and the node it catches up
             // would hold a hole as gone and vouch for it to a hand-off (crates/models/src/
             // owned.rs, OwnedLists rules `source_says`, `whole_range`). An owner asks for what
-            // this node holds (`passes_on` does not pass it on); a peer's fetch (repair's, an
-            // older node's without `times` too) is answered with what is here.
+            // this node holds (`passes_on` does not pass it on); a peer's fetch is answered
+            // with what is here.
             if log.writer == OWNER && !matches!(ident, Ident::Peer(..)) {
                 let first = batches
                     .first()
@@ -729,15 +775,12 @@ impl<A: Addon> LocalNode<A> {
                 out.put_u32_le(b.len() as u32);
                 out.put_slice(b);
             }
-            // (a repair that asked: when each was accepted, which it logs it with)
-            if *times {
-                let ts: Vec<u64> = (batches.iter())
-                    .map(|(_, lsn)| self.store.time_at(*lsn).unwrap_or(0))
-                    .collect();
-                let body = encode_timed_batches(&ts, &out);
-                return Ok(Frame::new(Kind::TimedBatches, id, body));
-            }
             return Ok(Frame::new(Kind::Batches, id, out.freeze()));
+        }
+        if let Control::FetchLogs { logs, max_bytes } = c {
+            let (node, max) = (self.clone(), max_bytes as usize);
+            let body = blocking(move || node.fetch_logs(ident, logs, max, FETCH_FOR));
+            return Ok(Frame::new(Kind::TimedBatches, id, body.await??));
         }
         if let Control::ReadEvent { log, seq } = &c {
             anyhow::ensure!(
@@ -961,7 +1004,10 @@ impl<A: Addon> LocalNode<A> {
                 let (streams, bytes) = self.store.stored(&prefix, age, crate::store::now_ms())?;
                 ControlResp::Stored { streams, bytes }
             }
-            Control::Fetch { .. } | Control::ReadCursor { .. } | Control::FetchLog { .. } => {
+            Control::Fetch { .. }
+            | Control::ReadCursor { .. }
+            | Control::FetchLog { .. }
+            | Control::FetchLogs { .. } => {
                 unreachable!()
             }
             Control::ReadEvent { .. } => unreachable!(),

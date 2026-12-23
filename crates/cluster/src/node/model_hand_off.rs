@@ -1,7 +1,7 @@
 //! Several streams handed off at once, against real and scripted peers: the Rebalance model's
 //! steps (crates/models/src/rebalance.rs).
 
-use super::follow::model_follow::{log, mesh_of, scripted};
+use super::follow::model_follow::{log, mesh_of, other_fetches, scripted};
 use super::*;
 
 /// Batches a stream.
@@ -293,9 +293,7 @@ async fn logs_left_for_later_are_fetched_within_the_budget_too() {
             assert_eq!(took, [Ok(true)]);
         }
     }
-    let other: Vec<_> = (node.fetching.iter())
-        .map(|l| l.try_lock().unwrap())
-        .collect();
+    let other: Vec<_> = (0..4).map(|l| other_fetches(&node, l)).collect();
     let pass = {
         let node = node.clone();
         tokio::spawn(async move { node.follow_peers(&node.members()).await })

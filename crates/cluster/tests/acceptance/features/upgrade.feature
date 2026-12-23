@@ -7,6 +7,8 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   is taken back across the formats the previous one reads. Where a node has written one it does
   not read (with write caching, MANIFEST 3, which v0.9.0 does not know), that release refuses
   the node's data, loudly, and changes none of it.
+  (No scenario has nodes of the two releases repair from each other: v0.9.0 does not know the
+  request this release's repair asks with, `Control::FetchLogs`.)
   (The previous release is the newest `vX.Y.Z` tag before the commit under test, which
   `scripts/previous-node.sh` builds. A release that writes a new format by default fails the
   rollback steps below: that is the moment to decide it, and to say so here.)
@@ -76,38 +78,6 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     And node 1 is restarted on the previous release, which refuses its log loudly and changes nothing, and then on this release
     And the writer appends 40 more batches
     Then a cursor reads every batch of stream "s" from every node
-
-  # Repair asks a peer for its inventory in the binary format, which both releases speak.
-  # Each repairs from the other: a node of either release that was down catches up from the
-  # rest.
-  @cluster
-  Scenario: A node of this release and nodes of the previous one repair each other
-    Given nodes of the previous release
-    And a 3-node cluster with 1 MiB segments
-    When node 1 is restarted on this release
-    And node 1 is stopped
-    And a writer appends 40 batches of 1000 bytes with 2 copies
-    And node 1 is started
-    And node 2 is stopped
-    And the writer appends 40 more batches
-    And node 2 is started
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
-
-  @nightly
-  @cluster
-  Scenario: Every node is rolled to this release under writes and reads, and one is rolled back
-    Given nodes of the previous release
-    And a 3-node cluster with 1 MiB segments
-    When each node in turn is restarted on this release while a writer appends with 2 copies
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
-    And a cursor reads every batch of stream "s" from every node
-    When node 2 is restarted on the previous release
-    And the writer appends 40 more batches
-    And repair has run on every node
-    Then every acknowledged batch is held by all 3 nodes
-    And a cursor reads every batch of stream "s" from every node
 
   # A feed's request is a stream and a cursor on either release: a reader (a client, a gateway,
   # a node carrying the feed) upgraded before the stream's nodes is still taken by them.

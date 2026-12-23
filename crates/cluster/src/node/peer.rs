@@ -331,7 +331,7 @@ impl<T: Tenancy> NodeOf<T> {
         let counter = match c {
             Control::Placement { .. } => Some(&self.placement_requests),
             Control::Inventory { .. } => Some(&self.inventory_requests),
-            Control::FetchLog { .. } => Some(&self.fetch_requests),
+            Control::FetchLogs { .. } => Some(&self.fetch_requests),
             _ => None,
         };
         if let Some(count) = counter {

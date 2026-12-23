@@ -1115,10 +1115,11 @@ pub const TIMED_PROTOCOL: u32 = 7;
 pub const HOLDERS_PROTOCOL: u32 = 12;
 
 /// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
-/// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
-/// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
-/// a status of every log without its total, read as 0; so a cluster rolls from 9 or later to 13 a
-/// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
+/// (this one's and the one before alone are kept, until 1.0): a node of 9 serves writes and reads
+/// beside this one's (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers a status
+/// of every log without its total, read as 0 (features/upgrade.feature). It does not know
+/// `Control::FetchLogs`, so the two do not repair from each other: a cluster is upgraded all at
+/// once. A node of 8 or below is refused, naming its protocol.
 pub const OLDEST_PEER_PROTOCOL: u32 = 9;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
@@ -1598,6 +1599,9 @@ pub struct FeedChanged {
     pub refused: Vec<(String, String)>,
 }
 
+/// The most logs one `Control::FetchLogs` names.
+pub const FETCH_LOGS: usize = 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Control {
@@ -1608,9 +1612,7 @@ pub enum Control {
         from_time_us: u64,
         limit: u32,
     },
-    /// One writer log's batches from `from_seq`, answered as `Kind::Batches` (repair); with
-    /// `times`, as `Kind::TimedBatches` with each batch's accept time, which repair logs it with
-    /// (a node before it ignores the field, and answers `Batches`).
+    /// One writer log's batches from `from_seq`, answered as `Kind::Batches`.
     /// `end`: an owner's, the end of what it fetches (the run's, or its log's); it takes what
     /// the node lacks below it, up to the node's first batch, as gone, and a node refuses a
     /// fetch it cannot vouch for that far (a node before it ignores the field).
@@ -1618,10 +1620,16 @@ pub enum Control {
         log: LogId,
         from_seq: u64,
         max_bytes: u32,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        times: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<u64>,
+    },
+    /// What a peer's repair lacks of up to `FETCH_LOGS` writer logs, each from the sequence beside
+    /// it: their batches in the order asked, until the answer holds about `max_bytes`, as
+    /// `Kind::TimedBatches`: each with when it was accepted, which repair logs it with. It says nothing of the logs past its last batch (the ParallelRepair
+    /// model's `reached`, crates/models/src/parallel_repair.rs).
+    FetchLogs {
+        logs: Vec<(LogId, u64)>,
+        max_bytes: u32,
     },
     /// Raw batch bytes for the given ids (missing ones are skipped).
     Fetch {

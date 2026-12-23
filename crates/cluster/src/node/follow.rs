@@ -3,7 +3,6 @@
 
 use super::*;
 use futures::stream;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// How many peers a pass follows at once: one that swallows requests holds up its own follow,
 /// and an empty node takes no more than this many pages (4 MiB each) at a time.
@@ -32,22 +31,106 @@ impl<T: Tenancy> NodeOf<T> {
         (fetched, errors, waits)
     }
 
-    /// How long a follow waits for a log another holds (rule `patience`): several pages' time where
-    /// peers answer, and a part of what one that hangs is given.
+    /// How long a follow may hold a log another waits for (rule `patience`): several pages' time
+    /// where peers answer, and a part of what one that hangs is given.
     pub(super) fn patience(&self) -> Duration {
         Duration::from_millis(self.local.cfg.rpc_timeout_ms / 4)
     }
 
-    /// What the follow that fetches `log` holds (rule `wait`). Two logs may share one: a follow
-    /// holds one at a time, so none waits for a follow that waits for it.
-    pub(super) fn fetching_of(&self, log: &LogId) -> &tokio::sync::Mutex<()> {
-        let mut h = DefaultHasher::new();
-        log.hash(&mut h);
-        &self.fetching[h.finish() as usize % self.fetching.len()]
+    /// Takes the first `most` logs of `todo` that no other follow is fetching, or has held for
+    /// longer than `patience`; those that are held go to its end, and those this node has all of
+    /// are done. Empty, with logs left in `todo`: the first of them may be taken after the wait
+    /// it says.
+    pub(super) fn claim(
+        &self,
+        todo: &mut VecDeque<(Frontier, u64)>,
+        most: usize,
+    ) -> (Claims<'_>, Duration) {
+        let (at, patience) = (crate::clock::now(), self.patience());
+        let of = &self.fetching;
+        let (logs, mut wait) = (Vec::new(), patience);
+        let mut page = Claims { of, at, logs };
+        for _ in 0..todo.len() {
+            if page.logs.len() == most {
+                break;
+            }
+            let (t, from) = todo.pop_front().expect("counted");
+            let from = from.max(self.local.store.frontier(&t.log).contiguous);
+            if from >= t.high {
+                continue; // (nothing to fetch, so none to wait for)
+            }
+            let mut held = of.held.lock();
+            let since = held
+                .get(&t.log)
+                .map(|&since| at.saturating_duration_since(since));
+            match since.filter(|&since| since < patience) {
+                Some(since) => {
+                    wait = wait.min(patience - since);
+                    todo.push_back((t, from));
+                }
+                None => {
+                    held.insert(t.log.clone(), at);
+                    page.logs.push((t, from));
+                }
+            }
+        }
+        (page, wait)
+    }
+}
+
+/// The logs the follows are fetching, each with since when.
+#[derive(Default)]
+pub(super) struct Fetching {
+    held: parking_lot::Mutex<HashMap<LogId, Instant>>,
+    let_go: tokio::sync::Notify,
+}
+
+impl Fetching {
+    /// Resolves once a follow lets go of what it holds, from this call on.
+    pub(super) fn let_go(&self) -> impl Future<Output = ()> + '_ {
+        let mut let_go = Box::pin(self.let_go.notified());
+        let_go.as_mut().enable();
+        let_go
+    }
+}
+
+/// The logs a follow fetches with one request, held for it (rule `wait`) until this is dropped,
+/// whether the fetch succeeded or not (rule `release`).
+pub(super) struct Claims<'a> {
+    of: &'a Fetching,
+    at: Instant,
+    pub(super) logs: Vec<(Frontier, u64)>,
+}
+
+impl Drop for Claims<'_> {
+    fn drop(&mut self) {
+        if self.logs.is_empty() {
+            return; // (it would wake the other follows that wait, and they this one)
+        }
+        let mut held = self.of.held.lock();
+        for (t, _) in &self.logs {
+            // (not one another follow took over since: rule `patience`)
+            if held.get(&t.log) == Some(&self.at) {
+                held.remove(&t.log);
+            }
+        }
+        drop(held);
+        self.of.let_go.notify_waiters();
     }
 }
 
 /// Several follows at once against scripted and real peers, as the ParallelRepair model's steps.
+/// How many logs the next request for logs names, the last having named `asked` of the `most` it
+/// might, and its answer got to `reached` of them: twice as many if it had room for them all, else
+/// as many as it had room for. A follow holds the logs it asks for, and one that held more than an
+/// answer brings would keep them from the others.
+pub(super) fn next_most(most: usize, asked: usize, reached: usize) -> usize {
+    match reached == asked {
+        true => (2 * reached).min(FETCH_LOGS).max(most),
+        false => reached,
+    }
+}
+
 #[cfg(test)]
 pub(super) mod model_follow {
     use super::*;
@@ -225,8 +308,24 @@ pub(super) mod model_follow {
         }
     }
 
+    /// Another follow, which fetches log `l` till this is dropped.
+    pub(in crate::node) fn other_fetches(node: &Node, l: usize) -> Claims<'_> {
+        let t = Frontier {
+            log: log(l),
+            contiguous: 9,
+            high: 9,
+        };
+        let (held, _) = node.claim(&mut VecDeque::from([(t, 0)]), 1);
+        assert_eq!(held.logs.len(), 1);
+        held
+    }
+
     fn holds(node: &Node, l: usize) -> u64 {
-        node.local.store.frontier(&log(l)).contiguous
+        holds_of(node, &log(l))
+    }
+
+    fn holds_of(node: &Node, log: &LogId) -> u64 {
+        node.local.store.frontier(log).contiguous
     }
 
     /// Peers 1 to `held.len()`, each with the batches `held` gives it of each log, and node 0
@@ -277,14 +376,12 @@ pub(super) mod model_follow {
     async fn a_log_another_follow_fetches_is_waited_for_after_the_page_s_others() {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh(d.path(), &[vec![3; 8]]).await;
-        let gate = |l| node.fetching_of(&log(l)) as *const _;
-        let other = (1..8).find(|&l| gate(l) != gate(0)).unwrap();
-        let held = node.fetching_of(&log(0)).try_lock().unwrap();
+        let held = other_fetches(&node, 0);
         let pass = {
             let node = node.clone();
             tokio::spawn(async move { node.follow_peers(&node.members()).await })
         };
-        while holds(&node, other) < 3 {
+        while (1..8).any(|l| holds(&node, l) < 3) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -307,7 +404,7 @@ pub(super) mod model_follow {
     async fn a_log_held_by_a_follow_that_hangs_is_fetched_from_the_peer_that_answers() {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh_of(d.path(), &[vec![3; 4]], |c| c.rpc_timeout_ms = 4_000).await;
-        let _hangs = node.fetching_of(&log(0)).try_lock().unwrap();
+        let _hangs = other_fetches(&node, 0);
         // (a part of what a peer that hangs is given, not more than it)
         assert!(node.patience() < Duration::from_millis(4_000));
         let all = node.members();
@@ -325,20 +422,18 @@ pub(super) mod model_follow {
     async fn of_the_logs_waited_for_the_first_let_go_of_goes_first() {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh(d.path(), &[vec![3; 8]]).await;
-        let gate = |l| node.fetching_of(&log(l)) as *const _;
         // (the inventory names them in its log's order: 0 first)
-        let other = (1..8).find(|&l| gate(l) != gate(0)).unwrap();
-        let first = node.fetching_of(&log(0)).try_lock().unwrap();
-        let second = node.fetching_of(&log(other)).try_lock().unwrap();
+        let first = other_fetches(&node, 0);
+        let second = other_fetches(&node, 1);
         let pass = {
             let node = node.clone();
             tokio::spawn(async move { node.follow_peers(&node.members()).await })
         };
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(holds(&node, other), 0);
+        assert_eq!(holds(&node, 1), 0);
         drop(second);
         let t = crate::clock::now();
-        while holds(&node, other) < 3 {
+        while holds(&node, 1) < 3 {
             assert!(
                 crate::clock::elapsed(t) < Duration::from_secs(10),
                 "behind log 0"
@@ -394,7 +489,8 @@ pub(super) mod model_follow {
             high: 5,
         };
         let peer = node.members().peers[0].clone();
-        let fetch = node.fetch_missing(&peer, vec![gone]);
+        let mut most = 1;
+        let fetch = node.fetch_missing(&peer, vec![gone], &mut most);
         let fetched = tokio::time::timeout(Duration::from_secs(20), fetch).await;
         assert_eq!(fetched.expect("asked for ever").unwrap(), 0);
         assert_eq!(node.fetch_requests.load(Ordering::Relaxed), 1);
@@ -403,34 +499,196 @@ pub(super) mod model_follow {
         }
     }
 
-    /// Why (rule `release`): a follow that has all of a log is done with it. One that waited for
-    /// the log again after its last page stood behind the follow it had just let go to.
+    /// Why: a node replaced empty fetched one log a request, so a million streams of an event each
+    /// took a million. Logs that fit an answer come together, twice as many a request as the
+    /// last, and the next page of the peer's inventory goes on with as many: begun again from
+    /// one, a page of 256 logs took nine.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_follow_that_has_all_of_a_log_does_not_wait_for_it_again() {
+    async fn many_small_logs_come_in_few_requests() {
         let d = tempfile::tempdir().unwrap();
-        let (node, up) = mesh(d.path(), &[vec![2]]).await;
-        let held = node.fetching_of(&log(0)).try_lock().unwrap();
-        // (another follow, queued for the log: it has it as soon as the first page is stored,
-        // and keeps it)
-        let other = node.clone();
-        let other = tokio::spawn(async move {
-            let _g = other.fetching_of(&log(0)).lock().await;
-            std::future::pending::<()>().await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let all = Frontier {
-            log: log(0),
+        let (node, up) = mesh(d.path(), &[vec![2; 300]]).await;
+        let peer = node.members().peers[0].clone();
+        let of = |l| Frontier {
+            log: log(l),
             contiguous: 2,
             high: 2,
         };
-        let peer = node.members().peers[0].clone();
-        let fetch = node.fetch_log(&peer, all, Some(held));
-        // (its patience is 15 s here: `mesh`'s rpc_timeout_ms is 60 s)
-        let fetched = tokio::time::timeout(Duration::from_secs(10), fetch).await;
-        assert_eq!(fetched.expect("waited for the log again").unwrap(), 2);
-        other.abort();
+        let (mut most, mut fetched) = (1, 0);
+        for page in 0..3 {
+            let page = (page * 100..(page + 1) * 100).map(of).collect();
+            fetched += node.fetch_missing(&peer, page, &mut most).await.unwrap();
+        }
+        assert_eq!(fetched, 600);
+        assert!((0..300).all(|l| holds(&node, l) == 2));
+        // (1, 2, 4 ... 32 and the 37 left of the first page; one for 74, and what is left)
+        let asked = node.fetch_requests.load(Ordering::Relaxed);
+        assert!(asked <= 7 + 2 + 1, "{asked} requests");
         for n in up {
             n.shutdown().await;
+        }
+    }
+
+    proptest! {
+        /// Why: a follow holds the logs it asks for, so one that asks for more than an answer
+        /// brings keeps them from the others; and one that asks for few takes a request for each.
+        /// From a peer whose answers have room for `room` logs, then for `later`: it is never
+        /// asked for more than twice what it has room for, nor for none, but the once its
+        /// answers shrink, and comes to ask for as many as there is room for in a request a doubling.
+        #[test]
+        fn a_follow_asks_for_as_many_logs_as_an_answer_has_room_for(
+            room in 1usize..400, later in 1usize..400, few in 1usize..400,
+        ) {
+            let mut most = 1;
+            for room in [room, later] {
+                most = next_most(most, most, most.min(room));
+                for _ in 0..10 {
+                    prop_assert!((1..=FETCH_LOGS.min(2 * room)).contains(&most), "{most} of {room}");
+                    most = next_most(most, most, most.min(room));
+                }
+                prop_assert!(2 * most > room.min(FETCH_LOGS), "{most} of {room}");
+            }
+            // (the last few logs of a page, all brought, make the next page's request no smaller)
+            let few = few.min(most);
+            prop_assert!(next_most(most, few, few) >= most);
+        }
+    }
+
+    /// Why: a follow that finds every log held waits for one to be let go of, with an empty claim
+    /// of its own to drop. That woke the others that waited, and each of them it: two waiting
+    /// follows turned as fast as they could for as long as a third held a log.
+    #[tokio::test]
+    async fn a_claim_of_no_log_wakes_no_one() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(cfg(0, d.path())).await.unwrap();
+        let held = other_fetches(&node, 0);
+        let mut waits = Box::pin(node.fetching.let_go());
+        let mut todo = VecDeque::from([(
+            Frontier {
+                log: log(0),
+                contiguous: 1,
+                high: 1,
+            },
+            0,
+        )]);
+        let (none, _) = node.claim(&mut todo, 1);
+        assert!(none.logs.is_empty());
+        drop(none);
+        let woken = tokio::time::timeout(Duration::from_millis(50), &mut waits);
+        assert!(woken.await.is_err());
+        drop(held);
+        let woken = tokio::time::timeout(Duration::from_secs(20), waits);
+        assert!(woken.await.is_ok());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        /// Why (rule `reached`): an answer is cut where it is full. Whatever a peer holds of the
+        /// logs its inventory named, in batches of any size, and however small its answers are,
+        /// the node gets all of it: a log the answer did not get to is not taken for one the
+        /// peer holds no more of.
+        #[test]
+        fn a_cut_answer_loses_no_log(
+            sizes in proptest::collection::vec(proptest::collection::vec(1usize..3000, 0..4), 1..12),
+            named in proptest::collection::vec(0u64..2, 12),
+            max in 1u32..6000,
+        ) {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+            rt.unwrap().block_on(async {
+                let d = tempfile::tempdir().unwrap();
+                let (node, up) = mesh(d.path(), &[vec![]]).await;
+                for (l, sizes) in sizes.iter().enumerate() {
+                    for (seq, size) in sizes.iter().enumerate() {
+                        let b = Batch::encode(&log(l), seq as u64, &[(seq as u64, &vec![1; *size][..])]);
+                        let took = up[0].local.take(&[Batch::parse(b.unwrap()).unwrap()]).await;
+                        prop_assert_eq!(took.unwrap(), [Ok(true)]);
+                    }
+                }
+                let peer = node.members().peers[0].clone();
+                // (an inventory that names a batch the peer's retention took since, of some)
+                let mut todo: Vec<(Frontier, u64)> = (sizes.iter().zip(&named).enumerate())
+                    .map(|(l, (s, gone))| (s.len() as u64 + gone, log(l)))
+                    .map(|(high, log)| (Frontier { log, contiguous: high, high }, 0))
+                    .collect();
+                let (mut fetched, mut pages) = (0, 0);
+                while !todo.is_empty() {
+                    let (n, reached, left) = node.fetch_page(&peer, &todo, max).await.unwrap();
+                    prop_assert!((1..=todo.len()).contains(&reached));
+                    prop_assert!(n > 0 || left.is_empty(), "an answer of nothing leaves nothing");
+                    // (what is left keeps its order, and goes on from what came)
+                    prop_assert!(left.iter().all(|(t, from)| *from >= holds_of(&node, &t.log)));
+                    (fetched, pages, todo) = (fetched + n, pages + 1, left);
+                }
+                let all: usize = sizes.iter().map(|s| s.len()).sum();
+                prop_assert_eq!(fetched, all as u64);
+                for (l, sizes) in sizes.iter().enumerate() {
+                    prop_assert_eq!(holds(&node, l), sizes.len() as u64);
+                }
+                // (each answer brings a batch, but the last)
+                prop_assert!(pages <= all + 1);
+                up[0].shutdown().await;
+                Ok(())
+            })?;
+        }
+
+        /// Why (rules `wait`, `patience`, `release`): which follow fetches a log is what keeps
+        /// each batch from coming once a peer, and none from coming at all. Against a list of
+        /// who holds what: a claim takes the first logs that are free, held too long, or let go
+        /// of, and no more than it may; leaves those held and says till when; and lets go only
+        /// of what is still its own.
+        #[test]
+        fn a_claim_takes_the_first_logs_no_other_follow_holds(
+            steps in proptest::collection::vec((0usize..6, any::<bool>(), 1usize..5), 1..30),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            rt.unwrap().block_on(async {
+                let d = tempfile::tempdir().unwrap();
+                let node = Node::open(cfg(0, d.path())).await.unwrap();
+                // the claims alive, each with the logs it still holds; and a log of no batch lacked
+                let mut alive: Vec<(Claims, BTreeSet<usize>)> = vec![];
+                for (i, late, most) in steps {
+                    if late && i < alive.len() {
+                        // (held for longer than the patience: any other may take them)
+                        let (claims, of) = &mut alive[i];
+                        let old = claims.at.checked_sub(node.patience()).unwrap();
+                        for &l in of.iter() {
+                            node.fetching.held.lock().insert(log(l), old);
+                        }
+                        claims.at = old;
+                    } else if i < alive.len() {
+                        alive.swap_remove(i);
+                    }
+                    let held = |l: usize| alive.iter().any(|(c, of)| {
+                        of.contains(&l) && crate::clock::elapsed(c.at) < node.patience()
+                    });
+                    let high = |l| (l != 3) as u64;
+                    let all = (0..6).map(|l| (Frontier { log: log(l), contiguous: 1, high: high(l) }, 0));
+                    let mut todo: VecDeque<_> = all.collect();
+                    let free: Vec<usize> = (0..6).filter(|&l| l != 3 && !held(l)).take(most).collect();
+                    let (claims, wait) = node.claim(&mut todo, most);
+                    let logs = |of: &mut dyn Iterator<Item = &(Frontier, u64)>| {
+                        of.map(|(t, _)| t.log.clone()).collect::<Vec<_>>()
+                    };
+                    let took = logs(&mut claims.logs.iter());
+                    prop_assert_eq!(&took, &free.iter().map(|&l| log(l)).collect::<Vec<_>>());
+                    // (every other log it lacks a batch of is still to fetch)
+                    let mut rest: Vec<_> = took.into_iter().chain(logs(&mut todo.iter())).collect();
+                    rest.sort_by(|a, b| a.stream.cmp(&b.stream));
+                    rest.dedup();
+                    let lacked = (0..6).filter(|&l| high(l) > 0).map(log).collect::<Vec<_>>();
+                    prop_assert!(lacked.iter().all(|l| rest.contains(l)));
+                    prop_assert!(wait <= node.patience() && !wait.is_zero());
+                    for (_, of) in &mut alive {
+                        of.retain(|l| !free.contains(l));
+                    }
+                    alive.push((claims, free.into_iter().collect()));
+                    let now: BTreeSet<_> = alive.iter().flat_map(|(_, of)| of.iter().map(|&l| log(l).stream)).collect();
+                    let said: BTreeSet<_> = node.fetching.held.lock().keys().map(|l| l.stream.clone()).collect();
+                    prop_assert_eq!(said, now);
+                }
+                drop(alive);
+                prop_assert!(node.fetching.held.lock().is_empty());
+                Ok(())
+            })?;
         }
     }
 

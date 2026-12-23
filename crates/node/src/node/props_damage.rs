@@ -434,3 +434,58 @@ async fn a_feed_ends_with_the_error_at_a_held_batch_that_stopped_reading() {
     assert_eq!(got.last().map(|f| f.kind), Some(Kind::Error));
     feed.await.unwrap();
 }
+
+/// Why (the ParallelRepair model's `reached`): a peer takes the logs before an answer's last batch
+/// for done. An answer that skipped a log that does not read, or went on past what it may
+/// hold, would have the peer pass over batches this node has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_of_several_logs_stops_at_what_does_not_read_and_where_it_is_full() {
+    let d = tempfile::tempdir().unwrap();
+    let node = node(&d).await;
+    let log = |i: u64| LogId {
+        stream: format!("s{i}"),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    for i in 0..4 {
+        let b = Batch::encode(&log(i), 0, &[(i, &payload(i)[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+    }
+    let fetch = |logs: Vec<u64>, max: usize, long: Duration| {
+        let logs = logs.into_iter().map(|i| (log(i), 0)).collect();
+        let body = node.fetch_logs(Ident::Peer(1, 7), logs, max, long)?;
+        let (times, all) = decode_timed_batches(body)?;
+        assert!(times.iter().all(|&t| t > 0));
+        let (mut rest, mut got) = (&all[..], vec![]);
+        while !rest.is_empty() {
+            let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let b = Batch::parse(all.slice_ref(&rest[4..4 + n]))?;
+            got.push(b.id.log.stream);
+            rest = &rest[4 + n..];
+        }
+        anyhow::Ok(got)
+    };
+    let long = Duration::from_secs(60);
+    assert_eq!(
+        fetch(vec![2, 0, 3], 1 << 20, long).unwrap(),
+        ["s2", "s0", "s3"]
+    );
+    // (of one the node holds nothing of, nothing)
+    assert_eq!(fetch(vec![9, 0], 1 << 20, long).unwrap(), ["s0"]);
+    // full, in bytes or in time: after the first that brings something
+    assert_eq!(fetch(vec![0, 1], 1, long).unwrap(), ["s0"]);
+    assert_eq!(
+        fetch(vec![9, 1, 2], 1 << 20, Duration::ZERO).unwrap(),
+        ["s1"]
+    );
+    damage(&d, 1);
+    assert_eq!(fetch(vec![0, 1, 2], 1 << 20, long).unwrap(), ["s0"]);
+    assert!(
+        fetch(vec![1, 2], 1 << 20, long).is_err(),
+        "not taken for none"
+    );
+    let many = |n| vec![9; n];
+    assert!(fetch(many(FETCH_LOGS), 1 << 20, long).unwrap().is_empty());
+    let e = fetch(many(FETCH_LOGS + 1), 1 << 20, long).unwrap_err();
+    assert!(e.to_string().contains("a fetch of 1025 logs"), "{e}");
+}

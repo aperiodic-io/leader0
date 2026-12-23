@@ -1067,7 +1067,7 @@ mod model_owner {
         c: &Cluster,
         peer: bool,
         (stream, epoch): (&str, u64),
-        (from_seq, end, times): (u64, Option<u64>, bool),
+        (from_seq, end): (u64, Option<u64>),
     ) -> anyhow::Result<Kind> {
         let f = Control::FetchLog {
             log: LogId {
@@ -1077,7 +1077,6 @@ mod model_owner {
             },
             from_seq,
             max_bytes: 1 << 20,
-            times,
             end,
         };
         let body = Bytes::from(serde_json::to_vec(&f).unwrap());
@@ -1134,26 +1133,23 @@ mod model_owner {
     /// holds it as gone, and vouches for it to a hand-off. A node refuses an owner's (a
     /// client's) fetch at a number it neither holds nor holds as gone (it gave the stream up);
     /// past its own retention, or what an owner said went, it answers what follows. A peer's
-    /// fetch (repair's, with `times` or, from a node before an earlier change, without) is answered with
-    /// what is here, as before: an older peer's repair pass is not cut short at the hole.
+    /// fetch is answered with what is here.
     #[test]
     fn a_fetch_at_a_number_the_node_does_not_hold_is_refused_to_an_owner() {
         let (rt, c) = shared();
         rt.block_on(async {
             let s = ("o/hole", 7);
             assert_eq!(own_at(c, s, Some(1), 0, 2).await, 0);
-            let hole = fetch_at(c, false, s, (0, None, false)).await;
+            let hole = fetch_at(c, false, s, (0, None)).await;
             assert!(hole.is_err(), "an owner's fetch at the hole: {hole:?}");
-            let peer = fetch_at(c, true, s, (0, None, false)).await;
-            assert_eq!(peer.unwrap(), Kind::Batches, "an older peer's repair");
-            let peer = fetch_at(c, true, s, (0, None, true)).await;
-            assert_eq!(peer.unwrap(), Kind::TimedBatches, "repair's");
+            let peer = fetch_at(c, true, s, (0, None)).await;
+            assert_eq!(peer.unwrap(), Kind::Batches, "a peer's");
             assert_eq!(own_at(c, s, None, 1, 2).await, 2, "held, past what went");
-            let past = fetch_at(c, false, s, (0, None, false)).await;
+            let past = fetch_at(c, false, s, (0, None)).await;
             assert_eq!(past.unwrap(), Kind::Batches, "past what an owner said went");
             // a log the node never had (a fetch passed to it before an earlier change's review)
             for end in [Some(1), None] {
-                let never = fetch_at(c, false, ("o/never", 7), (0, end, false)).await;
+                let never = fetch_at(c, false, ("o/never", 7), (0, end)).await;
                 assert!(never.is_err(), "to {end:?}, a log it never had: {never:?}");
             }
         });
@@ -1173,22 +1169,22 @@ mod model_owner {
             assert_eq!(own_at(c, s, Some(4), 0, 4).await, 0);
             assert_eq!(own_at(c, s, None, 2, 4).await, 2);
             for end in [None, Some(5)] {
-                let hole = fetch_at(c, false, s, (1, end, false)).await;
+                let hole = fetch_at(c, false, s, (1, end)).await;
                 assert!(hole.is_err(), "to {end:?}, gone to the hole: {hole:?}");
             }
-            let to = fetch_at(c, false, s, (1, Some(2), false)).await;
+            let to = fetch_at(c, false, s, (1, Some(2))).await;
             assert_eq!(to.unwrap(), Kind::Batches, "to the end of what went");
-            let at = fetch_at(c, false, s, (4, Some(5), false)).await;
+            let at = fetch_at(c, false, s, (4, Some(5))).await;
             assert_eq!(at.unwrap(), Kind::Batches, "at the batch");
             // gone 0..2 and no batch: to its end, and no further; an owner before an earlier change names
             // no end, and the node vouches for its log's end alone
             let s = ("o/range-none", 7);
             assert_eq!(own_at(c, s, None, 2, 2).await, 2);
             for end in [Some(2), None] {
-                let to = fetch_at(c, false, s, (0, end, false)).await;
+                let to = fetch_at(c, false, s, (0, end)).await;
                 assert_eq!(to.unwrap(), Kind::Batches, "to {end:?}");
             }
-            let past = fetch_at(c, false, s, (0, Some(3), false)).await;
+            let past = fetch_at(c, false, s, (0, Some(3))).await;
             assert!(past.is_err(), "past what went: {past:?}");
         });
     }

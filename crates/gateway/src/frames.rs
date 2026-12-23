@@ -1180,7 +1180,6 @@ mod props {
                 },
                 from_seq: 0,
                 max_bytes: 1 << 20,
-                times: false,
                 end: None,
             },
         ];

@@ -847,7 +847,6 @@ async fn no_read_serves_what_is_past_a_stream_s_age_limit_though_no_pass_ran() {
         log: log(stream),
         from_seq: 0,
         max_bytes: 1 << 20,
-        times: false,
         end: None,
     };
     assert_eq!(batches(&node, &cursor("s/1")).await, [0u64; 0]);

@@ -129,9 +129,9 @@ A hand-off moves several streams at once, within a budget of bytes a second for 
 reports what is left. It stops while the write gate is shut. A stream is given up only when each of
 its nodes has said it holds all of it, as now.
 
-## 10. Rebuilding a replaced node
+## 10. Rebuilding a replaced node (built)
 
-A `FetchLog` names several logs, and an empty node asks the peers of its group for disjoint
+A `FetchLogs` names several logs, and an empty node asks the peers of its group for disjoint
 shares of its streams at once. A share whose peer fails goes to another peer. A peer's position moves
 only when the shares it stood for are stored, from whichever peer they came.
 

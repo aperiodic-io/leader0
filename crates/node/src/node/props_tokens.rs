@@ -125,6 +125,13 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
             read,
         ),
         (Control::Latest { stream: s.clone() }, read),
+        (
+            Control::FetchLogs {
+                logs: vec![(log(), 0)],
+                max_bytes: 1,
+            },
+            Need::All,
+        ),
         (Control::Delete { stream: s.clone() }, Need::Write("acme/1")),
         (
             Control::DeleteOwned {
@@ -150,7 +157,6 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
                 log: log(),
                 from_seq: 0,
                 max_bytes: 1,
-                times: false,
                 end: None,
             },
             read,

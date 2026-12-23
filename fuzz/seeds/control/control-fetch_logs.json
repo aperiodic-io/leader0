@@ -1,0 +1,1 @@
+{"op":"fetch_logs","logs":[[{"stream":"t/s","writer":"w","epoch":1},0],[{"stream":"t/s","writer":"x","epoch":2},7]],"max_bytes":4096}

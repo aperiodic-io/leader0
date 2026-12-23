@@ -39,3 +39,15 @@ Feature: A node that stays unreachable is replaced with no operator
     When node 2 is killed
     And the operator sets "replace_after_ms" to 1000 in node 2's config
     Then node 2 refuses to start, saying "replace_after_ms 1000: at least 6000"
+
+  @cluster
+  Scenario: A node that lost its disk gets its streams back many a request, though it is killed as it does
+    Given a 3-node cluster with 1 MiB segments, where a node copies at most 32 KiB a second
+    When a writer appends 2 batches of 100 bytes to each of 300 streams with 3 copies
+    And node 2 is stopped
+    And node 2's data directory is wiped
+    And node 2 is started, killed with some of the streams back and others not, and started again
+    And the cluster has settled
+    Then node 2 asked its peers for the streams in at most 60 requests
+    And each of the streams is stored on exactly 3 nodes
+    And a cursor reads every batch of each of the streams from every node

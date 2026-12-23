@@ -477,7 +477,6 @@ async fn fetch_log<T: Tenancy>(
         },
         from_seq: seq,
         max_bytes,
-        times: false,
         // (the end of what `sync` takes what the node lacks below as gone)
         end: Some(end),
     };

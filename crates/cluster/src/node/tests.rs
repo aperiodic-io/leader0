@@ -643,7 +643,7 @@ mod props_tokens {
                 Control::Commit { group: "g".into(), stream: s(), cursor: vec![("w".into(), 1, 1)], generation: 0 },
                 Control::Position { group: "g".into(), stream: s() },
                 Control::Latest { stream: s() },
-                Control::FetchLog { log: log(stream), from_seq: 0, max_bytes: 1 << 10, times: false, end: None },
+                Control::FetchLog { log: log(stream), from_seq: 0, max_bytes: 1 << 10, end: None },
                 Control::Fetch { ids: vec![BatchId { log: log(stream), first_seq: 0 }] },
                 Control::Status,
                 Control::Inventory { from: 0, max: 1, incarnation: 0, format: INVENTORY_FORMAT, asker: 0, placement: None, },
@@ -8286,7 +8286,7 @@ mod model_acked {
         for line in [
             "leader0_repair_pass_seconds_count 3",
             "leader0_peer_requests_total{kind=\"Inventory\"} 3",
-            "leader0_peer_requests_total{kind=\"FetchLog\"} 3",
+            "leader0_peer_requests_total{kind=\"FetchLogs\"} 3",
             "leader0_inventory_frontiers_total 3",
             "leader0_inventory_frontiers_dropped_total 0",
         ] {
@@ -9520,14 +9520,14 @@ mod model_replicate_many {
         };
         // (a batch of no bytes is none, not the answer's end)
         *answer.lock() = (Kind::TimedBatches, Bytes::new(), 5);
-        let empty = node.fetch_missing(&p, vec![frontier(&a)]).await;
+        let empty = node.fetch_missing(&p, vec![frontier(&a)], &mut 1).await;
         assert!(empty.is_err(), "{empty:?}");
         let sent = Batch::parse(a.clone()).unwrap().id;
         for (kind, x) in [(Kind::Batches, a.clone()), (Kind::Ack, b.clone())] {
             // (`a`'s bytes whatever is asked: never logged)
             *answer.lock() = (kind, a.clone(), 0);
             let e = node
-                .fetch_missing(&p, vec![frontier(&x)])
+                .fetch_missing(&p, vec![frontier(&x)], &mut 1)
                 .await
                 .unwrap_err();
             let named = format!("unexpected fetch response {kind:?}");
@@ -9552,7 +9552,12 @@ mod model_replicate_many {
         let before = crate::store::now_ms();
         for (x, t) in [(&a, 0u64), (&b, 4242)] {
             *answer.lock() = (Kind::TimedBatches, x.clone(), t);
-            assert_eq!(node.fetch_missing(&p, vec![frontier(x)]).await.unwrap(), 1);
+            assert_eq!(
+                node.fetch_missing(&p, vec![frontier(x)], &mut 1)
+                    .await
+                    .unwrap(),
+                1
+            );
             let id = Batch::parse(x.clone()).unwrap().id;
             let got = node.local.store.time_of_batch(&id).unwrap();
             match t {

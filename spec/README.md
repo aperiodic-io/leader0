@@ -450,7 +450,7 @@ manifests' targets, no live ingestion):
 
 | Criterion | Scenario | What it asserts |
 |---|---|---|
-| Rolling upgrade under traffic, and back | `features/upgrade.feature`: every node rolled to this release under writes and reads, one rolled back (`@nightly`); a node of this release beside the previous release's, rolled back; and "A retried batch stays a duplicate and a saved position holds, through an upgrade and a rollback" | every acknowledged batch read byte for byte by a cursor from every node, each once; a producer's retry of a batch it sent before the upgrade is acknowledged after it and after the rollback and stored once; other bytes under its identity refused; a reader group's position committed on the previous release reads back on this one, and one committed on this one on the previous, and a reader resuming from it reads exactly the batches after it |
+| Rolling upgrade under traffic, and back | `features/upgrade.feature`: a node of this release beside the previous release's, rolled back; and "A retried batch stays a duplicate and a saved position holds, through an upgrade and a rollback" | every acknowledged batch read byte for byte by a cursor from every node, each once; a producer's retry of a batch it sent before the upgrade is acknowledged after it and after the rollback and stored once; other bytes under its identity refused; a reader group's position committed on the previous release reads back on this one, and one committed on this one on the previous, and a reader resuming from it reads exactly the batches after it |
 | Standalone to cluster import, authorized export back | `features/import.feature` | a Community node's data directory served by the clustered node, taken to three copies on three nodes by a new list, then a stopped node exported (`leader0-node backup`, the operator's, with the node's config) and restored into an empty Community node: the same three assertions each way. The export is refused unless the list gives the node every stream and no log it holds has a gap repair has not filled (`short_export`, `node::props_export`, failed first; `--partial` exports what it holds), and a backup or export of a directory with no log or no stream is refused (`backup::props::a_backup_of_a_directory_with_no_log_or_no_stream_is_refused`, failed first: an empty file was written) |
 | Licence expiry | `features/entitlement.feature`: "An expired entitlement keeps serving and refuses a new tenant", "... refuses a node joining and the cluster keeps its data", and "A node killed and restarted after the entitlement expired loses no acknowledged batch" | expiry refuses a new tenant and a node joining, nothing else: a node restarted under an expired entitlement starts, and every batch acknowledged before and after the expiry is held by every node |
 | A node rejects unsupported formats before writing | `features/formats.feature`, above | |
@@ -2299,7 +2299,7 @@ byte), a damaged byte is refused or read as exactly the bytes it now is, and any
 its magic, or none, never panic (`an_inventory_reads_back_in_binary_and_json_or_damage_is_refused`).
 That a node answers in binary and refuses an ask for another format is
 `node::tests::props::an_inventory_is_answered_in_binary_and_an_ask_for_another_format_is_refused`,
-and nodes of both releases repairing each other is `features/upgrade.feature`. Not verified: a
+and nodes of v0.9.0 and of this release do not repair from each other. Not verified: a
 Kani proof of `Inventory::decode` (not attempted: it builds `String`s and a `Vec`, returns
 anyhow errors and falls back to serde_json, what keeps Kani from finishing the other codecs
 here). The encoding is no step of `Inventory`: it adds no message, retry or state.
@@ -4048,8 +4048,8 @@ pinned commit, which is no longer served. A rollback to it is taken and read bac
 node that wrote with write caching, whose MANIFEST 3 it refuses (that scenario starts from
 v0.9.0, the release that reads no MANIFEST 3). A release that writes another format by default
 fails the rollback steps, to be decided then. Not run: a rollback of a node that records one it
-settled without (placement format 5, which v0.9.0 refuses), and the control plane across
-releases. No CI job runs the `@upgrade`
+settled without (placement format 5, which v0.9.0 refuses), the control plane across releases,
+and repair between them: v0.9.0 does not know `Control::FetchLogs`. No CI job runs the `@upgrade`
 scenarios: there is no backward compatibility or rolling upgrade before v1.0 (the owner's
 decision), so they are not a gate, and go with the old-version code.
 
@@ -5667,11 +5667,10 @@ which is named without its addresses, and which no node takes from another.
 
 | Part | Tool | What it holds | Where |
 |---|---|---|---|
-| A pass that follows two peers at once, which hold any of the same batches of two logs and log more meanwhile; either follow fails at any step | `leader0-models` (`ParallelRepair`: one pass in `pr`, two in `nightly`) | `Skipped`: no position is past a batch the node lacks once the follow is over. `Settled`: a pass with no error brought every batch a peer held as it began. `Leaked`: no log is held for a follow that ended. `HeldUp`: a follow whose peer answers is never left with nothing to do. Rules off that fail: `wait`, `after`, `every`, `release`, `patience` | `crates/models/src/parallel_repair.rs` |
-| The same, in the code | cluster tests against scripted and real peers, proptest | A peer that hangs holds up its own follow alone, and no more than 8 are followed at once; a log another follow fetches is waited for, after the page's others; whatever each of three peers holds and whether one is down, a pass brings every batch one that is up holds and asks for a log once for each length of it at most; a log held by a follow that hangs is fetched all the same, and of several waited for the first let go of goes first | `node::follow::model_follow`, `features/mesh.feature` |
+| A pass that follows two peers at once, which hold any of the same batches of two logs and log more meanwhile; either follow fails at any step; a request names any of the page's logs, and its answer is cut after any batch | `leader0-models` (`ParallelRepair`: one pass in `pr`, two in `nightly`) | `Skipped`: no position is past a batch the node lacks once the follow is over. `Settled`: a pass with no error brought every batch a peer held as it began. `Leaked`: no log is held for a follow that ended. `HeldUp`: a follow whose peer answers is never left with nothing to do. Rules off that fail: `wait`, `after`, `every`, `release`, `patience`, `reached` | `crates/models/src/parallel_repair.rs` |
+| The same, in the code | cluster tests against scripted and real peers, proptest | A peer that hangs holds up its own follow alone, and no more than 8 are followed at once; a log another follow fetches is waited for, after the page's others; whatever each of three peers holds and whether one is down, a pass brings every batch one that is up holds and asks for a log once for each length of it at most; a log held by a follow that hangs is fetched all the same, and of several waited for the first let go of goes first; the logs a follow takes agree with a list of who holds what; answers cut anywhere lose no log; many small logs come in few requests | `node::follow::model_follow`, `features/mesh.feature`, `features/replace.feature` |
 
-Not modelled: two logs whose hashes share a lock (a follow holds one at a time, so none waits in a
-circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
+Not modelled: more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
 in which order a follow takes the logs it waited for (the code's tests have these).
 
 ## The batches queued for peers: `PeerAnswers` (`crates/models/src/peer_answers.rs`)
@@ -5827,7 +5826,7 @@ other than two; partitions (`MC_move_end_cut`, above).
   (`a_batch_with_no_time_goes_by_the_nodes_time_not_the_consumers`). Each batch's time is when it was
   accepted (its first node took it from a producer), carried with it to every node: a replica
   logs it with its origin's time (`Kind::ReplicateTimed`), and a repair with its source's
-  (`FetchLog::times`), never when it takes it (`dedup_read`'s `carried`, an earlier change's review;
+  (`Control::FetchLogs`), never when it takes it (`dedup_read`'s `carried`, an earlier change's review;
   `model_accept::every_node_holds_a_batch_by_when_it_was_accepted`, and `features/dedup.feature`'s
   scenarios of copies repaired late). A segment of format 2 holds it in each record
   (`record::MAGIC`; format 1, before it, is refused by name at open, `log::older_format`). The window skips a
