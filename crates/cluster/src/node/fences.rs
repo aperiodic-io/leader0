@@ -278,27 +278,26 @@ mod props_fences {
     use super::*;
     use proptest::prelude::*;
 
-    proptest! {
-        /// Why: a delete closes every epoch below its floor and none from it on. A fence of the
-        /// stream before told on as live shut its plain writers out of a node that lost its
-        /// disk, and one at the floor left out let them in beside the stream's owner.
-        #[test]
-        fn a_fence_is_told_from_the_delete_s_floor_on(
-            fence in 0u64..5,
-            owner in 0u64..5,
-            floor in 0u64..5,
-        ) {
-            let fence = fence.max(owner);
-            let f = Fence { stream: "s".into(), fence, owner };
-            let live_from = |e: u64| (floor.max(1)..5).contains(&e);
-            let told = live(f, floor);
-            prop_assert_eq!(told.is_some(), live_from(fence));
-            if let Some(t) = told {
-                prop_assert_eq!(t.fence, fence);
-                prop_assert_eq!(t.owner, if live_from(owner) { owner } else { 0 });
-            }
+    /// Why: a delete closes every epoch below its floor and none from it on. A fence of the
+    /// stream before told on as live shut its plain writers out of a node that lost its
+    /// disk, and one at the floor left out let them in beside the stream's owner.
+    #[test]
+    fn a_fence_is_told_from_the_delete_s_floor_on() {
+        for (i, floor) in (0..25u64).flat_map(|i| (0..5u64).map(move |floor| (i, floor))) {
+            let (owner, fence) = (i % 5, (i / 5).max(i % 5));
+            let f = Fence {
+                stream: "s".into(),
+                fence,
+                owner,
+            };
+            let live_from = |e: u64| e >= floor.max(1);
+            let told = live(f, floor).map(|t| (t.fence, t.owner));
+            let owner = if live_from(owner) { owner } else { 0 };
+            assert_eq!(told, live_from(fence).then_some((fence, owner)));
         }
+    }
 
+    proptest! {
         /// Why (OwnedWriter `AskAll`, `Ask`): the fence taken is what stands between a plain
         /// writer's batch and an owner's log. The owner's whose log a node took always is, never
         /// a later claim's that failed, which would shut the owner out; with every node heard, a

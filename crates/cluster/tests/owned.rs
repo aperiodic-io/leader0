@@ -3161,6 +3161,28 @@ mod model_wiped_fence {
         assert_eq!(said, AckStatus::Rejected);
     }
 
+    /// Why: a stream the empty node alone holds, by every list it goes by, has no other node to
+    /// ask: it takes a plain batch of it while a peer is down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_empty_node_asks_no_one_of_a_stream_it_alone_ever_held() {
+        let mut c = cluster_of(3, 1).await;
+        let mut s = String::new();
+        for i in 0.. {
+            s = format!("wiped/{i}");
+            if c.mc.nodes_of(&s, 0).await.unwrap()[0].1 == 2 {
+                break;
+            }
+        }
+        let mut nodes = nodes_of(&mut c);
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        list(&c, &nodes, &[1], 1, &[0, 1, 2], 1).await;
+        start(&c, &mut nodes, 2).await;
+        assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Ok);
+        let on = nodes[2].as_ref().unwrap().local.store.db().unfenced();
+        assert!(on.unwrap(), "it has not heard node 0");
+    }
+
     /// Why (rule `restart_looks`): a peer's batch may come before the wiped node has asked for
     /// the newest list. By its config's it is alone with the stream; by the newest it is not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
