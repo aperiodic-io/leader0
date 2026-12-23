@@ -260,14 +260,14 @@ impl<A: Addon> LocalNode<A> {
         self.fit(&mut keep, budget, &bases, min_time);
         // (copies the log has no room for would fill it to the last segment and drop nothing,
         // this pass and the next: none is made, and what room there is stays)
-        let copies = |k: &HashMap<String, Vec<Kept>>| k.values().flatten().map(|k| k.cost).sum();
-        let (dooms, keeps): (u64, u64) = (copies(&whole), copies(&keep));
-        if !self.gate.log_takes(dooms + keeps, limit) {
+        let copies =
+            |k: &HashMap<String, Vec<Kept>>| k.values().flatten().map(|k| k.cost).sum::<u64>();
+        let copied = copies(&whole) + copies(&keep);
+        if !self.gate.log_takes(copied, limit) {
             tracing::warn!(
-                "retention: the log is full: it has no room for the {} bytes that streams \
+                "retention: the log is full: it has no room for the {copied} bytes that streams \
                  retain in the segments to drop, and drops none (docs/MEMORY.md, \"A full \
-                 manifest\")",
-                dooms + keeps
+                 manifest\")"
             );
             return Ok(false);
         }
