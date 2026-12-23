@@ -2566,13 +2566,22 @@ pub async fn sdk_reads_both(w: &mut Mesh, stream: String, i: usize) {
     reads_both(w, &client, stream).await;
 }
 
-#[then(regex = r#"^the SDK of tenant "(\w+)" reads both events of stream "([\w/-]+)"$"#)]
+#[then(
+    regex = r#"^the SDK of tenant "(\w+)" reads both events of stream "([\w/-]+)" and commits past them$"#
+)]
 pub async fn tenant_sdk_reads_both(w: &mut Mesh, tenant: String, stream: String) {
-    reads_both(w, &sdk_of(w, &tenant), stream).await;
+    let client = sdk_of(w, &tenant);
+    let at = reads_both(w, &client, stream.clone()).await;
+    client.commit("g", &stream, &at).await.unwrap();
 }
 
 /// A reader from the start, until a poll says it is caught up: it read the writer's two events.
-async fn reads_both(w: &Mesh, client: &leader0_client::Client, stream: String) {
+/// Where it stands.
+async fn reads_both(
+    w: &Mesh,
+    client: &leader0_client::Client,
+    stream: String,
+) -> leader0_client::Cursor {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
     let mut c = client.consumer_at(&stream, Default::default());
     let mut got = vec![];
@@ -2585,6 +2594,7 @@ async fn reads_both(w: &Mesh, client: &leader0_client::Client, stream: String) {
     }
     let want: Vec<Vec<u8>> = (0..2).map(|seq| payload(&ws.name, seq, ws.size)).collect();
     assert!(got == want, "{} events, or other bytes", got.len());
+    c.cursor().clone()
 }
 
 /// An SDK reader given node `i` first, while too few of the stream's nodes answer to hold a
