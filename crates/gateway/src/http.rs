@@ -565,6 +565,7 @@ impl Http {
                 "authorization, content-type, idempotency-key, last-event-id, leader0-share, \
                  leader0-owner-epoch, leader0-expect-seq, leader0-time-us, if-none-match, \
                  producer-id, producer-epoch, producer-seq, stream-closed, stream-seq, \
+                 stream-expected-offset, \
                  stream-ttl, stream-expires-at, stream-forked-from, stream-fork-offset, \
                  stream-fork-sub-offset",
             ),
