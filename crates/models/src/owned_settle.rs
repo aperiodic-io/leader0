@@ -638,6 +638,22 @@ pub fn cases() -> Vec<Case> {
             ckpts(ALL, A, BC)
         }),
         // (an owner that died in its takeover left its log on a node, and nothing it goes on from)
+        // (every node replaced: at bounds a test built without optimisation explores)
+        holds("owned_settle/MC_owned_settle_dies_replace_all", || {
+            dies(ALL, false, A, BC)
+        }),
+        holds("owned_settle/MC_owned_settle_dies_replace_all_ckpt", || {
+            dies(ALL, true, A, BC)
+        }),
+        gone(
+            "owned_settle/MC_owned_settle_dies_replace_all_refused",
+            || dies(off(|r| r.older_marks = false), false, A, BC),
+        ),
+        case(
+            "owned_settle/MC_owned_settle_dies_replace_all_refused_ckpt",
+            Some("CkptKept"),
+            || dies(off(|r| r.older_marks = false), true, A, BC),
+        ),
         holds("owned_settle/MC_owned_settle_dies_trimmed", || {
             dies(ALL, false, ABC, A)
         }),
@@ -808,6 +824,32 @@ mod tests {
         assert!(!after(off(|r| r.keeps_ckpt = false), true, true));
     }
 
+    /// Why: a claim that dies in its takeover won first, and to win it needs a majority of the old
+    /// list, whichever list its promises named: else its log is on nodes no claim could reach.
+    #[test]
+    fn a_claim_dies_in_its_takeover_only_after_a_majority_of_the_old_list() {
+        let m = OwnedSettle {
+            dies: true,
+            ..model(ALL)
+        };
+        for (strays, won) in [(0b00001, false), (0b00011, false), (0b00111, true)] {
+            for dead_heard in [0, 0b01] {
+                let mut s = State {
+                    dead_heard,
+                    dead_has: true,
+                    ..Default::default()
+                };
+                for n in nodes(strays) {
+                    s.nodes[n].stray = true;
+                }
+                let mut out = vec![];
+                m.next(&s, &mut out);
+                let died = out.iter().any(|t| t.nodes.iter().any(|c| c.dead));
+                assert_eq!(died, won, "promises of {strays:b}");
+            }
+        }
+    }
+
     /// Why (symmetry): only nodes of the same lists are alike: sorted among themselves, and
     /// never exchanged with one of another group.
     #[test]
@@ -830,7 +872,17 @@ mod tests {
 
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 17] = [
+    const FAST: [(&str, usize); 21] = [
+        ("owned_settle/MC_owned_settle_dies_replace_all", 19934),
+        ("owned_settle/MC_owned_settle_dies_replace_all_ckpt", 21802),
+        (
+            "owned_settle/MC_owned_settle_dies_replace_all_refused",
+            3107,
+        ),
+        (
+            "owned_settle/MC_owned_settle_dies_replace_all_refused_ckpt",
+            21986,
+        ),
         ("owned_settle/MC_owned_settle_raise_single", 1676),
         ("owned_settle/MC_owned_settle_replace_pair", 33664),
         ("owned_settle/MC_owned_settle_replace_all", 3444),

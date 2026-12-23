@@ -5,7 +5,7 @@
 use crate::client::{MeshClient, Writer};
 use crate::control::{NoTenants, Tenancy};
 use crate::node::{NodeConfig, NodeOf, PeerConfig};
-use crate::proto::{Control, ControlResp, Member};
+use crate::proto::{Control, ControlResp, ListBefore, Member};
 use crate::transport::Addr;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -220,7 +220,10 @@ pub enum Cmd {
     /// takes out a node that does not answer together with another: the other may have the only
     /// copy left of events both acknowledged. Take the silent node out alone, let the cluster
     /// settle, then the other. `--force` gives the list anyway, says so, and can lose
-    /// acknowledged events.
+    /// acknowledged events. A list says which one came before it, for a node that was down for
+    /// that one. After `--force` that can be too little: a node down for several lists may
+    /// tell a reader a stream has ended while it lacks batches acknowledged meanwhile, until it
+    /// settles.
     Place {
         #[arg(long)]
         cluster: PathBuf,
@@ -266,6 +269,13 @@ enum PlaceFile {
     },
 }
 
+/// The list the new one comes after, of those the nodes go by: the newest an operator gave. A node
+/// down since an older one skipped it (`Control::Place`'s `before`).
+fn list_before(has: Vec<ListBefore>) -> Option<ListBefore> {
+    let given = has.into_iter().filter(|l| l.version > 0);
+    given.max_by_key(|l| l.version)
+}
+
 /// A node's answer `has` (`Control::Placement`) is the list `place` gives: the same version,
 /// nodes (in any order) and rules.
 fn goes_by(has: &ControlResp, place: &Control) -> bool {
@@ -286,6 +296,7 @@ fn goes_by(has: &ControlResp, place: &Control) -> bool {
                 version,
                 nodes,
                 rules,
+                ..
             },
         ) => v == version && r == rules && sorted(n) == sorted(nodes),
         _ => false,
@@ -822,9 +833,17 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let file: PlaceFile = read_json(&nodes)?;
             // one above the newest list any node goes by, placing streams as that list does
             // unless the file says how
-            let (mut lists, mut on, mut said) = (vec![], vec![], vec![]);
+            let (mut lists, mut on, mut said, mut has) = (vec![], vec![], vec![], vec![]);
             for i in 0..c.node_count() {
-                let answer = c.control(i, &Control::Placement { have: None }).await;
+                let answer = c
+                    .control(
+                        i,
+                        &Control::Placement {
+                            have: None,
+                            last: None,
+                        },
+                    )
+                    .await;
                 said.push(match answer {
                     Ok(ControlResp::Placement {
                         version,
@@ -833,8 +852,13 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                         settled,
                         ..
                     }) => {
-                        lists.push((version, rules));
-                        on.push((version, nodes));
+                        lists.push((version, rules.clone()));
+                        on.push((version, nodes.clone()));
+                        has.push(ListBefore {
+                            version,
+                            nodes,
+                            rules,
+                        });
                         Some((version, settled))
                     }
                     _ => None,
@@ -864,7 +888,13 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     Ok(addr) => {
                         let at = peers.node_at(addr);
                         peers
-                            .control(at, &Control::Placement { have: None })
+                            .control(
+                                at,
+                                &Control::Placement {
+                                    have: None,
+                                    last: None,
+                                },
+                            )
                             .await
                             .is_ok()
                     }
@@ -896,6 +926,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 version: version + 1,
                 nodes,
                 rules,
+                before: list_before(has).map(Box::new),
             };
             // a node that did not take the list goes by it already (a peer was quicker), or
             // by another as new: of two lists given one version the cluster ends on one, and
@@ -905,7 +936,16 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 let took = match c.control(i, &place).await {
                     Ok(ControlResp::Placed { adopted: true }) => Ok(()),
                     Ok(ControlResp::Placed { adopted: false }) => {
-                        match c.control(i, &Control::Placement { have: None }).await {
+                        match c
+                            .control(
+                                i,
+                                &Control::Placement {
+                                    have: None,
+                                    last: None,
+                                },
+                            )
+                            .await
+                        {
                             Ok(has) if goes_by(&has, &place) => Ok(()),
                             Ok(ControlResp::Placement { version, .. }) => {
                                 other += 1;
@@ -1127,6 +1167,61 @@ mod props {
         assert_eq!(init("3", "65534").await, refused(last));
         assert_eq!(init("3", "65533").await, (Ok(()), true));
         assert_eq!(init("128", "7000").await, (Ok(()), true));
+    }
+
+    /// Why (SkippedLists): `place` gives a list one above the newest a node goes by, and says that
+    /// one with it: a node down for it learns there was one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn place_gives_a_list_after_the_newest_and_says_which_it_was() {
+        let t = tempfile::tempdir().unwrap();
+        let (_held, at) = leader0_node::test_util::reserve();
+        let mut c = leader0_node::test_util::single(0, "d0", t.path().join("0"), "tok".into());
+        c.listen_tcp = Some(at);
+        let node = crate::node::Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let write = |name: &str, v: serde_json::Value| {
+            let path = t.path().join(name);
+            std::fs::write(&path, v.to_string()).unwrap();
+            path
+        };
+        let addr = format!("tcp://{at}");
+        let cluster = write(
+            "c.json",
+            serde_json::json!({"token": "tok", "nodes": [addr]}),
+        );
+        let c = client_from(&cluster).unwrap();
+        let mut last = None;
+        for domain in ["d1", "d2"] {
+            let list = serde_json::json!([{"id": 0, "domain": domain, "addr": addr}]);
+            let place = Cmd::Place {
+                cluster: cluster.clone(),
+                nodes: write("list.json", list),
+                force: false,
+            };
+            run::<NoTenants>(place, None).await.unwrap();
+            let ask = Control::Placement {
+                have: None,
+                last: None,
+            };
+            let Ok(ControlResp::Placement {
+                version,
+                nodes,
+                rules,
+                before,
+                ..
+            }) = c.control(0, &ask).await
+            else {
+                panic!("no list")
+            };
+            assert_eq!(before.map(|b| *b), last);
+            let after = last.map_or(0, |l: ListBefore| l.version);
+            assert_eq!((version, &*nodes[0].domain), (after + 1, domain));
+            last = Some(ListBefore {
+                version,
+                nodes,
+                rules,
+            });
+        }
     }
 
     /// Why: `leader0-node voters` asks for the change its flags name, and for none without
@@ -1360,6 +1455,28 @@ mod tests {
         assert!(serde_json::from_str::<PlaceFile>(r#"{"nodes": []}"#).is_err());
     }
 
+    /// Why: a node down since an older list learns from the new one which it skipped, and waits
+    /// for that one's nodes (OwnedConfig rule `skip_learns`). It is the newest any node goes by;
+    /// a node's config's (version 0) was never given.
+    #[test]
+    fn a_list_is_given_with_the_newest_one_before_it() {
+        let list = |version, copies| ListBefore {
+            version,
+            nodes: vec![],
+            rules: crate::proto::Rules {
+                scheme: crate::proto::PLACEMENT_SCHEME,
+                target_copies: copies,
+                copies: Default::default(),
+                owned: Default::default(),
+            },
+        };
+        assert_eq!(list_before(vec![]), None, "no node answered");
+        assert_eq!(list_before(vec![list(0, 3), list(0, 3)]), None);
+        let has = vec![list(0, 1), list(4, 2), list(3, 3)];
+        assert_eq!(list_before(has), Some(list(4, 2)));
+        assert_eq!(list_before(vec![list(1, 2)]), Some(list(1, 2)));
+    }
+
     /// Why: `place` counted any answer as a node told, so the operator whose list lost to
     /// another of the same version was not shown it. A node that did not take the list is
     /// fine only if it goes by exactly that list already.
@@ -1381,6 +1498,7 @@ mod tests {
             version: 4,
             nodes: vec![member(0, "a"), member(1, "b")],
             rules: rules(3),
+            before: None,
         };
         let has = |version, nodes, target| ControlResp::Placement {
             version,
@@ -1388,6 +1506,7 @@ mod tests {
             rules: rules(target),
             settled: true,
             waits: vec![],
+            before: None,
         };
         let same = vec![member(1, "b"), member(0, "a")];
         assert!(goes_by(&has(4, same.clone(), 3), &place), "in any order");

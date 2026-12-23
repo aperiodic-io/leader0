@@ -628,6 +628,78 @@ pub async fn moved_to_settle(w: &mut Mesh, stream: String) {
     settle_nodes(w, w.owned.moved_to.clone(), &stream).await;
 }
 
+/// The stream's nodes by the list the node `ask` goes by, in its order.
+async fn nodes_of(w: &Mesh, ask: usize, stream: &str) -> Vec<usize> {
+    let ask_for = Control::Nodes {
+        stream: stream.into(),
+    };
+    match w.client().control(ask, &ask_for).await.unwrap() {
+        ControlResp::Nodes { nodes, .. } => nodes.iter().map(|m| m.id as usize).collect(),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[when(regex = r#"^the first of the two nodes of stream "([\w/-]+)" is stopped$"#)]
+pub async fn first_of_two_stopped(w: &mut Mesh, stream: String) {
+    w.owned.stay = nodes_of(w, 0, &stream).await;
+    assert_eq!(w.owned.stay.len(), 2, "{stream}'s nodes");
+    w.kill(w.owned.stay[0]);
+}
+
+/// Given by `leader0-node place` with a node down, which it says it did not reach.
+fn place_one_copy(w: &Mesh, on: Vec<usize>, class: &str) {
+    let list = serde_json::json!({
+        "nodes": members(w, on.into_iter()), "target_copies": 3, "copies": { class: 1 }
+    });
+    let said = run_place(w, list);
+    assert!(
+        said.contains(&format!("with {} of {} nodes", w.n - 1, w.n)),
+        "{said}"
+    );
+}
+
+#[when(
+    regex = r#"^the operator gives the list of the nodes other than the one stopped, with 1 copy of the streams "([\w/*-]+)"$"#
+)]
+pub async fn place_other_than_the_stopped(w: &mut Mesh, class: String) {
+    let on = (0..w.n).filter(|&i| i != w.owned.stay[0]).collect();
+    place_one_copy(w, on, &class);
+}
+
+#[when(
+    regex = r#"^the operator gives the list of the nodes other than those two, with 1 copy of the streams "([\w/*-]+)"$"#
+)]
+pub async fn place_other_than_two(w: &mut Mesh, class: String) {
+    let on = (0..w.n).filter(|i| !w.owned.stay.contains(i)).collect();
+    place_one_copy(w, on, &class);
+}
+
+#[when(
+    regex = r#"^the operator gives the list of all the nodes, which moves stream "([\w/-]+)" to the one stopped, with 1 copy of the streams "([\w/*-]+)"$"#
+)]
+pub async fn place_back_on_the_stopped(w: &mut Mesh, stream: String, class: String) {
+    let up = (0..w.n).find(|&i| w.is_up(i)).unwrap();
+    w.owned.moved_to = nodes_of(w, up, &stream).await;
+    place_one_copy(w, (0..w.n).collect(), &class);
+    assert_eq!(nodes_of(w, up, &stream).await, w.owned.stay[..1]);
+}
+
+#[when(
+    regex = r#"^the one stopped is started, and settles before stream "([\w/-]+)" is handed off$"#
+)]
+pub async fn stopped_settles(w: &mut Mesh, stream: String) {
+    let node = w.owned.stay[0];
+    w.start(node);
+    w.wait_ready(node).await;
+    settle_nodes(w, vec![node], &stream).await;
+}
+
+#[when(regex = r"^the node that had it meanwhile is stopped$")]
+pub async fn meanwhile_stopped(w: &mut Mesh) {
+    assert_eq!(w.owned.moved_to.len(), 1);
+    w.kill(w.owned.moved_to[0]);
+}
+
 async fn settle_nodes(w: &mut Mesh, nodes: Vec<usize>, stream: &str) {
     // (a repair pass each, as the operator's `leader0-node repair` runs it, till every peer is
     // followed: the nodes the list left out still hold the stream, and hand nothing off)
