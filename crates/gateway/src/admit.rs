@@ -24,7 +24,9 @@ pub enum Use {
     /// repair pass), and every answer calls held, is not counted; one acknowledged on less than a majority, and sent again to a node without a
     /// copy, is counted again (docs/ARCHITECTURE.md). Remember the batches counted, at each
     /// gateway, if that adds up.
-    /// An event sent again at the HTTP door with its `Idempotency-Key` is counted each time.
+    /// An event sent to the HTTP door with an `Idempotency-Key` is counted by the request that
+    /// completed it; Limitation: twice, if it is of several batches and two requests at once
+    /// stored some each.
     AppendedEvents,
     AppendedBytes,
     /// What the appends carried: an HTTP request's body, a frame's batch.
