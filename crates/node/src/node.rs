@@ -336,7 +336,8 @@ pub mod ext {
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
         fn passes_on(&self, ident: Ident, stream: &str) -> bool;
         /// Whether the node is new to the stream since it last settled (Placement rule
-        /// `gained_unheard`): its read answer with nothing past the cursor says nothing.
+        /// `gained_unheard`), or the stream was on more nodes then (ListChange rule
+        /// `fewer_silent`): its read answer with nothing past the cursor says nothing.
         fn unsettled(&self, _stream: &str) -> bool {
             false
         }
@@ -582,7 +583,7 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// Held while the cleaner copies batches forward and while a replacement takes a batch's
     /// place, so a copy never carries bytes a replacement superseded.
     pub clean: tokio::sync::Mutex<()>,
-    /// Held by a retention pass and by `relieve`: one checkpoint is taken and written at a time.
+    /// Held by a retention pass and by `relieve`. (One checkpoint at a time is `Store::turn`'s.)
     pub pass: tokio::sync::Mutex<()>,
     pub copied_bytes: AtomicU64,
     /// Of `copied_bytes`, those of deletes' rewrites: none of them spends the credit.
@@ -1796,13 +1797,15 @@ pub fn ack_frame_is_success(f: &Frame) -> bool {
 
 pub use crate::proto::parse_frame_ack;
 
-/// Where the dedup window's batches start in the log: past the last sealed segment whose newest
-/// batch is older than `since` (append times never go back, so none before it is newer).
+/// Where the dedup window's batches start in the log: at the oldest sealed segment that holds one
+/// at or past `since`, else past them all. Not past the newest that is wholly older: a copy keeps
+/// its append time, so a segment of copies alone (a delete's rewrite, a pass's) lies after newer
+/// batches. `first`: the log's start, where no segment is sealed.
 pub fn window_start(segs: &[leader0_storage::Sealed], first: u64, since: u64) -> u64 {
-    segs.iter()
-        .rev()
-        .find(|s| s.max_time < since)
-        .map_or(first, |s| s.end)
+    match segs.iter().find(|s| s.max_time >= since) {
+        Some(s) => s.base,
+        None => segs.last().map_or(first, |s| s.end),
+    }
 }
 
 /// The local node's tests open nodes of their own: one node each, no cluster.

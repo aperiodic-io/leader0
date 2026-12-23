@@ -95,7 +95,16 @@ pub async fn copy(
 async fn settled(c: &MeshClient) -> Result<BTreeSet<u32>> {
     let mut all = BTreeSet::new();
     for at in 0..c.node_count() {
-        let (nodes, settled) = match c.control(at, &Control::Placement { have: None }).await {
+        let (nodes, settled) = match c
+            .control(
+                at,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+        {
             Ok(ControlResp::Placement { nodes, settled, .. }) => (nodes, settled),
             // (one node alone has no placement, and says so)
             Err(_) if c.node_count() == 1 => continue,
@@ -918,6 +927,38 @@ mod model_copy {
             ..all
         };
         assert_eq!(copy(&a, &b, "a/", None).await.unwrap(), again);
+    }
+
+    /// Why: each cluster has a CA of its own, and a process trusts one set of them: that of the
+    /// file read last alone would leave the copy unable to reach the source.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_reaches_both_clusters_each_with_its_own_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut files, mut nodes) = (vec![], vec![]);
+        for i in 0..2 {
+            let d = dir.path().join(i.to_string());
+            let (mut c, _, held) = config(&d);
+            let (cert, key) = (d.with_extension("pem"), d.with_extension("key"));
+            let own = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+            std::fs::write(&cert, own.cert.pem()).unwrap();
+            std::fs::write(&key, own.key_pair.serialize_pem()).unwrap();
+            let file = crate::cli::ClusterFile {
+                token: "t".into(),
+                nodes: vec![format!("tls://{}", c.listen_tcp.unwrap())],
+                ca: Some(cert.clone()),
+            };
+            files.push(d.with_extension("json"));
+            std::fs::write(&files[i], serde_json::to_vec(&file).unwrap()).unwrap();
+            let ca = None;
+            c.tls = Some(crate::node::TlsConfig { cert, key, ca });
+            nodes.push(LocalNode::start(c).await.unwrap());
+            drop(held);
+        }
+        assert!(append(&nodes[0], &log("a/s", 1), 0).await);
+        let clients = crate::cli::clients_from(&[&files[0], &files[1]]).unwrap();
+        let did = copy(&clients[0], &clients[1], "a/", None).await.unwrap();
+        assert_eq!((did.streams, did.batches), (1, 1));
+        assert_eq!(batches(&nodes[1], &log("a/s", 1)).len(), 1);
     }
 
     /// Why: a node refuses for good what is below the epoch its stream was deleted at, as it does

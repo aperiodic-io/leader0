@@ -3,6 +3,9 @@
 Status: in progress. Each section says what is built. Nothing here has been measured on a large
 cluster; the costs below are counted from the code.
 
+What one node does with a large machine, and what it retains, is
+[node-scale-up.md](node-scale-up.md).
+
 ## The problem
 
 A cluster has at most 128 nodes, and below that some of a node's work grows with the number of
@@ -27,20 +30,25 @@ control plane already has a few voters and any number of learners ("The control 
 An ask for a peer's list names the list the asker goes by: its version and a hash of all of it,
 addresses included (a config's own list, version 0, is named without addresses: each node's names
 itself with none, and no node ever takes another's). A peer that goes by that very list answers `PlacementSame`, with whether it
-has settled and what it waits for, and no list. A peer of the release before does not know the
+has settled and what it waits for, and no list. An asker that has not settled also names the last
+list it went by: if the list before the peer's is another, the answer brings that one. A peer of the release before does not know the
 field, ignores it and sends its list. No protocol version is needed.
 
 Rules (`ListPull`, `crates/models/src/list_pull.rs`; each has a config that turns it off and
 fails): the key holds the version and not only the hash, or a newer list of the same nodes is
-missed; it covers addresses, or a node that moved is not found; and "the same" stands for the list
-that was named in the ask, not for one adopted while the answer was on its way.
+missed; it covers addresses, or a node that moved is not found; "the same" stands for the list
+that was named in the ask, not for one adopted while the answer was on its way; it
+brings the list before, or a node that skipped that one settles without its nodes; and a node says
+the newest list before its own, not one that a peer which skipped it said.
 
-## 2. Repair of several peers at once
+## 2. Repair of several peers at once (built)
 
-A pass follows up to 8 peers at a time. A stream's records may then come from two peers at once;
-the store already takes a batch by its identity, so the second is a duplicate. The pass, and so a
-settle, ends when each follow has ended, and each peer's position moves only past what this node
-stored of that peer's log. A peer that does not answer costs its own follow.
+A pass follows up to 8 peers at a time. The pass, and so a settle, ends when each follow has, and a
+peer's position moves only past what this node holds of that peer's log. A peer that does not
+answer costs its own follow. Peers hold the same logs, so a log is fetched by one follow at a time,
+and the other waits for it at the end of its page: passing it over would lose the batches if the
+first follow's peer failed. It waits a while, not for good: that peer may hang (`ParallelRepair`,
+`crates/models/src/parallel_repair.rs`).
 
 ## 3. A stream's nodes, remembered
 

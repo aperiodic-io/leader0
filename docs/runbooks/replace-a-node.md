@@ -22,6 +22,15 @@ learner, and step 3 takes it out). A rejoining node is never taken out by a list
 
 ## 2. Replace the voter with a learner
 
+With `replace_voters_after_ms` set the leader does this step itself once the voter has not answered for
+that long, or the list leaves it out: read `voters` again, and go on only if the dead node is
+still a voter. It has no learner to promote if every node votes, or none of the others is up: of
+four or six voters it then demotes the dead one alone, and of three or five it changes nothing.
+To turn it on, set it (in ms, at least three times `repair_interval_ms` + `rpc_timeout_ms`) in every
+node's config and restart them one at a time, each once the one before is back; to turn it off, take
+it out the same way, and look at `voters` after: one more of them than before is a replacement half made,
+ended with `--demote` of the dead one.
+
 With three voters, one dead leaves the control plane one failure from stopping: replace it
 before anything else.
 
@@ -51,7 +60,24 @@ leader0-node place --cluster cluster.json --nodes nodes.json
 the others, and the leader removes it from the control plane's learners. A new node in the
 list joins the control plane as a learner by itself; promote it if it is to vote. With
 `replace_after_ms` set the cluster gives this list itself, and the voter must still be
-replaced (step 2).
+replaced (step 2) unless `replace_voters_after_ms` is set too.
+
+The command refuses two lists that can lose acknowledged events:
+
+- **"have not settled under the list the cluster goes by"**: more than one node has yet to finish
+  the last change. Wait (`leader0_settle_waits_for{node}` says for which node), then run it again.
+- **"does not answer: a new list now can lose acknowledged events"**: the list takes out a node that
+  is down together with another. A batch the two acknowledged is on the other alone, and is lost to
+  readers if that one stops before it handed it off. Take the dead node out alone, wait until the
+  cluster has settled, then give the list without the other. With both up, one at a time is still
+  safer: if both stop before they hand off, what only they held is gone until one is back.
+
+`--force` gives the list all the same. It can lose acknowledged events: consumers are told they are
+caught up without them, and an owned stream's takeover may number over them. Use it only when the
+nodes in the way are gone for good and what they alone held is given up.
+
+While a list lowers a stream's copies, its consumers get their events but are not told they are
+caught up until the cluster has settled.
 
 ## 4. A node whose directory was emptied comes back as it was
 
@@ -82,6 +108,10 @@ stream an owner has held is claimed only while a node that has that owner's log 
   its id, its address and a config that names the cluster's nodes; stop it once
   `leader0_settled_without` is gone from every node.
 
+Replace a stream's nodes a few at a time, with one of its earlier nodes up at each list. If every
+node that held it is down and left out at once, no node that stays can say whether an owner was
+claiming it, and a plain append may be acknowledged beside that owner.
+
 ## 6. A node does not settle after the list changed a stream's nodes
 
 A node of an owned stream whose nodes the list changed (its copies lowered or raised, or a node
@@ -93,6 +123,8 @@ nodes up. If it waits:
 - The nodes the list left out still have their disks: start them again, till every node has settled.
 - Their disks are lost, and with them what they alone held: say so by starting empty nodes in their
   place, as in 5, till every node has settled.
+- It was down while a list came and went: it waits for that list's nodes too, one of which may hold
+  what the stream's owner wrote meanwhile. Start them, or start empty nodes in their place, as above.
 - It was down while the other nodes of its list were replaced for good, and a list took it back: stop
   it, and start it empty. What they acknowledged is on the nodes that replaced them; its own old copy
   is of no use, and till it is gone the stream's owner waits for the lost nodes too.
