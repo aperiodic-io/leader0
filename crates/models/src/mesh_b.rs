@@ -1001,6 +1001,7 @@ struct ReplaceInvs {
     no_re_add: bool,
     version_up: bool,
     given_settled: bool,
+    settled_handed_off: bool,
 }
 
 struct Replace {
@@ -1023,6 +1024,10 @@ struct Replace {
     /// takes a new list. Off, it takes the list and clears the flag in a step of its own
     /// (`MC_replace_clears_after`).
     clears_first: bool,
+    /// Rule `looks` (Settled, `Node::record_handed_off`): a node settles under a list only once it
+    /// looked at what it holds, and handed off what the list takes from it. Off, it settles with
+    /// that in hand (`MC_replace_unlooked`).
+    looks: bool,
     /// Fault: a node may die before the others settled under its list (a node killed during
     /// a hand-off or a repair), not only once all is calm; still one at a time (none of the
     /// newest list down: two down at once is no single node to replace, rule `one`).
@@ -1225,7 +1230,7 @@ impl Replace {
                             (0..self.n_nodes)
                                 .all(|m| (list & (1 << m)) == 0 || self.node_has_subset(s, m, n))
                         } else {
-                            !self.node_has_any(s, n)
+                            !self.looks || !self.node_has_any(s, n)
                         };
                         if ok {
                             let mut ns = *s;
@@ -1424,6 +1429,14 @@ impl Model for Replace {
         if self.invs.given_settled && (s.bad_steps & BAD_GIVEN_SETTLED) != 0 {
             return Err("GivenSettled");
         }
+        // (a node that settled holds nothing its list takes from it)
+        if self.invs.settled_handed_off
+            && (0..self.n_nodes).any(|n| {
+                s.settled & s.up & (1 << n) != 0 && !self.mine(s, n) && self.node_has_any(s, n)
+            })
+        {
+            return Err("SettledHandedOff");
+        }
         Ok(())
     }
 }
@@ -1477,6 +1490,7 @@ const ALL_R_INVS: ReplaceInvs = ReplaceInvs {
     no_re_add: true,
     version_up: true,
     given_settled: true,
+    settled_handed_off: true,
 };
 
 const NO_R_INVS: ReplaceInvs = ReplaceInvs {
@@ -1487,6 +1501,7 @@ const NO_R_INVS: ReplaceInvs = ReplaceInvs {
     no_re_add: false,
     version_up: false,
     given_settled: false,
+    settled_handed_off: false,
 };
 
 /// `MC_move_fanout` (rule `joint_fanout`): {a, b} becomes {c, d}, copies 2, crashes, no node
@@ -3109,6 +3124,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3136,6 +3152,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3163,6 +3180,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: false,
                     invs: ReplaceInvs {
@@ -3193,6 +3211,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3223,6 +3242,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3253,6 +3273,7 @@ pub fn cases() -> Vec<Case> {
                     settle: false,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3283,6 +3304,7 @@ pub fn cases() -> Vec<Case> {
                     settle: false,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3313,6 +3335,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3343,6 +3366,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: false,
                     clears_first: true,
+                    looks: true,
                     die_any: true,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3370,6 +3394,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: true,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3398,6 +3423,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: true,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3425,10 +3451,42 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: false,
+                    looks: true,
                     die_any: true,
                     commit: true,
                     invs: ReplaceInvs {
                         given_settled: true,
+                        ..NO_R_INVS
+                    },
+                })
+            },
+        },
+        Case {
+            name: "mesh/MC_replace_unlooked",
+            spec: "Replace",
+            source_file: file!(),
+            expect: Some("SettledHandedOff"),
+            nightly: false,
+            run: || {
+                run_replace(Replace {
+                    n_nodes: 4,
+                    copies: 2,
+                    ack: 2,
+                    n_batches: 1,
+                    max_version: 3,
+                    max_die: 1,
+                    max_down: 1,
+                    max_cut: 1,
+                    floor: true,
+                    one: true,
+                    settle: true,
+                    waits: true,
+                    clears_first: true,
+                    looks: false,
+                    die_any: true,
+                    commit: true,
+                    invs: ReplaceInvs {
+                        settled_handed_off: true,
                         ..NO_R_INVS
                     },
                 })
@@ -3455,6 +3513,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3482,6 +3541,7 @@ pub fn cases() -> Vec<Case> {
                     settle: true,
                     waits: true,
                     clears_first: true,
+                    looks: true,
                     die_any: false,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3695,5 +3755,19 @@ mod tests {
             (Some("GivenSettled"), Some("GivenSettled"))
         );
         assert_eq!(r.distinct, 55_897);
+    }
+
+    /// Why (Replace rule `looks`): with it off, a node settles with what its list takes from it
+    /// still in hand.
+    #[test]
+    fn a_node_that_settles_unlooked_gives_its_outcome() {
+        let name = "mesh/MC_replace_unlooked";
+        let c = cases().into_iter().find(|c| c.name == name).unwrap();
+        let r = (c.run)();
+        assert_eq!(
+            (r.violated, c.expect),
+            (Some("SettledHandedOff"), Some("SettledHandedOff"))
+        );
+        assert_eq!(r.distinct, 18_796);
     }
 }

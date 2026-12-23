@@ -2337,6 +2337,8 @@ mod model_settle_order {
         peer.gone.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         // (the peer is still gone: asked, it would fail the pull)
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
@@ -2713,6 +2715,8 @@ mod model_settle_order {
             (*gone, *handed) = (1, true);
         }
         n.take_copies(&other, vec![newer]).await.unwrap();
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&other, &[]).await.unwrap();
         let copy = n.local.owned_control(Control::Owned {
             stream: STREAM.into(),
@@ -7825,6 +7829,22 @@ mod model_acked {
         node.resend_unconfirmed(&peer).await;
         let want: Vec<String> = (0..64).map(|i| format!("s{i:02}")).collect();
         assert_eq!(*sent.lock(), want, "each refused and skipped, in order");
+    }
+
+    /// Why (the Replace model's Settled): a node settles under a list once it holds nothing that list
+    /// takes from it, so not before it looked at what it holds. The look is its next pass's.
+    #[tokio::test]
+    async fn a_node_settles_only_once_it_looked_at_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let nodes = n.members().nodes.clone();
+        assert!(n.adopt(1, nodes).await.unwrap());
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(!n.handed_off.load(Ordering::Acquire), "settled unlooked");
+        // (what a pass does first)
+        n.look.store(false, Ordering::Release);
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(n.handed_off.load(Ordering::Acquire));
     }
 
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node

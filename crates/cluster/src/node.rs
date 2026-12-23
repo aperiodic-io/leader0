@@ -2777,8 +2777,9 @@ impl<T: Tenancy> NodeOf<T> {
     async fn record_handed_off(&self, under: &Arc<Members>, silent: &[u32]) -> Result<()> {
         let _g = self.adopting.lock().await;
         let m = self.members();
-        // (the very list: two may have one version, `adopt_list`)
-        if Arc::ptr_eq(&m, under) {
+        // (the very list: two may have one version, `adopt_list`; and what the node holds looked at
+        // since it took the list, the Replace model's Settled: else the next pass settles)
+        if Arc::ptr_eq(&m, under) && !self.look.load(Ordering::Acquire) {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             let mut forgot = self.forgot.lock().clone();
             forgot.add(silent, &self.since.lock());
