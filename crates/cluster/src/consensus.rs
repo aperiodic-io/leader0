@@ -1834,7 +1834,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             return Ok(None);
         };
         // (given up as an operator's is, `ask`: a step done is done, and the next call goes on)
-        let done = tokio::time::timeout(PATIENCE, self.change_local(change)).await??;
+        let done = tokio::time::timeout(PATIENCE, self.change_by(change, true)).await??;
         let done = done
             .transpose()
             .map_err(|why| anyhow::anyhow!("{change:?} refused: {why}"))?;
@@ -1866,6 +1866,13 @@ impl<T: Tenancy> ConsensusOf<T> {
         self.ask(&msg, || self.change_local(c)).await
     }
 
+    async fn change_local(
+        &self,
+        c: VoterChange,
+    ) -> anyhow::Result<Option<Result<Members, String>>> {
+        self.change_by(c, false).await
+    }
+
     /// `change` on the leader; None if this node does not lead, or the library has another
     /// change under way, or this leader was deposed between two steps: `ask` asks again, of
     /// whoever leads then. Each step is one voter (Voters' `one_at_a_time`; the library makes a
@@ -1875,9 +1882,11 @@ impl<T: Tenancy> ConsensusOf<T> {
     /// `UncommittedLeaderLog`), and only while it still leads (`change_membership_if`). A step
     /// the log already holds is skipped: a change asked again after leadership went between its
     /// steps, or of the leader itself (it steps down once demoted), is answered done.
-    async fn change_local(
+    /// `alone`: the leader's own (`replace_voter`), with no operator.
+    async fn change_by(
         &self,
         c: VoterChange,
+        alone: bool,
     ) -> anyhow::Result<Option<Result<Members, String>>> {
         // (not the leader, or no longer by the time it reads its vote)
         let read = led(self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await)?;
@@ -1921,9 +1930,9 @@ impl<T: Tenancy> ConsensusOf<T> {
                 return refused(format!("node {id} is no voter"));
             }
             // (the voters left after the whole change, of the nodes the membership has)
-            // (one that rejoins takes no vote with it: the others that rejoin are counted as
-            // the voters they will be)
-            let others = match rejoining.contains(&id) {
+            // (one that rejoins takes no vote with it: the leader, giving up on it, counts the
+            // others that rejoin as the voters they will be. An operator is told of the two left)
+            let others = match alone && rejoining.contains(&id) {
                 true => rejoining.len() - 1,
                 false => 0,
             };
@@ -4769,6 +4778,36 @@ mod model {
                 VoterChange::Replace { dead, with: 5 },
             ];
             assert_eq!(made, want);
+        });
+    }
+
+    /// Why (review): the leader counts another voter that rejoins as the voter it will be when it
+    /// gives up on one that died rejoining, or it would ask for that for ever. An operator's
+    /// demotion does not: with the setting off nothing changes, and it is refused where two
+    /// voters would be left.
+    #[test]
+    fn an_operator_s_demotion_counts_no_voter_that_rejoins_and_the_leader_s_does() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3, 4]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let rejoin: Vec<u64> = (1..=4).filter(|&v| v != leader).skip(1).collect();
+            // (as `rejoin_at` leaves each: marked, then demoted)
+            let n = c.node(leader).unwrap();
+            for &id in &rejoin {
+                let mark = ChangeMembers::SetNodes(BTreeMap::from([(id, Some(true))]));
+                n.raft.change_membership(mark, true).await.unwrap();
+                let demote = ChangeMembers::RemoveVoters(BTreeSet::from([id]));
+                n.raft.change_membership(demote, true).await.unwrap();
+            }
+            c.stop(rejoin[0]).await;
+            let asked = n.change(VoterChange::Demote(rejoin[0])).await.unwrap();
+            let why = asked.expect_err("demoted by an operator");
+            assert!(why.contains("would leave 2 voters"), "{why}");
+            drop(n);
+            let made = replacing(&c, &SPREAD, Duration::from_secs(10), 40).await;
+            assert_eq!(made, [VoterChange::Demote(rejoin[0])]);
         });
     }
 

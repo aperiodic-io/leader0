@@ -3466,7 +3466,7 @@ set, made only while a majority of the set as it is now is up.
 **Invariants.** `Available` (no change takes a set a majority of which is up to one it is not of);
 `Floor` (nor leaves fewer than three voters that hold the log); `Least` (never fewer voters than at the
 start, those that rejoin counted); `Fixed` (never more than one over). **Liveness.**
-`Heals`, under weak fairness of the leader's two changes and of an election where none leads: once
+`Heals`, under weak fairness of the leader's two changes, of an election where none leads and of the rejoin of a node that is up: once
 faults stop, no voter is gone while a learner that is up could take its place.
 
 **The setting** (`replace_voters_after_ms`, off by default). Off on every node: `Untouched`, the voters are
@@ -3492,7 +3492,9 @@ directory lost. At the code:
 domain it takes a learner of), `a_voter_silent_for_the_grace_is_replaced_and_the_log_goes_on_without_another`,
 `a_swap_half_made_is_finished_and_a_voter_the_list_leaves_out_is_replaced` (each failed first:
 nothing was replaced), `a_node_dead_while_it_rejoined_holds_up_no_replacement` (failed first: no
-change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`, and on real nodes the last five scenarios of `features/control-voters.feature`.
+change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`,
+`an_operator_s_demotion_counts_no_voter_that_rejoins_and_the_leader_s_does` (two that rejoin at once, which the model's one
+wipe does not reach; failed first: an operator's demotion was let leave two voters), and on real nodes the last five scenarios of `features/control-voters.feature`.
 
 **Not verified, and why.**
 - A voter cut off from the leader alone is a crash and a return here: its vote counts for less than

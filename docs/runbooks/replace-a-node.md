@@ -28,7 +28,7 @@ still a voter. It has no learner to promote if every node votes, or none of the 
 four or six voters it then demotes the dead one alone, and of three or five it changes nothing.
 To turn it on, set it (in ms, at least three times `repair_interval_ms` + `rpc_timeout_ms`) in every
 node's config and restart them one at a time, each once the one before is back; to turn it off, take
-it out the same way, and look at `voters` after: an even number of them is a replacement half made,
+it out the same way, and look at `voters` after: one more of them than before is a replacement half made,
 ended with `--demote` of the dead one.
 
 With three voters, one dead leaves the control plane one failure from stopping: replace it
