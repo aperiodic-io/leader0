@@ -68,7 +68,7 @@ pub(crate) async fn own(mc: Arc<MeshClient>, start: usize, stream: &str) -> Resu
         match Owner::takeover_(mc.clone(), start, stream, epoch).await {
             Err(e) if tries > 1 && !answered(&e) => {
                 tries -= 1;
-                epoch = crate::clock::epoch_nanos().max(epoch + 1);
+                epoch = crate::next_epoch(crate::clock::epoch_nanos(), epoch, 0);
             }
             // Refused Fenced(f): a node refuses a claim exactly when its epoch is at or below
             // the fence, so `f` is at or above the epoch claimed. An owner whose clock ran ahead
@@ -80,7 +80,7 @@ pub(crate) async fn own(mc: Arc<MeshClient>, start: usize, stream: &str) -> Resu
             Err(e) if !fenced && fenced_above(&e, epoch).is_some() => {
                 fenced = true;
                 let at = fenced_above(&e, epoch).unwrap_or_default();
-                epoch = next_claim(crate::clock::epoch_nanos(), at);
+                epoch = crate::next_epoch(crate::clock::epoch_nanos(), 0, at);
             }
             r => return r,
         }
@@ -93,11 +93,6 @@ fn fenced_above(e: &anyhow::Error, epoch: u64) -> Option<u64> {
         Some(Refused::Fenced(f)) if *f >= epoch => Some(*f),
         _ => None,
     }
-}
-
-/// The epoch of a claim after a refusal naming `fence`: above it, and at least the clock's.
-fn next_claim(now: u64, fence: u64) -> u64 {
-    now.max(fence.saturating_add(1))
 }
 
 /// `e` is a node's answer (a refusal, or the coordinator's), not a request no node answered.
@@ -580,21 +575,6 @@ mod props {
         assert_eq!(claims.load(SeqCst), 3, "a claim a node of the client");
         let e = epochs.lock().clone();
         assert!(e.windows(2).all(|w| w[1] > w[0]), "each newer: {e:?}");
-    }
-
-    proptest::proptest! {
-        /// Why: a claim after a refusal is above the fence the refusal named and at least the
-        /// clock (`next_claim`, the OwnedClockAhead model's `past_fence`): below the fence it
-        /// is refused again, below the clock it is behind a claim this clock already made.
-        #[test]
-        fn a_claim_after_a_refusal_is_past_its_fence_and_the_clock(
-            now in proptest::prelude::any::<u64>(), fence in proptest::prelude::any::<u64>(),
-        ) {
-            let e = next_claim(now, fence);
-            proptest::prop_assert!(e >= now);
-            proptest::prop_assert!(e > fence || fence == u64::MAX);
-            proptest::prop_assert!(e == now || e == fence.saturating_add(1));
-        }
     }
 
     /// A node over TCP that fences every claim at or below its fence, `ahead` and then the

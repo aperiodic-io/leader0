@@ -33,7 +33,7 @@ on arrival play no part in read order.
 | Batch | Immutable, covers sequences `first_seq .. first_seq+count`, crc32c over the whole batch (`crates/wire/src/proto.rs`) |
 | Identity | `(stream, writer, epoch, first_seq)`. A retry with identical bytes is idempotent. Any other overlap is a **conflict**, even if only the timestamp differs. |
 | Event time | `u64` µs per event, used **only** for read order: `(event_time, writer, epoch, seq)`. Every node with the same content returns the same order. |
-| Durability receipt | `Ack { status, copies, nodes bitmask, crc }`. `copies` counts distinct failure-domain labels holding an fsynced copy. |
+| Durability receipt | `Ack { status, copies, nodes, crc }`. `copies` counts distinct failure-domain labels holding an fsynced copy; `nodes` are the ids of the nodes that hold it. |
 
 ## Components (all implemented, tested)
 
@@ -221,8 +221,9 @@ lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`))
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
 `Placement`, `Inventory` (one per page) and `FetchLog` calls, failures included, from any caller),
-`leader0_inventory_frontiers_total` (frontiers decoded from peers' inventory pages, repeats
-included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
+`leader0_lists_pulled_total` (answers to those `Placement` calls that brought a list of nodes: it
+stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
+decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
 because this node does not hold the stream; an interrupted scan leaves some unexamined).
 
 **Metrics**: `leader0_streams_hot`, `leader0_streams_dormant`, `leader0_stream_loads_total`,
@@ -1256,6 +1257,16 @@ Limits.
   with what it has so far. An append whose outcome that node cannot say goes on to the
   stream's next node. A node that does not answer costs the requests passed to it one RPC
   timeout, then is left alone for a moment.
+- **The gateway's frames door goes past a node that does not answer** (frozen: it takes the
+  request and says nothing) within one RPC timeout, since a tenant's SDK waits that long for the
+  gateway. An append is hedged as the SDK's own, each node sent it once
+  (`MeshClient::append_round`). A read is asked of one more node for each third of the timeout
+  it waits (`MeshClient::ask_in_turn`), so a read slower than that is served more than once. A
+  feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
+  commit of a reader's position and a delete are on one node at a time: the first one after a
+  node freezes with its connection open can time out at the tenant. A node asked for the list of
+  streams, or given a delete, asks its peers one after another, so either can time out while one
+  of them does not answer (a delete's outcome is then unknown).
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,
@@ -1433,8 +1444,12 @@ the nodes the list adds, and off the nodes it leaves out.
 
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
-  takes it from a peer in its next repair pass. Of two lists given one version, every node
-  ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, `Db::placement`;
+  takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
+  version and a hash of all of it (of a config's list, all but the addresses), and a peer that
+  goes by that one says so in place of sending it (`NodeOf::ask_list`; ListPull,
+  crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
+  earlier list the node has not settled from names an id past 31;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
@@ -1724,9 +1739,9 @@ Left as they are, each for a reason:
 
 - **Rendezvous hashing.** Against a ring of 64 or 256 virtual nodes it spreads streams more
   evenly at every size measured (max/mean 1.02 against 1.16 and 1.09 at 32 nodes) and moves
-  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at the
-  32-node cap. A ring's one advantage, that a node shares streams with few others, does not
-  appear below about 300 nodes.
+  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at 32
+  nodes, and grows with them. A ring's one advantage, that a node shares streams with few
+  others, does not appear below about 300 nodes.
 - **An operator's versioned list, spread by pull.** Every node asks every peer for its list
   each repair pass, so a list given to one node reaches all within a repair interval. No
   failure detector evicts a node by default: with acks on 2 of 3, a false positive would
@@ -1760,8 +1775,13 @@ Not built, in the order they are worth building:
 4. **Reader positions on the stream's nodes**. Today every commit ends up on every node.
 5. **Weights and per-prefix pins**: new placement schemes, which is what the list's scheme
    number is for.
-6. **More than 32 nodes** (the ack's node bitmask).
-   A plan for it, proposed: scaling the mesh past 32 nodes.
+6. **More than 128 nodes** (`MAX_NODES`). An ack and an owner's answer name nodes by id, so no
+   layout holds a cluster to a number; 128 is what a node takes and what the control plane keeps
+   room for (`control::list_bound`). Real nodes are run at 40 (`large_cluster.feature`); 128 is
+   checked for its configs, its list and that list's place in the state, not as a cluster that
+   runs. Every node still talks to every other, so past it run a second cluster; what makes a
+   node's work not grow with the cluster: [proposals/scale-out.md](proposals/scale-out.md). A
+   stream's copies are in at most 64 failure domains (`MAX_DOMAINS`).
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
 
 ## Upgrading and rolling back
@@ -1779,8 +1799,8 @@ The release rule:
    rolled back across a change of the stream summaries' format does not start: `streams
    database: the checkpoint does not decode`, naming the format it found. The checkpoint and every
    summary are written as this release's version (`summary::VERSION`, 12), whatever
-   they hold, so the release before refuses the database at its start, by the checkpoint
-   (versions 2 and 3 are refused; 4 and on read). Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
+   they hold, so a release that reads only versions before 12 refuses the database at its start,
+   by the checkpoint (this release refuses 2 and 3, and reads 4 and on; v0.9.0 writes 12 too). Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
    deletes its log holds are applied again only where their floor is not in a summary
    (`reapply_floors`), so what they doomed is not followed until an operator deletes the
    streams again.
@@ -1796,8 +1816,10 @@ The release rule:
    node with write caching on; one without writes format 2 as the release before did. To roll
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
-   name.
-   **The exception, segment format 2: this release cannot be rolled back.** It read
+   name. Placement format 5 (in `streams.redb`) is likewise written only while a node records
+   one it settled without (`leader0_settled_without`): wait for the metric to clear first.
+   **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
+   rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
    first start, so once it has started on a node, the release before cannot read that node's
    data: it refuses to start, naming the segment and its format, and writes nothing. No release
@@ -1858,18 +1880,15 @@ Config defaults that changed (a config that names the field keeps what it says):
   perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
   ack p99 up to 2x); a roll still never stalls on them.
 
-Tests: `features/upgrade.feature`, on real processes of both releases. On every pull request,
-a node of this release beside two of the previous one (until a release is tagged:
-`origin/main`, and on main itself its first parent, so that the two are never one commit;
-`scripts/previous-node.sh`), written and read through, and rolled back; nightly,
-every node rolled in turn under a writer, with every acknowledged batch served by a node
-that is up while one is down and by every node after repair, then one rolled back. (A node rolled
-back across the summaries' format 4, pinned to the release before an earlier change, was a scenario until
-the formats before the oldest pinned release, the parent of an earlier change, were dropped: no release
-kept crosses a format change now; the pin to the parent of an earlier change, a release before frames of
-replicates and appends, went with protocol 0: a node or client now refuses a node whose hello
-answer says a peer protocol below the oldest it takes (9, `OLDEST_PEER_PROTOCOL`; it speaks 11), naming it.) Not tested: an upgrade that skips a release, the
-control plane's log and the gateway across versions (the previous release has neither), and
+Tests: `features/upgrade.feature`, on real processes of both releases, in CI's `upgrade` job:
+a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
+`scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
+turn under a writer, with every acknowledged batch served by a node that is up while one is
+down and by every node after repair, then one rolled back; and a node that wrote with write
+caching, whose rollback the previous release refuses (MANIFEST 3); and clients of both releases
+reading each other's acks (peer protocol 12). Not tested: an upgrade that
+skips a release, the
+control plane and the gateway across versions, and
 a rollback with streams out of RAM at scale.
 
 ## A reader's cursor across writer starts

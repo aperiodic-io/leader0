@@ -277,7 +277,7 @@ impl<T: Tenancy> NodeOf<T> {
 
     pub(super) async fn peer_control(&self, p: &Peer, c: &Control) -> Result<Frame> {
         let counter = match c {
-            Control::Placement => Some(&self.placement_requests),
+            Control::Placement { .. } => Some(&self.placement_requests),
             Control::Inventory { .. } => Some(&self.inventory_requests),
             Control::FetchLog { .. } => Some(&self.fetch_requests),
             _ => None,
@@ -605,7 +605,7 @@ mod model_replicate_many {
                             let ack = |b: &Bytes, status| Ack {
                                 status,
                                 copies: 1,
-                                nodes: 1 << 1,
+                                nodes: vec![1],
                                 crc: ack_crc(batch_ident(b)),
                             };
                             let body = match f.kind {

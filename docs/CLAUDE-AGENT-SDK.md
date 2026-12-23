@@ -80,8 +80,9 @@ retention, whatever the tenant's other streams have:
 ```
 
 Retention cuts a stream's start. Of a session that loses entries, and of an index that loses
-sessions, neither says so, and once a stream's first event is gone the gateway refuses its appends
-(409): the index's refusal stops the whole project's sessions. The class must not have
+sessions, neither says so. A stream cut before its first
+[checkpoint](DURABLE-STREAMS.md#what-it-costs), about a MiB, takes no more appends (409): an
+index's refusal stops the whole project's sessions. The class must not have
 `"extents": true` either (appends fail, 503). `leader0-gateway-community dev` needs none of this.
 
 ## What it keeps

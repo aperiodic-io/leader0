@@ -162,7 +162,7 @@ pub struct WriterState {
     /// copies past `copies` complete in the background (docs/ARCHITECTURE.md), so a node
     /// killed at once may lack a batch it never confirmed, until repair. Empty where a step
     /// appended without keeping them.
-    pub held: Vec<u32>,
+    pub held: Vec<Vec<u32>>,
 }
 
 pub type SubLog = Arc<Mutex<Vec<(String, u64, u32)>>>;
@@ -204,6 +204,8 @@ pub struct Mesh {
     pub floors: std::collections::HashMap<String, u64>,
     /// Where node 0's metrics listen, and a number of series a scenario noted.
     pub metrics_port: u16,
+    /// The streams of the operator's last demo, and the nodes each event's acknowledgement named.
+    pub demo_told: Vec<(String, Vec<Vec<usize>>)>,
     pub noted: usize,
     /// The keys the operator's command printed, by id.
     pub keys: std::collections::HashMap<String, String>,
@@ -628,7 +630,9 @@ pub async fn cluster(
     let gap = flags.contains("held at a gap");
     let dedup = flags.contains("dedup window");
     let dir = tempfile::tempdir().unwrap();
-    let base = NEXT_PORT.fetch_add(10, Ordering::Relaxed);
+    // (a port a node, then one for its metrics)
+    let metrics = n.max(5) as u16;
+    let base = NEXT_PORT.fetch_add(2 * metrics, Ordering::Relaxed);
     let mut cmd = Command::new(w.bin(0));
     cmd.args(["init", "--nodes", &n.to_string()])
         .args([
@@ -738,8 +742,8 @@ pub async fn cluster(
         if flags.contains("its copies are not bounded") {
             v["copy_ratio"] = 1e300.into();
         }
-        // (scraped by the metrics scenarios; the nodes' own ports are the first of the ten)
-        v["listen_metrics"] = format!("127.0.0.1:{}", base + 5 + i as u16).into();
+        // (scraped by the metrics scenarios)
+        v["listen_metrics"] = format!("127.0.0.1:{}", base + metrics + i as u16).into();
         if let Ok(mb) = stream_mb.parse::<u64>() {
             v["streams"] = serde_json::json!({ stream.clone(): { "retention_bytes": mb << 20 } });
         }
@@ -764,7 +768,7 @@ pub async fn cluster(
         }
         std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     }
-    w.metrics_port = base + 5;
+    w.metrics_port = base + metrics;
     let cf: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("cluster.json")).unwrap()).unwrap();
     let addrs: Vec<Addr> = cf["nodes"]
@@ -1292,6 +1296,106 @@ pub async fn init_copies(w: &mut Mesh, nodes: u32, copies: u64) {
                 .unwrap();
         assert_eq!(cfg["target_copies"], copies, "node {i}");
     }
+}
+
+/// The operator's demo, each stream through a node of its own: what it says holds each event.
+#[when(
+    regex = r"^the operator's demo appends (\d+) events to each of (\d+) streams with (\d+) copies$"
+)]
+pub async fn demo_many(w: &mut Mesh, count: usize, streams: usize, copies: usize) {
+    w.demo_told = vec![];
+    for s in 0..streams {
+        let stream = format!("demo-{copies}-{s}");
+        let node = (w.n - 1 - s % w.n).to_string();
+        let out = Command::new(w.bin(0))
+            .args(["demo", "--copies", &copies.to_string()])
+            .args(["--count", &count.to_string()])
+            .args(["--stream", &stream, "--node", &node, "--cluster"])
+            .arg(w.root().join("cluster.json"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // (each copy counted is named, the domains being a node each; at least those asked for:
+        // a node that confirms in time is counted past them)
+        let named: Vec<Vec<usize>> = (said.lines())
+            .filter_map(|l| {
+                let (of, nodes) = l.split_once(" copies ")?.1.split_once(" nodes ")?;
+                let nodes: Vec<usize> = serde_json::from_str(nodes).ok()?;
+                let of: usize = of.parse().ok()?;
+                (nodes.len() == of && of >= copies).then_some(nodes)
+            })
+            .collect();
+        assert_eq!(named.len(), count, "{said}");
+        w.demo_told.push((stream, named));
+    }
+}
+
+#[then(regex = r"^an acknowledgement names a node of id 32 or over$")]
+pub async fn told_past_32(w: &mut Mesh) {
+    let past = w
+        .demo_told
+        .iter()
+        .flat_map(|(_, named)| named)
+        .flatten()
+        .any(|&id| id >= 32);
+    assert!(past, "{:?}", w.demo_told);
+}
+
+/// Each node an acknowledgement named serves, from its own log, the events it named it for.
+#[then(regex = r"^every node an acknowledgement names serves what it names it for$")]
+pub async fn told_hold(w: &mut Mesh) {
+    let c = w.client();
+    for (s, named) in &w.demo_told {
+        for node in 0..w.n {
+            let want: Vec<u64> = (0..named.len() as u64)
+                .filter(|&e| named[e as usize].contains(&node))
+                .collect();
+            if want.is_empty() || w.procs.lock().unwrap()[node].is_none() {
+                continue;
+            }
+            let got = tenant_read(&c, node, s).await.unwrap();
+            assert!(
+                want.iter().all(|e| got.contains(e)),
+                "{s}, node {node}: {got:?}"
+            );
+        }
+    }
+}
+
+#[when(regex = r"^a node of id 32 or over that an acknowledgement names is killed$")]
+pub async fn kill_past_32(w: &mut Mesh) {
+    let mut named = w.demo_told.iter().flat_map(|(_, named)| named).flatten();
+    let node = *named.find(|&&id| id >= 32).expect("a node past 32");
+    w.kill(node);
+}
+
+#[then(regex = r"^every stream of the demo is read whole through node (\d+)$")]
+pub async fn told_read(w: &mut Mesh, node: usize) {
+    let c = w.client();
+    for (s, named) in &w.demo_told {
+        let got = tenant_read(&c, node, s).await.unwrap();
+        assert_eq!(got, (0..named.len() as u64).collect::<Vec<_>>(), "{s}");
+    }
+}
+
+/// `init` refuses what no cluster can be by name, before it writes anything.
+#[then(regex = r"^the operator initialising (\d+) nodes from port (\d+) is told (.+)$")]
+pub async fn init_refused(w: &mut Mesh, nodes: u32, port: u16, told: String) {
+    let dir = w.root().join("init-refused");
+    let out = Command::new(w.bin(0))
+        .args(["init", "--nodes", &nodes.to_string()])
+        .args(["--base-port", &port.to_string(), "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains(&told), "{said}");
+    assert!(!dir.exists(), "init wrote {}", dir.display());
 }
 
 /// `leader0-node demo` with no `--copies` asks for what the SDKs' producers do: two copies, or
@@ -2192,7 +2296,7 @@ fn missing(ws: &WriterState, got: &[Batch], seqs: &[u64]) -> String {
     let held = |s: u64| {
         ws.held
             .get(s as usize)
-            .map_or("?".into(), |m| format!("{m:#b}"))
+            .map_or("?".into(), |ids| format!("{ids:?}"))
     };
     (seqs.iter().filter(|s| !have.contains(s)))
         .map(|&s| format!("{s}: {}", held(s)))
@@ -2217,7 +2321,7 @@ pub async fn confirmed_readable(w: &mut Mesh, i: usize) {
             ws.name
         );
         let seqs: Vec<u64> = (0..ws.acked)
-            .filter(|&s| ws.held[s as usize] & (1 << i) != 0)
+            .filter(|&s| ws.held[s as usize].contains(&(i as u32)))
             .collect();
         confirmed += seqs.len();
         if seqs.is_empty() {
@@ -7679,7 +7783,7 @@ pub fn members(w: &Mesh, ids: impl Iterator<Item = usize>) -> serde_json::Value 
 
 #[when(regex = r"^(\d+) nodes? (?:is|are) added to the cluster$")]
 pub async fn add_nodes(w: &mut Mesh, k: usize) {
-    let (n, base) = (w.n, w.metrics_port - 5);
+    let (n, base) = (w.n, w.metrics_port - w.n.max(5) as u16);
     w.began = n;
     let root = w.root().to_path_buf();
     let read = |f: &str| -> serde_json::Value {
@@ -7972,7 +8076,12 @@ pub async fn place_forced_says(w: &mut Mesh) {
 #[then(regex = r"^every node up goes by list (\d+)$")]
 pub async fn up_goes_by(w: &mut Mesh, version: u64) {
     for i in (0..w.n).filter(|&i| w.is_up(i)) {
-        match w.client().control(i, &Control::Placement).await.unwrap() {
+        match w
+            .client()
+            .control(i, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement { version: v, .. } => assert_eq!(v, version, "node {i}"),
             r => panic!("node {i}: {r:?}"),
         }
@@ -8211,6 +8320,22 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
 // ---------------------------------------------------------------------------
 // Upgrade and rollback (features/upgrade.feature)
 
+/// Nodes of release `tag`, for a promise about that release however many came after it.
+#[given(regex = r"^nodes of release (v\d+\.\d+\.\d+)$")]
+pub async fn tagged_release(w: &mut Mesh, tag: String) {
+    let out = Command::new(repo().join("scripts/previous-node.sh"))
+        .arg(&tag)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    w.previous = Some(String::from_utf8(out.stdout).unwrap().trim().into());
+    w.older = true;
+}
+
 #[given(regex = r"^nodes of the previous release$")]
 pub async fn previous_release(w: &mut Mesh) {
     // (CI builds it in a step of its own and caches it; the script is a `test -x` then)
@@ -8226,8 +8351,8 @@ pub async fn previous_release(w: &mut Mesh) {
     w.older = true;
 }
 
-/// The release this one comes from, whose control plane's messages are this one's (the
-/// pinned previous release's are not: nodes of the two exchange none, docs/ARCHITECTURE.md):
+/// The release this one comes from, whose control plane's messages are this one's (a tagged
+/// release's may not be, and nodes of two versions of them exchange none, docs/ARCHITECTURE.md):
 /// the commit where this branch leaves main, or on main the commit before.
 #[given(regex = r"^nodes of the commit this release comes from$")]
 pub async fn base_release(w: &mut Mesh) {
@@ -8384,10 +8509,43 @@ pub fn on_release(w: &mut Mesh, i: usize, release: &str) {
     w.start(i);
 }
 
-/// A rollback across streams.redb 12 and the log's MANIFEST 2: the previous release
-/// reads a checkpoint up to 11 and MANIFEST 1 alone. Node `i`, restarted on it, exits, saying
-/// which it does not read, and leaves every file of its data directory but streams.redb as it
-/// was (its log above all); it is restarted on this release then.
+/// `leader0-node demo` of either release, each node its writer's in turn: what it prints is the
+/// nodes the ack names (this release their ids; the one before a mask, a bit for each).
+#[then(
+    regex = r"^a client of (this|the previous) release appending with 3 copies is told nodes 0, 1 and 2 hold each batch, by every node$"
+)]
+pub async fn told_holders(w: &mut Mesh, release: String) {
+    let (bin, named) = match release.as_str() {
+        "this" => (node_bin().into(), ["nodes [0, 1, 2]"; 2]),
+        _ => (
+            w.previous.clone().expect("nodes of the previous release"),
+            ["nodes 0b111", "nodes [0, 1, 2]"],
+        ),
+    };
+    for i in 0..w.n {
+        let writer = format!("{}-{i}", release.replace(' ', "-"));
+        let out = Command::new(&bin)
+            .args(["demo", "--count", "5", "--copies", "3", "--stream", "told"])
+            .args(["--writer", &writer, "--node", &i.to_string(), "--cluster"])
+            .arg(w.root().join("cluster.json"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let told = |l: &&str| {
+            l.contains(&format!(" node {i} copies 3 ")) && named.iter().any(|n| l.ends_with(n))
+        };
+        assert!(
+            out.status.success() && said.lines().filter(told).count() == 5,
+            "through node {i}: {said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// A rollback across the log's MANIFEST 3, which a node writes once it has written with write
+/// caching: the previous release reads MANIFEST up to 2. Node `i`, restarted on it, exits,
+/// saying which it does not read, and leaves every file of its data directory but streams.redb
+/// as it was (its log above all); it is restarted on this release then.
 #[when(
     regex = r"^node (\d+) is restarted on the previous release, which refuses its log loudly and changes nothing, and then on this release$"
 )]
@@ -8411,7 +8569,7 @@ pub async fn rollback_refused(w: &mut Mesh, i: usize) {
         }
         assert!(
             Instant::now() < deadline,
-            "the previous release serves a checkpoint of format 12"
+            "the previous release serves a log of MANIFEST format 3"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -8421,11 +8579,7 @@ pub async fn rollback_refused(w: &mut Mesh, i: usize) {
         "the previous release exited successfully: {log}"
     );
     assert!(
-        // (streams.redb 12, an earlier change: a checkpoint past 11 the previous release reads none of; and
-        // the log's MANIFEST of format 2, an earlier change, once this release has rewritten it, at a roll or
-        // a drop, which the previous release refuses first)
-        log.contains("the checkpoint does not decode (format 12: this node reads 4 to 11)")
-            || log.contains("MANIFEST is format 2: this node reads format 1"),
+        log.contains("MANIFEST is format 3: this node reads format 2"),
         "{log}"
     );
     // (but streams.redb: the previous release opens the database (redb's own recovery after
@@ -8465,18 +8619,6 @@ pub async fn puts_raw(w: &mut Mesh, kvs: String, stream: String) {
         let (seq, time) = (seq as u64, now + seq as u64);
         let batch = Batch::encode_keyed_v2(&log, seq, &[(time, &[k][..], &[v][..])]);
         w.client().append(0, &batch.unwrap(), 3).await.unwrap();
-    }
-}
-
-/// The file a node of the previous release kept a compacted stream's snapshot in, which this
-/// release carries into streams.redb (12): each node's data directory holds it, or none does.
-#[then(regex = r#"^(every|no) node's data directory holds a snapshot file of stream "([\w/-]+)"$"#)]
-pub async fn snapshot_files(w: &mut Mesh, which: String, stream: String) {
-    let hex: String = stream.bytes().map(|b| format!("{b:02x}")).collect();
-    for i in 0..w.procs.lock().unwrap().len() {
-        let dir = (w.root()).join(node_config(w, i).1["data_dir"].as_str().unwrap());
-        let f = dir.join(format!("compact/{hex}.snap"));
-        assert_eq!(f.exists(), which == "every", "node {i}: {}", f.display());
     }
 }
 
@@ -8764,14 +8906,33 @@ pub async fn roll(w: &mut Mesh, _which: String, node: String, release: String, c
         }
         on_release(w, i, release);
         let told = acked.load(Ordering::Acquire);
-        let mut up = std::collections::BTreeSet::new();
+        let mut up = std::collections::BTreeSet::<u64>::new();
+        let mut serves = vec![];
         for j in (0..w.n).filter(|&j| j != i) {
             let got = tenant_read(&w.client(), j, "s").await.unwrap();
             assert!(got.is_sorted_by(|a, b| a < b), "node {j} serves {got:?}");
-            up.extend(got);
+            up.extend(&got);
+            serves.push((j, got));
         }
         let lost: Vec<u64> = (0..told).filter(|s| !up.contains(s)).take(5).collect();
-        assert!(lost.is_empty(), "node {i} down: no node serves {lost:?}");
+        if let Some(&first) = lost.first() {
+            // (held and not served: behind a gap of the log, which repair closes. Held by none:
+            // lost. What is held is asked after the reads, and node `i` is starting again: a
+            // batch only it held may have been repaired from it since, if it answers by then)
+            let near: Vec<u64> = (first.saturating_sub(5)..told).take(20).collect();
+            let mut said = format!("node {i} down, {told} acknowledged: no node serves {lost:?}");
+            eprintln!("{said}"); // (a fetch that fails panics with its own error)
+            let ws = w.writers.last().unwrap();
+            for (j, got) in serves {
+                let held = w.fetch(j, ws, &near).await;
+                let held: Vec<u64> = held.iter().map(|b| b.id.first_seq).collect();
+                let got: Vec<u64> = got.into_iter().filter(|s| near.contains(s)).collect();
+                said += &format!("; of {near:?} node {j} served {got:?} and then held {held:?}");
+            }
+            let back = w.status(i).await.is_some();
+            said += &format!("; node {i} answers again by now: {back}");
+            panic!("{said}");
+        }
         w.wait_ready(i).await;
         let told = acked.load(Ordering::Acquire);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -9346,7 +9507,11 @@ pub async fn history_checks_out(w: &mut Mesh) {
 
 /// The version of the list node `i` goes by, and the ids of its nodes.
 pub async fn list_of(w: &Mesh, i: usize) -> (u64, Vec<u32>) {
-    match w.client().control(i, &Control::Placement).await {
+    match w
+        .client()
+        .control(i, &Control::Placement { have: None })
+        .await
+    {
         Ok(ControlResp::Placement { version, nodes, .. }) => {
             (version, nodes.iter().map(|n| n.id).collect())
         }
@@ -9611,6 +9776,36 @@ pub fn node_version(_w: &mut Mesh) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(said, format!("{name} {}\n", env!("CARGO_PKG_VERSION")));
+}
+
+/// Lists of nodes a peer sent node `i` whole, and its peers were asked for.
+async fn lists_pulled(w: &Mesh, i: usize) -> (f64, f64) {
+    let asked = "leader0_peer_requests_total{kind=\"Placement\"}";
+    (
+        gauge(w, i, "leader0_lists_pulled_total").await,
+        gauge(w, i, asked).await,
+    )
+}
+
+#[then(regex = r"^(\d+) more repair passes of every node bring it no list of nodes$")]
+async fn passes_bring_no_list(w: &mut Mesh, passes: usize) {
+    for i in 0..w.n {
+        let (pulled, asked) = lists_pulled(w, i).await;
+        for _ in 0..passes {
+            let r = w.client().control(i, &Control::Repair).await.unwrap();
+            let clean = matches!(&r, ControlResp::Repair { errors, .. } if errors.is_empty());
+            assert!(clean, "node {i}: {r:?}");
+        }
+        let (now, asks) = lists_pulled(w, i).await;
+        assert_eq!(now, pulled, "node {i} was sent a list it goes by");
+        let peers = passes * (w.n - 1);
+        assert!(asks >= asked + peers as f64, "node {i} asked each peer");
+    }
+}
+
+#[then(regex = r"^node (\d+)'s metrics say a peer sent it a list of nodes$")]
+async fn a_peer_sent_a_list(w: &mut Mesh, i: usize) {
+    assert!(lists_pulled(w, i).await.0 > 0.0);
 }
 
 #[then("the repair metrics show peer requests and no discarded frontiers")]

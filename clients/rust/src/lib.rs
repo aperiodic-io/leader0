@@ -252,11 +252,9 @@ fn tries(its: &[(usize, u32)], start: usize, n: usize) -> Arc<[usize]> {
 /// An append sent to `home` was taken by another node: `home` is down, or no longer one of
 /// the stream's nodes (the ack names the nodes that hold the batch, and the node that took
 /// it is always one). The producer asks again where the stream is.
-fn moved(home: (usize, u32), answered: usize, holders: u32) -> bool {
-    // (a node of no known id is in no ack's list: only who answered tells)
-    let left = 1u32
-        .checked_shl(home.1)
-        .is_some_and(|bit| holders & bit == 0);
+fn moved(home: (usize, u32), answered: usize, holders: &[u32]) -> bool {
+    // (a node of no known id, `u32::MAX`, is in no ack's list: only who answered tells)
+    let left = home.1 != u32::MAX && !holders.contains(&home.1);
     answered != home.0 || left
 }
 
@@ -380,7 +378,9 @@ impl Client {
     /// `connect`, with this long for a node to answer a request, where `connect` gives it
     /// 1.5 s: a node asked for one event of a large arena (`event`) reads the arena first. A
     /// request is given its bytes at 4 MB/s on top (a large append's batches: 4 s more for
-    /// 16 MiB), and `Duration::MAX` waits for good.
+    /// 16 MiB), and `Duration::MAX` waits for good: a node that is frozen, its connection still
+    /// open, is then never given up on, and a request to it, or a producer's first look for its
+    /// stream's nodes, never ends (`set_append_deadline` does not bound that look).
     pub fn connect_with_timeout(
         nodes: &[impl AsRef<str>],
         token: &str,
@@ -401,7 +401,8 @@ impl Client {
     }
 
     /// How long an append is tried on the nodes in turn before it fails with its outcome
-    /// unknown, where `connect` gives it 30 s (a gateway answers its own client sooner).
+    /// unknown, where `connect` gives it 30 s (a gateway answers its own client sooner);
+    /// `Duration::MAX` tries for good.
     pub fn set_append_deadline(&mut self, deadline: std::time::Duration) -> Result<()> {
         self.set_append_deadline_(deadline).map_err(Error)
     }
@@ -1016,7 +1017,9 @@ impl Client {
 
     /// `c` to the first `need` of `nodes` at once, and to the next for each that fails or
     /// answers what `take` does not take: the answers `take` took, each with its node's place
-    /// in `nodes`, once `need` have, or once every node was asked, if `least` have.
+    /// in `nodes`, once `need` have, or once every node was asked, if `least` have. A read: the
+    /// next is asked too once a third of `rpc_timeout` passes with no answer (a frozen node, for
+    /// a caller that waits an `rpc_timeout` for this client: `MeshClient::ask_in_turn`).
     async fn ask_quorum<T>(
         &self,
         nodes: Vec<usize>,
@@ -1034,7 +1037,15 @@ impl Client {
         for x in next.by_ref().take(need) {
             ask(&mut asking, x);
         }
-        while let Some(r) = asking.join_next().await {
+        loop {
+            let r = tokio::select! {
+                r = asking.join_next() => r,
+                _ = tokio::time::sleep(self.mc.rpc_timeout / 3), if next.len() > 0 => {
+                    ask(&mut asking, next.next().expect("a node left"));
+                    continue;
+                }
+            };
+            let Some(r) = r else { break };
             match r.context("an ask")? {
                 (at, Ok(r)) => match take(r) {
                     Some(t) => answers.push((at, t)),
@@ -1098,7 +1109,8 @@ impl<T: Transform> Producer<T> {
 
 /// A producer's epoch after a refusal: above its own (`old`), and above `newest`, the newest
 /// epoch of its writer a node fences below (0: none known), whatever the clock (`now`) reads
-/// (the CursorBound model, NewestPlusOne).
+/// (the CursorBound model, NewestPlusOne). An owner's claim after a refusal is one of no `old`,
+/// past the fence named (`Client::own`; the OwnedClockAhead model, past_fence).
 fn next_epoch(now: u64, old: u64, newest: u64) -> u64 {
     now.max(old.saturating_add(1)).max(newest.saturating_add(1))
 }
@@ -1108,7 +1120,7 @@ fn refused_with(status: proto::AckStatus) -> anyhow::Result<()> {
     Err(mesh::Refused(proto::Ack {
         status,
         copies: 0,
-        nodes: 0,
+        nodes: vec![],
         crc: 0,
     })
     .into())
@@ -1600,7 +1612,7 @@ impl<T: Transform> Producer<T> {
                 false => anyhow::Error::new(mesh::Refused(proto::Ack {
                     status: proto::AckStatus::Rejected,
                     copies: 0,
-                    nodes: 0,
+                    nodes: vec![],
                     crc: 0,
                 }))
                 .context("past a refused batch of its epoch"),
@@ -1882,7 +1894,7 @@ impl<T: Transform> Producer<T> {
                     return a(b).await;
                 }
                 mc.append_started(&order, &b, copies, first).await.map(|r| {
-                    if moved(to, r.node, r.ack.nodes) {
+                    if moved(to, r.node, &r.ack.nodes) {
                         gone.store(true, std::sync::atomic::Ordering::Release);
                     }
                 })
@@ -2250,7 +2262,6 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
-        let mut whole = None;
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2264,14 +2275,22 @@ impl<R: Rebuild> Consumer<R> {
             if named
                 .into_iter()
                 .all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to))
+                // (one whose end is that far may miss a batch before it, till repair: the next)
+                && self.read_back_from(n, window, max_bytes).await
             {
-                whole = Some(n);
-                break;
+                return true;
             }
         }
-        let Some(node) = whole else {
-            return false;
-        };
+        false
+    }
+
+    /// `read_back` from `node`: false if it does not hold every batch of the window.
+    async fn read_back_from(
+        &mut self,
+        node: usize,
+        window: std::time::Duration,
+        max_bytes: u32,
+    ) -> bool {
         // (from the window before where it stands, in the node's time: when the node took the
         // first batch past its cursor; none past it, or a node that says no time, now by the
         // consumer's clock, an earlier change's review)
@@ -3217,7 +3236,8 @@ mod props {
     proptest! {
         /// Why: a producer's epoch after a refusal is above its own and above the newest a node
         /// named, or the node refuses it again; and at least the clock, so a later producer of
-        /// the writer still fences it (CursorBound, NewestPlusOne, Fence).
+        /// the writer still fences it (CursorBound, NewestPlusOne, Fence). An owner's claim past
+        /// a fence is held to the same (OwnedClockAhead, past_fence).
         #[test]
         fn an_epoch_after_a_refusal_is_past_its_own_and_the_newest(
             now in any::<u64>(), old in any::<u64>(), newest in any::<u64>(),
@@ -3459,8 +3479,8 @@ mod props {
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
-        // (the nodes each ack says hold the batch: node 0, this one, at first)
-        let (holders, asked) = (Arc::new(AtomicU32::new(1)), Arc::new(AtomicU32::new(0)));
+        // (the nodes each ack says hold the batch: node 40, this one, at first)
+        let (holders, asked) = (Arc::new(AtomicU32::new(40)), Arc::new(AtomicU32::new(0)));
         let (h, a) = (holders.clone(), asked.clone());
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
@@ -3477,7 +3497,7 @@ mod props {
                             Kind::Control => {
                                 a.fetch_add(1, Ordering::SeqCst);
                                 let m = Member {
-                                    id: 0,
+                                    id: 40,
                                     domain: String::new(),
                                     addr: String::new(),
                                 };
@@ -3493,7 +3513,7 @@ mod props {
                                 let ack = Ack {
                                     status: AckStatus::Ok,
                                     copies: 1,
-                                    nodes: h.load(Ordering::SeqCst),
+                                    nodes: vec![h.load(Ordering::SeqCst)],
                                     crc: proto::ack_crc(proto::batch_ident(&batch)),
                                 };
                                 Frame::new(Kind::Ack, f.req_id, ack.encode())
@@ -3520,7 +3540,7 @@ mod props {
             1,
             "asked once while the acks name it"
         );
-        holders.store(2, Ordering::SeqCst);
+        holders.store(41, Ordering::SeqCst);
         for i in 3..5 {
             p.send(i, b"", b"x");
             p.sync().await.unwrap();
@@ -4231,8 +4251,8 @@ mod props {
         /// must be written to as before.
         #[test]
         fn a_producer_s_home_is_its_writer_s_node_of_the_stream_until_another_takes_its_appends(
-            its in prop::collection::vec((0usize..8, 0u32..32), 0..4), hashed in 0usize..8,
-            answered in 0usize..8, holders: u32, says: bool, dedup: bool, writer in "[a-z0-9-]{1,8}",
+            its in prop::collection::vec((0usize..8, 0u32..64), 0..4), hashed in 0usize..8,
+            answered in 0usize..8, holders in prop::collection::btree_set(0u32..64, 0..64), says: bool, dedup: bool, writer in "[a-z0-9-]{1,8}",
         ) {
             let says_its = if says { Ok(its.clone()) } else { Err(anyhow::anyhow!("old")) };
             let to = home(says_its, hashed, (!dedup).then_some(("md.quotes", writer.as_str())));
@@ -4246,8 +4266,9 @@ mod props {
                 None => prop_assert_eq!(to, (hashed, u32::MAX)),
             }
             let elsewhere = answered != to.0;
-            let not_a_holder = to.1 < 32 && holders >> to.1 & 1 == 0;
-            prop_assert_eq!(moved(to, answered, holders), elsewhere || not_a_holder);
+            let not_a_holder = to.1 != u32::MAX && !holders.contains(&to.1);
+            let holders: Vec<u32> = holders.into_iter().collect();
+            prop_assert_eq!(moved(to, answered, &holders), elsewhere || not_a_holder);
         }
 
         /// Why: the Go and Rust SDKs spread a stream's writers over its nodes by one hash, so
@@ -6303,7 +6324,7 @@ mod model_send_order {
                                     acks.push(Ack {
                                         status: AckStatus::Ok,
                                         copies: 1,
-                                        nodes: 1,
+                                        nodes: vec![0],
                                         crc: proto::ack_crc(proto::batch_ident(&batch)),
                                     });
                                 }

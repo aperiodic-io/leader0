@@ -19,7 +19,7 @@ impl<T: Tenancy> NodeOf<T> {
         let mut ack = Ack {
             status: AckStatus::Rejected,
             copies: 0,
-            nodes: 0,
+            nodes: vec![],
             crc: ack_crc(crc),
         };
         let Some(mut batch) = Batch::parse(bytes)
@@ -138,7 +138,7 @@ impl<T: Tenancy> NodeOf<T> {
             self.acked_by(from.0, from.1, &batch.id, batch.end_seq());
         }
         ack.copies = 1;
-        ack.nodes = 1 << self.local.cfg.id;
+        ack.nodes = vec![self.local.cfg.id];
         ack
     }
 
@@ -182,7 +182,7 @@ impl<T: Tenancy> NodeOf<T> {
         let reject = Ack {
             status: AckStatus::Rejected,
             copies: 0,
-            nodes: 0,
+            nodes: vec![],
             crc: ack_crc(crc),
         };
         let _permit = self.local.inflight.acquire().await; // (never closed)
@@ -194,7 +194,7 @@ impl<T: Tenancy> NodeOf<T> {
         if !self.look(false).await {
             let unknown = Ack {
                 status: AckStatus::Unknown,
-                ..reject
+                ..reject.clone()
             };
             return (unknown, false);
         }
@@ -206,7 +206,7 @@ impl<T: Tenancy> NodeOf<T> {
         if !self.holds(&batch.id.log.stream) {
             let unknown = Ack {
                 status: AckStatus::Unknown,
-                ..reject
+                ..reject.clone()
             };
             return (unknown, false);
         }
@@ -254,7 +254,7 @@ impl<T: Tenancy> NodeOf<T> {
                 tracing::debug!("append refused: {e}");
                 let conflict = Ack {
                     status: AckStatus::Conflict,
-                    ..reject
+                    ..reject.clone()
                 };
                 return (conflict, false);
             }
@@ -263,7 +263,7 @@ impl<T: Tenancy> NodeOf<T> {
                 tracing::warn!("local store failed: {e}");
                 let ack = Ack {
                     status: AckStatus::Unknown,
-                    ..reject
+                    ..reject.clone()
                 };
                 return (ack, false);
             }
@@ -273,7 +273,7 @@ impl<T: Tenancy> NodeOf<T> {
         // counted below target from before it is sent, until each peer confirms it: a peer's
         // copy that repair sees first (a reply lost to a timeout) is never missed
         if submitted.is_some() {
-            self.track(&batch, targets.iter().map(|p| 1 << p.cfg.id).sum());
+            self.track(&batch, targets.iter().map(|p| p.cfg.id).collect());
         }
         // (one fan-out for any number of peers: polled here until the reply, its stragglers
         // spawned after it, as `Fanout` counts them)
@@ -332,7 +332,7 @@ impl<T: Tenancy> NodeOf<T> {
                     }
                     Some((pid, bit, r)) = peers.next(), if !peers.is_empty() => {
                         if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
-                            self.confirmed(&batch.id, 1 << pid);
+                            self.confirmed(&batch.id, pid);
                         }
                         fan.on_remote(pid, bit, r)
                     }
@@ -367,18 +367,18 @@ impl<T: Tenancy> NodeOf<T> {
             self.local.settle(&batch.id);
         }
         if peers.is_empty() && !fan.peer_conflict {
-            self.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
+            self.sent(&batch.id, fan.mine);
         } else {
             let node = self.clone();
             tokio::spawn(async move {
                 let _tail = tail;
                 while let Some((pid, bit, r)) = peers.next().await {
                     if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
-                        node.confirmed(&batch.id, 1 << pid);
+                        node.confirmed(&batch.id, pid);
                     }
                     let _ = fan.on_remote(pid, bit, r);
                 }
-                node.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
+                node.sent(&batch.id, fan.mine);
                 match (fan.peer_conflict, acked) {
                     // (acknowledged after a peer's Conflict: served again, `ack_settles`)
                     (true, true) => node.local.settle(&batch.id),
@@ -461,9 +461,9 @@ impl<T: Tenancy> NodeOf<T> {
             })
     }
 
-    /// A new batch, sent to `peers` (their bits): below target until they confirm it.
-    pub(super) fn track(&self, b: &Batch, peers: u32) {
-        if peers != 0 {
+    /// A new batch, sent to `peers`: below target until they confirm it.
+    pub(super) fn track(&self, b: &Batch, peers: Vec<u32>) {
+        if !peers.is_empty() {
             let at = (b.end_seq(), b.ident(), peers, false, false);
             let mut g = self.under.lock();
             g.entry(b.id.log.clone())
@@ -472,16 +472,29 @@ impl<T: Tenancy> NodeOf<T> {
         }
     }
 
-    /// `peers` (bits) hold the batch now; none: the append's attempts at it are over.
-    pub(super) fn confirmed(&self, id: &BatchId, peers: u32) {
+    /// `peer` holds the batch now.
+    pub(super) fn confirmed(&self, id: &BatchId, peer: u32) {
+        self.under_at(id, |at| at.2.retain(|&p| p != peer));
+    }
+
+    /// The append's attempts at the batch are over: what its peers did not confirm is sent
+    /// again (`resend_unconfirmed`) if this node holds it (`mine`), and counted no more if not.
+    pub(super) fn sent(&self, id: &BatchId, mine: bool) {
+        self.under_at(id, |at| match mine {
+            true => at.3 = true,
+            false => at.2.clear(),
+        });
+    }
+
+    /// Changes what is counted of a batch below target, which ends with no peer left in it.
+    fn under_at(&self, id: &BatchId, change: impl FnOnce(&mut (u64, u64, Vec<u32>, bool, bool))) {
         let mut g = self.under.lock();
         let Some(m) = g.get_mut(&id.log) else {
             return;
         };
-        if let Some((_, _, missing, settled, _)) = m.get_mut(&id.first_seq) {
-            *missing &= !peers;
-            *settled |= peers == 0;
-            if *missing == 0 {
+        if let Some(at) = m.get_mut(&id.first_seq) {
+            change(at);
+            if at.2.is_empty() {
                 m.remove(&id.first_seq);
             }
         }
@@ -516,9 +529,9 @@ impl<T: Tenancy> NodeOf<T> {
             };
             m.retain(|_, (end, _, missing, ..)| {
                 if *end <= t.contiguous {
-                    *missing &= !(1 << peer);
+                    missing.retain(|&p| p != peer);
                 }
-                *missing != 0
+                !missing.is_empty()
             });
             if m.is_empty() {
                 g.remove(&t.log);
@@ -538,7 +551,6 @@ impl<T: Tenancy> NodeOf<T> {
     /// no more. A send that fails (the link is down) or that the peer cannot take now (Unknown)
     /// ends the pass to it.
     pub(super) async fn resend_unconfirmed(&self, p: &Peer) {
-        let bit = 1u32 << p.cfg.id;
         // (from the first log past the last the pass before reached, round to it: `under` is in
         // log order; at most a pass's worth looked at under its lock, which appends take too)
         let after = self.resend_after.lock().get(&p.cfg.id).cloned();
@@ -551,7 +563,7 @@ impl<T: Tenancy> NodeOf<T> {
             past.chain(upto)
                 .filter_map(|(log, m)| {
                     let (&first_seq, &(_, crc, _, _, acked)) =
-                        m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
+                        m.iter().find(|(_, at)| at.3 && at.2.contains(&p.cfg.id))?;
                     let log = log.clone();
                     Some((BatchId { log, first_seq }, crc, acked))
                 })
@@ -578,7 +590,7 @@ impl<T: Tenancy> NodeOf<T> {
             match parse_frame_ack(&f) {
                 Ok(a) if a.confirms(crc, p.cfg.id) => {
                     self.acked_by(p.cfg.id, inc, &id, b.end_seq());
-                    self.confirmed(&id, bit);
+                    self.confirmed(&id, p.cfg.id);
                 }
                 // (the fan-out's request lost to a partition: the peer's Conflict to it, model
                 // rule `resend_learns`; the pass settles it after, `settle_contested`)
@@ -589,7 +601,7 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 // (refused for good: a closed epoch there, a batch it cannot take: no resend
                 // will be confirmed, and counting it under target for good says nothing)
-                Ok(a) if a.status == AckStatus::Rejected => self.confirmed(&id, bit),
+                Ok(a) if a.status == AckStatus::Rejected => self.confirmed(&id, p.cfg.id),
                 // (a peer that cannot take it now, a full disk, a regrown or gated peer, takes
                 // none of the rest either: the next pass)
                 _ => return,
@@ -630,10 +642,10 @@ impl<T: Tenancy> NodeOf<T> {
 }
 
 /// Whether the confirmed `nodes` meet each list's count (Placement rule `joint_ack`).
-fn joint_met(joint: &[(u32, u32)], nodes: u32) -> bool {
+fn joint_met(joint: &[(Vec<u32>, usize)], nodes: &[u32]) -> bool {
     joint
         .iter()
-        .all(|&(of, need)| (nodes & of).count_ones() >= need)
+        .all(|(of, need)| of.iter().filter(|id| nodes.contains(id)).count() >= *need)
 }
 
 /// One batch's replicate to a peer, with its accept time (0: none, accepted there as repair
@@ -644,11 +656,18 @@ pub(super) fn replicate_one(origin: u32, b: &Batch) -> (Kind, Bytes) {
     (Kind::ReplicateTimed, body)
 }
 
-/// Each node's failure domain as a bit: the bit of the first of `domains` that names it (at
-/// most 33: `peers_of` caps a cluster at 32 nodes).
+/// Each node's failure domain as a bit, the domains numbered as `domains` first names them: at
+/// most `MAX_DOMAINS`, as a stream is on no more (`Members::new`).
 fn domain_bits(domains: &[String]) -> Vec<u64> {
-    let first = |d: &String| domains.iter().position(|e| e == d).unwrap_or(0);
-    domains.iter().map(|d| 1 << first(d)).collect()
+    let mut seen: Vec<&String> = vec![];
+    let mut bit = |d| {
+        let n = seen.iter().position(|e| *e == d).unwrap_or_else(|| {
+            seen.push(d);
+            seen.len() - 1
+        });
+        1 << n
+    };
+    domains.iter().map(&mut bit).collect()
 }
 
 /// Quorum state machine of an append's fan-out (`append_timed`): its copies counted by
@@ -658,10 +677,11 @@ struct Fanout {
     copies: u8,
     /// The stream's nodes by each list since this node last settled, and how many of each
     /// must confirm too (Placement rule `joint_ack`: `Node::joint`).
-    joint: Vec<(u32, u32)>,
+    joint: Vec<(Vec<u32>, usize)>,
     crc: u64,
     domains: u64,
-    nodes: u32,
+    /// The nodes that hold it, as the ack names them (`Ack::nodes`): in ascending order.
+    nodes: Vec<u32>,
     mine: bool,
     held: bool,
     peer_conflict: bool,
@@ -675,10 +695,18 @@ impl Fanout {
             joint: vec![],
             crc,
             domains: 0,
-            nodes: 0,
+            nodes: vec![],
             mine: false,
             held: false,
             peer_conflict: false,
+        }
+    }
+
+    /// Node `id`, of the domain of `dom_bit`, holds the batch.
+    fn holds(&mut self, id: u32, dom_bit: u64) {
+        self.domains |= dom_bit;
+        if let Err(at) = self.nodes.binary_search(&id) {
+            self.nodes.insert(at, id);
         }
     }
 
@@ -686,8 +714,7 @@ impl Fanout {
         match res {
             Ok(l @ (Local::Stored | Local::Duplicate)) => {
                 (self.mine, self.held) = (true, matches!(l, Local::Duplicate));
-                self.domains |= dom_bit;
-                self.nodes |= 1 << self.my_id;
+                self.holds(self.my_id, dom_bit);
                 self.try_quorum()
             }
             Ok(l @ (Local::Conflict(_) | Local::Expired(_) | Local::Closed(_))) => {
@@ -702,7 +729,7 @@ impl Fanout {
                     Ack {
                         status,
                         copies: 0,
-                        nodes: 0,
+                        nodes: vec![],
                         crc: ack_crc(self.crc),
                     },
                     false,
@@ -718,8 +745,7 @@ impl Fanout {
     fn on_remote(&mut self, pid: u32, dom_bit: u64, res: Result<Ack>) -> Option<(Ack, bool)> {
         match res {
             Ok(a) if a.confirms(self.crc, pid) => {
-                self.domains |= dom_bit;
-                self.nodes |= 1 << pid;
+                self.holds(pid, dom_bit);
                 self.try_quorum()
             }
             Ok(a) => {
@@ -736,15 +762,12 @@ impl Fanout {
 
     fn try_quorum(&self) -> Option<(Ack, bool)> {
         let copies = self.domains.count_ones() as u8;
-        if copies >= self.copies
-            && self.nodes & (1 << self.my_id) != 0
-            && joint_met(&self.joint, self.nodes)
-        {
+        if copies >= self.copies && self.mine && joint_met(&self.joint, &self.nodes) {
             Some((
                 Ack {
                     status: AckStatus::Ok,
                     copies,
-                    nodes: self.nodes,
+                    nodes: self.nodes.clone(),
                     crc: ack_crc(self.crc),
                 },
                 self.held,
@@ -759,7 +782,7 @@ impl Fanout {
             Ack {
                 status: AckStatus::Unknown,
                 copies: self.domains.count_ones() as u8,
-                nodes: self.nodes,
+                nodes: self.nodes.clone(),
                 crc: ack_crc(self.crc),
             },
             false,
@@ -818,28 +841,30 @@ mod model_fanout {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
         /// Why: one fan-out (`Fanout` + `domain_bits` + `joint_met`) serves every append, of
-        /// any number of peers up to the 32-node cap. It must produce the exact same
+        /// any number of peers, whatever their ids. It must produce the exact same
         /// `(Ack, held)` reply, early-return trigger, `mine`, and `peer_conflict` flags as a
         /// reference model that counts failure domains by name and nodes by id in sets, for
-        /// every arrival order, domain layout (duplicates included), peer count (0–31), copy
+        /// every arrival order, domain layout (duplicates included), peer count (0–100), copy
         /// count and joint placement (Placement rule `joint_ack`). A peer's Ok that is not
-        /// exactly its own confirm of these bytes (another crc, another node's bit, more than
-        /// its bit) earns no copy.
+        /// exactly its own confirm of these bytes (another crc, another node's id, more than
+        /// its own) earns no copy.
         #[test]
         fn the_fanout_agrees_with_reference_model(
-            (seq, doms, lists) in (0usize..=31).prop_flat_map(|n| (
+            (seq, doms, lists) in prop_oneof![4 => 0usize..=6, 1 => 7usize..=100].prop_flat_map(|n| (
                 steps(n),
                 prop::collection::vec(0u8..6, n + 1),
-                prop::collection::vec((prop::collection::vec(any::<bool>(), n + 1), 0u32..=3), 0..3),
+                prop::collection::vec((prop::collection::vec(any::<bool>(), n + 1), 0usize..=3), 0..3),
             )),
             copies in 1u8..=8,
-            my_id in 0u32..32,
+            my_id in 0u32..100, apart in 1u32..40,
         ) {
             let names = ["d0", "d1", "d2", "d3", "d4", "d5"];
             let domains: Vec<String> = doms.iter().map(|&d| names[d as usize].to_string()).collect();
             let me_d = domains[0].as_str();
-            // (this node's id first, then its peers', all distinct below 32)
-            let all: Vec<u32> = (0..domains.len() as u32).map(|i| (my_id + i) % 32).collect();
+            // (this node's id first, then its peers', all distinct, above and below its own)
+            let n = domains.len() as u32;
+            let all: Vec<u32> = (0..n).map(|i| (my_id + i) % n.max(100) * apart).collect();
+            let my_id = all[0];
             let ids = &all[1..];
             // each list since this node settled: some of the fan-out's nodes and how many of
             // them must confirm (`Node::joint`)
@@ -847,7 +872,7 @@ mod model_fanout {
                 .iter()
                 .map(|(on, need)| {
                     let on: HashSet<u32> = all.iter().zip(on).filter(|p| *p.1).map(|p| *p.0).collect();
-                    let need = (*need as usize).min(on.len());
+                    let need = (*need).min(on.len());
                     (on, need)
                 })
                 .collect();
@@ -861,7 +886,7 @@ mod model_fanout {
             let mut ref_held = false;
             let mut ref_peer_conflict = false;
             let mut ref_reply: Option<(Ack, bool)> = None;
-            let ref_mask = |s: &HashSet<u32>| s.iter().fold(0u32, |m, &i| m | 1 << i);
+            let sorted = |s: &HashSet<u32>| s.iter().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
 
             // System under test
             let bits = domain_bits(&domains);
@@ -869,7 +894,7 @@ mod model_fanout {
             let mut sut = Fanout::new(my_id, copies, ident);
             sut.joint = ref_lists
                 .iter()
-                .map(|(on, need)| (ref_mask(on), *need as u32))
+                .map(|(on, need)| (sorted(on), *need))
                 .collect();
             let mut sut_reply: Option<(Ack, bool)> = None;
 
@@ -895,7 +920,7 @@ mod model_fanout {
                     }
                     Step::LocalConflict => {
                         if ref_reply.is_none() {
-                            ref_reply = Some((Ack { status: AckStatus::Conflict, copies: 0, nodes: 0, crc }, false));
+                            ref_reply = Some((Ack { status: AckStatus::Conflict, copies: 0, nodes: vec![], crc }, false));
                         }
                         if let Some(r) = sut.on_local(Ok(Local::Conflict("c".into())), b_me) && sut_reply.is_none() {
                             sut_reply = Some(r);
@@ -903,7 +928,7 @@ mod model_fanout {
                     }
                     Step::LocalExpired => {
                         if ref_reply.is_none() {
-                            ref_reply = Some((Ack { status: AckStatus::Conflict, copies: 0, nodes: 0, crc }, false));
+                            ref_reply = Some((Ack { status: AckStatus::Conflict, copies: 0, nodes: vec![], crc }, false));
                         }
                         if let Some(r) = sut.on_local(Ok(Local::Expired("e".into())), b_me) && sut_reply.is_none() {
                             sut_reply = Some(r);
@@ -911,7 +936,7 @@ mod model_fanout {
                     }
                     Step::LocalClosed => {
                         if ref_reply.is_none() {
-                            ref_reply = Some((Ack { status: AckStatus::Rejected, copies: 0, nodes: 0, crc }, false));
+                            ref_reply = Some((Ack { status: AckStatus::Rejected, copies: 0, nodes: vec![], crc }, false));
                         }
                         if let Some(r) = sut.on_local(Ok(Local::Closed("x".into())), b_me) && sut_reply.is_none() {
                             sut_reply = Some(r);
@@ -924,19 +949,19 @@ mod model_fanout {
                     }
                     Step::Peer(idx, kind) => {
                         let (pid, pdom, pbit) = (ids[idx], domains[idx + 1].as_str(), bits[idx + 1]);
-                        let other = (pid + 1) % 32;
+                        let other = pid + 1;
                         let ok = |crc, nodes| Ok(Ack { status: AckStatus::Ok, copies: 1, nodes, crc });
                         let res = match kind {
-                            0 => ok(crc, 1 << pid),
-                            1 => Ok(Ack { status: AckStatus::Conflict, copies: 0, nodes: 0, crc }),
-                            2 => Ok(Ack { status: AckStatus::Unknown, copies: 0, nodes: 0, crc }),
+                            0 => ok(crc, vec![pid]),
+                            1 => Ok(Ack { status: AckStatus::Conflict, copies: 0, nodes: vec![], crc }),
+                            2 => Ok(Ack { status: AckStatus::Unknown, copies: 0, nodes: vec![], crc }),
                             3 => Err(anyhow!("timeout")),
-                            4 => ok(crc ^ 1, 1 << pid),                // another batch's crc
-                            5 => ok(crc, 1 << other),                  // another node's confirm
-                            6 => ok(crc, (1 << pid) | (1 << other)),   // more than its own
+                            4 => ok(crc ^ 1, vec![pid]),                // another batch's crc
+                            5 => ok(crc, vec![other]),                  // another node's confirm
+                            6 => ok(crc, vec![pid, other]),   // more than its own
                             // its retention took the batch: it holds none, so no conflict
                             // (mesh/MC_contested_expired, rule `expired_unknown`)
-                            _ => Ok(Ack { status: refused_status(&Local::Expired("e".into())), copies: 0, nodes: 0, crc }),
+                            _ => Ok(Ack { status: refused_status(&Local::Expired("e".into())), copies: 0, nodes: vec![], crc }),
                         };
                         // (only its own confirm of these bytes counts; a conflict is flagged)
                         match kind {
@@ -964,7 +989,7 @@ mod model_fanout {
                         Ack {
                             status: AckStatus::Ok,
                             copies: ref_domains.len() as u8,
-                            nodes: ref_mask(&ref_nodes),
+                            nodes: sorted(&ref_nodes),
                             crc,
                         },
                         ref_held,
@@ -976,7 +1001,7 @@ mod model_fanout {
                 Ack {
                     status: AckStatus::Unknown,
                     copies: ref_domains.len() as u8,
-                    nodes: ref_mask(&ref_nodes),
+                    nodes: sorted(&ref_nodes),
                     crc,
                 },
                 false,
@@ -989,33 +1014,38 @@ mod model_fanout {
     }
 
     /// Why: a domain's bit is its first node's, so two nodes of one domain count as one copy,
-    /// and 32 nodes of 32 domains fit.
+    /// and as many domains as a stream is in fit.
     #[test]
     fn a_domain_is_one_bit_however_many_nodes_it_has() {
         let d = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(domain_bits(&d(&["a", "b", "a", "c", "b"])), [1, 2, 1, 8, 2]);
-        let many: Vec<String> = (0..32).map(|i| i.to_string()).collect();
-        assert_eq!(domain_bits(&many)[31], 1 << 31);
+        assert_eq!(domain_bits(&d(&["a", "b", "a", "c", "b"])), [1, 2, 1, 4, 2]);
+        // (as many as a stream is in, past more nodes than there are bits)
+        let many: Vec<String> = (0..128).map(|i| (i / 2).to_string()).collect();
+        let bits = domain_bits(&many);
+        assert_eq!(
+            (bits[0], bits[1], bits[126], bits[127]),
+            (1, 1, 1 << 63, 1 << 63)
+        );
     }
 
     #[test]
-    fn fanout_bitmask_updates_are_idempotent() {
+    fn a_node_that_confirms_twice_is_one_holder() {
         let crc = 0xdead_beef;
         let mut f = Fanout::new(1, 2, crc as u64);
         assert!(f.on_local(Ok(Local::Stored), 1).is_none());
         assert!(f.on_local(Ok(Local::Stored), 1).is_none());
-        assert_eq!(f.nodes, 1 << 1);
+        assert_eq!(f.nodes, [1]);
         assert_eq!(f.domains, 1);
         let ok = Ack {
             status: AckStatus::Ok,
             copies: 1,
-            nodes: 1 << 2,
+            nodes: vec![2],
             crc,
         };
         let (ack1, _) = f.on_remote(2, 2, Ok(ok.clone())).unwrap();
         let (ack2, _) = f.on_remote(2, 2, Ok(ok)).unwrap();
-        assert_eq!(ack1.nodes, (1 << 1) | (1 << 2));
-        assert_eq!(ack2.nodes, (1 << 1) | (1 << 2));
+        assert_eq!(ack1.nodes, [1, 2]);
+        assert_eq!(ack2.nodes, [1, 2]);
         assert_eq!(f.domains, 3);
     }
 }
@@ -1104,7 +1134,7 @@ mod props {
             drop(commit);
             let (ack, dup) = ack.await.unwrap();
             assert_eq!((ack.status, dup), (AckStatus::Ok, false), "{n} nodes");
-            assert_eq!(ack.nodes, (1 << n) - 1, "{n} nodes");
+            assert_eq!(ack.nodes, (0..n).collect::<Vec<_>>(), "{n} nodes");
             assert!(nodes[0].local.store.has(&id, ident));
         }
     }
@@ -1131,7 +1161,7 @@ mod props {
                             // acknowledgement)
                             let placement = || {
                                 serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                             };
                             if f.kind == Kind::Control && placement() {
                                 let mut out = BytesMut::new();
@@ -1180,7 +1210,11 @@ mod props {
                     crate::clock::now() - t,
                     format!("{peers} peers, room {room}"),
                 );
-                assert_eq!((ack.status, ack.nodes), (AckStatus::Ok, 1), "{case}");
+                assert_eq!(
+                    (ack.status, &ack.nodes[..]),
+                    (AckStatus::Ok, &[0][..]),
+                    "{case}"
+                );
                 match room > 16 {
                     true => assert!(took < Duration::from_millis(500), "{case}: {took:?}"),
                     false => assert!(took >= Duration::from_millis(900), "{case}: {took:?}"),
@@ -1263,7 +1297,7 @@ mod props {
                                     let a = Ack {
                                         status: AckStatus::Conflict,
                                         copies: 0,
-                                        nodes: 0,
+                                        nodes: vec![],
                                         crc: 0,
                                     };
                                     let n = decode_replicate_timed(f.body).unwrap().1.len();
@@ -1272,7 +1306,7 @@ mod props {
                                 Kind::Control => match serde_json::from_slice(&f.body).unwrap() {
                                     // (a list, as a peer answers a node that looks before
                                     // its first acknowledgement)
-                                    Control::Placement => {
+                                    Control::Placement { .. } => {
                                         (Kind::ControlResp, crate::node::tests::list_answer())
                                     }
                                     c => {
@@ -1333,7 +1367,7 @@ mod props {
             let want = Ack {
                 status: AckStatus::Rejected,
                 copies: 0,
-                nodes: 0,
+                nodes: vec![],
                 crc: 0,
             };
             assert_eq!(short, (want, false));
@@ -1436,7 +1470,7 @@ mod props {
                             // acknowledgement)
                             let placement = || {
                                 serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                             };
                             if f.kind == Kind::Control && placement() {
                                 let mut out = BytesMut::new();
@@ -1459,7 +1493,7 @@ mod props {
                                                 false => AckStatus::Conflict,
                                             },
                                             copies: ok as u8,
-                                            nodes: (ok as u32) << id,
+                                            nodes: if ok { vec![id] } else { vec![] },
                                             crc: ack_crc(Batch::parse(b).unwrap().ident()),
                                         })
                                         .collect();

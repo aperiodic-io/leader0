@@ -6,13 +6,85 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
+  tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
+  name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes
+  or with an id past 31: a node of the release before refuses it. To roll back, first give the
+  cluster a list within the old limits and wait until every node has settled under it: until then a
+  node that still keeps a list with an id past 31 writes its record of the list in format 6, which
+  the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
+  list of more domains than that whose rules ask for more copies is refused.
+- A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
+  that misses a batch in the middle: it reads its window back from the next node that has it all.
+
+- A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
+  tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for
+  that node as long as the tenant's SDK waits for the gateway, on every retry, so no append to a
+  stream whose first node it was ever succeeded. It now asks the next node within that wait. A
+  commit of a reader's position still goes to one node at a time: the first after a node freezes
+  may time out, the ones after it do not. So does a delete, which may time out for as long as the
+  node is frozen (its outcome is then unknown): the node that takes it asks the others.
+
+- The model proxy ends a client's answer only once the call's recording holds its `end`: a
+  session exported right after a call could miss it (docs/PROXY.md). The answer's bytes come as
+  they did; its last chunk now waits for the appends still on their way.
+
+- **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
+  32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
+  `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and
+  clients in any order: a node or a gateway answers a client of the release before in the old layout
+  (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
+  reads both.
+
+- The OTLP door counts what a protobuf request decodes to in the door's room (`inflight_bytes`): a
+  request that finds no room for it is told to come back (503), and one that decodes to more than
+  the whole room is refused (413). When one stream of a batch refuses its spans for good (it has an
+  owner, or the tenant is at its quota), the batch's other spans are stored and the answer is a
+  partial success; before, it was 503 or the quota's refusal for the whole batch.
+
+- The trace router sends a batch 20 times by default (`max_attempts`), over 5 to 11 minutes,
+  before it dead-letters it; before, 8 times over about 13 seconds. An event that does not decode
+  is dead-lettered alone, not with its batch, and a lease on a stream that was deleted once is
+  taken over after one lease time, not two.
+
+- A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
+  (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
+  no body and no `Content-Length` is no longer charged the most a body may be.
+
+- A Durable Streams fork (`Stream-Forked-From`) at its source's end holds every message the source
+  was acknowledged, whichever gateway stored it. Before, a gateway that held the source from
+  earlier forked it without what was stored through another since. A fork asked just after an
+  append is taken; before, it could be refused with "Stream-Fork-Offset is past the stream's end"
+  (400), as the node had not heard yet that the append was acknowledged. A node still behind is
+  503: ask again.
+
+- The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
+  task it carries is stored, not until it is parsed, and its write takes no more beside it.
+  An A2A send that waits, and a stream, no longer hold their message and task as parsed values
+  while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
+- A node asks its peers which list of nodes they go by naming its own, and a peer that goes by the
+  same answers so in place of sending it (`leader0_lists_pulled_total` counts the lists sent). Before,
+  every node was sent every peer's whole list each repair pass. A node of the release before answers
+  its list, as before.
+
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.
 
+- The Rust client waits for good when it is given `Duration::MAX` (`connect_with_timeout`,
+  `set_append_deadline`). Before, its first request or append panicked.
+
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
+- The export's dedup window is rebuilt after a restart from the node's own disk, and no longer by
+  reading the table's Parquet files back: the ids exported are listed in `streams.redb`, and read
+  from the node's log where the list is short of the table (a disk lost, an export that moved to
+  another node, the first start of this release). A node says at its start which exported streams
+  keep their log for less than the window: a copy of an event may be in their tables twice then.
+- The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
+  Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
+  still what it says as it connects with the peers' token.)
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its
@@ -28,7 +100,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   list (in `streams.redb`) is of format 5, which the release before refuses by name: wait for the metric to go before a rollback.
 
 - A control-plane voter started on an empty directory waits for a majority of each voter set the
-  other nodes name before it takes a leader's word, and its log says for which nodes. Before, half
+  other nodes name before it takes a leader's word, and its log says for which nodes, each minute. Before, half
   of them was enough, and it could help a deposed leader commit over a newer one's entries.
 
 - An owner's append that every node left in the list refused is answered as refused, not with an

@@ -53,8 +53,9 @@ const (
 	// 8, a position says its record's order (newestPosition); 9, a commit says its generation
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
-	// stream's operation is one kindOwner request (owned.go)
-	peerProtocol = 11
+	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
+	// (ackLen)
+	peerProtocol = 12
 	// the oldest it takes, the release before's: a node of 9 speaks every kind this client
 	// sends, as leader0's OLDEST_PEER_PROTOCOL; one of 8 or below is refused (ErrOldProtocol)
 	oldestPeerProtocol = 9
@@ -104,15 +105,49 @@ func encodeAppendMany(appends [][]byte) []byte {
 	return b
 }
 
+// ackByID is set in the first byte of an ack that names its nodes by id (peer protocol 12); the
+// rest of that byte is its status.
+const ackByID = 0x80
+
+// ackLen is the length of the ack b begins with, or -1 if it begins with none (leader0's
+// ack_len). u8 status | u8 copies, then from a node before peer protocol 12 a bit for each node
+// below 32 and the batch's CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node
+// ids, in ascending order.
+func ackLen(b []byte) int {
+	switch {
+	case len(b) == 0 || b[0]&^ackByID > 4:
+		return -1
+	case b[0]&ackByID == 0 && len(b) < 10 || b[0]&ackByID != 0 && len(b) < 8:
+		return -1
+	case b[0]&ackByID == 0:
+		return 10
+	}
+	end := 8 + 4*int(binary.LittleEndian.Uint16(b[6:]))
+	if end > len(b) {
+		return -1
+	}
+	for at := 12; at < end; at += 4 {
+		if binary.LittleEndian.Uint32(b[at-4:]) >= binary.LittleEndian.Uint32(b[at:]) {
+			return -1
+		}
+	}
+	return end
+}
+
 // decodeAcks splits an AppendMany's answer into its acks, refused unless there is one for each
 // of the frame's n appends.
 func decodeAcks(body []byte, n int) ([][]byte, error) {
-	if len(body) != 10*n {
-		return nil, fmt.Errorf("leader0: %d bytes of acks for %d appends", len(body), n)
+	acks := make([][]byte, 0, min(n, len(body)/8))
+	rest := body
+	for range n {
+		l := ackLen(rest)
+		if l < 0 {
+			break
+		}
+		acks, rest = append(acks, rest[:l]), rest[l:]
 	}
-	acks := make([][]byte, n)
-	for i := range acks {
-		acks[i] = body[10*i : 10*i+10]
+	if len(acks) != n || len(rest) != 0 {
+		return nil, fmt.Errorf("leader0: %d bytes of acks for %d appends", len(body), n)
 	}
 	return acks, nil
 }

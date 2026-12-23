@@ -109,9 +109,10 @@ proptest! {
 }
 
 /// Why: a socket closed with bytes it has not read is reset, and the reset throws away
-/// what it had not yet sent: a client that sent a frame once the drain began, and reads
+/// what it had not yet sent: a client that sent a frame the drain does not take, and reads
 /// its answer only after (its socket's window smaller than the answer), lost the end of an
-/// answer the node wrote.
+/// answer the node wrote. The frame is on the node's socket before the drain begins: one sent
+/// after it is let go for a second only, and a slow runner's test sent it later (CI: reset).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_reads_its_answer_after_the_drain_gets_it_whole() {
     let d = tempfile::tempdir().unwrap();
@@ -165,7 +166,11 @@ async fn a_client_that_reads_its_answer_after_the_drain_gets_it_whole() {
     };
     let read = || Bytes::from(serde_json::to_vec(&read).unwrap());
     send(Frame::new(Kind::Control, 2, read())).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    cr.peek(&mut [0]).await.unwrap(); // (answered)
+    // (a frame the node has no room for, larger than what it reads ahead: its end is unread)
+    let room = node.admitted[0].admit(node.cfg.inflight_bytes).await;
+    let more = Bytes::from(vec![0; 128 << 10]);
+    send(Frame::new(Kind::Append, 3, more)).await;
     let drained = tokio::spawn({
         let node = node.clone();
         async move { node.drain().await }
@@ -173,8 +178,6 @@ async fn a_client_that_reads_its_answer_after_the_drain_gets_it_whole() {
     while tokio::net::TcpStream::connect(addr).await.is_ok() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // (a frame once the drain began: not taken)
-    send(Frame::new(Kind::Control, 3, read())).await;
     let synced = tokio::time::timeout(Duration::from_secs(10), drained)
         .await
         .expect("drained")
@@ -187,6 +190,7 @@ async fn a_client_that_reads_its_answer_after_the_drain_gets_it_whole() {
     assert_eq!((f.kind, f.req_id), (Kind::Batches, 2));
     let after = crate::rpc::read_frame(&mut cr, &mut buf).await;
     assert!(matches!(after, Ok(None)), "{after:?}");
+    drop(room);
 }
 
 /// Why: the drain's last step syncs the log, so that what write caching acknowledged is on

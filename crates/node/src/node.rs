@@ -149,7 +149,7 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Repair | Control::Inventory { .. } | Control::Lacks { .. } => {
             Edition::Cluster("repair between nodes")
         }
-        Control::Placement | Control::Place { .. } => {
+        Control::Placement { .. } | Control::Place { .. } => {
             Edition::Cluster("the cluster's placement")
         }
         Control::Voters { .. } => Edition::Cluster("the control plane's voters"),
@@ -1645,7 +1645,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Scrub
         | Control::Fetch { .. }
         | Control::Inventory { .. }
-        | Control::Placement
+        | Control::Placement { .. }
         | Control::Place { .. }
         | Control::Voters { .. }
         | Control::Tenant { .. }
@@ -1692,7 +1692,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Scrub
         | Control::Fetch { .. }
         | Control::Inventory { .. }
-        | Control::Placement
+        | Control::Placement { .. }
         | Control::Place { .. }
         | Control::Voters { .. }
         | Control::Lacks { .. } => None,
@@ -1772,9 +1772,9 @@ pub fn process() -> Option<(f64, u64, u64)> {
 
 pub use crate::keys::constant_time_eq;
 
-/// Whether an `Ack` frame reports `Ok` or `Duplicate`, without decoding the full 10-byte body.
+/// Whether an answer is an `Ack` of a batch stored (`Ack::is_success`), without its nodes.
 pub fn ack_frame_is_success(f: &Frame) -> bool {
-    f.kind == Kind::Ack && f.body.len() == 10 && matches!(f.body[0], 0 | 1)
+    f.kind == Kind::Ack && ack_succeeds(&f.body)
 }
 
 pub use crate::proto::parse_frame_ack;
