@@ -211,6 +211,9 @@ mod model {
                     prop_assert_eq!(a.drained(&format!("{prefix}/"), now), !left);
                 }
             }
+            // (and it keeps nothing of those that are: a node drains for as long as it runs)
+            running.clear();
+            prop_assert!(a.writes.drain().0.is_empty());
         }
     }
 
