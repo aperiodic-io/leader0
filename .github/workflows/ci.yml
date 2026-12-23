@@ -102,7 +102,7 @@ jobs:
     permissions: { contents: read, actions: write }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, persist-credentials: false } # (the token is the last step's alone)
       - run: scripts/formal-gate.py test && scripts/coverage-gate.sh test
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with: { pattern: "lcov-*" }
@@ -111,7 +111,7 @@ jobs:
           cat lcov-1/formal lcov-2/formal > formal.lcov
           scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref || 'main' }}"
       - run: scripts/coverage-gate.sh lcov-1/all lcov-2/all
-      # (a fork's token may not: they expire in a day)
+      # (a fork's token may not: they expire in a day. After it, only the whole run can be run again)
       - continue-on-error: true
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
