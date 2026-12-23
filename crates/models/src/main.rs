@@ -178,7 +178,7 @@ fn all_cases() -> Vec<Case> {
 }
 
 fn main() -> ExitCode {
-    leader0_models::run(all_cases())
+    leader0_models::run(&leader0_models::repo_root(), all_cases())
 }
 
 #[cfg(test)]

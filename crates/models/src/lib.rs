@@ -49,7 +49,7 @@ fn jobs(meminfo: Option<&str>) -> usize {
     }
 }
 
-/// The repository's root, which a case's `source_file` is relative to.
+/// This crate's repository's root, which its cases' `source_file`s are relative to.
 pub fn repo_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     manifest
@@ -171,15 +171,16 @@ fn self_test(root: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The runner: `[pr|nightly|test] [filter-substring]` over `cases` (`SHARD`, `MODELS_CACHE_DIR`).
-pub fn run(cases: Vec<Case>) -> ExitCode {
+/// The runner: `[pr|nightly|test] [filter-substring]` over `cases` (`SHARD`, `MODELS_CACHE_DIR`),
+/// whose `source_file`s are read under `root`, their repository's: `repo_root()` for this crate's,
+/// another's for a crate that depends on it.
+pub fn run(root: &Path, cases: Vec<Case>) -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("pr");
     let filter = args.get(1).map(String::as_str).unwrap_or("");
-    let root = repo_root();
 
     let include_nightly = match mode {
-        "test" => return self_test(&root),
+        "test" => return self_test(root),
         "pr" => false,
         "nightly" => true,
         other => {
@@ -242,7 +243,7 @@ pub fn run(cases: Vec<Case>) -> ExitCode {
                         *guard += 1;
                         i
                     };
-                    let (ok, msg) = run_case(selected[idx], &root, cache_dir.as_deref());
+                    let (ok, msg) = run_case(selected[idx], root, cache_dir.as_deref());
                     results.lock().unwrap().push((idx, ok, msg));
                 }
             });
