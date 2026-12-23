@@ -195,8 +195,8 @@ class Leader0SessionStore(_SessionStore):
     failures (it says so: a `mirror_error` message): one whose outcome is not known is settled
     before the next, and one never sent is lost to the store.
 
-    Run one gateway for a store's readers and writers: through a second one a transcript may read
-    short, with no error, until that gateway writes to it. Its streams are of a class with no
+    Route a store's readers and writers to one gateway where you can: a second one takes each
+    stream over, and may make an append fail (503), which is then tried again. Its streams are of a class with no
     retention, which would cut a transcript's start and then the whole index
     (docs/CLAUDE-AGENT-SDK.md): `delete` a session instead, and not while an agent writes to it,
     which may leave entries that no listing names.
