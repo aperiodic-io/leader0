@@ -540,7 +540,10 @@ Groups make a loss rarer and larger; the expected amount is the same.
 
 - **A middle drop is a new state for everything that reads the log**: repair, the archive, exports,
   backup and compaction. PR 3 has to look for each comparison with `first_lsn`, each step by LSN and
-  each "LSNs are dense", not only the places named here.
+  each "LSNs are dense", not only the places named here. One is known: the dedup index's rebuild at
+  start (`crates/node/src/node/start.rs`) steps by 64Ki LSNs, while `Reader::entries(from, limit)`
+  returns the next `limit` entries, so past a hole its chunks would overlap and record batches twice.
+  PR 3 fixes it.
 - **More, smaller segments.** PR 4 may land before PR 6. Near 1,000 segments the node makes no extra
   seals, so it drops the oldest first again, within the copy credit as now.
 - **More seals can wait for each other.** A roll and a drop each wait for the last segment's index to
