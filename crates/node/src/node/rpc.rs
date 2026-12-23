@@ -280,10 +280,14 @@ impl<A: Addon> LocalNode<A> {
         if let Some((stream, x)) =
             (on_its_nodes(&c).zip(ext)).filter(|(s, x)| !mine && x.passes_on(ident, s))
         {
-            // (`own_end`, below: an end that is not this node's)
+            // (`own_end`, below: a client counts an end, and the newest values, as this node's)
             ensure!(
-                !matches!(c, Control::CursorAt { settled: true, .. }),
-                "this node does not hold stream {stream:?} by its list, and does not say its end"
+                !matches!(
+                    c,
+                    Control::CursorAt { settled: true, .. } | Control::Latest { .. }
+                ),
+                "this node does not hold stream {stream:?} by its list, and does not say its end or \
+                 its newest values"
             );
             let request = f.body;
             drop(body);

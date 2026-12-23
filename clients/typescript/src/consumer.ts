@@ -2,7 +2,7 @@
 // node, from the stream's nodes, the one read last first; an empty poll is the end only when
 // enough of them say so (EndCoversAcked).
 
-import type { Client } from "./client.ts";
+import type { Client, Quorum } from "./client.ts";
 import { Cursor } from "./cursor.ts";
 import { ClosedError, InvalidArgumentError, Leader0Error, ProtocolError, TransportError } from "./errors.ts";
 import { asU64 } from "./json.ts";
@@ -35,7 +35,7 @@ export class Consumer {
   #cursor: Cursor;
   #node: number;
   #gen: bigint | undefined;
-  #nodes: { its: number[]; need: number; short: string } | undefined;
+  #nodes: Quorum | undefined;
   #nodesUntil = 0;
 
   /** @internal use Client.consumer or Client.consumerAt */
@@ -105,7 +105,8 @@ export class Consumer {
     const need = kept.need;
     let answered = 0;
     let last: unknown;
-    for (const i of nodes) {
+    for (const [at, i] of nodes.entries()) {
+      if (at >= kept.known && answered >= need) break; // (the client's others: asked only for want of the stream's own)
       let f;
       try {
         f = await c.call(i, K.Control, req);

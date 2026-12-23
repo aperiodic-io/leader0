@@ -1289,7 +1289,8 @@ func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) (
 		}
 	}
 	if len(its) == 0 {
-		return nil, 0, nil, fmt.Errorf("leader0: no node of stream %q is one this client has", stream)
+		// (known by other names: how many they are, and their window, hold all the same)
+		return nil, len(r.Nodes), r.Dedup, fmt.Errorf("leader0: no node of stream %q is one this client has", stream)
 	}
 	return its, len(r.Nodes), r.Dedup, nil
 }
@@ -1314,11 +1315,14 @@ func readers(its []int, err error, n, last int) []int {
 }
 
 // quorum is the nodes to ask for what every acknowledged batch is in, and how many must answer: of
-// the stream's `total` nodes, all but one. `its` first; the client's others too, if
-// the stream has more nodes than those (one this client was not given, or knows by another name):
-// one that does not hold the stream passes a read on, and says no "nothing more" of its own. Then an error says so too (the last return).
+// the stream's `total` nodes, all but one (0: no node said, and it is on as many as `its`). `its`
+// first; the client's others too, if the stream has more nodes than those (one this client was not
+// given, or knows by another name): one that does not hold the stream passes a read on, and gives no
+// "nothing more" and no newest values. Then an error says so too (the last return).
 func (cl *Client) quorum(its []int, total int) ([]int, int, string) {
-	total = max(total, len(its))
+	if total == 0 {
+		total = len(its)
+	}
 	short := ""
 	if len(its) < total {
 		short = fmt.Sprintf(" (the stream has %d nodes, and this client was given the addresses of %d)", total, len(its))
@@ -1960,6 +1964,7 @@ type Consumer struct {
 	// the nodes it reads from (readers), and until when they are good for (nodesAge)
 	nodes      []int
 	need       int    // how many of them must answer (quorum)
+	known      int    // how many of them, the first, the stream's nodes name
 	short      string // what an error says of nodes the client was not given (quorum)
 	nodesUntil time.Time
 	// the ids it delivered within the stream's dedup window, once a node said the window
@@ -2166,11 +2171,11 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 		}
 		// rule known (crates/models/src/dedup_read.rs): no node said whether the stream keeps a
 		// window; read without it, a copy it would skip is delivered
-		if err != nil && c.seen == nil && c.dedupCap > 0 {
+		if on == 0 && c.seen == nil && c.dedupCap > 0 {
 			return nil, 0, fmt.Errorf("leader0: a read of %s waits for a node that says its dedup window: %w", c.stream, err)
 		}
 		nodes, need, c.short = c.cl.quorum(readers(its, err, len(c.cl.addrs), c.node), on)
-		c.need, c.nodesUntil = need, time.Now().Add(nodesAge)
+		c.known, c.need, c.nodesUntil = len(its), need, time.Now().Add(nodesAge)
 	}
 	// (before its first delivery: what its cursor is past, indexed, rule rebuild; with no node
 	// up that holds it, it waits, rule whole: an error, as an empty poll says caught up)
@@ -2192,7 +2197,10 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	// n - copies + 1; the producers' copies are min(n, 2))
 	var last error
 	answered := 0
-	for _, node := range nodes {
+	for i, node := range nodes {
+		if i >= c.known && answered >= need {
+			break // (the client's others: asked only for want of the stream's own)
+		}
 		f, err := c.cl.call(ctx, node, kindControl, body)
 		switch {
 		case err != nil:

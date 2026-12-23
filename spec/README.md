@@ -5349,11 +5349,12 @@ An owner's count leaves out the nodes only an earlier list names (`ControlResp::
 
 `Client::end` and `latest` count answers as a reader does, and a node that would say nothing more of
 none gives them none (`LocalNode::has_all`; `end` asks so, `Control::CursorAt`'s `settled`; a node of
-the release before does not know the question, and answers). Reproduced on real nodes as the others.
+the release before does not know the question, and answers), and one that does not hold the stream
+passes on neither, as one node's answer would count twice
+(`props_cluster_hooks::a_node_that_does_not_hold_a_stream_*`). Reproduced on real nodes as the others.
 
 Not verified: asks and reads are one step in the model, so not a list that changes the stream's nodes
-and settles between a read's ask and its answers; `latest` of a node the stream left, which passes it on
-to one of the stream's and may give one node's values twice (a read and `end` count no such answer); two nodes that both stop after a list took both out ("Not verified", below); sequences
+and settles between a read's ask and its answers; two nodes that both stop after a list took both out ("Not verified", below); sequences
 of lists other than the configs'; copies acknowledged on one node, or by a producer that asked for
 other than two; partitions (`MC_move_end_cut`, above).
 

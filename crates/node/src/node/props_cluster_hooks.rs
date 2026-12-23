@@ -88,6 +88,32 @@ async fn a_cursor_read_that_finds_nothing_looks_first_and_each_read_counts_what_
     assert_eq!(x.looks.load(Ordering::Relaxed), 1, "it found nothing");
 }
 
+/// Why (Placement rule `own_end`): a client counts one answer a node toward a stream's end and its
+/// newest values. A node that does not hold the stream passed `latest` on, and the answer of the
+/// one node that had missed a put was counted twice, as two nodes'. It answers neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_does_not_hold_a_stream_gives_no_other_node_s_end_or_newest_values() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let _x = Fake {
+        carried: vec!["s".into()],
+        ..Default::default()
+    }
+    .attach(&node);
+    let end = Control::CursorAt {
+        stream: "s".into(),
+        time_ms: u64::MAX,
+        settled: true,
+    };
+    for c in [end, Control::Latest { stream: "s".into() }] {
+        let e = control(&node, Ident::Client, &c).await.unwrap_err();
+        assert!(
+            e.to_string().contains("does not hold stream"),
+            "{c:?}: {e:#}"
+        );
+    }
+}
+
 /// Why: a tenant's key opens what its scope says at every request, as a token of its
 /// prefix does: reads under its prefix, and no write if the scope takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

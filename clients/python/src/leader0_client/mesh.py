@@ -290,7 +290,8 @@ class Mesh:
     async def _readers(self, stream: str, start: int) -> tuple[list[int], int, bool, bool]:
         """The stream's nodes as the first node that answers from ``start`` has them (``nodesOf``),
         as this client's indexes, the one asked first first; how many the stream has; whether they
-        keep a dedup window; whether a node said. Without an answer, every node from start."""
+        keep a dedup window; whether a node named one this client has. If none did, every node from
+        start (of a stream on as many as they said, else on all of them)."""
         n = len(self._addrs)
         its: list[int] = []
         total, dedup = n, False
@@ -303,7 +304,7 @@ class Mesh:
             asked = start
         ns = d.get("nodes")
         if d.get("op") == "nodes" and isinstance(ns, list):
-            total = len(ns)
+            total = len(ns) or n
             dedup = isinstance(d.get("dedup"), list)
             for m in ns:
                 a = m.get("addr") if isinstance(m, dict) else None
@@ -314,7 +315,7 @@ class Mesh:
                         its.append(i)
                         break
         if not its:
-            return [(start + i) % n for i in range(n)], n, False, False
+            return [(start + i) % n for i in range(n)], total, False, False
         if start in its:
             k = its.index(start)
             its[0], its[k] = its[k], its[0]
@@ -324,8 +325,8 @@ class Mesh:
         """The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
         stream's ``total`` nodes, all but one. ``its`` first; the client's others too, if the stream
         has more nodes than those (one this client was not given, or knows by another name): one that
-        does not hold the stream passes a read on, and says no "nothing more" of its own. Then an error says so too
-        (the last)."""
+        does not hold the stream passes a read on, and gives no "nothing more" and no newest values.
+        Then an error says so too (the last)."""
         short = ""
         if len(its) < total:
             short = f" (the stream has {total} nodes, and this client was given the addresses of {len(its)})"

@@ -144,8 +144,20 @@ export interface Readers {
   total: number;
   /** whether they keep a dedup window */
   dedup: boolean;
-  /** whether a node answered (else every node of the client's, from start) */
+  /** whether a node named one this client has (else every node of the client's, from start) */
   answered: boolean;
+}
+
+/** What a quorum of a stream's nodes is asked by (`Client.quorum`). */
+export interface Quorum {
+  /** the nodes to ask, in order */
+  its: number[];
+  /** how many of them, the first, the stream's nodes name */
+  known: number;
+  /** how many must answer */
+  need: number;
+  /** what an error says of nodes this client was not given */
+  short: string;
 }
 
 export class Client {
@@ -449,17 +461,19 @@ export class Client {
    * The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
    * stream's nodes, all but one. Those this client knows first; its others too, if the stream has
    * more nodes than those (one this client was not given, or knows by another name): one that does
-   * not hold the stream passes a read on, and says no "nothing more" of its own. Then an error says so too (`short`).
+   * not hold the stream passes a read on, and gives no "nothing more" and no newest values. Then an
+   * error says so too (`short`).
    */
-  quorum({ its, total }: Readers): { its: number[]; need: number; short: string } {
+  quorum({ its, total, answered }: Readers): Quorum {
     const others = its.length < total ? this.#addrs.map((_, i) => i).filter((i) => !its.includes(i)) : [];
     const short = its.length < total ? ` (the stream has ${total} nodes, and this client was given the addresses of ${its.length})` : "";
-    return { its: [...its, ...others], need: needOf(total), short };
+    return { its: [...its, ...others], known: answered ? its.length : 0, need: needOf(total), short };
   }
 
   /**
    * The stream's nodes as the first node that answers from `start` has them (`nodesOf`), the one
-   * asked first, first. Without an answer, every node of the client's from start.
+   * asked first, first. If none names one this client has, every node of the client's from start (of
+   * a stream on as many as they said, else on all of them).
    */
   async readers(stream: string, start: number): Promise<Readers> {
     const n = this.#addrs.length;
@@ -469,7 +483,7 @@ export class Client {
     try {
       const { node: asked, doc } = await this.control(start, ctlStream("nodes", stream));
       if (doc.op === "nodes" && Array.isArray(doc.nodes)) {
-        total = doc.nodes.length;
+        total = doc.nodes.length || n;
         dedup = Array.isArray(doc.dedup);
         for (const m of doc.nodes) {
           const a = isObject(m) ? m.addr : undefined;
@@ -482,7 +496,7 @@ export class Client {
       if (e instanceof ClosedError) throw e;
     }
     if (its.length === 0) {
-      return { its: Array.from({ length: n }, (_, k) => (start + k) % n), total: n, dedup: false, answered: false };
+      return { its: Array.from({ length: n }, (_, k) => (start + k) % n), total, dedup: false, answered: false };
     }
     const k = its.indexOf(start);
     if (k > 0) [its[0], its[k]] = [its[k], its[0]];

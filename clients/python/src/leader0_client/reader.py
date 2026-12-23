@@ -62,6 +62,7 @@ class Consumer:
         self._node = c.preferred(stream)
         self._gen: int | None = None
         self._nodes: list[int] = []
+        self._known = 0  # how many of them, the first, the stream's nodes name
         self._need = 1  # how many of them must answer
         self._short = ""  # what an error says of nodes this client was not given
         self._nodes_until = 0.0
@@ -90,13 +91,16 @@ class Consumer:
         loop = asyncio.get_running_loop()
         asked = not self._nodes or loop.time() >= self._nodes_until
         if asked:
-            its, total, _, _ = await c._readers(self.stream, self._node)
+            its, total, _, ok = await c._readers(self.stream, self._node)
+            self._known = len(its) if ok else 0
             self._nodes, self._need, self._short = c._quorum(its, total)
             self._nodes_until = loop.time() + NODES_AGE
         req = codec.ctl_read_cursor(self.stream, self._cursor, max_bytes)
         need, answered = self._need, 0
         last: Leader0Error | None = None
-        for i in self._nodes:
+        for at, i in enumerate(self._nodes):
+            if at >= self._known and answered >= need:
+                break  # (the client's others: asked only for want of the stream's own)
             try:
                 kind, b = await c._call(i, codec.K_CONTROL, req)
             except Closed:

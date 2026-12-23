@@ -1597,8 +1597,10 @@ the nodes the list adds, and off the nodes it leaves out.
   `asks_again`). It keeps them from one read with events to the next, at most 10 s; copies raised
   meanwhile, too few answers would be enough by them. An empty poll asks one node where the stream is,
   beside its reads. Nodes a client was not given count in how many must answer: the Rust SDK asks
-  them too, the others ask every node they were given (one may be the stream's under
-  another name), and fail the poll if too few answer.
+  them too; the others, while too few of those they know answered, ask every node they were given
+  (one may be the stream's under another name), and fail the poll if too few answer. A node that does
+  not hold the stream gives neither its end nor its newest values: passed on, one node's would count
+  twice.
 - **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
   knows no other address: by its own list the stream may be on fewer nodes than it is now.
 - **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is

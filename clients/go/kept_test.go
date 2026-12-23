@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -145,5 +146,93 @@ func TestANodeTheClientWasNotGivenCountsInTheQuorum(t *testing.T) {
 	}
 	if es, err := cl.Latest(context.Background(), "s"); err == nil || !strings.Contains(err.Error(), given) {
 		t.Fatalf("the newest values of one of three nodes: %+v, %v", es, err)
+	}
+}
+
+// quorumNodes is five nodes, the first three of the stream: each names it on `named`, those in
+// `down` do not answer, and the last two hold nothing of it and say so. And how many reads and
+// `latest` each was asked.
+func quorumNodes(t *testing.T, named func(addrs []string) []string, down ...int) ([]string, func() []int) {
+	var mu sync.Mutex
+	var addrs []string
+	asked := make([]int, 5)
+	for i := range 5 {
+		addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Contains(string(body), `"nodes"`) {
+				var its []string
+				for id, a := range named(addrs) {
+					its = append(its, fmt.Sprintf(`{"id":%d,"domain":"","addr":%q}`, id, a))
+				}
+				return kindControlResp, []byte(`{"op":"nodes","nodes":[` + strings.Join(its, ",") + `]}`), true
+			}
+			asked[i]++
+			switch {
+			case i > 2 || slices.Contains(down, i):
+				return kindError, []byte("not this one"), true
+			case strings.Contains(string(body), `"latest"`):
+				return kindControlResp, []byte(`{"op":"latest","entries":[],"order":[],"floor":0}`), true
+			}
+			return kindBatches, nil, true
+		})
+		mu.Lock()
+		addrs = append(addrs, addr)
+		mu.Unlock()
+	}
+	return addrs, func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(asked)
+	}
+}
+
+// Why (R11): a client that knew none of a stream's nodes by the name they give took the number of
+// addresses it was given for theirs. Of fewer, one "nothing more" was enough; of more, it waited
+// for nodes that do not hold the stream, and was never caught up.
+func TestAStreamsNodesAreAsManyAsTheySayUnderAnyName(t *testing.T) {
+	in := func([]string) []string { return []string{"tcp://in:0", "tcp://in:1", "tcp://in:2"} }
+	ctx := context.Background()
+	addrs, _ := quorumNodes(t, in, 0)
+	few, err := Connect(addrs[:2], "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer few.Close()
+	if evs, err := few.ConsumerAt("s", Cursor{}).Poll(ctx, 1<<20); err == nil || !strings.Contains(err.Error(), "needs 2 nodes, 1 answered") {
+		t.Fatalf("caught up by one of three nodes: %+v, %v", evs, err)
+	}
+	if es, err := few.Latest(ctx, "s"); err == nil {
+		t.Fatalf("the newest values of one of three nodes: %+v", es)
+	}
+	addrs, _ = quorumNodes(t, in)
+	all, err := Connect(addrs, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer all.Close()
+	if evs, err := all.ConsumerAt("s", Cursor{}).Poll(ctx, 1<<20); err != nil || len(evs) != 0 {
+		t.Fatalf("%+v, %v", evs, err)
+	}
+	if _, err := all.Latest(ctx, "s"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Why: a client not given one of the stream's nodes asked every other node it had at each empty
+// poll, one after another: of a node that is slow to say it does not hold the stream, its timeout
+// each. They are asked only while too few of the stream's own answered.
+func TestOtherNodesAreAskedOnlyWhileTooFewAnswered(t *testing.T) {
+	addrs, asked := quorumNodes(t, func(addrs []string) []string { return []string{addrs[0], addrs[1], "tcp://in:2"} })
+	cl, err := Connect(addrs, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if evs, err := cl.ConsumerAt("s", Cursor{}).Poll(context.Background(), 1<<20); err != nil || len(evs) != 0 {
+		t.Fatalf("%+v, %v", evs, err)
+	}
+	if got := asked(); !slices.Equal(got, []int{1, 1, 0, 0, 0}) {
+		t.Fatalf("asked %v", got)
 	}
 }

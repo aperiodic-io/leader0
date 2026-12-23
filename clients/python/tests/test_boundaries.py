@@ -322,8 +322,8 @@ def test_a_streams_nodes_as_a_node_answers_them() -> None:
                 ),
                 ({"op": "nodes", "nodes": [{"addr": addr[0]}, {"addr": addr[2]}]}, ([0, 2], 2, False, True)),
                 ({"op": "nodes", "nodes": [{"addr": addr[0]}, {"addr": addr[1]}]}, ([1, 0], 2, False, True)),
-                # no node it knows, another answer, none: every node from the one asked
-                ({"op": "nodes", "nodes": [{"addr": "tcp://x:1"}]}, ([1, 2, 0], 3, False, False)),
+                # no node it knows (of as many as they said), another answer: every node from the one asked
+                ({"op": "nodes", "nodes": [{"addr": "tcp://x:1"}]}, ([1, 2, 0], 1, False, False)),
                 ({"op": "other", "nodes": [{"addr": addr[0]}]}, ([1, 2, 0], 3, False, False)),
                 # more than the client has: as many as it has
                 ({"op": "nodes", "nodes": [{"addr": a} for a in addr + addr]}, ([1, 0, 2], 6, False, True)),
@@ -843,6 +843,63 @@ def test_a_node_the_client_was_not_given_counts_in_the_quorum() -> None:
                 await c.consumer_at("s", None).poll()
             with pytest.raises(errors.TransportError, match="1 of the 2 nodes.*" + given):
                 await c.latest("s")
+
+    run(go)
+
+
+def _stream_of_three(ns: list[FakeNode], named: list[str], down: tuple[int, ...] = ()) -> list[int]:
+    """The first three of ``ns`` hold the stream, and all say it is on ``named``; those ``down`` and
+    the others answer no read. How many each is asked."""
+    asked = [0] * len(ns)
+
+    def answer(n: FakeNode, k: int, body: bytes) -> Reply:
+        if b'"nodes"' in body:
+            return [ctl({"op": "nodes", "nodes": [{"addr": a} for a in named]})]
+        i = ns.index(n)
+        asked[i] += 1
+        if i > 2 or i in down:
+            return [(codec.K_ERROR, b"not this one")]
+        if b'"latest"' in body:
+            return [ctl({"op": "latest", "entries": [], "order": [], "floor": 0})]
+        return [(codec.K_BATCHES, b"")]
+
+    for n in ns:
+        n.handler = answer
+    return asked
+
+
+def test_a_stream_s_nodes_are_as_many_as_they_say_under_any_name() -> None:
+    """Why (R11): a client that knew none of a stream's nodes by the name they give took the number
+    of addresses it was given for theirs. Of fewer, one "nothing more" was enough; of more, it
+    waited for nodes that do not hold the stream, and was never caught up."""
+
+    async def go() -> None:
+        named = ["tcp://in:0", "tcp://in:1", "tcp://in:2"]
+        ns = await nodes(5)
+        _stream_of_three(ns, named, down=(0,))
+        async with client(ns[:2]) as c:
+            with pytest.raises(errors.TransportError):
+                await c.consumer_at("s", None).poll()
+            with pytest.raises(errors.TransportError):
+                await c.latest("s")
+        _stream_of_three(ns, named)
+        async with client(ns) as c:
+            assert await c.consumer_at("s", None).poll() == []
+            assert await c.latest("s") == []
+
+    run(go)
+
+
+def test_other_nodes_are_asked_only_while_too_few_answered() -> None:
+    """Why: a client not given one of the stream's nodes asked every other node it had at each empty
+    poll, one after another: of a node slow to say it does not hold the stream, its timeout each."""
+
+    async def go() -> None:
+        ns = await nodes(5)
+        asked = _stream_of_three(ns, [ns[0].addr, ns[1].addr, "tcp://in:2"])
+        async with client(ns) as c:
+            assert await c.consumer_at("s", None).poll() == []
+        assert asked == [1, 1, 0, 0, 0]
 
     run(go)
 

@@ -665,6 +665,47 @@ describe("reads", () => {
     await assert.rejects(c.latest("s"), /1 of the 2 nodes.*\(the stream has 3 nodes, and this client was given the addresses of 2\)/);
   });
 
+  // The first three of `ns` hold the stream, and all say it is on `named`; those `down` and the
+  // others answer no read. How many each is asked.
+  const streamOfThree = (ns: FakeNode[], named: string[], down: number[] = []): number[] => {
+    const asked = ns.map(() => 0);
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: named.map((addr, id) => ({ id, domain: "", addr })) });
+        asked[i]++;
+        if (i > 2 || down.includes(i)) return { kind: K.Error, body: enc.encode("not this one") };
+        if (r.json?.op === "latest") return json({ op: "latest", entries: [], order: [], floor: 0 });
+        return { kind: K.Batches, body: batches() };
+      };
+    });
+    return asked;
+  };
+
+  // Why (R11): a client that knew none of a stream's nodes by the name they give took the number of
+  // addresses it was given for theirs. Of fewer, one "nothing more" was enough; of more, it waited
+  // for nodes that do not hold the stream, and was never caught up.
+  test("a stream's nodes are as many as they say, under any name", async () => {
+    const named = ["tcp://in:0", "tcp://in:1", "tcp://in:2"];
+    const ns = await cluster(5);
+    streamOfThree(ns, named, [0]);
+    const few = client(ns.slice(0, 2));
+    await assert.rejects(few.consumerAt("s").poll(1024), /needs 2 nodes, 1 answered/);
+    await assert.rejects(few.latest("s"), /1 of the 2 nodes/);
+    streamOfThree(ns, named);
+    const all = client(ns);
+    assert.deepEqual(await all.consumerAt("s").poll(1024), []);
+    assert.deepEqual(await all.latest("s"), []);
+  });
+
+  // Why: a client not given one of the stream's nodes asked every other node it had at each empty
+  // poll, one after another: of a node slow to say it does not hold the stream, its timeout each.
+  test("other nodes are asked only while too few answered", async () => {
+    const ns = await cluster(5);
+    const asked = streamOfThree(ns, [ns[0].addr, ns[1].addr, "tcp://in:2"]);
+    assert.deepEqual(await client(ns).consumerAt("s").poll(1024), []);
+    assert.deepEqual(asked, [1, 1, 0, 0, 0]);
+  });
+
   test("a read that enough nodes do not answer fails, and does not say caught up", async () => {
     const ns = await cluster(3, () => undefined);
     const r = client(ns).consumerAt("s");

@@ -734,6 +734,11 @@ static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uin
     const char *op = json_str(json_get(&d.root, "op"));
     if (!strcmp(op, "nodes")) {
         buf_str(out, f->json);
+    } else if (f->state == 8) { /* it does not hold the stream */
+        f->appends++;
+        *rk = K_ERROR;
+        buf_str(out, "not this one");
+        return REPLY;
     } else if (!strcmp(op, "read_cursor")) {
         *rk = K_BATCHES;
         if (f->state == 1 && json_get(&d.root, "cursor")->n == 0) {
@@ -830,6 +835,42 @@ static void consumers(void) {
     REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
     CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
     CHECK(l0_latest(c, "s", &es) == L0_OK && es.n == 0);
+    /* ... or which names none this client has (R11): the stream is on as many nodes as they say. Of
+     * two addresses, one "nothing more" was enough; of five, it waited for two that hold none of it */
+    fake *five[5] = {fs[0], fs[1], fs[2], fake_new(reader_node), fake_new(reader_node)};
+    for (int i = 0; i < 5; i++)
+        five[i]->json = "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"\",\"addr\":\"tcp://in:0\"},{\"id\":1,"
+                        "\"domain\":\"\",\"addr\":\"tcp://in:1\"},{\"id\":2,\"domain\":\"\",\"addr\":\"tcp://in:2\"}]}";
+    l0_consumer *u;
+    two = client_of(five, 2, 200, 1000);
+    five[0]->state = 9;
+    five[3]->state = five[4]->state = 8;
+    REQUIRE(l0_consumer_at(two, "s", NULL, &u) == L0_OK);
+    CHECK(l0_consumer_poll(u, 1 << 20, &ev) != L0_OK);
+    CHECK(l0_latest(two, "s", &es) != L0_OK);
+    l0_consumer_free(u);
+    l0_close(two);
+    five[0]->state = 0;
+    l0_client *all = client_of(five, 5, 200, 1000);
+    REQUIRE(l0_consumer_at(all, "s", NULL, &u) == L0_OK);
+    CHECK(l0_consumer_poll(u, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(l0_latest(all, "s", &es) == L0_OK && es.n == 0);
+    l0_consumer_free(u);
+    /* its other nodes are asked only while too few of the stream's answered: each may be slow */
+    char some[512];
+    snprintf(some, sizeof some,
+             "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"\",\"addr\":\"%s\"},{\"id\":1,\"domain\":\"\",\"addr\":\"%s\"},"
+             "{\"id\":2,\"domain\":\"\",\"addr\":\"tcp://in:2\"}]}",
+             five[0]->addr, five[1]->addr);
+    for (int i = 0; i < 5; i++) five[i]->json = some;
+    five[2]->state = 8;
+    for (int i = 0; i < 5; i++) five[i]->appends = 0;
+    REQUIRE(l0_consumer_at(all, "s", NULL, &u) == L0_OK);
+    CHECK(l0_consumer_poll(u, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(five[2]->appends + five[3]->appends + five[4]->appends == 0);
+    l0_consumer_free(u);
+    l0_close(all);
+    five[2]->state = 0;
     for (int i = 0; i < 3; i++) fs[i]->json = nodes;
     l0_entries_free(&es);
     l0_consumer_free(r);
