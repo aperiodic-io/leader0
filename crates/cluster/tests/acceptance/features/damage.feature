@@ -115,13 +115,18 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     Then a consumer that seeks to the first batch by time on node 0 starts at the first batch
 
   @node
-  Scenario: A consumer of a node that cannot read its index is given an error, not an end, and reads on once it reads
+  Scenario Outline: A consumer of a node whose index is <damage> is given an error, not an end, and reads on once it reads
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 1 copy
-    And node 0's index of its oldest sealed segment is emptied while it runs
+    And node 0's index of its oldest sealed segment is <damage> while it runs
     Then a consumer that reads from the start on node 0 is given an error, not an end
     When node 0's index of its oldest sealed segment is put back
     Then a consumer that reads from the start on node 0 is given the first batch
+
+    Examples:
+      | damage  |
+      | emptied |
+      | zeroed  |
 
   @node
   Scenario: A node whose manifest is damaged in both slots refuses to start, and one slot alone is survived

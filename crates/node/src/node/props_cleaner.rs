@@ -617,9 +617,8 @@ fn hurt(ops: Vec<Hurt>) -> Result<(), TestCaseError> {
                         continue;
                     }
                     let off = at.index(len as usize) as u64;
-                    if index {
-                        // cut short: its reads fail (Limitation: an index file has no checksum
-                        // of its entries, so a flipped byte there reads as wrong entries)
+                    if index && off % 2 == 0 {
+                        // cut short: its reads fail; a byte of it flipped fails them too
                         f.set_len(off).unwrap();
                     } else {
                         use std::os::unix::fs::FileExt;

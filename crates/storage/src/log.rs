@@ -380,9 +380,7 @@ impl Seg {
                 if rel >= d.n as u64 {
                     return Ok(None);
                 }
-                let mut b = [0u8; 12];
-                let at = IDX_HEADER as u64 + rel * d.entry as u64;
-                d.file.read_exact_at(&mut b, at)?;
+                let b = d.file.read(IDX_HEADER as u64 + rel * d.entry as u64, 12)?;
                 let (off, len) = (u64_at(&b, 0), u32_at(&b, 8));
                 self.check_span(off, len, 0)?;
                 Ok(Some((off, len)))
@@ -412,11 +410,60 @@ impl Seg {
 /// (A test's keys cross a few spans.)
 const KEY_SPAN: u64 = if cfg!(test) { 1_024 } else { 262_144 };
 
+/// The bytes of an index file one checksum in RAM covers (`IdxFile`).
+const IDX_PAGE: usize = 4 << 10;
+
+/// A sealed segment's index file as it was checked whole (`decode_index`), and the CRC-32C of
+/// each page of it then: a read of it checks the pages it takes. Bytes that went bad since with
+/// no error of the disk's would else read as a key the segment does not hold, or another
+/// record's place. 4 bytes of RAM a page; the file's format has none of it.
+struct IdxFile {
+    file: File,
+    segment: u64,
+    len: u64,
+    sums: Vec<u32>,
+}
+
+impl IdxFile {
+    /// `file` holds `b`.
+    fn of(file: File, segment: u64, b: &[u8]) -> IdxFile {
+        IdxFile {
+            file,
+            segment,
+            len: b.len() as u64,
+            sums: b.chunks(IDX_PAGE).map(crc32c::crc32c).collect(),
+        }
+    }
+
+    /// Its `n` bytes from `at`, as they were checked, or an error.
+    fn read(&self, at: u64, n: usize) -> Result<Vec<u8>> {
+        let bad = |what: &str| {
+            let id = self.segment;
+            Error::Corrupt(format!(
+                "the index of segment {id}: {what} (at {at}, {n} bytes)"
+            ))
+        };
+        let end = at.checked_add(n as u64).filter(|&e| e <= self.len);
+        let end = end.ok_or_else(|| bad("a read past its end"))?;
+        let page = IDX_PAGE as u64;
+        let from = at / page * page;
+        let mut b = vec![0u8; (end.next_multiple_of(page).min(self.len) - from) as usize];
+        self.file.read_exact_at(&mut b, from)?;
+        let sums = &self.sums[(at / page) as usize..];
+        if (b.chunks(IDX_PAGE).zip(sums)).any(|(p, sum)| crc32c::crc32c(p) != *sum) {
+            return Err(bad("damaged since it was opened"));
+        }
+        b.truncate((end - from) as usize);
+        b.drain(..(at - from) as usize);
+        Ok(b)
+    }
+}
+
 /// A sealed segment's index file: `n` records, and per key where it is in the file and where its
 /// run starts in the by-key section. The key bytes stay on disk: a segment holding millions of
 /// streams' records costs 8 bytes of RAM per key, not the key.
 struct DiskIdx {
-    file: File,
+    file: IdxFile,
     n: u32,
     /// Bytes an entry takes: its index version's (`idx_of`).
     entry: usize,
@@ -439,9 +486,7 @@ impl DiskIdx {
         let end =
             (self.keys.get(k as usize + 1)).map_or(self.keys_end, |x| self.keys_at + x.0 as u64);
         let at = self.keys_at + off as u64 + 10;
-        let mut b = vec![0u8; end.saturating_sub(at) as usize];
-        self.file.read_exact_at(&mut b, at)?;
-        Ok(b)
+        self.file.read(at, end.saturating_sub(at) as usize)
     }
 
     /// Key `k`'s run in the by-key section: (start, length).
@@ -467,18 +512,16 @@ impl DiskIdx {
 
     /// `(first_seq, count)` of entry `i` in the by-key section (one 12-byte read).
     fn seq_count_at(&self, i: u32) -> Result<(u64, u32)> {
-        let mut b = [0u8; 12];
         let at = IDX_HEADER as u64 + (self.n as u64 + i as u64) * self.entry as u64 + 16;
-        self.file.read_exact_at(&mut b, at)?;
+        let b = self.file.read(at, 12)?;
         Ok((u64_at(&b, 0), u32_at(&b, 8)))
     }
 
     /// `n` entries from the `i`-th of a section (0: by LSN, 1: by key), with each entry's key
     /// field: its key's index in `keys` (by LSN) or its record's index (by key).
     fn read(&self, section: u64, i: u32, n: u32) -> Result<Vec<(u32, IdxEntry)>> {
-        let mut b = vec![0u8; n as usize * self.entry];
         let at = IDX_HEADER as u64 + (section * self.n as u64 + i as u64) * self.entry as u64;
-        self.file.read_exact_at(&mut b, at)?;
+        let b = self.file.read(at, n as usize * self.entry)?;
         let key_of = |e: &[u8], at: u32| match section {
             0 => u32_at(e, 12),
             _ => self.key_of(at),
@@ -539,8 +582,7 @@ impl DiskIdx {
             let fits = |k: &&u32| span(**k).is_ok_and(|(_, e)| e.saturating_sub(start) <= KEY_SPAN);
             let (here, after) = rest.split_at(rest.iter().take_while(fits).count().max(1));
             let (_, end) = span(here[here.len() - 1])?;
-            let mut b = vec![0u8; end.saturating_sub(start) as usize];
-            self.file.read_exact_at(&mut b, start)?;
+            let b = self.file.read(start, end.saturating_sub(start) as usize)?;
             for &k in here {
                 let (s, e) = span(k)?;
                 let from = (s + 10).saturating_sub(start) as usize;
@@ -1592,7 +1634,7 @@ fn write_index(
     let (n, keys, (keys_at, keys_end)) =
         decode_index(&b, seg.id, seg.generation, seg.base_lsn).unwrap();
     Ok(DiskIdx {
-        file: File::open(idx_path(dir, seg.id))?,
+        file: IdxFile::of(File::open(idx_path(dir, seg.id))?, seg.id, &b),
         entry: idx_entry_of(&b),
         n,
         keys_at,
@@ -2297,31 +2339,31 @@ impl Log {
             if m.sealed {
                 // (an index of version 3 is of a segment of format 2 alone, 4 of 3: another is
                 // rebuilt from its segment)
-                let index = fs::read(idx_path(&dir, m.id)).ok().and_then(|b| {
+                let index = File::open(idx_path(&dir, m.id)).ok().and_then(|mut f| {
+                    let mut b = vec![];
+                    std::io::Read::read_to_end(&mut f, &mut b).ok()?;
                     let d = decode_index(&b, m.id, m.generation, m.base_lsn)?;
                     let entry = idx_entry_of(&b);
-                    (entry == idx_of(format).1).then_some((d, entry))
+                    let file = IdxFile::of(f, m.id, &b);
+                    (entry == idx_of(format).1).then_some((d, entry, file))
                 });
-                let index = index.filter(|(e, _)| m.base_lsn + e.0 as u64 == m.end_lsn);
+                let index = index.filter(|(e, ..)| m.base_lsn + e.0 as u64 == m.end_lsn);
                 let seg = match index {
-                    Some(((n, keys, (keys_at, keys_end)), entry)) => {
-                        let file2 = File::open(idx_path(&dir, m.id))?;
-                        Seg::of(
-                            format,
-                            m.id,
-                            m.generation,
-                            m.base_lsn,
-                            file,
-                            Some(DiskIdx {
-                                file: file2,
-                                entry,
-                                n,
-                                keys_at,
-                                keys_end,
-                                keys,
-                            }),
-                        )
-                    }
+                    Some(((n, keys, (keys_at, keys_end)), entry, index)) => Seg::of(
+                        format,
+                        m.id,
+                        m.generation,
+                        m.base_lsn,
+                        file,
+                        Some(DiskIdx {
+                            file: index,
+                            entry,
+                            n,
+                            keys_at,
+                            keys_end,
+                            keys,
+                        }),
+                    ),
                     None => {
                         let of = (m.generation, format);
                         let s = scan(&file, of, m.base_lsn, Some(m.end_offset), None)?;
@@ -3795,7 +3837,7 @@ mod tests {
         std::fs::write(&p, &b).unwrap();
         let idx = DiskIdx {
             entry: IDX_ENTRY,
-            file: File::open(&p).unwrap(),
+            file: IdxFile::of(File::open(&p).unwrap(), 3, &b),
             n,
             keys_at,
             keys_end,
@@ -4046,7 +4088,8 @@ mod props_disk_idx {
             let (n, keys, (keys_at, keys_end)) = decode_index(&b, 3, 4, 50).unwrap();
             let p = d.path().join("i");
             std::fs::write(&p, &b).unwrap();
-            let idx = DiskIdx { file: File::open(&p).unwrap(), entry: IDX_ENTRY, n, keys_at, keys_end, keys };
+            let file = IdxFile::of(File::open(&p).unwrap(), 3, &b);
+            let idx = DiskIdx { file, entry: IDX_ENTRY, n, keys_at, keys_end, keys };
             let from = window.0.index(n as usize) as u32;
             let len = window.1.index((n - from) as usize + 1) as u32;
             let got = idx.read(by_key as u64, from, len).unwrap();
@@ -5645,6 +5688,20 @@ mod props_bounds {
     use super::*;
     use proptest::prelude::*;
 
+    /// Segment 1's index with `bytes` at each place, its checksum made to hold: a file an open
+    /// takes, and only the bounds refuse.
+    fn forge(dir: &Path, at: &[(u64, &[u8])]) {
+        let path = idx_path(dir, 1);
+        let mut b = fs::read(&path).unwrap();
+        for (at, bytes) in at {
+            b[*at as usize..][..bytes.len()].copy_from_slice(bytes);
+        }
+        let end = b.len() - 4;
+        let sum = crc32c::crc32c(&b[..end]).to_le_bytes();
+        b[end..].copy_from_slice(&sum);
+        fs::write(&path, b).unwrap();
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
         #[test]
@@ -5667,18 +5724,19 @@ mod props_bounds {
                 log.append(&[(m.clone(), &[0u8; 512][..])]).unwrap();
             }
             log.reader().wait_indexed();
-            let reader = log.reader();
+            drop(log);
 
-            // Corrupt entry 0's (offset, len) directly in seg-1's on-disk `.idx` file.
-            let idx = idx_path(dir.path(), 1);
-            let f = OpenOptions::new().read(true).write(true).open(&idx).unwrap();
+            // Corrupt entry 0's (offset, len) in seg-1's on-disk `.idx` file.
             let off_pos = IDX_HEADER as u64;
             if overflow_off {
-                f.write_all_at(&(u64::MAX - 8).to_le_bytes(), off_pos).unwrap();
-                f.write_all_at(&(record::HEADER as u32 + 16).to_le_bytes(), off_pos + 8).unwrap();
+                let len = (record::HEADER as u32 + 16).to_le_bytes();
+                forge(dir.path(), &[(off_pos, &(u64::MAX - 8).to_le_bytes()), (off_pos + 8, &len)]);
             } else {
-                f.write_all_at(&bad_len.to_le_bytes(), off_pos + 8).unwrap();
+                forge(dir.path(), &[(off_pos + 8, &bad_len.to_le_bytes())]);
             }
+            let log = Log::open(cfg).unwrap();
+            prop_assert_eq!(log.stats.index_rebuilds, 0, "taken as it is");
+            let reader = log.reader();
 
             let r1 = reader.read_disk(0);
             prop_assert!(
@@ -5690,6 +5748,70 @@ mod props_bounds {
                 matches!(r2.pop(), Some(Err(Error::Corrupt(_)))),
                 "read_payload_many must refuse bad index span as Corrupt"
             );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        /// Why: an index file is checked whole as it is opened, and read piece by piece for as
+        /// long as its segment is kept. Bytes that go bad under an open log with no I/O error
+        /// (zeros, a flipped bit) read as a key the segment does not hold or as another
+        /// record's place: repair, a backup and the archive then passed over batches the log
+        /// has. Whatever the damage, a read answers what was written or says it is damaged.
+        #[test]
+        fn an_index_damaged_under_an_open_log_answers_the_truth_or_an_error(
+            (n, keys) in (30u64..200, 1u64..40),
+            at in any::<prop::sample::Index>(),
+            (len, zeros) in (1usize..6000, any::<bool>()),
+            reopen in any::<bool>(),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config::new(dir.path());
+            (cfg.segment_size, cfg.tail_cache_bytes) = (1 << 20, 0);
+            let mut log = Log::open(cfg.clone()).unwrap();
+            let key = |i: u64| format!("k{:03}", i % keys).into_bytes();
+            for i in 0..n {
+                let m = Meta { key: key(i), first_seq: i, count: 1, ..Meta::default() };
+                log.append(&[(m, &[7u8][..])]).unwrap();
+            }
+            prop_assert!(log.seal_active().unwrap());
+            log.reader().wait_indexed();
+            // (its sums are taken as it is written, or as an open reads it)
+            if reopen {
+                drop(log);
+                log = Log::open(cfg).unwrap();
+            }
+            let r = log.reader();
+            let look = || {
+                let mut all: Vec<Result<Vec<Entry>>> = vec![r.entries(0, n as usize)];
+                for k in 0..keys.min(n) {
+                    all.push(r.by_key(0, &key(k)));
+                    all.push(r.by_key_from(0, &key(k), n / 2));
+                }
+                let one = |i| r.read(i).map(|x| x.map(|x| x.payload.to_vec()));
+                (all, (0..n).map(one).collect::<Vec<_>>())
+            };
+            let (want, held) = look();
+            let path = idx_path(dir.path(), 1);
+            let mut b = fs::read(&path).unwrap();
+            let from = at.index(b.len());
+            let to = (from + len).min(b.len());
+            match zeros {
+                true => b[from..to].fill(0),
+                false => b[from] ^= 0x10,
+            }
+            let f = OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all_at(&b, 0).unwrap();
+            let (got, read) = look();
+            for (g, w) in got.iter().zip(&want) {
+                match g {
+                    Ok(g) => prop_assert_eq!(format!("{g:?}"), format!("{:?}", w.as_ref().unwrap())),
+                    Err(e) => prop_assert!(matches!(e, Error::Corrupt(_)), "{}", e),
+                }
+            }
+            for (g, w) in read.iter().zip(&held) {
+                prop_assert!(g.is_err() || g.as_ref().unwrap() == w.as_ref().unwrap());
+            }
         }
     }
 
@@ -5725,7 +5847,7 @@ mod props_bounds {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::new(dir.path());
         cfg.segment_size = 8192;
-        let mut log = Log::open(cfg).unwrap();
+        let mut log = Log::open(cfg.clone()).unwrap();
         let m = Meta {
             key: b"key".to_vec(),
             first_seq: 0,
@@ -5738,17 +5860,14 @@ mod props_bounds {
             log.append(&[(m.clone(), &[0u8; 512][..])]).unwrap();
         }
         log.reader().wait_indexed();
-        let f = OpenOptions::new()
-            .write(true)
-            .open(idx_path(dir.path(), 1))
-            .unwrap();
         let (base, end) = log.reader().sealed()[0];
+        drop(log);
         // (every entry of both sections, by LSN and by key)
-        for i in 0..2 * (end - base) {
-            let at = IDX_HEADER as u64 + i * IDX_ENTRY as u64 + 8;
-            f.write_all_at(&(record::HEADER as u32).to_le_bytes(), at)
-                .unwrap();
-        }
+        let len = (record::HEADER as u32).to_le_bytes();
+        let at = (0..2 * (end - base)).map(|i| IDX_HEADER as u64 + i * IDX_ENTRY as u64 + 8);
+        forge(dir.path(), &at.map(|at| (at, &len[..])).collect::<Vec<_>>());
+        let log = Log::open(cfg).unwrap();
+        assert_eq!(log.stats.index_rebuilds, 0, "taken as it is");
         let r = log.reader().entries(base, 1);
         assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
         let r = log.reader().by_key(base, b"key");

@@ -62,9 +62,12 @@ fn index_and_copy(w: &Mesh, i: usize) -> (PathBuf, PathBuf) {
     (idx, w.root().join(format!("n{i}.idx")))
 }
 
-/// Of a running node, which holds the file open: written in place, once it is whole.
-#[when(regex = r"^node (\d+)'s index of its oldest sealed segment is emptied while it runs$")]
-pub async fn empty_index(w: &mut Mesh, i: usize) {
+/// Of a running node, which holds the file open: written in place, once it is whole. Zeroed: a
+/// disk that gives back zeros, and no error.
+#[when(
+    regex = r"^node (\d+)'s index of its oldest sealed segment is (emptied|zeroed) while it runs$"
+)]
+pub async fn empty_index(w: &mut Mesh, i: usize, how: String) {
     let (idx, copy) = index_and_copy(w, i);
     for _ in 0..200 {
         if idx.exists() {
@@ -73,7 +76,11 @@ pub async fn empty_index(w: &mut Mesh, i: usize) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     std::fs::copy(&idx, &copy).unwrap();
-    std::fs::write(&idx, b"").unwrap();
+    let left = match how.as_str() {
+        "zeroed" => vec![0u8; std::fs::metadata(&copy).unwrap().len() as usize],
+        _ => vec![],
+    };
+    std::fs::write(&idx, left).unwrap();
 }
 
 #[when(regex = r"^node (\d+)'s index of its oldest sealed segment is put back$")]
