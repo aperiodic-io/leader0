@@ -72,7 +72,8 @@ pub trait Deltas {
     /// before the first `poll`. It includes `set_chunked`, and `poll` yields each stored event
     /// still tagged (`chunks::WHOLE`, `FIRST`, `MIDDLE`, `LAST` or `ABORT`, then its bytes)
     /// with the sequence of its message's first part: an event a chunked producer cut reads
-    /// as a message committed. `cursor` and `commit` give the start of the message being
+    /// as a message committed, and one the nodes found a duplicate (its dedup id seen) as a
+    /// message aborted. `cursor` and `commit` give the start of the message being
     /// read, so a consumer that resumes gets its parts again from the first.
     fn set_deltas(&mut self, on: bool);
 }

@@ -6,6 +6,16 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- An event of several chunks (`Producer::set_chunked`, Rust SDK) with a dedup id is one event to the
+  nodes' dedup: stored whole or a duplicate, and one that spans batches (one over 1 MiB always does)
+  is read whole once acknowledged. No wire or file format changes, and readers of the release before
+  read these events (after a duplicate their position may stay at its start until its writer's next
+  event). An event that spans batches takes one round trip more: its end is sent once everything
+  before it is acknowledged. Events without an id are sent as before. A reader of parts
+  (`set_deltas`) gets a duplicate's parts, then an `ABORT`. After an append refused inside an event the producer drops the rest of it: send it again,
+  as its error says. SDKs of this release and of the one before do not know each other's ids of such
+  events: one sent by both within the dedup window is stored twice.
+
 - A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
   tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
   name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes

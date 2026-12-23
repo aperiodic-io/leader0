@@ -86,9 +86,8 @@ impl Assembly {
 
     /// The next event of the log, in sequence order: the event it completes, if any. An event
     /// is yielded only whole: chunks whose first was not seen are passed over (the reader
-    /// started inside the event, the broker dropped its first chunk as a duplicate, retention
-    /// cut it), and an event with a chunk missing is dropped. An error leaves it at the next
-    /// event's start.
+    /// started inside the event, retention cut it), and an event with a chunk missing is
+    /// dropped. An error leaves it at the next event's start.
     pub fn push(&mut self, e: Event) -> Result<Option<Event>> {
         // (a gap in the sequence: what was being built never ends)
         let building = self.building.take().filter(|b| b.2 == e.seq);
@@ -143,6 +142,17 @@ impl Assembly {
             }
             _ => bail!("{}/{} seq {}: chunk tag {tag}", e.stream, e.writer, e.seq),
         }
+    }
+
+    /// The log was read up to `end`, past every event `push` took: an event whose next chunk is
+    /// before it never ends, its chunk a duplicate the broker dropped, and the reader lets go of
+    /// it. A delta reader, which yielded its parts, is told that it ended without a commit.
+    pub fn read_to(&mut self, end: u64) -> Option<Event> {
+        let (first, ..) = self.building.take_if(|b| b.2 < end)?;
+        self.deltas.then(|| Event {
+            payload: vec![ABORT].into(),
+            ..first
+        })
     }
 
     /// Where the event being built starts: a reader that resumes must start there.
@@ -240,7 +250,7 @@ mod props {
         }
 
         /// Why: a reader does not see every chunk a producer sent: the broker drops an event's
-        /// first chunk when its dedup id was seen (the others have none), retention cuts a
+        /// last chunk when its dedup id was seen (the others have none), retention cuts a
         /// stream inside an event, a producer dies between two chunks. Whatever is missing, the
         /// reader yields only events that were sent, each whole and in order: never the head
         /// of one with the tail of another.
@@ -427,7 +437,7 @@ mod props {
             prop_assert_eq!(view, want);
         }
 
-        /// Why: a reader does not see every event a producer sent (a dropped first chunk,
+        /// Why: a reader does not see every event a producer sent (a dropped last chunk,
         /// retention inside a message, a producer killed mid-message). Whatever is missing, a
         /// whole reader yields only events and committed messages that were sent, in order,
         /// and a delta reader shows of each message a prefix of its bytes, and says it ended

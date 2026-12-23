@@ -5973,6 +5973,22 @@ pub async fn sdk_sends(w: &mut Mesh, sizes: String, stream: String, zstd: String
     p.sync().await.unwrap();
 }
 
+/// A chunked producer that is gone once the first stored event of a large one, as the SDK cut it,
+/// is acknowledged: event 0 of `sdk_sends`, under its id.
+#[when(
+    regex = r#"^a chunked producer of stream "([\w/-]+)" stops after the first chunk of an event of (\d+) KiB$"#
+)]
+pub async fn sdk_stops_inside(w: &mut Mesh, stream: String, kib: usize) {
+    let mut cut = sdk(w).producer(&stream, "sdk-stopped");
+    cut.set_chunked(true);
+    cut.send(0, b"event-0", &large_event(0, kib << 10));
+    let (_, key, chunk) = cut.buffered()[0].clone();
+    assert!(cut.buffered().len() > 2, "an event of several chunks");
+    let mut p = sdk(w).producer(&stream, "sdk-stopped");
+    p.send(0, &key, &chunk);
+    p.sync().await.unwrap();
+}
+
 /// A producer of `writer` whose clock is `hours` ahead: its epoch, the clock in nanoseconds
 /// that far ahead. It sends one event, "ahead", and syncs it, and every node then holds it: an
 /// ack is of two nodes, and a third still without it takes a batch of an epoch behind, whose
