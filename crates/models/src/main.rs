@@ -168,7 +168,7 @@ mod tests {
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),
-                ("voter_swap", voter_swap::cases().len(), 6),
+                ("voter_swap", voter_swap::cases().len(), 7),
                 ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),

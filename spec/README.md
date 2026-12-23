@@ -3464,27 +3464,36 @@ and whenever its leader is lost is `Voters` (above), so a change here is one ste
 set, made only while a majority of the set as it is now is up.
 
 **Invariants.** `Available` (no change takes a set a majority of which is up to one it is not of);
-`Least` (never fewer voters than at the start); `Fixed` (never more than one over). **Liveness.**
+`Floor` (nor leaves fewer than three voters that hold the log); `Least` (never fewer voters than at the
+start, those that rejoin counted); `Fixed` (never more than one over). **Liveness.**
 `Heals`, under weak fairness of the leader's two changes and of an election where none leads: once
 faults stop, no voter is gone while a learner that is up could take its place.
 
 | Rule | Code | Off: fails |
 |---|---|---|
 | `up_only`: only a learner that answers is promoted | `replace_voter`'s `spare` (heard within a lease, and holds what the leader applied) | `MC_voter_swap_down`: `Available` |
-| `promote_first`: promoted before the voter gone is demoted | `change_local` | `MC_voter_swap_demote_first`: `Least` |
+| `promote_first`: promoted before the voter gone is demoted | `change_local` | `MC_voter_swap_demote_first`: `Floor` |
 | `finish`: of an even set the voter gone is demoted alone | `voter_to_replace` | `MC_voter_swap_unfinished`: `Fixed` |
 | `listed`: a voter the list leaves out is replaced, up or not | `voter_to_replace` | `MC_voter_swap_unlisted`: `Heals` |
+| `rejoin_first`: one that died while it rejoined goes before a voter | `voter_to_replace` | `MC_voter_swap_rejoin_last`: `Heals` (the code before review) |
 
-`MC_voter_swap` (five nodes, three voters), 16,011 states; `MC_voter_swap_five` (seven, five),
-92,094: two crashes, one return, one node dropped from the list, two leaders deposed. At the code:
+`MC_voter_swap` (five nodes, three voters), 65,832 states; `MC_voter_swap_five` (seven, five),
+607,106: two crashes, one return, one node dropped from the list, two leaders deposed, one
+directory lost. At the code:
 `consensus::props::a_voter_gone_is_replaced_by_the_rules` (the choice, over any sets, and the
 domain it takes a learner of), `a_voter_silent_for_the_grace_is_replaced_and_the_log_goes_on_without_another`,
 `a_swap_half_made_is_finished_and_a_voter_the_list_leaves_out_is_replaced` (each failed first:
-nothing was replaced), and on real nodes the last two scenarios of `features/control-voters.feature`.
+nothing was replaced), `a_node_dead_while_it_rejoined_holds_up_no_replacement` (failed first: no
+change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`, and on real nodes the last two scenarios of `features/control-voters.feature`.
 
 **Not verified, and why.**
 - A voter cut off from the leader alone is a crash and a return here: its vote counts for less than
   it does.
+- One list for all: that a leader's own may be older than the one its peers go by is not modelled. It
+  acts on a list only once it has led for the grace, three probes of its peers at least
+  (`a_new_leader_waits_the_grace_before_its_list_takes_a_vote`), so one that reaches no peer with the
+  newer list for that long may still replace a voter that list has: a vote moved, nothing lost.
+- That a change is given up after `PATIENCE` when no majority answers: no test reaches it.
 - A crash that leaves no majority up is not taken: no change of the voters can be committed then.
   From the promotion to the demotion (milliseconds, in one call) four voters with one dead go on
   only with the other three up, as three with one dead do only with both.

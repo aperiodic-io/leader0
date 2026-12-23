@@ -13,20 +13,25 @@
 //! - `up_only`: only a learner that answers is promoted. Off, a dead one makes the set one
 //!   that no majority is up of (`Available`).
 //! - `promote_first`: the learner is promoted before the voter gone is demoted. Off, fewer
-//!   voters than the set had, and a leader deposed then leaves them so (`Least`).
+//!   voters than the set had, and a leader deposed then leaves them so (`Floor`).
 //! - `finish`: of an even set, a swap whose leader was deposed half way, the voter gone is
 //!   demoted and no other learner promoted. Off, each leader deposed adds a voter (`Fixed`).
 //! - `listed`: a voter that the list leaves out is replaced though it is up. Off, it stays a
 //!   voter until it is stopped (`Heals`).
+//! - `rejoin_first`: of the nodes gone, one that was rejoining (its directory lost, and dead
+//!   before it held the log again) goes before a voter. Off, of three voters and one that
+//!   rejoins, a voter gone is chosen for ever, whose demotion alone is refused (`Heals`).
 //!
 //! Invariants: no change takes a set a majority of which is up to one it is not of
-//! (`Available`); never fewer voters than at the start (`Least`), nor more than one over
+//! (`Available`), nor leaves fewer than three voters that hold the log (`Floor`); never fewer
+//! voters than at the start, those that rejoin counted (`Least`), nor more than one over
 //! (`Fixed`). Liveness (`Heals`): once faults stop, no voter is gone while a learner that is up
 //! could take its place.
 //!
 //! Bounds: five nodes with three voters, or seven with five; two crashes, one return, one node
-//! dropped from the list, two leaders deposed. A crash that leaves no majority up is not taken:
-//! nothing the leader does heals that, and it is what the set is for.
+//! dropped from the list, two leaders deposed, one directory lost. A crash that leaves no majority up is not taken:
+//! nothing the leader does heals that, and it is what the set is for. Nor is one, between the two
+//! changes of a swap (milliseconds), that leaves none of the set after it.
 
 use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_safety};
 
@@ -34,6 +39,8 @@ use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_
 struct State {
     /// Sets of nodes, a bit each.
     voters: u8,
+    /// Voters whose directory was lost: learners until they hold the log again.
+    rejoins: u8,
     up: u8,
     listed: u8,
     /// The leader, if there is one.
@@ -44,6 +51,7 @@ struct State {
     returns: u8,
     drops: u8,
     deposed: u8,
+    wipes: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +62,7 @@ struct Swap {
     promote_first: bool,
     finish: bool,
     listed: bool,
+    rejoin_first: bool,
 }
 
 const RULES: Swap = Swap {
@@ -63,6 +72,7 @@ const RULES: Swap = Swap {
     promote_first: true,
     finish: true,
     listed: true,
+    rejoin_first: true,
 };
 const FIVE: Swap = Swap {
     nodes: 7,
@@ -73,6 +83,7 @@ const FIVE: Swap = Swap {
 const DECIDE: u64 = 1;
 const SECOND: u64 = 1 << 1;
 const ELECT: u64 = 1 << 2;
+const REJOIN: u64 = 1 << 3;
 
 fn majority_up(voters: u8, up: u8) -> bool {
     (voters & up).count_ones() * 2 > voters.count_ones()
@@ -89,13 +100,26 @@ impl Swap {
 
     /// The voters gone, as the leader sees them.
     fn gone(&self, s: &State) -> u8 {
-        s.voters & !(s.up & if self.listed { s.listed } else { self.all() })
+        (s.voters | s.rejoins) & !(s.up & if self.listed { s.listed } else { self.all() })
+    }
+
+    /// Those of them it may choose now: one down before one only left out, which counts towards
+    /// the majority there is.
+    fn first(&self, s: &State) -> u8 {
+        let gone = self.gone(s);
+        let down = gone & !s.up;
+        match (self.rejoin_first, down & s.rejoins) {
+            (true, dead) if dead != 0 => dead,
+            (true, _) if down != 0 => down,
+            (true, _) => gone,
+            (false, _) => gone & gone.wrapping_neg(), // (the lowest id)
+        }
     }
 
     /// The learners the leader may promote.
     fn spare(&self, s: &State) -> u8 {
         let up = if self.up_only { s.up } else { self.all() };
-        self.all() & !s.voters & up & s.listed
+        self.all() & !s.voters & !s.rejoins & up & s.listed
     }
 
     fn steps(&self, s: &State, mut to: impl FnMut(State, u64)) {
@@ -106,6 +130,7 @@ impl Swap {
                 Some((add, remove)) => to(
                     State {
                         voters: (s.voters | add) & !remove,
+                        rejoins: s.rejoins & !remove,
                         then: None,
                         ..*s
                     },
@@ -113,11 +138,20 @@ impl Swap {
                 ),
                 // Decide: `voter_to_replace`, and its first change.
                 None => {
-                    for x in each(self.gone(s)) {
-                        if self.finish && s.voters.count_ones().is_multiple_of(2) {
+                    let all = (s.voters | s.rejoins).count_ones();
+                    for x in each(self.first(s)) {
+                        // (else it waits: the one that rejoins is a voter soon, or gone. The
+                        // rule `promote_first` off, `Least` says it)
+                        let even = self.finish && all.is_multiple_of(2);
+                        let left = s.voters.count_ones() + !even as u32 - 1;
+                        if self.promote_first && s.voters & x != 0 && left < 3 {
+                            continue;
+                        }
+                        if even {
                             to(
                                 State {
                                     voters: s.voters & !x,
+                                    rejoins: s.rejoins & !x,
                                     ..*s
                                 },
                                 DECIDE,
@@ -129,9 +163,14 @@ impl Swap {
                                 true => (s.voters | with, (0, x)),
                                 false => (s.voters & !x, (with, 0)),
                             };
+                            let rejoins = match self.promote_first {
+                                true => s.rejoins,
+                                false => s.rejoins & !x,
+                            };
                             to(
                                 State {
                                     voters,
+                                    rejoins,
                                     then: Some(then),
                                     ..*s
                                 },
@@ -162,7 +201,8 @@ impl Swap {
         // Crash
         for b in each(s.up) {
             let up = s.up & !b;
-            if s.crashes < 2 && majority_up(s.voters, up) {
+            let after = (s.then).map_or(s.voters, |(add, remove)| (s.voters | add) & !remove);
+            if s.crashes < 2 && majority_up(s.voters, up) && majority_up(after, up) {
                 let lost = s.leader.is_some_and(|l| 1 << l == b);
                 to(
                     State {
@@ -173,6 +213,38 @@ impl Swap {
                         ..*s
                     },
                     0,
+                );
+            }
+        }
+        // Wipe: a voter restarts with its directory lost. The leader makes it a learner that
+        // rejoins, a change it does not make between the two of a swap (`changing`).
+        for b in each(s.voters & s.up) {
+            let lost = s.leader.is_some_and(|l| 1 << l == b);
+            let kept = majority_up(s.voters & !b, s.up);
+            if s.wipes < 1 && kept && (lost || s.then.is_none()) {
+                to(
+                    State {
+                        voters: s.voters & !b,
+                        rejoins: s.rejoins | b,
+                        wipes: s.wipes + 1,
+                        leader: s.leader.filter(|_| !lost),
+                        then: None,
+                        ..*s
+                    },
+                    0,
+                );
+            }
+        }
+        // Rejoin: it holds the log, and is a voter again.
+        for b in each(s.rejoins & s.up) {
+            if s.leader.is_some() && live && s.then.is_none() {
+                to(
+                    State {
+                        voters: s.voters | b,
+                        rejoins: s.rejoins & !b,
+                        ..*s
+                    },
+                    REJOIN,
                 );
             }
         }
@@ -215,6 +287,8 @@ impl Model for Swap {
             returns: 0,
             drops: 0,
             deposed: 0,
+            rejoins: 0,
+            wipes: 0,
         }]
     }
 
@@ -223,7 +297,7 @@ impl Model for Swap {
     }
 
     fn check_inv(&self, s: &State, _: bool) -> Result<(), &'static str> {
-        let n = s.voters.count_ones();
+        let n = (s.voters | s.rejoins).count_ones();
         if n < self.voters {
             return Err("Least");
         }
@@ -238,6 +312,10 @@ impl Model for Swap {
         if s.voters != ns.voters && was && !majority_up(ns.voters, ns.up) {
             return Err("Available");
         }
+        let (had, has) = (s.voters.count_ones(), ns.voters.count_ones());
+        if ns.wipes == s.wipes && has < had && has < 3 {
+            return Err("Floor");
+        }
         Ok(())
     }
 }
@@ -248,7 +326,7 @@ impl FairModel for Swap {
     }
 
     fn num_fair_actions(&self) -> usize {
-        3
+        4
     }
 
     fn next_fair(&self, s: &State, out: &mut Vec<(State, u64)>) {
@@ -257,8 +335,9 @@ impl FairModel for Swap {
 
     fn goal(&self, s: &State) -> bool {
         // (what the rules see, whether or not a config has them on)
-        let gone = s.voters & !(s.up & s.listed);
-        gone == 0 || self.all() & !s.voters & s.up & s.listed == 0
+        let voters = s.voters | s.rejoins;
+        let gone = voters & !(s.up & s.listed);
+        gone == 0 || self.all() & !voters & s.up & s.listed == 0
     }
 }
 
@@ -273,7 +352,7 @@ fn run(m: Swap) -> CheckResult {
 
 type Row = (&'static str, Option<&'static str>, fn() -> CheckResult);
 
-const CASES: [Row; 6] = [
+const CASES: [Row; 7] = [
     ("voter_swap/MC_voter_swap", None, || run(RULES)),
     ("voter_swap/MC_voter_swap_five", None, || run(FIVE)),
     ("voter_swap/MC_voter_swap_down", Some("Available"), || {
@@ -284,7 +363,7 @@ const CASES: [Row; 6] = [
     }),
     (
         "voter_swap/MC_voter_swap_demote_first",
-        Some("Least"),
+        Some("Floor"),
         || {
             run(Swap {
                 promote_first: false,
@@ -304,6 +383,16 @@ const CASES: [Row; 6] = [
             ..RULES
         })
     }),
+    (
+        "voter_swap/MC_voter_swap_rejoin_last",
+        Some("Heals"),
+        || {
+            run(Swap {
+                rejoin_first: false,
+                ..RULES
+            })
+        },
+    ),
 ];
 
 pub fn cases() -> Vec<Case> {
@@ -334,6 +423,6 @@ mod tests {
                 r.distinct
             })
             .collect();
-        assert_eq!(got, [16_011, 92_094, 400, 380, 2_990, 10_554]);
+        assert_eq!(got, [65_832, 607_106, 611, 139, 5_708, 47_292, 65_548]);
     }
 }

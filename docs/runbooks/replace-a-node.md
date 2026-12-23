@@ -24,7 +24,8 @@ learner, and step 3 takes it out). A rejoining node is never taken out by a list
 
 With `replace_after_ms` set the leader does this step itself once the voter has not answered for
 that long, or the list leaves it out: read `voters` again, and go on only if the dead node is
-still a voter. It has no learner to promote if every node votes, or none of the others is up.
+still a voter. It has no learner to promote if every node votes, or none of the others is up: of
+four or six voters it then demotes the dead one alone, and of three or five it changes nothing.
 
 With three voters, one dead leaves the control plane one failure from stopping: replace it
 before anything else.

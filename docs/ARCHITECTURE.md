@@ -869,20 +869,24 @@ nothing.
   added).
 - **With `replace_after_ms` set the leader replaces a voter by itself** (`Consensus::replace_voter`,
   after each confirmation; the VoterSwap model, `crates/models/src/voter_swap.rs`): one it has not
-  heard from for that long (since it leads, if it never did), else one that the operator's list
-  leaves out, up or not, the leader itself too. It makes the operator's `--replace`: a learner of
+  heard from for that long (since it leads, if it never did), one that was rejoining first; else
+  one that the operator's list leaves out, up or not, the leader itself too, once it has led for as
+  long (its own list may be older than its peers' when it starts). It makes the operator's `--replace`: a learner of
   the list that answers and holds the log is promoted, then the voter demoted. The learner is
   one of the failure domain with the fewest of the voters that stay, the lowest id of those. A
   leader lost between the two leaves an even set, and the next one demotes the voter gone and
   promotes no other learner; so an operator who adds voters by hand (`--promote`, twice) while one
-  is gone sees that one demoted in between. With no learner to promote nothing changes: a cluster
-  of three, or one where every node votes. Fewer than three voters are left to the operator, as
+  is gone sees that one demoted in between. With no learner to promote, an odd set stays as it is (a
+  cluster of three, or of five where all vote), and of an even one, as four nodes that all vote, the
+  one gone is demoted. While a voter rejoins, no other is replaced if that would leave fewer than
+  three that hold the log: it waits for the rejoin, or for that node's own silence. Fewer than three voters are left to the operator, as
   one lost of two leaves no majority to make a change. A voter cut off from the leader and not
   dead is replaced too, and is a learner when it is back: no stream moves for it. Unset (the
   default), only an operator changes the voters.
 - **A cluster upgraded from a release where every node voted keeps every node a voter**: its
   log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
-  nothing changes the voters by itself during a rolling upgrade. (The alternative, a shrink at
+  nothing changes the voters by itself during a rolling upgrade, but for one gone, with
+  `replace_after_ms` set (above). (The alternative, a shrink at
   the first start of the new release, would be a membership change made by whichever node
   leads in the middle of the rollout.)
 - **Formats.** Control-plane messages are version 5 (`consensus::WIRE`: `Change`, and a

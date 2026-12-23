@@ -100,9 +100,8 @@ Feature: The control plane has a fixed set of voters, and every other node is a 
     When node 0 is killed
     Then within 30 seconds every node that is up has confirmed its copy of the control plane
 
-  # (a grace longer than the step waits: it is the list that takes its vote, not its silence)
   Scenario: A voter that the operator takes out of the list gives its vote to a node of the list
-    Given a 5-node cluster with 1 MiB segments, where the nodes keep the control plane, where a node unreachable for 120 seconds is replaced
+    Given a 5-node cluster with 1 MiB segments, where the nodes keep the control plane, where a node unreachable for 6 seconds is replaced
     Then within 60 seconds every node that is up says the control plane's voters are nodes 0, 1 and 2 and its learners are nodes 3 and 4
     When the operator gives every node the list of nodes 1, 2, 3 and 4
     And node 0 is killed

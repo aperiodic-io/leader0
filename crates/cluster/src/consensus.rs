@@ -789,32 +789,42 @@ pub fn voter_set(nodes: &[(u64, &str)], count: Option<usize>) -> Vec<u64> {
 }
 
 /// The change that replaces a voter that is gone, if there is one to make (the VoterSwap model,
-/// crates/models/src/voter_swap.rs, Decide): one of `voters` (those rejoining counted) that is
-/// `silent`, else one that an operator's list (`by_list`) leaves out (rule `listed`).
+/// crates/models/src/voter_swap.rs, Decide). Of `voters` and those that `rejoin` (voters again
+/// once they hold the log), the one to go is one that is `silent`, one that rejoins first
+/// (`rejoin_first`), else one that an operator's list (`by_list`) leaves out (rule `listed`).
 /// - A learner takes its place: one of `spare`, that answer and hold the log (`up_only`), in the
 ///   list, of the failure domain with the fewest of the voters that stay (`list`: id, domain).
 /// - Of an even set none does (`finish`): a leader lost between a promotion and the demotion
 ///   left it, or an operator, and the voter gone is demoted.
 ///
-/// None of fewer than three voters: one lost of two leaves no majority to replace it.
+/// None while fewer than three that hold the log would be left (`change_local` refuses it): one
+/// that rejoins is a voter soon, or silent, and goes first. None of fewer than three voters
+/// either: one lost of two leaves no majority to replace it.
 fn voter_to_replace(
     voters: &BTreeSet<u64>,
+    rejoin: &BTreeSet<u64>,
     silent: &BTreeSet<u64>,
     spare: &BTreeSet<u64>,
     list: &BTreeMap<u64, String>,
     by_list: bool,
 ) -> Option<VoterChange> {
+    let all = voters | rejoin;
     let left_out = |v: &&u64| by_list && !list.contains_key(v);
-    let dead = voters.intersection(silent).next();
-    let &dead = dead.or_else(|| voters.iter().find(left_out))?;
-    if voters.len() < 3 {
+    let mut dead = rejoin
+        .intersection(silent)
+        .chain(voters.intersection(silent));
+    let &dead = dead.next().or_else(|| all.iter().find(left_out))?;
+    let even = all.len().is_multiple_of(2);
+    // (the voters that hold the log, and the one promoted, with the one to go)
+    let hold = voters.len() + !even as usize;
+    if all.len() < 3 || (voters.contains(&dead) && hold <= 3) {
         return None;
     }
-    if voters.len().is_multiple_of(2) {
+    if even {
         return Some(VoterChange::Demote(dead));
     }
     let share = |id: u64| {
-        let stay = voters.iter().filter(|&&v| v != dead);
+        let stay = all.iter().filter(|&&v| v != dead);
         stay.filter(|v| list.get(v) == list.get(&id)).count()
     };
     let able = spare.iter().filter(|id| list.contains_key(id));
@@ -1786,13 +1796,16 @@ impl<T: Tenancy> ConsensusOf<T> {
         };
         // (a voter this leader never heard from is silent since it leads, as first seen here)
         let now = crate::clock::tokio_now();
-        let since = {
-            let mut led = self.led_since.lock();
-            let this = led.filter(|l| l.0 == term).unwrap_or((term, now));
-            *led = Some(this);
-            this.1
+        let led = {
+            let mut since = self.led_since.lock();
+            let this = since.filter(|l| l.0 == term).unwrap_or((term, now));
+            *since = Some(this);
+            now - this.1
         };
-        let (voters, silent, spare) = {
+        // (nor does a list take a vote sooner: a leader that has just started may go by one
+        // older than its peers', which it learns within the grace, three probes of them at least)
+        let by_list = by_list && led > grace;
+        let (voters, rejoin, silent, spare) = {
             use openraft::async_runtime::watch::WatchReceiver;
             let m = self.raft.metrics();
             let m = m.borrow_watched();
@@ -1805,12 +1818,9 @@ impl<T: Tenancy> ConsensusOf<T> {
             // (a voter that rejoins is one: it is a learner until it holds the log)
             let (rejoin, learners): (BTreeSet<u64>, BTreeSet<u64>) =
                 (membership.non_write_voter_ids()).partition(marked);
-            let voters: BTreeSet<u64> = membership.voter_ids().chain(rejoin).collect();
-            let silent = |&id: &u64| {
-                let led = now - since;
-                id != self.id && quiet(id).map_or(led, |q| q.min(led)) > grace
-            };
-            let silent: BTreeSet<u64> = voters.iter().copied().filter(silent).collect();
+            let voters: BTreeSet<u64> = membership.voter_ids().collect();
+            let silent = |&id: &u64| id != self.id && quiet(id).map_or(led, |q| q.min(led)) > grace;
+            let silent: BTreeSet<u64> = (voters.union(&rejoin).copied()).filter(silent).collect();
             let holds = |id: &u64| {
                 let at = m
                     .replication
@@ -1822,12 +1832,14 @@ impl<T: Tenancy> ConsensusOf<T> {
                 .filter(|&id| quiet(id).is_some_and(|q| q <= self.lease))
                 .filter(holds)
                 .collect();
-            (voters, silent, spare)
+            (voters, rejoin, silent, spare)
         };
-        let Some(change) = voter_to_replace(&voters, &silent, &spare, list, by_list) else {
+        let change = voter_to_replace(&voters, &rejoin, &silent, &spare, list, by_list);
+        let Some(change) = change else {
             return Ok(None);
         };
-        match self.change_local(change).await? {
+        // (given up as an operator's is, `ask`: a step done is done, and the next call goes on)
+        match tokio::time::timeout(PATIENCE, self.change_local(change)).await?? {
             Some(Ok(_)) => Ok(Some(change)),
             Some(Err(why)) => bail!("{change:?} refused: {why}"),
             None => Ok(None),
@@ -1875,7 +1887,10 @@ impl<T: Tenancy> ConsensusOf<T> {
             return Ok(None);
         };
         let Members {
-            voters, learners, ..
+            voters,
+            learners,
+            rejoining,
+            ..
         } = self.members();
         let refused = |why: String| Ok(Some(Err(why)));
         let (promote, demote) = match c {
@@ -1908,7 +1923,14 @@ impl<T: Tenancy> ConsensusOf<T> {
                 return refused(format!("node {id} is no voter"));
             }
             // (the voters left after the whole change, of the nodes the membership has)
-            let left = voters.len() + promote.is_some() as usize - voters.contains(&id) as usize;
+            // (one that rejoins takes no vote with it: the others that rejoin are counted as
+            // the voters they will be)
+            let others = match rejoining.contains(&id) {
+                true => rejoining.len() - 1,
+                false => 0,
+            };
+            let left =
+                voters.len() + promote.is_some() as usize + others - voters.contains(&id) as usize;
             let nodes = self.nodes.len().max(voters.len() + learners.len());
             if left == 0 || (nodes >= 3 && left < 3) {
                 return refused(format!(
@@ -2461,38 +2483,46 @@ mod props {
         #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
         /// Why: which voter the leader replaces, and with whom, is all that stands between a
         /// node down and a set of voters with no majority up. The VoterSwap model's rules on
-        /// any sets: a voter gone alone (silent, or left out by an operator's list), by a
+        /// any sets: a voter gone alone (silent, one that was rejoining first, or left out by an
+        /// operator's list), by a
         /// learner that is up and in the list (`up_only`), of the domain with the fewest of the
         /// voters that stay; of an even set, a swap half made, the demotion alone (`finish`).
         #[test]
         fn a_voter_gone_is_replaced_by_the_rules(
             voters in prop::collection::btree_set(0u64..8, 0..8),
+            rejoin in prop::collection::btree_set(0u64..8, 0..3),
             silent in prop::collection::btree_set(0u64..8, 0..4),
             spare in prop::collection::btree_set(0u64..8, 0..5),
             list in prop::collection::btree_map(0u64..8, "[abc]", 0..8),
             by_list: bool,
         ) {
-            let spare: BTreeSet<u64> = &spare - &voters;
-            let got = voter_to_replace(&voters, &silent, &spare, &list, by_list);
+            let rejoin = &rejoin - &voters;
+            let all = &voters | &rejoin;
+            let spare = &spare - &all;
+            let got = voter_to_replace(&voters, &rejoin, &silent, &spare, &list, by_list);
             let gone = |v: &u64| silent.contains(v) || (by_list && !list.contains_key(v));
-            let even = voters.len() % 2 == 0;
+            let even = all.len() % 2 == 0;
             let able: Vec<u64> = spare.iter().filter(|s| list.contains_key(s)).copied().collect();
-            let due = voters.len() >= 3 && voters.iter().any(gone) && (even || !able.is_empty());
+            // (that a node stops while it rejoins holds up no other's replacement)
+            let first = [&rejoin & &silent, &voters & &silent, all.iter().copied().filter(gone).collect()];
+            let first = first.into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+            // what `change_local` takes: three voters that hold the log after it, unless it takes
+            // the place of none of them
+            let taken = |dead: &u64| !voters.contains(dead) || voters.len() + !even as usize > 3;
+            let due = all.len() >= 3 && first.first().is_some_and(taken) && (even || !able.is_empty());
             prop_assert_eq!(got.is_some(), due);
             let share = |dead: u64, id: u64| {
-                let stay = voters.iter().filter(|v| **v != dead);
+                let stay = all.iter().filter(|v| **v != dead);
                 stay.filter(|v| list.get(v) == list.get(&id)).count()
             };
             match got {
                 None => {}
                 Some(VoterChange::Promote(_)) => prop_assert!(false, "a voter added, none gone"),
                 Some(VoterChange::Demote(dead)) => {
-                    prop_assert!(even && voters.contains(&dead) && gone(&dead));
+                    prop_assert!(even && first.contains(&dead));
                 }
                 Some(VoterChange::Replace { dead, with }) => {
-                    prop_assert!(!even && voters.contains(&dead) && gone(&dead));
-                    // (one that does not answer before one the list leaves out, which may be up)
-                    prop_assert!(silent.contains(&dead) || voters.is_disjoint(&silent));
+                    prop_assert!(!even && first.contains(&dead));
                     prop_assert!(able.contains(&with));
                     prop_assert!(able.iter().all(|&o| share(dead, with) <= share(dead, o)));
                 }
@@ -4709,6 +4739,73 @@ mod model {
             }
             c.stop(1).await;
             c.commit(2, &acme()[1]).await.unwrap();
+        });
+    }
+
+    /// Why (review; VoterSwap's `rejoin_first`): of four voters, one's directory was lost and it
+    /// died before it held the log again; with a second one dead the even set's demotion was
+    /// asked of the voter for ever, and refused each time, as it would leave two. The one that
+    /// was rejoining goes first, then the voter is replaced.
+    #[test]
+    fn a_node_dead_while_it_rejoined_holds_up_no_replacement() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3, 4]).await;
+            c.learners().await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let mut others = (1..=4).filter(|&v| v != leader);
+            let (voter, rejoins) = (others.next().unwrap(), others.next_back().unwrap());
+            // (as `rejoin_at` leaves it: marked, then demoted)
+            let n = c.node(leader).unwrap();
+            let mark = ChangeMembers::SetNodes(BTreeMap::from([(rejoins, Some(true))]));
+            n.raft.change_membership(mark, true).await.unwrap();
+            let demote = ChangeMembers::RemoveVoters(BTreeSet::from([rejoins]));
+            n.raft.change_membership(demote, true).await.unwrap();
+            drop(n);
+            c.stop(rejoins).await;
+            c.stop(voter).await;
+            let made = replacing(&c, &SPREAD, Duration::from_secs(10), 40).await;
+            let dead = voter;
+            let want = [
+                VoterChange::Demote(rejoins),
+                VoterChange::Replace { dead, with: 5 },
+            ];
+            assert_eq!(made, want);
+        });
+    }
+
+    /// Why (review): a leader that had just started went by the list it held when it stopped,
+    /// and took the vote of a voter a newer list had added. It waits the grace, three probes of
+    /// its peers at the least, in which it learns their list.
+    #[test]
+    fn a_new_leader_waits_the_grace_before_its_list_takes_a_vote() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            let grace = Duration::from_secs(30);
+            let leader = c.node(1).unwrap().leader().unwrap();
+            let out = (1..=3).find(|&v| v != leader).unwrap();
+            let older: Vec<_> = SPREAD.into_iter().filter(|n| n.0 != out).collect();
+            assert_eq!(replacing(&c, &older, grace, 15).await, []);
+            let made = replacing(&c, &older, grace, 30).await;
+            assert!(
+                matches!(made[..], [VoterChange::Replace { dead, .. }] if dead == out),
+                "{made:?}"
+            );
+        });
+    }
+
+    /// Why (review; VoterSwap's `up_only`): the learner of the emptiest domain down too, it was
+    /// a choice the promotion refuses at every pass: the one that answers takes the place.
+    #[test]
+    fn a_learner_that_is_down_is_passed_over_for_one_that_answers() {
+        paused(async {
+            let c = Cluster::start_with(5, vec![1, 2, 3]).await;
+            c.learners().await;
+            c.stop(3).await;
+            c.stop(5).await;
+            let made = replacing(&c, &SPREAD, Duration::from_secs(10), 30).await;
+            assert_eq!(made, [VoterChange::Replace { dead: 3, with: 4 }]);
         });
     }
 
