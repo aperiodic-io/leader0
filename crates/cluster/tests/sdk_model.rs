@@ -475,6 +475,15 @@ mod model {
             ];
             ops.extend([s(0, 17), s(0, 0), Op::Resume(64), Op::ReadAll]);
             rt.block_on(run(Some(down), ops)).unwrap();
+            // (the later copy is the other producer's)
+            let mut ops = vec![Op::ReadAll, Op::Join, Op::Send(1, vec![19, 1])];
+            ops.extend([Op::Send(0, vec![14, 4]), Op::Send(0, vec![22, 21]), Op::End]);
+            ops.extend([
+                s(0, 6),
+                Op::Send(1, vec![7, 23, 21, 3, 11]),
+                Op::Resume(351),
+            ]);
+            rt.block_on(run(Some(down), ops)).unwrap();
         }
     }
 
