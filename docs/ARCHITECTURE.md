@@ -985,6 +985,39 @@ Limits: 4,096 prefixes of 256 bytes, those lifted since counted too (the token e
 stays). A cluster with no control plane has none of this. A snapshot that holds a suspension is of
 format 9, which the release before refuses by name; one that never had any is as before.
 
+### Copying a prefix into another cluster
+
+`leader0-node copy --from old.json --cluster new.json --prefix a/` copies every stream of a prefix
+from one cluster into another, so that its writers and readers go on there where they were. The
+batches keep their bytes, their identity `(stream, writer, epoch, first_seq)` and the time they
+were accepted, so a batch sent again after the move is a duplicate there too. The Import model
+(`crates/models/src/import.rs`) has a switch for each rule here. In order:
+
+1. `suspend --reads --token T` the prefix in the target, so that nobody uses it half copied.
+2. `copy --token T`, while its clients still write to the source. Repeat it as often as it helps:
+   each run goes on from what every node of the target holds.
+3. `suspend` the prefix's writes in the source, and `copy --token T` once more: now the target has
+   every acknowledged batch.
+4. `resume --token T` the prefix in the target, and point the clients at it.
+
+- **What is copied.** What any of the source's nodes holds of a stream goes to each of the
+  target's nodes for it, what is past a gap too, and what only the source's object store still
+  holds (to be uploaded again to the target's). Then where each log begins, without which a reader would
+  wait for what retention took; the epoch below which a stream was deleted; an owned stream's
+  acknowledged end and checkpoint; and the readers' positions, which only move on.
+- **When it ends**, each node of the target has all that on its disk. One that ends early is run
+  again.
+- **Every node is needed**: each of the source's, and those of the target that hold the streams. If
+  one does not answer, or `--from` leaves one out, the copy fails.
+- **Under its own suspension only.** With `--token` a node takes a batch only while the prefix is
+  under that run's suspension, without it only while it is under none, so a request of a copy that
+  died, arriving late, writes nothing under a later run.
+
+Limits: the values of a compacted stream that only its snapshot still holds stay behind, as they do
+when a node hands a stream to another. What the target's own configuration says of a stream (its
+class, retention, its owner) is the target's: give it the source's first. The batches go through
+the machine the command runs on.
+
 ## The audit log: what was done to a tenant, in its own stream
 
 Off until configured (`audit: true`, with `control: true`, on every node). Each command of

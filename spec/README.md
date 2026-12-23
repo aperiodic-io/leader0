@@ -3400,6 +3400,37 @@ request), and a batch answered `Unknown` that repair completes after, which the 
 (its writer was not told that it is stored). A first start is told from a cluster that lost most
 nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.md).
 
+## A prefix copied into another cluster: `Import` (`crates/models/src/import.rs`)
+
+**Model.** One log of five kinds in the source (trimmed, with a gap, both, gone, some of it only in
+the object store), a deleted log whose writer retries, two nodes of the target, a dead run's
+request that arrives late, a crash, and writers that go on in the target. **Invariants** `Whole`
+(every batch the source holds), `Reads` (a reader gets to the end, or to a gap the source has),
+`Taken` (the gap's batch is taken from its writer), `Deleted` (nothing deleted returns), `Quiet`
+(nothing is stored under another run's suspension). `MC_import`: 1,328 states.
+
+**Rules, each a switch with a config that turns it off and fails:**
+
+| Rule | Fails | Code |
+|---|---|---|
+| `past_gap`: the log is copied past its gaps | `Whole` | `LocalNode::fetch_for_copy` |
+| `begins`: each node is told where the log begins | `Reads` | `Import::Settle` |
+| `batches_first`: once it has the batches | `Whole` | `cluster::import::copy_stream` |
+| `gap_stays`: a gap is not taken for gone | `Taken` | `HeldLog::trimmed` |
+| `every`: every node is told | `Reads` | `copy_stream` |
+| `on_disk`: a node answers once it is on disk | `Reads` | `LocalNode::settle_copied` |
+| `floors`: the deletes are copied | `Deleted` | the same |
+| `token`: only into its own run's suspension | `Quiet` | `LocalNode::admit_import` |
+
+**The code against it.** `import::model_copy` (random logs with gaps, trims and deletes copied over
+and over into a node whose disk is taken as a kill leaves it, compared with the source; an owner's
+copy; accept times from the object store; the token); `suspend::model`; `features/copy.feature`
+on two clusters of three nodes.
+
+Not verified: a source whose nodes hold a batch of one identity with different bytes (the copy
+stops and asks for a repair), and an owned stream copied while its owner writes: the last copy is
+under a suspension.
+
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 
 **Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for

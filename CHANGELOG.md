@@ -11,6 +11,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   lifts it (docs/ARCHITECTURE.md). Once a cluster has suspended a prefix, its control plane's
   snapshot is of format 9, which the release before refuses by name.
 
+- `leader0-node copy --from old.json --cluster new.json --prefix a/` copies a prefix's streams and
+  its readers' positions into another cluster, batches, identities and accept times as they were;
+  run again it goes on from what is there (docs/ARCHITECTURE.md). Both clusters run this release.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
