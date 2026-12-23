@@ -484,6 +484,11 @@ mod model {
                 Op::Resume(351),
             ]);
             rt.block_on(run(Some(down), ops)).unwrap();
+            // (the batch the node misses is the first of the writer's log)
+            let mut ops = vec![Op::ReadAll, Op::Join, Op::Send(0, vec![0, 0, 0, 1])];
+            ops.extend([s(1, 0), Op::ReadAll, s(0, 6), Op::Send(1, vec![1, 16, 12])]);
+            ops.push(Op::Resume(230));
+            rt.block_on(run(Some(down), ops)).unwrap();
         }
     }
 

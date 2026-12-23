@@ -8,3 +8,4 @@ cc 669a62fe3193e2f52e623a3729added7ad9f4095946b53d31b7fd1a5db13ea34 # shrinks to
 cc 04c9e41e39ee1c382a26d621fac3aab59c6c8d04481fc5d66658b28d5780cf59 # shrinks to down = None, ops = [Send(0, [4, 19, 0]), Send(0, [8, 12]), Resume(251), Resume(116)]
 cc d15670d7271b9078526f30ba4fdf54954cb2ea33e94bccf3f79f24bf30be2052 # a consumer resumed on a node that lacks the start of a writer's log, up to its cursor
 cc df91d3895aad52f9b80f6e78146dcd869118227ab6dd49f90eedf73eecad119f # a node that joins misses the first copies
+cc bdd13eab45cf7a029535249368a756ffd407d8a99f14b0360c605f53ab848590 # a node that joins misses the first batch of a writer's log
