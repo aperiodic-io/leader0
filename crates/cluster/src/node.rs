@@ -1163,21 +1163,23 @@ impl<T: Tenancy> NodeOf<T> {
         qs: &[Control],
     ) -> Vec<Vec<ControlResp>> {
         let third = Duration::from_millis(self.local.cfg.rpc_timeout_ms) / 3;
-        let ask = async |p: &Arc<Peer>| {
-            let (node, to) = (self.clone(), p.clone());
-            let dial = tokio::spawn(async move { node.peer_client(&to).await.is_ok() });
-            let mut said = vec![];
-            if !matches!(tokio::time::timeout(third, dial).await, Ok(Ok(true))) {
-                return said;
-            }
-            for q in qs {
-                let r = self.peer_control(p, q).await;
-                match r.ok().and_then(|f| serde_json::from_slice(&f.body).ok()) {
-                    Some(r) => said.push(r),
-                    None => break,
+        let ask = |p: &Arc<Peer>| {
+            let (node, to, peer) = (self.clone(), p.clone(), p.clone());
+            async move {
+                let dial = tokio::spawn(async move { node.peer_client(&to).await.is_ok() });
+                let mut said = vec![];
+                if !matches!(tokio::time::timeout(third, dial).await, Ok(Ok(true))) {
+                    return said;
                 }
+                for q in qs {
+                    let r = self.peer_control(&peer, q).await;
+                    match r.ok().and_then(|f| serde_json::from_slice(&f.body).ok()) {
+                        Some(r) => said.push(r),
+                        None => break,
+                    }
+                }
+                said
             }
-            said
         };
         futures::future::join_all(peers.iter().map(ask)).await
     }
