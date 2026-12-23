@@ -152,7 +152,7 @@ let mut c = Cluster::new(
     Options::nodes(3)
         .up(&[0, 1]) // start nodes 0 and 1 now, node 2 later
         .stream("state", json!({"compacted": true}))
-        .set("rpc_timeout_ms", json!(300)),
+        .set("rpc_timeout_ms", json!(1000)),
 )?;
 let client = Client::connect(&c.nodes, &c.token)?;
 c.start(2)?; // returns once node 2 is answering
