@@ -495,7 +495,13 @@ async fn ask_all<T: Tenancy>(
     usize,
     Vec<(
         usize,
-        Option<(Vec<(u64, u64)>, u64, Option<Refused>, Option<u64>, Vec<u32>)>,
+        Option<(
+            Vec<(u64, u64)>,
+            u64,
+            Option<Refused>,
+            Option<u64>,
+            Vec<Vec<u32>>,
+        )>,
     )>,
 )> {
     let ask_nodes = Control::Nodes {
@@ -787,8 +793,14 @@ mod props_need {
     #[test]
     fn a_takeover_short_of_a_list_s_majority_is_not_refused_by_a_minority_s_fence() {
         let ids = [0, 1, 2, 3, 4];
-        let (three, five) = (0b00111, 0b11111);
-        let e = decide::not_promised(vec![Refused::Fenced(9)], &ids, &[three, five], 2, 2);
+        let (three, five) = (vec![0, 1, 2], vec![0, 1, 2, 3, 4]);
+        let e = decide::not_promised(
+            vec![Refused::Fenced(9)],
+            &ids,
+            &[three.clone(), five.clone()],
+            2,
+            2,
+        );
         assert!(e.downcast_ref::<Refused>().is_none(), "{e:#}");
         assert!(format!("{e:#}").contains("each list"), "{e:#}");
         // (too few promised: refused as before, by the worst refusal)
@@ -802,9 +814,9 @@ mod props_need {
     #[test]
     fn a_list_naming_a_node_the_owner_does_not_know_says_take_over_again() {
         let ids = [0, 1, 2];
-        let e = decide::not_promised(vec![], &ids, &[0b11001], 3, 2);
+        let e = decide::not_promised(vec![], &ids, &[vec![0, 3, 4]], 3, 2);
         assert!(format!("{e:#}").contains("take over again"), "{e:#}");
-        let e = decide::not_promised(vec![], &ids, &[0b00111], 3, 2);
+        let e = decide::not_promised(vec![], &ids, &[vec![0, 1, 2]], 3, 2);
         assert!(!format!("{e:#}").contains("take over again"), "{e:#}");
     }
 }
@@ -1411,8 +1423,8 @@ mod props_serve {
         let (nodes, answers) = ask_all(&mc, "s", &owned).await.unwrap();
         assert_eq!(nodes, 1);
         // (the copy as the node holds it: the owner's run from 0, three events, the
-        // checkpoint at 1, and the list that places the stream on it, node 1's bit)
-        let want = (vec![(1, 0)], 3, None, Some(1), vec![0b10]);
+        // checkpoint at 1, and the list that places the stream on it, node 1)
+        let want = (vec![(1, 0)], 3, None, Some(1), vec![vec![1]]);
         assert_eq!(answers, vec![(0, Some(want))]);
         // (a node of the mesh that is not the stream's, or does not answer: None)
         let (_, answers) = ask_all(&Mesh::with(&n, vec![1, 2]), "s", &owned)

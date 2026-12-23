@@ -6,6 +6,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The tests run
+  one of 40.
+  `leader0-node init --nodes N` writes the configs, and a node refuses more by name. Upgrade every
+  node to this release before you give the cluster a list of more than 32 nodes or with an id past
+  31: a node of the release before refuses it. A rollback needs a list within the old limits first.
+  A stream asks for at most 64 copies, one a failure domain.
+
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
   `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and

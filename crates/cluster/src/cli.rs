@@ -583,6 +583,15 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             rpc_timeout_ms,
         } => {
             crate::node::edition_command(nodes, false, cfg!(feature = "enterprise"))?;
+            let most = crate::proto::MAX_NODES;
+            anyhow::ensure!(
+                nodes as usize <= most,
+                "{nodes} nodes: a cluster has at most {most}"
+            );
+            anyhow::ensure!(
+                base_port as u32 + nodes <= 1 << 16,
+                "{nodes} nodes from port {base_port} on: the last port is 65535"
+            );
             leader0_node::node::private_dir(&dir)?;
             let token = crate::proto::hex_encode(&rand::random::<[u8; 16]>());
             let addrs: Vec<String> = (0..nodes)

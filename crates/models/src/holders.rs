@@ -6,7 +6,9 @@
 //! while the list of nodes changes, `need` of the stream's nodes by each list
 //! (`Node::joint`, Placement rule `joint_ack`). The acknowledgement names the holders, and a
 //! door tells them to a client in the layout its hello reads (`acks_for`): by id from peer
-//! protocol 12, a bit for each id below 32 before it.
+//! protocol 12, a bit for each id below 32 before it. An owner counts what its nodes took the
+//! same way: `need` of each list their answers name (`owner::decide::of_list`), told by id where
+//! a list has one past 31 (`proto::node_lists`).
 //!
 //! Invariants:
 //! - `JointHeld`: an acknowledged batch is held by `need` of the stream's nodes by each list, so

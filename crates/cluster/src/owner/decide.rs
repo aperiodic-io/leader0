@@ -52,14 +52,18 @@ pub(crate) fn not_taken(
     }
 }
 
+/// How many of list `l`'s nodes are among the nodes `took` (by index in `ids`), by id
+/// (crates/models/src/holders.rs, rule `counted`).
+fn of_list(ids: &[u32], took: &[usize], l: &[u32]) -> usize {
+    let took = |id: &&u32| took.iter().any(|&i| ids.get(i) == Some(id));
+    l.iter().filter(took).count()
+}
+
 /// Whether the nodes `took` are what an owner needs: `need` of them and a majority of each
 /// list named in the answers (model `Own`, `Append`, `OldAck`; rules `majority_tail`, `joint`).
-pub(crate) fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
-    let mask = (took.iter())
-        .filter_map(|&i| ids.get(i))
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+pub(crate) fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[Vec<u32>]) -> bool {
     took.len() >= need
-        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() * 2 > l.count_ones())
+        && (lists.iter()).all(|l| l.is_empty() || of_list(ids, took, l) * 2 > l.len())
 }
 
 /// The nodes a plain writer's batch may be acknowledged on, at the fewest: a producer's
@@ -96,15 +100,12 @@ pub(crate) fn claimed(
     ids: &[u32],
     took: &[usize],
     nodes: usize,
-    lists: &[u32],
+    lists: &[Vec<u32>],
     owned: bool,
 ) -> bool {
-    let mask = (took.iter())
-        .filter_map(|&i| ids.get(i))
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    let of = |l: u32| claim_need(l.count_ones() as usize, owned);
+    let of = |l: &[u32]| claim_need(l.len(), owned);
     took.len() >= claim_need(nodes, owned)
-        && (lists.iter()).all(|&l| l == 0 || (mask & l).count_ones() as usize >= of(l))
+        && (lists.iter()).all(|l| l.is_empty() || of_list(ids, took, l) >= of(l))
 }
 
 /// A takeover's failure `e`, told why when the claim needed every node: no node handed over
@@ -124,7 +125,7 @@ pub(crate) fn unclaimed(e: anyhow::Error, owned: bool, nodes: usize) -> anyhow::
 pub(crate) fn not_promised(
     why: Vec<Refused>,
     ids: &[u32],
-    lists: &[u32],
+    lists: &[Vec<u32>],
     promised: usize,
     need: usize,
 ) -> anyhow::Error {
@@ -139,11 +140,8 @@ pub(crate) fn not_promised(
 }
 
 /// `e`, told to take over again if a list of `lists` names a node not among `ids`.
-pub(crate) fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
-    let known = ids
-        .iter()
-        .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
-    match lists.iter().any(|&l| l & !known != 0) {
+pub(crate) fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[Vec<u32>]) -> anyhow::Error {
+    match lists.iter().flatten().any(|id| !ids.contains(id)) {
         true => {
             e.context("a list of the stream names a node added since the takeover: take over again")
         }

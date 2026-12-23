@@ -6478,7 +6478,7 @@ mod props_move {
             let mut twice = a.clone();
             twice[1].id = 0;
             let mut far = a.clone();
-            far[1].id = 32;
+            far[1].id = 1 << 31;
             let mut nowhere = a.clone();
             nowhere[1].addr = "not an address".into();
             let mut tls = a.clone();

@@ -155,7 +155,7 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// answer was past `MAX_FRAME_BYTES`. A sender cuts its frames at it, and an answer whose acks
 /// each name every node of a cluster fits (`Ack::encode`).
 pub const MAX_PARTS_PER_FRAME: usize = 4096;
-const _: () = assert!((8 + 4 * 32) * MAX_PARTS_PER_FRAME <= MAX_FRAME_BYTES);
+const _: () = assert!((8 + 4 * MAX_NODES) * MAX_PARTS_PER_FRAME <= MAX_FRAME_BYTES);
 pub const MAX_EVENTS_PER_BATCH: u32 = 65_536;
 pub const MAX_NAME: usize = 255;
 // The limits checked before a length is written in its field's width (`len() as u16`, `as u32`:
@@ -1043,6 +1043,14 @@ pub fn decode_append(mut body: Bytes) -> Result<(u8, Bytes)> {
 /// node takes it as repair takes a copy, not fenced (the CursorBound model in crates/models/src/cursor.rs, Repair). A
 /// node of a version before it refuses it (not its peer's id), and the hand-off is tried again.
 pub const HANDOFF: u32 = 1 << 31;
+
+/// The most nodes a cluster has: past it a node refuses the list, naming this. What the control
+/// plane keeps room for (`control::list_bound`), not a layout's: node ids go up to `HANDOFF`, and
+/// need not be dense. The tests run a cluster of 40 (features/large_cluster.feature).
+pub const MAX_NODES: usize = 128;
+
+/// The most failure domains a stream's copies are in: an append counts them in a `u64`.
+pub const MAX_DOMAINS: usize = 64;
 
 pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
     let mut b = BytesMut::with_capacity(4 + batch.len());
@@ -2226,12 +2234,12 @@ pub enum ControlResp {
         #[serde(default, skip_serializing_if = "is_zero")]
         acked: u64,
         /// The stream's nodes by the list the node goes by and by each list it went by since it
-        /// last settled, each a mask of node ids (`Node::owner_lists`): an owner counts a
+        /// last settled, each its nodes' ids (`Node::owner_lists`, `node_lists`): an owner counts a
         /// request taken only by a majority of each list its answers name (crates/models/src/
         /// owned.rs, OwnedCopies rule `joint`). Empty from a node of one node's list, and of a
         /// release before it: an owner then needs the majority it read at its takeover.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        lists: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", with = "node_lists")]
+        lists: Vec<Vec<u32>>,
         /// The stream's delete floor at the node (`Store::floor`): a claim counts an owner's log
         /// as a sign the stream was claimed only if it is above the highest floor its promises
         /// name (crates/models/src/owned_writer.rs, rule `live_log`: a node that missed a
@@ -2240,6 +2248,38 @@ pub enum ControlResp {
         #[serde(default, skip_serializing_if = "is_zero")]
         floor: u64,
     },
+}
+
+/// Lists of node ids in ascending order (`ControlResp::Copy::lists`). One of ids below 32 is a
+/// number, a bit for each, as every release reads it; one that names another is the ids
+/// themselves, which a release before peer protocol 12 refuses (it goes by no list with such a
+/// node: `Holders`, crates/models/src/holders.rs, where its mask counts one node for another).
+mod node_lists {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Named {
+        Mask(u32),
+        Ids(Vec<u32>),
+    }
+
+    pub fn serialize<S: Serializer>(lists: &[Vec<u32>], s: S) -> Result<S::Ok, S::Error> {
+        let named = |l: &Vec<u32>| match l.iter().all(|&id| id < 32) {
+            true => Named::Mask(l.iter().fold(0, |m, id| m | 1 << id)),
+            false => Named::Ids(l.clone()),
+        };
+        s.collect_seq(lists.iter().map(named))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u32>>, D::Error> {
+        let ids = |n| match n {
+            Named::Mask(m) => Ok((0..32).filter(|id| m >> id & 1 == 1).collect()),
+            Named::Ids(l) if l.is_sorted_by(|a, b| a < b) => Ok(l),
+            Named::Ids(_) => Err(D::Error::custom("a list of nodes out of order")),
+        };
+        Vec::<Named>::deserialize(d)?.into_iter().map(ids).collect()
+    }
 }
 
 /// The placement scheme this version computes (`placement::nodes_of`): rendezvous hashing by
@@ -3202,14 +3242,39 @@ mod props {
             }
         }
 
+        /// Why: a list that names a node twice, or out of order, is not one a node wrote: an
+        /// owner would count its majority of more nodes than it has. It is refused, not read.
+        #[test]
+        fn a_copy_s_list_not_in_order_is_refused(l in prop::collection::vec(prop_oneof![30u32..40, any::<u32>()], 0..5)) {
+            let json = serde_json::json!({ "op": "copy", "fence": 1, "log": [], "held": 0, "lists": [l] });
+            let ordered = l.windows(2).all(|w| w[0] < w[1]);
+            match serde_json::from_value::<ControlResp>(json) {
+                Ok(ControlResp::Copy { lists, .. }) => prop_assert_eq!((lists, ordered), (vec![l], true)),
+                r => prop_assert!(r.is_err() && !ordered, "{r:?}"),
+            }
+        }
+
         /// Why: an owner needs a majority of each list a node's answer names (OwnedCopies rule
         /// `joint`): the lists read back as sent, none is left out of the JSON (a node before
         /// it reads what it always read), and an answer of a node before it reads as none.
+        /// A release before peer protocol 12 reads a list of ids below 32 as it did, a mask, and
+        /// refuses one that names another, rather than count its majority without it.
         #[test]
-        fn a_copy_s_lists_read_back_and_their_absence_is_none(lists in prop::collection::vec(any::<u32>(), 0..4)) {
+        fn a_copy_s_lists_read_back_and_their_absence_is_none(
+            lists in prop::collection::vec(prop::collection::btree_set(prop_oneof![0u32..32, 0u32..40], 0..5), 0..4),
+        ) {
+            let lists: Vec<Vec<u32>> = lists.into_iter().map(|l| l.into_iter().collect()).collect();
+            #[derive(Deserialize)]
+            struct Old {
+                #[serde(default)]
+                lists: Vec<u32>,
+            }
             let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("lists"), !lists.is_empty());
+            let old = serde_json::from_str::<Old>(&json).ok().map(|o| o.lists);
+            let mask = |l: &Vec<u32>| l.iter().try_fold(0u32, |m, &id| Some(m | 1u32.checked_shl(id)?));
+            prop_assert_eq!(old, lists.iter().map(mask).collect::<Option<Vec<u32>>>());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
                 ControlResp::Copy { lists: back, .. } => prop_assert_eq!(back, lists),
                 r => prop_assert!(false, "{r:?}"),

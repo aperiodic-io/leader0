@@ -226,7 +226,7 @@ mod props_tokens {
                 let want = match (node_id, token) {
                     // any node's id but its own: a node its list does not have (yet, or
                     // any more) is a peer by the peers' token all the same
-                    (Some(id), t) if t == peers && id != 0 && id < 32 => Some(Ident::Peer(id, 0)),
+                    (Some(id), t) if t == peers && id != 0 && id < HANDOFF => Some(Ident::Peer(id, 0)),
                     (Some(_), _) => None,
                     (None, "admin") => Some(Ident::Client),
                     (None, "acme") if scoped => Some(Ident::Scoped(0)),
@@ -1202,12 +1202,12 @@ mod props_metrics {
             Batch::parse(Batch::encode(&log("x"), seq, &[(seq, b"x")]).unwrap()).unwrap()
         };
         let (a, b) = (batch(0), batch(1));
-        node.track(&a, 0b110);
-        node.track(&b, 0b110);
-        node.confirmed(&a.id, 0b010); // a reply, not the end of the attempts
+        node.track(&a, vec![1, 2]);
+        node.track(&b, vec![1, 2]);
+        node.confirmed(&a.id, 1); // a reply, not the end of the attempts
         assert_eq!(under(&node), 0);
-        node.confirmed(&a.id, 0);
-        node.confirmed(&b.id, 0);
+        node.sent(&a.id, true);
+        node.sent(&b.id, true);
         assert_eq!(under(&node), 2);
         let theirs = |contiguous| {
             vec![Frontier {
@@ -1972,7 +1972,7 @@ mod props_since {
             // (the reference: each list settled from with a silent node of it, and the silent)
             let (mut kept, mut silent) = (Vec::<Listed>::new(), BTreeSet::<u32>::new());
             for (version, on, classed, bits, settles) in steps {
-                let some = ids(bits);
+                let some: Vec<u32> = (0..6).filter(|i| bits >> i & 1 == 1).collect();
                 if settles {
                     let mut rules = Rules { target_copies: 2, ..cfg.rules() };
                     if classed {
@@ -2066,8 +2066,8 @@ mod model_forgot {
         (node, back)
     }
 
-    fn asked(n: &Node) -> u32 {
-        n.asked_by.load(Ordering::Relaxed)
+    fn asked(n: &Node) -> Ids {
+        n.asked_by.lock().clone()
     }
 
     /// Why: a node forgotten is asked only once it asked for this node's log, or a machine lost
@@ -2083,10 +2083,10 @@ mod model_forgot {
             [1, 2],
             "met, though it asked nothing"
         );
-        n.asked_by.store(mask(&[1, 2]), Ordering::Relaxed);
+        *n.asked_by.lock() = Ids::from([1, 2]);
         n.meet_forgotten().await.unwrap();
         assert_eq!(n.forgot.lock().nodes, [2]);
-        assert_eq!(asked(&n), mask(&[1]), "node 2 is gone again");
+        assert_eq!(asked(&n), Ids::from([1]), "node 2 is gone again");
     }
 
     /// Why (rule `meet_waits`): a node met by one list is not struck off once a newer one was
@@ -2095,7 +2095,7 @@ mod model_forgot {
     async fn a_node_met_as_a_newer_list_is_adopted_is_not_struck_off() {
         let d = tempfile::tempdir().unwrap();
         let (n, _back) = node(d.path()).await;
-        n.asked_by.store(mask(&[1]), Ordering::Relaxed);
+        *n.asked_by.lock() = Ids::from([1]);
         let mut meet = std::pin::pin!(n.meet_forgotten());
         // (one poll: it goes by the list it has, and waits for node 1's answer)
         assert!(futures::poll!(meet.as_mut()).is_pending());
@@ -2118,13 +2118,13 @@ mod model_forgot {
         let _sub = tracing::subscriber::set_default(sub);
         let d = tempfile::tempdir().unwrap();
         let (n, _back) = node(d.path()).await;
-        n.asked_by.store(mask(&[1, 2]), Ordering::Relaxed);
+        *n.asked_by.lock() = Ids::from([1, 2]);
         let said = || buf.text().contains("settled without nodes");
         n.record_handed_off(0, &[]).await.unwrap();
-        assert!(!said() && asked(&n) == mask(&[1, 2]));
+        assert!(!said() && asked(&n) == Ids::from([1, 2]));
         n.record_handed_off(0, &[2]).await.unwrap();
         assert!(said(), "{}", buf.text());
-        assert_eq!(asked(&n), mask(&[1]));
+        assert_eq!(asked(&n), Ids::from([1]));
     }
 }
 
@@ -5450,8 +5450,8 @@ mod model_replace {
         /// The list each node goes by (version, nodes).
         list: Vec<(u64, Vec<Member>)>,
         settled: Vec<bool>,
-        /// The peers each node's settle waits for (a bit per id): those of its list down.
-        waits: Vec<u32>,
+        /// The peers each node's settle waits for: those of its list down.
+        waits: Vec<Ids>,
         heard: Vec<HashMap<u32, Heard>>,
         /// The control plane's state: one log, applied in order on every node.
         log: State,
@@ -5487,7 +5487,7 @@ mod model_replace {
             assert!(nodes.len() >= 3, "FloorKept: {nodes:?}");
             self.list[i] = (version, nodes);
             self.settled[i] = false;
-            self.waits[i] = 0;
+            self.waits[i].clear();
         }
     }
 
@@ -5516,10 +5516,10 @@ mod model_replace {
         let x = *gone.iter().next()?;
         let others = (nodes.iter().map(|n| n.id)).filter(|&id| id != me as u32 && id != x);
         // (or it waits only for `x`, rule `waits`)
-        let only_x = |w: u32| w != 0 && w & !(1 << x) == 0;
+        let only_x = |w: &Ids| *w == Ids::from([x]);
         let settled = |id| {
             heard.get(&id).is_some_and(|h| {
-                h.missed == 0 && h.list == s.rank(me) && (h.settled || only_x(h.waits))
+                h.missed == 0 && h.list == s.rank(me) && (h.settled || only_x(&h.waits))
             })
         };
         (gone.len() == 1 && others.clone().all(settled) && nodes.len() > 3).then_some(x)
@@ -5543,7 +5543,7 @@ mod model_replace {
                 always_up: vec![true; n],
                 list: vec![(1, all); n],
                 settled: vec![true; n],
-                waits: vec![0; n],
+                waits: vec![Ids::new(); n],
                 heard: vec![HashMap::new(); n],
                 log: State::default(),
                 start,
@@ -5566,10 +5566,10 @@ mod model_replace {
                     Op::Probe(i) if i < n && s.up[i] => {
                         for j in (0..n).filter(|&j| j != i) {
                             let h = s.heard[i].entry(j as u32).or_insert(Heard {
-                                at: s.start, list: (0, 0), settled: false, waits: 0, missed: 0,
+                                at: s.start, list: (0, 0), settled: false, waits: Ids::new(), missed: 0,
                             });
                             if s.up[j] {
-                                *h = Heard { at: s.now, list: rank(s.list[j].0, &s.list[j].1, &rules()), settled: s.settled[j], waits: s.waits[j], missed: 0 };
+                                *h = Heard { at: s.now, list: rank(s.list[j].0, &s.list[j].1, &rules()), settled: s.settled[j], waits: s.waits[j].clone(), missed: 0 };
                                 let (v, nodes) = s.list[j].clone();
                                 s.adopt(i, v, nodes);
                             } else {
@@ -5579,8 +5579,8 @@ mod model_replace {
                     }
                     Op::Settle(i) if i < n && s.up[i] => {
                         let down = s.list[i].1.iter().filter(|m| !s.up[m.id as usize]);
-                        s.waits[i] = down.map(|m| 1 << m.id).sum();
-                        s.settled[i] |= s.waits[i] == 0;
+                        s.waits[i] = down.map(|m| m.id).collect();
+                        s.settled[i] |= s.waits[i].is_empty();
                     }
                     Op::Decide(i) if i < n && s.up[i] => {
                         // every node goes by the list the log gave last
@@ -5597,8 +5597,7 @@ mod model_replace {
                         prop_assert_eq!(got, reference(&s, i));
                         let Some(x) = got else { continue };
                         // the leader itself settled, or waits only for `x` (rule `waits`)
-                        let w = s.waits[i];
-                        if !s.settled[i] && !(w != 0 && w & !(1 << x) == 0) {
+                        if !s.settled[i] && s.waits[i] != Ids::from([x]) {
                             continue;
                         }
                         let last = s.heard[i].get(&x).map_or(s.start, |h| h.at);
@@ -5629,7 +5628,7 @@ mod model_replace {
             at,
             list,
             settled: true,
-            waits: 0,
+            waits: Ids::new(),
             missed,
         }
     }
@@ -5645,26 +5644,27 @@ mod model_replace {
         let nodes: Vec<Member> = (0..4).map(member).collect();
         let list = rank(1, &nodes, &rules());
         let late = start + GRACE * 2;
-        let waiting = |waits| Heard {
+        let waiting = |waits: &[u32]| Heard {
             settled: false,
-            waits,
+            waits: waits.iter().copied().collect(),
             ..answered(late, list, 0)
         };
         let gone = answered(start, list, MISSES);
-        let with = |w2| -> HashMap<u32, Heard> {
-            [(1, answered(late, list, 0)), (2, waiting(w2)), (3, gone)].into()
+        let with = |w2: &[u32]| -> HashMap<u32, Heard> {
+            [
+                (1, answered(late, list, 0)),
+                (2, waiting(w2)),
+                (3, gone.clone()),
+            ]
+            .into()
         };
         let decide =
             |h: &HashMap<u32, Heard>| replacement(0, &nodes, &rules(), list, h, start, late, GRACE);
-        assert_eq!(decide(&with(1 << 3)), Some(3), "it waits only for node 3");
+        assert_eq!(decide(&with(&[3])), Some(3), "it waits only for node 3");
+        assert_eq!(decide(&with(&[1, 3])), None, "it waits for node 1 too");
+        assert_eq!(decide(&with(&[2])), None, "it waits for itself");
         assert_eq!(
-            decide(&with(1 << 3 | 1 << 1)),
-            None,
-            "it waits for node 1 too"
-        );
-        assert_eq!(decide(&with(1 << 2)), None, "it waits for itself");
-        assert_eq!(
-            decide(&with(0)),
+            decide(&with(&[])),
             None,
             "unsettled and waiting for no one: still moving"
         );
@@ -6826,8 +6826,8 @@ mod model_acked {
         // replicate and recorded it, and its answer went nowhere
         let (ack, _) = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
-        nodes[0].track(&batch, 1 << 1);
-        nodes[0].confirmed(&id, 0);
+        nodes[0].track(&batch, vec![1]);
+        nodes[0].sent(&id, true);
         let f = Frame::new(Kind::Replicate, 1, encode_replicate(0, &bytes));
         let lost = nodes[1]
             .handle(f, Ident::Peer(0, nodes[0].asker()))
@@ -6896,8 +6896,8 @@ mod model_acked {
             for i in 0..logs {
                 let (b, log) = count(format!("s{i}"));
                 node.append_timed(1, b.clone(), vec![]).await;
-                node.track(&Batch::parse(b).unwrap(), 1 << 1);
-                node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+                node.track(&Batch::parse(b).unwrap(), vec![1]);
+                node.sent(&BatchId { log, first_seq: 0 }, true);
             }
             node.resend_unconfirmed(&peer).await;
             assert_eq!(node.resent.load(Ordering::Relaxed), sent as u64, "{logs}");
@@ -7031,8 +7031,8 @@ mod model_acked {
             let b = Batch::encode(&log, 0, &[(0, &payload[..])]).unwrap();
             len = b.len();
             node.append_timed(1, b.clone(), vec![]).await;
-            node.track(&Batch::parse(b).unwrap(), 1 << 1);
-            node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+            node.track(&Batch::parse(b).unwrap(), vec![1]);
+            node.sent(&BatchId { log, first_seq: 0 }, true);
         }
         node.resend_unconfirmed(&peer).await;
         assert_eq!(
@@ -7068,8 +7068,8 @@ mod model_acked {
             };
             let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
             node.append_timed(1, b.clone(), vec![]).await;
-            node.track(&Batch::parse(b).unwrap(), 1 << 1);
-            node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+            node.track(&Batch::parse(b).unwrap(), vec![1]);
+            node.sent(&BatchId { log, first_seq: 0 }, true);
         }
         node.resend_unconfirmed(&peer).await;
         let first: Vec<String> = sent.lock().drain(..).collect();
@@ -7192,8 +7192,8 @@ mod model_acked {
             };
             let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
             node.append_timed(1, b.clone(), vec![]).await;
-            node.track(&Batch::parse(b).unwrap(), 1 << 1);
-            node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+            node.track(&Batch::parse(b).unwrap(), vec![1]);
+            node.sent(&BatchId { log, first_seq: 0 }, true);
         }
         node.resend_unconfirmed(&peer).await;
         let want: Vec<String> = (0..64).map(|i| format!("s{i:02}")).collect();
@@ -7210,7 +7210,7 @@ mod model_acked {
         let peer = nodes[0].members().peers[0].clone();
         let mut ids = vec![];
         // (in flight, counted for node 1; over, counted for node 3 only)
-        for (s, peers, over) in [("in-flight", 1u32 << 1, false), ("other", 1 << 3, true)] {
+        for (s, peers, over) in [("in-flight", vec![1], false), ("other", vec![3], true)] {
             let log = LogId {
                 stream: s.into(),
                 writer: "w".into(),
@@ -7222,7 +7222,7 @@ mod model_acked {
             nodes[0].track(&Batch::parse(bytes).unwrap(), peers);
             let id = BatchId { log, first_seq: 0 };
             if over {
-                nodes[0].confirmed(&id, 0);
+                nodes[0].sent(&id, true);
             }
             ids.push(id);
         }
@@ -7284,8 +7284,8 @@ mod model_acked {
                 let (ack, _) = node.append_timed(1, bytes.clone(), vec![]).await;
                 assert_eq!(ack.status, AckStatus::Ok);
             }
-            node.track(&Batch::parse(bytes).unwrap(), 1 << 1);
-            node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+            node.track(&Batch::parse(bytes).unwrap(), vec![1]);
+            node.sent(&BatchId { log, first_seq: 0 }, true);
             node.resend_unconfirmed(&peer).await;
         }
         assert_eq!(node.under.lock().len(), 2, "a batch went out of the count");
@@ -7925,33 +7925,62 @@ mod model_dedup_gap {
     }
 }
 
-/// What a node says its settle waits for (Replace rule `waits`): the masks it keeps, against
-/// sets of ids.
+/// What a cluster's list is held to (`peers_of`, `Members::new`).
+#[cfg(test)]
+mod props_limits {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A list of `n` nodes, ids `apart` from `first` on, a domain each; what node `first` says
+    /// of it at `copies`.
+    fn said(n: usize, first: u32, apart: u32, copies: u8) -> Result<Members> {
+        let member = |i: u32| Member {
+            id: first + i * apart,
+            domain: format!("d{i}"),
+            addr: format!("tcp://127.0.0.1:{}", 7000 + i),
+        };
+        let mut c = leader0_node::test_util::single(first, "d0", "/x".into(), "t".into());
+        c.target_copies = copies;
+        Members::new(&c, 1, (0..n as u32).map(member).collect(), c.rules(), &[])
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        /// Why: a node took no list past 32 nodes, nor any id past 31, which a cluster that
+        /// replaces its nodes comes to with a few. It takes up to `MAX_NODES` of any ids a
+        /// replicate can name (`HANDOFF` is its other bit), and refuses each limit by name.
+        #[test]
+        fn a_list_is_held_to_its_nodes_ids_and_copies(
+            n in prop_oneof![1usize..200, Just(MAX_NODES), Just(MAX_NODES + 1)],
+            first in 0u32..1000, apart in 1u32..1000,
+            copies in prop_oneof![1u8..=255, Just(64), Just(65)],
+        ) {
+            let got = said(n, first, apart, copies);
+            if n <= MAX_NODES && copies as usize <= MAX_DOMAINS {
+                prop_assert_eq!(got.unwrap().peers.len(), n - 1);
+            } else {
+                let e = got.err().unwrap().to_string();
+                let copies = e.contains("more than 64 failure domains");
+                prop_assert!(copies || e.contains("nodes: a cluster has at most 128"), "{}", e);
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_s_id_is_any_below_a_hand_off_s_bit() {
+        assert!(said(2, HANDOFF - 2, 1, 2).is_ok());
+        let e = said(2, HANDOFF - 1, 1, 2).err().unwrap().to_string();
+        assert_eq!(e, format!("bad node id {HANDOFF}"));
+    }
+}
+
+/// What a node says its settle waits for (Replace rule `waits`).
 #[cfg(test)]
 mod props_waits {
     use super::*;
     use proptest::prelude::*;
-    use std::collections::BTreeSet;
 
     proptest! {
-        /// Why: the leader replaces a node only while every other waits for that node alone,
-        /// read from the ids a node's answer names: a mask read back wrong names another
-        /// node, or none, and the leader replaces too soon or never. An id of 32 or more
-        /// names no node (`peers_of` refuses one).
-        #[test]
-        fn a_mask_and_its_ids_name_the_same_nodes(m in any::<u32>(), more in 32u32..) {
-            let named = ids(m);
-            prop_assert!(named.windows(2).all(|w| w[0] < w[1]));
-            prop_assert_eq!(named.len() as u32, m.count_ones());
-            prop_assert_eq!(mask(&named), m);
-            let mut with = named.clone();
-            with.push(more);
-            prop_assert_eq!(mask(&with), m);
-            // (32 itself, the first id that is no node's)
-            prop_assert_eq!(mask(&[32]), 0);
-            prop_assert_eq!(mask(&[31]), 1 << 31);
-        }
-
         /// Why: a node that settled waits for nothing; one that has not waits for what its
         /// passes did not hear, the peer it last waited for, and itself till it heard a peer.
         /// One missed is a node replaced while another still held the settle up, one added
@@ -7960,23 +7989,24 @@ mod props_waits {
         fn a_node_waits_for_what_held_its_settle_up(
             settled in any::<bool>(),
             looked in any::<bool>(),
-            me in 0u32..32,
-            repair in any::<u32>(),
-            hand_off in any::<u32>(),
-            settle in proptest::option::of(0u32..32),
+            me in 0u32..100,
+            repair in prop::collection::btree_set(28u32..40, 0..4),
+            hand_off in prop::collection::btree_set(28u32..40, 0..4),
+            settle in proptest::option::of(0u32..100),
         ) {
             // (often a peer both wait for: one named twice is still named)
-            let hand_off = if hand_off % 2 == 0 { repair } else { hand_off };
-            let mut want: BTreeSet<u32> = ids(repair).into_iter().chain(ids(hand_off)).collect();
+            let mut want: Vec<u32> = repair.iter().chain(&hand_off).copied().collect();
             want.extend(settle);
             if !looked {
-                want.insert(me);
+                want.push(me);
             }
             if settled {
                 want.clear();
             }
-            let got = ids(waits_of(settled, looked, me, repair, hand_off, settle));
-            prop_assert_eq!(got, want.into_iter().collect::<Vec<_>>());
+            want.sort_unstable();
+            want.dedup();
+            let got = waits_of(settled, looked, me, &repair, &hand_off, settle);
+            prop_assert_eq!(got.into_iter().collect::<Vec<_>>(), want);
         }
     }
 
@@ -7985,12 +8015,12 @@ mod props_waits {
     /// node itself (no single peer to replace); one done waits for nothing.
     #[test]
     fn a_hand_off_waits_for_the_peer_that_did_not_answer() {
-        let peer = || Err(anyhow::anyhow!("refused").context(PeerFailed(5)));
-        assert_eq!(hand_off_waits(&peer(), 2), 1 << 5);
-        assert_eq!(format!("{:#}", peer().unwrap_err()), "node 5: refused");
-        assert_eq!(hand_off_waits(&Err(anyhow::anyhow!("no node")), 2), 1 << 2);
-        assert_eq!(hand_off_waits(&Ok(false), 2), 1 << 2);
-        assert_eq!(hand_off_waits(&Ok(true), 2), 0);
+        let peer = || Err(anyhow::anyhow!("refused").context(PeerFailed(35)));
+        assert_eq!(hand_off_waits(&peer(), 2), Some(35));
+        assert_eq!(format!("{:#}", peer().unwrap_err()), "node 35: refused");
+        assert_eq!(hand_off_waits(&Err(anyhow::anyhow!("no node")), 2), Some(2));
+        assert_eq!(hand_off_waits(&Ok(false), 2), Some(2));
+        assert_eq!(hand_off_waits(&Ok(true), 2), None);
     }
 }
 
@@ -8574,7 +8604,7 @@ mod model_settle_follow {
         assert_eq!(gave, 0);
         assert!(errors.iter().any(|e| e.contains("peer 1")), "{errors:?}");
         assert_eq!(*node.settle_waits.lock(), Some(1));
-        assert_eq!(node.waits(), mask(&[1]));
+        assert_eq!(node.waits(), Ids::from([1]));
         let mut metrics = String::new();
         <Node as crate::node::ext::Ext>::metrics(&node, &mut metrics);
         assert!(

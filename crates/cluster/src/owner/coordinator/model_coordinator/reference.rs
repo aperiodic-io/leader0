@@ -41,7 +41,7 @@ pub struct Owner<T: Tenancy = Edition> {
     need: usize,
     /// The lists the nodes that answered this request named (`ControlResp::Copy`'s `lists`,
     /// masks of node ids): the request is taken by a majority of each (`enough`).
-    heard: std::sync::Mutex<Vec<u32>>,
+    heard: std::sync::Mutex<Vec<Vec<u32>>>,
     /// An append's outcome is unknown: the owner takes no other until it takes over again.
     poisoned: bool,
     /// How much of its log the owner knows acknowledged, which it tells the nodes with every
@@ -166,7 +166,7 @@ impl<T: Tenancy> Owner<T> {
         let mut top = 0;
         for (node, a) in answers {
             if let Some(a) = &a {
-                heard.extend(&a.4);
+                heard.extend(a.4.iter().cloned());
                 top = top.max(a.5);
             }
             let answer = a.map(|(log, held, refused, ckpt, _, _)| (log, held, refused, ckpt));
@@ -183,11 +183,11 @@ impl<T: Tenancy> Owner<T> {
         let owner_held =
             (copies.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= top));
         let of = (promised.iter())
-            .filter_map(|&i| mc.ids.get(i))
-            .fold(0u32, |m, &id| m | 1u32.checked_shl(id).unwrap_or(0));
+            .filter_map(|&i| mc.ids.get(i).copied())
+            .collect::<Vec<_>>();
         let claimed = match owner_held {
             true => enough(&mc.ids, &promised, need, &heard),
-            false => promised.len() >= nodes && heard.iter().all(|&l| l & !of == 0),
+            false => promised.len() >= nodes && heard.iter().flatten().all(|id| of.contains(id)),
         };
         if !claimed {
             let want = if owner_held { need } else { nodes.max(need) };
@@ -258,7 +258,9 @@ impl<T: Tenancy> Owner<T> {
             let heard = o.heard.lock().expect("unpoisoned").clone();
             let claimed = match owner_held {
                 true => enough(&o.mc.ids, &promised, need, &heard),
-                false => promised.len() >= nodes && heard.iter().all(|&l| l & !of == 0),
+                false => {
+                    promised.len() >= nodes && heard.iter().flatten().all(|id| of.contains(id))
+                }
             };
             if !claimed {
                 let want = if owner_held { need } else { nodes.max(need) };
@@ -740,10 +742,10 @@ pub fn batches(f: &leader0_wire::proto::Frame) -> Result<Vec<Batch>> {
 
 /// Whether the nodes `took` (indices of `ids`, the client's node ids) are what an owner needs:
 /// `need` of them (a majority of the stream's nodes as one node said at the takeover), and a
-/// majority of each list of `lists` (masks of node ids) that the nodes that answered named
+/// majority of each list of `lists` (node ids) that the nodes that answered named
 /// (crates/models/src/owned.rs, OwnedCopies rule `joint`: as the copies change, a majority of
 /// the old number and one of the new may share no node, and two owners each acknowledge).
-fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
+fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[Vec<u32>]) -> bool {
     old_enough(ids, took, need, lists)
 }
 
@@ -754,7 +756,7 @@ fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[u32]) -> bool {
 fn not_promised(
     why: Vec<Refused>,
     ids: &[u32],
-    lists: &[u32],
+    lists: &[Vec<u32>],
     promised: usize,
     need: usize,
 ) -> anyhow::Error {
@@ -764,7 +766,7 @@ fn not_promised(
 /// `e`, told to take over again if a list of `lists` names a node not among `ids` (the
 /// cluster's nodes as the owner's mesh knew them at its takeover, `Mesh::of`): a node added
 /// since, which this owner never asks, so no request of it is ever taken.
-fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[u32]) -> anyhow::Error {
+fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[Vec<u32>]) -> anyhow::Error {
     old_with_unknown(e, ids, lists)
 }
 
@@ -785,7 +787,7 @@ pub async fn ask_all<T: Tenancy>(
             u64,
             Option<Refused>,
             Option<u64>,
-            Vec<u32>,
+            Vec<Vec<u32>>,
             u64,
         )>,
     )>,

@@ -1715,9 +1715,9 @@ Left as they are, each for a reason:
 
 - **Rendezvous hashing.** Against a ring of 64 or 256 virtual nodes it spreads streams more
   evenly at every size measured (max/mean 1.02 against 1.16 and 1.09 at 32 nodes) and moves
-  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at the
-  32-node cap. A ring's one advantage, that a node shares streams with few others, does not
-  appear below about 300 nodes.
+  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at 32
+  nodes, and grows with them. A ring's one advantage, that a node shares streams with few
+  others, does not appear below about 300 nodes.
 - **An operator's versioned list, spread by pull.** Every node asks every peer for its list
   each repair pass, so a list given to one node reaches all within a repair interval. No
   failure detector evicts a node by default: with acks on 2 of 3, a false positive would
@@ -1751,9 +1751,11 @@ Not built, in the order they are worth building:
 4. **Reader positions on the stream's nodes**. Today every commit ends up on every node.
 5. **Weights and per-prefix pins**: new placement schemes, which is what the list's scheme
    number is for.
-6. **More than 32 nodes**. An ack names its nodes by id (peer protocol 12); a node still keeps
-   its own sets of nodes as 32-bit masks, and refuses a list of more.
-   A plan for it, proposed: scaling the mesh past 32 nodes.
+6. **More than 128 nodes** (`MAX_NODES`). An ack and an owner's answer name nodes by id, so no
+   layout holds a cluster to a number; 128 is what a node takes and what the control plane keeps
+   room for (`control::list_bound`). Real nodes are run at 40 (`large_cluster.feature`); 128 is
+   checked for its configs, its list and that list's place in the state, not as a cluster that
+   runs. Every node still talks to every other, so past it run a second cluster. A stream's copies are in at most 64 failure domains (`MAX_DOMAINS`).
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
 
 ## Upgrading and rolling back
