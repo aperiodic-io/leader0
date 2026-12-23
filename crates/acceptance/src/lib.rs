@@ -2458,6 +2458,22 @@ pub async fn sdk_too_few_answered(w: &mut Mesh, stream: String, i: usize) {
     }
 }
 
+/// An SDK reader of a cluster whose one node up heard no peer since it started: it waits, and is
+/// not told it read everything (the list of nodes may have changed while that node was down).
+#[then(
+    regex = r#"^an SDK reader of stream "([\w/-]+)" that asks node (\d+) first is told no node says where the stream is$"#
+)]
+pub async fn sdk_no_node_says(w: &mut Mesh, stream: String, i: usize) {
+    let mut nodes: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
+    nodes.rotate_left(i);
+    let client = leader0_client::Client::connect(&nodes, &w.token).unwrap();
+    let mut c = client.consumer_at(&stream, Default::default());
+    match c.poll(1 << 20).await {
+        Err(e) => assert!(format!("{e:#}").contains("waits for a node"), "{e:#}"),
+        Ok(evs) => panic!("{} events read, or caught up", evs.len()),
+    }
+}
+
 /// A second leader0-node on node `i`'s data directory: node `i`'s config with ports of its own.
 /// It exits, not successfully and within `secs`, with `msg` in its log (and node `i` is not
 /// touched: the steps after say so).

@@ -29,10 +29,25 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And a writer appends 2 batches of 2000 bytes to stream "s" with 2 copies
     And the operator sets "repair_interval_ms" to 3600000 in node 0's config
     And node 0 is started
+    And node 0 says it has heard its peers since it started, within 10 seconds
     And node 1 is killed
     And node 2 is killed
     Then an SDK reader of stream "s" that asks node 0 first is told too few of the stream's nodes answered
     When node 1 is started
+    Then an SDK reader of stream "s" that asks node 0 first reads both of its events
+
+  # (ListChange rule look_names, crates/models/src/lists.rs, MC_lists_raised_unlooked)
+  @cluster
+  Scenario: A reader with only a node that heard no peer since it started waits, and reads the stream once it does
+    Given a 3-node cluster with 4 MiB segments
+    When a writer appends 2 batches of 2000 bytes to stream "s" with 2 copies
+    And node 1 is stopped
+    And node 2 is stopped
+    And node 0 is stopped
+    And node 0 is started
+    Then an SDK reader of stream "s" that asks node 0 first is told no node says where the stream is
+    When node 1 is started
+    And node 0 says it has heard its peers since it started, within 10 seconds
     Then an SDK reader of stream "s" that asks node 0 first reads both of its events
 
   # A put is acknowledged on 2 copies too, and a node that missed it answers the newest values
