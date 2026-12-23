@@ -6,6 +6,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
+  tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
+  name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes
+  or with an id past 31: a node of the release before refuses it. To roll back, first give the
+  cluster a list within the old limits and wait until every node has settled under it: until then a
+  node that still keeps a list with an id past 31 writes its record of the list in format 6, which
+  the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
+  list of more domains than that whose rules ask for more copies is refused.
 - A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
   that misses a batch in the middle: it reads its window back from the next node that has it all.
 
