@@ -454,3 +454,47 @@ pub fn cases() -> Vec<Case> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod model {
+    use super::*;
+
+    /// Why: each rule's config fails with the invariant it keeps, and those with it on hold
+    /// (crates/models' `pr` run checks the same; here a change to the model that turns a config
+    /// green or red fails a test too).
+    #[test]
+    fn each_config_gives_its_expected_outcome() {
+        for c in cases() {
+            assert_eq!((c.run)().violated, c.expect, "{}", c.name);
+        }
+        // (every step is there: a batch acknowledged as it is stored takes one, not two)
+        assert_eq!(run(true, false, false).distinct, 159);
+    }
+
+    /// Why: what `MC_gap_late_ack` holds rests on where a late ack finds its claim: a batch of
+    /// `P` claims its key as it is stored (`Dedup::confirm` needs the claim there) and confirms
+    /// nothing before its ack; ids the ack puts in (`Inserts`) are claimed by that batch and no
+    /// earlier. `Q`'s one batch is acknowledged as it is stored.
+    #[test]
+    fn a_late_ack_confirms_the_claim_its_batch_made() {
+        let who = 1 + 2; // (epoch 0, sequence 2)
+        for (late, claimed) in [(Late::Present, who), (Late::Inserts, 0)] {
+            let m = DedupGap {
+                release: true,
+                readable_only: false,
+                for_good: false,
+                dead: 0,
+                acked_only: true,
+                late,
+            };
+            let mut s = m.init()[0];
+            s.slots[0][2] = m.take(&mut s, 0, who, false);
+            assert_eq!((s.window, s.confirmed), ([claimed, 0], 0));
+            m.ack(&mut s, 2);
+            assert_eq!((s.window, s.confirmed), ([who, 0], 0b01));
+            assert_eq!(m.take(&mut s, 1, Q, true), 2);
+            assert_eq!((s.window, s.confirmed), ([who, Q], 0b11));
+            assert_eq!(m.take(&mut s, 0, Q, true), DROPPED);
+        }
+    }
+}
