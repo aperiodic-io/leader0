@@ -2,38 +2,47 @@
 //! log's prefix in both clusters (the Suspend model), copies what the source holds of it to each
 //! of the target's nodes, and lifts the target's suspension. Its writers and readers go on there.
 //!
-//! The source's log is one of four: some of it gone with retention, a gap in it that its writer
-//! has yet to fill (what is past it was acknowledged all the same), both, or all of it gone. A
-//! log of an older epoch was deleted in the source, and its writer sends a batch of it again.
+//! The source's log is one of five: some of it gone with retention, a gap in it that its writer
+//! has yet to fill (what is past it was acknowledged all the same), both, all of it gone, or some
+//! of what its nodes dropped still held by its object store. A log of an older epoch was deleted
+//! in the source, and its writer sends a batch of it again. A reader's position is copied too, by
+//! a run that may die with that request on its way.
 //!
 //! Actions: `Batches`, `Begins`, `Floors` (a request of the importer to one node, answered:
 //! `LocalNode::import`), `Open` (the target's suspension is lifted), `Repair` (a node takes a
 //! batch it lacks from the other), `Crash` (what the node had not on disk is gone), `Fill`,
-//! `Next` and `Again` (its writers: the gap's batch, the log's next, the deleted one's).
+//! `Next` and `Again` (its writers: the gap's batch, the log's next, the deleted one's), `Move`
+//! (its reader commits a position past the copied one) and `Late` (the dead run's position arrives).
 //!
 //! Invariants, of an open target whose nodes have repaired what they can:
 //! - `Whole`: every batch the source holds is on every node.
 //! - `Reads`: a reader from the start reads up to the log's end, or to a gap the source has too.
 //! - `Taken`: the gap's batch is taken from its writer.
 //! - `Deleted`: nothing of the deleted log is stored.
+//! - `Position`: the reader's position is where it committed it.
 //!
 //! Its rules, a switch each:
 //! - `past_gap`: the log is copied as repair does, and not as a reader reads it. Off: what is past
 //!   a gap stays behind.
 //! - `begins`: each node is told where the log begins. Off: a reader waits for what is gone.
+//! - `batches_first`: and is told so once it has the batches. Off: what the object store holds is
+//!   refused as gone.
 //! - `gap_stays`: it begins where the source's log is whole from, and not at the first batch the
 //!   source holds. Off: a gap is taken for gone, and its writer refused.
 //! - `every`: every node is told, as no repair says it. Off: the other's readers wait.
 //! - `on_disk`: a node answers once that is on disk. Off: a node that starts again forgot it.
 //! - `floors`: the source's deletes are copied. Off: a deleted log's batch comes back.
+//! - `token`: a request goes only into its own run's suspension. Off: a dead run's position arrives
+//!   once the target is open, and takes the reader back.
 //!
 //! Abstracted: accept times (a unit test's), an owner's copy (the OwnedSettle model's hand-off).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
 const NODES: usize = 2;
-/// The source's logs: gone below, and the batches held from there (a bit each) of 0, 1 and 2.
-const SOURCES: [(u8, u8); 4] = [(1, 0b110), (0, 0b101), (1, 0b100), (3, 0)];
+/// The source's logs: gone from its nodes below, and the batches held (a bit each) of 0, 1 and 2
+/// (one below that is its object store's).
+const SOURCES: [(u8, u8); 5] = [(1, 0b110), (0, 0b101), (1, 0b100), (3, 0), (2, 0b110)];
 /// The log's next batch once the target is open.
 const NEXT: u8 = 3;
 
@@ -62,31 +71,39 @@ struct State {
     /// Its writers' batches acknowledged in the target, and one refused.
     acked: u8,
     refused: bool,
+    /// A dead run's request on its way; the reader committed a position; and was taken back.
+    late: bool,
+    moved: bool,
+    back: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Import {
     past_gap: bool,
     begins: bool,
+    batches_first: bool,
     gap_stays: bool,
     every: bool,
     on_disk: bool,
     floors: bool,
+    token: bool,
 }
 
 const ON: Import = Import {
     past_gap: true,
     begins: true,
+    batches_first: true,
     gap_stays: true,
     every: true,
     on_disk: true,
     floors: true,
+    token: true,
 };
 
-/// How far a log gone below `gone` is whole: past what is held from there on.
+/// How far a log is whole: up to the first batch that is neither held nor gone.
 fn whole(gone: u8, held: u8) -> u8 {
-    (gone..=NEXT)
-        .find(|q| held & (1 << q) == 0)
+    (0..=NEXT)
+        .find(|&q| q >= gone && held & (1 << q) == 0)
         .unwrap_or(NEXT + 1)
 }
 
@@ -122,6 +139,9 @@ impl Model for Import {
                 crashes: 1,
                 acked: 0,
                 refused: false,
+                late: true,
+                moved: false,
+                back: false,
             })
             .collect()
     }
@@ -142,6 +162,7 @@ impl Model for Import {
                         true => held,
                         false => held & ((1 << whole(gone, held)) - 1),
                     };
+                    let read = read & !((1 << n.gone) - 1);
                     to(Node {
                         held: n.held | read,
                         batches: true,
@@ -149,7 +170,11 @@ impl Model for Import {
                     });
                 }
                 // Begins
-                if self.begins && !n.begins && (self.every || i == 0) {
+                if self.begins
+                    && !n.begins
+                    && (self.every || i == 0)
+                    && (n.batches || !self.batches_first)
+                {
                     let begin = match self.gap_stays {
                         true => gone,
                         false => (held.trailing_zeros() as u8).min(NEXT),
@@ -203,6 +228,18 @@ impl Model for Import {
                 }
             }
         }
+        // Move, Late
+        if s.open && !s.moved {
+            out.push(State { moved: true, ..*s });
+        }
+        if s.late {
+            let back = s.moved && !self.token;
+            out.push(State {
+                late: false,
+                back,
+                ..*s
+            });
+        }
         // Open
         if !s.open && s.node.iter().enumerate().all(|(i, n)| self.done(i, n)) {
             out.push(State { open: true, ..*s });
@@ -219,6 +256,9 @@ impl Model for Import {
         }
         if s.node.iter().any(|n| n.old) {
             return Err("Deleted");
+        }
+        if s.back {
+            return Err("Position");
         }
         let both = s.node[0].held | s.node[1].held;
         if held & !both != 0 {
@@ -259,6 +299,15 @@ pub fn cases() -> Vec<Case> {
                 begins: false,
                 ..ON
             })
+        }),
+        case("import/MC_import_begin_first", Some("Whole"), || {
+            run(Import {
+                batches_first: false,
+                ..ON
+            })
+        }),
+        case("import/MC_import_late", Some("Position"), || {
+            run(Import { token: false, ..ON })
         }),
         case("import/MC_import_gap_gone", Some("Taken"), || {
             run(Import {
