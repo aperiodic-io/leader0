@@ -32,7 +32,7 @@ async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
         "{said:?}"
     );
     let nodes = Control::Nodes { stream: "s".into() };
-    let ControlResp::Nodes { nodes, dedup } = node.control(nodes, Ident::Client).await.unwrap()
+    let ControlResp::Nodes { nodes, dedup, .. } = node.control(nodes, Ident::Client).await.unwrap()
     else {
         panic!("not a list of nodes");
     };

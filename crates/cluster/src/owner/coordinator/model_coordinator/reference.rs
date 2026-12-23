@@ -798,8 +798,9 @@ pub async fn ask_all<T: Tenancy>(
     };
     let mut nodes = None;
     for n in 0..mc.node_count() {
-        if let Ok(ControlResp::Nodes { nodes: v, .. }) = mc.control(n, ask_nodes.clone()).await {
-            nodes = Some(v.len());
+        let said = mc.control(n, ask_nodes.clone()).await;
+        nodes = said.ok().and_then(|r| r.nodes_now());
+        if nodes.is_some() {
             break;
         }
     }
