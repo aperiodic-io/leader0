@@ -85,10 +85,9 @@ impl ext::Ext for Fake {
     fn streams(
         self: Arc<Self>,
         _: (String, String, u32),
-        (mut names, more): (Vec<String>, bool),
     ) -> BoxFuture<'static, Result<(Vec<String>, bool)>> {
-        names.extend(self.elsewhere.iter().cloned());
-        Box::pin(async move { Ok((names, more)) })
+        let names = self.elsewhere.clone();
+        Box::pin(async move { Ok((names, false)) })
     }
     fn durable(&self, _: &Batch) {}
     fn retained(&self) {}

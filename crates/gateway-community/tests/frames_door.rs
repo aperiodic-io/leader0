@@ -383,6 +383,7 @@ mod props_gateway {
                         after: "".into(),
                         limit: 10,
                         local: false,
+                        have: None,
                     }),
                 )
                 .await,
@@ -410,6 +411,7 @@ mod props_gateway {
                         after: "".into(),
                         limit: 10,
                         local: true,
+                        have: None,
                     }),
                 )
                 .await,

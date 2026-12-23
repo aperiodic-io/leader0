@@ -10,7 +10,7 @@ use bytes::Bytes;
 use leader0_node::addon::Addon;
 use leader0_node::export::{
     Action, Add, Column, ExportConfig, ExportKind, Exporter, File, KeyConfig, Kind, Layout,
-    Message, Part, Remove, Row, Source, State, Table, Val, commit_path, encode, un_uri, uri,
+    Message, Part, Remove, Row, Source, State, Table, Val, encode, un_uri, uri,
 };
 use leader0_node::node::{LocalNode, StreamConfig};
 use leader0_node::obj::Bucket;
@@ -668,10 +668,7 @@ pub async fn commit_messages<A: Addon>(
             return Ok(());
         }
         let bytes = encode(&actions);
-        let at = commit_path(&side.mprefix, table.next);
-        let put = (x.put_object(&at, bytes.clone().into(), PutMode::Create)).await;
-        if !matches!(put, Err(object_store::Error::AlreadyExists { .. })) {
-            put?;
+        if x.land(&side.mprefix, table, &bytes).await? {
             let table = side.mtable.as_mut().context("no table")?;
             table.apply(&bytes)?;
             x.stats.commits.fetch_add(1, Relaxed);
@@ -827,10 +824,7 @@ pub async fn merge<A: Addon>(
         if picked.iter().any(|(p, _)| !table.files.contains_key(p)) {
             return Ok(());
         }
-        let at = commit_path(&prefix, table.next);
-        let put = (x.put_object(&at, bytes.clone().into(), PutMode::Create)).await;
-        if !matches!(put, Err(object_store::Error::AlreadyExists { .. })) {
-            put?;
+        if x.land(&prefix, table, &bytes).await? {
             table.apply(&bytes)?;
             x.stats.compactions.fetch_add(1, Relaxed);
             return x.checkpointed(&prefix, Some(table), now).await;
