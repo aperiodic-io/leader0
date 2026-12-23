@@ -1,5 +1,6 @@
 // Checked by `tsc` (`npm run typecheck`), never run: the declarations say what the tests use.
 import { Fenced, Forbidden, ForkRefused, Leader0, Leader0Error, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page, type Message, inbox, reply } from '../../gateway/index.js';
+import { Leader0SessionStore } from '../../gateway/claude-agent-sdk.js';
 import { StreamIdInUse, createResumableStreamContext, type ResumableStreamContext } from '../../gateway/resumable-stream.js';
 
 export async function session(url: string, key: string): Promise<string[]> {
@@ -89,4 +90,12 @@ export async function forks(url: string, key: string): Promise<number> {
     if (e instanceof ForkRefused && e.code === 'beyond_end') return e.len ?? 0;
     throw e;
   }
+}
+
+export async function claude(leader0: Leader0): Promise<number> {
+  const store = new Leader0SessionStore(leader0, { prefix: 'claude' });
+  const key = { projectKey: 'p', sessionId: 's' };
+  await store.append(key, [{ type: 'user', uuid: 'u', anything: 1 }]);
+  await store.delete({ ...key, subpath: (await store.listSubkeys(key))[0] });
+  return (await store.load(key))?.length ?? (await store.listSessions('p'))[0].mtime;
 }

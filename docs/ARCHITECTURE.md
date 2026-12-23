@@ -429,9 +429,9 @@ Not built: copies in segments of their own and a drop of the emptiest segment, w
 remove the rewriting and so the trade (an earlier change). Modelled first (`CopyBound` (`crates/models/src/store.rs`),
 `MC_copybound_emptiest`): at a stream retaining 7 of a cap of 8 it copies no more than the
 node takes in and cuts nothing, where the oldest-first drop copies more. It drops segments
-from the middle of the log, which the storage log, a writer log's floor and repair do not
-allow yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and says what each needs
-(spec/README.md).
+from the middle of the log, which the storage log allows (`Log::begin_drop_segments`) and the
+store and the node do not use yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and
+says what each needs (spec/README.md).
 
 1. Each stream's own retention runs first: it forgets the stream's oldest batches, oldest first
    by (append time, sequence, LSN), logically (`Store::trim_stream`).
@@ -458,12 +458,13 @@ and filtered under it (`Store::retained`, `Store::vacate`); the batches leave RA
 time (`Store::absorb`). Measured after it: the longest wait for the lock in a pass is 20 to
 40 ms (`private:results/copy-forward.md`).
 
-What an operator can size. A log's run in one segment is still filtered in one hold (no I/O),
-and a roll still writes the sealed segment's index on the WAL thread, with the log held: about
-0.3 s for 373k records (1.2 s before an earlier change), during which no append is acknowledged. Both grow
-with the records a segment holds, so a smaller `segment_size` bounds them (the copies of a
-pass do not: they are written in 4 MiB groups whatever the segment). `leader0_append_seconds`
-shows an append's wait, `leader0_retention_seconds` the pass, and
+What an operator can size. A log's run in one segment is still filtered in one hold (no I/O).
+A roll hands the sealed segment's index to a thread of its own (`leader0-seal`), and appends go
+on while it is written, at the preallocator's pace; until it is published the segment is read
+from RAM. A roll that comes before the last one's index is written waits for it. The filter's
+hold and the index's writing both grow with the records a segment holds, so a smaller `segment_size`
+bounds them (the copies of a pass do not: they are written in 4 MiB groups whatever the segment).
+`leader0_append_seconds` shows an append's wait, `leader0_retention_seconds` the pass, and
 `leader0_retention_copied_bytes_total` what it copied.
 
 Streams without a retention of their own keep what the node cap leaves, as before. A compacted
@@ -1445,9 +1446,11 @@ the nodes the list adds, and off the nodes it leaves out.
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
-  version and a hash of all of it (of a config's list, all but the addresses), and a peer that goes by that one says so in place of sending it
-  (`NodeOf::ask_list`; ListPull, crates/models/src/list_pull.rs). Of two lists given one version,
-  every node ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, `Db::placement`;
+  version and a hash of all of it (of a config's list, all but the addresses), and a peer that
+  goes by that one says so in place of sending it (`NodeOf::ask_list`; ListPull,
+  crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
+  earlier list the node has not settled from names an id past 31;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
@@ -1737,9 +1740,9 @@ Left as they are, each for a reason:
 
 - **Rendezvous hashing.** Against a ring of 64 or 256 virtual nodes it spreads streams more
   evenly at every size measured (max/mean 1.02 against 1.16 and 1.09 at 32 nodes) and moves
-  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at the
-  32-node cap. A ring's one advantage, that a node shares streams with few others, does not
-  appear below about 300 nodes.
+  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at 32
+  nodes, and grows with them. A ring's one advantage, that a node shares streams with few
+  others, does not appear below about 300 nodes.
 - **An operator's versioned list, spread by pull.** Every node asks every peer for its list
   each repair pass, so a list given to one node reaches all within a repair interval. No
   failure detector evicts a node by default: with acks on 2 of 3, a false positive would
@@ -1773,10 +1776,13 @@ Not built, in the order they are worth building:
 4. **Reader positions on the stream's nodes**. Today every commit ends up on every node.
 5. **Weights and per-prefix pins**: new placement schemes, which is what the list's scheme
    number is for.
-6. **More than 32 nodes**. An ack names its nodes by id (peer protocol 12); a node still keeps
-   its own sets of nodes as 32-bit masks, and refuses a list of more. What makes a node's work not
-   grow with the cluster, and what the cap still needs:
-   [proposals/scale-out.md](proposals/scale-out.md).
+6. **More than 128 nodes** (`MAX_NODES`). An ack and an owner's answer name nodes by id, so no
+   layout holds a cluster to a number; 128 is what a node takes and what the control plane keeps
+   room for (`control::list_bound`). Real nodes are run at 40 (`large_cluster.feature`); 128 is
+   checked for its configs, its list and that list's place in the state, not as a cluster that
+   runs. Every node still talks to every other, so past it run a second cluster; what makes a
+   node's work not grow with the cluster: [proposals/scale-out.md](proposals/scale-out.md). A
+   stream's copies are in at most 64 failure domains (`MAX_DOMAINS`).
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
 
 ## Upgrading and rolling back

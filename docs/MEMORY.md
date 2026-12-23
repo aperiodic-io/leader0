@@ -27,7 +27,7 @@ How to read the last column:
 | Batches in RAM (`Log::batches`, `Inner::order`, `StreamLog::order`): ~340 B each | batches of the active segment and of sealed ones not yet absorbed | `segment_size` / the smallest record (64 B header + key + batch): ~3 GB per 1 GiB segment of minimal batches | **evicted** at the next pass after the segment seals (`Store::absorb`) |
 | Waiters of pending batches (`Inner::pending`) | concurrent duplicates of batches in flight | the appends in flight | dropped when the batch is durable |
 | `dead`, `superseded`, `copied` LSN sets | replacements, duplicates logged twice, batches copied forward | until their segments are dropped | pruned by `trim` |
-| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's 1,149 segments | (the log fences past that) |
+| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's 1,336 segments | (the log fences past that) |
 | A replay's kept runs (`Inner::ran`, during `Store::replay` only): a log's batches in one absorbed segment, ~40 B each | batches of the log that are not clear of what the replay met (a copy of a pass that died before its drop, a batch logged twice), each keeping its log's runs in the segments it overlaps | nothing but the log: at most the runs of the segments those batches' originals are in (a pass's: about the segments it was dropping) | **weak**, freed when the replay ends; `absorb` evicts a run whose segment it adds to |
 | The checkpoint in flight (`begin_checkpoint`): every changed stream's summary, encoded, at once | streams changed since the last pass | nothing (~100 B a stream, transient) | **weak** |
 | The event-time read (`Store::read`, `Control::Read`) | before: every event of the stream, decoded, sorted, then cut to `limit`. Now: `limit` events (10,000) and `READ_BYTES` (4 MiB) of them | `READ_BYTES`, `limit` | a shorter page (finding 1) |
@@ -437,7 +437,7 @@ says, until the active segment fills. The options:
    the next pass. The data moves to disk and nothing is refused. It needs two things from the
    storage layer that it does not have: a roll on request, and a sealed segment's file cut to
    what it holds (segments are preallocated at `segment_size`, so early seals would otherwise
-   cost disk, and the manifest holds 1,149 segments).
+   cost disk, and the manifest holds 1,336 segments).
 
 **Built: 3, with 2 as its backstop** (service plan, stage 10).
 
@@ -451,7 +451,7 @@ says, until the active segment fills. The options:
 - An early seal takes a spare segment, as every roll does, and waits for one (the next relief
   tries again): with none ready the roll would zero-fill a whole segment on the WAL thread,
   with every append behind it. Each early seal costs the preallocator one spare's zero-fill.
-- The storage log's manifest holds 1,149 segments (57 bytes each of 64 KiB), and a roll past
+- The storage log's manifest holds 1,336 segments (49 bytes each of 64 KiB; 1,335 with write caching), and a roll past
   them fails. With 1,000 in the log, full or cut, the node seals none early; while it is then
   over the budget (`leader0_streams_crowded` is 1), an append to a stream that is not in RAM
   is answered `Unknown` with no copy, which a client retries, and appends to the streams in

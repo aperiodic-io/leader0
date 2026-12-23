@@ -6,6 +6,14 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
+  tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
+  name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes
+  or with an id past 31: a node of the release before refuses it. To roll back, first give the
+  cluster a list within the old limits and wait until every node has settled under it: until then a
+  node that still keeps a list with an id past 31 writes its record of the list in format 6, which
+  the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
+  list of more domains than that whose rules ask for more copies is refused.
 - A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
   that misses a batch in the middle: it reads its window back from the next node that has it all.
 
@@ -42,6 +50,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
+
+- A Durable Streams fork (`Stream-Forked-From`) at its source's end holds every message the source
+  was acknowledged, whichever gateway stored it. Before, a gateway that held the source from
+  earlier forked it without what was stored through another since. A fork asked just after an
+  append is taken; before, it could be refused with "Stream-Fork-Offset is past the stream's end"
+  (400), as the node had not heard yet that the append was acknowledged. A node still behind is
+  503: ask again.
 
 - The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
   task it carries is stored, not until it is parsed, and its write takes no more beside it.
@@ -109,9 +124,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   refuses a config with a `router` section. A stream's digest is of version 1, which its separators
   name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
 
-- The Python SDK holds a session store for the Claude Agent SDK
-  (`leader0_client.claude_agent_sdk.Leader0SessionStore`, docs/CLAUDE-AGENT-SDK.md): a session begun
-  on one machine is resumed on another, from streams of the gateway.
+- The Python and TypeScript SDKs hold a session store for the Claude Agent SDK
+  (`Leader0SessionStore` of `leader0_client.claude_agent_sdk` and of
+  `@aperiodic-io/leader0-client/claude-agent-sdk`, docs/CLAUDE-AGENT-SDK.md): a session begun on one
+  machine is resumed on another, by either, from streams of the gateway.
 - The gateway's Durable Streams door answers a program that keeps its state in a stream
   (docs/DURABLE-STREAMS.md): `Stream-Expected-Offset` on an append stores it only if the stream still
   ends there (409 with `Stream-Next-Offset` if not), `?message=` and `?last=` read by message number,
