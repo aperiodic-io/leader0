@@ -634,10 +634,6 @@ impl Door {
                 let _ = rec.send(Rec::Bytes(piece, std::mem::take(&mut held))).await;
             }
         }
-        // (an answer broken off gets no end: its connection is cut, as one left behind's)
-        if let Some(to) = client.filter(|_| ended) {
-            let _ = timeout(self.body_timeout, to.send(Bytes::new())).await;
-        }
         let done = ended && (!sse || framed.done);
         let rest = framed.rest();
         if !rest.is_empty() {
@@ -649,7 +645,14 @@ impl Door {
             ))
             .await;
         drop(rec);
-        let _ = recorder.await;
+        // (the client's answer ends once the recording has: an export after the call holds
+        // its end. But a client is not held by nodes that do not answer: past `body_timeout`
+        // the recording goes on by itself. An answer broken off gets no end: its connection
+        // is cut, as one left behind's)
+        let _ = timeout(self.body_timeout, recorder).await;
+        if let Some(to) = client.filter(|_| ended) {
+            let _ = timeout(self.body_timeout, to.send(Bytes::new())).await;
+        }
     }
 
     /// Appends what `tee` sends, in order: the answer's bytes that came while the last append
@@ -2322,6 +2325,31 @@ mod model {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 
+    /// Why: an agent is not held for its recording: with the nodes gone, its answer's end
+    /// waits for the appends `body_timeout_ms` at most, not for each one's own deadline.
+    #[tokio::test]
+    async fn an_answer_s_end_waits_for_its_recording_no_longer_than_the_body_timeout() {
+        let (answer, chunks) = anthropic();
+        let p = provider(SSE, chunks, 1).await;
+        let (node_at, _node, _dir) = node().await;
+        let (via, relay) = leader0_gateway::testkit::relay(node_at).await;
+        let more = serde_json::json!({ "body_timeout_ms": 500, "append_deadline_ms": 60_000 });
+        let at = door_to(via, p.at, more).await;
+        let rec = "leader0-key: acme\r\nleader0-session: acme/gone\r\n";
+        let mut s = send(at, "/v1/proxy/anthropic/v1/messages", rec, b"{}").await;
+        let mut got = vec![0; 1];
+        s.read_exact(&mut got).await.unwrap();
+        relay.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p.gate.add_permits(100);
+        tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut got))
+            .await
+            .expect("the answer's end is held by the recording")
+            .unwrap();
+        let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(got[end..] == answer);
+    }
+
     /// Why: the recording keeps up with the answer, and says only what the answer said. An
     /// event too long to hold is recorded while it is still coming; what comes while an
     /// append is on its way is coalesced into few appends, not one an event; and an event
@@ -2512,6 +2540,38 @@ mod model {
         }
         assert_eq!(p.calls.lock().len(), 3);
         assert_eq!(p.calls.lock()[2].1, b"9");
+    }
+
+    /// Why: an agent, or whoever exports its session, takes an answer that has ended for a
+    /// call that is over: the session holds the call's end by then, whole or broken off,
+    /// however slow its appends are (an export right after a call missed its `end`).
+    #[tokio::test]
+    async fn a_call_s_end_is_recorded_before_its_answer_ends() {
+        let (answer, chunks) = small();
+        let p = provider(SSE, chunks.clone(), usize::MAX >> 4).await;
+        let broken = [chunks, vec![CLOSE.to_vec()]].concat();
+        let broken = provider(SSE, broken, usize::MAX >> 4).await;
+        let (node_at, _node, _dir) = node().await;
+        let via = slow_relay(node_at, Duration::from_millis(100)).await;
+        // (read through a door of its own, straight to the node)
+        let direct = door_to(node_at, p.at, serde_json::json!({})).await;
+        for (provider, session, done) in [(p.at, "whole", true), (broken.at, "broken", false)] {
+            let at = door_to(via, provider, serde_json::json!({})).await;
+            let rec = format!("leader0-key: acme\r\nleader0-session: acme/{session}\r\n");
+            let got = call(at, "/v1/proxy/anthropic/v1/messages", &rec, b"{}")
+                .await
+                .2;
+            if done {
+                assert!(got == answer);
+            }
+            let events = recording(direct, &format!("acme/{session}"), 0).await;
+            let end = events.last().expect("a recording");
+            assert_eq!(
+                (end["type"].as_str(), end["done"].as_bool()),
+                (Some("end"), Some(done)),
+                "{session}"
+            );
+        }
     }
 
     /// A relay to `node` that holds each chunk `delay` before passing it on, either way.

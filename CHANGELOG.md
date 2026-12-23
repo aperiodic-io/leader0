@@ -14,6 +14,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   node that still keeps a list with an id past 31 writes its record of the list in format 6, which
   the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
   list of more domains than that whose rules ask for more copies is refused.
+- The model proxy ends a client's answer only once the call's recording holds its `end`: a
+  session exported right after a call could miss it (docs/PROXY.md). The answer's bytes come as
+  they did; its last chunk now waits for the appends still on their way.
 
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
   32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
