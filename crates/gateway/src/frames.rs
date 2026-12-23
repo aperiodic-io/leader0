@@ -1150,6 +1150,7 @@ mod props {
                 gone: 0,
                 acked: 0,
                 ckpt: None,
+                handed: false,
             },
             // (a delete fenced at an owner's epoch: the owner's, past this door's count)
             Control::DeleteOwned {

@@ -155,12 +155,15 @@ pub(crate) struct Accepted {
 /// An owner of `epoch` offering its log (model `Adopt`): malformed, delete and fence checks;
 /// `None` when the copy already holds the log; else the truncated copy with its carried marks
 /// and checkpoint (rules `delete_refuses`, `fence`, `truncate_losers`, `reads_committed`,
-/// `ckpt_held`, `gone_durable`).
+/// `ckpt_held`, `gone_durable`). `handed`: no owner's write but a copy handed off or pulled as
+/// a node settles; one of the copy's own log (for how far it is held) or a newer one is taken
+/// under a newer fence, which stays (OwnedSettle rules `under_fence`, `newest_wins`).
 pub(crate) fn accept(
     copy: &Replica,
     epoch: u64,
     log: &[(u64, u64)],
     floor: u64,
+    handed: bool,
 ) -> Result<Option<Accepted>, Refused> {
     if !is_log(log) || log.last().is_none_or(|r| r.0 != epoch) {
         return Err(Refused::Malformed);
@@ -168,7 +171,8 @@ pub(crate) fn accept(
     if names_deleted(log, floor) {
         return Err(Refused::Deleted(floor));
     }
-    if epoch < copy.fence {
+    let newest = epoch > rank(&copy.log) || copy.log == log;
+    if epoch < copy.fence && !(handed && newest) {
         return Err(Refused::Fenced(copy.fence));
     }
     if copy.log == log {
@@ -183,7 +187,7 @@ pub(crate) fn accept(
         acked,
         ckpt,
         gone,
-        fence: epoch,
+        fence: epoch.max(copy.fence),
     }))
 }
 
@@ -197,6 +201,17 @@ pub(crate) fn go(copy: &Replica, gone: u64) -> Result<(bool, u64), Refused> {
     }
     let grew = gone > copy.gone;
     Ok((grew, copy.gone.max(gone)))
+}
+
+/// How far a request's `gone` says retention took the log, for the checkpoints: an owner's word
+/// all of it; a copy handed off or pulled says only how far it is held, which takes no checkpoint
+/// from a node that has the batch (OwnedSettle rule `keeps_ckpt`: crates/models/src/owned_settle.rs,
+/// `MC_owned_settle_ckpt_dropped`).
+pub(crate) fn gone_of(handed: bool, gone: u64) -> u64 {
+    match handed {
+        true => 0,
+        false => gone,
+    }
 }
 
 /// Whether a checkpoint `k` is held past the gone point (model rule `ckpt_held`).
@@ -354,6 +369,33 @@ pub(crate) fn told_gone(no_batch: bool, gone: u64) -> u64 {
         true => gone,
         false => 0,
     }
+}
+
+/// A copy a peer answered a look with, as a node settles (`ControlResp::Copy`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Looked {
+    pub log: Vec<(u64, u64)>,
+    pub held: u64,
+    pub acked: u64,
+    pub ckpt: Option<u64>,
+}
+
+/// The copy a settling node takes of those its peers answered, in a hand-off's words (`handoff`),
+/// `held` its gone point: the best as an owner ranks it, by the last of its runs and then by how
+/// far it is held; with the mark and the checkpoint any of them was told, where that copy's log
+/// agrees with it below (`carry`: the best may be of a node that was down as they were told,
+/// OwnedSettle rule `keeps_ckpt`). None: none took a log.
+pub fn pulled(copies: &[Looked]) -> Option<Looked> {
+    let logs = copies.iter().filter(|c| !c.log.is_empty());
+    let best = logs.max_by_key(|c| (rank(&c.log), c.held))?;
+    let mut to = best.clone();
+    let of = |c: &Looked, mark| carry(&c.log, mark, &best.log, 0);
+    let past = copies.iter().map(|c| of(c, c.ckpt.map_or(0, |k| k + 1)));
+    let ckpt = past.max().unwrap_or(0);
+    let acked = copies.iter().map(|c| of(c, c.acked)).max();
+    (to.acked, to.ckpt) = (acked.unwrap_or(0).max(ckpt), ckpt.checked_sub(1));
+    to.held = handoff(&to.log, to.held, to.acked)?.gone;
+    Some(to)
 }
 
 /// The winning copy from promises: newest owner epoch among runs held, then furthest held

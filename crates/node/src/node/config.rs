@@ -891,6 +891,15 @@ pub struct StreamConfig {
     pub owned: bool,
 }
 
+impl StreamConfig {
+    /// Whether no owner may write a stream of the class: one whose retention cuts by its own path
+    /// keeps neither an owner's numbering nor its checkpoint (`Store::keep` is `trim_stream`'s and
+    /// `cut`'s alone).
+    pub fn no_owner(&self) -> bool {
+        self.tier || self.extents || self.compacted
+    }
+}
+
 /// Whether `rules` place `stream` in an owned class (`Rules::owned`).
 pub fn owned_by(rules: &Rules, stream: &str) -> bool {
     class_of(&rules.owned, stream).is_some_and(|(_, &o)| o)

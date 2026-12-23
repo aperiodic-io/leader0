@@ -6170,7 +6170,9 @@ mod props_move {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let (_, errors) = nodes[off[0]].as_ref().unwrap().repair_pass().await;
+            let n = nodes[off[0]].as_ref().unwrap();
+            n.repair_pass().await;
+            let (_, errors) = n.hand_off().await;
             if errors
                 .iter()
                 .any(|e| e.contains("1 of \"own/0\"'s 3 earlier nodes answered"))
@@ -6192,14 +6194,14 @@ mod props_move {
             // (a peer a failed dial marked down is dialled again after a moment)
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
-                let (_, errors) = n.repair_pass().await;
+                let (_, mut errors) = n.repair_pass().await;
+                errors.extend(n.hand_off().await.1);
                 if errors.is_empty() {
                     break;
                 }
                 assert!(std::time::Instant::now() < deadline, "node {i}: {errors:?}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            n.hand_off().await;
         }
         nodes[on[0]].take().unwrap().shutdown().await;
         let o = sdk.own(stream).await.unwrap();

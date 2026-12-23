@@ -18,6 +18,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use leader0_node::addon::Addon;
 pub use leader0_node::node::*;
+use leader0_node::owned::decide::{Looked, pulled};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -62,9 +63,10 @@ struct PlacementFile {
     rules: Rules,
     handed_off: bool,
     /// The lists the node went by since it last settled (handed off and followed every peer),
-    /// before this one: a node new to an owned stream by one of them takes its earlier nodes'
-    /// copies before it promises (`Node::pull_copies`; crates/models/src/owned.rs, OwnedLists
-    /// rules `gained_refuses`, `settle_pulls`).
+    /// before this one: a node of an owned stream one of them placed elsewhere takes its earlier
+    /// nodes' copies before it settles (`Node::pull_copies`), and one new to the stream promises
+    /// nothing till then (crates/models/src/owned.rs, OwnedLists rules `gained_refuses`,
+    /// `settle_pulls`).
     since: Vec<Listed>,
     /// Format 5 (`Forgot`).
     #[serde(default, skip_serializing_if = "Forgot::is_empty")]
@@ -158,6 +160,30 @@ fn ids(mask: u32) -> Vec<u32> {
 
 /// A peer's last list: its `list_key`, and its rules (`Node::peers_newest`).
 type LastList = ((u64, u64), Arc<Rules>);
+
+/// The lists of an owned stream's nodes that a settling node must hear enough of, each as a mask,
+/// and whether it counts itself for one: those it went by since it last settled (`own`, with their
+/// versions), and, of a node new to the stream (`Node::gained`), those the nodes with an owner's
+/// log name (`named`, `Node::owner_lists`): it went by none of the lists the stream was placed by
+/// before, though a hand-off may have given it a log. Its config's list (version 0) need never have
+/// placed the stream: with no log of its own (`took`) it does not count itself for it, and goes by
+/// it only if none is named (OwnedSettle rule `old_counts`, `MC_owned_settle_config_counts`).
+fn to_meet(own: &[(u64, u32)], took: bool, named: &[u32]) -> Vec<(u32, bool)> {
+    let own = (own.iter())
+        .filter(|l| l.0 > 0 || took || named.is_empty())
+        .map(|l| (l.1, l.0 > 0 || took));
+    own.chain(named.iter().map(|&on| (on, true))).collect()
+}
+
+/// The first of `lists` (`to_meet`) of which `answered`, with node `me` where it counts, are fewer
+/// than half: how many are, of how many. Half meets every majority (OwnedSettle rule `pull_meets`).
+fn unmet(lists: &[(u32, bool)], answered: u32, me: u32) -> Option<(u32, u32)> {
+    let heard = |&(on, counts): &(u32, bool)| {
+        let me = if counts { me } else { 0 };
+        (((answered | me) & on).count_ones(), on.count_ones())
+    };
+    lists.iter().map(heard).find(|(n, of)| n * 2 < *of)
+}
 
 fn mask(ids: &[u32]) -> u32 {
     ids.iter()
@@ -2026,22 +2052,42 @@ impl<T: Tenancy> NodeOf<T> {
         self.holds(stream) && self.since.lock().iter().any(new)
     }
 
-    /// Before the node settles under its list (`repair_pass`, every peer followed): of each
-    /// owned stream it holds some of and is new to, the copies of a majority of the stream's
-    /// nodes by each list it went by since it last settled, the best taken as a hand-off's
-    /// (`LocalNode::handed_copy`'s word: the log, how far it is held as gone, the mark). Else
-    /// it says 0 of the batches repair brought it, and a takeover from it numbers over what
-    /// they acknowledged (crates/models/src/owned.rs, OwnedLists `Settle`, rule
-    /// `settle_pulls`). An error: a list of which fewer than a majority answered.
-    async fn pull_copies(&self) -> Result<()> {
+    /// The node holds `stream`, and a list it went by since it last settled placed it on other
+    /// nodes: the owner's log may be on nodes a majority of the new ones misses, whether this
+    /// node is new to it (`gained`) or stays (OwnedSettle rule `pull_every`:
+    /// crates/models/src/owned_settle.rs, `MC_owned_settle_gained_only`).
+    fn moved(&self, stream: &str) -> bool {
+        let on = |mut ids: Vec<u32>| {
+            ids.sort_unstable();
+            ids
+        };
+        let now = on(self.nodes_of(stream));
+        let other = |l: &Listed| l.version == 0 || on(placed_by(stream, &l.nodes, &l.rules)) != now;
+        self.holds(stream) && self.since.lock().iter().any(other)
+    }
+
+    /// As the node settles under its list (`hand_off`: every peer goes by it and was followed):
+    /// of each owned stream it holds some of and whose nodes changed (`moved`), the best copy of
+    /// enough of the stream's nodes by each list it went by since it last settled to meet every
+    /// majority of them, to be taken (`take_copies`) as a hand-off's (`LocalNode::handed_copy`'s
+    /// word: the log, how far it is held as gone, the mark, the checkpoint). Else it says 0 of the
+    /// batches repair brought it, or counts them by an older owner's log, and a takeover from it numbers over what they acknowledged
+    /// (crates/models/src/owned.rs, OwnedLists `Settle`, rule `settle_pulls`; owned_config.rs,
+    /// `MC_owned_config_copies_unpulled`). `sources`: the peers heard to go by the list or a
+    /// newer one, those it leaves out included; another may take an old owner's write after it
+    /// answered (OwnedSettle rules `fresh_pull`, `sources_go_by`). An error: a list of which
+    /// fewer than half answered (`pull_meets`), or a source that did not (it just did: the next
+    /// pass asks again).
+    async fn pull_copies(&self, sources: &[Arc<Peer>]) -> Result<Vec<Control>> {
         let since = self.since.lock().clone();
-        // (no list since it settled, its config's included: no stream is new to it, `gained`,
+        // (no list since it settled, its config's included: no stream's nodes changed, `moved`,
         // and the walk of every frontier, ~1.3 s under the store's lock at 1M streams, is
         // skipped; OwnedLists rule `walk`)
         // Limitation: after a list change the walk still holds the store's lock for all of it; a
         // walk of the owned streams alone if a move at 1M streams shows in appends' p99
+        let mut best = vec![];
         if since.is_empty() {
-            return Ok(());
+            return Ok(best);
         }
         let mut streams: Vec<String> = (self.local.store.frontiers(None).into_iter())
             .filter(|f| f.log.writer == OWNER)
@@ -2049,58 +2095,114 @@ impl<T: Tenancy> NodeOf<T> {
             .collect();
         streams.sort();
         streams.dedup();
-        for stream in streams.iter().filter(|s| self.gained(s)) {
+        // Limitation: one stream at a time; several at once if a list that moves many owned
+        // streams is slow to settle
+        // (one of a class no owner may write is claimed by none, and takes no copy)
+        let moved = |s: &&String| self.moved(s) && !self.local.no_owner(s);
+        let me = mask(&[self.local.cfg.id]);
+        // (its config's list may place a stream where it never was: then every source is asked)
+        let config = since.iter().any(|l| l.version == 0);
+        for stream in streams.iter().filter(moved) {
             let look = Control::Owned {
                 stream: stream.clone(),
             };
-            let mut copies = vec![];
-            for l in &since {
-                let of = placed_by(stream, &l.nodes, &l.rules);
-                // (that list's nodes, those the list now leaves out included)
-                let peers = peers_of(&self.local.cfg, &l.nodes, &self.members().peers)?;
-                // (this node, if one of them: its copy is its own, and one better than the
-                // copy it takes refuses that as fenced; counted, not asked)
-                let mut answered = usize::from(of.contains(&self.local.cfg.id));
-                for p in peers.iter().filter(|p| of.contains(&p.cfg.id)) {
-                    let answer = self.peer_control(p, &look).await;
-                    let answer = answer.and_then(|f| Ok(serde_json::from_slice(&f.body)?));
-                    if let Ok(ControlResp::Copy {
-                        log, held, acked, ..
-                    }) = answer
-                    {
-                        answered += 1;
-                        copies.push((log, held, acked));
-                    }
+            // (this node's copy is its own: counted, not asked)
+            let mine = self.local.owned_control(look.clone()).await?;
+            let took = matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
+            let own: Vec<(u64, u32)> = (since.iter())
+                .map(|l| (l.version, mask(&placed_by(stream, &l.nodes, &l.rules))))
+                .collect();
+            let of = (own.iter()).fold(mask(&self.nodes_of(stream)), |all, l| all | l.1);
+            let new = self.gained(stream);
+            let mut answered = 0;
+            let (mut named, mut copies) = (vec![], vec![]);
+            for p in sources {
+                let id = mask(&[p.cfg.id]);
+                if !config && of & id == 0 {
+                    continue;
                 }
-                let why = format!(
-                    "{answered} of {stream:?}'s {} earlier nodes answered",
-                    of.len()
-                );
-                anyhow::ensure!(answered * 2 > of.len(), why);
+                let answer = self.peer_control(p, &look).await;
+                let answer = answer.and_then(|f| Ok(serde_json::from_slice(&f.body)?));
+                match answer {
+                    Ok(ControlResp::Copy {
+                        log,
+                        held,
+                        acked,
+                        ckpt,
+                        lists,
+                        ..
+                    }) => {
+                        // (one that stays goes by its own lists: a peer back from a list of lost
+                        // nodes does not have it wait for them. Limitation: a list it skipped is
+                        // not among them, spec/OWNED-CONFIG.md, Known gaps)
+                        if new && !log.is_empty() {
+                            named.extend(lists);
+                        }
+                        copies.push(Looked {
+                            log,
+                            held,
+                            acked,
+                            ckpt,
+                        });
+                    }
+                    r => anyhow::bail!("peer {}'s copy of {stream:?}: {r:?}", p.cfg.id),
+                }
+                answered |= id;
             }
-            // (the best as an owner ranks it, of those that took a log: by the last of its
-            // runs, then by held)
-            copies.retain(|c| !c.0.is_empty());
-            let rank = |c: &(Vec<(u64, u64)>, u64, u64)| (c.0.last().map_or(0, |r| r.0), c.1);
-            if let Some((log, held, acked)) = copies.into_iter().max_by_key(rank) {
-                let (epoch, start) = *log.last().expect("a log");
-                let own = Control::Own {
+            if let Some((n, of)) = unmet(&to_meet(&own, took, &named), answered, me) {
+                anyhow::bail!("{n} of {stream:?}'s {of} earlier nodes answered");
+            }
+            if let Some(c) = pulled(&copies) {
+                best.push(Control::Own {
                     stream: stream.clone(),
-                    epoch,
-                    log,
+                    epoch: c.log.last().map_or(0, |r| r.0),
+                    log: c.log,
                     batch: None,
-                    gone: held.min(start.max(acked)),
-                    acked,
-                    ckpt: None,
-                };
-                let answer = self.local.owned_control(own).await?;
-                let keeps = |r: &Refused| matches!(r, Refused::Fenced(_) | Refused::Deleted(_));
-                let took = matches!(&answer, ControlResp::Copy { refused, .. } if refused.as_ref().is_none_or(keeps));
-                let why = format!("{stream:?}'s copy refused: {answer:?}");
-                anyhow::ensure!(took, why);
+                    gone: c.held,
+                    acked: c.acked,
+                    ckpt: c.ckpt,
+                    handed: true,
+                });
             }
         }
+        Ok(best)
+    }
+
+    /// Takes the copies `pull_copies` found, once the batches their nodes held as they answered
+    /// are followed: what this node still lacks of them retention took (OwnedSettle rule
+    /// `look_first`, `MC_owned_settle_follow_first`). None once the node goes by another list than
+    /// `under`, of the same version or not, which may have it follow no more of a stream: it settles under that one (rule
+    /// `same_list`, `MC_owned_settle_newer_list`).
+    async fn take_copies(&self, under: &Arc<Members>, copies: Vec<Control>) -> Result<()> {
+        for own in copies {
+            let _g = self.adopting.lock().await;
+            if !Arc::ptr_eq(&self.members(), under) {
+                return Ok(());
+            }
+            // (refused as fenced: this node's own log is newer. Limitation: one of an owner that
+            // died in its takeover too, spec/OWNED-CONFIG.md, Known gaps)
+            let answer = self.local.owned_control(own).await?;
+            let keeps = |r: &Refused| matches!(r, Refused::Fenced(_) | Refused::Deleted(_));
+            let took = matches!(&answer, ControlResp::Copy { refused, .. } if refused.as_ref().is_none_or(keeps));
+            anyhow::ensure!(took, "an owned stream's copy refused: {answer:?}");
+        }
         Ok(())
+    }
+
+    /// Follows the logs of every peer `m` names, and of `dropped`, nodes an earlier list alone
+    /// names that answer: a plain batch acknowledged on such a one's copy alone is handed off at
+    /// its own time, and a claim before that would miss it (crates/models/src/owned_config.rs,
+    /// OwnedConfig rule `follow_dropped`, `MC_owned_config_dropped_unfollowed`). What failed,
+    /// and a mask of the nodes it waits for.
+    async fn follow_all(&self, m: &Members, dropped: &[Arc<Peer>]) -> (Vec<String>, u32) {
+        let (_, mut errors, mut waits) = self.follow_peers(m).await;
+        for p in dropped {
+            if let Err(e) = self.repair_peer(p).await {
+                waits |= mask(&[p.cfg.id]);
+                errors.push(format!("peer {}: {e}", p.cfg.id));
+            }
+        }
+        (errors, waits)
     }
 }
 
@@ -2643,13 +2745,14 @@ impl<T: Tenancy> NodeOf<T> {
         looked
     }
 
-    /// Records that the node has handed off and fetched everything under the list of
-    /// `version`, unless a newer list was adopted meanwhile; `silent`, the nodes an earlier list
+    /// Records that the node has handed off and fetched everything under the list `under`,
+    /// unless it adopted another meanwhile; `silent`, the nodes an earlier list
     /// names that did not answer (`Forgot`).
-    async fn record_handed_off(&self, version: u64, silent: &[u32]) -> Result<()> {
+    async fn record_handed_off(&self, under: &Arc<Members>, silent: &[u32]) -> Result<()> {
         let _g = self.adopting.lock().await;
         let m = self.members();
-        if m.version == version {
+        // (the very list: two may have one version, `adopt_list`)
+        if Arc::ptr_eq(&m, under) {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             let mut forgot = self.forgot.lock().clone();
             forgot.add(silent, &self.since.lock());
@@ -2755,7 +2858,8 @@ impl<T: Tenancy> NodeOf<T> {
         // all handed off and every peer followed under this list: a restart need not look or
         // follow again. Written once, after a checkpoint: what the store gave up and where
         // it stands in its peers' logs is on disk before the file says so
-        let done = self.members().version == version
+        let m = self.members();
+        let done = m.version == version
             && self.leaving.lock().is_empty()
             && !self.look.load(Ordering::Acquire)
             && self.followed.load(Ordering::Acquire);
@@ -2775,19 +2879,29 @@ impl<T: Tenancy> NodeOf<T> {
             // follow sees it. Clearing `since` on that stale follow would let an owner
             // acknowledge a batch the new list's claim never sees:
             // crates/models/src/owned_skew.rs `OwnedSkew`, `fresh_follow`.)
-            let m = self.members();
-            let (_, mut follow_errors, mut follow_waits) = self.follow_peers(&m).await;
-            // (and each node an earlier list alone names that answers: a plain batch
-            // acknowledged on its copy alone is handed off at its own time, and a claim before
-            // that would miss it: crates/models/src/owned_config.rs, OwnedConfig rule
-            // `follow_dropped`, `MC_owned_config_dropped_unfollowed`)
-            for (p, _) in dropped.iter().filter(|(_, answered)| *answered) {
-                if let Err(e) = self.repair_peer(p).await {
-                    follow_waits |= mask(&[p.cfg.id]);
-                    follow_errors.push(format!("peer {}: {e}", p.cfg.id));
+            let left: Vec<_> = (dropped.iter().filter(|(_, answered)| *answered))
+                .map(|(p, _)| p.clone())
+                .collect();
+            let (mut follow_errors, mut follow_waits) = self.follow_all(&m, &left).await;
+            let silent = silent_of(dropped.iter().map(|(p, answered)| (p.cfg.id, *answered)));
+            // (then the owners' logs, of the streams that follow brought too: a batch is held
+            // only with the log that names it. They are followed once more between the look and
+            // the taking: OwnedSettle rule `look_first`)
+            if follow_errors.is_empty() {
+                let sources: Vec<_> = m.peers.iter().chain(&left).cloned().collect();
+                let pulled = self.pull_copies(&sources).await;
+                if matches!(&pulled, Ok(copies) if !copies.is_empty()) {
+                    (follow_errors, follow_waits) = self.follow_all(&m, &left).await;
+                }
+                let took = match pulled {
+                    Ok(copies) if follow_errors.is_empty() => self.take_copies(&m, copies).await,
+                    r => r.map(|_| ()),
+                };
+                if let Err(e) = took {
+                    follow_waits |= mask(&[self.local.cfg.id]);
+                    follow_errors.push(format!("{e:#}"));
                 }
             }
-            let silent = silent_of(dropped.iter().map(|(p, answered)| (p.cfg.id, *answered)));
             let followed = follow_errors.is_empty();
             if follow_waits != 0 {
                 let first = (0..32).find(|id| follow_waits & (1 << id) != 0);
@@ -2797,7 +2911,7 @@ impl<T: Tenancy> NodeOf<T> {
             if followed {
                 let saved = async {
                     self.local.checkpoint().await?;
-                    self.record_handed_off(version, &silent).await
+                    self.record_handed_off(&m, &silent).await
                 };
                 errors.extend(saved.await.err().map(|e| format!("the placement: {e:#}")));
             }
@@ -3302,7 +3416,7 @@ impl<T: Tenancy> NodeOf<T> {
         let mut fetched = 0;
         let mut errors = Vec::new();
         let m = self.members();
-        let (more, follow_errors, mut waits) = self.follow_peers(&m).await;
+        let (more, follow_errors, waits) = self.follow_peers(&m).await;
         fetched += more;
         errors.extend(follow_errors);
         self.settle_contested().await;
@@ -3325,15 +3439,9 @@ impl<T: Tenancy> NodeOf<T> {
             );
         }
         // every peer followed to its end under one list (`hand_off` records it once the
-        // store's checkpoint has the positions), and the copies of the owned streams new here
+        // store's checkpoint has the positions, and it took the owners' logs: `pull_copies`)
         if errors.is_empty() && self.members().version == m.version {
-            match self.pull_copies().await {
-                Ok(()) => self.followed.store(true, Ordering::Release),
-                Err(e) => {
-                    waits |= mask(&[self.local.cfg.id]);
-                    errors.push(format!("{e:#}"));
-                }
-            }
+            self.followed.store(true, Ordering::Release);
         }
         if let Err(e) = self.meet_forgotten().await {
             errors.push(format!("a node it settled without: {e:#}"));
@@ -3626,6 +3734,7 @@ impl<T: Tenancy> NodeOf<T> {
                 gone,
                 acked,
                 ckpt,
+                handed: false,
             } if p.speaks.load(Ordering::Relaxed) >= OWNER_PROTOCOL => {
                 let own = Control::Own {
                     stream,
@@ -3635,6 +3744,7 @@ impl<T: Tenancy> NodeOf<T> {
                     gone,
                     acked,
                     ckpt,
+                    handed: false,
                 };
                 (Kind::Owner, encode_owner(&OwnerReq::Peer { own }, &batch))
             }

@@ -267,6 +267,8 @@ impl crate::AgentDoor {
     /// `tools/call` of a task tool, for a client that has tasks (the model's `Create`): the
     /// task's stream claimed and its first record stored before the answer (the model's
     /// `durable_create`), then the tool run by this gateway (`drive`). The `CreateTaskResult`.
+    /// The request holds its room until this returns: the arguments are `Value`s until the
+    /// record is stored (`MC_door_room_release_at_body`), in that room.
     pub(crate) async fn task_create(
         &self,
         tenant: &Arc<Tenant>,
@@ -286,12 +288,14 @@ impl crate::AgentDoor {
             until_ms: now + self.bound(&d),
         };
         // too large to keep is said before a claim: whatever the node, and claiming nothing
-        kept(&stream, &rec.to_json())?;
+        let bytes = rec.to_json();
+        drop(rec);
+        kept(&stream, &bytes)?;
         let mut owner = self.task_claim(tenant, &stream).await?;
-        self.task_append(tenant, &stream, &mut owner, &rec).await?;
-        self.drive(tenant, stream, owner, d);
-        let mut created = fold(&[rec.to_json()]).expect("a task").detailed(&id);
+        (self.task_store(tenant, &stream, &mut owner, &bytes)).await?;
+        let mut created = fold(&[bytes]).expect("a task").detailed(&id);
         created["resultType"] = json!("task");
+        self.drive(tenant, stream, owner, d);
         Ok(created)
     }
 
@@ -426,8 +430,7 @@ impl crate::AgentDoor {
         self.client.own(stream).await.map_err(|e| owner_refusal(&e))
     }
 
-    /// `rec` appended to task `stream` by `owner`: within an owner's event, the tenant's quotas
-    /// and rate and the door's room, and metered as its append.
+    /// `rec` appended to task `stream` by `owner`, in the door's room (`task_store`).
     async fn task_append(
         &self,
         tenant: &Tenant,
@@ -437,11 +440,23 @@ impl crate::AgentDoor {
     ) -> Result<(), Refusal> {
         let bytes = rec.to_json();
         kept(stream, &bytes)?;
-        self.admit(tenant, stream, bytes.len() as u64).await?;
         let _room = self.room(bytes.len()).await?;
+        self.task_store(tenant, stream, owner, &bytes).await
+    }
+
+    /// The record `bytes` appended to task `stream` by `owner`, in room its caller holds: within
+    /// the tenant's quotas and rate, and metered as its append.
+    async fn task_store(
+        &self,
+        tenant: &Tenant,
+        stream: &str,
+        owner: &mut Owner,
+        bytes: &[u8],
+    ) -> Result<(), Refusal> {
+        self.admit(tenant, stream, bytes.len() as u64).await?;
         let time_us = leader0_client::now_ms() * 1000;
         owner
-            .append(&[(time_us, &bytes)])
+            .append(&[(time_us, bytes)])
             .await
             .map_err(|e| owner_refusal(&e))?;
         // readable before anyone is answered (the model's `durable_create`)
@@ -686,9 +701,8 @@ mod model {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    /// A request of a client that declares the tasks extension, as `token`: the status and body.
-    async fn ask(at: SocketAddr, token: &str, method: &str, params: Value) -> (u16, Value) {
-        let mut params = params;
+    /// A request of a client that declares the tasks extension: its head and body.
+    fn body(method: &str, mut params: Value) -> (String, Vec<u8>) {
         params["_meta"] = json!({
             "io.modelcontextprotocol/protocolVersion": crate::mcp::MODERN,
             "io.modelcontextprotocol/clientCapabilities": {
@@ -703,15 +717,13 @@ mod model {
             head.push_str(&format!("mcp-name: {n}\r\n"));
         }
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        ask_with(
-            at,
-            "POST",
-            "/mcp",
-            token,
-            &head,
-            body.to_string().as_bytes(),
-        )
-        .await
+        (head, body.to_string().into_bytes())
+    }
+
+    /// That request as `token`: the status and body.
+    async fn ask(at: SocketAddr, token: &str, method: &str, params: Value) -> (u16, Value) {
+        let (head, body) = body(method, params);
+        ask_with(at, "POST", "/mcp", token, &head, &body).await
     }
 
     /// `wait` on `stream` as a task: its id.
@@ -1158,6 +1170,66 @@ mod model {
                 kept,
                 "{pad}: {}",
                 r["structuredContent"]
+            );
+        }
+    }
+
+    /// Why: a task's arguments are a `Value` until its first record is stored, and their room
+    /// (`JSON_FACTOR` times the body) went back before: clients of a slow node had any number
+    /// of them in memory at once. It is held until the record is, which takes no room of its
+    /// own beside it (`MC_door_room_extra_after`), and given back with the answer: the tool
+    /// that runs on holds a few names, and a fork takes room of its own, which it would wait
+    /// for holding this. An append's room is its body's, not that and its event's too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_holds_its_request_s_room_until_it_is_stored_and_no_longer() {
+        use leader0_gateway::testkit::{holds, one_node, stalling};
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, node_at) = leader0_node::test_util::reserve();
+        let mut node = one_node(dir.path());
+        node.listen_tcp = Some(node_at);
+        let node = leader0_gateway::testkit::Node::open_as(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let (via, stall) = stalling(node_at).await;
+        let meter = leader0_wire::rpc::Meter::new(1 << 20);
+        let own = meter.clone();
+        let (_door, at) = door_to(via, |d| (d.admitted, d.budget) = (own, 1 << 20)).await;
+        waits(at, "acme/before", 1).await;
+        assert_eq!(holds(&meter, 0).await, 0);
+
+        let pad = "x".repeat(7000);
+        let wait = json!({"stream": "acme/room", "timeout_ms": 30_000, "junk": pad});
+        let append = json!({"stream": "acme/other", "text": pad});
+        for (tool, args) in [("wait", wait), ("append", append)] {
+            stall.send_replace(true);
+            let params = json!({"name": tool, "arguments": args});
+            // (the length `ask` sends, its `_meta` and all)
+            let len = body("tools/call", params.clone()).1.len();
+            let asked = tokio::spawn(async move { ask(at, "acme", "tools/call", params).await });
+            // (parsed long before this: the node answers nothing)
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let task = tool == "wait";
+            let factor = if task {
+                leader0_gateway::http::JSON_FACTOR
+            } else {
+                1
+            };
+            let parsed = len * factor;
+            assert_eq!(
+                holds(&meter, parsed).await,
+                parsed,
+                "{tool}: its arguments'"
+            );
+            stall.send_replace(false);
+            let (status, said) = asked.await.unwrap();
+            assert!(status == 200 && said.get("error").is_none(), "{said}");
+            if task {
+                assert_eq!(said["result"]["status"], "working", "{said}");
+            }
+            // (long before the tool ends)
+            assert_eq!(
+                holds(&meter, 0).await,
+                0,
+                "{tool}: given back once answered"
             );
         }
     }

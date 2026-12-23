@@ -308,6 +308,7 @@ async fn walk(c: &Cluster, steps: Vec<Step>) -> Result<(), TestCaseError> {
                     gone: 0,
                     acked: 0,
                     ckpt: None,
+                    handed: false,
                 };
                 let got = ask(c, n, own).await;
                 let r = &mut refs[n];
@@ -468,6 +469,7 @@ fn a_restarted_node_keeps_its_fence() {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         };
         assert_eq!(
             ask(&c, 1, own).await,
@@ -504,6 +506,7 @@ fn a_copy_that_took_a_newer_log_without_its_prefix_never_outranks_an_acknowledge
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         };
         // owner 1, promised by A and B: seq 0 at A and B (acknowledged), seq 1 at B
         for n in [a, b] {
@@ -1112,6 +1115,7 @@ mod model_owner {
             gone,
             acked,
             ckpt: None,
+            handed: false,
         };
         let (_, _, held, refused) = ask(c, 0, own).await;
         assert_eq!(refused, None);
@@ -1825,6 +1829,7 @@ mod model_owner_copies {
                 gone: 0,
                 acked: 0,
                 ckpt: None,
+                handed: false,
             };
             for &i in &on[..2] {
                 let (_, _, held, refused) = ask(&c, i, own.clone()).await;
@@ -2219,6 +2224,7 @@ mod model_owner_dropped {
                 gone: 0,
                 acked: 0,
                 ckpt: None,
+                handed: false,
             };
             assert_eq!(ask(&c, i, own).await.3, None);
         }
@@ -2389,6 +2395,240 @@ mod model_owner_dropped {
             e.as_ref().is_err_and(|e| e.contains("writer")),
             "node {d}'s batch: {e:?}"
         );
+    }
+}
+
+/// An owned stream's copies shrink, and the nodes that stay name an older owner's log than the
+/// nodes that leave do (crates/models/src/owned_config.rs, `CODE`; crates/models/src/owned_settle.rs).
+mod model_owner_shrunk {
+    use super::*;
+    use leader0_client::owned::Owner;
+
+    /// Five nodes, a stream on all five, and those nodes in the order the lists name them: the
+    /// first `n` are its nodes at `n` copies. Owner 1's event is on every node.
+    async fn five(stream: &str) -> (Cluster, Vec<usize>) {
+        let c = cluster_of(5, 5).await;
+        let on = c.mc.nodes_of(stream, 0).await.unwrap();
+        let on: Vec<usize> = on.iter().map(|n| n.1 as usize).collect();
+        assert_eq!(on.len(), 5);
+        // (an operator's list: to a node on its config's alone every stream is new, `gained`)
+        place(&c, 1, 5).await;
+        settle(&c, &on).await;
+        for &i in &on {
+            promise(&c, i, stream, 1).await;
+        }
+        write(&c, &on, stream, 1, &[(1, 0)], 0).await;
+        (c, on)
+    }
+
+    async fn promise(c: &Cluster, i: usize, stream: &str, epoch: u64) {
+        let stream = stream.into();
+        let said = ask(c, i, Control::Promise { stream, epoch }).await;
+        assert_eq!(said.3, None, "node {i}'s promise");
+    }
+
+    /// The owner of `epoch`, whose log is `log`, writes its event `seq` to the nodes `to`: each
+    /// takes the log and holds it past the event.
+    async fn write(
+        c: &Cluster,
+        to: &[usize],
+        stream: &str,
+        epoch: u64,
+        log: &[(u64, u64)],
+        seq: u64,
+    ) {
+        for &i in to {
+            let own = Control::Own {
+                stream: stream.into(),
+                epoch,
+                log: log.to_vec(),
+                batch: Some(batch(stream, epoch, seq).to_vec()),
+                gone: 0,
+                acked: 0,
+                ckpt: None,
+                handed: false,
+            };
+            let (_, _, held, refused) = ask(c, i, own).await;
+            assert_eq!((held, refused), (seq + 1, None), "node {i}");
+        }
+    }
+
+    /// Owner 2 takes the stream over and has its event acknowledged, on the nodes `to` alone.
+    async fn second_owner(c: &Cluster, to: &[usize], stream: &str) {
+        for &i in to {
+            promise(c, i, stream, 2).await;
+        }
+        write(c, to, stream, 2, &[(1, 0), (2, 1)], 1).await;
+    }
+
+    /// Every node goes by list `version`, of all five, which places a stream on `copies` of
+    /// them; `adopt`, node `i` alone.
+    async fn place(c: &Cluster, version: u64, copies: u8) {
+        for i in 0..5 {
+            adopt(c, i, version, copies).await;
+        }
+    }
+
+    async fn adopt(c: &Cluster, i: usize, version: u64, copies: u8) {
+        let members: Vec<Member> = (0..5)
+            .map(|i| Member {
+                id: i as u32,
+                domain: c.cfgs[i].domain.clone(),
+                addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+            })
+            .collect();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: copies,
+            copies: Default::default(),
+            owned: Default::default(),
+        };
+        let took = c.nodes[i].adopt_list(version, members, rules).await;
+        assert!(took.unwrap());
+    }
+
+    async fn settle(c: &Cluster, on: &[usize]) {
+        for &i in on {
+            let (_, errors) = c.nodes[i].repair_pass().await;
+            assert!(errors.is_empty(), "node {i}: {errors:?}");
+            let (_, errors) = c.nodes[i].hand_off().await;
+            assert!(errors.is_empty(), "node {i}: {errors:?}");
+            match c.mc.control(i, &Control::Placement).await.unwrap() {
+                ControlResp::Placement { settled: true, .. } => {}
+                r => panic!("node {i} has not settled: {r:?}"),
+            }
+        }
+    }
+
+    /// The next owner, through node `i`, holds both events.
+    async fn takes_both(c: &Cluster, i: usize, stream: &str) {
+        let o = Owner::takeover_on(c.mc.clone(), i, stream, 9).await;
+        let len = o.unwrap().len();
+        assert_eq!(len, 2, "the new owner lost the acknowledged event");
+    }
+
+    /// Why (OwnedConfig `MC_owned_config_copies_unpulled`): copies 5 to 3, the newest owner's
+    /// log on the two nodes that leave and on one that stays. The two others follow its batch
+    /// as they settle; if their copies still name the older owner's log, they hold none of
+    /// it, and a takeover from them numbers over an acknowledged event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_stays_takes_the_owner_s_log_as_it_settles() {
+        let stream = "shrunk/stays";
+        let (c, on) = five(stream).await;
+        second_owner(&c, &on[2..], stream).await;
+        place(&c, 2, 3).await;
+        settle(&c, &on[..3]).await;
+        c.nodes[on[2]].shutdown().await;
+        takes_both(&c, on[0], stream).await;
+    }
+
+    /// Why (OwnedSettle rule `fresh_pull`): the newest owner may take the stream over after a
+    /// node's repair pass and before every node goes by the list. A copy taken in that pass
+    /// says nothing of it, and nothing takes it again once the node settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settle_takes_the_log_of_an_owner_that_came_after_its_repair_pass() {
+        let stream = "shrunk/late";
+        let (c, on) = five(stream).await;
+        for &i in &on[..2] {
+            adopt(&c, i, 2, 3).await;
+            c.nodes[i].repair_pass().await;
+        }
+        second_owner(&c, &on[2..], stream).await;
+        for &i in &on[2..] {
+            adopt(&c, i, 2, 3).await;
+        }
+        for &i in &on[..2] {
+            let (_, errors) = c.nodes[i].hand_off().await;
+            assert!(errors.is_empty(), "node {i}: {errors:?}");
+        }
+        settle(&c, &on[2..3]).await;
+        c.nodes[on[2]].shutdown().await;
+        takes_both(&c, on[0], stream).await;
+    }
+
+    /// Why (OwnedSettle rule `under_fence`): a claim that got no majority leaves its fence on
+    /// the nodes that promised it. The newest owner's log is older than that fence, and a node
+    /// that refused it for that would settle on the log before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_fenced_by_a_claim_that_failed_takes_the_owner_s_log_as_it_settles() {
+        let stream = "shrunk/fenced";
+        let (c, on) = five(stream).await;
+        second_owner(&c, &on[2..], stream).await;
+        for &i in &on[..2] {
+            promise(&c, i, stream, 3).await;
+        }
+        place(&c, 2, 3).await;
+        settle(&c, &on[..3]).await;
+        for &i in &on[..2] {
+            let fence = c.nodes[i].local.owned.get(stream).unwrap().fence;
+            assert_eq!(fence, 3, "node {i} forgot its promise");
+        }
+        c.nodes[on[2]].shutdown().await;
+        takes_both(&c, on[0], stream).await;
+    }
+
+    /// Why (rule `under_fence`): the two nodes that stay have the newest owner's log but missed
+    /// its last events, which retention then took everywhere, and a claim that failed fenced
+    /// them. The copy they take as they settle is of the log they have, and says how far it was
+    /// held: refused for the fence, they hold it only to where they missed, and a takeover from
+    /// them numbers over acknowledged events.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fenced_node_takes_how_far_its_own_log_was_held() {
+        let stream = "shrunk/trimmed";
+        let (c, on) = five(stream).await;
+        second_owner(&c, &on, stream).await;
+        let log = [(1, 0), (2, 1)];
+        write(&c, &on[2..], stream, 2, &log, 2).await;
+        for &i in &on[2..] {
+            // (the owner's next request tells them it was acknowledged)
+            let own = Control::Own {
+                stream: stream.into(),
+                epoch: 2,
+                log: log.to_vec(),
+                batch: None,
+                gone: 0,
+                acked: 3,
+                ckpt: None,
+                handed: false,
+            };
+            assert_eq!(ask(&c, i, own).await.3, None);
+            let store = &c.nodes[i].local.store;
+            assert!(store.trim_stream(stream, Some(0), None, 0) > 0);
+        }
+        for &i in &on[..2] {
+            promise(&c, i, stream, 3).await;
+        }
+        place(&c, 2, 3).await;
+        settle(&c, &on[..3]).await;
+        c.nodes[on[2]].shutdown().await;
+        let o = Owner::takeover_on(c.mc.clone(), on[0], stream, 9).await;
+        assert_eq!(o.unwrap().len(), 3, "the new owner numbers over an event");
+    }
+
+    /// Why (OwnedSettle rule `under_fence`): the newest owner's log on the nodes that leave
+    /// alone, which hand it off and give the stream up before the two that stay settle. Those
+    /// are fenced by a claim that failed. If they refused the copy handed to them, the giver
+    /// would take that for a newer copy, and drop the last ones of the log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_leaves_keeps_the_owner_s_log_till_a_fenced_node_has_it() {
+        let stream = "shrunk/given-up";
+        let (c, on) = five(stream).await;
+        second_owner(&c, &on[2..], stream).await;
+        for &i in &on[..2] {
+            promise(&c, i, stream, 3).await;
+        }
+        place(&c, 2, 2).await;
+        for &i in &on[2..] {
+            c.nodes[i].repair_pass().await;
+            c.nodes[i].hand_off().await;
+        }
+        settle(&c, &on[..2]).await;
+        settle(&c, &on[2..]).await; // (and then they give it up)
+        for &i in &on[2..] {
+            let copy = c.nodes[i].local.owned.get(stream).unwrap();
+            assert!(copy.log.is_empty(), "node {i} still holds {copy:?}");
+        }
+        takes_both(&c, on[0], stream).await;
     }
 }
 

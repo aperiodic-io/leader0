@@ -77,6 +77,7 @@ async fn a_feed_ends_at_an_owner_batch_that_does_not_read_or_a_reader_gone() {
         acked,
         gone: 0,
         ckpt: None,
+        handed: false,
     };
     node.owned_control(Control::Promise {
         stream: s(),
