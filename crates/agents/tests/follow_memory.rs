@@ -29,7 +29,7 @@ static A: Counting = Counting;
 mod model {
     use super::*;
     use leader0_gateway::http::Products;
-    use leader0_gateway::testkit::{Node, ask_with, door_to, holds, one_node};
+    use leader0_gateway::testkit::{Node, ask_with, door_to, one_node};
     use serde_json::{Value, json};
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -37,32 +37,27 @@ mod model {
 
     const PRODUCTS: Products = |cfg| Ok(vec![Arc::new(leader0_agents::a2a::A2a::new(cfg)?)]);
 
-    async fn rpc(at: SocketAddr, method: &str, params: Value) -> Value {
-        // (as text alone: what is measured is the door's)
-        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
-        drop(params);
+    /// A request's body, as text alone: what is measured is the door's.
+    fn body(method: &str, params: Value) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#)
+    }
+
+    async fn rpc(at: SocketAddr, body: String) -> Value {
         let head = "a2a-version: 1.0\r\n";
         let path = "/a2a/acme/echo";
         let (status, said) = ask_with(at, "POST", path, "acme", head, body.as_bytes()).await;
-        assert!(status == 200 && said.get("error").is_none(), "{status}");
+        let ok = status == 200 && said.get("error").is_none();
+        assert!(ok, "{status}: {}", said.get("error").unwrap_or(&said));
         said["result"].clone()
-    }
-
-    /// What the room holds once it has held it for half a second.
-    async fn settled(meter: &leader0_wire::rpc::Meter) -> usize {
-        let (mut held, mut same) = (meter.held(), 0);
-        while same < 10 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let now = meter.held();
-            same = if now == held { same + 1 } else { 0 };
-            held = now;
-        }
-        held
     }
 
     /// Why (`MC_door_room_follow_whole`): however many requests wait on their tasks, the memory
     /// they hold is in the door's room, so the room bounds it: nothing they parsed is held. Each
     /// is answered with its whole task all the same.
+    ///
+    /// It goes by what the door holds and answers, not by the clock: a slow runner's node took
+    /// longer than the door gives one (1.5 s), a send not yet stored was taken for one that
+    /// waits, and was answered 503.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn requests_that_wait_hold_no_more_than_their_room() {
         const WAITS: usize = 8;
@@ -72,54 +67,77 @@ mod model {
         node.listen_tcp = Some(node_at);
         let node = Node::open_as(node).await.unwrap();
         node.spawn_listeners().await.unwrap();
-        let meter = leader0_wire::rpc::Meter::new(256 << 20);
+        // (room for every send to parse at once)
+        let meter = leader0_wire::rpc::Meter::new(1 << 30);
         let own = meter.clone();
-        let (_door, at) = door_to(node_at, PRODUCTS, |d| d.admitted = own).await;
-        // (small values, the costliest: 100 KB of text, ~10 MB as `Value`s)
-        let send = |id: usize, small: usize, now: bool| {
-            json!({"configuration": {"returnImmediately": now},
-                "message": {"messageId": format!("m{id}"), "role": "ROLE_USER",
-                    "parts": [{"text": "hi"}], "metadata": {"a": vec![json!({"": 0}); small]}}})
+        let (_door, at) = door_to(node_at, PRODUCTS, |d| {
+            // (its node answers when it does: how long that takes is not measured here)
+            let (nodes, long) = ([format!("tcp://{node_at}")], Duration::from_secs(600));
+            let client = leader0_client::Client::connect_with_timeout(&nodes, "tok", long);
+            let mut client = client.unwrap();
+            client.set_append_deadline(long).unwrap();
+            (d.admitted, d.client) = (own, client);
+        })
+        .await;
+        // (bounded only so that room never given back fails here, and does not hang)
+        let free = async || {
+            let given = async {
+                while meter.held() != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let given = tokio::time::timeout(Duration::from_secs(60), given).await;
+            assert!(given.is_ok(), "{} of room never given back", meter.held());
         };
-        rpc(at, "SendMessage", send(100, 15_000, true)).await;
-        assert_eq!(holds(&meter, 0).await, 0);
+        // (small values, the costliest: 100 KB of text, ~10 MB as `Value`s)
+        let send = |id: usize, now: bool| {
+            let params = json!({"configuration": {"returnImmediately": now},
+                "message": {"messageId": format!("m{id}"), "role": "ROLE_USER",
+                    "parts": [{"text": "hi"}], "metadata": {"a": vec![json!({"": 0}); 15_000]}}});
+            body("SendMessage", params)
+        };
+        rpc(at, send(100, true)).await;
+        free().await;
         let before = LIVE.load(Relaxed);
-        let mut waits = vec![];
-        for i in 0..WAITS {
-            let ask = send(i, 15_000, false);
-            waits.push(tokio::spawn(async move {
-                let task = &rpc(at, "SendMessage", ask).await["task"];
-                let small = &task["history"][0]["metadata"]["a"];
-                (small.as_array().map(Vec::len), task["status"].clone())
-            }));
-            settled(&meter).await;
-        }
-        assert!(waits.iter().all(|w| !w.is_finished()), "each still waits");
+        let asks: Vec<_> = (0..WAITS).map(|i| send(i, false)).collect();
+        // (a send gives back all but its body's length once its task is stored, and no sooner:
+        // so much held is each of them waiting on its task)
+        let bodies: usize = asks.iter().map(String::len).sum();
+        let waits: Vec<_> = (asks.into_iter())
+            .map(|ask| {
+                tokio::spawn(async move {
+                    let task = &rpc(at, ask).await["task"];
+                    let small = &task["history"][0]["metadata"]["a"];
+                    (small.as_array().map(Vec::len), task["status"].clone())
+                })
+            })
+            .collect();
         // (beside them: the node's and its client's copies of the events, as text. Asked until
-        // it holds: a write under way holds more for a moment)
+        // it holds, as each reads its task once more before it waits, or until one is answered:
+        // with no update to its task, that is after `MAX_WAIT`)
         let beside = 16 << 20;
-        let end = leader0_gateway::clock::now() + Duration::from_secs(20);
         loop {
             let (held, live) = (meter.held(), LIVE.load(Relaxed).saturating_sub(before));
-            if live <= held + beside {
+            if held == bodies && live <= held + beside {
                 break;
             }
             assert!(
-                leader0_gateway::clock::now() < end,
-                "{live} bytes live, {held} of room"
+                waits.iter().all(|w| !w.is_finished()),
+                "one ended: {live} bytes live, {held} of room, {bodies} of bodies"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         for i in 0..WAITS {
             let id = leader0_agents::a2a::task_id(&format!("m{i}"));
-            rpc(at, "CancelTask", json!({ "id": id })).await;
+            rpc(at, body("CancelTask", json!({ "id": id }))).await;
         }
         for w in waits {
             let (small, status) = w.await.unwrap();
             assert_eq!(small, Some(15_000));
             assert_eq!(status["state"], "TASK_STATE_CANCELED");
         }
-        assert_eq!(holds(&meter, 0).await, 0, "all of it given back");
+        // (all of it given back)
+        free().await;
         drop(node);
     }
 }
