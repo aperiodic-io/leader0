@@ -684,6 +684,38 @@ fn a_checkpoint_cancelled_after_it_began_loses_no_acknowledged_batch() {
     });
 }
 
+/// Why: a node takes a checkpoint in its retention pass, and one before it says that it goes by
+/// a new list of nodes. The one begun first, written last, put back what the other had saved:
+/// what was on disk as that one returned was gone after a restart, and no later checkpoint wrote
+/// it, as nothing changed since (the Dormant model, `MC_dormant_two_at_once`).
+#[test]
+fn a_checkpoint_begun_before_another_ended_undoes_nothing_of_it() {
+    let d = tempfile::tempdir().unwrap();
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    rt().block_on(async {
+        let node = Node::open(config(d.path())).await.unwrap();
+        let b = Batch::encode(&log, 0, &[(1, b"e")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let store = node.store.clone();
+        let turn = store.turn().await;
+        let first = blocking(move || store.begin(turn)).await.unwrap();
+        node.store.gone_below(&log, 10);
+        let n = node.clone();
+        let second = tokio::spawn(async move { n.checkpoint().await });
+        // (time enough to be written, if it did not wait)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        first.end(Ok(())).unwrap();
+        second.await.unwrap().unwrap();
+        drop(node); // killed
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert_eq!(node.store.frontier(&log).contiguous, 10);
+    });
+}
+
 /// Why: under write caching a checkpoint's summaries count batches the log may not have
 /// synced yet, so the log syncs before the checkpoint is written (a power loss would leave
 /// summaries counting batches it lost); a checkpoint with nothing changed writes nothing and
@@ -812,5 +844,113 @@ fn a_retention_pass_absorbing_a_segment_holds_no_worker() {
         );
         pass.await.unwrap().unwrap();
         assert_eq!(node.store.frontier(&log).contiguous, 3);
+    });
+}
+
+/// Why: a copy keeps its append time, so a segment of copies alone is older than those before
+/// it: the window's start is not past one that holds a batch within it.
+#[test]
+fn a_segment_of_old_copies_hides_no_newer_one_before_it() {
+    let segs = [(0, 10), (5, 100), (10, 5)].map(|(base, max_time)| leader0_storage::Sealed {
+        base,
+        end: base + 5,
+        bytes: 1,
+        max_time,
+    });
+    assert_eq!(window_start(&segs, 0, 50), 5);
+}
+
+proptest! {
+    /// Why: against a scan of every segment, times in any order: each that holds a batch at or
+    /// past `since` is read, and nothing before the first of them.
+    #[test]
+    fn the_dedup_window_starts_at_the_oldest_segment_within_it(
+        times in prop::collection::vec(0u64..12, 0..8),
+        since in 0u64..12,
+    ) {
+        let segs: Vec<_> = (times.iter().zip((10..).step_by(5)))
+            .map(|(&max_time, base)| leader0_storage::Sealed { base, end: base + 5, bytes: 1, max_time })
+            .collect();
+        let mut want = 10 + 5 * segs.len() as u64;
+        for s in segs.iter().rev() {
+            if s.max_time >= since {
+                want = s.base;
+            }
+        }
+        prop_assert_eq!(window_start(&segs, 10, since), want);
+    }
+}
+
+/// Why: a delete's rewrite copies the old batches beside the deleted ones past the recent ones, in
+/// segments of their own. A restart after it holds the ids of the recent ones still: a resend of
+/// one is not stored again.
+#[test]
+fn a_restart_after_a_delete_s_rewrite_holds_the_window_s_ids() {
+    let (d, from) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(d.path());
+    c.dedup_window_ms = Some(300_000);
+    c.alone = true;
+    let log = |stream: &str, writer: &str| LogId {
+        stream: stream.into(),
+        writer: writer.into(),
+        epoch: 1,
+    };
+    let keyed = |writer: &str| {
+        let e = [(0, &b"id"[..], &[1u8; 100][..])];
+        Batch::encode_keyed(&log("recent", writer), 0, &e).unwrap()
+    };
+    let restarted = async |node: Arc<Node>| {
+        node.shutdown().await;
+        while Arc::strong_count(&node) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(node);
+        Node::open(c.clone()).await.unwrap()
+    };
+    rt().block_on(async {
+        // the records of an hour ago: "gone" and "kept" by turns
+        let node = Node::open(config(from.path())).await.unwrap();
+        let mut old = vec![];
+        for seq in 0..40 {
+            for stream in ["gone", "kept"] {
+                let b = Batch::encode(&log(stream, "w"), seq, &[(seq, &[2u8; 1000][..])]);
+                let first = node.wal.reader.next_lsn();
+                assert!(node.append(1, b.unwrap()).await.is_success());
+                let r = node.wal.reader.read(first).unwrap().unwrap();
+                let mut meta = r.meta.clone();
+                meta.time_ms -= 3_600_000;
+                meta.accept_ms = meta.time_ms;
+                old.push((meta, r.payload.clone()));
+            }
+        }
+        let node = Node::open(c.clone()).await.unwrap();
+        for r in old {
+            node.wal.copy(vec![r]).await.unwrap();
+        }
+        let node = restarted(node).await;
+        // the recent id in segments with nothing deleted, which the rewrite leaves where they are
+        let filler = async |seqs: std::ops::Range<u64>| {
+            for seq in seqs {
+                let b = Batch::encode(&log("filler", "w"), seq, &[(seq, &[3u8; 1000][..])]);
+                assert!(node.append(1, b.unwrap()).await.is_success());
+            }
+        };
+        filler(0..10).await;
+        assert!(node.append(1, keyed("a")).await.is_success());
+        filler(10..20).await;
+        let (events, now) = (node.store.totals().1, crate::store::now_ms());
+        node.deleted("gone", 2, now);
+        let year = 365 * 24 * 3_600_000;
+        node.apply_retention_at(now + year).await.unwrap();
+        assert!(
+            node.copied_batches.load(Ordering::Relaxed) >= 30,
+            "rewritten"
+        );
+        let segs = node.wal.retirable(None, None).0;
+        assert!(segs.last().unwrap().max_time < now - 300_000, "{segs:?}");
+        assert_eq!(node.store.totals().1, events - 40);
+        let node = restarted(node).await;
+        assert!(node.append(1, keyed("b")).await.is_success());
+        assert_eq!(node.dedup_dropped.load(Ordering::Relaxed), 1);
     });
 }
