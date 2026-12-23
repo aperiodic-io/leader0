@@ -215,8 +215,8 @@ pub enum Cmd {
     /// new nodes have it. `--cluster` lists every node to tell, those added and those left
     /// out included; `--nodes` is the new list (a JSON array of `{"id", "domain", "addr"}`).
     ///
-    /// On a cluster that keeps the control plane the list is committed to its log, which takes a
-    /// majority of the voters.
+    /// On a cluster whose nodes set `place_through_log` the list is committed to the control
+    /// plane's log, which takes a majority of the voters.
     ///
     /// Refused while more than one node has not settled under the list the cluster goes by
     /// (followed every peer and handed off what it left): a takeover of an owned stream while

@@ -38,6 +38,10 @@
 //! given has it in the log (`GivenKept`). Liveness (`Converge`): every node that is up ends on
 //! the log's last list.
 //!
+//! The giver looks at the nodes' settings as it hands each its list. The command looks once: a node
+//! it did not hear from may be back when it is handed the list, with the setting on
+//! (spec/README.md, not verified).
+//!
 //! Bounds: three nodes that all vote, one down at a time and two stops in all; two givers, each
 //! of one list and at most one answer lost. The nodes start on a list of version 1 given before
 //! the log had any, as an upgraded cluster's.
@@ -333,14 +337,9 @@ impl FairModel for ListLog {
 
 type Row = (&'static str, Option<&'static str>, ListLog);
 
-const CASES: [Row; 10] = [
+const CASES: [Row; 9] = [
     ("list_log/MC_list_log", None, RULES),
     ("list_log/MC_list_log_mixed", None, MIXED),
-    (
-        "list_log/MC_list_log_one_on",
-        None,
-        ListLog { on: 0b001, ..MIXED },
-    ),
     (
         "list_log/MC_list_log_turned_on",
         None,
@@ -409,7 +408,6 @@ fn run<const K: usize>() -> CheckResult {
 
 const RUNS: [fn() -> CheckResult; CASES.len()] = [
     run::<0>, run::<1>, run::<2>, run::<3>, run::<4>, run::<5>, run::<6>, run::<7>, run::<8>,
-    run::<9>,
 ];
 
 pub fn cases() -> Vec<Case> {
@@ -443,7 +441,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                165_366, 77_853, 1_497, 415_866, 424_321, 414, 442, 431, 364, 40_140
+                165_366, 77_853, 415_866, 424_321, 414, 442, 431, 364, 40_140
             ]
         );
     }

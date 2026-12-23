@@ -3528,7 +3528,8 @@ ends on the log's last list.
 | `applied`: every node goes by the list its log gives | `go_by_log`, after each confirmation | `MC_list_log_by_peers`: `Converge` |
 
 `MC_list_log`, 165,366 states: three nodes that vote, one down at a time, two stops, two givers, an answer
-lost. `MC_list_log_mixed` and `MC_list_log_one_on`: on at two nodes and at one (77,853 and 1,497).
+lost. `MC_list_log_mixed`: on at two nodes of three (77,853). On at one, no list is ever committed: a
+commit takes two nodes up, and `one_mode` refuses then.
 `MC_list_log_turned_on` and `MC_list_log_turned_off`: turned at one node after another, each once all are up
 and on one list and none is being given (415,866 and 424,321). At the code, over TCP:
 `model_place_logged` in `crates/cluster/tests/cluster.rs` and `cli::model_place` (the first: each failed first: a second list of a version
@@ -3543,6 +3544,10 @@ answer's codec and the release before's reading of it
   heard of is then not in the log; the node declines to give the one after it
   (`a_node_gives_no_list_made_from_one_it_does_not_know_of`, failed first) and gives no other of the
   version it goes by (`a_node_gives_no_other_list_of_the_version_it_goes_by`, failed first).
+- `place` reads the settings once. With the setting being turned on, a node that has it on and did not
+  answer is handed the list too, and commits it if it is back by then. With one giver that is the same
+  list; with two at once the log may hold one of a version and a node that has it off go by the other,
+  settled by rank as with it off everywhere. ARCHITECTURE says to give no list meanwhile.
 - What a class owned rules out (`adopt_clean`) is not in the model: that a node gives no list its log's
   last one rules out is `a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out`, and that a list
   nodes cannot go by holds up no later one `a_list_that_nodes_cannot_go_by_holds_up_no_later_one`.

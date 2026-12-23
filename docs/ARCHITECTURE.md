@@ -1455,7 +1455,9 @@ the nodes the list adds, and off the nodes it leaves out.
     handed to it that the log may have refused, so while the nodes that answer differ (the `logged` of a
     `Placement` answer) `place` names them and gives nothing, forced or not. It is turned on or off by a
     rolling restart, begun once every node goes by one list and has settled; no list is given
-    until it is over. Turned off, the lists of the log are the past: the next is made above them.
+    until it is over. Turned off, the next list is made
+    above the ones the nodes go by, which must be the log's last: a list that they refuse is left behind
+    by giving another, with the setting still on, before it is turned off.
     The `place` of a release before does not look: run this release's.
   - **A list some nodes cannot go by** (they hold plain writes of a class it makes owned) stays the log's
     last: they say so in their log and stay on their own. The next list is given above it (the
