@@ -1108,10 +1108,9 @@ impl<T: Tenancy> NodeOf<T> {
         };
         let m = self.members();
         let mut silent = 0;
-        for p in &m.peers {
-            let f = self.peer_control(p, &q).await;
-            match f.and_then(|f| Ok(serde_json::from_slice::<ControlResp>(&f.body)?)) {
-                Ok(ControlResp::Streams { names, more }) => pages.push((names, more)),
+        for mut answers in self.ask_peers(&m.peers, &[q]).await {
+            match answers.pop().flatten() {
+                Some(ControlResp::Streams { names, more }) => pages.push((names, more)),
                 _ => silent += 1,
             }
         }
@@ -1134,6 +1133,36 @@ impl<T: Tenancy> NodeOf<T> {
 }
 
 impl<T: Tenancy> NodeOf<T> {
+    /// Each of `peers`' answers to `qs`, all the peers asked at once and each its questions in
+    /// order; None: refused, or not answered. A peer that takes no dial in a third of
+    /// `rpc_timeout_ms` counts as one that is down (a frozen one takes none; its dial goes on,
+    /// and marks it so): the client of a request that asks them all waits about one timeout.
+    async fn ask_peers(
+        self: &Arc<Self>,
+        peers: &[Arc<Peer>],
+        qs: &[Control],
+    ) -> Vec<Vec<Option<ControlResp>>> {
+        let third = Duration::from_millis(self.local.cfg.rpc_timeout_ms) / 3;
+        let ask = async |p: &Arc<Peer>| {
+            let (node, to) = (self.clone(), p.clone());
+            let dial = tokio::spawn(async move { node.peer_client(&to).await.is_ok() });
+            let mut up = matches!(tokio::time::timeout(third, dial).await, Ok(Ok(true)));
+            let mut said = vec![];
+            for q in qs {
+                let r = match up {
+                    true => self.peer_control(p, q).await,
+                    false => Err(anyhow!("peer {} did not answer", p.cfg.id)),
+                };
+                // (one that let a question time out is not asked the next: its link is let go,
+                // `peer_raw_within`; one that refused it is)
+                up = up && p.link.lock().is_some();
+                said.push(r.ok().and_then(|f| serde_json::from_slice(&f.body).ok()));
+            }
+            said
+        };
+        futures::future::join_all(peers.iter().map(ask)).await
+    }
+
     /// `LocalNode::delete_stream` on the cluster: every node is asked for the stream's
     /// writers, and the delete is durable on a majority of its nodes and on every node this
     /// one reaches before this returns.
@@ -1161,28 +1190,26 @@ impl<T: Tenancy> NodeOf<T> {
         let mut answered = 1;
         // every peer is asked, and the stream's nodes are counted: while the stream moves
         // (`hand_off`), a node that is leaving it may hold writers its new nodes do not yet
-        for p in &self.members().peers {
-            let f = self.peer_control(p, &end(stream)).await;
-            let cursor = f.and_then(|f| Ok(serde_json::from_slice::<ControlResp>(&f.body)?));
-            if let Some(c) = cursor.ok().and_then(ControlResp::cursor) {
-                epochs.extend(c.iter().map(|x| x.1));
-                answered += peers.iter().any(|h| h.cfg.id == p.cfg.id) as usize;
-            }
-            // and the owner epochs it promised: an owner taking over is deleted too, with no
-            // batch written yet (owned::Copy, rule delete_refuses). A node of a version
-            // before owned streams refuses the question, and has promised nothing
-            let owned = Control::Owned {
-                stream: stream.into(),
-            };
-            let f = self.peer_control(p, &owned).await;
+        // and for the owner epochs it promised, after its writers: an owner taking over is
+        // deleted too, with no batch written yet (owned::Copy, rule delete_refuses). A node of
+        // a version before owned streams refuses the question, and has promised nothing
+        let owned = Control::Owned {
+            stream: stream.into(),
+        };
+        let all = &self.members().peers;
+        let answers = self.ask_peers(all, &[end(stream), owned]).await;
+        for (p, mut said) in all.iter().zip(answers) {
             // (0: no owner was promised, and the copy names no epoch: a stream that holds
             // nothing is not deleted)
-            if let Ok(ControlResp::Copy { fence, .. }) =
-                f.and_then(|f| Ok(serde_json::from_slice::<ControlResp>(&f.body)?))
+            if let Some(ControlResp::Copy { fence, .. }) = said.pop().flatten()
                 && fence > 0
             {
                 epochs.push(fence);
                 fences.push(fence);
+            }
+            if let Some(c) = said.pop().flatten().and_then(ControlResp::cursor) {
+                epochs.extend(c.iter().map(|x| x.1));
+                answered += peers.iter().any(|h| h.cfg.id == p.cfg.id) as usize;
             }
         }
         leader0_node::node::fenced(owner, &fences)?;
@@ -1196,8 +1223,9 @@ impl<T: Tenancy> NodeOf<T> {
         // each of the stream's nodes has applied the delete when this returns (a reader is
         // served by any of them, and one a moment behind would still serve the stream); with
         // one of them down a majority holds it, and repair brings along that node and every
-        // other (the record is the nodes' own: on every node)
-        let ack = self.append_to(n as u8, b, peers).await;
+        // other (the record is the nodes' own: on every node). One that did not answer above is
+        // sent it, and not waited for: a tenant waits no longer than one timeout for all of this
+        let ack = self.append_to(answered.max(n.min(2)) as u8, b, peers).await;
         anyhow::ensure!(
             ack.copies as usize >= n.min(2),
             "delete not acknowledged: {ack:?}"

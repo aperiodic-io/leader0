@@ -1264,8 +1264,9 @@ Limits.
   feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
   commit of a reader's position and a delete are on one node at a time: the first one after a
   node freezes with its connection open can time out at the tenant. A node asked for the list of
-  streams, or given a delete, asks its peers one after another, so either can time out while one
-  of them does not answer (a delete's outcome is then unknown).
+  streams, or given a delete, asks all its peers at once (`Node::ask_peers`): one timeout for
+  those that do not answer, and once their links are let go, the third of one a dial is given. A
+  delete then waits for the nodes that answered, and the others have it from repair.
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,
@@ -1389,7 +1390,7 @@ names of the streams under a prefix that hold something, in order, a page at a t
   has one; with more silent the request is refused: a short list would read as "that
   session does not exist". A stream written only by a writer that asked for one copy
   (`copies` 1) may be missing from a list while the one node that holds it is silent.
-- **Cost.** A page asks every node once (one after another, `Limitation:` in the code), and
+- **Cost.** A page asks every node once, all at a time, and
   each looks at the streams it has in RAM (trimming those past their age limit, as a read
   would) and reads the summaries from the page's start in name order (`Db::after`: the
   summaries' table is ordered by name). A stream idle on disk is named or passed over by
