@@ -10121,12 +10121,12 @@ mod props_counted {
     }
 
     /// How a peer takes a delete: which of its two questions it answers (another is refused),
-    /// how long it thinks about the second, the lists its answer names, and how long it takes
+    /// at which it waits, once asked the second, to be let go on, the lists its answer names, and how long it takes
     /// to acknowledge a batch.
     #[derive(Clone, Default)]
     struct Says {
         answers: [bool; 2],
-        thinks: Duration,
+        gate: Option<[Arc<tokio::sync::Semaphore>; 2]>,
         lists: Vec<Vec<u32>>,
         ack: Duration,
     }
@@ -10176,7 +10176,10 @@ mod props_counted {
                                     (Kind::ControlResp, r)
                                 }
                                 Ok(Control::Owned { .. }) if says.answers[1] => {
-                                    tokio::time::sleep(says.thinks).await;
+                                    if let Some([asked, go]) = &says.gate {
+                                        asked.add_permits(1);
+                                        go.acquire().await.unwrap().forget();
+                                    }
                                     (
                                         Kind::ControlResp,
                                         json(ControlResp::Copy {
@@ -10349,28 +10352,63 @@ mod props_counted {
 
     /// Why (rule Again): a node leaving the stream hands a batch to this one and lets go of it
     /// while the delete asks: this node said it had none, and so does that one, asked after.
-    /// What this node holds once the answers are in counts too.
+    /// What this node holds once the answers are in counts too, and an owner it promised by then.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_goes_above_what_this_node_was_handed_while_it_asked() {
-        let says = Says {
-            thinks: Duration::from_millis(400),
-            ..both()
-        };
-        let (at, _) = peer(1, says).await;
-        let (_d, n) = node_of([&at, DOWN]).await;
+        for owner in [false, true] {
+            let gate = [(); 2].map(|()| Arc::new(tokio::sync::Semaphore::new(0)));
+            let says = Says {
+                gate: Some(gate.clone()),
+                ..both()
+            };
+            let (at, _) = peer(1, says).await;
+            let (_d, n) = node_of([&at, DOWN]).await;
+            n.since.lock().clear();
+            let asking = n.clone();
+            let delete = tokio::spawn(async move { asking.delete_stream("s").await });
+            gate[0].acquire().await.unwrap().forget();
+            if owner {
+                let c = Control::Promise {
+                    stream: "s".into(),
+                    epoch: 50,
+                };
+                n.local.owned_control(c).await.unwrap();
+            } else {
+                let id = |epoch| LogId {
+                    stream: "s".into(),
+                    writer: "w".into(),
+                    epoch,
+                };
+                let b = Batch::encode(&id(50), 0, &[(1, b"x")]).unwrap();
+                let took = n.local.take(&[Batch::parse(b).unwrap()]).await.unwrap();
+                assert_eq!(took, [Ok(true)]);
+            }
+            gate[1].add_permits(1);
+            assert_eq!(delete.await.unwrap().unwrap(), 51, "an owner: {owner}");
+        }
+    }
+
+    /// Why: a stream on two nodes has its batches on both. A delete that one of them does not
+    /// store is not done: that one, up with this one gone, serves the stream and knows of no
+    /// delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_of_a_stream_on_two_nodes_is_on_both() {
+        let ack = Duration::from_secs(30);
+        let (at, _) = peer(1, Says { ack, ..both() }).await;
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "d0", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: at.parse().unwrap(),
+        }];
+        let n = Node::open(c).await.unwrap();
         n.since.lock().clear();
-        let asking = n.clone();
-        let delete = tokio::spawn(async move { asking.delete_stream("s").await });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let id = |epoch| LogId {
-            stream: "s".into(),
-            writer: "w".into(),
-            epoch,
-        };
-        let b = Batch::encode(&id(50), 0, &[(1, b"x")]).unwrap();
-        let took = n.local.take(&[Batch::parse(b).unwrap()]).await.unwrap();
-        assert_eq!(took, [Ok(true)]);
-        assert_eq!(delete.await.unwrap().unwrap(), 51);
+        let e = n.delete_stream("s").await.unwrap_err().to_string();
+        assert!(
+            e.contains("not acknowledged") && e.contains("nodes: [0]"),
+            "{e}"
+        );
     }
 
     /// Why: a delete's record goes to the nodes of the stream it deletes. Those of an earlier
