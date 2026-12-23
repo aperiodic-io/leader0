@@ -204,6 +204,8 @@ pub struct Mesh {
     pub floors: std::collections::HashMap<String, u64>,
     /// Where node 0's metrics listen, and a number of series a scenario noted.
     pub metrics_port: u16,
+    /// The streams of the operator's last demo, and the nodes each event's acknowledgement named.
+    pub demo_told: Vec<(String, Vec<Vec<usize>>)>,
     pub noted: usize,
     /// The keys the operator's command printed, by id.
     pub keys: std::collections::HashMap<String, String>,
@@ -628,7 +630,9 @@ pub async fn cluster(
     let gap = flags.contains("held at a gap");
     let dedup = flags.contains("dedup window");
     let dir = tempfile::tempdir().unwrap();
-    let base = NEXT_PORT.fetch_add(10, Ordering::Relaxed);
+    // (a port a node, then one for its metrics)
+    let metrics = n.max(5) as u16;
+    let base = NEXT_PORT.fetch_add(2 * metrics, Ordering::Relaxed);
     let mut cmd = Command::new(w.bin(0));
     cmd.args(["init", "--nodes", &n.to_string()])
         .args([
@@ -742,8 +746,8 @@ pub async fn cluster(
         if flags.contains("its copies are not bounded") {
             v["copy_ratio"] = 1e300.into();
         }
-        // (scraped by the metrics scenarios; the nodes' own ports are the first of the ten)
-        v["listen_metrics"] = format!("127.0.0.1:{}", base + 5 + i as u16).into();
+        // (scraped by the metrics scenarios)
+        v["listen_metrics"] = format!("127.0.0.1:{}", base + metrics + i as u16).into();
         if let Ok(mb) = stream_mb.parse::<u64>() {
             v["streams"] = serde_json::json!({ stream.clone(): { "retention_bytes": mb << 20 } });
         }
@@ -768,7 +772,7 @@ pub async fn cluster(
         }
         std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     }
-    w.metrics_port = base + 5;
+    w.metrics_port = base + metrics;
     let cf: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("cluster.json")).unwrap()).unwrap();
     let addrs: Vec<Addr> = cf["nodes"]
@@ -1296,6 +1300,106 @@ pub async fn init_copies(w: &mut Mesh, nodes: u32, copies: u64) {
                 .unwrap();
         assert_eq!(cfg["target_copies"], copies, "node {i}");
     }
+}
+
+/// The operator's demo, each stream through a node of its own: what it says holds each event.
+#[when(
+    regex = r"^the operator's demo appends (\d+) events to each of (\d+) streams with (\d+) copies$"
+)]
+pub async fn demo_many(w: &mut Mesh, count: usize, streams: usize, copies: usize) {
+    w.demo_told = vec![];
+    for s in 0..streams {
+        let stream = format!("demo-{copies}-{s}");
+        let node = (w.n - 1 - s % w.n).to_string();
+        let out = Command::new(w.bin(0))
+            .args(["demo", "--copies", &copies.to_string()])
+            .args(["--count", &count.to_string()])
+            .args(["--stream", &stream, "--node", &node, "--cluster"])
+            .arg(w.root().join("cluster.json"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // (each copy counted is named, the domains being a node each; at least those asked for:
+        // a node that confirms in time is counted past them)
+        let named: Vec<Vec<usize>> = (said.lines())
+            .filter_map(|l| {
+                let (of, nodes) = l.split_once(" copies ")?.1.split_once(" nodes ")?;
+                let nodes: Vec<usize> = serde_json::from_str(nodes).ok()?;
+                let of: usize = of.parse().ok()?;
+                (nodes.len() == of && of >= copies).then_some(nodes)
+            })
+            .collect();
+        assert_eq!(named.len(), count, "{said}");
+        w.demo_told.push((stream, named));
+    }
+}
+
+#[then(regex = r"^an acknowledgement names a node of id 32 or over$")]
+pub async fn told_past_32(w: &mut Mesh) {
+    let past = w
+        .demo_told
+        .iter()
+        .flat_map(|(_, named)| named)
+        .flatten()
+        .any(|&id| id >= 32);
+    assert!(past, "{:?}", w.demo_told);
+}
+
+/// Each node an acknowledgement named serves, from its own log, the events it named it for.
+#[then(regex = r"^every node an acknowledgement names serves what it names it for$")]
+pub async fn told_hold(w: &mut Mesh) {
+    let c = w.client();
+    for (s, named) in &w.demo_told {
+        for node in 0..w.n {
+            let want: Vec<u64> = (0..named.len() as u64)
+                .filter(|&e| named[e as usize].contains(&node))
+                .collect();
+            if want.is_empty() || w.procs.lock().unwrap()[node].is_none() {
+                continue;
+            }
+            let got = tenant_read(&c, node, s).await.unwrap();
+            assert!(
+                want.iter().all(|e| got.contains(e)),
+                "{s}, node {node}: {got:?}"
+            );
+        }
+    }
+}
+
+#[when(regex = r"^a node of id 32 or over that an acknowledgement names is killed$")]
+pub async fn kill_past_32(w: &mut Mesh) {
+    let mut named = w.demo_told.iter().flat_map(|(_, named)| named).flatten();
+    let node = *named.find(|&&id| id >= 32).expect("a node past 32");
+    w.kill(node);
+}
+
+#[then(regex = r"^every stream of the demo is read whole through node (\d+)$")]
+pub async fn told_read(w: &mut Mesh, node: usize) {
+    let c = w.client();
+    for (s, named) in &w.demo_told {
+        let got = tenant_read(&c, node, s).await.unwrap();
+        assert_eq!(got, (0..named.len() as u64).collect::<Vec<_>>(), "{s}");
+    }
+}
+
+/// `init` refuses what no cluster can be by name, before it writes anything.
+#[then(regex = r"^the operator initialising (\d+) nodes from port (\d+) is told (.+)$")]
+pub async fn init_refused(w: &mut Mesh, nodes: u32, port: u16, told: String) {
+    let dir = w.root().join("init-refused");
+    let out = Command::new(w.bin(0))
+        .args(["init", "--nodes", &nodes.to_string()])
+        .args(["--base-port", &port.to_string(), "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains(&told), "{said}");
+    assert!(!dir.exists(), "init wrote {}", dir.display());
 }
 
 /// `leader0-node demo` with no `--copies` asks for what the SDKs' producers do: two copies, or
@@ -7758,7 +7862,7 @@ pub fn members(w: &Mesh, ids: impl Iterator<Item = usize>) -> serde_json::Value 
 
 #[when(regex = r"^(\d+) nodes? (?:is|are) added to the cluster$")]
 pub async fn add_nodes(w: &mut Mesh, k: usize) {
-    let (n, base) = (w.n, w.metrics_port - 5);
+    let (n, base) = (w.n, w.metrics_port - w.n.max(5) as u16);
     w.began = n;
     let root = w.root().to_path_buf();
     let read = |f: &str| -> serde_json::Value {

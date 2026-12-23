@@ -180,6 +180,9 @@ async fn quickstart(w: &mut Mesh) {
                 "popped {'role': 'assistant', 'content': 'hi'}",
                 "history [{'role': 'user', 'content': 'hello'}]",
             ],
+            t if kind == "js" && t.contains("Leader0SessionStore(") => {
+                &["the latest is this one: true", "[ 'hello', 'hi' ]"]
+            }
             t if t.contains("Leader0SessionStore(") => {
                 &["the latest is this one: True", "['hello', 'hi']"]
             }
@@ -211,7 +214,7 @@ async fn quickstart(w: &mut Mesh) {
     }
     let of = |k: &str| kinds.iter().filter(|kind| *kind == k).count();
     let ran = [of("sh"), of("js"), of("python")];
-    assert_eq!(ran, [6, 4, 7], "the page's blocks: {kinds:?}");
+    assert_eq!(ran, [6, 5, 7], "the page's blocks: {kinds:?}");
 }
 
 /// The page is the test: its `sh` blocks run in one shell, in order, with what the run printed

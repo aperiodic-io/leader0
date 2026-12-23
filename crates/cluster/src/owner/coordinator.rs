@@ -230,7 +230,7 @@ pub struct Coordinator {
     floor_seen: u64,
     /// The lists the nodes that answered this operation named (`ControlResp::Copy`'s
     /// `lists`): an operation is taken by a majority of each (`enough`).
-    heard: Vec<u32>,
+    heard: Vec<Vec<u32>>,
     /// An append's outcome is unknown: the owner takes no other until it takes over again.
     poisoned: bool,
     /// How much of its log the owner knows acknowledged (`Control::Own`'s `acked`).
@@ -981,7 +981,7 @@ impl Coordinator {
         let (mut why, mut heard) = (vec![], vec![]);
         for (node, a) in answers {
             if let Some(a) = &a {
-                heard.extend(&a.4);
+                heard.extend(a.4.iter().cloned());
             }
             let answer = a.map(|(log, held, refused, ckpt, _)| (log, held, refused, ckpt));
             match decide::promise_answer(node, answer) {
