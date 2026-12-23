@@ -27,7 +27,10 @@ export function reply(sock: net.Socket, kind: number, id: number, body: Uint8Arr
   if (!sock.destroyed) sock.write(encodeFrame(kind, id, typeof body === "string" ? enc.encode(body) : body));
 }
 
-export const ack = (status: number, copies = 2): Uint8Array => Uint8Array.of(status, copies, 0, 0, 0, 0, 0, 0, 0, 0);
+/** An ack as a node of peer protocol 12 sends it: held by nodes 1 and 40. */
+export const ack = (status: number, copies = 2): Uint8Array => Uint8Array.of(0x80 | status, copies, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 40, 0, 0, 0);
+/** An ack as a node before peer protocol 12 sends it: held by nodes 0 and 1. */
+export const oldAck = (status: number, copies = 2): Uint8Array => Uint8Array.of(status, copies, 3, 0, 0, 0, 0, 0, 0, 0);
 
 export class FakeNode {
   readonly server: net.Server;

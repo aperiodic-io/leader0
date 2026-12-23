@@ -23,6 +23,7 @@ type fakeNode struct {
 	fail     string
 	hold     time.Duration
 	unknown  bool
+	old      bool // acks in the layout before protocol 12
 
 	mu      sync.Mutex
 	alone   map[string]int // batches appended alone
@@ -59,7 +60,13 @@ func (n *fakeNode) conn(c net.Conn) {
 		copy(f[5:13], id)
 		c.Write(f)
 	}
-	ack := func(status byte) []byte { return []byte{status, 2, 0, 0, 0, 0, 0, 0, 0, 0} }
+	// (in the ack of protocol 12, held by nodes 1 and 40, or in the one before it)
+	ack := func(status byte) []byte {
+		if n.old {
+			return []byte{status, 2, 3, 0, 0, 0, 0, 0, 0, 0}
+		}
+		return []byte{ackByID | status, 2, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 40, 0, 0, 0}
+	}
 	for {
 		var hdr [13]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -127,7 +134,7 @@ func (n *fakeNode) conn(c net.Conn) {
 				case "error":
 					answer(kindError, id, []byte("no"))
 				case "short":
-					answer(kindAck, id, acks[10:])
+					answer(kindAck, id, acks[len(ack(0)):])
 				default:
 					answer(kindAck, id, acks)
 				}
@@ -162,8 +169,9 @@ func TestAppendsWaitingForANodeShareAFrameAndAnUnknownOneIsRetried(t *testing.T)
 	// together. The batch the node answers Unknown in a frame is the first (sent alone: answered,
 	// not retried) or one that waits (in a frame: retried until it is answered). Which one went
 	// first was the goroutines' order before, and the first going alone failed the count.
+	// Both layouts of the ack are read, alone and in a frame.
 	for _, u := range []int{0, 7} {
-		n := &fakeNode{protocol: peerProtocol, alone: map[string]int{}, hold: 100 * time.Millisecond}
+		n := &fakeNode{protocol: peerProtocol, old: u == 0, alone: map[string]int{}, hold: 100 * time.Millisecond}
 		a := n.serve(t)
 		cl, _ := Connect([]string{a}, "t")
 		cl.AppendWindow = 1
@@ -221,8 +229,8 @@ func TestAppendsWaitingForANodeShareAFrameAndAnUnknownOneIsRetried(t *testing.T)
 func TestEachAppendOfAFailedFrameIsRetried(t *testing.T) {
 	// Why: a frame whose answer is an error, or not one ack per append, settles none of its
 	// appends: each is retried, and none is taken as stored from another's ack.
-	for _, fail := range []string{"error", "short"} {
-		n := &fakeNode{protocol: peerProtocol, fail: fail, alone: map[string]int{}, hold: 50 * time.Millisecond}
+	for i, fail := range []string{"error", "short", "short"} {
+		n := &fakeNode{protocol: peerProtocol, fail: fail, old: i == 2, alone: map[string]int{}, hold: 50 * time.Millisecond}
 		a := n.serve(t)
 		cl, _ := Connect([]string{a}, "t")
 		cl.AppendWindow = 1

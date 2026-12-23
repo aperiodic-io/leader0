@@ -902,6 +902,10 @@ type tries struct {
 
 // settle takes attempt t.attempt's answer: whether it settles the append, and its outcome.
 func (t *tries) settle(f frame, err error) (bool, error) {
+	var status byte
+	if len(f.body) > 0 {
+		status = f.body[0] &^ ackByID
+	}
 	switch {
 	case errors.Is(err, ErrOldProtocol):
 		// a deployment to fix, not a node to fail over from (it was sent nothing); the
@@ -912,19 +916,19 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 		return true, err
 	case err != nil:
 		t.last, t.unknown = err, true
-	case f.kind != kindAck || len(f.body) != 10:
+	case f.kind != kindAck || ackLen(f.body) != len(f.body):
 		t.last = fmt.Errorf("leader0: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
-	case f.body[0] <= 1: // Ok, Duplicate
+	case status <= 1: // Ok, Duplicate
 		return true, nil
 	// Conflict, Rejected: none of it stored, unless an attempt before whose outcome was unknown
 	// stored it (the Pipeline model's `unsure`)
-	case (f.body[0] == 2 || f.body[0] == 4) && t.unknown:
-		return true, fmt.Errorf("%w after %d attempts: %v, then refused (%w)", ErrOutcomeUnknown, t.attempt, t.last, ackStatus(f.body[0]))
-	case f.body[0] == 2 || f.body[0] == 4:
-		return true, fmt.Errorf("%w (%w)", ErrRefused, ackStatus(f.body[0]))
+	case (status == 2 || status == 4) && t.unknown:
+		return true, fmt.Errorf("%w after %d attempts: %v, then refused (%w)", ErrOutcomeUnknown, t.attempt, t.last, ackStatus(status))
+	case status == 2 || status == 4:
+		return true, fmt.Errorf("%w (%w)", ErrRefused, ackStatus(status))
 	default: // Unknown: fewer copies than asked; retry
 		t.unknown = true
-		t.last = fmt.Errorf("leader0: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
+		t.last = fmt.Errorf("leader0: append outcome unknown (status %d, %d copies)", status, f.body[1])
 	}
 	return false, nil
 }
@@ -1375,7 +1379,8 @@ func (cl *Client) newest(ctx context.Context, stream, writer string) uint64 {
 // nextEpoch is a producer's epoch after a refusal: above its own (`old`), and above `newest`,
 // the newest epoch of its writer a node fences below (0: none known), whatever the clock (`now`)
 // reads, saturating at MaxUint64 (the CursorBound model in crates/models/src/cursor.rs,
-// NewestPlusOne; Rust's next_epoch).
+// NewestPlusOne; Rust's next_epoch). An owner's claim after a refusal is one of no `old`, past the
+// fence named (Own; the OwnedClockAhead model, past_fence).
 func nextEpoch(now, old, newest uint64) uint64 {
 	up := func(e uint64) uint64 { return e + min(1, ^uint64(0)-e) }
 	return max(now, up(old), up(newest))

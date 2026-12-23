@@ -10,6 +10,7 @@ Feature: One command runs a node and its door on a developer's machine
     When the developer runs "leader0-gateway-community dev" in an empty directory
     Then it prints the door's URL on a loopback address, a key for the streams under "dev/" and the viewer's link
     And every block of the quickstart runs as it is printed, against what it printed
+    And the sh blocks of docs/DURABLE-STREAMS.md run as they are printed, and print what the page says
     When a client with no SDK appends 5 events to stream "dev/session-1" with the printed key
     And the developer's "leader0-gateway-community dev" is killed and run again in the same directory
     Then it prints the same key as before

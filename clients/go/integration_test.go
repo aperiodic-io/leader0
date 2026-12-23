@@ -182,7 +182,9 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 	}
 	cfg["streams"] = map[string]any{"state": map[string]any{"compacted": true}}
 	cfg["dedup_window_ms"] = 300000 // (off unless configured: replicas' copies are dropped)
-	cfg["rpc_timeout_ms"] = 300
+	// (every SDK's test cluster: a claim waits this long for its peers' promises,
+	// and at 300 ms a busy runner failed claims)
+	cfg["rpc_timeout_ms"] = 1000
 	if edit != nil {
 		edit(cfg)
 	}
