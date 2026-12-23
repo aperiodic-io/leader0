@@ -1731,7 +1731,9 @@ mod model_append_many {
     /// Why: a tenant's client goes by the door's ack: refused, its batch is stored nowhere and it
     /// may give it up; unknown, it sends the same batch again. A node's refusal is passed on as
     /// it is, but after a node that took the batch and never answered (it may store it yet) the
-    /// outcome is unknown, and so it is with no node up.
+    /// outcome is unknown, and so it is with no node up. A read is answered by the next node
+    /// meanwhile; a commit is at no other node until the first one's time is over, and a delete
+    /// that node took is sent to no other at all.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_append_the_nodes_refuse_or_do_not_answer_is_said_so() {
         let dir = tempfile::tempdir().unwrap();
@@ -1782,6 +1784,38 @@ mod model_append_many {
             let a = Ack::decode(a.unwrap().body).unwrap();
             assert_eq!(a.status, want, "{nodes}: {a:?}");
         }
+        let nodes = format!("tcp://{silent_at}\", \"tcp://{at}");
+        let read = || Control::CursorAt {
+            stream: log.stream.clone(),
+            time_ms: u64::MAX,
+        };
+        let commit = Control::Commit {
+            group: "g".into(),
+            stream: log.stream.clone(),
+            cursor: vec![("w".into(), 1, 1)],
+            generation: 0,
+        };
+        let delete = Control::Delete {
+            stream: log.stream.clone(),
+        };
+        let t = Duration::from_millis(1500); // (the door's for a node)
+        for (q, waits, want) in [
+            (read(), false, Kind::ControlResp),
+            (commit, true, Kind::ControlResp),
+            (delete, true, Kind::Error),
+        ] {
+            let (c, _) = open_door(&nodes).await;
+            let body = Bytes::from(serde_json::to_vec(&q).unwrap());
+            let from = crate::clock::now();
+            let r = c.raw(Kind::Control, body, Duration::from_secs(10)).await;
+            let (r, took) = (r.unwrap(), crate::clock::now() - from);
+            assert_eq!((r.kind, took >= t), (want, waits), "{q:?} took {took:?}");
+        }
+        let (c, _) = open_door(&format!("tcp://{at}")).await;
+        let body = Bytes::from(serde_json::to_vec(&read()).unwrap());
+        let end = c.call(Kind::Control, body, t).await.unwrap();
+        let end = ControlResp::decode(&end.body).unwrap().cursor();
+        assert_eq!(end, Some(vec![("w".into(), 1, 1)]), "the delete went on");
     }
 
     /// Why: `Control::ScopeOf` says what any tenant's key opens, from a digest: the nodes

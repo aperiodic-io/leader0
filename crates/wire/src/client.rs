@@ -1541,6 +1541,44 @@ mod props {
         (addr, sent)
     }
 
+    /// Why: a node slow to take a dial (busy, not frozen) still answers: one that takes longer
+    /// than the next is given to be asked too is waited for all the same, where the request may
+    /// be at two nodes, or no node is left. Only a request that may not is taken past it.
+    #[tokio::test]
+    async fn a_request_in_turn_waits_for_a_slow_dial_when_nothing_else_is_left() {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow: Addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let mut body = f.body;
+                        if f.kind == Kind::Hello {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            body = PEER_PROTOCOL.to_le_bytes().to_vec().into();
+                        }
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(Kind::ControlResp, f.req_id, body).encode_into(&mut out);
+                        c.write_all(&out).await.unwrap();
+                    }
+                });
+            }
+        });
+        for (repeat, others, ok) in [(true, 1, true), (false, 0, true), (false, 1, false)] {
+            let mut nodes = vec![slow.clone()];
+            nodes.extend((0..others).map(|_| frozen()));
+            let mut mc = MeshClient::new(nodes, "tok".into()).unwrap();
+            Arc::get_mut(&mut mc).unwrap().rpc_timeout = Duration::from_millis(900);
+            let q = Bytes::from_static(b"q");
+            let r = mc.ask_in_turn(0, Kind::Control, q, repeat, Ok).await;
+            assert_eq!(r.is_ok(), ok, "{repeat}, {others} others: {r:?}");
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
