@@ -1413,6 +1413,51 @@ mod props {
     }
 }
 
+/// The steps of `suspend` and `resume` against a node (the Suspend model, `every`).
+#[cfg(test)]
+mod model_suspend {
+    use super::*;
+
+    /// Why: whoever runs the command copies the prefix once it returns, so it returns only when
+    /// each step holds: nothing is suspended while a node has not said it knows how, nothing is
+    /// quiet before a node says so, and a run that another has passed ends as an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_command_ends_once_every_node_goes_by_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = leader0_node::test_util::single(0, "a", d.path().into(), "t".into());
+        cfg.control = true;
+        let (held, at) = leader0_node::test_util::reserve();
+        cfg.listen_tcp = Some(at);
+        let c = MeshClient::new(vec![format!("tcp://{at}").parse().unwrap()], "t".into()).unwrap();
+        let soon = std::time::Duration::from_millis(500);
+        let down = tokio::time::timeout(soon, known(&c, "a/", 2)).await;
+        assert!(down.is_err(), "a node that is down is waited for: {down:?}");
+        let node = crate::node::Node::open(cfg).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        drop(held);
+        let of = ["a/".to_string()];
+        let steps = async {
+            known(&c, "a/", 2).await.unwrap();
+            let early = tokio::time::timeout(soon, quiet(&c, &of, 2)).await;
+            assert!(early.is_err(), "not suspended yet: {early:?}");
+            suspend(&c, &of, Some(Level::Writes), 2, false)
+                .await
+                .unwrap();
+            quiet(&c, &of, 2).await.unwrap();
+            let e = suspend(&c, &of, None, 1, false).await.unwrap_err();
+            assert!(e.to_string().contains("a later run"), "{e}");
+            let e = quiet(&c, &of, 1).await.unwrap_err();
+            assert!(e.to_string().contains("a later run"), "{e}");
+            suspend(&c, &of, None, 3, false).await.unwrap();
+            let e = quiet(&c, &of, 3).await.unwrap_err();
+            assert!(e.to_string().contains("is not suspended"), "{e}");
+        };
+        let within = std::time::Duration::from_secs(60);
+        tokio::time::timeout(within, steps).await.unwrap();
+        node.shutdown().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
