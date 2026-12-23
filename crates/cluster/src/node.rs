@@ -723,7 +723,7 @@ pub struct NodeOf<T: Tenancy> {
     members: parking_lot::RwLock<Arc<Members>>,
     /// (tokio's: its holder writes the placement (streams.redb), and a waiter waits off its
     /// worker, which a stalled disk held as long: an earlier change)
-    adopting: tokio::sync::Mutex<()>,
+    pub(crate) adopting: tokio::sync::Mutex<()>,
     /// Streams the node holds and is no longer a node of: handed off, then given up
     /// (`hand_off`). `look`: the list changed, or the node started before it had handed all of
     /// them off, and its streams are looked through for them.
@@ -2467,6 +2467,9 @@ impl<T: Tenancy> NodeOf<T> {
             self.followed.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
+        // (before the list: an answer reads the list first, and must not say that the node settled
+        // under one it has just taken, or the next is given over it; `unsettled` in cli.rs)
+        self.handed_off.store(false, Ordering::Release);
         *self.members.write() = Arc::new(new);
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
@@ -2478,7 +2481,6 @@ impl<T: Tenancy> NodeOf<T> {
             });
             !m.is_empty()
         });
-        self.handed_off.store(false, Ordering::Release);
         *self.settle_waits.lock() = None;
         self.look.store(true, Ordering::Release);
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks

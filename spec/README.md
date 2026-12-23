@@ -3613,7 +3613,9 @@ and on one list and none is being given (1,074,906 and 1,076,989).
 `model_place_logged` in `crates/cluster/tests/cluster.rs` and `cli::model_place` (the first: each failed first: a second list of a version
 was taken, a list was taken without a majority, and a node not handed the list never had it), the
 gate (`cli::props::a_list_the_log_gave_and_no_node_goes_by_yet_stands_in_the_way_of_the_next`, failed
-first), the answer's codec
+first; the command's use of it, `cli::model_place::a_list_is_refused_while_no_node_goes_by_the_one_the_log_has`),
+that no node says it settled under a list it just took
+(`a_node_never_says_that_it_settled_under_a_list_it_just_took`, failed first), the answer's codec
 (`proto::props::a_placement_says_whether_and_what_the_log_gave`), and on real nodes
 `features/place-log.feature`.
 
@@ -3623,6 +3625,9 @@ first), the answer's codec
   heard of is then not in the log; the node declines to give the one after it
   (`a_node_gives_no_list_made_from_one_it_does_not_know_of`, failed first) and gives no other of the
   version it goes by (`a_node_gives_no_other_list_of_the_version_it_goes_by`, failed first).
+- The giver of the model reads every node in one step, and `place` asks one after another. A node says that
+  it settled under a list until it goes by a newer one, and a list of the log's that the reads missed makes
+  the next one older than the log's last, which `from` refuses.
 - `place` reads the settings once. With the setting being turned on, a node that has it on and did not
   answer is handed the list too, and commits it if it is back by then. With one giver that is the same
   list; with two at once the log may hold one of a version and a node that has it off go by the other,

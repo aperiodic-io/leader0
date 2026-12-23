@@ -1758,6 +1758,63 @@ mod model_place {
         );
     }
 
+    /// Why (ListLog rule `gate`): the log has a list that no node goes by yet, and each says that it
+    /// settled under the one before. An operator who gives the next is refused, as told by the
+    /// log's list and not by the nodes' own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_is_refused_while_no_node_goes_by_the_one_the_log_has() {
+        let f = four().await;
+        let c = client_from(&f.file).unwrap();
+        // (no node goes by a list while this is held)
+        let mut held = vec![];
+        for n in &f.nodes {
+            held.push(n.adopting.lock().await);
+        }
+        let mut slow = std::sync::Arc::into_inner(client_from(&f.file).unwrap()).unwrap();
+        slow.rpc_timeout = Duration::from_secs(60);
+        let first = place(&f, 1, 3);
+        let nodes = f.file.with_file_name("nodes.json");
+        std::fs::write(&nodes, serde_json::to_vec(&f.list).unwrap()).unwrap();
+        let refused = async {
+            let t = crate::clock::now();
+            for i in 0..3 {
+                loop {
+                    let has = c.control(i, &Control::Placement { have: None }).await;
+                    let Ok(ControlResp::Placement {
+                        version,
+                        logged,
+                        settled,
+                        ..
+                    }) = has
+                    else {
+                        panic!("{has:?}")
+                    };
+                    assert_eq!((version, settled), (0, true));
+                    if logged == Some(1) {
+                        break;
+                    }
+                    assert!(
+                        crate::clock::now() - t < LEARN,
+                        "the log never had the list"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            let next = Cmd::Place {
+                cluster: f.file.clone(),
+                nodes,
+                force: false,
+            };
+            run::<NoTenants>(next, None).await
+        };
+        let e = tokio::select! {
+            e = refused => e.expect_err("given over a list no node goes by"),
+            _ = hand(&slow, 0, &first) => panic!("went by the list"),
+        };
+        let e = format!("{e:#}");
+        assert!(e.starts_with("nodes [0, 1, 2, 3] have not settled"), "{e}");
+    }
+
     /// Why (mutants): of two lists given one version the cluster ends on one, and an operator told
     /// that theirs was given when it lost would go on as if the nodes it adds were in.
     #[test]
