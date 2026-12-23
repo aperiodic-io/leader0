@@ -288,7 +288,10 @@ mod model {
         assert_eq!(node.admissions_now(), 0);
         let (n, f) = (node.clone(), append("a/s"));
         let before = tokio::spawn(async move { admitted(&n, f, Ident::Client).await });
-        while node.admissions_now() == 0 {
+        for _ in 0..5000 {
+            if node.admissions_now() > 0 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(node.admissions_now(), 1);
