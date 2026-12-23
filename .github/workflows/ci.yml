@@ -291,8 +291,8 @@ jobs:
           [ -z "$failed" ]
       # (the agents' scenarios run the SDKs and other tools' clients against the gateway: the SDKs'
       # codec, node, and python3 with the OpenTelemetry SDK, what docs/QUERY-TRACES.md's examples
-      # import, the A2A SDK, the OpenAI Agents SDK, and docs/OTLP.md's LangSmith and OpenInference,
-      # these three pinned and hashed whole)
+      # import, the A2A SDK, the OpenAI and Claude Agent SDKs, and docs/OTLP.md's LangSmith and
+      # OpenInference, all pinned and hashed whole)
       - run: clients/codec/build.sh
       - run: |
           python3 -m venv "$RUNNER_TEMP/agents" && export PATH="$RUNNER_TEMP/agents/bin:$PATH"

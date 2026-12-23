@@ -33,7 +33,7 @@ dependencies = []
 
 [project.optional-dependencies]
 zstd = ["zstandard>=0.22; python_version < '3.14'"]
-test = ["pytest>=8", "hypothesis>=6.100", "coverage[toml]>=7.4", "xxhash>=3.4"]
+test = ["pytest>=8", "hypothesis>=6.100", "coverage[toml]>=7.4", "xxhash>=3.4", "anyio>=4.1"]
 dev = ["leader0-client[test,zstd]", "mypy>=1.10", "ruff>=0.5"]
 
 [project.urls]
@@ -72,6 +72,15 @@ files = ["src", "tests"]
 [[tool.mypy.overrides]]
 module = ["zstandard", "xxhash", "compression.*"]
 ignore_missing_imports = true
+
+# (not installed for the lint: 160 MB, the Claude Code CLI with it)
+[[tool.mypy.overrides]]
+module = ["claude_agent_sdk"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["leader0_client.claude_agent_sdk"]
+disallow_subclassing_any = false
 
 # Limitation: the gateway client's tests are unannotated; annotate them when one changes shape
 [[tool.mypy.overrides]]

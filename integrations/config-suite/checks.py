@@ -134,3 +134,57 @@ def airflow(gw):
     assert {"dag_run.capital", "task_run.answer"} <= set(got), sorted(got)
     assert got["task_run.answer"]["airflow.task_instance.state"] == "success", got["task_run.answer"]
     assert len(gw.streams()) == 1, gw.streams()
+
+
+def durable(gw, stream):
+    """What a Durable Streams stream holds, read from its start."""
+    return gw.raw(f"/v1/stream/{stream}?offset=-1")
+
+
+def durable_client(gw):
+    # (the page runs the app twice: what a restarted writer appends is stored too)
+    assert json.loads(durable(gw, "chat")) == [{"n": n} for n in (1, 2, 3, 4)] * 2, durable(gw, "chat")
+    assert '[{"n":1},{"n":2},{"n":3},{"n":4}]' in gw.said, gw.said
+
+
+def durable_state(gw):
+    got = [(e["headers"]["operation"], e["key"]) for e in json.loads(durable(gw, "state"))]
+    assert got == [("insert", "1"), ("insert", "2"), ("update", "1"), ("delete", "2"), ("insert", "3")], got
+    assert "Ada L\nGrace" in gw.said, gw.said
+
+
+def y_durable_streams(gw):
+    assert "same" in gw.said.split(), gw.said
+    # (compaction ran: the document is a snapshot and the updates since, both at the gateway)
+    names = [s for s in gw.streams() if s.startswith("dev/yjs/demo/docs/notes/")]
+    snapshots = [s for s in names if "/.snapshots/" in s]
+    assert snapshots, names
+    assert b"of the notes" in durable(gw, snapshots[-1].removeprefix("dev/")), snapshots
+
+
+def tanstack_ai(gw):
+    assert "resumed: Paris is the capital of France." in gw.said, gw.said
+    held = durable(gw, "runs%2Frun-1")
+    assert b"is the capital " in held and b"RUN_FINISHED" in held, held
+
+
+# A fork is a copy here: what a deleted source leaves its forks is the one thing the protocol's
+# suite asks that the gateway does not do (docs/integrations/DURABLE-STREAMS.md).
+CONFORMANCE_FAILS = sorted([
+    "should block re-creation of soft-deleted source (PUT returns 409)",
+    "should cascade GC through three levels",
+    "should cascade GC when last fork is deleted",
+    "should preserve data when deleting middle of chain",
+    "should return 409 for fork from soft-deleted source",
+    "should return 410 for DELETE on soft-deleted source",
+    "should return 410 for GET on soft-deleted source",
+    "should return 410 for POST on soft-deleted source",
+    "should soft-delete source while fork exists — fork still reads",
+])
+
+
+def durable_conformance(gw):
+    report = json.loads((gw.work / "report.json").read_text())
+    failed = sorted(t["title"] for f in report["testResults"] for t in f["assertionResults"] if t["status"] == "failed")
+    assert failed == CONFORMANCE_FAILS, f"failed {failed}"
+    assert report["numPassedTests"] >= 320, report["numPassedTests"]

@@ -1,0 +1,10 @@
+{
+  "name": "config-suite-durable-conformance",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@durable-streams/server-conformance-tests": "0.3.7",
+    "vitest": "4.1.12"
+  }
+}
