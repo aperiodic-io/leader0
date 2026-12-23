@@ -516,6 +516,20 @@ mod tests {
         assert_eq!(space(BOTH, 1), 45_171);
     }
 
+    /// Why: a config whose list lacks a node can give the same outcome, and checks less than its
+    /// name says.
+    #[test]
+    fn each_config_s_lists_have_as_many_nodes_as_it_says() {
+        let n = |l: [List; LISTS]| l.map(|l| (l.nodes.count_ones(), l.stream.count_ones()));
+        assert_eq!(n(LOWERED), [(4, 3), (4, 2), (4, 2)]);
+        assert_eq!(n(LOWERED_OUT), [(4, 3), (3, 2), (3, 2)]);
+        assert_eq!(n(LOWERED_RAISED), [(4, 3), (4, 2), (4, 3)]);
+        assert_eq!(n(RAISED), [(4, 2), (3, 3), (3, 3)]);
+        assert_eq!(n(OUT_THEN_RAISED), [(4, 2), (3, 2), (3, 3)]);
+        assert_eq!(n(HOLDERS), [(5, 2), (4, 2), (2, 2)]);
+        assert_eq!(n(BOTH), [(4, 2), (2, 2), (2, 2)]);
+    }
+
     /// Why: the outcomes above hold with some steps of the model wrong, as another order of steps
     /// reaches the same states. Each is held here by what it is of the code: a node looks once it
     /// is back, and settles only after; a new list has no node down of an older one's; and a list
