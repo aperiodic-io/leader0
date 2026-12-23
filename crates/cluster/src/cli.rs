@@ -3,9 +3,9 @@
 //! has none).
 
 use crate::client::{MeshClient, Writer};
-use crate::control::{NoTenants, Tenancy};
+use crate::control::{Level, NoTenants, Tenancy};
 use crate::node::{NodeConfig, NodeOf, PeerConfig};
-use crate::proto::{Control, ControlResp, Member};
+use crate::proto::{Control, ControlResp, ListBefore, Member};
 use crate::transport::Addr;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -175,6 +175,34 @@ pub enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// Suspend the writes to every stream of a prefix, and with `--reads` its reads too, until
+    /// `resume`: clients are answered to ask again. Ends once every node has said that it goes
+    /// by it and has answered what it took before; `--cluster` has to name every node.
+    Suspend {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        #[arg(long)]
+        reads: bool,
+        /// Go on from a run that died: a prefix that it had lifted, or never suspended, stays so,
+        /// and the command says that and fails; none of that run's commands counts after this.
+        #[arg(long)]
+        take: bool,
+        /// This run's number: a command of a lower one than a prefix has seen is refused, so
+        /// one that arrives late changes nothing. The time in milliseconds, unless given.
+        #[arg(long)]
+        token: Option<u64>,
+    },
+    /// Lift the suspension of a prefix (`suspend`).
+    Resume {
+        #[arg(long)]
+        cluster: PathBuf,
+        #[arg(long, required = true)]
+        prefix: Vec<String>,
+        #[arg(long)]
+        token: Option<u64>,
+    },
     /// The control plane's voters and learners, and its leader, as one node has them. With
     /// `--promote ID`, `--demote ID` or `--replace DEAD --with ID`, after the leader made that
     /// change, one voter at a time: a learner promoted must answer and hold the log, and no
@@ -220,7 +248,10 @@ pub enum Cmd {
     /// takes out a node that does not answer together with another: the other may have the only
     /// copy left of events both acknowledged. Take the silent node out alone, let the cluster
     /// settle, then the other. `--force` gives the list anyway, says so, and can lose
-    /// acknowledged events.
+    /// acknowledged events. A list says which one came before it, for a node that was down for
+    /// that one. After `--force` that can be too little: a node down for several lists may
+    /// tell a reader a stream has ended while it lacks batches acknowledged meanwhile, until it
+    /// settles.
     ///
     /// A node may name its placement group (`"group": 0`): streams are then on nodes of one
     /// group. `--groups-of N` lays the nodes that name none out in new groups of N (12 if not
@@ -244,6 +275,126 @@ const GROUPS_OF: &str = "12";
 pub enum Runtime {
     MultiThread,
     CurrentThread,
+}
+
+/// Waits until every node has said that it knows of suspensions: a node of a version before
+/// them cannot read the command in the control plane's log, and takes nothing after it. (So
+/// a node that is down is waited for before anything is suspended.)
+pub async fn known(c: &MeshClient, prefix: &str, token: u64) -> Result<()> {
+    let asked = Control::Suspension {
+        prefix: prefix.into(),
+        token,
+    };
+    for at in 0..c.node_count() {
+        let mut told = false;
+        while let Err(e) = c.control(at, &asked).await {
+            let e = format!("{e:#}");
+            anyhow::ensure!(
+                !e.contains("unknown variant"),
+                "node {at} of --cluster runs a version without `suspend`: upgrade every node first"
+            );
+            if !std::mem::replace(&mut told, true) {
+                eprintln!("waiting for node {at} of --cluster: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Commits a suspension, or its end (None), through a node that answers. Sent again while there
+/// is no leader (one may have just died): its token makes it the same command.
+async fn suspend(
+    c: &MeshClient,
+    of: &[String],
+    level: Option<Level>,
+    token: u64,
+    take: bool,
+) -> Result<()> {
+    let asked = Control::Suspend {
+        prefixes: of.to_vec(),
+        level,
+        token,
+        take,
+    };
+    println!("token {token}");
+    let mut last = None;
+    for _ in 0..30 {
+        for node in 0..c.node_count() {
+            match c.control(node, &asked).await {
+                Ok(ControlResp::Suspended { refused: None }) => return Ok(()),
+                Ok(ControlResp::Suspended { refused: Some(why) }) => {
+                    anyhow::bail!("refused: {why}")
+                }
+                Ok(r) => anyhow::bail!("unexpected {r:?}"),
+                Err(e) => last = Some(e),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let last = last.unwrap_or_else(|| anyhow::anyhow!("no nodes"));
+    Err(last.context(format!(
+        "whether it took is not known: run it again with --token {token}"
+    )))
+}
+
+/// Waits until every node says that the prefixes are quiet (the Suspend model, `every`). A node
+/// that is down is waited for: it may still have what it took on its way.
+pub async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
+    let mut said = std::collections::BTreeSet::new();
+    let mut nodes = std::collections::BTreeSet::new();
+    for at in 0..c.node_count() {
+        for prefix in of {
+            let asked = Control::Suspension {
+                prefix: prefix.clone(),
+                token,
+            };
+            let mut told = false;
+            loop {
+                match c.control(at, &asked).await {
+                    Ok(ControlResp::Suspension {
+                        node, quiet: true, ..
+                    }) => {
+                        said.insert(node);
+                        break;
+                    }
+                    Ok(ControlResp::Suspension { now: Some(now), .. }) if now.token > token => {
+                        anyhow::bail!("a later run has suspended or lifted {prefix:?}")
+                    }
+                    Ok(ControlResp::Suspension { now: Some(now), .. })
+                        if now.token == token && now.level.is_none() =>
+                    {
+                        anyhow::bail!("{prefix:?} is not suspended: its clients may be back")
+                    }
+                    r if !std::mem::replace(&mut told, true) => {
+                        eprintln!("waiting for node {at} of --cluster: {r:?}")
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+        // (every node's list: one may not have the newest yet)
+        if let ControlResp::Placement { nodes: list, .. } = c
+            .control(
+                at,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await?
+        {
+            nodes.extend(list.iter().map(|n| n.id));
+        }
+    }
+    let missing: Vec<&u32> = nodes.difference(&said).collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "nodes {missing:?} are in the cluster and not in --cluster: it has to name every one"
+    );
+    println!("quiet on {} nodes", nodes.len());
+    Ok(())
 }
 
 /// The change `voters` asks for, if any (clap keeps the flags apart).
@@ -336,6 +487,13 @@ fn groups_said(nodes: &[crate::proto::Member], groups: &[crate::proto::Group]) -
     groups.iter().map(line).collect()
 }
 
+/// The list the new one comes after, of those the nodes go by: the newest an operator gave. A node
+/// down since an older one skipped it (`Control::Place`'s `before`).
+fn list_before(has: Vec<ListBefore>) -> Option<ListBefore> {
+    let given = has.into_iter().filter(|l| l.version > 0);
+    given.max_by_key(|l| l.version)
+}
+
 /// A node's answer `has` (`Control::Placement`) is the list `place` gives: the same version,
 /// nodes (in any order) and rules.
 fn goes_by(has: &ControlResp, place: &Control) -> bool {
@@ -356,6 +514,7 @@ fn goes_by(has: &ControlResp, place: &Control) -> bool {
                 version,
                 nodes,
                 rules,
+                ..
             },
         ) => v == version && r == rules && sorted(n) == sorted(nodes),
         _ => false,
@@ -768,6 +927,29 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             );
             Ok(())
         }
+        Cmd::Suspend {
+            cluster,
+            prefix,
+            reads,
+            take,
+            token,
+        } => {
+            let level = if reads { Level::Reads } else { Level::Writes };
+            let token = token.unwrap_or_else(leader0_node::store::now_ms);
+            let c = client_from(&cluster)?;
+            known(&c, &prefix[0], token).await?;
+            suspend(&c, &prefix, Some(level), token, take).await?;
+            quiet(&c, &prefix, token).await
+        }
+        Cmd::Resume {
+            cluster,
+            prefix,
+            token,
+        } => {
+            let token = token.unwrap_or_else(leader0_node::store::now_ms);
+            let c = client_from(&cluster)?;
+            suspend(&c, &prefix, None, token, false).await
+        }
         Cmd::Voters {
             cluster,
             node,
@@ -904,9 +1086,17 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let mut file: PlaceFile = read_json(&nodes)?;
             // one above the newest list any node goes by, placing streams as that list does
             // unless the file says how
-            let (mut lists, mut on, mut said) = (vec![], vec![], vec![]);
+            let (mut lists, mut on, mut said, mut has) = (vec![], vec![], vec![], vec![]);
             for i in 0..c.node_count() {
-                let answer = c.control(i, &Control::Placement { have: None }).await;
+                let answer = c
+                    .control(
+                        i,
+                        &Control::Placement {
+                            have: None,
+                            last: None,
+                        },
+                    )
+                    .await;
                 said.push(match answer {
                     Ok(ControlResp::Placement {
                         version,
@@ -915,8 +1105,13 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                         settled,
                         ..
                     }) => {
-                        lists.push((version, rules));
-                        on.push((version, nodes));
+                        lists.push((version, rules.clone()));
+                        on.push((version, nodes.clone()));
+                        has.push(ListBefore {
+                            version,
+                            nodes,
+                            rules,
+                        });
                         Some((version, settled))
                     }
                     _ => None,
@@ -958,7 +1153,13 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     Ok(addr) => {
                         let at = peers.node_at(addr);
                         peers
-                            .control(at, &Control::Placement { have: None })
+                            .control(
+                                at,
+                                &Control::Placement {
+                                    have: None,
+                                    last: None,
+                                },
+                            )
                             .await
                             .is_ok()
                     }
@@ -990,6 +1191,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 version: version + 1,
                 nodes,
                 rules,
+                before: list_before(has).map(Box::new),
             };
             // a node that did not take the list goes by it already (a peer was quicker), or
             // by another as new: of two lists given one version the cluster ends on one, and
@@ -999,7 +1201,16 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 let took = match c.control(i, &place).await {
                     Ok(ControlResp::Placed { adopted: true }) => Ok(()),
                     Ok(ControlResp::Placed { adopted: false }) => {
-                        match c.control(i, &Control::Placement { have: None }).await {
+                        match c
+                            .control(
+                                i,
+                                &Control::Placement {
+                                    have: None,
+                                    last: None,
+                                },
+                            )
+                            .await
+                        {
                             Ok(has) if goes_by(&has, &place) => Ok(()),
                             Ok(ControlResp::Placement { version, .. }) => {
                                 other += 1;
@@ -1223,6 +1434,62 @@ mod props {
         assert_eq!(init("128", "7000").await, (Ok(()), true));
     }
 
+    /// Why (SkippedLists): `place` gives a list one above the newest a node goes by, and says that
+    /// one with it: a node down for it learns there was one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn place_gives_a_list_after_the_newest_and_says_which_it_was() {
+        let t = tempfile::tempdir().unwrap();
+        let (_held, at) = leader0_node::test_util::reserve();
+        let mut c = leader0_node::test_util::single(0, "d0", t.path().join("0"), "tok".into());
+        c.listen_tcp = Some(at);
+        let node = crate::node::Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let write = |name: &str, v: serde_json::Value| {
+            let path = t.path().join(name);
+            std::fs::write(&path, v.to_string()).unwrap();
+            path
+        };
+        let addr = format!("tcp://{at}");
+        let cluster = write(
+            "c.json",
+            serde_json::json!({"token": "tok", "nodes": [addr]}),
+        );
+        let c = client_from(&cluster).unwrap();
+        let mut last = None;
+        for domain in ["d1", "d2"] {
+            let list = serde_json::json!([{"id": 0, "domain": domain, "addr": addr}]);
+            let place = Cmd::Place {
+                groups_of: None,
+                cluster: cluster.clone(),
+                nodes: write("list.json", list),
+                force: false,
+            };
+            run::<NoTenants>(place, None).await.unwrap();
+            let ask = Control::Placement {
+                have: None,
+                last: None,
+            };
+            let Ok(ControlResp::Placement {
+                version,
+                nodes,
+                rules,
+                before,
+                ..
+            }) = c.control(0, &ask).await
+            else {
+                panic!("no list")
+            };
+            assert_eq!(before.map(|b| *b), last);
+            let after = last.map_or(0, |l: ListBefore| l.version);
+            assert_eq!((version, &*nodes[0].domain), (after + 1, domain));
+            last = Some(ListBefore {
+                version,
+                nodes,
+                rules,
+            });
+        }
+    }
+
     /// Why: `leader0-node voters` asks for the change its flags name, and for none without
     /// them (it then only reads the voters): a flag dropped would print the voters and change
     /// nothing, which the operator would take for the change made.
@@ -1401,6 +1668,51 @@ mod props {
     #[test]
     fn a_build_without_the_simulation_runs_a_node() {
         assert!(not_simulated().is_ok());
+    }
+}
+
+/// The steps of `suspend` and `resume` against a node (the Suspend model, `every`).
+#[cfg(test)]
+mod model_suspend {
+    use super::*;
+
+    /// Why: whoever runs the command copies the prefix once it returns, so it returns only when
+    /// each step holds: nothing is suspended while a node has not said it knows how, nothing is
+    /// quiet before a node says so, and a run that another has passed ends as an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_command_ends_once_every_node_goes_by_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = leader0_node::test_util::single(0, "a", d.path().into(), "t".into());
+        cfg.control = true;
+        let (held, at) = leader0_node::test_util::reserve();
+        cfg.listen_tcp = Some(at);
+        let c = MeshClient::new(vec![format!("tcp://{at}").parse().unwrap()], "t".into()).unwrap();
+        let soon = std::time::Duration::from_millis(500);
+        let down = tokio::time::timeout(soon, known(&c, "a/", 2)).await;
+        assert!(down.is_err(), "a node that is down is waited for: {down:?}");
+        let node = crate::node::Node::open(cfg).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        drop(held);
+        let of = ["a/".to_string()];
+        let steps = async {
+            known(&c, "a/", 2).await.unwrap();
+            let early = tokio::time::timeout(soon, quiet(&c, &of, 2)).await;
+            assert!(early.is_err(), "not suspended yet: {early:?}");
+            suspend(&c, &of, Some(Level::Writes), 2, false)
+                .await
+                .unwrap();
+            quiet(&c, &of, 2).await.unwrap();
+            let e = suspend(&c, &of, None, 1, false).await.unwrap_err();
+            assert!(e.to_string().contains("a later run"), "{e}");
+            let e = quiet(&c, &of, 1).await.unwrap_err();
+            assert!(e.to_string().contains("a later run"), "{e}");
+            suspend(&c, &of, None, 3, false).await.unwrap();
+            let e = quiet(&c, &of, 3).await.unwrap_err();
+            assert!(e.to_string().contains("is not suspended"), "{e}");
+        };
+        let within = std::time::Duration::from_secs(60);
+        tokio::time::timeout(within, steps).await.unwrap();
+        node.shutdown().await;
     }
 }
 
@@ -1625,6 +1937,30 @@ mod tests {
         assert!(of(&["--groups-of", "0"]).is_err());
     }
 
+    /// Why: a node down since an older list learns from the new one which it skipped, and waits
+    /// for that one's nodes (OwnedConfig rule `skip_learns`). It is the newest any node goes by;
+    /// a node's config's (version 0) was never given.
+    #[test]
+    fn a_list_is_given_with_the_newest_one_before_it() {
+        let list = |version, copies| ListBefore {
+            version,
+            nodes: vec![],
+            rules: crate::proto::Rules {
+                zones: false,
+                scheme: crate::proto::PLACEMENT_SCHEME,
+                target_copies: copies,
+                copies: Default::default(),
+                owned: Default::default(),
+                groups: Default::default(),
+            },
+        };
+        assert_eq!(list_before(vec![]), None, "no node answered");
+        assert_eq!(list_before(vec![list(0, 3), list(0, 3)]), None);
+        let has = vec![list(0, 1), list(4, 2), list(3, 3)];
+        assert_eq!(list_before(has), Some(list(4, 2)));
+        assert_eq!(list_before(vec![list(1, 2)]), Some(list(1, 2)));
+    }
+
     /// Why: `place` counted any answer as a node told, so the operator whose list lost to
     /// another of the same version was not shown it. A node that did not take the list is
     /// fine only if it goes by exactly that list already.
@@ -1649,6 +1985,7 @@ mod tests {
             version: 4,
             nodes: vec![member(0, "a"), member(1, "b")],
             rules: rules(3),
+            before: None,
         };
         let has = |version, nodes, target| ControlResp::Placement {
             version,
@@ -1656,6 +1993,7 @@ mod tests {
             rules: rules(target),
             settled: true,
             waits: vec![],
+            before: None,
         };
         let same = vec![member(1, "b"), member(0, "a")];
         assert!(goes_by(&has(4, same.clone(), 3), &place), "in any order");

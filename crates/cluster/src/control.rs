@@ -27,9 +27,9 @@ use tokio::time::Instant;
 /// records pending and each tenant's count of them; 5: the archive's destination a tenant
 /// names, `Command::SetArchive`; 6: a tenant's quota of streams, `Class::streams`; 7: how long
 /// the object store keeps a tier class's streams, `Class::remote_retention_ms`; 8: the reader
-/// groups a tenant may commit under, `Class::position_groups_max`; 10: the placement
-/// groups of the list of nodes, `Rules::groups`; 9 is kept for a change this release does not
-/// have, and is refused. Cumulative: a reader
+/// groups a tenant may commit under, `Class::position_groups_max`; 9: the prefixes suspended,
+/// `Command::Suspend`; 10: the placement groups of the list of nodes, `Rules::groups`.
+/// Cumulative: a reader
 /// of a format reads every one before it, and `encode` writes the lowest that holds the state.
 /// A snapshot of an older format has none of the later fields and reads as it is.)
 pub const VERSION: u8 = 10;
@@ -38,7 +38,7 @@ pub use leader0_node::keys::{
     CONFIRM_MS, LEASE_MS, Presented, SAY_NO_MS, audit_stream, constant_time_eq, digest, is_audit,
     is_id, parse_key,
 };
-pub use leader0_wire::control::{Class, Command, Scope};
+pub use leader0_wire::control::{Class, Command, Level, Scope, Suspension};
 /// This crate's edition: Core's, no tenant (the Enterprise edition's build has its
 /// own).
 pub type Edition = NoTenants;
@@ -315,6 +315,19 @@ pub struct StateOf<T> {
     ext: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<List>,
+    /// The prefixes ever suspended (`Command::Suspend`), those lifted since too: the token
+    /// each has seen stays, or a command that is late would be taken.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    suspended: BTreeMap<String, Suspension>,
+}
+
+/// A prefix at its longest, and how many the state holds.
+const PREFIX_BYTES: usize = 256;
+const PREFIXES: usize = 4096;
+
+/// What a prefix takes in a snapshot at its longest (each byte escaped; its token, its level).
+fn suspension_bytes(prefix: &str) -> usize {
+    6 * prefix.len() + 64
 }
 
 /// The edition's part (`Tenants`: its tenants, keys and audit records).
@@ -330,13 +343,23 @@ impl<T: Tenancy> StateOf<T> {
     /// (`Tenancy::serves`). A node's plane stops at a committed one it does not
     /// (`consensus::Machine::apply`; Editions, `halt`).
     pub fn serves(c: &Command) -> bool {
-        matches!(c, Command::Replace { .. }) || T::serves(c)
+        matches!(c, Command::Replace { .. } | Command::Suspend { .. }) || T::serves(c)
     }
 
     /// Applies `c`, or refuses it and changes nothing.
     pub fn apply(&mut self, c: &Command) -> Result<(), &'static str> {
-        let Command::Replace { from, nodes, rules } = c else {
-            return self.ext.apply(c, self.list_bytes());
+        let (from, nodes, rules) = match c {
+            Command::Replace { from, nodes, rules } => (from, nodes, rules),
+            Command::Suspend {
+                prefixes,
+                level,
+                token,
+                take,
+            } => return self.suspend(prefixes, *level, *token, *take),
+            _ => {
+                let base = self.list_bytes() + self.suspended_bytes();
+                return self.ext.apply(c, base);
+            }
         };
         // (the Replace model, Commit: two leaders never give two lists of one version, and
         // one that looked at a list older than the last one given gives none)
@@ -351,7 +374,9 @@ impl<T: Tenancy> StateOf<T> {
         if len > bound {
             return Err("a list too long");
         }
-        if bound > self.list_bytes() && self.ext.bytes() + bound > MAX_STATE_BYTES {
+        if bound > self.list_bytes()
+            && self.ext.bytes() + self.suspended_bytes() + bound > MAX_STATE_BYTES
+        {
             return Err(FULL);
         }
         self.list = Some(List {
@@ -360,6 +385,76 @@ impl<T: Tenancy> StateOf<T> {
             rules: rules.clone(),
         });
         Ok(())
+    }
+
+    /// `Command::Suspend` (the Suspend model, Commit).
+    fn suspend(
+        &mut self,
+        prefixes: &[String],
+        level: Option<Level>,
+        token: u64,
+        take: bool,
+    ) -> Result<(), &'static str> {
+        // (`__` is the nodes' own streams: every reader's positions, every delete)
+        let named = |p: &String| {
+            !p.is_empty()
+                && p.len() <= PREFIX_BYTES
+                && !"__".starts_with(p.as_str())
+                && !p.starts_with("__")
+        };
+        if prefixes.is_empty() || !prefixes.iter().all(named) {
+            return Err("no prefix, or one that is empty, too long or the nodes' own");
+        }
+        // (taken over, one that is not suspended stays so: the model, `as_it_is`)
+        let on = |p: &String| (self.suspended.get(p)).is_some_and(|s| s.level.is_some());
+        let of = |p: &String| level.filter(|_| !take || on(p));
+        // (within a run only onward, writes, reads, lifted: a command that arrives twice, its
+        // second time late, puts back nothing, and a node's word for the run stays good:
+        // `leader0_node`'s `suspend::Admissions::drained`)
+        let seen = |p: &String| {
+            let level = of(p);
+            let onward =
+                |s: &Suspension| s.level.is_some() && (level.is_none() || s.level <= level);
+            let again = |s: &Suspension| s.token == token && s.level != level && !onward(s);
+            (self.suspended.get(p)).is_some_and(|s| s.token > token || again(s))
+        };
+        if prefixes.iter().any(seen) {
+            return Err("a later run, or this one since, has suspended or lifted it");
+        }
+        let mut suspended = self.suspended.clone();
+        suspended.extend((prefixes.iter()).map(|p| {
+            let level = of(p);
+            (p.clone(), Suspension { token, level })
+        }));
+        let grows = suspended.len() > self.suspended.len();
+        let was = std::mem::replace(&mut self.suspended, suspended);
+        if grows && (self.suspended.len() > PREFIXES || self.bytes() > MAX_STATE_BYTES) {
+            self.suspended = was;
+            return Err("too many prefixes were suspended");
+        }
+        Ok(())
+    }
+
+    /// The suspension of `prefix`, if it ever had one.
+    pub fn suspension(&self, prefix: &str) -> Option<Suspension> {
+        self.suspended.get(prefix).copied()
+    }
+
+    /// The prefixes suspended now.
+    pub fn suspended_prefixes(&self) -> impl Iterator<Item = &String> {
+        let on = self.suspended.iter().filter(|(_, s)| s.level.is_some());
+        on.map(|(p, _)| p)
+    }
+
+    /// What is suspended of a stream: the most that any prefix of its name says.
+    // ponytail: every prefix is looked at (4,096 at most); by the name's own prefixes if a request
+    // ever notices
+    pub fn suspended(&self, stream: &str) -> Option<Level> {
+        let of = self
+            .suspended
+            .iter()
+            .filter(|(p, _)| stream.starts_with(p.as_str()));
+        of.filter_map(|(_, s)| s.level).max()
     }
 
     /// The list of nodes the control plane gave last, if it gave one.
@@ -371,9 +466,13 @@ impl<T: Tenancy> StateOf<T> {
         (self.list.as_ref()).map_or(0, |l| list_bound(l.nodes.len()))
     }
 
+    fn suspended_bytes(&self) -> usize {
+        self.suspended.keys().map(|p| suspension_bytes(p)).sum()
+    }
+
     /// No less than what `encode` gives: the sum of what each part takes at its longest.
     pub fn bytes(&self) -> usize {
-        self.ext.bytes() + self.list_bytes()
+        self.ext.bytes() + self.list_bytes() + self.suspended_bytes()
     }
 
     /// The edition's part, to change: a test's.
@@ -384,18 +483,23 @@ impl<T: Tenancy> StateOf<T> {
 
     /// A state of the edition's part `ext` alone, with no list.
     pub fn of(ext: T) -> Self {
-        StateOf { ext, list: None }
+        StateOf {
+            ext,
+            list: None,
+            suspended: BTreeMap::new(),
+        }
     }
 
     /// The state as a snapshot: its version, then the state. Until 1.0 a node reads the
     /// formats of its release and the one before: a state is written as format 7 (the release
-    /// before reads it, so a cluster rolls back to it) unless it holds what 8 or 9 added.
+    /// before reads it, so a cluster rolls back to it) unless it holds what a later one added.
     pub fn encode(&self) -> Vec<u8> {
-        let grouped = self
-            .list
-            .as_ref()
-            .is_some_and(|l| !l.rules.groups.is_empty());
-        let mut out = vec![if grouped { VERSION } else { self.ext.format() }];
+        let grouped = |l: &List| !l.rules.groups.is_empty();
+        let mut out = vec![match self.list.as_ref().is_some_and(grouped) {
+            true => VERSION,
+            false if !self.suspended.is_empty() => 9,
+            false => self.ext.format(),
+        }];
         serde_json::to_writer(&mut out, self).expect("a state is JSON");
         out
     }
@@ -431,8 +535,8 @@ impl<T: Tenancy> StateOf<T> {
     fn read_as(bytes: &[u8], newest: u8) -> Result<Self, String> {
         let (&version, body) = bytes.split_first().ok_or("no bytes")?;
         // (format 1 was never written; 2 to 7 are the release before's, the lowest that held
-        // the state; 9 is kept for what this release does not know)
-        if !(2..=newest).contains(&version) || version == 9 {
+        // the state)
+        if !(2..=newest).contains(&version) {
             return Err(format!(
                 "a state of format {version}, which this version does not read"
             ));
@@ -883,6 +987,33 @@ mod props_core {
         };
         assert_eq!(give(&mut s, 32), Ok(()));
         assert_eq!(s.bytes(), room + LIST_BYTES);
+        // (a key of a tenant there is, which this edition does not count as it issues it)
+        let key = |k: usize| Command::IssueKey {
+            tenant: "0".into(),
+            key: k.to_string(),
+            digest: [0; 32],
+            read: true,
+            write: true,
+            expires_ms: None,
+        };
+        // (nor into what the suspended prefixes take)
+        let mut held = s.clone();
+        held.apply(&suspend(&["a/"], Some(Level::Writes), 1))
+            .unwrap();
+        let full = held.bytes() + 2 * LIST_BYTES;
+        assert!(full > MAX_STATE_BYTES && full < MAX_STATE_BYTES + LIST_BYTES);
+        assert_eq!(held.apply(&replace(1, 96)), Err(FULL));
+        assert_eq!(held.apply(&replace(1, 64)), Ok(()));
+        // (six bytes for one of its name, and its number and level; past the most, no prefix more)
+        assert_eq!(held.bytes(), room + 2 * LIST_BYTES + 6 * 2 + 64);
+        assert_eq!(held.apply(&tenant(room)), Ok(()), "there is room yet");
+        for i in (0..).take_while(|i| i * 80 <= LIST_BYTES) {
+            held.apply(&key(i)).unwrap();
+        }
+        assert!(held.bytes() > MAX_STATE_BYTES);
+        let more = held.apply(&suspend(&["b/"], Some(Level::Writes), 1));
+        assert_eq!(more, Err("too many prefixes were suspended"));
+        assert_eq!(held.apply(&suspend(&["a/"], None, 1)), Ok(()), "lifted");
         assert_eq!(give(&mut s, 97), Err(FULL), "a frame more than there is");
         assert_eq!(give(&mut s, 96), Ok(()));
         assert_eq!(s.bytes(), MAX_STATE_BYTES);
@@ -891,16 +1022,7 @@ mod props_core {
             Err(FULL),
             "the list's room is taken"
         );
-        // (a key of a tenant there is, which this edition does not count as it issues it)
-        let key = Command::IssueKey {
-            tenant: "0".into(),
-            key: "k".into(),
-            digest: [0; 32],
-            read: true,
-            write: true,
-            expires_ms: None,
-        };
-        s.apply(&key).unwrap();
+        s.apply(&key(0)).unwrap();
         assert!(s.bytes() > MAX_STATE_BYTES);
         assert_eq!(give(&mut s, 65), Ok(()), "a node replaced in a full state");
         assert_eq!(give(&mut s, 3), Ok(()));
@@ -971,10 +1093,11 @@ mod props_core {
         /// Why: a node of the release before reads a list and leaves out what it does not know:
         /// handed a snapshot whose list has placement groups, it would keep, and hand on, one
         /// that says scheme 3 and names no group, which no node can go by. The format says so,
-        /// and it refuses the snapshot; a state with no groups is the format it always was.
+        /// and it refuses the snapshot, with a prefix suspended (format 9) or none; a state with no
+        /// groups is the format it always was.
         #[test]
         fn a_snapshot_whose_list_has_groups_is_of_a_format_the_release_before_refuses(
-            weights in proptest::collection::vec(1u32..20, 0..4), from in 0u64..9,
+            weights in proptest::collection::vec(1u32..20, 0..4), from in 0u64..9, suspended: bool,
         ) {
             let Command::Replace { mut nodes, mut rules, .. } = replace(from, 9) else { unreachable!() };
             rules.groups = (0..).zip(&weights).map(|(id, w)| crate::proto::Group { id, weight: *w }).collect();
@@ -984,15 +1107,21 @@ mod props_core {
             }
             let mut state = Core::default();
             state.apply(&Command::Replace { from, nodes, rules }).unwrap();
+            if suspended {
+                state.apply(&suspend(&["a/"], Some(Level::Writes), 1)).unwrap();
+            }
             let bytes = state.encode();
-            proptest::prop_assert_eq!(bytes[0], if weights.is_empty() { 7 } else { 10 });
+            let format = match (weights.is_empty(), suspended) {
+                (false, _) => 10,
+                (true, true) => 9,
+                (true, false) => 7,
+            };
+            proptest::prop_assert_eq!(bytes[0], format);
             proptest::prop_assert_eq!(Core::load(&bytes), Ok(state));
-            let before = Core::decode_as(&bytes, 8);
-            proptest::prop_assert_eq!(before.is_ok(), weights.is_empty());
-            // (nor is format 9 read, which holds what this release does not know)
-            let other = [&[9][..], &bytes[1..]].concat();
-            let e = Core::load(&other).unwrap_err();
-            proptest::prop_assert!(e.contains("a state of format 9"), "{e}");
+            for newest in 7..=10 {
+                let read = Core::decode_as(&bytes, newest);
+                proptest::prop_assert_eq!(read.is_ok(), format <= newest);
+            }
             // (nor does this one read a list of a scheme to come without what that adds)
             let mut v: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
             v["list"]["rules"]["scheme"] = 9.into();
@@ -1031,5 +1160,102 @@ mod props_core {
             <NoTenants>::default().apply(&replace, 0),
             Err(NEEDS_ENTERPRISE)
         );
+    }
+
+    fn suspend(prefixes: &[&str], level: Option<Level>, token: u64) -> Command {
+        Command::Suspend {
+            prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+            level,
+            token,
+            take: false,
+        }
+    }
+
+    proptest::proptest! {
+        /// Why: whoever copies a prefix's streams while its writes are suspended loses what is
+        /// written if a command of a run that died lifts it late. Each prefix goes by the
+        /// highest token it has seen, and by how far that run got (writes, reads, lifted) and
+        /// never back; one that a run takes over is suspended if it was, and its earlier run changes
+        /// it no more; a command is taken whole or not at all; and a snapshot holds it all, in a
+        /// format that a node which would drop it refuses.
+        #[test]
+        fn a_prefix_goes_by_the_latest_run_s_last_command(
+            cs in proptest::collection::vec((1u8..8, 0u8..3, 0u64..4, proptest::bool::weighted(0.3)), 0..20),
+        ) {
+            let names = ["a/", "a/b/", "\"\u{1}/"];
+            let (mut state, mut want) = (Core::default(), BTreeMap::new());
+            for (which, level, token, take) in cs {
+                let of = (0..3).filter(|i| which & (1 << i) != 0).map(|i| names[i]);
+                let of: Vec<&str> = of.collect();
+                let level = [None, Some(Level::Writes), Some(Level::Reads)][level as usize];
+                let step = |l: Option<Level>| [Some(Level::Writes), Some(Level::Reads), None]
+                    .iter().position(|x| *x == l);
+                let to = |p: &&str, want: &BTreeMap<&str, (u64, Option<Level>)>| match take {
+                    true => want.get(p).and_then(|w| w.1).and(level),
+                    false => level,
+                };
+                let taken = of.iter().all(|p| want.get(p).is_none_or(|w: &(u64, _)| {
+                    (w.0, step(w.1)) <= (token, step(to(p, &want)))
+                }));
+                let mut c = suspend(&of, level, token);
+                if let Command::Suspend { take: t, .. } = &mut c {
+                    *t = take;
+                }
+                proptest::prop_assert_eq!(state.apply(&c).is_ok(), taken);
+                if taken {
+                    let of: Vec<_> = of.iter().map(|p| (*p, (token, to(p, &want)))).collect();
+                    want.extend(of);
+                }
+                for p in names {
+                    let is = state.suspension(p).map(|s| (s.token, s.level));
+                    proptest::prop_assert_eq!(is, want.get(p).copied());
+                }
+                let at = |p| want.get(p).and_then(|w: &(u64, Option<Level>)| w.1);
+                proptest::prop_assert_eq!(state.suspended("a/x"), at("a/"));
+                proptest::prop_assert_eq!(state.suspended("a/b/x"), at("a/").max(at("a/b/")));
+                proptest::prop_assert_eq!(state.suspended("a"), None);
+                let snap = state.encode();
+                proptest::prop_assert!(snap.len() <= state.bytes() + 64);
+                proptest::prop_assert_eq!(&Core::decode(&snap).unwrap(), &state);
+                proptest::prop_assert!(want.is_empty() || Core::decode_as(&snap, 8).is_err());
+            }
+        }
+    }
+
+    /// Why: a state is one message to a node far behind, and the nodes' own streams hold every
+    /// reader's positions: a prefix that named them would stop every client of the cluster.
+    #[test]
+    fn a_prefix_that_is_none_or_one_too_many_is_refused() {
+        let mut state = Core::default();
+        let long = "x".repeat(PREFIX_BYTES + 1);
+        for bad in [
+            &[][..],
+            &[""],
+            &["_"],
+            &["__positions"],
+            &["a/", ""],
+            &[&long],
+        ] {
+            assert!(state.apply(&suspend(bad, None, 1)).is_err(), "{bad:?}");
+        }
+        assert_eq!(state, Core::of(NoTenants::default()));
+        // (and an edition's part alone is a state with that part and no prefix)
+        let mut ext = super::test_edition::Tenanted::default();
+        ext.apply(&Command::CreateTenant { id: "a".into() }, 0)
+            .unwrap();
+        let alone = StateOf::of(ext.clone());
+        assert_eq!((&alone.ext, alone.suspended.len()), (&ext, 0));
+        let many: Vec<String> = (0..PREFIXES).map(|i| format!("t{i}/")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        state
+            .apply(&suspend(&many, Some(Level::Writes), 1))
+            .unwrap();
+        let full = state.clone();
+        assert!(state.apply(&suspend(&["one/"], None, 1)).is_err());
+        assert_eq!(state, full);
+        // (one it has is lifted all the same)
+        state.apply(&suspend(&["t0/"], None, 1)).unwrap();
+        assert_eq!(state.suspended("t0/x"), None);
+        assert_eq!(state.suspended_prefixes().count(), PREFIXES - 1);
     }
 }
