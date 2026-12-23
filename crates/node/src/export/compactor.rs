@@ -6,10 +6,14 @@
 //! lands once (`live_check`).
 //!
 //! Limitations of the prototype: a Delta table of events (no Iceberg, no kind a build adds); one
-//! table a process; and `remote_retention_ms` is not known here, so an event past it that is
-//! merged with newer ones goes when they do, within its partition's day.
+//! table a process; `remote_retention_ms` is not known here, so an event past it goes with the
+//! newest it is merged with, of the day it was accepted on (`picks`); and a floor stands in the
+//! table though the one node that knew it lost its disk: a writer that then takes an older epoch
+//! has its events dropped.
 
 use super::*;
+
+const DAY_MS: u64 = 86_400_000;
 
 /// A table's compactor.
 pub struct Compactor {
@@ -52,6 +56,14 @@ impl Compactor {
     /// the next.
     pub async fn pass(&mut self, now: u64) -> Result<()> {
         let prefix = self.st.prefix.clone();
+        // (no next version in the log says nothing once the log is cleaned up past it: the last
+        // read is looked for, and the table read again from its checkpoint if it is gone)
+        if let Some(t) = &self.st.table {
+            let last = commit_path(&prefix, t.next - 1);
+            if self.x.get_object(&last, 1 << 30).await?.is_none() {
+                self.st.table = None;
+            }
+        }
         if let Some(table) = self.st.table.as_mut() {
             self.x.missed(&prefix, table, false).await?;
         } else {
@@ -69,7 +81,7 @@ impl Compactor {
         let table = self.st.table.as_ref().context("no table")?;
         let mut work = self.mixed(table);
         // (one repaired here is live no more, and a merge that took it too is dropped)
-        work.extend(self.x.picks(table));
+        work.extend(self.picks(table));
         let mut failed = Ok(());
         for (dir, picked) in work {
             let topic = picked[0].1.topic.clone();
@@ -85,6 +97,12 @@ impl Compactor {
         }
         self.x.purge(&prefix, self.st.table.as_mut(), now).await?;
         failed
+    }
+
+    /// What it merges: a partition's small files accepted on one day. A file expires by its
+    /// newest event, which a compactor cannot drop events by (it knows no class).
+    fn picks(&self, table: &Table) -> Vec<(String, Vec<(String, File)>)> {
+        self.x.picks_by(table, |f| f.max_accept_ms / DAY_MS)
     }
 
     /// The files that may hold rows of both sides of their stream's floor, by their tags (the
@@ -163,10 +181,19 @@ mod model_compactor {
         got
     }
 
-    async fn files(table: &std::path::Path) -> Vec<File> {
+    async fn live(table: &std::path::Path) -> BTreeMap<String, File> {
         let x = Exporter::open(&table_cfg(table, 0)).unwrap();
-        let t = x.read_log_table(&x.prefix).await.unwrap();
-        t.files.into_values().collect()
+        (x.read_log_table(&x.prefix).await.unwrap().files)
+            .into_iter()
+            .collect()
+    }
+
+    async fn files(table: &std::path::Path) -> Vec<File> {
+        live(table).await.into_values().collect()
+    }
+
+    async fn files_at(table: &std::path::Path) -> Vec<String> {
+        live(table).await.into_keys().collect()
     }
 
     /// Why: the compactor merges the files a node exports and leaves each event once, the node
@@ -300,6 +327,85 @@ mod model_compactor {
         assert_eq!(rows(table.path()).await, [(5, 0), (5, 1)]);
     }
 
+    /// Why: Delta's log cleanup deletes the commits a checkpoint covers. A compactor that slept
+    /// through it finds no next version, which is not that there is none: it would stand still,
+    /// or put a merge there that nobody reads and delete files live to everyone else.
+    #[tokio::test]
+    async fn a_log_cleaned_up_past_it_is_read_again() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = node(data.path(), table.path()).await;
+        let mut c = Compactor::open(&table_cfg(table.path(), 3)).unwrap();
+        for seq in 0..2 {
+            export(&node, 1, seq).await;
+        }
+        c.pass(now()).await.unwrap(); // (two files of the three)
+        let slept = c.st.table.as_ref().unwrap().next;
+        let mut seq = 2;
+        let log = table.path().join("_delta_log");
+        let checkpoint = |v: u64| log.join(format!("{v:020}.checkpoint.parquet"));
+        let v = loop {
+            export(&node, 1, seq).await;
+            seq += 1;
+            let next = node.exporter.as_ref().unwrap();
+            let next = next.read_log_table(&c.st.prefix).await.unwrap().next;
+            if next > slept + 1 && checkpoint(next - 1).exists() {
+                break next - 1;
+            }
+        };
+        for v in 0..=v {
+            let _ = std::fs::remove_file(log.join(format!("{v:020}.json")));
+        }
+        c.pass(now()).await.unwrap();
+        c.pass(now()).await.unwrap(); // (what it removed is deleted)
+        let want: Vec<_> = (0..seq).map(|s| (1, s)).collect();
+        assert_eq!(rows(table.path()).await, want);
+        assert_eq!((c.merged(), files(table.path()).await.len()), (1, 1));
+    }
+
+    /// Why (`compact_grace_ms`): a pass over a backlog may take longer than the grace. A reader
+    /// of the version before a merge finds its files for the grace from that merge on, not from
+    /// the pass's start.
+    #[tokio::test]
+    async fn a_long_pass_s_merges_leave_their_files_the_whole_grace() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = node(data.path(), table.path()).await;
+        for seq in 0..2 {
+            export(&node, 1, seq).await;
+        }
+        let mut cfg = table_cfg(table.path(), 2);
+        cfg.compact_grace_ms = 60_000;
+        let open = || Compactor::open(&cfg).unwrap();
+        let mut c = open();
+        let before = files_at(table.path()).await;
+        c.pass(now() - 90_000).await.unwrap(); // (one that began 90 s ago)
+        assert_eq!(c.merged(), 1);
+        open().pass(now()).await.unwrap();
+        assert!(before.iter().all(|p| table.path().join(p).exists()));
+        open().pass(now() + 61_000).await.unwrap();
+        assert!(before.iter().all(|p| !table.path().join(p).exists()));
+    }
+
+    /// Why: a file expires by its newest event (`remote_retention_ms`), and a partition is of
+    /// event time, which may stand still: merged with each day's new events, the first would
+    /// never leave. Files are merged with those accepted on their own day.
+    #[tokio::test]
+    async fn events_accepted_on_other_days_are_not_merged() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = node(data.path(), table.path()).await;
+        let mut c = Compactor::open(&table_cfg(table.path(), 2)).unwrap();
+        c.pass(now()).await.unwrap();
+        for seq in 0..2 {
+            export(&node, 1, seq).await;
+        }
+        let mut t = c.x.read_log_table(&c.st.prefix).await.unwrap();
+        for (f, at) in t.files.values_mut().zip([DAY_MS - 1, DAY_MS]) {
+            f.max_accept_ms = at;
+        }
+        assert!(c.picks(&t).is_empty());
+        t.files.values_mut().for_each(|f| f.max_accept_ms = DAY_MS);
+        assert_eq!(c.picks(&t)[0].1.len(), 2);
+    }
+
     /// Why: a file that does not read stops the work on it alone, and the pass says so.
     #[tokio::test]
     async fn a_file_that_does_not_read_leaves_the_rest_merged() {
@@ -415,7 +521,7 @@ mod model_compactor {
                 let open = || Compactor::open(&table_cfg(table.path(), 2)).unwrap();
                 let mut cs = [open(), open()];
                 let (mut epoch, mut floor, mut seq) = (1, 0, 0);
-                let mut want = vec![];
+                let (mut want, mut held) = (vec![], vec![]);
                 for op in ops {
                     match op {
                         Op::Export(next) => {
@@ -441,6 +547,9 @@ mod model_compactor {
                     } else {
                         rows(table.path()).await
                     };
+                    let old: Vec<_> = got.iter().copied().filter(|r| r.0 < floor).collect();
+                    assert!(old.iter().all(|r| held.contains(r)), "back after {op:?}");
+                    held = got.clone();
                     got.retain(|r| r.0 >= floor);
                     assert_eq!(got, want, "after {op:?}");
                 }

@@ -100,8 +100,9 @@ loses nothing; two of them, or one beside nodes that compact too, waste work and
 
 - One Delta table of events a process: no Iceberg, and not the agents' tables. In a cluster each
   table is under the configured `url` (`<url>/_`): give a config whose `url` names it.
-- It does not know a class's `remote_retention_ms`: expired events merged with newer ones leave
-  with the newest of them, which is of the same day (or hour). The nodes still remove what expires.
+- It does not know a class's `remote_retention_ms`. It merges only files whose newest events were
+  accepted on the same day (UTC), so an expired event may stay up to a day longer than its class
+  says. The nodes still remove what expires.
 - It logs each pass that fails (and with `RUST_LOG=debug` each merge), and serves no metrics.
 
 ## Delta reader compatibility

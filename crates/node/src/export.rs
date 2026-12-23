@@ -2503,7 +2503,8 @@ impl<X: Ext> Exporter<X> {
 
     /// The floors the node knows and the table does not say yet, of the streams it holds files
     /// of: a compactor beside the nodes learns of a delete from the table alone (the
-    /// ExportCompactor model's `publish`). As a Delta long: one past it deletes every epoch.
+    /// ExportCompactor model's `publish`). A Delta long at most: of a floor past it, which no
+    /// clock's epoch reaches, the compactor drops what is below that alone.
     fn unsaid<A: Addon>(&self, node: &LocalNode<A>, table: &Table) -> Vec<(String, u64)> {
         let topics: BTreeSet<&String> = table.files.values().map(|f| &f.topic).collect();
         (topics.into_iter())
@@ -2746,10 +2747,19 @@ impl<X: Ext> Exporter<X> {
     /// row rewritten about every `compact_files` commits of its partition; size tiers if that
     /// rewriting costs
     pub fn picks(&self, table: &Table) -> Vec<(String, Vec<(String, File)>)> {
+        self.picks_by(table, |_| 0)
+    }
+
+    /// `picks`, of a partition's files the ones of one `key` together.
+    fn picks_by(
+        &self,
+        table: &Table,
+        key: impl Fn(&File) -> u64,
+    ) -> Vec<(String, Vec<(String, File)>)> {
         if self.cfg.compact_files < 2 {
             return vec![];
         }
-        let mut by: BTreeMap<String, Vec<(String, File)>> = BTreeMap::new();
+        let mut by: BTreeMap<(String, u64), Vec<(String, File)>> = BTreeMap::new();
         for (path, f) in table
             .files
             .iter()
@@ -2757,12 +2767,12 @@ impl<X: Ext> Exporter<X> {
             .filter(|(path, _)| !self.set_aside.lock().contains(*path))
         {
             let dir = path.rsplit_once('/').map_or("", |d| d.0);
-            by.entry(dir.to_string())
+            by.entry((dir.to_string(), key(f)))
                 .or_default()
                 .push((path.clone(), f.clone()));
         }
         let mut out = vec![];
-        for (dir, mut files) in by
+        for ((dir, _), mut files) in by
             .into_iter()
             .filter(|(_, f)| f.len() >= self.cfg.compact_files)
         {
@@ -2903,17 +2913,7 @@ impl<X: Ext> Exporter<X> {
             rows.iter().map(|r| r.event_time_us).max(),
         );
         let bytes = write_rows(&rows, &self.cfg.columns, self.level())?;
-        let mut actions: Vec<Action> = (picked.iter())
-            .map(|(path, _)| Action {
-                remove: Some(Remove {
-                    path: path.clone(),
-                    deletion_timestamp: now,
-                    // (a merge that dropped rows changed the table's data; review of an earlier change)
-                    data_change: dropped,
-                }),
-                ..Default::default()
-            })
-            .collect();
+        let mut actions = vec![];
         // (every row of the files dropped: their removes alone)
         if let (Some(min), Some(max)) = (min, max) {
             let dir = un_uri(dir).map_err(anyhow::Error::msg)?;
@@ -2939,6 +2939,17 @@ impl<X: Ext> Exporter<X> {
                 ..Default::default()
             });
         }
+        // (their grace runs from the merge, however long the pass took till here)
+        let removed = now.max(crate::store::now_ms());
+        actions.extend(picked.iter().map(|(path, _)| Action {
+            remove: Some(Remove {
+                path: path.clone(),
+                deletion_timestamp: removed,
+                // (a merge that dropped rows changed the table's data; review of an earlier change)
+                data_change: dropped,
+            }),
+            ..Default::default()
+        }));
         if self.overtaken()? {
             return Ok(());
         }

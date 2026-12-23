@@ -92,6 +92,7 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     And within 30 seconds the export table holds 20 events of stream "raw.trades.binance"
     And stream "raw.trades.binance" is deleted through node 0
     Then within 30 seconds the export table holds no event of stream "raw.trades.binance" and 20 of stream "raw.trades.okx"
+    And within 30 seconds each of the export table's partitions of stream "raw.trades.okx" is one file
     And within 30 seconds no Parquet file of stream "raw.trades.binance" is left in the export directory
 
   Scenario: DuckDB and a restarted node read the table from its checkpoint, the commits before it deleted
