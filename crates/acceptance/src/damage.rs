@@ -110,6 +110,36 @@ pub async fn seek_starts(w: &mut Mesh, i: usize) {
     assert!(at.len() == 1 && at[0].2 == 0, "{at:?}");
 }
 
+/// A consumer's read of the writer's stream from its start (`Control::ReadCursor`).
+async fn read_start(w: &Mesh, i: usize) -> anyhow::Result<Frame> {
+    let read = Control::ReadCursor {
+        stream: w.writers.last().unwrap().stream.clone(),
+        cursor: vec![],
+        max_bytes: 1 << 20,
+        times: false,
+    };
+    let body = Bytes::from(serde_json::to_vec(&read)?);
+    w.client().call(i, Kind::Control, body).await
+}
+
+#[then(
+    regex = r"^a consumer that reads from the start on node (\d+) is given an error, not an end$"
+)]
+pub async fn read_refused(w: &mut Mesh, i: usize) {
+    let f = read_start(w, i).await.map(|f| f.body.len());
+    assert!(
+        f.is_err(),
+        "an answer of {f:?} bytes: the consumer takes it for all there is"
+    );
+}
+
+#[then(regex = r"^a consumer that reads from the start on node (\d+) is given the first batch$")]
+pub async fn read_starts(w: &mut Mesh, i: usize) {
+    let body = read_start(w, i).await.unwrap().body;
+    let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    assert_eq!(Batch::parse(body.slice(4..4 + n)).unwrap().id.first_seq, 0);
+}
+
 /// A MANIFEST has two slots, a block of the file each (`MF_SLOT` in crates/storage/src/log.rs):
 /// bytes of a slot's body overwritten, so its checksum no longer holds.
 #[when(regex = r"^node (\d+)'s MANIFEST is damaged in (its first slot|both slots)$")]
