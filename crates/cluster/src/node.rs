@@ -2457,6 +2457,8 @@ impl<T: Tenancy> NodeOf<T> {
             self.followed.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
+        // (before the list, which an answer reads first: Replace rule `clears_first`)
+        self.handed_off.store(false, Ordering::Release);
         *self.members.write() = Arc::new(new);
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
@@ -2468,7 +2470,6 @@ impl<T: Tenancy> NodeOf<T> {
             });
             !m.is_empty()
         });
-        self.handed_off.store(false, Ordering::Release);
         *self.settle_waits.lock() = None;
         self.look.store(true, Ordering::Release);
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks

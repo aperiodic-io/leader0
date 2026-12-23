@@ -7827,6 +7827,53 @@ mod model_acked {
         assert_eq!(*sent.lock(), want, "each refused and skipped, in order");
     }
 
+    /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
+    /// that takes a new list says it has not settled, from the moment it names that list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_takes_a_list_says_with_it_that_it_has_not_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        n.handed_off.store(true, Ordering::Release);
+        let nodes = n.members().nodes.clone();
+        let ask = async || match n
+            .control_cluster(Control::Placement { have: None }, Ident::Client)
+            .await
+        {
+            Ok(ControlResp::Placement {
+                version, settled, ..
+            }) => (version, settled),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(ask().await, (0, true));
+        // (held, it stops the node just after it goes by the list)
+        let (go, held) = (
+            std::sync::mpsc::channel::<()>(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let holder = std::thread::spawn({
+            let (n, held, wait) = (n.clone(), held.clone(), go.1);
+            move || {
+                let _under = n.under.lock();
+                held.notify_one();
+                let _ = wait.recv();
+            }
+        });
+        held.notified().await;
+        let adopts = tokio::spawn({
+            let n = n.clone();
+            async move { n.adopt(1, nodes).await }
+        });
+        let t = crate::clock::now();
+        while n.members().version == 0 && crate::clock::now() - t < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let said = ask().await;
+        drop(go.0);
+        holder.join().unwrap();
+        assert!(adopts.await.unwrap().unwrap(), "not adopted");
+        assert_eq!(said, (1, false));
+    }
+
     /// Why: a controller replaces a dead node only when it is all another node waits for
     /// (`waits only for x`), so it has to hear whom each waits for as that node knows it: an id
     /// past 31 had no bit in the mask it kept, and a node waiting for one looked done.

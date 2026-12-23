@@ -1240,7 +1240,8 @@ the newest list is down: one at a time still.
 | `MC_replace_nocommit` | Commit off (a decision is published whatever was committed) | expects `VersionUp` to fail: two deciders each give a list of one version without another node, and a node goes from one to the other |
 | `MC_replace_dies_unsettled` | Waits off, 4 nodes, copies 2, a stop taken out, then a death before the others settled (`die_any`), under weak fairness | expects `Heals` to fail: the nodes left wait for the dead one to settle, the decider waits for them to settle, and nothing moves (the scenario "A node switched off is replaced" raced into it) |
 | `MC_replace_heals_unsettled` | the same with Waits on | `Heals`: 357,358 distinct states, 0.4 s |
-| `MC_replace_unsettled` | Waits on, 4 nodes, copies 2, acks at 2, a death at any time, a stop and a cut-off | `AckedKept`, `FloorKept`, `OneAtATime`, `NoReAdd`, `VersionUp`: 12,090,090 distinct states, 25 s. The node dropped while the others waited for it (its log not yet followed, a hand-off to it not done) takes no acknowledged batch with it: one of `Ack` of them still holds it |
+| `MC_replace_unsettled` | Waits on, 4 nodes, copies 2, acks at 2, a death at any time, a stop and a cut-off | `AckedKept`, `FloorKept`, `OneAtATime`, `NoReAdd`, `VersionUp`, `GivenSettled` (a list is given only once each node that stays has settled under the one before, or waits only for the node gone): 12,090,090 distinct states, 25 s. The node dropped while the others waited for it (its log not yet followed, a hand-off to it not done) takes no acknowledged batch with it: one of `Ack` of them still holds it |
+| `MC_replace_clears_after` | ClearsFirst off (a node clears its settled flag after it takes a list, not before: `Node::adopt_list`), the bounds of `MC_replace_unsettled` | expects `GivenSettled` to fail |
 
 What the model settled before the code:
 - **Why a decision carries the version it was made from.** Look and Publish are two steps

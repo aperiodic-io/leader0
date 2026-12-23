@@ -890,6 +890,7 @@ const MAX_R_BATCHES: usize = 2;
 const BAD_ONE_AT_A_TIME: u8 = 1 << 0;
 const BAD_NO_RE_ADD: u8 = 1 << 1;
 const BAD_VERSION_UP: u8 = 1 << 2;
+const BAD_GIVEN_SETTLED: u8 = 1 << 3;
 
 #[inline]
 const fn pack_cur(ver: u8, list: u8) -> u8 {
@@ -935,7 +936,8 @@ fn lowest(mut mask: u8, k: u8) -> u8 {
 /// Compact representation of `Replace`.
 ///
 /// `steps` is a pure history variable read only by `OneAtATime`, `NoReAdd`, and `VersionUp`,
-/// so we track violations of those three universal predicates in the 3-bit latch `bad_steps`.
+/// so we track violations of those three universal predicates in the latch `bad_steps`, and of
+/// `GivenSettled` in its fourth bit.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct ReplaceState {
     cur: [u8; MAX_R_NODES],
@@ -949,6 +951,8 @@ struct ReplaceState {
     dead: u8,
     cut: u8,
     settled: u8,
+    /// Rule `clears_first` off: the nodes whose settled flag is of the list before theirs.
+    stale: u8,
     faults: u8, // bits 0..2: died, bit 2: downs, bits 3..5: cuts
     bad_steps: u8,
 }
@@ -996,6 +1000,7 @@ struct ReplaceInvs {
     one_at_a_time: bool,
     no_re_add: bool,
     version_up: bool,
+    given_settled: bool,
 }
 
 struct Replace {
@@ -1014,6 +1019,10 @@ struct Replace {
     /// only for the node replaced counts as settled. Off, a node that dies before the others
     /// settled under its list holds them unsettled for good (`MC_replace_dies_unsettled`).
     waits: bool,
+    /// Rule `clears_first` (Learn, `Node::adopt_list`): a node clears its settled flag before it
+    /// takes a new list. Off, it takes the list and clears the flag in a step of its own
+    /// (`MC_replace_clears_after`).
+    clears_first: bool,
     /// Fault: a node may die before the others settled under its list (a node killed during
     /// a hand-off or a repair), not only once all is calm; still one at a time (none of the
     /// newest list down: two down at once is no single node to replace, rule `one`).
@@ -1055,6 +1064,14 @@ impl Replace {
         let sb = 1u8 << src;
         let db = 1u8 << dst;
         (0..self.n_batches).all(|b| (s.has[b] & sb) == 0 || (s.has[b] & db) != 0)
+    }
+
+    /// Node `n` goes by a list it did not: it has not settled under it.
+    fn unsettle(&self, s: &mut ReplaceState, n_bit: u8) {
+        match self.clears_first {
+            true => s.settled &= !n_bit,
+            false => s.stale |= s.settled & n_bit,
+        }
     }
 
     /// Whether node `m` settles but for the nodes `x` (`Settled(m)` with `x` taken out of its
@@ -1192,6 +1209,14 @@ impl Replace {
                     }
                 }
 
+                // Clear(n) (rule `clears_first` off)
+                if s.stale & n_bit != 0 {
+                    let mut ns = *s;
+                    ns.stale &= !n_bit;
+                    ns.settled &= !n_bit;
+                    push_fair(ns, bit_settled);
+                }
+
                 // Settled(n)
                 if (s.settled & n_bit) == 0 {
                     let list = list_of(s.cur[n]);
@@ -1220,7 +1245,7 @@ impl Replace {
                         if p > cur_n {
                             let mut ns = *s;
                             ns.cur[n] = p;
-                            ns.settled &= !n_bit;
+                            self.unsettle(&mut ns, n_bit);
                             if (list & n_bit) != 0 {
                                 Self::record_step(&mut ns.bad_steps, cur_n, p);
                             }
@@ -1249,6 +1274,12 @@ impl Replace {
                         if one_ok && floor_ok && settle_ok {
                             let mut ns = *s;
                             ns.want[n] = pack_want(cur_n, x);
+                            let unsettled = |m: usize| {
+                                rem & s.stale & (1 << m) != 0 && !self.waits_only(s, m, x)
+                            };
+                            if self.settle && (0..self.n_nodes).any(unsettled) {
+                                ns.bad_steps |= BAD_GIVEN_SETTLED;
+                            }
                             push_fair(ns, 1u64);
                         }
                         x = (x - 1) & cand;
@@ -1270,7 +1301,7 @@ impl Replace {
                             ns.add_pub(new_v, new_l);
                             if p > s.cur[n] && (wl & n_bit) != 0 {
                                 ns.cur[n] = p;
-                                ns.settled &= !n_bit;
+                                self.unsettle(&mut ns, n_bit);
                                 Self::record_step(&mut ns.bad_steps, s.cur[n], p);
                             }
                         }
@@ -1345,6 +1376,7 @@ impl Model for Replace {
             dead: 0,
             cut: 0,
             settled: all,
+            stale: 0,
             faults: 0,
             bad_steps: 0,
         }]
@@ -1388,6 +1420,9 @@ impl Model for Replace {
         }
         if self.invs.version_up && (s.bad_steps & BAD_VERSION_UP) != 0 {
             return Err("VersionUp");
+        }
+        if self.invs.given_settled && (s.bad_steps & BAD_GIVEN_SETTLED) != 0 {
+            return Err("GivenSettled");
         }
         Ok(())
     }
@@ -1441,6 +1476,7 @@ const ALL_R_INVS: ReplaceInvs = ReplaceInvs {
     one_at_a_time: true,
     no_re_add: true,
     version_up: true,
+    given_settled: true,
 };
 
 const NO_R_INVS: ReplaceInvs = ReplaceInvs {
@@ -1450,6 +1486,7 @@ const NO_R_INVS: ReplaceInvs = ReplaceInvs {
     one_at_a_time: false,
     no_re_add: false,
     version_up: false,
+    given_settled: false,
 };
 
 /// `MC_move_fanout` (rule `joint_fanout`): {a, b} becomes {c, d}, copies 2, crashes, no node
@@ -3071,6 +3108,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3097,6 +3135,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3123,6 +3162,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: false,
                     invs: ReplaceInvs {
@@ -3152,6 +3192,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3181,6 +3222,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3210,6 +3252,7 @@ pub fn cases() -> Vec<Case> {
                     one: false,
                     settle: false,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3239,6 +3282,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: false,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3268,6 +3312,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3297,6 +3342,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: false,
+                    clears_first: true,
                     die_any: true,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3323,6 +3369,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: true,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3350,9 +3397,40 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: true,
                     commit: true,
                     invs: ALL_R_INVS,
+                })
+            },
+        },
+        Case {
+            name: "mesh/MC_replace_clears_after",
+            spec: "Replace",
+            source_file: file!(),
+            expect: Some("GivenSettled"),
+            nightly: false,
+            run: || {
+                run_replace(Replace {
+                    n_nodes: 4,
+                    copies: 2,
+                    ack: 2,
+                    n_batches: 1,
+                    max_version: 3,
+                    max_die: 1,
+                    max_down: 1,
+                    max_cut: 1,
+                    floor: true,
+                    one: true,
+                    settle: true,
+                    waits: true,
+                    clears_first: false,
+                    die_any: true,
+                    commit: true,
+                    invs: ReplaceInvs {
+                        given_settled: true,
+                        ..NO_R_INVS
+                    },
                 })
             },
         },
@@ -3376,6 +3454,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3402,6 +3481,7 @@ pub fn cases() -> Vec<Case> {
                     one: true,
                     settle: true,
                     waits: true,
+                    clears_first: true,
                     die_any: false,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3601,5 +3681,19 @@ mod tests {
         let (on, want) = run("mesh/MC_replace_heals_unsettled");
         assert_eq!((on.violated, want), (None, None));
         assert_eq!(on.distinct, 357_358);
+    }
+
+    /// Why (Replace rule `clears_first`): with it off, a list is given though a node that stays
+    /// has not settled.
+    #[test]
+    fn a_settled_flag_cleared_after_the_list_gives_its_outcome() {
+        let name = "mesh/MC_replace_clears_after";
+        let c = cases().into_iter().find(|c| c.name == name).unwrap();
+        let r = (c.run)();
+        assert_eq!(
+            (r.violated, c.expect),
+            (Some("GivenSettled"), Some("GivenSettled"))
+        );
+        assert_eq!(r.distinct, 55_897);
     }
 }
