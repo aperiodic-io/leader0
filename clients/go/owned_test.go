@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/quick"
 	"time"
@@ -448,5 +449,45 @@ func TestOwnTakesOverFromAnOwnerWhoseClockRanAhead(t *testing.T) {
 	var r *Refused
 	if _, err := first.Append(ctx, []OwnedEvent{{1, []byte("x")}}); !errors.As(err, &r) || r.Kind != RefusedFenced {
 		t.Fatalf("the earlier owner's append: %v; want fenced", err)
+	}
+}
+
+// Why: every claim of these tests waits `rpc_timeout_ms` for its peers' promises, and a busy
+// runner stalls a node for hundreds of ms: at 300 ms such a claim was answered "unknown"
+// ("1 of the 2 nodes needed answered"). Peers stopped for 0.35 s: a new stream's claim (every
+// node) with one stopped, then a later one (a majority) with both.
+func TestAClaimWaitsOutPeersThatStallForAMoment(t *testing.T) {
+	c := startCluster(t, 0, 1, 2)
+	cl := connect(t, c)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	node := cl.preferred("stall")
+	signal := func(after []int, sig syscall.Signal) {
+		for _, k := range after {
+			if err := c.procs[(node+k)%3].cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, after := range [][]int{{1}, {1, 2}} {
+		signal(after, syscall.SIGSTOP)
+		type claim struct {
+			o   *Owner
+			err error
+		}
+		done := make(chan claim, 1)
+		go func() {
+			o, err := cl.Own(ctx, "stall")
+			done <- claim{o, err}
+		}()
+		time.Sleep(350 * time.Millisecond)
+		signal(after, syscall.SIGCONT)
+		got := <-done
+		if got.err != nil {
+			t.Fatalf("claim past a stall of %v: %v", after, got.err)
+		}
+		if _, err := got.o.Append(ctx, []OwnedEvent{{TimeUs: 1, Payload: []byte("e")}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
