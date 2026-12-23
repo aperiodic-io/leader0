@@ -210,11 +210,6 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   owners that claim at about the same moment can fence each other once each: an application that
   claims again on every fence takes turns, so it re-claims on `Reclaim` only.
 
-- `leader0-node suspend --prefix a/` stops the writes to every stream of a prefix (`--reads`: its
-  reads too), and ends once every node has answered what it took before; `leader0-node resume`
-  lifts it, and `suspend --take` goes on from a run that died (docs/ARCHITECTURE.md). Once a
-  cluster has suspended a prefix, its control plane's snapshot is of format 9, which the release
-  before refuses by name.
 - A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
   retention pass's, and one as streams move between nodes), and the older one, written last, put
   back what the other had saved: after a restart the node had forgotten what a stream's owner had
