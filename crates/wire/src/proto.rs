@@ -1660,7 +1660,8 @@ pub enum Control {
     /// Suspends what clients may do to the streams of these prefixes, or lifts it
     /// (`control::Command::Suspend`), answered once committed: `ControlResp::Suspended`. For
     /// the cluster's own token only, as `Suspension` is. A node of a version before it refuses
-    /// both as unknown ops: they need no `PEER_PROTOCOL`.
+    /// both as unknown ops (they need no `PEER_PROTOCOL`), and could not read the command in the
+    /// log: ask every node a `Suspension` first (`leader0-node suspend` does).
     Suspend {
         prefixes: Vec<String>,
         level: Option<crate::control::Level>,

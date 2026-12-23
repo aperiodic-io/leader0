@@ -960,16 +960,26 @@ Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
   upload to the object store go on.
 - **A run has a number**, `--token` (the time in milliseconds unless given): a command of a lower
   one than a prefix has seen is refused, so one that an operator's lost command line sent and
-  that arrives late lifts nothing. An operator who does not know whether a command took runs it
+  that arrives late lifts nothing. Within a run a prefix goes only onward, writes, reads,
+  lifted: to suspend it again is a new run. An operator who does not know whether a command took runs it
   again with the token it printed.
 - **It holds across restarts.** A node has what it goes by on disk before it says so. Started
-  again, and until it has confirmed its copy, it refuses what its own log had suspended; one whose
-  control directory is empty refuses every stream until it has a copy, or a peer says that the
-  cluster has no log.
-- **A node that is down is waited for**: it may hold a write it took. One that is gone for good
+  again, and until it has confirmed its copy, it refuses what its own log had suspended. One whose
+  control directory was found empty refuses every stream until it has a copy, unless most nodes say
+  that they know of no log: a first start. (So a cluster that loses most nodes' control directories
+  at once, and hears none of the others, is taken for a new one.)
+- **Every node is waited for, first and last.** Before it suspends anything the command asks every
+  node whether it knows of suspensions: a node of a version before them cannot read one in the
+  control plane's log, and takes nothing after it. A node that is down may hold a write it took. One that is gone for good
   leaves the list first (docs/runbooks/replace-a-node.md).
-- **An append of unknown outcome may still be stored.** A batch that a node logged, and answered
-  `Unknown` for want of copies, is copied by repair later. Its writer was told so.
+- **The nodes may still level out after it.** An append is answered at its `target_copies`, and
+  its other copies come after; so do an owner's, and a delete's at a node that missed it. A batch
+  that a node logged, and answered `Unknown` for want of copies, is copied by repair later. So
+  compare what the streams hold and not one node's copy, and expect a batch that its writer was
+  told is of unknown outcome.
+- **A reader that takes nothing** holds up `--reads`, and not a suspension of writes alone, until
+  its connection's `write_timeout_ms`. A feed of several streams ends when one of them is
+  suspended; opened again, it says which it is refused.
 
 Limits: 4,096 prefixes of 256 bytes, those lifted since counted too (the token each has seen
 stays). A cluster with no control plane has none of this. A snapshot that holds a suspension is of

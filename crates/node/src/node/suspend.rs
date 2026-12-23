@@ -4,26 +4,36 @@
 
 use super::*;
 use crate::addon::Addon;
-use leader0_wire::control::Level;
+use leader0_wire::control::{Level, Suspension};
 use std::sync::Weak;
 
-/// The requests under way, in the order of their admission as far as a drain needs it: those
-/// of now, and those from before each drain that began.
+/// The clients' requests under way, writes and reads apart: a reader that takes its answers
+/// slowly holds up no suspension of writes.
 #[derive(Default)]
-pub(crate) struct Admissions(parking_lot::RwLock<(Arc<()>, Vec<Weak<()>>)>);
+pub(crate) struct Admissions {
+    writes: Counted,
+    reads: Counted,
+    /// What was under way as the node first said that it goes by a prefix's suspension: asked
+    /// again, it waits for that and for nothing since, or a busy node would never be done.
+    drains: parking_lot::Mutex<HashMap<String, (Suspension, Drain)>>,
+}
+
+/// Requests in the order of their admission as far as a drain needs it: those of now, and
+/// those from before each drain that began.
+#[derive(Default)]
+struct Counted(parking_lot::RwLock<(Arc<()>, Vec<Weak<()>>)>);
 
 /// A request under way, until it is dropped.
 pub struct Admitted(#[allow(dead_code)] Arc<()>);
 
-impl Admissions {
+impl Counted {
     /// Counts a request (the model's Count): before what it may do is checked.
-    pub(crate) fn count(&self) -> Admitted {
+    fn count(&self) -> Admitted {
         Admitted(self.0.read().0.clone())
     }
 
-    /// Every request counted before this call: `answered` says when there is none left. (A
-    /// drain given up and begun again waits for what the first waited for too.)
-    pub(crate) fn drain(&self) -> Drain {
+    /// Every request counted before this call and not answered yet.
+    fn drain(&self) -> Drain {
         let mut a = self.0.write();
         let now = std::mem::take(&mut a.0);
         a.1.push(Arc::downgrade(&now));
@@ -33,23 +43,56 @@ impl Admissions {
     }
 }
 
-pub(crate) struct Drain(Vec<Weak<()>>);
+impl Admissions {
+    fn count(&self, level: Level) -> Admitted {
+        match level {
+            Level::Writes => self.writes.count(),
+            Level::Reads => self.reads.count(),
+        }
+    }
+
+    /// Whether each request that `prefix`'s suspension `now` refuses, admitted before this was
+    /// first asked of it, is answered. (No two suspensions of a prefix are equal with a time
+    /// between them when it was not suspended so: `StateOf::suspend`.)
+    fn drained(&self, prefix: &str, now: Suspension) -> bool {
+        let mut drains = self.drains.lock();
+        let drain = match drains.get(prefix).filter(|(of, _)| *of == now) {
+            Some((_, d)) => d,
+            None => {
+                let mut d = self.writes.drain();
+                if now.level == Some(Level::Reads) {
+                    d.0.extend(self.reads.drain().0);
+                }
+                drains.insert(prefix.into(), (now, d));
+                &drains[prefix].1
+            }
+        };
+        drain.answered()
+    }
+}
+
+struct Drain(Vec<Weak<()>>);
 
 impl Drain {
-    pub(crate) fn answered(&self) -> bool {
+    fn answered(&self) -> bool {
         self.0.iter().all(|g| g.strong_count() == 0)
     }
 }
 
-/// The stream a client's request is about, and what has to be suspended for it to be refused.
-fn asks(c: &Control) -> Option<(&str, Level)> {
+/// The streams a client's request is about, and what has to be suspended of one for it to be
+/// refused.
+fn asks(c: &Control) -> Option<(Vec<&str>, Level)> {
     match (c, need(c)) {
         // (a reader's position is a write, whoever may read may make it; an owner's log fetched
         // is a read, whoever may write may make it)
-        (Control::Commit { stream, .. }, _) => Some((stream, Level::Writes)),
-        (Control::FetchLog { log, .. }, _) => Some((&log.stream, Level::Reads)),
-        (_, Need::Write(stream)) => Some((stream, Level::Writes)),
-        (_, Need::Read(stream)) => Some((stream, Level::Reads)),
+        (Control::Commit { stream, .. }, _) => Some((vec![stream], Level::Writes)),
+        (Control::FetchLog { log, .. }, _) => Some((vec![&log.stream], Level::Reads)),
+        (Control::Fetch { ids }, _) => {
+            let of = ids.iter().map(|id| id.log.stream.as_str());
+            Some((of.collect(), Level::Reads))
+        }
+        (_, Need::Write(stream)) => Some((vec![stream], Level::Writes)),
+        (_, Need::Read(stream)) => Some((vec![stream], Level::Reads)),
         _ => None,
     }
 }
@@ -58,12 +101,18 @@ impl<A: Addon> LocalNode<A> {
     /// Admits a client's request about `stream`, refused where `level` of it is suspended: what
     /// this returns is held until the request is answered (the Suspend model, `count_first`).
     pub(super) fn admit(&self, stream: &str, level: Level) -> Result<Admitted> {
-        let admitted = self.admissions.count();
-        let held = self.ext().and_then(|x| x.suspended(stream));
-        ensure!(
-            held.is_none_or(|h| h < level),
-            "stream {stream:?} is suspended: ask again later"
-        );
+        self.admit_all(&[stream], level)
+    }
+
+    fn admit_all(&self, streams: &[&str], level: Level) -> Result<Admitted> {
+        let admitted = self.admissions.count(level);
+        for stream in streams {
+            let held = self.ext().and_then(|x| x.suspended(stream));
+            ensure!(
+                held.is_none_or(|h| h < level),
+                "stream {stream:?} is suspended: ask again later"
+            );
+        }
         Ok(admitted)
     }
 
@@ -73,31 +122,32 @@ impl<A: Addon> LocalNode<A> {
         let nodes_own = matches!(
             c,
             Control::FetchLog { .. }
+                | Control::Fetch { .. }
+                | Control::Floor { .. }
                 | Control::CursorAt { .. }
                 | Control::Promise { .. }
                 | Control::Own { .. }
                 | Control::Owned { .. }
         );
         match asks(c) {
-            Some((stream, level)) if !(nodes_own && matches!(ident, Ident::Peer(..))) => {
-                self.admit(stream, level).map(Some)
+            Some((streams, level)) if !(nodes_own && matches!(ident, Ident::Peer(..))) => {
+                self.admit_all(&streams, level).map(Some)
             }
             _ => Ok(None),
         }
     }
 
-    /// The requests admitted since the last drain began and not yet answered, for a test.
+    /// The writes admitted since the last drain began and not yet answered, for a test.
     #[cfg(any(test, feature = "test-util"))]
     pub fn admissions_now(&self) -> usize {
-        Arc::strong_count(&self.admissions.0.read().0) - 1
+        Arc::strong_count(&self.admissions.writes.0.read().0) - 1
     }
 
-    /// Waits until each request admitted before this call is answered, `within` that long:
-    /// whether they all are.
-    pub async fn drained(&self, within: Duration) -> bool {
-        let drain = self.admissions.drain();
+    /// Waits until each request that `prefix`'s suspension `now` refuses and that was admitted
+    /// before is answered, `within` that long: whether they all are.
+    pub async fn drained(&self, prefix: &str, now: Suspension, within: Duration) -> bool {
         let all = async {
-            while !drain.answered() {
+            while !self.admissions.drained(prefix, now) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
@@ -112,26 +162,64 @@ mod model {
 
     proptest! {
         /// Why: whoever suspended a prefix takes it for quiet once a node says so, and a request
-        /// it admitted before that still runs would write to it after. Against a list of
-        /// every request: a drain, whichever came before it and was given up, is over when
-        /// each request counted before it is answered, and waits for none counted after.
+        /// it admitted before that still runs would write to it after; and a node that has
+        /// always some request under way has to say so all the same. Against a list of every
+        /// request: a suspension's drain, of whichever prefix, is over when each write counted
+        /// before it was first asked for is answered, and each read if it suspends those,
+        /// however often it is asked again; and it waits for none counted after.
         #[test]
         fn a_drain_is_over_once_all_before_it_is_answered(
-            steps in prop::collection::vec((0u8..3, any::<prop::sample::Index>()), 1..60),
+            steps in prop::collection::vec((0u8..4, any::<prop::sample::Index>()), 1..60),
         ) {
             let a = Admissions::default();
-            let mut running: Vec<(usize, Admitted)> = vec![];
-            let mut drains: Vec<(usize, Drain)> = vec![];
+            let mut running: Vec<(usize, Level, Admitted)> = vec![];
+            let mut drains: HashMap<(usize, usize), usize> = HashMap::new();
             for (n, (step, i)) in steps.into_iter().enumerate() {
+                let levels = [Level::Writes, Level::Reads];
                 match step {
-                    0 => running.push((n, a.count())),
-                    1 if !running.is_empty() => drop(running.remove(i.index(running.len()))),
-                    _ => drains.push((n, a.drain())),
+                    0 | 1 => {
+                        let level = levels[step as usize];
+                        running.push((n, level, a.count(level)));
+                    }
+                    2 if !running.is_empty() => drop(running.remove(i.index(running.len()))),
+                    // (one of two prefixes, writes or reads too)
+                    _ => {
+                        let which = i.index(4);
+                        drains.entry((which / 2, which % 2)).or_insert(n);
+                        // (the reads' suspension comes after the writes', and is the last)
+                        if which % 2 == 1 {
+                            drains.remove(&(which / 2, 0));
+                        } else if drains.contains_key(&(which / 2, 1)) {
+                            drains.remove(&(which / 2, 0));
+                        }
+                    }
                 }
-                for (at, d) in &drains {
-                    prop_assert_eq!(d.answered(), running.iter().all(|r| r.0 > *at));
+                for (&(prefix, level), at) in &drains {
+                    let now = Suspension { token: 1, level: Some(levels[level]) };
+                    let left = running.iter().any(|r| r.0 < *at && r.1 <= levels[level]);
+                    prop_assert_eq!(a.drained(&format!("{prefix}/"), now), !left);
                 }
             }
         }
+    }
+
+    /// Why: a request passed over here is served from, or written to, a suspended stream.
+    #[test]
+    fn each_control_request_about_a_stream_asks_for_it() {
+        let of = |c: serde_json::Value| {
+            let c: Control = serde_json::from_value(c).unwrap();
+            asks(&c).map(|(s, l)| (s.join(","), l))
+        };
+        let id = |s: &str| {
+            serde_json::json!({"log": {"stream": s, "writer": "w", "epoch": 1},
+            "first_seq": 0})
+        };
+        let fetch = serde_json::json!({"op": "fetch", "ids": [id("a"), id("b")]});
+        assert_eq!(of(fetch), Some(("a,b".into(), Level::Reads)));
+        let delete = serde_json::json!({"op": "delete", "stream": "a"});
+        assert_eq!(of(delete), Some(("a".into(), Level::Writes)));
+        let read = serde_json::json!({"op": "latest", "stream": "a"});
+        assert_eq!(of(read), Some(("a".into(), Level::Reads)));
+        assert_eq!(of(serde_json::json!({"op": "status"})), None);
     }
 }

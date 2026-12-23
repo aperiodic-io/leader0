@@ -1787,8 +1787,13 @@ impl<T: Tenancy> NodeOf<T> {
                 // (an open feed looks as it wakes, and ends if its stream's reads are suspended)
                 self.local.store.wake_watchers();
                 // (the Suspend model, `by_token`, then `drained`)
-                let quiet = now.is_some_and(|s| s.token == token && s.level.is_some())
-                    && self.local.drained(Duration::from_secs(1)).await;
+                let quiet = match now.filter(|s| s.token == token && s.level.is_some()) {
+                    Some(s) => {
+                        let within = Duration::from_secs(1);
+                        self.local.drained(&prefix, s, within).await
+                    }
+                    None => false,
+                };
                 ControlResp::Suspension {
                     node: self.local.cfg.id,
                     now,

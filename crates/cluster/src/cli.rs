@@ -258,6 +258,31 @@ pub enum Runtime {
     CurrentThread,
 }
 
+/// Waits until every node has said that it knows of suspensions: a node of a version before
+/// them cannot read the command in the control plane's log, and takes nothing after it. (So
+/// a node that is down is waited for before anything is suspended.)
+async fn known(c: &MeshClient, prefix: &str, token: u64) -> Result<()> {
+    let asked = Control::Suspension {
+        prefix: prefix.into(),
+        token,
+    };
+    for at in 0..c.node_count() {
+        let mut told = false;
+        while let Err(e) = c.control(at, &asked).await {
+            let e = format!("{e:#}");
+            anyhow::ensure!(
+                !e.contains("unknown variant"),
+                "node {at} of --cluster runs a version without `suspend`: upgrade every node first"
+            );
+            if !std::mem::replace(&mut told, true) {
+                eprintln!("waiting for node {at} of --cluster: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    Ok(())
+}
+
 /// Commits a suspension, or its end (None), through a node that answers. Sent again while there
 /// is no leader (one may have just died): its token makes it the same command.
 async fn suspend(c: &MeshClient, of: &[String], level: Option<Level>, token: u64) -> Result<()> {
@@ -291,7 +316,7 @@ async fn suspend(c: &MeshClient, of: &[String], level: Option<Level>, token: u64
 /// that is down is waited for: it may still have what it took on its way.
 async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
     let mut said = std::collections::BTreeSet::new();
-    let mut nodes = None;
+    let mut nodes = std::collections::BTreeSet::new();
     for at in 0..c.node_count() {
         for prefix in of {
             let asked = Control::Suspension {
@@ -318,17 +343,14 @@ async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
-        // (by a node that has answered: any may be down for now)
+        // (every node's list: one may not have the newest yet)
         if let ControlResp::Placement { nodes: list, .. } =
             c.control(at, &Control::Placement).await?
         {
-            nodes = Some(list);
+            nodes.extend(list.iter().map(|n| n.id));
         }
     }
-    let nodes = nodes.context("no node said which the cluster's nodes are")?;
-    let missing: Vec<u32> = (nodes.iter().map(|n| n.id))
-        .filter(|id| !said.contains(id))
-        .collect();
+    let missing: Vec<&u32> = nodes.difference(&said).collect();
     anyhow::ensure!(
         missing.is_empty(),
         "nodes {missing:?} are in the cluster and not in --cluster: it has to name every one"
@@ -751,6 +773,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let level = if reads { Level::Reads } else { Level::Writes };
             let token = token.unwrap_or_else(leader0_node::store::now_ms);
             let c = client_from(&cluster)?;
+            known(&c, &prefix[0], token).await?;
             suspend(&c, &prefix, Some(level), token).await?;
             quiet(&c, &prefix, token).await
         }

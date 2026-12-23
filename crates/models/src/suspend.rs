@@ -9,7 +9,8 @@
 //! Actions: `Commit` (the control plane's log takes a command: `control::StateOf::apply`),
 //! `Confirm` (a node confirms its copy with the leader: `Consensus::confirm`), `Say` (a node tells
 //! the operator that it goes by the run's suspension and has answered what it admitted before),
-//! `Count`, `Check`, `Store` (a client's write: `LocalNode::serve`), `Crash`, `Wipe` (the node
+//! `Fetch` (a node takes the log's next entry to disk, its copy not confirmed yet), `Count`,
+//! `Check`, `Store` (a client's write: `LocalNode::serve`), `Crash`, `Wipe` (the node
 //! comes back with an empty disk) and `Die` (the operator's run ends, and another begins).
 //!
 //! Invariant `Quiet`: once every node has said so to a run, no write is stored until that run
@@ -30,6 +31,9 @@
 //! - `disk`: a node that has confirmed no copy since it started refuses the writes of a prefix
 //!   its own log ever suspended. Off: it admits them until it has a copy.
 //! - `wiped`: one whose log was found empty admits none until it has a copy. Off: as `disk`.
+//! - `until_copy`: it is taken for empty until then, started again or not, and not until it has
+//!   some of the log back. Off: what it has back may end before the suspension it had said it
+//!   goes by.
 //!
 //! Abstracted: the control plane's log is one committed list (its elections are the control
 //! model's); a run's token is given; one prefix, and one write at a time on each node.
@@ -37,7 +41,8 @@
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
 const NODES: usize = 2;
-const LOG: usize = 4;
+/// (an entry of something else, then two commands of each run)
+const LOG: usize = 5;
 /// No copy confirmed since the node started.
 const NONE: u8 = u8::MAX;
 
@@ -86,6 +91,7 @@ struct Suspend {
     durable: bool,
     disk: bool,
     wiped: bool,
+    until_copy: bool,
 }
 
 const ON: Suspend = Suspend {
@@ -97,6 +103,7 @@ const ON: Suspend = Suspend {
     durable: true,
     disk: true,
     wiped: true,
+    until_copy: true,
 };
 
 fn bit((token, on): Command) -> u8 {
@@ -141,7 +148,7 @@ impl Model for Suspend {
         vec![State {
             sent: bit((1, true)),
             log: [(0, false); LOG],
-            len: 0,
+            len: 1,
             copy: [0; NODES],
             disk: [0; NODES],
             empty: [false; NODES],
@@ -187,6 +194,13 @@ impl Model for Suspend {
                 if self.durable {
                     (ns.disk[i], ns.empty[i]) = (s.len, false);
                 }
+                out.push(ns);
+            }
+            // Fetch
+            if s.copy[i] == NONE && s.disk[i] < s.len && self.durable {
+                let mut ns = *s;
+                ns.disk[i] += 1;
+                ns.empty[i] &= self.until_copy;
                 out.push(ns);
             }
             // Say
@@ -286,6 +300,12 @@ pub fn cases() -> Vec<Case> {
         }),
         case("suspend/MC_suspend_wiped", off, || {
             run(Suspend { wiped: false, ..ON })
+        }),
+        case("suspend/MC_suspend_rejoined", off, || {
+            run(Suspend {
+                until_copy: false,
+                ..ON
+            })
         }),
     ]
 }

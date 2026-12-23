@@ -265,8 +265,6 @@ impl<A: Addon> LocalNode<A> {
             (Ident::Peer(..), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
             _ => self.allow(ident, need(&c))?,
         }
-        // (held until the answer is made: `suspend`)
-        let _admitted = self.admit_control(&c, ident)?;
         // an owner's requests to the nodes are a node's, which runs the owner (`owner`): an
         // SDK of a version before it is refused, loudly, rather than run a second owner
         if matches!(c, Control::Promise { .. } | Control::Own { .. })
@@ -287,6 +285,9 @@ impl<A: Addon> LocalNode<A> {
             let request = f.body;
             drop(body);
             let room = out.room(answer_bound(&c)).await;
+            // (held until the answer is made: `suspend`. After the room, which a client that
+            // reads nothing keeps it waiting for)
+            let _admitted = self.admit_control(&c, ident)?;
             // (applied again, a delete forgets a writer that started in between: an earlier change)
             let once = matches!(c, Control::Delete { .. } | Control::DeleteOwned { .. });
             let answer = x
@@ -305,6 +306,7 @@ impl<A: Addon> LocalNode<A> {
         // the request is parsed: its bytes are gone, and the answer's room comes first
         drop((f, body));
         let room = out.room(answer_bound(&c)).await;
+        let _admitted = self.admit_control(&c, ident)?;
         Ok((self.serve_control(c, id, ident).await?, room))
     }
 
@@ -559,11 +561,20 @@ impl<A: Addon> LocalNode<A> {
                     return self.serve_control(own, id, ident).await;
                 }
                 self.allow(ident, Need::Write(req.stream()))?;
-                let _admitted = self.admit(req.stream(), Level::Writes)?;
-                if let OwnerReq::Fork { from, .. } = &req {
-                    self.allow(ident, Need::Read(from))?;
-                    self.admit(from, Level::Reads)?;
-                }
+                let level = match &req {
+                    OwnerReq::Read { .. } | OwnerReq::Control { .. } | OwnerReq::Current { .. } => {
+                        Level::Reads
+                    }
+                    _ => Level::Writes,
+                };
+                let _admitted = self.admit(req.stream(), level)?;
+                let _from = match &req {
+                    OwnerReq::Fork { from, .. } => {
+                        self.allow(ident, Need::Read(from))?;
+                        Some(self.admit(from, Level::Reads)?)
+                    }
+                    _ => None,
+                };
                 // (the cluster's owner, else this node's own: `Ext::owner`)
                 let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
                     Some(cluster) => cluster.await,
