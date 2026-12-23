@@ -4158,6 +4158,7 @@ mod model {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         })
         .await
         .unwrap();

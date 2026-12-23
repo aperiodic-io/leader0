@@ -50,6 +50,7 @@ async fn a_reopened_node_keeps_its_fence_and_its_engine_ignores_a_stale_completi
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         })
         .await
         .unwrap();
@@ -87,6 +88,7 @@ fn own(
         gone: 0,
         acked,
         ckpt,
+        handed: false,
     }
 }
 

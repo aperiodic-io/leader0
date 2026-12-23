@@ -12,6 +12,14 @@ CLI's arguments and environment:
     model that answers how many items it was given, its session a Leader0Session: a turn a line
     of stdin, a JSON line out each: `{"turn", "reply", "epoch"}` (its claim's), or `{"turn", "error"}` and status 3)
     ... python3 drive.py history <stream>   (a Leader0Session's get_items, as JSON)
+    ... python3 drive.py claude <prefix> new|continue   (an agent of the Claude Agent SDK, a
+    client whose transcript is mirrored to a Leader0SessionStore under `prefix`, in the directory
+    it runs in; its Claude Code is claude_code.py's: a turn a line of stdin, `{"turn", "reply"}`
+    out; continue: it goes on with the project's latest session)
+    ... python3 drive.py claude-sessions <prefix>   (the project's sessions as the SDK lists them,
+    latest first: each one's user turns, a JSON list a line)
+    ... python3 drive.py claude-conformance <prefix>   (the SDK's conformance suite of a session
+    store, each of its stores a prefix of its own under `prefix`)
     ... python3 drive.py journal-log <stream>   (claims the stream and prints each event of
     its log, as JSON, a line)
     ... python3 drive.py request <inbox> <reply_to> <id> <body>, reply <reply_to> <id>
@@ -118,6 +126,55 @@ try:
         from leader0_client.openai_agents import Leader0Session
 
         print(json.dumps(asyncio.run(Leader0Session(stream, leader0).get_items())))
+    elif op == "claude":
+        import asyncio
+
+        from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient
+
+        from leader0_client.claude_agent_sdk import Leader0SessionStore
+
+        async def turns():
+            options = ClaudeAgentOptions(
+                cli_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_code.py"),
+                session_store=Leader0SessionStore(leader0, stream),
+                continue_conversation=file == "continue",
+            )
+            async with ClaudeSDKClient(options) as client:
+                print(json.dumps({"session": stream}), flush=True)
+                while turn := (await asyncio.to_thread(sys.stdin.readline)).strip():
+                    await client.query(turn)
+                    async for m in client.receive_response():
+                        if isinstance(m, AssistantMessage):
+                            reply = m.content[0].text
+                    # (at the result: the turn's transcript is in the store by now)
+                    print(json.dumps({"turn": turn, "reply": reply}), flush=True)
+
+        asyncio.run(turns())
+    elif op == "claude-sessions":
+        import asyncio
+
+        from claude_agent_sdk import get_session_messages_from_store, list_sessions_from_store
+
+        from leader0_client.claude_agent_sdk import Leader0SessionStore
+
+        async def sessions():
+            store = Leader0SessionStore(leader0, stream)
+            for s in await list_sessions_from_store(store):
+                said = await get_session_messages_from_store(store, s.session_id)
+                print(json.dumps([m.message["content"] for m in said if m.type == "user"]))
+
+        asyncio.run(sessions())
+    elif op == "claude-conformance":
+        import asyncio
+        import itertools
+
+        from claude_agent_sdk.testing import run_session_store_conformance
+
+        from leader0_client.claude_agent_sdk import Leader0SessionStore
+
+        n = itertools.count()
+        asyncio.run(run_session_store_conformance(lambda: Leader0SessionStore(leader0, f"{stream}/{next(n)}")))
+        print(f"{next(n)} stores")
     elif op == "journal-log":
         owner, start = leader0.claim(stream), 0
         while True:

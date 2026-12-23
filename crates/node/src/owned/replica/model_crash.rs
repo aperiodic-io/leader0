@@ -224,6 +224,7 @@ fn a_reply_sent_survives_a_restart() {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         },
     )
     .unwrap();
@@ -429,6 +430,7 @@ fn a_resumed_probe_pins_again_in_the_write_look() {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         },
     )
     .unwrap();
@@ -449,6 +451,7 @@ fn a_resumed_probe_pins_again_in_the_write_look() {
                 gone: 0,
                 acked: 2,
                 ckpt: Some(1),
+                handed: false,
             },
         )
     });

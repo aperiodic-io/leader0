@@ -13,6 +13,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
+- An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
+  owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
+  was on the nodes the list left out and few of the others, and the next owner numbered over its
+  events. A node now settles only once half of the stream's earlier nodes or more have answered
+  (docs/runbooks/replace-a-node.md, 6). Upgrade every node before lowering a stream's copies.
+  And a node a stream moves to is handed its checkpoint: before, the next owner of a stream whose
+  every node was replaced while none held it was handed none.
 
 - A cluster's nodes that settled under a list without a node it left out while that node was down
   promise no claim of a stream it may hold a plain writer's batch of, until it is back
@@ -45,6 +52,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   refuses a config with a `router` section. A stream's digest is of version 1, which its separators
   name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
 
+- The Python SDK holds a session store for the Claude Agent SDK
+  (`leader0_client.claude_agent_sdk.Leader0SessionStore`, docs/CLAUDE-AGENT-SDK.md): a session begun
+  on one machine is resumed on another, from streams of the gateway.
 - The gateway's Durable Streams door answers a program that keeps its state in a stream
   (docs/DURABLE-STREAMS.md): `Stream-Expected-Offset` on an append stores it only if the stream still
   ends there (409 with `Stream-Next-Offset` if not), `?message=` and `?last=` read by message number,
