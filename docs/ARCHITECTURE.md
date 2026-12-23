@@ -1281,6 +1281,16 @@ Limits.
   with what it has so far. An append whose outcome that node cannot say goes on to the
   stream's next node. A node that does not answer costs the requests passed to it one RPC
   timeout, then is left alone for a moment.
+- **The gateway's frames door goes past a node that does not answer** (frozen: it takes the
+  request and says nothing) within one RPC timeout, since a tenant's SDK waits that long for the
+  gateway. An append is hedged as the SDK's own, each node sent it once
+  (`MeshClient::append_round`). A read is asked of one more node for each third of the timeout
+  it waits (`MeshClient::ask_in_turn`), so a read slower than that is served more than once. A
+  feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
+  commit of a reader's position and a delete are on one node at a time: the first one after a
+  node freezes with its connection open can time out at the tenant. A node asked for the list of
+  streams, or given a delete, asks its peers one after another, so either can time out while one
+  of them does not answer (a delete's outcome is then unknown).
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,

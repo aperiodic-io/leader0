@@ -294,6 +294,10 @@ impl<A: Addon> LocalNode<A> {
         if let Some(w) = cfg.retained_share_warning() {
             tracing::warn!("{w}");
         }
+        #[cfg(feature = "export")]
+        if let Some(w) = crate::export::ids::short_logs(&cfg) {
+            tracing::warn!("{w}");
+        }
         let _ = cfg.spare_fill_warning().inspect(|w| tracing::warn!("{w}"));
         if let Some(r) = cfg.copy_ratio.filter(|r| !r.is_finite() || *r < 0.0) {
             bail!("copy_ratio is {r}: a number of bytes copied for each taken in, 0 or more");

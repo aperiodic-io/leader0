@@ -700,6 +700,11 @@ pub struct NodeOf<T: Tenancy> {
     /// A repair pass has followed every peer's log under this list with no error: what the
     /// list gave the node is fetched (as far as its peers held it then).
     followed: std::sync::atomic::AtomicBool,
+    /// The same, since this start: a node on an empty disk says `followed` before any pass
+    /// (it has no list to hand off), and its logs are yet to be filled (`Exporter::filled`).
+    /// The list it was under (`Members::key`): a pass that ends as another list is adopted
+    /// says nothing of that one.
+    filled: parking_lot::Mutex<Option<(u64, u64)>>,
     /// The lists the node went by since it last settled, before the one it goes by
     /// (`PlacementFile::since`).
     since: parking_lot::Mutex<Vec<Listed>>,
@@ -958,6 +963,7 @@ impl<T: Tenancy> NodeOf<T> {
             look: std::sync::atomic::AtomicBool::new(!handed_off),
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
+            filled: Default::default(),
             looked: std::sync::atomic::AtomicBool::new(fresh),
             peer_lists: Default::default(),
             peers_newest: Default::default(),
@@ -1016,6 +1022,10 @@ impl<T: Tenancy> NodeOf<T> {
             let weak = Arc::downgrade(&node);
             let route = move |s: &str| weak.upgrade()?.export_route(s);
             _ = x.route.set(Box::new(route));
+            let weak = Arc::downgrade(&node);
+            let filled =
+                move || (weak.upgrade()).is_some_and(|n| *n.filled.lock() == Some(n.members().key));
+            _ = x.filled.set(Box::new(filled));
         }
         Ok(node)
     }
@@ -3443,6 +3453,7 @@ impl<T: Tenancy> NodeOf<T> {
         // store's checkpoint has the positions, and it took the owners' logs: `pull_copies`)
         if errors.is_empty() && self.members().version == m.version {
             self.followed.store(true, Ordering::Release);
+            *self.filled.lock() = Some(m.key);
         }
         if let Err(e) = self.meet_forgotten().await {
             errors.push(format!("a node it settled without: {e:#}"));
