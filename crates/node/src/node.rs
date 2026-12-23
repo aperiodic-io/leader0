@@ -1779,13 +1779,15 @@ pub fn ack_frame_is_success(f: &Frame) -> bool {
 
 pub use crate::proto::parse_frame_ack;
 
-/// Where the dedup window's batches start in the log: past the last sealed segment whose newest
-/// batch is older than `since` (append times never go back, so none before it is newer).
+/// Where the dedup window's batches start in the log: at the oldest sealed segment that holds one
+/// at or past `since`, else past them all. Not past the newest that is wholly older: a copy keeps
+/// its append time, so a segment of copies alone (a delete's rewrite, a pass's) lies after newer
+/// batches. `first`: the log's start, where no segment is sealed.
 pub fn window_start(segs: &[leader0_storage::Sealed], first: u64, since: u64) -> u64 {
-    segs.iter()
-        .rev()
-        .find(|s| s.max_time < since)
-        .map_or(first, |s| s.end)
+    match segs.iter().find(|s| s.max_time >= since) {
+        Some(s) => s.base,
+        None => segs.last().map_or(first, |s| s.end),
+    }
 }
 
 /// The local node's tests open nodes of their own: one node each, no cluster.

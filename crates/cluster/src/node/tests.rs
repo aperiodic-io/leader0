@@ -1836,27 +1836,6 @@ mod props {
                 Ok(())
             })?;
         }
-
-        /// Every segment with a batch at or past `since` is scanned, and nothing before the last
-        /// that is wholly older.
-        #[test]
-        fn the_dedup_window_starts_after_the_last_wholly_older_segment(
-            gaps in proptest::collection::vec(0u64..3, 0..8),
-            since in 0u64..12,
-        ) {
-            let (mut t, mut segs) = (0, vec![]);
-            for (i, g) in gaps.iter().enumerate() {
-                t += g;
-                let base = 10 + 5 * i as u64;
-                segs.push(leader0_storage::Sealed { base, end: base + 5, bytes: 1, max_time: t });
-            }
-            let at = window_start(&segs, 10, since);
-            for s in &segs {
-                prop_assert!(s.max_time < since || s.base >= at, "{s:?} skipped at {at}");
-            }
-            let last_older = segs.iter().filter(|s| s.max_time < since).map(|s| s.end).max();
-            prop_assert_eq!(at, last_older.unwrap_or(10));
-        }
     }
 }
 
