@@ -734,6 +734,17 @@ mod props {
         }
     }
 
+    /// Why: a caller goes on past a node's own error and stops at any other, and shows the
+    /// node's words to whoever asked: an answer of an error is told apart, and says them.
+    #[test]
+    fn an_error_a_node_answers_with_is_told_apart_and_says_what_it_said() {
+        let said = |kind| RpcClient::answer(Frame::new(kind, 1, bytes::Bytes::from("no disk")));
+        let e = said(Kind::Error).unwrap_err();
+        assert!(e.is::<Remote>());
+        assert_eq!(e.to_string(), "remote error: no disk");
+        assert_eq!(&said(Kind::Ack).unwrap().body[..], b"no disk");
+    }
+
     /// Why: the shared budget (`Meter`) is what bounds the memory a node gives to requests
     /// across its connections. A frame's body was read into its connection's buffer before
     /// it asked the budget for room, so a sender's connections each held a frame's bytes the
