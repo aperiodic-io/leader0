@@ -649,6 +649,7 @@ impl<A: Addon> LocalNode<A> {
             per_stream: Default::default(),
             requests: Default::default(),
             replicate_frames: AtomicU64::new(0),
+            admissions: Default::default(),
             append_frames: AtomicU64::new(0),
             connections: Default::default(),
             retention_seconds: Histogram::new(SECONDS),

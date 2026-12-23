@@ -3504,6 +3504,40 @@ Not verified:
   grow it so far is refused, since a snapshot travels as one message. Sending it in parts is
   not built.
 
+## A prefix suspended: `Suspend` (`crates/models/src/suspend.rs`)
+
+**Model.** The control plane's log as one committed list, two nodes with a copy and a disk each, a
+write on each, and an operator's run with a token, which may die with a command on its way.
+**Invariants** `Quiet`: once every node has said to a run that it is, no write is stored until that
+run lifts the suspension; `Lifted`: a prefix that a run takes over (`--take`) is not suspended by that.
+`MC_suspend`: 16,156 states.
+
+**Rules, each a switch with a config that turns it off and fails `Quiet` (the last, `Lifted`):**
+
+| Rule | Code |
+|---|---|
+| `token`: a command of a lower token than the prefix has seen is refused | `StateOf::suspend` |
+| `by_token`: a node says that it goes by this run's suspension, not some run's | `Control::Suspension` in `Node::control_cluster` |
+| `every`: the operator waits for every node | `cli::quiet` |
+| `drained`: a node says so once what it admitted is answered | `LocalNode::drained` |
+| `count_first`: a request is counted, then checked | `LocalNode::admit` |
+| `durable`: what a node goes by is in its log on disk first | `consensus::Log::append` |
+| `disk`: started again, it refuses what its log suspended until its copy is confirmed | `ConsensusOf::suspended_unconfirmed` |
+| `wiped`: with an empty directory it refuses everything until then | the same |
+| `until_copy`: it is taken for empty until then, rejoined or not, started again or not (`MC_suspend_rejoined`: the code went by the rejoin, which may be done with a log that ends before the suspension) | `consensus::wiped`, `ConsensusOf::has_a_copy` |
+| `as_it_is`: taken over, a prefix keeps what is suspended of it as the log takes the command | `StateOf::suspend`, `take` |
+
+**The code against it.** `control::props_core` (the token, the whole command or none of it, the
+snapshot, against a map); `suspend::model` (a drain against a list of the requests under way);
+`node::model_suspend` (each kind of request through a node: refused, lifted, after a restart, with
+one under way, an open feed); `consensus::model`
+(`a_wiped_node_that_rejoined_admits_nothing_until_it_has_a_copy`, failed first); `features/suspend.feature` on three nodes.
+
+Not verified: that every way into a node goes through `admit` (read, and one test per kind of
+request), and a batch answered `Unknown` that repair completes after, which the model leaves out
+(its writer was not told that it is stored). A first start is told from a cluster that lost most
+nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.md).
+
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 
 **Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for
