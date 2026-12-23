@@ -1006,16 +1006,19 @@ were accepted, so a batch sent again after the move is a duplicate there too. Th
 - **What is copied.** What any of the source's nodes holds of a stream goes to each of the
   target's nodes for it, what is past a gap too, and what only the source's object store still
   holds (to be uploaded again to the target's). Then the ranges of each log that retention took,
-  without which a reader would wait for them (a gap between two stays one, its writer may yet fill
-  it); the epoch below which a stream was deleted; an owned stream's
+  without which a reader would wait for them (a gap stays one while enough of the source's nodes to
+  acknowledge a batch would still take it, though one that dropped what lay around it says it is
+  gone); the epoch below which a stream was deleted; an owned stream's
   acknowledged end and checkpoint; and the readers' positions, which only move on.
-- **When it ends**, each node of the target has all that on its disk. One that ends early is run
-  again.
+- **When it ends**, each node of the target has all that on its disk (a position: a majority of
+  them). One that ends early is run again. It says how many batches no node of the target took, as
+  the retention there was past them.
 - **Every node is needed**: each of the source's, and those of the target that hold the streams. If
   one does not answer, or `--from` leaves one out, or either cluster is still handing streams to
   other nodes (a change of its list), the copy fails. So it does for a stream deleted in the target
   and not in the source, whose batches the target refuses for good, and while the disk of a node of
-  the target is under the floor of its write gate.
+  the target is under the floor of its write gate, and where a node of the source holds a batch back
+  that the stream's nodes do not agree on yet (a repair settles it).
 - **Under its own suspension only.** With `--token` a node takes a batch only while the prefix is
   under that run's suspension, without it only while it is under none, so a request of a copy that
   died, arriving late, writes nothing under a later run.
@@ -1027,6 +1030,10 @@ the machine the command runs on.
 
 - A tenant's audit stream is left out unless `--prefix` is its whole name: each cluster writes it
   itself, and two clusters' records are different batches of one identity.
+- The target's retention keeps an owned stream from its owner's checkpoint while it is copied. A node
+  that starts again between a copy's batches and its end forgets that, and if its retention passes
+  the checkpoint then, the copy fails and does so again: replace that node empty. A copy that died and
+  is not run again leaves its streams kept so until the node starts again.
 - A target's own disk counts a stream's age (`retention_ms`) and answers a seek by time from when the
   batch was copied; its object store goes by when the source accepted it.
 - With a dedup window, the target knows no event id of the source's: an event sent again in another

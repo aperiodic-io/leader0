@@ -138,9 +138,11 @@ impl<A: Addon> LocalNode<A> {
 
     /// The log's batches from `from` on, or none past it: about half a frame of them, up to the
     /// first hole. What this node's log lacks there the object store may hold, so the next ask,
-    /// from the hole, looks there first.
+    /// from the hole, looks there first. An error where it holds more and cannot give it.
     async fn fetch_for_copy(&self, log: &LogId, from: u64) -> Result<(Vec<u64>, Bytes)> {
         let max = MAX_FRAME_BYTES / 2;
+        let next = || self.store.ids(log, from, 1).map_err(anyhow::Error::msg);
+        let was = next()?;
         let here = (self.log_batches_shared(log, from, max, leader0_storage::Lsn::MAX))
             .map_err(anyhow::Error::msg)?;
         let mut of = vec![];
@@ -179,6 +181,13 @@ impl<A: Addon> LocalNode<A> {
             out.put_u32_le(b.bytes.len() as u32);
             out.put_slice(&b.bytes);
         }
+        // (there before the read and after it: neither new nor just dropped)
+        ensure!(
+            !times.is_empty() || was.is_empty() || was != next()?,
+            "{log:?}: the batch at {} is held back until the stream's nodes agree on it: run a \
+             repair there first",
+            was[0].0
+        );
         Ok((times, out.freeze()))
     }
 
@@ -548,6 +557,24 @@ mod model {
         assert_eq!(given(&node, &l).await, [0]);
     }
 
+    /// Why: a node holds back a batch whose bytes its peers do not agree on. "No more" at it was
+    /// taken for the log's end, and what follows was left behind with no word of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_says_no_more_only_where_it_holds_no_more() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let l = log("a/s", "w");
+        append(&node, &l, &[0, 1, 2]).await;
+        let held_back = Batch::parse(batch(&l, 1)).unwrap();
+        node.contest(&held_back);
+        assert_eq!(node.fetch_for_copy(&l, 0).await.unwrap().0.len(), 1);
+        let e = node.fetch_for_copy(&l, 1).await.unwrap_err();
+        assert!(e.to_string().contains("repair"), "{e}");
+        node.settle(&held_back.id);
+        assert_eq!(given(&node, &l).await, [0, 1, 2]);
+        assert_eq!(node.fetch_for_copy(&l, 3).await.unwrap().0.len(), 0);
+    }
+
     /// Why: an owned stream's next owner builds its state from the checkpoint on. The target's
     /// retention knows of none until the owner's copy comes, which is last; and a copy that came
     /// too late for it is not to be taken for one that is whole.
@@ -557,7 +584,7 @@ mod model {
         let node = open(d.path(), |_| ()).await;
         let l = log("a/s", crate::proto::OWNER);
         let all: Vec<Bytes> = (0..4).map(|q| batch(&l, q)).collect();
-        let own = || Import::Own {
+        let own = |ckpt| Import::Own {
             token: None,
             own: Box::new(Control::Own {
                 stream: "a/s".into(),
@@ -566,7 +593,7 @@ mod model {
                 batch: None,
                 gone: 0,
                 acked: 4,
-                ckpt: Some(1),
+                ckpt: Some(ckpt),
                 handed: true,
             }),
         };
@@ -578,12 +605,18 @@ mod model {
         ask(&node, take(2), &all[..1]).await.unwrap();
         node.store.trim_stream("a/s", Some(0), None, 0);
         assert_eq!(given(&node, &l).await, [1, 2, 3]);
-        ask(&node, own(), &[]).await.unwrap();
+        ask(&node, own(1), &[]).await.unwrap();
+        // (and from no earlier once its copy is there, though a node of the source lags)
+        ask(&node, own(2), &[]).await.unwrap();
+        ask(&node, take(1), &all[1..]).await.unwrap();
+        assert_eq!(node.store.kept("a/s"), Some(1));
+        ask(&node, own(1), &[]).await.unwrap();
+        assert_eq!(node.store.kept("a/s"), Some(2));
 
         let node = open(&d.path().join("late"), |_| ()).await;
         ask(&node, TAKE, &all).await.unwrap();
         node.store.trim_stream("a/s", Some(0), None, 0);
-        let e = ask(&node, own(), &[]).await.unwrap_err();
+        let e = ask(&node, own(1), &[]).await.unwrap_err();
         assert!(e.to_string().contains("from the owner's checkpoint"), "{e}");
     }
 }

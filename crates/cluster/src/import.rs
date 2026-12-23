@@ -26,6 +26,8 @@ pub struct Copied {
     /// Batches sent to the target's nodes, and their bytes: each once, however many nodes took it.
     pub batches: u64,
     pub bytes: u64,
+    /// Of those, the ones that no node of the target took: its retention had them already.
+    pub refused: u64,
     pub positions: usize,
 }
 
@@ -65,7 +67,8 @@ pub async fn copy(
     };
     let mut done = (futures::stream::iter(names.into_iter().map(one)))
         .buffer_unordered(AT_ONCE)
-        .try_fold(done, |mut all, (batches, bytes)| async move {
+        .try_fold(done, |mut all, (batches, bytes, refused)| async move {
+            all.refused += refused;
             all.batches += batches;
             all.bytes += bytes;
             Ok(all)
@@ -92,17 +95,19 @@ pub async fn copy(
 async fn settled(c: &MeshClient) -> Result<BTreeSet<u32>> {
     let mut all = BTreeSet::new();
     for at in 0..c.node_count() {
-        // (one node alone has no placement, and says so)
-        if let Ok(ControlResp::Placement { nodes, settled, .. }) =
-            c.control(at, &Control::Placement).await
-        {
-            ensure!(
-                settled,
-                "a node is still taking over streams from others (`leader0-node placement`): \
-                 copy again once it is done"
-            );
-            all.extend(nodes.iter().map(|n| n.id));
-        }
+        let (nodes, settled) = match c.control(at, &Control::Placement).await {
+            Ok(ControlResp::Placement { nodes, settled, .. }) => (nodes, settled),
+            // (one node alone has no placement, and says so)
+            Err(_) if c.node_count() == 1 => continue,
+            Err(e) => return Err(e.context("a node does not say whether it is settled")),
+            Ok(r) => bail!("unexpected {r:?}"),
+        };
+        ensure!(
+            settled,
+            "a node is still taking over streams from others (`leader0-node placement`): copy \
+             again once it is done"
+        );
+        all.extend(nodes.iter().map(|n| n.id));
     }
     Ok(all)
 }
@@ -200,13 +205,57 @@ async fn held_by(c: &MeshClient, node: usize, stream: &str) -> Result<Held> {
     }
 }
 
-/// Copies one stream: how many batches went, and their bytes.
+type Ranges = Vec<(u64, u64)>;
+
+/// The ranges, joined where they touch, in order.
+fn joined(mut of: Ranges) -> Ranges {
+    of.sort_unstable();
+    let mut out: Ranges = vec![];
+    for (lo, hi) in of {
+        match out.last_mut() {
+            Some(r) if lo <= r.1 => r.1 = r.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// What of a log is gone for good, of what each of its stream's `nodes` nodes (`had`: those that
+/// know the log) holds or dropped, and what any dropped (`went`): where a majority had it, as no
+/// two of the others are left to acknowledge a batch there. A node that drops what lies around a
+/// gap forgets the gap too, which the others still take a batch in (the Import model, `agreed`).
+fn agreed(went: Ranges, had: Vec<Ranges>, nodes: usize) -> Ranges {
+    let mut steps: BTreeMap<u64, (i64, i64)> = BTreeMap::new();
+    for (lo, hi) in went {
+        steps.entry(lo).or_default().0 += 1;
+        steps.entry(hi).or_default().0 -= 1;
+    }
+    for (lo, hi) in had.into_iter().flat_map(joined) {
+        steps.entry(lo).or_default().1 += 1;
+        steps.entry(hi).or_default().1 -= 1;
+    }
+    let (mut out, mut at, mut now) = (vec![], None, (0, 0));
+    for (seq, by) in steps {
+        now = (now.0 + by.0, now.1 + by.1);
+        match (now.0 > 0 && now.1 > nodes as i64 / 2, at) {
+            (true, None) => at = Some(seq),
+            (false, Some(lo)) => {
+                out.push((lo, seq));
+                at = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Copies one stream: how many batches went, their bytes, and how many no node took.
 async fn copy_stream(
     from: &MeshClient,
     to: &MeshClient,
     stream: &str,
     token: Option<u64>,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, u64)> {
     let (source, target) = (held(from, stream).await?, held(to, stream).await?);
     let own = || source.iter().filter_map(|h| h.own.as_ref());
     // (the target's retention keeps an owned stream as the source's: from its checkpoint on)
@@ -215,8 +264,10 @@ async fn copy_stream(
         _ => None,
     });
     let keep = keep.min();
-    let (mut floor, mut gone) = (0, BTreeSet::new());
-    let (mut sent, mut seen) = ((0, 0), HashSet::new());
+    let mut floor = 0;
+    // (of each log: what any node dropped, and what each had)
+    let mut logs: BTreeMap<(String, u64), (Ranges, Vec<Ranges>)> = BTreeMap::new();
+    let (mut sent, mut seen) = ((0, 0, 0), HashSet::new());
     // ponytail: every node of the source is read, and what one before it gave is not sent again;
     // ask each for what the others lack if the source's own traffic ever matters
     for h in &source {
@@ -232,6 +283,7 @@ async fn copy_stream(
                 .iter()
                 .map(|h| h.logs.get(key).map_or(0, |l| l.whole));
             let mut at = whole.min().unwrap_or(0);
+            let mut had = vec![(0, at)];
             loop {
                 let req = Import::Fetch {
                     log: log.clone(),
@@ -243,34 +295,37 @@ async fn copy_stream(
                 if times.is_empty() {
                     break;
                 }
-                let (mut new, mut body, mut spans) = (vec![], BytesMut::new(), vec![]);
+                let (mut new, mut body) = (vec![], BytesMut::new());
                 for t in times {
                     let len = rest.get_u32_le() as usize;
                     let b = Batch::parse(rest.split_to(len))?;
                     ensure!(b.end_seq() > at, "{log:?} is answered from before {at}");
                     at = b.end_seq();
+                    match had.last_mut() {
+                        Some(r) if r.1 >= b.id.first_seq => r.1 = at,
+                        _ => had.push((b.id.first_seq, at)),
+                    }
                     if seen.insert((b.id.clone(), b.ident())) {
                         new.push(t);
-                        spans.push((b.id.first_seq, at));
                         body.put_u32_le(len as u32);
                         body.put_slice(&b.bytes);
-                        sent = (sent.0 + 1, sent.1 + len as u64);
+                        (sent.0, sent.1) = (sent.0 + 1, sent.1 + len as u64);
                     }
                 }
                 let body = encode_timed_batches(&new, &body);
                 let took = target.iter().map(|h| take(to, h.node, token, keep, &body));
-                for expired in futures::future::try_join_all(took).await? {
-                    // (gone there already, and so for the target's others)
-                    let of = expired.iter().filter_map(|&i| spans.get(i as usize));
-                    gone.extend(of.map(|&(lo, hi)| (key.0.clone(), key.1, lo, hi)));
-                }
+                // (one that a node's retention dropped there is gone from that node alone)
+                let all = futures::future::try_join_all(took).await?;
+                let (first, others) = all.split_first().context("no node of the target")?;
+                let by_all = |i: &&u32| others.iter().all(|o| o.contains(i));
+                sent.2 += first.iter().filter(by_all).count() as u64;
             }
-            read.insert(key, (at, l.end));
+            read.insert(key, (at, l.end, had));
         }
         // (asked once it is read: what its retention took meanwhile is gone too)
         let now = held_by(from, h.node, stream).await?;
         floor = floor.max(now.floor);
-        for (key, (at, end)) in read {
+        for (key, (at, end, mut had)) in read {
             let went = now.logs.get(key).map_or(&[][..], |l| &l.gone);
             // (it says no more at a batch the source's nodes do not agree on yet)
             ensure!(
@@ -278,7 +333,10 @@ async fn copy_stream(
                 "{key:?}: a node of the source holds it to {end} and gives it to {at}: run a \
                  repair there first"
             );
-            gone.extend((went.iter()).map(|&(lo, hi)| (key.0.clone(), key.1, lo, hi)));
+            let of = logs.entry(key.clone()).or_default();
+            of.0.extend(went);
+            had.extend(went);
+            of.1.push(had);
         }
     }
     // (what is below it a node refuses as it does what retention took: the copy would be of nothing)
@@ -288,8 +346,12 @@ async fn copy_stream(
         "it was deleted in the target below epoch {deleted}, and in the source below {floor}: \
          its batches are refused there for good"
     );
-    gone.retain(|g| g.1 >= floor);
-    let gone: Vec<_> = gone.into_iter().collect();
+    logs.retain(|k, _| k.1 >= floor);
+    let mut gone = vec![];
+    for ((writer, epoch), (went, had)) in logs {
+        let of = agreed(went, had, source.len()).into_iter();
+        gone.extend(of.map(|(lo, hi)| (writer.clone(), epoch, lo, hi)));
+    }
     for h in &target {
         // (once at least: what the node took is on its disk as it answers)
         for part in gone.chunks(GONE).chain(gone.is_empty().then_some(&[][..])) {
@@ -561,6 +623,37 @@ mod model_copy {
         from.shutdown().await;
     }
 
+    fn covers(of: &[(u64, u64)], seq: u64) -> bool {
+        of.iter().any(|r| (r.0..r.1).contains(&seq))
+    }
+
+    proptest! {
+        /// Why: a sequence taken for gone while an acknowledgement of it can still come is a batch
+        /// lost, and one not taken for gone while none can is waited for. Against each sequence by
+        /// itself.
+        #[test]
+        fn what_is_gone_is_what_a_majority_had(
+            nodes in prop::collection::vec(
+                prop::collection::vec((0u64..12, 0u64..4, any::<bool>()), 0..5), 1..6),
+            silent in 0usize..3,
+        ) {
+            let of = |n: &Vec<(u64, u64, bool)>, gone_only: bool| -> Ranges {
+                let of = n.iter().filter(|r| r.1 > 0 && (r.2 || !gone_only));
+                of.map(|r| (r.0, r.0 + r.1)).collect()
+            };
+            let went: Ranges = nodes.iter().flat_map(|n| of(n, true)).collect();
+            let had: Vec<Ranges> = nodes.iter().map(|n| of(n, false)).collect();
+            // (some of the stream's nodes know nothing of the log)
+            let all = nodes.len() + silent;
+            let got = agreed(went.clone(), had.clone(), all);
+            for seq in 0..16 {
+                let by = had.iter().filter(|h| covers(h, seq)).count();
+                prop_assert_eq!(covers(&got, seq), covers(&went, seq) && 2 * by > all, "{}", seq);
+            }
+            prop_assert!(got.windows(2).all(|w| w[0].1 < w[1].0), "{:?}", got);
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 32, ..Default::default() })]
         /// Why (the Import model's invariants, on nodes): what a copy leaves behind is lost once
@@ -575,6 +668,24 @@ mod model_copy {
                 .unwrap()
                 .block_on(run(ops));
         }
+    }
+
+    /// Why: until a node has settled in the cluster's list, a stream's nodes may hold less of it
+    /// than those before them. One that does not say was passed over, as if it had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_does_not_say_it_has_settled_fails_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut at = vec![];
+        let mut nodes = vec![];
+        for n in ["a", "b"] {
+            let (c, mc, held) = config(&dir.path().join(n));
+            at.push(format!("tcp://{}", c.listen_tcp.unwrap()).parse().unwrap());
+            nodes.push(LocalNode::start(c).await.unwrap());
+            drop(held);
+            settled(&mc).await.unwrap();
+        }
+        let both = MeshClient::new(at, "t".into()).unwrap();
+        settled(&both).await.unwrap_err();
     }
 
     /// Why: an owned stream's next owner reads its log from the copies its nodes hold, and one

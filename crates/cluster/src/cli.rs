@@ -850,6 +850,12 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     "{p}: {} streams, {} batches of {} bytes and {} positions copied",
                     c.streams, c.batches, c.bytes, c.positions
                 );
+                if c.refused > 0 {
+                    println!(
+                        "{p}: {} of them no node took: retention took their place there",
+                        c.refused
+                    );
+                }
             }
             Ok(())
         }

@@ -7,12 +7,15 @@
 //! goes by when a batch arrived), all of it gone, or some of what its nodes dropped still held by
 //! its object store. A log of an older epoch was deleted
 //! in the source, and its writer sends a batch of it again. An earlier run of the importer died
-//! with a request on its way.
+//! with a request on its way. The source serves until its own prefix is suspended, for the last
+//! copy: the gap's batch may come there meanwhile. One of its nodes takes the gap for gone, since
+//! what lay around it went there; the others still take the batch.
 //!
 //! Actions: `Batches`, `Begins`, `Floors` (a request of the importer to one node, answered:
 //! `LocalNode::import`), `Open` (the target's suspension is lifted), `Repair` (a node takes a
 //! batch it lacks from the other), `Crash` (what the node had not on disk is gone), `Fill`,
-//! `Next` and `Again` (its writers: the gap's batch, the log's next, the deleted one's), `Hold`
+//! `Next` and `Again` (its writers: the gap's batch, the log's next, the deleted one's), `Retry`
+//! (the gap's batch is taken in the source, and all is copied once more), `Hold`
 //! (the target's prefix, open since, is suspended by a run of something else, which takes it for
 //! quiet) and `Late` (the dead run's request arrives).
 //!
@@ -31,6 +34,8 @@
 //!   refused as gone.
 //! - `gap_stays`: it is told of each range that is gone, and not that all below the last is. Off: a
 //!   gap between them is taken for gone, and its writer refused.
+//! - `agreed`: gone is what too few of the source's nodes would still take for an ack. Off: what
+//!   one of them says is, and the batch that the others took is refused.
 //! - `every`: every node is told, as no repair says it. Off: the other's readers wait.
 //! - `on_disk`: a node answers once that is on disk. Off: a node that starts again forgot it.
 //! - `floors`: the source's deletes are copied. Off: a deleted log's batch comes back.
@@ -78,6 +83,8 @@ struct State {
     node: [Node; NODES],
     open: bool,
     crashes: u8,
+    /// The gap's batch came to the source.
+    retried: bool,
     /// Its writers' batches acknowledged in the target, and one refused.
     acked: u8,
     refused: bool,
@@ -94,6 +101,7 @@ struct Import {
     begins: bool,
     batches_first: bool,
     gap_stays: bool,
+    agreed: bool,
     every: bool,
     on_disk: bool,
     floors: bool,
@@ -105,6 +113,7 @@ const ON: Import = Import {
     begins: true,
     batches_first: true,
     gap_stays: true,
+    agreed: true,
     every: true,
     on_disk: true,
     floors: true,
@@ -116,6 +125,20 @@ fn whole(gone: u8, held: u8) -> u8 {
     (0..=NEXT)
         .find(|&q| (gone | held) & (1 << q) == 0)
         .unwrap_or(NEXT + 1)
+}
+
+impl State {
+    /// What of the log is gone in the source, and what it holds.
+    fn source(&self) -> (u8, u8) {
+        let (gone, held) = SOURCES[self.source as usize];
+        (gone, held | (self.retried as u8) << 1)
+    }
+
+    /// The gap's batch is neither there nor gone.
+    fn gap(&self) -> bool {
+        let (gone, held) = self.source();
+        (gone | held) & 0b10 == 0
+    }
 }
 
 impl Import {
@@ -148,6 +171,7 @@ impl Model for Import {
                 node: [Node::default(); NODES],
                 open: false,
                 crashes: 1,
+                retried: false,
                 acked: 0,
                 refused: false,
                 late: true,
@@ -158,7 +182,7 @@ impl Model for Import {
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
-        let (gone, held) = SOURCES[s.source as usize];
+        let (gone, held) = s.source();
         for i in 0..NODES {
             let n = s.node[i];
             let mut to = |n: Node| {
@@ -187,6 +211,7 @@ impl Model for Import {
                     && (n.batches || !self.batches_first)
                 {
                     let told = match self.gap_stays {
+                        true if !self.agreed && s.gap() => gone | 0b10,
                         true => gone,
                         false => u8::MAX.checked_shr(gone.leading_zeros()).unwrap_or(0),
                     };
@@ -239,6 +264,17 @@ impl Model for Import {
                 }
             }
         }
+        // Retry
+        if !s.open && s.gap() {
+            let mut ns = State {
+                retried: true,
+                ..*s
+            };
+            for n in &mut ns.node {
+                (n.batches, n.begins) = (false, false);
+            }
+            out.push(ns);
+        }
         // Hold, Late
         if s.open && !s.other {
             out.push(State { other: true, ..*s });
@@ -261,7 +297,7 @@ impl Model for Import {
         if !s.open {
             return Ok(());
         }
-        let (gone, held) = SOURCES[s.source as usize];
+        let (gone, held) = s.source();
         if s.refused {
             return Err("Taken");
         }
@@ -323,6 +359,12 @@ pub fn cases() -> Vec<Case> {
         case("import/MC_import_gap_gone", Some("Taken"), || {
             run(Import {
                 gap_stays: false,
+                ..ON
+            })
+        }),
+        case("import/MC_import_one_says_gone", Some("Taken"), || {
+            run(Import {
+                agreed: false,
                 ..ON
             })
         }),
