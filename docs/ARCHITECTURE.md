@@ -221,6 +221,17 @@ lose an unsynced tail in a crash and log other records at those LSNs: it keeps i
 lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
 
+**A pass follows up to 8 peers at once** (`NodeOf::follow_peers`; ParallelRepair,
+crates/models/src/parallel_repair.rs), so one that takes requests and answers none holds up its own
+follow, not what the others have; past 8 such peers the others wait for their turn. The pass ends when
+every follow has: such a peer costs it a timeout for its list and one for its log. Peers hold the
+same logs: one follow fetches a log at a time, a page a turn, and one that meets a log being fetched
+goes on with the others of its page, then takes whichever is let go of first and fetches what is
+still missing (the other's peer may have failed). It waits a quarter of `rpc_timeout_ms` at most,
+then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch each, at a time. A
+node's first pass after a start still hears every peer, or its timeout, before it follows any
+(`NodeOf::look`).
+
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
