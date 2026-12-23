@@ -303,11 +303,10 @@ pub mod ext {
         fn majority(&self) -> u8;
         /// An append: this node's copy, and the stream's other nodes' (`Node::append`).
         fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack>;
-        /// The streams of every node, with `here` this node's page (`Node::streams`).
+        /// The streams of every node, this one's among them (`Node::streams`).
         fn streams(
             self: Arc<Self>,
             q: (String, String, u32),
-            here: (Vec<String>, bool),
         ) -> BoxFuture<'static, Result<(Vec<String>, bool)>>;
         /// `batch` is durable on this node (the archive takes note).
         fn durable(&self, batch: &Batch);

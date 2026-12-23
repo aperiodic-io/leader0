@@ -3052,8 +3052,9 @@ pub async fn tenant_lists(w: &mut Mesh, tenant: String, list: String, prefix: St
                 after: after.clone(),
                 limit: 2,
                 local: false,
+                have: None,
             };
-            let ControlResp::Streams { names, more } = mc.control(i, &q).await.unwrap() else {
+            let ControlResp::Streams { names, more, .. } = mc.control(i, &q).await.unwrap() else {
                 panic!("node {i}: not a list")
             };
             after = names.last().cloned().unwrap_or(after);
@@ -3062,6 +3063,24 @@ pub async fn tenant_lists(w: &mut Mesh, tenant: String, list: String, prefix: St
                 break;
             }
         }
+        assert_eq!(got, names(&list), "node {i}");
+    }
+}
+
+#[then(regex = r#"^every node that is up lists streams "([\w/, -]+)" under "([\w/]+)"$"#)]
+pub async fn up_lists(w: &mut Mesh, list: String, prefix: String) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)) {
+        let q = Control::Streams {
+            prefix: prefix.clone(),
+            after: String::new(),
+            limit: 100,
+            local: false,
+            have: None,
+        };
+        let r = w.client().control(i, &q).await.unwrap();
+        let ControlResp::Streams { names: got, .. } = r else {
+            panic!("node {i}: not a list: {r:?}")
+        };
         assert_eq!(got, names(&list), "node {i}");
     }
 }
@@ -3075,6 +3094,7 @@ pub async fn list_whole_or_refused(w: &mut Mesh, prefix: String, node: usize, st
         after: String::new(),
         limit: 10,
         local: false,
+        have: None,
     };
     match w.client().control(node, &q).await {
         Ok(ControlResp::Streams { names, .. }) => {
