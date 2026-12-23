@@ -307,10 +307,11 @@ before it is sent again, so the items are stored once.
 
 ## A Claude Agent SDK session store
 
-`Leader0SessionStore` (Python, `leader0_client.claude_agent_sdk`) is a
+`Leader0SessionStore` is a
 [session store](https://code.claude.com/docs/en/agent-sdk/session-storage) for the Claude Agent
-SDK: with `ClaudeAgentOptions(session_store=store)` the SDK mirrors each session's transcript to
-streams, and resumes it from them on another machine. What the SDK does with it:
+SDK: with `ClaudeAgentOptions(session_store=store)` in Python, and `sessionStore: store` in
+TypeScript's options, the SDK mirrors each session's transcript to streams, and resumes it from
+them on another machine. What the SDK does with it, in Python:
 
 ```python
 import asyncio
@@ -340,7 +341,66 @@ async def main():
 asyncio.run(main())
 ```
 
+In TypeScript (either reads the other's sessions):
+
+```js
+import { Leader0SessionStore } from '@aperiodic-io/leader0-client/claude-agent-sdk';
+import { Leader0 } from '@aperiodic-io/leader0-client/gateway';
+
+const leader0 = new Leader0({ url: process.env.LEADER0_URL, key: process.env.LEADER0_KEY });
+const entry = (type, text) => ({ type, uuid: crypto.randomUUID(), message: { role: type, content: text } });
+const key = { projectKey: '-home-me-project', sessionId: crypto.randomUUID() };
+await new Leader0SessionStore(leader0).append(key, [entry('user', 'hello'), entry('assistant', 'hi')]);
+
+const store = new Leader0SessionStore(leader0); // another machine
+const [latest] = (await store.listSessions(key.projectKey)).sort((a, b) => b.mtime - a.mtime);
+console.log('the latest is this one:', latest.sessionId === key.sessionId);
+console.log((await store.load(key)).map((e) => e.message.content));
+```
+
 With an agent, what it keeps and what it does not: [CLAUDE-AGENT-SDK.md](CLAUDE-AGENT-SDK.md).
+
+## A LangGraph checkpointer
+
+`Leader0Saver` (Python 3.11 and newer, `pip install langgraph 'leader0-client[langgraph]'`) is a
+[checkpointer](https://docs.langchain.com/oss/python/langgraph/persistence) for LangGraph. A graph
+that waits for an approval is resumed by another process, from the thread's stream:
+
+```python
+import operator
+import os
+import uuid
+from typing import Annotated, TypedDict
+
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, interrupt
+
+from leader0_client.gateway import Leader0
+from leader0_client.langgraph import Leader0Saver
+
+leader0 = Leader0(os.environ["LEADER0_URL"], os.environ["LEADER0_KEY"])
+
+
+class Thread(TypedDict):
+    said: Annotated[list[str], operator.add]
+
+
+def approve(thread):
+    return {"said": [f"approved: {interrupt(thread['said'][-1])}"]}
+
+
+builder = StateGraph(Thread).add_node("approve", approve).add_edge(START, "approve")
+thread = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+graph = builder.compile(checkpointer=Leader0Saver(leader0, exclusive=True))
+waits = graph.invoke({"said": ["deploy"]}, thread, durability="sync")
+print("waits for:", waits["__interrupt__"][0].value)
+
+graph = builder.compile(checkpointer=Leader0Saver(leader0, exclusive=True))  # another process
+print(graph.invoke(Command(resume="yes"), thread, durability="sync")["said"])
+```
+
+What `exclusive` does, what it keeps and what it does not: [LANGGRAPH.md](LANGGRAPH.md).
 
 ## Running a gateway beside a node
 
@@ -363,7 +423,7 @@ cargo run --release -p leader0-gateway-community -- --config gateway.json
 The door stores long context a session re-sends once, where the stream's class on the node sets
 `"extents": true` (retention then keeps what a kept event needs). Set it only for streams that
 take plain appends, proxy recordings or OTLP: a stream of such a class takes no owner, so
-claims, forks, journals, `Leader0Session` and `Leader0SessionStore` fail there (503). Give those another class. `tls` (a certificate and key) serves the door over HTTPS.
+claims, forks, journals, `Leader0Session`, `Leader0SessionStore` and `Leader0Saver` fail there (503). Give those another class. `tls` (a certificate and key) serves the door over HTTPS.
 
 ### Durable Streams through more than one gateway
 

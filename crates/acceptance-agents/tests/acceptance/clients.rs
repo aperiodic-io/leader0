@@ -48,6 +48,24 @@ pub(crate) fn client(w: &Mesh, client: &str, key: &str, args: &[&str]) -> Comman
     c
 }
 
+/// `tests/acceptance/<dir>`, its packages installed once a run as its lockfile pins them (none that
+/// is optional: the Claude Agent SDK's are Claude Code itself, 200 MB, which no test runs).
+pub(crate) fn npm_ci(dir: &'static str) -> String {
+    static INSTALLED: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(vec![]);
+    let at = format!("{}/tests/acceptance/{dir}", env!("CARGO_MANIFEST_DIR"));
+    let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if !installed.contains(&dir) {
+        let mut c = Command::new("npm");
+        c.args(["ci", "--ignore-scripts", "--omit=optional"])
+            .args(["--no-audit", "--no-fund"])
+            .current_dir(&at);
+        let (ok, out, err) = ran(c);
+        assert!(ok, "{out}{err}");
+        installed.push(dir);
+    }
+    at
+}
+
 /// Runs it to its end: whether it succeeded, and what it printed and said.
 pub(crate) fn ran(mut c: Command) -> (bool, String, String) {
     let program = c.get_program().to_string_lossy().to_string();
@@ -774,10 +792,20 @@ async fn agent_runs(w: &mut Mesh, name: String, turns: String, session: String, 
     agent(w, name, &turns, &key, c).await;
 }
 
-/// The Python SDK's program asked for `args` in the agents' project, a directory of one path on
-/// each of their machines: what the machine keeps of its own (`CLAUDE_CONFIG_DIR`) is `machine`'s.
-fn claude(w: &Mesh, machine: &str, key: &str, args: &[&str]) -> Command {
-    let mut c = client(w, "the Python SDK", key, args);
+/// The Claude Agent SDK in `language` asked for `args` in the agents' project, a directory of one
+/// path on each of their machines: what the machine keeps of its own (`CLAUDE_CONFIG_DIR`) is
+/// `machine`'s.
+fn claude(w: &Mesh, language: &str, machine: &str, key: &str, args: &[&str]) -> Command {
+    let mut c = match language {
+        "Python" => client(w, "the Python SDK", key, args),
+        _ => {
+            let mut c = Command::new("node");
+            c.arg(format!("{}/agent.mjs", npm_ci("claude-agent-sdk")));
+            tenant_env(w, &mut c, key);
+            c.args(args);
+            c
+        }
+    };
     let (project, own) = (w.root().join("project"), w.root().join(machine));
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(&own).unwrap();
@@ -786,19 +814,27 @@ fn claude(w: &Mesh, machine: &str, key: &str, args: &[&str]) -> Command {
 }
 
 #[when(
-    regex = r#"^agent "(\w+)", a Claude Agent SDK client on a Leader0 session store, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in (a new|the latest) session with key "(\w+)"$"#
+    regex = r#"^agent "(\w+)", a client of the (TypeScript|Python) Claude Agent SDK on a Leader0 session store, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in (a new|the latest) session with key "(\w+)"$"#
 )]
-async fn claude_runs(w: &mut Mesh, name: String, turns: String, which: String, key: String) {
+async fn claude_runs(
+    w: &mut Mesh,
+    name: String,
+    language: String,
+    turns: String,
+    which: String,
+    key: String,
+) {
     let how = if which == "a new" { "new" } else { "continue" };
-    let c = claude(w, &name, &key, &["claude", "claude", how]);
+    let c = claude(w, &language, &name, &key, &["claude", "claude", how]);
     agent(w, name, &turns, &key, c).await;
 }
 
 #[then(
-    regex = r#"^the Claude Agent SDK lists the project's sessions with key "(\w+)", latest first: turns ((?:"[\w :-]+"(?:, | and )?)+), then turn "([\w -]+)"$"#
+    regex = r#"^the (TypeScript|Python) Claude Agent SDK lists the project's sessions with key "(\w+)", latest first: turns ((?:"[\w :-]+"(?:, | and )?)+), then turn "([\w -]+)"$"#
 )]
-async fn claude_lists(w: &mut Mesh, key: String, latest: String, older: String) {
-    let (ok, out, err) = ran(claude(w, "lists", &key, &["claude-sessions", "claude"]));
+async fn claude_lists(w: &mut Mesh, language: String, key: String, latest: String, older: String) {
+    let args = ["claude-sessions", "claude"];
+    let (ok, out, err) = ran(claude(w, &language, "lists", &key, &args));
     assert!(ok, "{out}{err}");
     let of = |line: &str| serde_json::from_str::<Vec<String>>(line).unwrap();
     let sessions: Vec<Vec<String>> = out.lines().map(of).collect();
@@ -806,15 +842,52 @@ async fn claude_lists(w: &mut Mesh, key: String, latest: String, older: String) 
 }
 
 #[then(
-    regex = r#"^the Claude Agent SDK's conformance suite passes on a Leader0 session store with key "(\w+)"$"#
+    regex = r#"^the (TypeScript|Python) Claude Agent SDK's conformance suite passes on a Leader0 session store with key "(\w+)"$"#
 )]
-async fn claude_conforms(w: &mut Mesh, key: String) {
+async fn claude_conforms(w: &mut Mesh, language: String, key: String) {
     key_taken(w, &key).await;
-    let args = ["claude-conformance", "conformance"];
-    let (ok, out, err) = ran(claude(w, "conforms", &key, &args));
+    // (each suite's stores its own: they start empty)
+    let args = ["claude-conformance", &format!("conformance-{language}")];
+    let (ok, out, err) = ran(claude(w, &language, "conforms", &key, &args));
     assert!(ok, "{out}{err}");
-    // (a store a contract: the suite skips those of a method a store lacks, and ours has these)
-    assert_eq!(out.trim(), "14 stores", "{err}");
+    // (all of its checks: the suite skips those of a method that a store lacks. Python's prints
+    // the stores it made, one a check)
+    assert!(["14 stores", "14 tests"].contains(&out.trim()), "{out}");
+}
+
+#[when(
+    regex = r#"^agent "(\w+)", a LangGraph graph on an exclusive Leader0 checkpointer, runs turns? ((?:"[\w -]+"(?:, | and )?)+) in thread "([\w-]+)" with key "(\w+)"$"#
+)]
+async fn langgraph_runs(w: &mut Mesh, name: String, turns: String, thread: String, key: String) {
+    let c = client(w, "the Python SDK", &key, &["langgraph", &thread]);
+    agent(w, name, &turns, &key, c).await;
+}
+
+#[when(regex = r#"^agent "(\w+)" starts turn "([\w :-]+)", and its model is asked$"#)]
+async fn agent_asked(w: &mut Mesh, name: String, turn: String) {
+    agent_starts(w, name.clone(), turn.clone()).await;
+    let said = (w.ext.get::<Replicas>().0.get_mut(&name).unwrap()).line();
+    assert_eq!(said["asked"], turn.as_str(), "{said}");
+}
+
+#[then(regex = r#"^agent "(\w+)" was refused with "([^"]+)"$"#)]
+async fn agent_refused(w: &mut Mesh, name: String, error: String) {
+    let said = w.ext.get::<Replicas>().0[&name].said.last().unwrap();
+    assert_eq!(said["error"].as_str(), Some(error.as_str()), "{said}");
+}
+
+#[then(
+    regex = r#"^LangGraph's conformance suite passes on a Leader0 checkpointer with key "(\w+)"$"#
+)]
+async fn langgraph_conforms(w: &mut Mesh, key: String) {
+    key_taken(w, &key).await;
+    let args = ["langgraph-conformance", "conformance"];
+    let (ok, out, err) = ran(client(w, "the Python SDK", &key, &args));
+    assert!(ok, "{out}{err}");
+    // (all of them: the suite skips, and does not fail, one that a saver lacks)
+    let want = "['copy_thread', 'delete_for_runs', 'delete_thread', 'delta_channel_history', \
+                'get_tuple', 'list', 'prune', 'put', 'put_writes']";
+    assert_eq!(out.lines().last(), Some(want), "{out}{err}");
 }
 
 /// Agent `name`, the process `c`: runs each of `turns`, and is kept.

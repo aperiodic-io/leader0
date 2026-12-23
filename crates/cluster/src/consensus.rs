@@ -1157,6 +1157,15 @@ fn changed<A>(
     }
 }
 
+/// What node `me` is once it has rejoined, by the membership its own log gives: a voter, or a
+/// learner no rejoin marked (`Rejoins`). None: its rejoin is still on its way there.
+fn role(m: &openraft::alias::MembershipOf<Types>, me: u64) -> Option<&'static str> {
+    if m.voter_ids().any(|v| v == me) {
+        return Some("a voter");
+    }
+    (m.get_node(&me) == Some(&None)).then_some("a learner")
+}
+
 /// How long a runtime takes to end, after it drops the core's task (`core_panicked`).
 const ENDED: Duration = Duration::from_secs(1);
 
@@ -1442,14 +1451,15 @@ impl<T: Tenancy> ConsensusOf<T> {
                 // no rejoin marked)
                 let me = self.id;
                 let has_its_role = move |m: &openraft::RaftMetrics<Types>| {
-                    let m = m.membership_config.membership();
-                    m.voter_ids().any(|v| v == me) || m.get_node(&me) == Some(&None)
+                    role(m.membership_config.membership(), me).is_some()
                 };
                 let wait = self.raft.wait(None);
                 // (an error is a raft that stopped: not said, and counted as rejoining)
                 let named = wait.metrics(has_its_role, "its role after the rejoin");
-                if named.await.is_ok() {
-                    let role = if self.votes() { "a voter" } else { "a learner" };
+                if let Ok(m) = named.await {
+                    // (the role waited for, not one read again: a rejoin the leader takes twice
+                    // makes the voter a learner for a moment more)
+                    let role = role(m.membership_config.membership(), me).unwrap_or_default();
                     // (cleared before it is said: whoever read the line reads 0)
                     self.unsaid.store(false, Ordering::Release);
                     tracing::warn!("rejoined the control plane as {role}");
@@ -1850,6 +1860,14 @@ impl<T: Tenancy> ConsensusOf<T> {
         m.membership_config.membership().get_node(&id) == Some(&Some(true))
     }
 
+    /// Refuses a vote's or a leader's message that is another node's than its sender's: with it any
+    /// peer could stand, or lead, as any other.
+    fn own(from: u64, vote: &VoteOf<Types>) -> anyhow::Result<()> {
+        let node = vote.leader_id().node_id;
+        anyhow::ensure!(node == from, "{from} speaks for {node}");
+        Ok(())
+    }
+
     /// Peer `from`'s message (whatever `Wire::send` carried; `from` as its connection was
     /// authenticated), and the answer to send back.
     pub async fn receive(&self, from: u64, msg: Bytes) -> anyhow::Result<Bytes> {
@@ -1859,6 +1877,7 @@ impl<T: Tenancy> ConsensusOf<T> {
             anyhow::ensure!(snapshot || state.is_empty(), "bytes after a message");
             Ok(match msg {
                 Msg::Append(rpc) => {
+                    Self::own(from, &rpc.vote)?;
                     self.admits(&rpc.vote, false)?;
                     encode(
                         &self
@@ -1869,6 +1888,7 @@ impl<T: Tenancy> ConsensusOf<T> {
                     )
                 }
                 Msg::Vote(rpc) => {
+                    Self::own(from, &rpc.vote)?;
                     self.admits(&rpc.vote, true)?;
                     encode(&self.raft.vote(rpc).await?)
                 }
@@ -1882,6 +1902,7 @@ impl<T: Tenancy> ConsensusOf<T> {
                     encode(&self.raft.handle_transfer_leader(req).await?)
                 }
                 Msg::Snapshot(vote, meta) => {
+                    Self::own(from, &vote)?;
                     self.admits(&vote, false)?;
                     // (refused here, for its sender: the library would stop for good on a
                     // snapshot its state machine cannot install; one of a state this build
@@ -4034,6 +4055,46 @@ mod model {
         });
     }
 
+    /// Why: who sent a message is known by its connection, and an election or a leader's entries
+    /// were taken for the node they named all the same: any peer could depose a live leader in
+    /// another's name, or replicate as it. Each is taken from the node it names alone.
+    #[test]
+    fn a_vote_and_a_leader_s_messages_are_taken_only_from_the_node_they_name() {
+        paused(async {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let c = Cluster::start(3).await;
+            c.commit(1, &acme()[0]).await.unwrap();
+            let l = c.node(1).unwrap().leader().unwrap();
+            let others: Vec<u64> = [1, 2, 3].into_iter().filter(|&i| i != l).collect();
+            let (t, o) = (c.node(others[0]).unwrap(), others[1]);
+            let m = t.raft.metrics().borrow_watched().clone();
+            let term = m.vote.leader_id().term + 5;
+            let leads = openraft::Vote::new_committed(term, l);
+            let messages = [
+                Msg::Vote(VoteRequest::new(
+                    openraft::Vote::new(term, l),
+                    m.last_applied,
+                )),
+                Msg::Append(AppendEntriesRequest {
+                    vote: leads,
+                    prev_log_id: None,
+                    entries: vec![],
+                    leader_commit: None,
+                }),
+                Msg::Snapshot(leads, SnapshotMetaOf::<Types>::default()),
+            ];
+            for msg in &messages {
+                let e = t.receive(o, encode(msg)).await.expect_err("taken");
+                assert!(format!("{e:#}").contains("speaks for"), "{e:#}");
+            }
+            assert_eq!(t.raft.metrics().borrow_watched().vote, m.vote);
+            // (from the node it names it is taken, as every replication here is)
+            t.receive(l, encode(&messages[1])).await.unwrap();
+            let vote = t.raft.metrics().borrow_watched().vote;
+            assert_eq!(vote.leader_id().term, term);
+        });
+    }
+
     /// Why: a rejoin demotes the node it names, and a clear tells a leader that node's log
     /// went back. Asked by any peer for another (a late or replayed message), a healthy voter
     /// could be made a learner, for good if the handler is dropped after the demotion. A
@@ -4291,6 +4352,22 @@ mod model {
             assert!(!node.rejoining(), "node {w} never rejoined");
             assert!(node.votes(), "rejoined as a learner: {:?}", node.members());
         });
+    }
+
+    /// Why: a node waited for its role and then read it again to say it: made a learner in
+    /// between, by a rejoin the leader took twice, a voter said that it rejoined as a learner,
+    /// and whoever waited for the other line waited for good. One marked says nothing yet.
+    #[test]
+    fn a_rejoined_node_s_role_is_the_one_its_log_gives() {
+        let of = |voters: &[u64], mark: Rejoins| {
+            let nodes = BTreeMap::from([(1, None), (2, mark)]);
+            let voters = vec![voters.iter().copied().collect::<BTreeSet<u64>>()];
+            role(&openraft::Membership::new(voters, nodes).unwrap(), 2)
+        };
+        assert_eq!(of(&[1, 2], None), Some("a voter"));
+        assert_eq!(of(&[1, 2], Some(true)), Some("a voter"));
+        assert_eq!(of(&[1], Some(true)), None, "demoted while it rejoins");
+        assert_eq!(of(&[1], None), Some("a learner"));
     }
 
     /// Why: the cluster counts a rejoined voter once its promotion commits, before the node
@@ -5641,10 +5718,13 @@ mod model {
             }
             let cluster = Cluster::start(1).await;
             let net = cluster.net.clone();
+            // (node 2, the leader its messages name, is no more than an entry of the test's wire,
+            // which answers only between nodes that run)
+            let stand_in = cluster.node(1).unwrap();
+            net.nodes.lock().insert(2, stand_in);
             let mut leader = Peer {
                 to: 1,
-                // (the test's wire answers only between nodes that run)
-                wire: Arc::new(Link(1, net)),
+                wire: Arc::new(Link(2, net)),
             };
             let (vote, option) = (
                 openraft::Vote::new_committed(7, 2),

@@ -4823,7 +4823,10 @@ mod props_move {
             assert!(n.adopt_list(1, list(&c, &all), by.clone()).await.unwrap());
         }
         for asked in 0..5 {
-            let q = mc.control(asked, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(asked, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(
                 matches!(&q, ControlResp::Placement { version: 1, nodes, rules, .. } if *nodes == want && *rules == by),
@@ -5243,7 +5246,10 @@ mod props_move {
             );
             let again = mc.control(i, &place).await.unwrap();
             assert!(matches!(again, ControlResp::Placed { adopted: false }));
-            let q = mc.control(i, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(i, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(matches!(q, ControlResp::Placement { version: 1, nodes, .. } if nodes == want));
         }
@@ -6479,7 +6485,7 @@ mod props_move {
             let mut twice = a.clone();
             twice[1].id = 0;
             let mut far = a.clone();
-            far[1].id = 32;
+            far[1].id = 1 << 31;
             let mut nowhere = a.clone();
             nowhere[1].addr = "not an address".into();
             let mut tls = a.clone();
@@ -6531,7 +6537,7 @@ mod props_move {
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
         assert!(text.contains("\"format\": 4"), "{text}");
-        for other in [1, 6] {
+        for other in [1, 7] {
             let other_text = text.replace("\"format\": 4", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;

@@ -183,6 +183,11 @@ impl<A: Addon> LocalNode<A> {
         if let Some(d) = self.dedup.lock().as_mut() {
             d.forget(stream);
         }
+        // (and its dedup ids in the export's list, at its next pass)
+        #[cfg(feature = "export")]
+        if let Some(x) = &self.exporter {
+            x.purge.store(true, Ordering::Relaxed);
+        }
         // its chunks in the store: marked, and the packs rid of them (of any class: the
         // stream's class may have changed)
         if let Some(u) = self.uploads() {

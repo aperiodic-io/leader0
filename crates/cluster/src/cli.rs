@@ -583,6 +583,15 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             rpc_timeout_ms,
         } => {
             crate::node::edition_command(nodes, false, cfg!(feature = "enterprise"))?;
+            let most = crate::proto::MAX_NODES;
+            anyhow::ensure!(
+                nodes as usize <= most,
+                "{nodes} nodes: a cluster has at most {most}"
+            );
+            anyhow::ensure!(
+                base_port as u32 + nodes <= 1 << 16,
+                "{nodes} nodes from port {base_port} on: the last port is 65535"
+            );
             leader0_node::node::private_dir(&dir)?;
             let token = crate::proto::hex_encode(&rand::random::<[u8; 16]>());
             let addrs: Vec<String> = (0..nodes)
@@ -776,7 +785,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             // unless the file says how
             let (mut lists, mut said) = (vec![], vec![]);
             for i in 0..c.node_count() {
-                let answer = c.control(i, &Control::Placement).await;
+                let answer = c.control(i, &Control::Placement { have: None }).await;
                 said.push(match answer {
                     Ok(ControlResp::Placement {
                         version,
@@ -820,7 +829,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 let took = match c.control(i, &place).await {
                     Ok(ControlResp::Placed { adopted: true }) => Ok(()),
                     Ok(ControlResp::Placed { adopted: false }) => {
-                        match c.control(i, &Control::Placement).await {
+                        match c.control(i, &Control::Placement { have: None }).await {
                             Ok(has) if goes_by(&has, &place) => Ok(()),
                             Ok(ControlResp::Placement { version, .. }) => {
                                 other += 1;
@@ -1014,6 +1023,35 @@ fn demo_time(i: u64, count: u64) -> u64 {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: `init` writes only configs that nodes start on. More nodes than a cluster has, or a
+    /// port past the last, is said before a file is written; the most of each is taken.
+    #[tokio::test]
+    async fn init_refuses_what_no_cluster_can_be_and_writes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let init = async |nodes: &str, port: &str| {
+            let dir = t.path().join(format!("{nodes}-{port}"));
+            let args = [
+                "leader0-node",
+                "init",
+                "--nodes",
+                nodes,
+                "--base-port",
+                port,
+            ];
+            let args = [&args[..], &["--dir", dir.to_str().unwrap()]].concat();
+            let Of::Core(cmd) = Cli::<NoCommands>::try_parse_from(args).unwrap().cmd;
+            let said = run::<NoTenants>(cmd, None).await;
+            (said.map_err(|e| e.to_string()), dir.exists())
+        };
+        let refused = |why: &str| (Err(why.to_string()), false);
+        let most = "129 nodes: a cluster has at most 128";
+        assert_eq!(init("129", "7000").await, refused(most));
+        let last = "3 nodes from port 65534 on: the last port is 65535";
+        assert_eq!(init("3", "65534").await, refused(last));
+        assert_eq!(init("3", "65533").await, (Ok(()), true));
+        assert_eq!(init("128", "7000").await, (Ok(()), true));
+    }
 
     /// Why: `leader0-node voters` asks for the change its flags name, and for none without
     /// them (it then only reads the voters): a flag dropped would print the voters and change

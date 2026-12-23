@@ -114,7 +114,7 @@ impl<A: Addon> LocalNode<A> {
                 // (a node that joins asks before the others go by the list that has it; one
                 // that leaves hands its streams off after they do).
                 anyhow::ensure!(is(self.peer_token()), "bad token");
-                anyhow::ensure!(id < 32 && id != self.cfg.id, "bad peer id {id}");
+                anyhow::ensure!(id < HANDOFF && id != self.cfg.id, "bad peer id {id}");
                 Ok(Ident::Peer(id, h.incarnation.unwrap_or(0)))
             }
         }
@@ -832,7 +832,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Tenant { .. }
             | Control::Tenants
             | Control::Admit { .. }
-            | Control::Placement
+            | Control::Placement { .. }
             | Control::Place { .. }
             | Control::Voters { .. }
             | Control::Lacks { .. }

@@ -59,6 +59,18 @@ Feature: Tenants reach the cluster through the gateway and nothing else
     Then the tenant's feed ends, and opened again with its streams it holds them all
     And a batch appended to each of 100 of those streams reaches the tenant's feed
 
+  @fault
+  Scenario: A tenant appends and reads while the node the gateway asks first is frozen
+    A frozen node takes a connection and answers nothing. The tenant's SDK waits for the gateway
+    as long as the gateway waits for a node, so the gateway goes on to the stream's other nodes
+    before that.
+    Given a 3-node cluster with 1 MiB segments
+    And a gateway where tenant "acme" holds a token for "acme/"
+    When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 2 copies
+    And the node the gateway asks first about stream "acme/session-1" is frozen
+    And the tenant "acme" appends 20 batches of 500 bytes to stream "acme/session-1" with 2 copies
+    Then the tenant "acme" reads 20 batches of stream "acme/session-1" from every node
+
   Scenario: A delete a node took and did not answer is said unknown, and not sent to another node
     A delete forgets the writers a stream has when it is applied. Sent again after a node took
     it, it would also forget a writer that started in between, whose batches were acknowledged.

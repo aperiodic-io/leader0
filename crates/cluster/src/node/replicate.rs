@@ -274,7 +274,7 @@ impl<T: Tenancy> NodeOf<T> {
         // counted below target from before it is sent, until each peer confirms it: a peer's
         // copy that repair sees first (a reply lost to a timeout) is never missed
         if submitted.is_some() {
-            self.track(&batch, targets.iter().map(|p| 1 << p.cfg.id).sum());
+            self.track(&batch, targets.iter().map(|p| p.cfg.id).collect());
         }
         // (one fan-out for any number of peers: polled here until the reply, its stragglers
         // spawned after it, as `Fanout` counts them)
@@ -333,7 +333,7 @@ impl<T: Tenancy> NodeOf<T> {
                     }
                     Some((pid, bit, r)) = peers.next(), if !peers.is_empty() => {
                         if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
-                            self.confirmed(&batch.id, 1 << pid);
+                            self.confirmed(&batch.id, pid);
                         }
                         fan.on_remote(pid, bit, r)
                     }
@@ -368,18 +368,18 @@ impl<T: Tenancy> NodeOf<T> {
             self.local.settle(&batch.id);
         }
         if peers.is_empty() && !fan.peer_conflict {
-            self.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
+            self.sent(&batch.id, fan.mine);
         } else {
             let node = self.clone();
             tokio::spawn(async move {
                 let _tail = tail;
                 while let Some((pid, bit, r)) = peers.next().await {
                     if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
-                        node.confirmed(&batch.id, 1 << pid);
+                        node.confirmed(&batch.id, pid);
                     }
                     let _ = fan.on_remote(pid, bit, r);
                 }
-                node.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
+                node.sent(&batch.id, fan.mine);
                 match (fan.peer_conflict, acked) {
                     // (acknowledged after a peer's Conflict: served again, `ack_settles`)
                     (true, true) => node.local.settle(&batch.id),
@@ -462,9 +462,9 @@ impl<T: Tenancy> NodeOf<T> {
             })
     }
 
-    /// A new batch, sent to `peers` (their bits): below target until they confirm it.
-    pub(super) fn track(&self, b: &Batch, peers: u32) {
-        if peers != 0 {
+    /// A new batch, sent to `peers`: below target until they confirm it.
+    pub(super) fn track(&self, b: &Batch, peers: Vec<u32>) {
+        if !peers.is_empty() {
             let at = (b.end_seq(), b.ident(), peers, false, false);
             let mut g = self.under.lock();
             g.entry(b.id.log.clone())
@@ -473,16 +473,29 @@ impl<T: Tenancy> NodeOf<T> {
         }
     }
 
-    /// `peers` (bits) hold the batch now; none: the append's attempts at it are over.
-    pub(super) fn confirmed(&self, id: &BatchId, peers: u32) {
+    /// `peer` holds the batch now.
+    pub(super) fn confirmed(&self, id: &BatchId, peer: u32) {
+        self.under_at(id, |at| at.2.retain(|&p| p != peer));
+    }
+
+    /// The append's attempts at the batch are over: what its peers did not confirm is sent
+    /// again (`resend_unconfirmed`) if this node holds it (`mine`), and counted no more if not.
+    pub(super) fn sent(&self, id: &BatchId, mine: bool) {
+        self.under_at(id, |at| match mine {
+            true => at.3 = true,
+            false => at.2.clear(),
+        });
+    }
+
+    /// Changes what is counted of a batch below target, which ends with no peer left in it.
+    fn under_at(&self, id: &BatchId, change: impl FnOnce(&mut (u64, u64, Vec<u32>, bool, bool))) {
         let mut g = self.under.lock();
         let Some(m) = g.get_mut(&id.log) else {
             return;
         };
-        if let Some((_, _, missing, settled, _)) = m.get_mut(&id.first_seq) {
-            *missing &= !peers;
-            *settled |= peers == 0;
-            if *missing == 0 {
+        if let Some(at) = m.get_mut(&id.first_seq) {
+            change(at);
+            if at.2.is_empty() {
                 m.remove(&id.first_seq);
             }
         }
@@ -517,9 +530,9 @@ impl<T: Tenancy> NodeOf<T> {
             };
             m.retain(|_, (end, _, missing, ..)| {
                 if *end <= t.contiguous {
-                    *missing &= !(1 << peer);
+                    missing.retain(|&p| p != peer);
                 }
-                *missing != 0
+                !missing.is_empty()
             });
             if m.is_empty() {
                 g.remove(&t.log);
@@ -539,7 +552,6 @@ impl<T: Tenancy> NodeOf<T> {
     /// no more. A send that fails (the link is down) or that the peer cannot take now (Unknown)
     /// ends the pass to it.
     pub(super) async fn resend_unconfirmed(&self, p: &Peer) {
-        let bit = 1u32 << p.cfg.id;
         // (from the first log past the last the pass before reached, round to it: `under` is in
         // log order; at most a pass's worth looked at under its lock, which appends take too)
         let after = self.resend_after.lock().get(&p.cfg.id).cloned();
@@ -552,7 +564,7 @@ impl<T: Tenancy> NodeOf<T> {
             past.chain(upto)
                 .filter_map(|(log, m)| {
                     let (&first_seq, &(_, crc, _, _, acked)) =
-                        m.iter().find(|(_, at)| at.3 && at.2 & bit != 0)?;
+                        m.iter().find(|(_, at)| at.3 && at.2.contains(&p.cfg.id))?;
                     let log = log.clone();
                     Some((BatchId { log, first_seq }, crc, acked))
                 })
@@ -579,7 +591,7 @@ impl<T: Tenancy> NodeOf<T> {
             match parse_frame_ack(&f) {
                 Ok(a) if a.confirms(crc, p.cfg.id) => {
                     self.acked_by(p.cfg.id, inc, &id, b.end_seq());
-                    self.confirmed(&id, bit);
+                    self.confirmed(&id, p.cfg.id);
                 }
                 // (the fan-out's request lost to a partition: the peer's Conflict to it, model
                 // rule `resend_learns`; the pass settles it after, `settle_contested`)
@@ -590,7 +602,7 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 // (refused for good: a closed epoch there, a batch it cannot take: no resend
                 // will be confirmed, and counting it under target for good says nothing)
-                Ok(a) if a.status == AckStatus::Rejected => self.confirmed(&id, bit),
+                Ok(a) if a.status == AckStatus::Rejected => self.confirmed(&id, p.cfg.id),
                 // (a peer that cannot take it now, a full disk, a regrown or gated peer, takes
                 // none of the rest either: the next pass)
                 _ => return,
@@ -645,11 +657,18 @@ pub(super) fn replicate_one(origin: u32, b: &Batch) -> (Kind, Bytes) {
     (Kind::ReplicateTimed, body)
 }
 
-/// Each node's failure domain as a bit: the bit of the first of `domains` that names it (at
-/// most 33: `peers_of` caps a cluster at 32 nodes).
+/// Each node's failure domain as a bit, the domains numbered as `domains` first names them: at
+/// most `MAX_DOMAINS`, as a stream is on no more (`Members::new`).
 fn domain_bits(domains: &[String]) -> Vec<u64> {
-    let first = |d: &String| domains.iter().position(|e| e == d).unwrap_or(0);
-    domains.iter().map(|d| 1 << first(d)).collect()
+    let mut seen: Vec<&String> = vec![];
+    let mut bit = |d| {
+        let n = seen.iter().position(|e| *e == d).unwrap_or_else(|| {
+            seen.push(d);
+            seen.len() - 1
+        });
+        1 << n
+    };
+    domains.iter().map(&mut bit).collect()
 }
 
 /// Quorum state machine of an append's fan-out (`append_timed`): its copies counted by
@@ -991,13 +1010,18 @@ mod model_fanout {
     }
 
     /// Why: a domain's bit is its first node's, so two nodes of one domain count as one copy,
-    /// and 32 nodes of 32 domains fit.
+    /// and as many domains as a stream is in fit.
     #[test]
     fn a_domain_is_one_bit_however_many_nodes_it_has() {
         let d = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(domain_bits(&d(&["a", "b", "a", "c", "b"])), [1, 2, 1, 8, 2]);
-        let many: Vec<String> = (0..32).map(|i| i.to_string()).collect();
-        assert_eq!(domain_bits(&many)[31], 1 << 31);
+        assert_eq!(domain_bits(&d(&["a", "b", "a", "c", "b"])), [1, 2, 1, 4, 2]);
+        // (as many as a stream is in, past more nodes than there are bits)
+        let many: Vec<String> = (0..128).map(|i| (i / 2).to_string()).collect();
+        let bits = domain_bits(&many);
+        assert_eq!(
+            (bits[0], bits[1], bits[126], bits[127]),
+            (1, 1, 1 << 63, 1 << 63)
+        );
     }
 
     #[test]
@@ -1133,7 +1157,7 @@ mod props {
                             // acknowledgement)
                             let placement = || {
                                 serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                             };
                             if f.kind == Kind::Control && placement() {
                                 let mut out = BytesMut::new();
@@ -1278,7 +1302,7 @@ mod props {
                                 Kind::Control => match serde_json::from_slice(&f.body).unwrap() {
                                     // (a list, as a peer answers a node that looks before
                                     // its first acknowledgement)
-                                    Control::Placement => {
+                                    Control::Placement { .. } => {
                                         (Kind::ControlResp, crate::node::tests::list_answer())
                                     }
                                     c => {
@@ -1439,7 +1463,7 @@ mod props {
                             // acknowledgement)
                             let placement = || {
                                 serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                             };
                             if f.kind == Kind::Control && placement() {
                                 let mut out = BytesMut::new();
