@@ -1512,7 +1512,8 @@ the nodes the list adds, and off the nodes it leaves out.
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
   version and a hash of all of it (of a config's list, all but the addresses), and a peer that
-  goes by that one says so in place of sending it (`NodeOf::ask_list`; ListPull,
+  goes by that one says so in place of sending it, with the list before for a node that has not
+  settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
   one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
   earlier list the node has not settled from names an id past 31;
