@@ -275,3 +275,27 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     When 3 writers each append 300 batches of 500 bytes with 2 copies
     And the subscribers that waited read
     Then every subscriber received every acknowledged batch in writer order
+
+  # A repair pass follows several peers at once (crates/models/src/parallel_repair.rs). One after
+  # another, a peer that took requests and answered none held up what the others had for a whole
+  # RPC timeout, here 60 seconds.
+  @cluster
+  Scenario: A node takes what it missed from the peer that answers while another hangs
+    Given a 3-node cluster with 1 MiB segments
+    When the operator sets "rpc_timeout_ms" to 60000 in node 0's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 0's config
+    And node 0 is stopped
+    And a writer appends 30 batches of 1000 bytes with 2 copies
+    And node 0 is started
+    And node 0 says it has heard its peers since it started, within 20 seconds
+    Then node 0 no longer holds every acknowledged batch
+    When node 1 is frozen
+    Then within 15 seconds of a repair pass node 0 holds every acknowledged batch
+
+  @cluster
+  Scenario: An empty node takes every batch from the other peer when one is killed as it is filled
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 600 batches of 10000 bytes with 3 copies
+    And node 0 is replaced by an empty one
+    And node 1 is killed
+    Then within 30 seconds node 0 holds every acknowledged batch

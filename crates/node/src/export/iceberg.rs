@@ -2878,7 +2878,8 @@ mod model_iceberg {
                 export: true,
                 tier: true,
                 retention_ms: Some(60_000),
-                remote_retention_ms: Some(1000),
+                // (the appends are within it, on a machine that takes seconds over them too)
+                remote_retention_ms: Some(30_000),
                 ..Default::default()
             },
         );

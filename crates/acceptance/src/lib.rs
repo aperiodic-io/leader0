@@ -2242,6 +2242,30 @@ pub async fn repair_on(w: &mut Mesh, i: usize) {
     assert!(matches!(ok, Ok(ControlResp::Repair { .. })), "{ok:?}");
 }
 
+/// Node `i` holds what the last writer had acknowledged, within `secs` seconds; `pass`: from the
+/// start of a repair pass it is asked for, which need not have ended by then.
+#[then(
+    regex = r"^within (\d+) seconds( of a repair pass)? node (\d+) holds every acknowledged batch$"
+)]
+pub async fn holds_acked_within(w: &mut Mesh, secs: u64, pass: String, i: usize) {
+    if !pass.is_empty() {
+        let mc = w.client();
+        tokio::spawn(async move { mc.control(i, &Control::Repair).await });
+    }
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let ws = w.writers.last().unwrap();
+    let seqs: Vec<u64> = (0..ws.acked).collect();
+    loop {
+        let held = w.fetch(i, ws, &seqs).await.len() as u64;
+        if held == ws.acked {
+            return;
+        }
+        let of = ws.acked;
+        assert!(Instant::now() < deadline, "node {i} holds {held} of {of}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[when(regex = r"^repair has run on every node$")]
 pub async fn repair(w: &mut Mesh) {
     // A peer that was just restarted stays marked down for its backoff, and a repair meanwhile
@@ -4820,6 +4844,19 @@ pub async fn delete_through(mc: &MeshClient, i: usize, stream: &str) -> anyhow::
             Err(e) if Instant::now() > deadline => return Err(e),
             Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
         }
+    }
+}
+
+#[when(regex = r"^within (\d+) seconds node (\d+) has copied (\d+) batches or more past a delete$")]
+pub async fn rewritten(w: &mut Mesh, secs: u64, i: usize, n: u64) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let got = metric(w, i, "leader0_retention_copied_batches_total").await as u64;
+        if got >= n {
+            return;
+        }
+        assert!(Instant::now() < end, "{got} batches copied");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

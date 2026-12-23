@@ -159,10 +159,15 @@ async fn quickstart(w: &mut Mesh) {
         if !["sh", "js", "python"].contains(&&*kind) || text.starts_with("cargo run") {
             continue;
         }
+        let mut dir = dir.clone();
         let script = match &*kind {
             "sh" => text.clone(),
             _ => {
                 let file = format!("quickstart.{}", if kind == "js" { "mjs" } else { "py" });
+                // (LangGraph's is run where its packages are)
+                if kind == "js" && text.contains("Leader0Saver(") {
+                    dir = clients::npm_ci("langgraph").into();
+                }
                 std::fs::write(dir.join(&file), &text).unwrap();
                 let program = if kind == "js" { "node" } else { "python3" };
                 format!("exec {program} {file}")
@@ -185,6 +190,9 @@ async fn quickstart(w: &mut Mesh) {
             }
             t if t.contains("Leader0SessionStore(") => {
                 &["the latest is this one: True", "['hello', 'hi']"]
+            }
+            t if kind == "js" && t.contains("Leader0Saver(") => {
+                &["waits for: deploy", "[ 'deploy', 'approved: yes' ]"]
             }
             t if t.contains("Leader0Saver(") => {
                 &["waits for: deploy", "['deploy', 'approved: yes']"]
@@ -214,7 +222,7 @@ async fn quickstart(w: &mut Mesh) {
     }
     let of = |k: &str| kinds.iter().filter(|kind| *kind == k).count();
     let ran = [of("sh"), of("js"), of("python")];
-    assert_eq!(ran, [6, 5, 7], "the page's blocks: {kinds:?}");
+    assert_eq!(ran, [6, 6, 7], "the page's blocks: {kinds:?}");
 }
 
 /// The page is the test: its `sh` blocks run in one shell, in order, with what the run printed

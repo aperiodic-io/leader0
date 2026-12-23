@@ -1836,27 +1836,6 @@ mod props {
                 Ok(())
             })?;
         }
-
-        /// Every segment with a batch at or past `since` is scanned, and nothing before the last
-        /// that is wholly older.
-        #[test]
-        fn the_dedup_window_starts_after_the_last_wholly_older_segment(
-            gaps in proptest::collection::vec(0u64..3, 0..8),
-            since in 0u64..12,
-        ) {
-            let (mut t, mut segs) = (0, vec![]);
-            for (i, g) in gaps.iter().enumerate() {
-                t += g;
-                let base = 10 + 5 * i as u64;
-                segs.push(leader0_storage::Sealed { base, end: base + 5, bytes: 1, max_time: t });
-            }
-            let at = window_start(&segs, 10, since);
-            for s in &segs {
-                prop_assert!(s.max_time < since || s.base >= at, "{s:?} skipped at {at}");
-            }
-            let last_older = segs.iter().filter(|s| s.max_time < since).map(|s| s.end).max();
-            prop_assert_eq!(at, last_older.unwrap_or(10));
-        }
     }
 }
 
@@ -2168,6 +2147,7 @@ mod model_fewer {
     use super::*;
     use crate::node::ext::Ext;
     use leader0_node::test_util::{reserve, single};
+    use tokio::io::AsyncWriteExt;
 
     /// Why: a node that names too few nodes, or says "nothing more" by the list that has fewer,
     /// ends a reader that lacks an acknowledged batch; one that does so when the stream was on
@@ -2246,6 +2226,67 @@ mod model_fewer {
                 assert_eq!(named, (now.0.clone(), 0));
             }
         }
+    }
+
+    /// Why: a node its list leaves out sends a client on to where a node of the list says the
+    /// stream is. One on its config's list names itself with no address: passed on so, the
+    /// client could not reach it. Any other answer names no node, and a client told none of the
+    /// stream's nodes would take the stream for caught up.
+    #[tokio::test]
+    async fn a_node_left_out_names_the_nodes_a_peer_names_with_the_peer_s_own_address() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let member = |id: u32, addr: &str| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: addr.into(),
+        };
+        let other = member(2, "tcp://127.0.0.1:2");
+        let says = Arc::new(parking_lot::Mutex::new(ControlResp::Nodes {
+            nodes: vec![member(1, ""), other.clone()],
+            dedup: None,
+            earlier: 1,
+        }));
+        let said = says.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let said = said.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
+                            _ => {
+                                let body = serde_json::to_vec(&*said.lock()).unwrap();
+                                (Kind::ControlResp, body)
+                            }
+                        };
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                        if c.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: at.clone(),
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        n.looked.store(true, Ordering::Release);
+        let m = Members::new(&cfg, 2, vec![member(1, &at)], cfg.rules(), &[]).unwrap();
+        *n.members.write() = Arc::new(m);
+        let named = n.named("s", true).await.unwrap();
+        assert_eq!(named, (vec![member(1, &at), other], 1));
+        // (asked by a peer, it asks no further)
+        assert!(n.named("s", false).await.is_err());
+        *says.lock() = ControlResp::Committed;
+        assert!(n.named("s", true).await.is_err(), "it named no node");
     }
 }
 
@@ -6955,7 +6996,7 @@ mod model_acked {
                 epoch: 1,
             };
             let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-            let (ack, _) = nodes[0].append_timed(1, b, vec![]).await;
+            let ack = nodes[0].append_timed(1, b, vec![]).await;
             assert_eq!(ack.status, AckStatus::Ok);
         }
         let (fetched, errors) = nodes[1].repair_pass().await;
@@ -7437,7 +7478,7 @@ mod model_acked {
         assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 0));
         assert!(!held(1));
         // repair under the floor fetches nothing, and says why
-        let (ack, _) = nodes[0].append_timed(1, b(1), vec![]).await;
+        let ack = nodes[0].append_timed(1, b(1), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         // (lists asked before the passes: the node's looks at its start)
         let lists = |m: &str| -> u64 {
@@ -7453,7 +7494,7 @@ mod model_acked {
         // over it by less than the page it fetches: it waits, the page counted whole (a 4 MiB
         // page uncounted wrote past a 1 MiB floor, review of the gate)
         let big = Batch::encode(&log, 2, &[(2, &vec![7u8; 600 << 10][..])]).unwrap();
-        let (ack, _) = nodes[0].append_timed(1, big, vec![]).await;
+        let ack = nodes[0].append_timed(1, big, vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         nodes[1]
             .local
@@ -7540,7 +7581,7 @@ mod model_acked {
         };
         // node 0 holds it and counts it for node 1, its append's attempts over; node 1 took the
         // replicate and recorded it, and its answer went nowhere
-        let (ack, _) = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
+        let ack = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         nodes[0].track(&batch, vec![1]);
         nodes[0].sent(&id, true);
@@ -7641,7 +7682,7 @@ mod model_acked {
             epoch: 1,
         };
         let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-        assert!(node.append_timed(1, b.clone(), vec![]).await.0.is_success());
+        assert!(node.append_timed(1, b.clone(), vec![]).await.is_success());
         let syncs = node.local.counters().fsyncs;
         let ask = Control::Lacks {
             log,
@@ -7710,14 +7751,14 @@ mod model_acked {
             Batch::encode(&log, 0, &[(0, b"x")]).unwrap()
         };
         once.store(true, Ordering::Release);
-        let (ack, _) = node.append_timed(2, batch("s0"), vec![peer.clone()]).await;
+        let ack = node.append_timed(2, batch("s0"), vec![peer.clone()]).await;
         assert!(!ack.is_success(), "no success for a write that failed here");
         assert_eq!(*sent.lock(), ["s0"], "the peer was sent it");
         assert!(!once.load(Ordering::Acquire), "the fault fired");
         assert!(node.local.is_fatal(), "the node is fenced");
-        let (ack, _) = node.append_timed(2, batch("s1"), vec![peer]).await;
+        let ack = node.append_timed(2, batch("s1"), vec![peer]).await;
         assert!(!ack.is_success(), "it takes nothing more");
-        let (ack, _) = node.append_timed(1, batch("s2"), vec![]).await;
+        let ack = node.append_timed(1, batch("s2"), vec![]).await;
         assert!(!ack.is_success(), "not even a write to itself alone");
     }
 
@@ -7951,7 +7992,7 @@ mod model_acked {
             epoch: 1,
         };
         let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-        let (ack, _) = nodes[0].append_timed(1, bytes, vec![]).await;
+        let ack = nodes[0].append_timed(1, bytes, vec![]).await;
         assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 0));
         assert_eq!(ack.nodes, [0u32; 0]);
         let id = BatchId { log, first_seq: 0 };
@@ -7975,7 +8016,7 @@ mod model_acked {
                 epoch: 1,
             };
             let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-            let (ack, _) = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
+            let ack = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
             assert_eq!(ack.status, AckStatus::Ok);
             nodes[0].track(&Batch::parse(bytes).unwrap(), peers);
             let id = BatchId { log, first_seq: 0 };
@@ -8039,7 +8080,7 @@ mod model_acked {
         // one it never held, then one it holds
         for (log, bytes, held) in [counted("never", false), counted("held", true)] {
             if held {
-                let (ack, _) = node.append_timed(1, bytes.clone(), vec![]).await;
+                let ack = node.append_timed(1, bytes.clone(), vec![]).await;
                 assert_eq!(ack.status, AckStatus::Ok);
             }
             node.track(&Batch::parse(bytes).unwrap(), vec![1]);
@@ -8069,7 +8110,7 @@ mod model_acked {
         for seq in 0..3 {
             let bytes = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
             let targets = nodes[0].targets("s");
-            let (ack, _) = nodes[0].append_timed(1, bytes, targets).await;
+            let ack = nodes[0].append_timed(1, bytes, targets).await;
             assert_eq!(ack.status, AckStatus::Ok);
         }
         // the acks are recorded as the replies land, after the appends answered and in any
@@ -8108,7 +8149,7 @@ mod model_acked {
                 let bytes = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
                 let targets = node.targets("s");
                 assert_eq!(
-                    node.append_timed(1, bytes, targets).await.0.status,
+                    node.append_timed(1, bytes, targets).await.status,
                     AckStatus::Ok
                 );
             }
@@ -8517,6 +8558,10 @@ mod model_replicate_many {
             contiguous: 1,
             high: 1,
         };
+        // (a batch of no bytes is none, not the answer's end)
+        *answer.lock() = (Kind::TimedBatches, Bytes::new(), 5);
+        let empty = node.fetch_missing(&p, vec![frontier(&a)]).await;
+        assert!(empty.is_err(), "{empty:?}");
         let sent = Batch::parse(a.clone()).unwrap().id;
         for (kind, x) in [(Kind::Batches, a.clone()), (Kind::Ack, b.clone())] {
             // (`a`'s bytes whatever is asked: never logged)

@@ -217,6 +217,17 @@ lose an unsynced tail in a crash and log other records at those LSNs: it keeps i
 lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`)). `Status` still lists every log
 (reading every summary): nodes no longer poll it.
 
+**A pass follows up to 8 peers at once** (`NodeOf::follow_peers`; ParallelRepair,
+crates/models/src/parallel_repair.rs), so one that takes requests and answers none holds up its own
+follow, not what the others have; past 8 such peers the others wait for their turn. The pass ends when
+every follow has: such a peer costs it a timeout for its list and one for its log. Peers hold the
+same logs: one follow fetches a log at a time, a page a turn, and one that meets a log being fetched
+goes on with the others of its page, then takes whichever is let go of first and fetches what is
+still missing (the other's peer may have failed). It waits a quarter of `rpc_timeout_ms` at most,
+then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch each, at a time. A
+node's first pass after a start still hears every peer, or its timeout, before it follows any
+(`NodeOf::look`).
+
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
@@ -789,6 +800,17 @@ file edited and no node restarted.
   tenant is confined to `<tenant>/` as a config's token is to its prefixes, counted and
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
+- **A batch sent again is metered once.** A node that held the batch answers `Duplicate` (as
+  durable as `Ok`), and the frames door meters `Ok` alone: once an append, if any node it was
+  sent to says so, after the tenant was answered too. A batch may be answered `Duplicate` every
+  time, and is then never metered, the tenant's favour, if it was first stored by an attempt that
+  ended `Unknown` (too few copies in time, or its answer to the gateway lost), if two nodes were
+  sent it at once (by its tenant, or by the gateway when the first was slow) and each held it when
+  the other's copy came, if a repair pass brought it to a peer before its own replicate did, or if
+  the gateway stopped before a slower node's `Ok`. A node of a release before this one says `Ok`
+  each time: until every node is upgraded, a batch sent again is metered again. One acknowledged on fewer copies than a majority of the stream's nodes and sent
+  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again
+  at the HTTP door with its `Idempotency-Key` is still metered each time.
 - **A tenant's quota** is its class's `stored_bytes` (`leader0-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node

@@ -221,6 +221,12 @@ static action acks_unknown(fake *f, uint8_t kind, const uint8_t *b, size_t n, ui
     ack(out, 3);
     return REPLY;
 }
+static action acks_duplicate(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)f, (void)kind, (void)b, (void)n;
+    *rk = K_ACK;
+    ack(out, 1);
+    return REPLY;
+}
 static action acks_conflict(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
     (void)f, (void)kind, (void)b, (void)n;
     *rk = K_ACK;
@@ -311,7 +317,7 @@ static void connect_and_hello(void) {
 /* A failed attempt is sent again, the very bytes, to the next node: a retry the node takes as a
  * duplicate; a refusal settles it, unless an attempt before may have stored it. */
 static void append_retries(void) {
-    fake *fs[3] = {fake_new(acks_unknown), fake_new(acks_ok), fake_new(acks_ok)};
+    fake *fs[3] = {fake_new(acks_unknown), fake_new(acks_duplicate), fake_new(acks_ok)};
     l0_client *c = client_of(fs, 3, 500, 5000);
     const char *s = stream_at(c, 0);
     CHECK(l0_append(c, s, "w", 9, 0, &EV, 1, L0_CODEC_NONE, 0) == L0_OK);
