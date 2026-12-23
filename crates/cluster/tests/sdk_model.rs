@@ -453,16 +453,27 @@ mod model {
             .enable_all()
             .build()
             .unwrap();
+        let s = |p, id| Op::Send(p, vec![id]);
         for down in 0..3 {
-            let send = || Op::Send(1, vec![6]);
             let ops = vec![
                 Op::ReadAll,
                 Op::Join,
-                send(),
+                s(1, 6),
                 Op::End,
-                send(),
+                s(1, 6),
                 Op::Resume(65),
             ];
+            rt.block_on(run(Some(down), ops)).unwrap();
+            // (two producers, and the consumer read the first copies before it resumed)
+            let mut ops = vec![
+                Op::ReadAll,
+                Op::Join,
+                s(0, 17),
+                s(0, 0),
+                s(1, 0),
+                Op::ReadAll,
+            ];
+            ops.extend([s(0, 17), s(0, 0), Op::Resume(64), Op::ReadAll]);
             rt.block_on(run(Some(down), ops)).unwrap();
         }
     }
