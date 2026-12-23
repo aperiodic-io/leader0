@@ -2168,6 +2168,7 @@ mod model_fewer {
     use super::*;
     use crate::node::ext::Ext;
     use leader0_node::test_util::{reserve, single};
+    use tokio::io::AsyncWriteExt;
 
     /// Why: a node that names too few nodes, or says "nothing more" by the list that has fewer,
     /// ends a reader that lacks an acknowledged batch; one that does so when the stream was on
@@ -2246,6 +2247,67 @@ mod model_fewer {
                 assert_eq!(named, (now.0.clone(), 0));
             }
         }
+    }
+
+    /// Why: a node its list leaves out sends a client on to where a node of the list says the
+    /// stream is. One on its config's list names itself with no address: passed on so, the
+    /// client could not reach it. Any other answer names no node, and a client told none of the
+    /// stream's nodes would take the stream for caught up.
+    #[tokio::test]
+    async fn a_node_left_out_names_the_nodes_a_peer_names_with_the_peer_s_own_address() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let member = |id: u32, addr: &str| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: addr.into(),
+        };
+        let other = member(2, "tcp://127.0.0.1:2");
+        let says = Arc::new(parking_lot::Mutex::new(ControlResp::Nodes {
+            nodes: vec![member(1, ""), other.clone()],
+            dedup: None,
+            earlier: 1,
+        }));
+        let said = says.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let said = said.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
+                            _ => {
+                                let body = serde_json::to_vec(&*said.lock()).unwrap();
+                                (Kind::ControlResp, body)
+                            }
+                        };
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                        if c.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: at.clone(),
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        n.looked.store(true, Ordering::Release);
+        let m = Members::new(&cfg, 2, vec![member(1, &at)], cfg.rules(), &[]).unwrap();
+        *n.members.write() = Arc::new(m);
+        let named = n.named("s", true).await.unwrap();
+        assert_eq!(named, (vec![member(1, &at), other], 1));
+        // (asked by a peer, it asks no further)
+        assert!(n.named("s", false).await.is_err());
+        *says.lock() = ControlResp::Committed;
+        assert!(n.named("s", true).await.is_err(), "it named no node");
     }
 }
 
