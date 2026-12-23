@@ -17,7 +17,7 @@ pub async fn another(w: &mut Mesh) {
     super::cluster(
         &mut other,
         w.n,
-        mb("segment_bytes").unwrap(),
+        mb("segment_size").unwrap(),
         retention,
         none(),
         none(),
