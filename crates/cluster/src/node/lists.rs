@@ -102,6 +102,7 @@ mod model_list_pull {
 
     fn rules() -> Rules {
         Rules {
+            zones: false,
             groups: vec![],
             scheme: PLACEMENT_SCHEME,
             target_copies: 2,

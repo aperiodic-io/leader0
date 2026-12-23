@@ -1792,6 +1792,7 @@ mod model_owner_copies {
                 })
                 .collect();
             let five = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
@@ -1932,6 +1933,7 @@ mod model_owner_copies {
                 })
                 .collect();
             let rules = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: Default::default(),
@@ -1992,6 +1994,7 @@ mod model_owner_copies {
                 })
                 .collect();
             let five = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
@@ -2081,6 +2084,7 @@ mod model_owner_dropped {
             })
             .collect();
         let rules = Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
             copies: Default::default(),
@@ -2498,6 +2502,7 @@ mod model_owner_shrunk {
             })
             .collect();
         let rules = Rules {
+            zones: false,
             groups: vec![],
             scheme: PLACEMENT_SCHEME,
             target_copies: copies,

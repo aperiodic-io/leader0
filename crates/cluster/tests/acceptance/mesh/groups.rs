@@ -206,3 +206,71 @@ pub async fn goes_by_nodes(w: &mut Mesh, secs: u64, version: u64, nodes: String)
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// The nodes of a list, all of group 0, each in the zone (`region/zone`) given and a rack of its own.
+fn in_zones(w: &Mesh, zones: &[(&str, &str)]) -> serde_json::Value {
+    let mut out = vec![];
+    for (zone, ids) in zones {
+        let mut nodes = members(w, leader0_acceptance::ids(ids).into_iter());
+        for n in nodes.as_array_mut().unwrap() {
+            n["domain"] = format!("{zone}/rack-{}", n["id"]).into();
+            n["group"] = 0.into();
+        }
+        out.extend(nodes.as_array().unwrap().clone());
+    }
+    out.into()
+}
+
+fn on_zones(nodes: serde_json::Value, copies: u8) -> serde_json::Value {
+    serde_json::json!({ "nodes": nodes, "target_copies": copies, "zones": true })
+}
+
+#[when(
+    regex = r#"^the operator gives every node a list of one group, nodes ([\d, and]+) in zone "([^"]+)" and nodes? ([\d, and]+) in zone "([^"]+)", with streams on (\d+) nodes(?: and is told "([^"]+)")?$"#
+)]
+pub async fn place_zones(
+    w: &mut Mesh,
+    a: String,
+    in_a: String,
+    b: String,
+    in_b: String,
+    copies: u8,
+    told: String,
+) {
+    let nodes = in_zones(w, &[(&in_a, &a), (&in_b, &b)]);
+    let said = run_place(w, on_zones(nodes, copies));
+    taken_by_all(w, &said);
+    // (told of zones only where they are too few)
+    assert_eq!(said.contains("share a zone"), !told.is_empty(), "{said}");
+    assert!(said.contains(&told), "{said}");
+    assert_eq!(list(w, 0).await.2.scheme, 5);
+}
+
+#[then(regex = r"^node (\d+) alone still has the batch of each of the (\d+) streams$")]
+pub async fn alone_has_all(w: &mut Mesh, node: usize, k: usize) {
+    let of_k: Vec<_> = w
+        .writers
+        .iter()
+        .filter(|x| x.stream.starts_with('d'))
+        .collect();
+    assert_eq!(of_k.len(), k);
+    for ws in of_k {
+        assert_eq!(w.fetch(node, ws, &[0]).await.len(), 1, "{}", ws.stream);
+    }
+}
+
+#[then(
+    regex = r#"^the operator giving a list of one group, nodes ([\d, and]+) in zone "([^"]+)" and nodes? ([\d, and]+) in zone "([^"]+)", is refused, told "([^"]+)"$"#
+)]
+pub async fn zones_refused(
+    w: &mut Mesh,
+    a: String,
+    in_a: String,
+    b: String,
+    in_b: String,
+    why: String,
+) {
+    let nodes = in_zones(w, &[(&in_a, &a), (&in_b, &b)]);
+    let (ok, said, err) = place_with(w, on_zones(nodes, 2), &[]);
+    assert!(!ok && err.contains(&why), "{said}{err}");
+}
