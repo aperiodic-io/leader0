@@ -275,6 +275,29 @@ mod props {
         }
     }
 
+    proptest! {
+        /// Why: an event whose last chunk was a duplicate never ends, and a reader that held it
+        /// would commit no position past its start; one whose next chunk may still come must be
+        /// kept, or it is lost. So a reader told how far the log was read lets go of an event
+        /// once its next chunk is before that, and a reader of parts, which showed its start,
+        /// is told that it was aborted.
+        #[test]
+        fn a_reader_lets_go_of_an_event_whose_next_chunk_was_read_past(
+            size in 2usize..40, seen: prop::sample::Index, past in 0u64..4, deltas: bool,
+        ) {
+            let log = log_of(&[vec![7; size]], 1);
+            let seen = 1 + seen.index(log.len() - 1); // (its last chunk not among them)
+            let mut a = if deltas { Assembly::deltas() } else { Assembly::default() };
+            for e in &log[..seen] {
+                a.push(e.clone()).unwrap();
+            }
+            let told = a.read_to(seen as u64 + past).map(|e| (e.seq, e.payload.to_vec()));
+            prop_assert_eq!(told, (deltas && past > 0).then(|| (0, vec![ABORT])));
+            prop_assert_eq!(a.boundary(), (past == 0).then_some(0));
+            prop_assert!(a.read_to(u64::MAX).is_some() == (deltas && past == 0), "told once");
+        }
+    }
+
     /// One writer log of an appendable-message producer, as a model: whole events, and
     /// messages of parts that end committed, aborted or (the last one only) open.
     #[derive(Clone, Debug)]
