@@ -353,3 +353,30 @@ func restartedNode(t *testing.T, on bool) ([]byte, int) {
 	defer mu.Unlock()
 	return copies, asks
 }
+
+// Why: a batch held went out with the copies of the batch whose answer let it go: one sent before a
+// node said the stream's nodes, and answered late, put those held after it back on one copy.
+func TestABatchHeldKeepsItsProducersCopies(t *testing.T) {
+	copies := make(chan byte, 1)
+	addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
+		if kind == kindAppend {
+			copies <- body[0]
+		}
+		return kindAck, []byte{0, 2, 0, 0, 0, 0, 0, 0, 0, 0}, true
+	})
+	cl, err := Connect([]string{addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	p := cl.Producer("s", "w")
+	p.asked, p.copies, p.gate.busy = true, 2, CoalesceAt // (one unanswered, sent with one copy)
+	p.Send(1, nil, []byte("x"))
+	if err := p.Flush(context.Background()); err != nil || p.gate.held == nil {
+		t.Fatalf("not held: %v", err)
+	}
+	p.gate.answered(cl, nil, make(chan error, 1))
+	if got := <-copies; got != 2 {
+		t.Fatalf("a batch held sent with %d copies", got)
+	}
+}

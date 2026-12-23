@@ -1569,6 +1569,9 @@ type held struct {
 	codec  BatchCodec
 	ack    chan error
 	batch  []byte
+	// where it goes first and the copies it asks for, as its producer had them
+	node   int
+	copies byte
 }
 
 // send sends b in the background, its outcome on ch, counted unanswered meanwhile (g.mu held).
@@ -1580,30 +1583,30 @@ type held struct {
 func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) {
 	g.busy++
 	if g.appendFn != nil {
-		go func() { g.answered(cl, node, copies, g.appendFn(b), ch) }()
+		go func() { g.answered(cl, g.appendFn(b), ch) }()
 		return
 	}
 	start := time.Now()
 	queued := cl.queueNow(node%len(cl.addrs), encodeAppend(copies, b), func(a answer) {
 		t := tries{attempt: 1}
 		if done, err := t.settle(a.f, a.err); done {
-			g.answered(cl, node, copies, err, ch)
+			g.answered(cl, err, ch)
 			return
 		}
-		go func() { g.answered(cl, node, copies, cl.appendQueued(cl.ctx, start, node, b, copies, &a), ch) }()
+		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, b, copies, &a), ch) }()
 	})
 	if !queued {
-		go func() { g.answered(cl, node, copies, cl.appendQueued(cl.ctx, start, node, b, copies, nil), ch) }()
+		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, b, copies, nil), ch) }()
 	}
 }
 
 // answered takes an append's outcome: one fewer unanswered, the batch held sent if that leaves
 // fewer than CoalesceAt, and the outcome told.
-func (g *gate) answered(cl *Client, node int, copies byte, err error, ch chan error) {
+func (g *gate) answered(cl *Client, err error, ch chan error) {
 	g.mu.Lock()
 	g.acked = g.acked || err == nil
 	if g.busy--; g.busy < CoalesceAt {
-		g.launch(cl, node, copies)
+		g.launch(cl)
 	}
 	g.mu.Unlock()
 	ch <- err
@@ -1611,7 +1614,7 @@ func (g *gate) answered(cl *Client, node int, copies byte, err error, ch chan er
 
 // launch sends the batch held, if one is (g.mu held): its events encoded once, the bytes every
 // attempt sends.
-func (g *gate) launch(cl *Client, node int, copies byte) {
+func (g *gate) launch(cl *Client) {
 	h := g.held
 	if h == nil {
 		return
@@ -1623,7 +1626,7 @@ func (g *gate) launch(cl *Client, node int, copies byte) {
 		return
 	}
 	h.batch = b
-	g.send(cl, node, copies, b, h.ack)
+	g.send(cl, h.node, h.copies, b, h.ack)
 }
 
 // flight is a batch sent: its outcome, the dedup ids it carried, its epoch, and whether an
@@ -1784,7 +1787,7 @@ func (p *Producer) hold(ids []uint64) bool {
 	// producer asks again where its stream is, however steadily it flushes)
 	tooLong := func(e pending) bool { return len(e.key) > maxKey }
 	if p.unsaid && g.acked || len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
-		g.launch(p.cl, p.home, p.copies)
+		g.launch(p.cl)
 		return false
 	}
 	f := flight{ids: ids, epoch: p.log.Epoch, size: p.bytes}
@@ -1795,9 +1798,9 @@ func (p *Producer) hold(ids []uint64) bool {
 		f.ack, f.rider = given, true
 		p.riders++
 	} else {
-		g.launch(p.cl, p.home, p.copies)
+		g.launch(p.cl)
 		f.ack = make(chan error, 1)
-		g.held = &held{log: p.log, first: p.nextSeq, events: append([]pending(nil), p.events...), bytes: p.bytes, codec: p.codec, ack: f.ack}
+		g.held = &held{log: p.log, first: p.nextSeq, events: append([]pending(nil), p.events...), bytes: p.bytes, codec: p.codec, ack: f.ack, node: p.home, copies: p.copies}
 		f.held = g.held
 	}
 	p.inFlight = append(p.inFlight, f)
