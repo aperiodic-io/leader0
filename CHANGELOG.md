@@ -13,13 +13,6 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   `conversationId`. A log record of no conversation and no trace, refused before, is stored in
   `<prefix>/services/<service.name>`.
 
-- A Rust or Go reader with a dedup window that starts past events no longer waits for repair behind a
-  node that misses a batch in the middle: it reads its window back from the next node.
-
-- A Rust or Go reader no longer skips an event whose dedup id it had read back, more than a window
-  before, from a batch whose node said no time of it: the id was held by the reader's own clock
-  after a node's time came.
-
 - A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
   tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
   name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes
@@ -28,6 +21,20 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   node that still keeps a list with an id past 31 writes its record of the list in format 6, which
   the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
   list of more domains than that whose rules ask for more copies is refused.
+
+- An event of several chunks (`Producer::set_chunked`, Rust SDK) with a dedup id is one event to the
+  nodes' dedup: stored whole or a duplicate, and one that spans batches (one over 1 MiB always does)
+  is read whole once acknowledged. No wire or file format changes, and readers of the release before
+  read these events (after a duplicate their position may stay at its start until its writer's next
+  event). An event that spans batches takes one round trip more: its end is sent once everything
+  before it is acknowledged. Events without an id are sent as before. A reader of parts
+  (`set_deltas`) gets a duplicate's parts, then an `ABORT`. After an append refused inside an event
+  the producer drops the rest of it: send it again, as its error says. SDKs of this release and of
+  the one before do not know each other's ids of such events: one sent by both within the dedup
+  window is stored twice.
+
+- A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
+  that misses a batch in the middle: it reads its window back from the next node that has it all.
 
 - A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
   tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for
