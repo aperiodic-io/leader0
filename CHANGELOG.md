@@ -6,10 +6,16 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
-  retention pass's, and one as streams move between nodes), and the older one, written last, put
-  back what the other had saved: after a restart the node had forgotten what a stream's owner had
-  told it, or what retention dropped.
+- A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
+  that misses a batch in the middle: it reads its window back from the next node that has it all.
+
+- A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
+  tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for
+  that node as long as the tenant's SDK waits for the gateway, on every retry, so no append to a
+  stream whose first node it was ever succeeded. It now asks the next node within that wait. A
+  commit of a reader's position still goes to one node at a time: the first after a node freezes
+  may time out, the ones after it do not. So does a delete, which may time out for as long as the
+  node is frozen (its outcome is then unknown): the node that takes it asks the others.
 
 - The model proxy ends a client's answer only once the call's recording holds its `end`: a
   session exported right after a call could miss it (docs/PROXY.md). The answer's bytes come as
@@ -166,6 +172,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   over whatever the clocks say, as any takeover does, and a second refusal is the answer. Two
   owners that claim at about the same moment can fence each other once each: an application that
   claims again on every fence takes turns, so it re-claims on `Reclaim` only.
+
+- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
+  retention pass's, and one as streams move between nodes), and the older one, written last, put
+  back what the other had saved: after a restart the node had forgotten what a stream's owner had
+  told it, or what retention dropped.
 
 ## [0.9.0] - 2026-12-15
 
