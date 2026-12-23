@@ -80,6 +80,13 @@ call is compared the same way, so it may be made with another key. It goes by th
 parameter of another name is recorded, as is one the provider's answer repeats. A recording made by
 a release before 0.10.0 still holds such a key in its stream, and an export of it as calls does too.
 
+The client's answer ends (its last chunk, or for HTTP/1.0 its connection's close) only once the
+recording has: a session exported right after a call holds the call's `end`. It waits
+`body_timeout_ms` at most: with appends slower than that, the answer ends and the recording goes
+on. Two kinds of client may export before `end` is there: one that stops at a stream's last
+event (`message_stop`, `[DONE]`) rather than at the answer's end, and one whose answer has no
+body (204, 304, an answer to `HEAD`), which ends with its head.
+
 A body that is not UTF-8 is `body_base64` (`text_base64`). A gateway killed mid-answer keeps
 what was acknowledged: the request, and the events appended before it went. The bytes waiting
 to be recorded hold the door's room for requests (`inflight_bytes`): past it, the provider is

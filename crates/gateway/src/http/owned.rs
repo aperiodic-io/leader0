@@ -6,6 +6,34 @@ use super::*;
 /// holds at the door while it runs.
 const FORK_BATCH_BYTES: usize = 256 << 10;
 
+/// What a node of a stream says of its copy of it (`ControlResp::Copy`): its owner's log, the
+/// stream's delete floor, and the lists of the stream's nodes it goes by, masks of node ids.
+pub(super) struct CopySaid {
+    pub node: u32,
+    pub log: Vec<(u64, u64)>,
+    pub floor: u64,
+    pub lists: Vec<u32>,
+}
+
+/// Whether the stream whose copies `said` this has an owner: enough of its `nodes` answered,
+/// and of each list they name (a stream that moves has two), that one a delete reached is among
+/// them; and one holds an owner's log above the highest floor. Enough is a majority, with one
+/// node silent at most: two copies of its record acknowledge a delete (`Node::delete_as`), and
+/// three nodes of five may all have missed it. A raised fence is no such sign: a claim that
+/// failed leaves one on the nodes that promised it, and the others take writers' batches
+/// (OwnedWriter rules `owned_log` and `live_log`, OwnedCopies rule `joint`, as a claim reads its
+/// promises: `owned_above`).
+pub(super) fn owned_by(said: &[CopySaid], nodes: usize) -> bool {
+    let id = |c: &CopySaid| 1u32.checked_shl(c.node).unwrap_or(0);
+    let from = said.iter().fold(0, |m, c| m | id(c));
+    let mut lists = said.iter().flat_map(|c| &c.lists);
+    let met = |said: u32, of: u32| said * 2 > of && said + 1 >= of;
+    let enough = met(said.len() as u32, nodes as u32)
+        && lists.all(|&l| met((from & l).count_ones(), l.count_ones()));
+    let floor = said.iter().map(|c| c.floor).max().unwrap_or(0);
+    enough && (said.iter()).any(|c| !c.log.is_empty() && c.log.iter().all(|r| r.0 >= floor))
+}
+
 impl Http {
     /// Takes `stream` over at a new epoch, as its owner on the client's behalf, and holds the
     /// owner for the client's appends (`owned_append`), within the tenant's scope, quotas and
@@ -509,6 +537,51 @@ impl Http {
             _ => epoch,
         };
         self.owners.lock().failed(stream, epoch, fence);
+    }
+
+    /// Whether `stream` has an owner, so that no other writer's append to it is ever taken
+    /// (`owned_by`, of what its nodes answer). Asking writes nothing and fences no one. False if
+    /// too few nodes say within two seconds: the append's own refusal stands.
+    // Limitation: a stream of an owned class that no one claimed has no owner, though its nodes
+    // take no writer's append either; ask them their class if OTLP is sent to such streams
+    pub async fn has_owner(&self, stream: &str) -> bool {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        use leader0_wire::proto::{Control, ControlResp};
+        let c = Control::Owned {
+            stream: stream.into(),
+        };
+        let mesh = self.client.mesh();
+        let asked = async {
+            // (its nodes by their ids: one reached by two addresses is asked once)
+            let Ok(its) = mesh.nodes_of(stream, 0).await else {
+                return false;
+            };
+            let ask = |&(at, node)| {
+                let answer = mesh.control(at, &c);
+                async move { (node, answer.await) }
+            };
+            let mut asks: FuturesUnordered<_> = its.iter().map(ask).collect();
+            let mut said = vec![];
+            while let Some((node, answer)) = asks.next().await {
+                if let Ok(ControlResp::Copy {
+                    log, floor, lists, ..
+                }) = answer
+                {
+                    said.push(CopySaid {
+                        node,
+                        log,
+                        floor,
+                        lists,
+                    });
+                    if owned_by(&said, its.len()) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(2), asked).await;
+        asked.unwrap_or(false)
     }
 
     /// Sends one event by the stream's writer: where it is stored. A writer whose append
