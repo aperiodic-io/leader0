@@ -2,13 +2,23 @@
 //! (features/durable-streams.feature), with `curl`.
 
 use super::*;
+use std::collections::HashMap;
 
 /// A long poll in flight, and an SSE reader: its `curl` and the file it writes to, and the
-/// tenant and stream it reads.
+/// tenant and stream it reads; and what each client that appends where it read the end knows.
 #[derive(Debug, Default)]
 pub struct Durable {
     poll: Option<std::process::Child>,
     sse: Option<(std::process::Child, PathBuf, String, String)>,
+    clients: HashMap<String, Client>,
+}
+
+/// A client: its tenant, the end it read, and the message it sent and did not hear about.
+#[derive(Debug, Default)]
+struct Client {
+    tenant: String,
+    end: String,
+    unheard: String,
 }
 
 impl Drop for Durable {
@@ -361,4 +371,205 @@ async fn reads_up_to_date(
         assert!(Instant::now() < deadline, "never told it is up to date");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[when(regex = r"^clients go to the (first|second) gateway$")]
+async fn go_to(w: &mut Mesh, which: String) {
+    w.http_port = Some(match which.as_str() {
+        "first" => w.gateway_port + 1,
+        _ => w.more_gateways.last().expect("a second gateway").1,
+    });
+}
+
+/// `curl` as `tenant`: the status, the answer's head in lower case, and its body.
+fn asked(w: &Mesh, tenant: &str, args: &[&str], path: &str) -> (u16, String, String) {
+    let args: Vec<&str> = ["-i"].iter().chain(args).copied().collect();
+    let (status, said) = curl(w, tenant, &args, path);
+    let (head, body) = said.split_once("\r\n\r\n").unwrap_or((&said, ""));
+    (status, head.to_ascii_lowercase(), body.into())
+}
+
+/// The header `name` of an answer's `head`.
+fn header(head: &str, name: &str) -> Option<String> {
+    let of = |l: &str| Some(l.split_once(": ").filter(|h| h.0 == name)?.1.to_string());
+    head.lines().find_map(of)
+}
+
+#[when(regex = r#"^client "(\w+)" of tenant "(\w+)" reads the end of durable stream "([\w-]+)"$"#)]
+async fn reads_end(w: &mut Mesh, client: String, tenant: String, stream: String) {
+    let at = format!("{}?offset=now", path(&stream));
+    let (status, head, body) = asked(w, &tenant, &[], &at);
+    assert_eq!(status, 200, "{body}");
+    let up = header(&head, "stream-up-to-date");
+    assert_eq!(up.as_deref(), Some("true"), "{head}");
+    let end = header(&head, "stream-next-offset").expect("an offset");
+    let unheard = String::new();
+    let known = Client {
+        tenant,
+        end,
+        unheard,
+    };
+    w.ext.get::<Durable>().clients.insert(client, known);
+}
+
+/// The headers of `client`'s append where it read the end, and its tenant.
+fn at_its_end(w: &mut Mesh, client: &str) -> (String, Vec<String>) {
+    let known = &w.ext.get::<Durable>().clients[client];
+    let head = vec![
+        "Content-Type: text/plain".into(),
+        format!("Stream-Expected-Offset: {}", known.end),
+        format!("Producer-Id: {client}"),
+        "Producer-Epoch: 0".into(),
+        "Producer-Seq: 0".into(),
+    ];
+    (known.tenant.clone(), head)
+}
+
+fn posting<'a>(head: &'a [String], body: &'a str) -> Vec<&'a str> {
+    let mut args = vec!["-X", "POST", "--data-binary", body];
+    args.extend(head.iter().flat_map(|h| ["-H", h]));
+    args
+}
+
+#[then(
+    regex = r#"^client "(\w+)" appending "([^"]*)" to durable stream "([\w-]+)" at the end it read is answered (\d+)(?:, with the end after "([^"]*)")?$"#
+)]
+async fn appends_at_end(
+    w: &mut Mesh,
+    client: String,
+    body: String,
+    stream: String,
+    want: u16,
+    after: String,
+) {
+    let (tenant, head) = at_its_end(w, &client);
+    // (no producer: an answer is of this request alone)
+    let (status, head, said) = asked(w, &tenant, &posting(&head[..2], &body), &path(&stream));
+    assert_eq!(status, want, "{head} {said}");
+    let end = header(&head, "stream-next-offset").expect("where the stream ends");
+    let read = format!("{}?offset=-1", path(&stream));
+    if !after.is_empty() {
+        let (_, head, said) = asked(w, &tenant, &[], &read);
+        assert!(said.ends_with(&after), "{said}");
+        assert_eq!(header(&head, "stream-next-offset"), Some(end));
+    }
+}
+
+#[when(
+    regex = r#"^client "(\w+)" sends "([^"]*)" to durable stream "([\w-]+)" at the end it read, and the gateway is killed before it hears$"#
+)]
+async fn sends_unheard(w: &mut Mesh, client: String, body: String, stream: String) {
+    let (tenant, head) = at_its_end(w, &client);
+    let url = format!("http://127.0.0.1:{}{}", w.http_port.unwrap(), path(&stream));
+    let mut sent = Command::new("curl")
+        .args(["-sS", "--max-time", "20"])
+        .args(["-H", &format!("Authorization: Bearer tok-{tenant}")])
+        .args(posting(&head, &body))
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("curl");
+    // (stored or not by then: the client does not know either)
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let mut gateway = w.gateway.lock().unwrap().take().expect("the gateway");
+    gateway.kill().unwrap();
+    gateway.wait().unwrap();
+    let _ = sent.wait();
+    let known = w.ext.get::<Durable>().clients.get_mut(&client);
+    known.expect("a client").unheard = body;
+}
+
+#[then(
+    regex = r#"^client "(\w+)" sending it again to durable stream "([\w-]+)" is answered as stored$"#
+)]
+async fn sends_again(w: &mut Mesh, client: String, stream: String) {
+    let (tenant, head) = at_its_end(w, &client);
+    let body = w.ext.get::<Durable>().clients[&client].unheard.clone();
+    let (status, head, said) = asked(w, &tenant, &posting(&head, &body), &path(&stream));
+    // (200: stored now; 204: it was already)
+    assert!(matches!(status, 200 | 204), "{status} {head} {said}");
+}
+
+#[then(
+    regex = r#"^tenant "(\w+)" reading message (\d+) of durable stream "([\w-]+)" is answered (\d+)$"#
+)]
+async fn reading_message_answered(w: &mut Mesh, tenant: String, n: u64, stream: String, want: u16) {
+    let (status, _, said) = asked(w, &tenant, &[], &format!("{}?message={n}", path(&stream)));
+    assert_eq!(status, want, "{said}");
+}
+
+#[then(
+    regex = r#"^tenant "(\w+)" reads "([^"]*)" from message (\d+) of durable stream "([\w-]+)"$"#
+)]
+async fn reads_message(w: &mut Mesh, tenant: String, want: String, n: u64, stream: String) {
+    let (status, _, said) = asked(w, &tenant, &[], &format!("{}?message={n}", path(&stream)));
+    assert_eq!((status, said), (200, want));
+}
+
+#[then(
+    regex = r#"^tenant "(\w+)" reads "([^"]*)", which is message (\d+), as the last (\d+) messages of durable stream "([\w-]+)"$"#
+)]
+async fn reads_last(
+    w: &mut Mesh,
+    tenant: String,
+    want: String,
+    number: String,
+    n: u64,
+    stream: String,
+) {
+    let (status, head, said) = asked(w, &tenant, &[], &format!("{}?last={n}", path(&stream)));
+    assert_eq!((status, said), (200, want));
+    assert_eq!(header(&head, "stream-message"), Some(number), "{head}");
+}
+
+#[then(regex = r#"^durable stream "([\w-]+)" of tenant "(\w+)" holds (\d+) messages$"#)]
+async fn holds(w: &mut Mesh, stream: String, tenant: String, want: String) {
+    let (status, said) = curl(w, &tenant, &["-I"], &path(&stream));
+    assert_eq!(status, 200, "{said}");
+    let head = said.to_ascii_lowercase();
+    assert_eq!(header(&head, "stream-messages"), Some(want), "{head}");
+}
+
+/// Producer's 64 KiB batch `seq`: its number, over and over.
+fn big(seq: u64) -> String {
+    format!("{seq:08}").repeat(8 << 10)
+}
+
+#[then(
+    regex = r#"^producer "(\w+)" of tenant "(\w+)" sending its 64 KiB batch (\d+) to durable stream "([\w-]+)" is answered (\d+)$"#
+)]
+async fn produce_big(
+    w: &mut Mesh,
+    producer: String,
+    tenant: String,
+    seq: u64,
+    stream: String,
+    want: u16,
+) {
+    let file = w.root().join("batch.txt");
+    std::fs::write(&file, big(seq)).unwrap();
+    let body = format!("@{}", file.display());
+    let batch = Batch { seq, epoch: 0 };
+    produce(w, producer, tenant, batch, body, stream, want).await;
+}
+
+#[when(
+    regex = r#"^producer "(\w+)" of tenant "(\w+)" appends (\d+) batches of 64 KiB to durable stream "([\w-]+)"$"#
+)]
+async fn produces_big(w: &mut Mesh, producer: String, tenant: String, n: u64, stream: String) {
+    for seq in 0..n {
+        let (producer, tenant, stream) = (producer.clone(), tenant.clone(), stream.clone());
+        produce_big(w, producer, tenant, seq, stream, 200).await;
+    }
+}
+
+#[then(
+    regex = r#"^tenant "(\w+)" reads batches (\d+) on from message (\d+) of durable stream "([\w-]+)"$"#
+)]
+async fn reads_batches(w: &mut Mesh, tenant: String, first: u64, n: u64, stream: String) {
+    let (status, _, said) = asked(w, &tenant, &[], &format!("{}?message={n}", path(&stream)));
+    assert_eq!(status, 200);
+    let want: String = (first..).map(big).take(said.len() >> 16).collect();
+    assert!(!said.is_empty() && said == want, "{}", said.len());
 }

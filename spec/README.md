@@ -3599,20 +3599,18 @@ the entry that made it a learner, `change_membership` to add it), asked by the n
 `MC_wiped_voter`'s steps on the code, then the rule's with the leader stopped while the node
 is a learner; the history test wipes nodes among its faults.
 
-The lost vote, which the model abstracts, is closed in the code by argument: a gated node takes
-entries only from a leader no older than the newest vote among the answers of half the
-cluster, itself not counted, and nodes gated themselves not counted either (their votes are
+The lost vote, which this model abstracts, is `Voters`' (`tell`, above): a gated node takes
+entries only from a leader no older than the newest vote among the answers of a majority of each
+voter set its peers name, or of every other node, itself not counted, and nodes gated themselves
+not counted either (their votes are
 ones they do not remember; `consensus::props::a_gated_peer_s_answer_makes_no_floor`) (`Gate::Floor`: the leader that clears it is of at least that
 vote). Every leader it helped elect was elected by a
-majority, which meets every such half in a node other than it, whose vote is at least that
+majority, which meets every such majority in a node other than it, whose vote is at least that
 leader's; so no leader deposed before the wipe counts its answers, and it gives no vote until
 it holds a leader's log. A first start keeps the same floor (`Gate::Fresh`: it votes and
 takes entries at the floor and above) until its own vote reaches it, so a vote it forgot is
-not given again lower. **The floor is not model-checked yet**: the
-model has no terms, deposed leaders, partial answers or the half threshold, and the floor
-(`Gate::Floor`, `Gate::Fresh`, `told`'s `kept.len() * 2 >= voters`) has no switch and no
-failing config. Extending WipedVoter with them, two wipes among them, is a follow-up pull
-request. No test in the code sets up a leader deposed by the wiped node's lost vote.
+not given again lower. **Not model-checked**: the first start's floor (`Gate::Fresh`), and two
+directories lost at once (`Voters` loses one). No test in the code sets up a leader deposed by the wiped node's lost vote.
 
 A rejoin's membership changes are made only under the leader that read the membership
 (`Consensus::rejoin_at`, openraft's `Precondition::CommittedLeaderId`): a handler that
@@ -5559,6 +5557,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
 | `SessionStore` | a Claude Agent SDK session store over a transcript's stream and its project's index: batches given again, dropped after their tries, a process killed anywhere, a batch refused for good, a delete cut and asked again, or come between a batch's tries, the session then written by another process. `StoredOnce`, `InOrder`, `Listed`, `AckedStored`, `NoConflict`, `Deleted`; each of its nine rules off fails | `crates/models/src/session_store.rs` | `clients/python/src/leader0_client/claude_agent_sdk.py`; `test_model_a_store_agrees_with_what_the_sdk_was_told`, `test_props_the_last_record_is_the_latest_session_whatever_the_clocks_said` in `clients/python/tests/gateway/test_claude_agent_sdk.py`, and the SDK's own conformance suite and a node and a machine killed (`features/clients.feature`, `features/cluster/claude-agent-sdk.feature`) |
 | `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
+| `StreamState` | an append that says where the stream ends, a read that says it is up to date, and a takeover from a checkpoint in the log: two writers, two gateways, answers lost, requests that arrive again, crashes (`ExpectedEnd`, `OneWinner`, `NoDuplicate`, `StoredNotRefused`, `RefusedAtEnd`, `FreshRead`; eight rules, each off in a config that must fail). Not in the model: retention, which takes the log's start (`a_stream_that_retention_trimmed_is_served_from_what_is_kept`, and a scenario) | `crates/models/src/stream_state.rs` | `crates/durable`: `props` (`a_checkpoint_s_state_says_what_the_whole_log_says_or_that_it_does_not_know`), `model` (`a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`, `a_read_of_the_whole_log_cut_short_leaves_no_half_of_the_state`: cut at each step) |
 | `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |
 | `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |
 | `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` | `tasks` in `crates/agents`: `tasks::props`, `tasks::model` |
@@ -5583,11 +5582,12 @@ Not verified, and why: a session store whose streams a class's retention trims, 
 (docs/CLAUDE-AGENT-SDK.md says to do neither, and gives a class with no retention; the model's `quiet_delete` off is the second); the doors under Kani (hyper and serde_json); the doors' memory under many
 tails (bounded by count, not by bytes); the doors over more than one node (their tests run one); the
 batch's lz4 block across gateways of two versions (one that compressed differently would make a
-retry across an upgrade a conflict, which the client sees as 409).
+retry across an upgrade a conflict, which the client sees as 409); an append that expects an offset
+of a stream deleted and created again, which the new one may end at too (docs/DURABLE-STREAMS.md).
 
 Not built: a proof of a Durable Streams stream's end with no claim. A gateway that lost a stream
 takes it over again to answer a read at its end, a read-only token's too, once a second at most
-(`Held::retake_in`): each reads the whole log, and a writer can get 503 while its gateway reloads.
+(`Held::retake_in`): each reads the log from its last checkpoint, and a writer can get 503 while its gateway reloads.
 A read answered from the nodes, with what proves that no acknowledged write is past it, would be
 needed where several gateways must serve one stream's readers while it is written. It is a new
 step of the owners' protocol: modelled first, beside `FreshTail`.

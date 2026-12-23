@@ -1895,12 +1895,12 @@ l0_status l0_own(l0_client *c, const char *stream, l0_owner **out) {
         uint64_t at = 0;
         if (st == L0_REFUSED && !fenced && !strcmp(l0_owner_refusal(c, &at), "fenced") && at >= epoch) {
             fenced = true;
-            epoch = next_claim(epoch_now(), at);
+            epoch = next_epoch(epoch_now(), 0, at);
             continue;
         }
         if (st != L0_IO && st != L0_TIMEOUT) break;
         left--;
-        epoch = next_claim(epoch_now(), epoch);
+        epoch = next_epoch(epoch_now(), epoch, 0);
     }
     return st;
 }

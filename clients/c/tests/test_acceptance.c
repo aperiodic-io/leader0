@@ -165,7 +165,9 @@ static void start(cluster *c, size_t i) {
     char tls[2048];
     snprintf(tls, sizeof tls, "{\"cert\":\"%s/node.pem\",\"key\":\"%s/node.key\",\"ca\":\"%s/ca.pem\"}", c->dir, c->dir,
              c->dir);
-    const char *with[] = {"streams", "{\"state\":{\"compacted\":true}}", "dedup_window_ms", "300000", "rpc_timeout_ms", "300",
+    /* (every SDK's test cluster: a claim waits `rpc_timeout_ms` for its peers' promises, and at
+     * 300 ms a busy runner failed claims) */
+    const char *with[] = {"streams", "{\"state\":{\"compacted\":true}}", "dedup_window_ms", "300000", "rpc_timeout_ms", "1000",
                           c->tls ? "tls" : NULL, tls, NULL};
     buf b = {0};
     write_json(&b, &d.root, with, 0);
