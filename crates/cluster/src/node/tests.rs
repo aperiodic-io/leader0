@@ -1224,6 +1224,13 @@ mod props_metrics {
         assert_eq!(under(&node), 1); // peer 1 still owes b
         node.confirm(1, &theirs(2));
         assert_eq!(under(&node), 0);
+        // (an append whose attempts ended with nothing stored here counts for no peer: this
+        // node has no batch to send again)
+        let c = batch(2);
+        node.track(&c, vec![1, 40]);
+        node.sent(&c.id, false);
+        assert_eq!(under(&node), 0);
+        assert!(node.under.lock().is_empty(), "kept for a batch not here");
     }
 }
 
@@ -7223,6 +7230,24 @@ mod model_acked {
         node.resend_unconfirmed(&peer).await;
         let want: Vec<String> = (0..64).map(|i| format!("s{i:02}")).collect();
         assert_eq!(*sent.lock(), want, "each refused and skipped, in order");
+    }
+
+    /// Why: a controller replaces a dead node only when it is all another node waits for
+    /// (`waits only for x`), so it has to hear whom each waits for as that node knows it: an id
+    /// past 31 had no bit in the mask it kept, and a node waiting for one looked done.
+    #[tokio::test]
+    async fn a_probe_hears_whom_a_peer_waits_for_whatever_their_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        // (it has not settled: one that has waits for none)
+        nodes[1].handed_off.store(false, Ordering::Release);
+        for waits in [vec![], vec![0, 40], vec![31, 32, 1 << 30], vec![40]] {
+            *nodes[1].repair_waits.lock() = waits.iter().copied().collect();
+            let want = nodes[1].waits();
+            assert!(waits.iter().all(|id| want.contains(id)), "{want:?}");
+            nodes[0].probe().await;
+            assert_eq!(nodes[0].heard.lock()[&1].waits, want);
+        }
     }
 
     /// Why: the re-send is only for what the peer is counted for once the append's own attempts
