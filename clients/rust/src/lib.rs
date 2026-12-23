@@ -1017,7 +1017,9 @@ impl Client {
 
     /// `c` to the first `need` of `nodes` at once, and to the next for each that fails or
     /// answers what `take` does not take: the answers `take` took, each with its node's place
-    /// in `nodes`, once `need` have, or once every node was asked, if `least` have.
+    /// in `nodes`, once `need` have, or once every node was asked, if `least` have. A read: the
+    /// next is asked too once a third of `rpc_timeout` passes with no answer (a frozen node, for
+    /// a caller that waits an `rpc_timeout` for this client: `MeshClient::ask_in_turn`).
     async fn ask_quorum<T>(
         &self,
         nodes: Vec<usize>,
@@ -1035,7 +1037,15 @@ impl Client {
         for x in next.by_ref().take(need) {
             ask(&mut asking, x);
         }
-        while let Some(r) = asking.join_next().await {
+        loop {
+            let r = tokio::select! {
+                r = asking.join_next() => r,
+                _ = tokio::time::sleep(self.mc.rpc_timeout / 3), if next.len() > 0 => {
+                    ask(&mut asking, next.next().expect("a node left"));
+                    continue;
+                }
+            };
+            let Some(r) = r else { break };
             match r.context("an ask")? {
                 (at, Ok(r)) => match take(r) {
                     Some(t) => answers.push((at, t)),
@@ -2252,7 +2262,6 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
-        let mut whole = None;
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2266,14 +2275,22 @@ impl<R: Rebuild> Consumer<R> {
             if named
                 .into_iter()
                 .all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to))
+                // (one whose end is that far may miss a batch before it, till repair: the next)
+                && self.read_back_from(n, window, max_bytes).await
             {
-                whole = Some(n);
-                break;
+                return true;
             }
         }
-        let Some(node) = whole else {
-            return false;
-        };
+        false
+    }
+
+    /// `read_back` from `node`: false if it does not hold every batch of the window.
+    async fn read_back_from(
+        &mut self,
+        node: usize,
+        window: std::time::Duration,
+        max_bytes: u32,
+    ) -> bool {
         // (from the window before where it stands, in the node's time: when the node took the
         // first batch past its cursor; none past it, or a node that says no time, now by the
         // consumer's clock, an earlier change's review)

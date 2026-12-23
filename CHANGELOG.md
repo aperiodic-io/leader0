@@ -6,6 +6,17 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
+  that misses a batch in the middle: it reads its window back from the next node that has it all.
+
+- A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
+  tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for
+  that node as long as the tenant's SDK waits for the gateway, on every retry, so no append to a
+  stream whose first node it was ever succeeded. It now asks the next node within that wait. A
+  commit of a reader's position still goes to one node at a time: the first after a node freezes
+  may time out, the ones after it do not. So does a delete, which may time out for as long as the
+  node is frozen (its outcome is then unknown): the node that takes it asks the others.
+
 - The model proxy ends a client's answer only once the call's recording holds its `end`: a
   session exported right after a call could miss it (docs/PROXY.md). The answer's bytes come as
   they did; its last chunk now waits for the appends still on their way.
