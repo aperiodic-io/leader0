@@ -1377,7 +1377,7 @@ meanwhile, two hand-offs fail, and the node crashes once, what it gave up since 
 on it. **`Rebuild`**: an empty node and two peers with the same two logs of up to two batches, each
 peer holding them as far as it does; one request a peer under way, a batch an answer, in any
 order; a peer dies for good, a peer restarts without its unsynced tail (write caching), the node
-crashes with or without its positions, each once.
+crashes, each once (one that loses its positions as well adds no state).
 
 | Config | Checks |
 |---|---|
@@ -1387,7 +1387,7 @@ crashes with or without its positions, each once.
 | `MC_rebalance_vouches_early` | `own_list` off: a node vouches for a stream its own list does not give it yet. Expects `StreamKept` to fail: it gives the stream up by that list, and the other node does for its vouch |
 | `MC_rebalance_unbudgeted` | `budgeted` off. Expects `WithinBudget` to fail |
 | `MC_rebalance_room_kept` | `returns` off: a hand-off that fails keeps its room. Expects `Moves` to fail: two failures use the budget up |
-| `MC_rebalance_settles_early` | `all_gone` off: the node settles once one of the streams is gone. Expects `SettledHandedOff` to fail |
+| `MC_rebalance_settles_early` | `all_gone` off: the node settles without a look at what it still holds. Expects `SettledHandedOff` to fail |
 | `MC_rebalance_uncheckpointed` | `checkpointed` off: the node settles before a checkpoint covers what it gave up. Expects `SettledHandedOff` to fail: a crash brings the streams back on a node that no longer looks for them |
 | `MC_rebuild` | `FollowedHeld` (every batch a peer named to a node that followed it is on that node's disk), `Rebuilt` (`<>[]` every peer that is up is followed): 799,243 distinct states |
 | `MC_rebuild_by_answer` | `by_held` off: a peer is followed once a part of each log it named was answered. Expects `FollowedHeld` to fail: the part was not the whole |

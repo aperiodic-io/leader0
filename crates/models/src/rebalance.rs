@@ -48,8 +48,8 @@ const FAILS: u8 = 2;
 /// - `budgeted`: a hand-off starts only while fewer than the budget run (`WithinBudget`).
 /// - `returns`: one that fails, or whose stream the list gave back, returns its room. Off: the room leaks and the move
 ///   stops (`Moves`).
-/// - `all_gone`: the giver settles once it holds nothing that is not its own. Off: once one of
-///   the streams is gone (`SettledHandedOff`).
+/// - `all_gone`: the giver settles once it holds nothing that is not its own. Off: whatever it
+///   still holds (`SettledHandedOff`).
 /// - `own_list`: a node vouches only for a stream its own list gives it (`Control::Lacks`
 ///   refuses the others). Off: a giver not yet told that a stream is its own again vouches for
 ///   it, and gives it up by the list it still goes by (`StreamKept`).
@@ -64,6 +64,11 @@ struct Rebalance {
     all_gone: bool,
     own_list: bool,
     checkpointed: bool,
+}
+
+/// The bit of the weakly fair action `kind` of stream, or peer, `i`: three of each at most.
+fn fair(kind: usize, i: usize) -> u64 {
+    1 << (3 * kind + i)
 }
 
 /// A stream's hand-off: the list it began under, what the giver held (a bit per batch), and
@@ -109,7 +114,7 @@ impl Rebalance {
             let mut ns = *s;
             ns.list += 1;
             ns.settled = false;
-            push(ns, 1);
+            push(ns, fair(0, 0));
         }
         // Crash
         if s.crashes == 0 {
@@ -128,7 +133,7 @@ impl Rebalance {
         // Checkpoint
         if s.since != [0; STREAMS] {
             let since = [0; STREAMS];
-            push(RebalanceState { since, ..*s }, 1 << (3 + 2 * STREAMS));
+            push(RebalanceState { since, ..*s }, fair(6, 0));
         }
         for i in 0..STREAMS {
             // Learn: a taker, before the giver or after it (list 2 says of the other streams what
@@ -136,7 +141,7 @@ impl Rebalance {
             if s.told[i] < if i == 0 { NEWEST } else { 1 } {
                 let mut ns = *s;
                 ns.told[i] += 1;
-                push(ns, 1 << (4 + 2 * STREAMS + i));
+                push(ns, fair(3, i));
             }
             let end = |ns: &mut RebalanceState, back: bool| {
                 ns.moving[i] = None;
@@ -163,7 +168,7 @@ impl Rebalance {
                         vouched: false,
                     });
                     ns.room += 1;
-                    push(ns, 1 << (1 + i));
+                    push(ns, fair(1, i));
                 }
                 None => {}
                 Some(m) => {
@@ -187,7 +192,7 @@ impl Rebalance {
                         end(&mut ns, true);
                     }
                     if ns != *s {
-                        push(ns, 1 << (1 + STREAMS + i));
+                        push(ns, fair(2, i));
                     }
                     // Fail
                     if s.fails < FAILS {
@@ -210,21 +215,18 @@ impl Rebalance {
                 ns.taker[0] = 0;
                 ns.back = false;
             }
-            push(ns, 1 << (2 + 2 * STREAMS));
+            push(ns, fair(5, 0));
         }
         // Settle
-        let gone = match self.all_gone {
-            true => (0..STREAMS).all(|i| mine(s.list, i) || s.giver[i] == 0),
-            false => (0..STREAMS).any(|i| !mine(s.list, i) && s.giver[i] == 0),
-        };
+        let gone = !self.all_gone || (0..STREAMS).all(|i| mine(s.list, i) || s.giver[i] == 0);
         let covered = !self.checkpointed || s.since == [0; STREAMS];
-        if !s.settled && s.list > 0 && gone && covered && s.moving.iter().all(Option::is_none) {
+        if !s.settled && gone && covered && s.moving.iter().all(Option::is_none) {
             push(
                 RebalanceState {
                     settled: true,
                     ..*s
                 },
-                1 << (1 + 2 * STREAMS),
+                fair(4, 0),
             );
         }
     }
@@ -277,7 +279,7 @@ impl FairModel for Rebalance {
     }
 
     fn num_fair_actions(&self) -> usize {
-        4 + 3 * STREAMS
+        fair(7, 0).trailing_zeros() as usize
     }
 
     fn next_fair(&self, s: &RebalanceState, out: &mut Vec<(RebalanceState, u64)>) {
@@ -307,10 +309,10 @@ const LONG: u8 = 2;
 /// is what `p` holds of it then, perhaps nothing; `Lost(p)` a peer that is down. Parts come in
 /// any order, so the node may hold a batch and lack the one before. `Sync` is the group commit of
 /// what was fetched; `Follow(p)` is `save_cursor`: the node will not ask `p` about what it named
-/// again. Of the faults `FAULTS` happen, each once at most: a peer dies for good (`Die`); a peer
+/// again. Of the faults each happens once at most: a peer dies for good (`Die`); a peer
 /// restarts without its unsynced tail (`Cut`, write caching: `Node::repair_peer`); the node
-/// crashes and loses what no commit covered, and its positions, unless a checkpoint has them
-/// (`Crash`).
+/// crashes and loses what no commit covered (`Crash`; one that loses its positions as well adds
+/// no state).
 ///
 /// Invariants: `FollowedHeld` (every batch a peer named to a node that followed it is on the
 /// node's disk), and `Rebuilt` (`<>[]` every peer that is up is followed).
@@ -329,7 +331,6 @@ const LONG: u8 = 2;
 /// - `reincarnated`: a peer that restarts is asked again from the start: what it named under its
 ///   last incarnation says nothing. Off: the node waits for a batch no node has (`Rebuilt`).
 struct Rebuild {
-    faults: u8,
     by_held: bool,
     no_hole: bool,
     durable_first: bool,
@@ -387,23 +388,22 @@ impl Rebuild {
     fn follows(&self, s: &RebuildState, n: &Ends) -> bool {
         let on = if self.durable_first { s.disk } else { s.held };
         if !self.by_held {
-            let answered = |l| n[l] == 0 || has(s.answered, l) || has(on, batch(l, 0));
-            return (0..LOGS).all(answered) && (!self.durable_first || s.disk == s.held);
+            // (what was answered is on disk: the gap is that a part is not the whole)
+            return (0..LOGS).all(|l| n[l] == 0 || has(s.answered, l)) && s.disk == s.held;
         }
         let need = if self.no_hole { all_of(n) } else { last_of(n) };
         need & !on == 0
     }
 
     fn steps(&self, s: &RebuildState, mut push: impl FnMut(RebuildState, u64)) {
-        let fault =
-            |f: u8| !has(s.faults, f as usize) && (s.faults.count_ones() as u8) < self.faults;
+        let fault = |f: usize| !has(s.faults, f);
         for p in 0..PEERS {
             // Ask, while there is something it did not name
             if has(s.up, p) && s.named[p].is_none() && s.followed[p] != Some(s.peer[p]) {
                 let mut ns = *s;
                 ns.named[p] = Some(s.peer[p]);
                 ns.answered = 0;
-                push(ns, 1 << p);
+                push(ns, fair(0, p));
             }
             // Request
             let next = |l| {
@@ -414,7 +414,7 @@ impl Rebuild {
             for b in (0..LOGS).filter_map(next) {
                 let mut ns = *s;
                 ns.asked[p] = Some(b as u8);
-                push(ns, 1 << (PEERS + p));
+                push(ns, fair(1, p));
             }
             if let Some(b) = s.asked[p] {
                 let mut ns = *s;
@@ -423,10 +423,10 @@ impl Rebuild {
                     // Answer
                     ns.held |= 1 << b & all_of(&s.peer[p]);
                     ns.answered |= 1 << (b / LONG);
-                    push(ns, 1 << (2 * PEERS + p));
+                    push(ns, fair(2, p));
                 } else if self.released {
                     // Lost
-                    push(ns, 1 << (2 * PEERS + p));
+                    push(ns, fair(2, p));
                 }
             }
             // Follow
@@ -434,7 +434,7 @@ impl Rebuild {
                 let mut ns = *s;
                 ns.followed[p] = Some(n);
                 ns.named[p] = None;
-                push(ns, 1 << (3 * PEERS + p));
+                push(ns, fair(3, p));
             }
             // Die: what it named is asked of no one
             if fault(0) {
@@ -455,24 +455,21 @@ impl Rebuild {
             }
         }
         if s.disk != s.held {
-            push(RebuildState { disk: s.held, ..*s }, 1 << (4 * PEERS));
+            push(RebuildState { disk: s.held, ..*s }, fair(4, 0));
         }
         // Crash
         if fault(2) {
-            for followed in [s.followed, [None; PEERS]] {
-                push(
-                    RebuildState {
-                        held: s.disk,
-                        named: [None; PEERS],
-                        asked: [None; PEERS],
-                        answered: 0,
-                        followed,
-                        faults: s.faults | 4,
-                        ..*s
-                    },
-                    0,
-                );
-            }
+            push(
+                RebuildState {
+                    held: s.disk,
+                    named: [None; PEERS],
+                    asked: [None; PEERS],
+                    answered: 0,
+                    faults: s.faults | 4,
+                    ..*s
+                },
+                0,
+            );
         }
     }
 }
@@ -517,7 +514,7 @@ impl FairModel for Rebuild {
     }
 
     fn num_fair_actions(&self) -> usize {
-        4 * PEERS + 1
+        fair(5, 0).trailing_zeros() as usize
     }
 
     fn next_fair(&self, s: &RebuildState, out: &mut Vec<(RebuildState, u64)>) {
@@ -541,7 +538,6 @@ const BUDGETED: Rebalance = Rebalance {
 };
 
 const SPLIT: Rebuild = Rebuild {
-    faults: 3,
     by_held: true,
     no_hole: true,
     durable_first: true,
@@ -702,5 +698,77 @@ mod tests {
                 assert_eq!(r.distinct, *n, "{}", c.name);
             }
         }
+    }
+
+    /// Why: `Moves` and `Rebuilt` hold only as far as each step is weakly fair by itself. Two that
+    /// shared a bit would count as one, and a run that starves one of them would not be seen.
+    #[test]
+    fn each_action_has_a_fairness_bit_of_its_own() {
+        let bits: Vec<u64> = (0..7)
+            .flat_map(|kind| (0..STREAMS.max(PEERS)).map(move |i| fair(kind, i)))
+            .collect();
+        assert_eq!(bits.iter().fold(0, |m, b| m | b), (1 << bits.len()) - 1);
+        assert_eq!(BUDGETED.num_fair_actions(), bits.len());
+        // (the last kind each model uses has a bit it counts)
+        assert!(1 << SPLIT.num_fair_actions() > fair(4, 0));
+    }
+
+    /// A node that holds what `held` says, on disk too, which each peer named `named` to.
+    fn asks(named: [Option<Ends>; PEERS], held: u8) -> RebuildState {
+        RebuildState {
+            peer: [[LONG; LOGS]; PEERS],
+            named,
+            held,
+            disk: held,
+            ..SPLIT.init()[0]
+        }
+    }
+
+    /// Why: a config with a rule off expects a violation, and gets one from a rule broken in some
+    /// other way too. What each does with its rule off is what the spec says it does.
+    #[test]
+    fn a_rule_switched_off_leaves_what_the_spec_says_it_leaves() {
+        // `no_hole`: the last batch of each log that has one
+        let hole = Rebuild {
+            no_hole: false,
+            ..SPLIT
+        };
+        for (ends, last) in [([2, 2], 0b1010), ([2, 1], 0b0110), ([0, 2], 0b1000)] {
+            for held in 0..16 {
+                let holds = held & last == last;
+                assert_eq!(
+                    hole.follows(&asks([None; 2], held), &ends),
+                    holds,
+                    "{ends:?}"
+                );
+            }
+        }
+        // `by_held`: a part of each log it named was answered, and what was fetched is on disk
+        let part = Rebuild {
+            by_held: false,
+            ..SPLIT
+        };
+        let mut s = asks([None; 2], 0b0101);
+        for (answered, ends, follows) in [
+            (0b11, [2, 2], true),
+            (0b01, [2, 2], false),
+            (0b10, [2, 2], false),
+            (0b01, [2, 0], true),
+            (0b10, [2, 0], false),
+        ] {
+            s.answered = answered;
+            assert_eq!(part.follows(&s, &ends), follows, "{answered:02b} {ends:?}");
+        }
+        (s.answered, s.disk) = (0b11, 0b0001);
+        assert!(!part.follows(&s, &[2, 2]), "a part of it is not on disk");
+        // `reassign`: a batch both peers named is the lower one's, one it did not name is not
+        let one = Rebuild {
+            reassign: false,
+            ..SPLIT
+        };
+        let both = asks([Some([1, 0]), Some([1, 1])], 0);
+        let may = |m: &Rebuild| [(0, 0), (1, 0), (1, 2)].map(|(p, b)| m.may_ask(&both, p, b));
+        assert_eq!(may(&one), [true, false, true]);
+        assert_eq!(may(&SPLIT), [true, true, true]);
     }
 }
