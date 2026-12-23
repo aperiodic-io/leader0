@@ -30,6 +30,7 @@ mod identity;
 mod kafka;
 mod latest;
 mod list_pull;
+mod list_streams;
 mod lists;
 mod livefeed;
 mod manifest_chain;
@@ -124,6 +125,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(lists::cases());
     out.extend(list_pull::cases());
     out.extend(parallel_repair::cases());
+    out.extend(list_streams::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
@@ -220,6 +222,7 @@ mod tests {
                 ("lists", lists::cases().len(), 14),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
+                ("list_streams", list_streams::cases().len(), 11),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
