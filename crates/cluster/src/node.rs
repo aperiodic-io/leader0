@@ -3582,7 +3582,7 @@ impl<T: Tenancy> NodeOf<T> {
                 let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
                 let Some(_taken) = self.local.gate.repair(bytes) else {
                     anyhow::bail!(
-                        "the disk is under the write gate's floor: repair waits for room"
+                        "the disk or the log is under the write gate's floor: repair waits for room"
                     );
                 };
                 // the page's batches go to the log together: one group commit, not one each.

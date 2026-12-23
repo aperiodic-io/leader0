@@ -48,6 +48,12 @@
 //!
 //! The memory gate admits by the same rule on another measure (the cgroup's or the machine's
 //! available memory): nothing it holds back is written, so it has no fault of its own here.
+//!
+//! The log's gate is this model with a unit a segment the manifest has room for (`Gate::log_short`,
+//! docs/MEMORY.md, "A full manifest"): a batch begins at most one, a copy forward or a delete's
+//! seal is what retention needs headroom for, a write that finds none is `Error::Full`, which
+//! fences a node whose batch is on its way to a peer or claimed its ids (`fatal`), and nothing
+//! else takes any (`MC_gate_no_fills`).
 
 use crate::checker::{Case, Model, check_safety};
 

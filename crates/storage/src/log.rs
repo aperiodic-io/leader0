@@ -187,6 +187,8 @@ impl Config {
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub segments: usize,
+    /// The segments the manifest has room for beside them (0: the log is full, `Error::Full`).
+    pub room: u64,
     /// Bytes of records in the log (sealed segments' ends plus the active segment's offset).
     pub log_bytes: u64,
     /// Sealed segments whose index file was missing or invalid at startup and was rebuilt.
@@ -1194,8 +1196,17 @@ impl Manifest {
     /// Whether a slot has room for it (`encode` refuses one that does not fit: asked first, by
     /// whatever adds to a manifest).
     fn fits(&self) -> bool {
+        self.segs.len() <= self.most()
+    }
+
+    /// The segments a slot has room for, and how many more than it lists.
+    fn most(&self) -> usize {
         let caching = self.caching.map_or(0, |_| MF_CACHING);
-        MF_HEADER + MF_FIELDS + self.segs.len() * MF_SEG + caching <= MF_SLOT
+        (MF_SLOT - MF_HEADER - MF_FIELDS - caching) / MF_SEG
+    }
+
+    fn room(&self) -> u64 {
+        self.most().saturating_sub(self.segs.len()) as u64
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
@@ -2731,6 +2742,7 @@ impl Log {
         s.removes_failed = self.spares.removes_failed.load(Ordering::Relaxed);
         s.spares_ready = self.spares.pool.lock().unwrap().len();
         s.segments = self.shared.segs.read().unwrap().len();
+        s.room = self.manifest.room();
         s.log_bytes = self
             .manifest
             .segs
@@ -5554,8 +5566,8 @@ mod props_manifest {
                     ..Default::default()
                 };
                 assert_eq!(
-                    (m.fits(), m.encode().is_ok()),
-                    (n <= most, n <= most),
+                    (m.fits(), m.encode().is_ok(), m.room()),
+                    (n <= most, n <= most, most.saturating_sub(n) as u64),
                     "{n}"
                 );
             }

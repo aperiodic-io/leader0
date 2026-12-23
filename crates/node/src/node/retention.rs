@@ -308,6 +308,7 @@ impl<A: Addon> LocalNode<A> {
     pub fn look(&self, memory: Option<u64>) {
         let _one = self.looking.lock();
         self.gate.look(self.free_bytes(), memory);
+        self.gate.warn_full(self.cfg.id);
     }
 
     /// The free bytes of the data directory's volume (None: not known).

@@ -115,7 +115,7 @@ Feature: A single node keeps the promises a cluster keeps
   # small writer's append waits behind a neighbour's frames there (and a client's hedges to the
   # other nodes hid it: spec/README.md, Not verified).
   # (a retention bound: on a tmpfs the writers fill the ~1,336 segments a log's manifest holds,
-  # 1.3 GiB of 1 MiB segments, within the 4 s, and the log is full at the next roll. 160
+  # 1.3 GiB of 1 MiB segments, within the 4 s, and the node then refuses new writes. 160
   # writers of 100 KiB, each on a connection of its own: 16 MiB queued, more than a group
   # holds. Counted, not timed: while the small writer waits, how many of the neighbour's
   # appends are acknowledged, fewer than the neighbour's writers if it is not behind their

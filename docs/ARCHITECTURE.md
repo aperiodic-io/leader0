@@ -102,12 +102,14 @@ the WriteGate model, `crates/models/src/gate.rs`) refuses new writes before then
   as the node looks at it every 100 ms, less what was written since and what the writes
   admitted and not yet written will take (`count_pending`), or while the
   memory available is under `memory_reserve_bytes` (the cgroup's limit less what the node
-  holds resident; default a tenth of the limit, none without one). The refusal comes before any
+  holds resident; default a tenth of the limit, none without one), or while the log's manifest
+  has room for fewer than 36 more segments and those the pending writes may begin (it holds
+  1,336: docs/MEMORY.md, "A full manifest"). The refusal comes before any
   side effect and is the answer a client retries (`Unknown`, no copy: the SDK fails over and
   retries until its deadline); the origin of a refused replicate answers its client `Unknown`
   as for any copy short, so an ack still means `copies` durable copies (`short_is_unknown`);
 - repair and a hand-off's copies (of what is acknowledged already) pass the gate, and wait
-  only if their copy would leave less than half the reserve, counted as an admission is
+  only if their copy would leave less than half the disk's or the log's reserve, counted as an admission is
   (`repair_floor`): what is under it is for retention, which
   needs room to copy forward and write its checkpoint;
 - retention and deletes are never refused, and free what reopens the gate.
@@ -117,7 +119,7 @@ no more than the margin between the reserve and the floor (`MC_gate`), and that 
 needed (a config without it fails). Write caching (`flush_delay_ms`) changes nothing here: a
 batch's room is taken when it is written, not when it is synced. `/metrics` says whether the
 gate is closed and what it refused, by resource (`leader0_write_gate_closed`,
-`leader0_write_gate_refused_total`). `0` turns either half off. A volume that says no size (a
+`leader0_write_gate_refused_total`). `0` turns the disk's or the memory's half off; the log's is always on. A volume that says no size (a
 filesystem with no statfs, as some FUSE ones: 0 blocks) is not known, and neither is memory
 with no figure for it: that half of the gate stays open, never closed on what it cannot
 measure, `leader0_write_gate_unknown` says so, and for the disk the node warns at its start (found by the

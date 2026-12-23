@@ -7294,6 +7294,74 @@ mod model_acked {
         assert_eq!(kept("c"), 0, "kept again past an acknowledged one");
     }
 
+    /// Why: a log with no room for another segment refuses the append that needs one, and a
+    /// local write that fails once the batch is on its way to a peer fences the node
+    /// (`local_failed`): it exited, and exited again at every start whose clients appended
+    /// before its first retention pass. The write gate refuses new writes, a client's and a
+    /// peer's, while the log still has room for what is under way and for what retention
+    /// writes: neither node is fenced, both hold what they acknowledged, and a pass that has to
+    /// copy forward what a stream retains reopens the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = configured_pair(dir.path(), None, |c| {
+            (c.segment_size, c.retention_interval_ms) = (8 << 10, 3_600_000);
+            c.retention_bytes = Some(4 << 20);
+            let kept = StreamConfig {
+                retention_bytes: Some(1 << 20),
+                ..Default::default()
+            };
+            c.streams.insert("kept".into(), kept);
+        })
+        .await;
+        let b = |stream: &str, q: u64| {
+            let log = LogId {
+                stream: stream.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            Batch::encode(&log, q, &[(q, &[7; 3000][..])]).unwrap()
+        };
+        let send = |stream: &'static str, q| {
+            let f = Frame::new(Kind::Append, 1, encode_append(2, &b(stream, q)));
+            let node = nodes[0].clone();
+            async move { parse_frame_ack(&node.handle(f, Ident::Client).await.unwrap()).unwrap() }
+        };
+        for q in 0..5 {
+            assert_eq!(send("kept", q).await.status, AckStatus::Ok);
+        }
+        let mut acked = 0;
+        let refused = loop {
+            let ack = send("s", acked).await;
+            if !ack.is_success() {
+                break ack;
+            }
+            acked += 1;
+            assert!(acked < 1_400, "the log never fills");
+        };
+        assert_eq!((refused.status, refused.copies), (AckStatus::Unknown, 0));
+        let held = |n: &Node, stream: &str, q: u64| {
+            let b = Batch::parse(b(stream, q)).unwrap();
+            n.local.store.has(&b.id, b.ident())
+        };
+        for n in &nodes {
+            assert!(!n.local.is_fatal(), "fenced");
+            assert!(held(n, "s", acked - 1) && !held(n, "s", acked));
+        }
+        // its peer full, this node not: the peer refuses the copy, and no ack says two
+        nodes[0].local.apply_retention().await.unwrap();
+        let ack = send("s", acked).await;
+        assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 1));
+        assert!(!nodes[1].local.is_fatal() && !held(&nodes[1], "s", acked));
+        nodes[1].local.apply_retention().await.unwrap();
+        let ack = send("s", acked).await;
+        assert!(ack.is_success() && ack.copies == 2, "{ack:?}");
+        for n in &nodes {
+            assert!(!n.local.is_fatal());
+            assert!((0..5).all(|q| held(n, "kept", q)), "copied forward");
+        }
+    }
+
     /// Why: the write gate (crates/models/src/gate.rs). A fresh replicate is a new write here:
     /// under the reserve it is refused before any side effect, as a client's append (`Unknown`,
     /// no copy: the origin answers its client `Unknown` and the client retries; the

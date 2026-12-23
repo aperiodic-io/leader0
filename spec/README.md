@@ -23,7 +23,7 @@ export, the SDK's agent features, the gateway and its products) are in
 |---|---|---|---|
 | Crash recovery of one segment, group commit, write caching | `leader0-models` | Exhaustive interleavings of writes, writeback in any order, power loss and media damage; small state spaces, no infrastructure | `SegmentLog` (`crates/models/src/storage.rs`) |
 | Segment roll, directory fsyncs, the two-slot manifest | `leader0-models` | A power loss between any two steps of a multi-file protocol | `SegmentRoll` (`crates/models/src/storage.rs`) |
-| The write gate: new writes refused before the disk is full, repair, retention and deletes not | `leader0-models` (`WriteGate`), proptest | Appends, replicates, repair and retention interleave with a disk another writer fills; the gate's admission against a reference | `crates/models/src/gate.rs`, `gate::props`, `node::props_gate`, `node::tests::model_acked::under_the_write_gate_*` |
+| The write gate: new writes refused before the disk, or the log's manifest, is full, repair, retention and deletes not | `leader0-models` (`WriteGate`), proptest | Appends, replicates, repair and retention interleave with a disk another writer fills; the gate's admission against a reference | `crates/models/src/gate.rs`, `gate::props`, `node::props_gate`, `node::tests::model_acked::under_the_write_gate_*`, `::a_node_whose_log_fills_*` |
 | Decoders of records, manifest slots and index files | Kani | Bounded proofs over every byte pattern, at the code itself | `#[cfg(kani)] mod proofs` in `crates/storage/src/{record,log}.rs` |
 | A manifest is whole (TigerStyle R1, paired): segment ids strictly increasing, generations never decreasing (the open adopts a missed segment of the generation before the next one), both below the next ones, every segment but the last sealed, each sealed one ending where the next begins | proptest, unit | Refused on open as `Corrupt` (`open_manifest`: bytes from disk, damage its checksum missed, never an assertion), asserted before every write (`write_manifest`: what the log made itself); each of seven damages of a real log's manifest refused, a damaged one never written, and every write of every storage test checked | `log::props_manifest::{a_manifest_that_is_not_whole_is_refused_on_open, the_log_never_writes_a_manifest_that_is_not_whole, a_log_that_adopts_a_segment_of_the_generation_before_opens_again}` |
 | The Enterprise entitlement: what a node allows with a valid, expired, missing or unreadable file; its file's decoder | `leader0-models-private` (`Entitlement`), proptest, Kani | A file changes under a running node at any time; the decoder reads bytes an operator mounts | `private:crates/models-private/src/entitlement.rs`, `entitlement::props`, `node_tests::props_entitlement` (`private:tenant-suite`), `#[cfg(kani)] mod proofs` in `private:tenant-suite/src/entitlement.rs` |
@@ -812,9 +812,12 @@ segment before a manifest lists it. A full log whose active segment is of an old
 the open rolls past, opens too
 (`a_full_log_whose_active_segment_is_of_format_2_opens_and_rolls_once_there_is_room`).
 
-**Not modelled.** The manifest's torn slot (`SegmentRoll`), and what a node's retention pass does
-in a full log: a copy forward of what a stream retains needs room as an append does, and the pass
-that needs one drops nothing (docs/MEMORY.md, "A full manifest").
+**Above it.** A node does not run its log that full: the write gate refuses new writes once the
+manifest has room for fewer than 36 more segments (`WriteGate`, below).
+
+**Not modelled.** The manifest's torn slot (`SegmentRoll`), and write caching: a log filled without
+it and opened with it has no room to say so and is written without. The code's side of that is
+tested (the model test's restarts with caching; `wal::props_uncached` for the node's warning).
 
 ### Kani proofs in `crates/storage`
 
@@ -2234,7 +2237,17 @@ the replicate, hand-off and repair paths. `writegate.feature` fills a node's dis
 `lostwrites.c` shim with a size) until the gate refuses, and sees retention reopen it and
 nothing acknowledged lost across a power cut.
 
-**Not verified.** That the default reserve (two segments) covers what a pass writes on a given
+**The log's room.** The same rule guards the segments the log's manifest has room for (36 held back,
+18 from repair): the model with a unit a segment, which no other writer takes (`MC_gate_no_fills`).
+What the writes pending may begin is counted from their bytes (`Gate::log_short`), which
+`gate::props` checks against the same formula, not against a log.
+`model_acked::a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced` fills two nodes' logs
+through the client's path and failed first, the origin fenced by `local_failed`; in it a pass that
+copies a stream's batches forward reopens the gate. `storage.feature` does it with processes, on one
+node and on two.
+
+**Not verified.** That the 36 segments cover what a retention pass copies forward before it drops
+any: one that needs more drops nothing (docs/MEMORY.md, "A full manifest"). That the default reserve (two segments) covers what a pass writes on a given
 disk: a retention pass's copies forward are bounded by `copy_ratio`, not by the reserve, and a
 node configured to copy more than the reserve between passes can still fill its disk. Another
 writer on the volume past the margin is the stated tolerance.

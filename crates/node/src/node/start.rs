@@ -507,7 +507,12 @@ impl<A: Addon> LocalNode<A> {
         drop(reporting);
         tracing::info!(node = cfg.id, batches = n, "recovered log");
         let cfg_id = cfg.id;
-        let gate = crate::gate::Gate::new(cfg.disk_reserve(), cfg.memory_reserve());
+        let gate = crate::gate::Gate::new(
+            cfg.disk_reserve(),
+            cfg.memory_reserve(),
+            cfg.segment_size,
+            wal.stats.clone(),
+        );
         gate.look(
             volume(&cfg.data_dir).map(|v| v.0),
             crate::gate::available_memory(),

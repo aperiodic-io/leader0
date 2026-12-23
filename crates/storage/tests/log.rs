@@ -4799,6 +4799,26 @@ mod props_full_manifest {
         check_all(&log, 10, end, SIZE);
     }
 
+    /// Why: a full log takes what its active segment has room for, to its last byte: a roll
+    /// asked for a group that ends there would refuse one that fits.
+    #[test]
+    fn a_full_log_takes_a_record_that_ends_its_active_segment_exactly() {
+        let d = full();
+        let mut log = Log::open(cfg(d.path(), 8 * KB)).unwrap();
+        let len = |i: u64, n: usize| record::encoded_len(meta(i).key.len(), n);
+        let room = 4 * KB as usize - len(0, SIZE);
+        let n = (0..room).rfind(|&n| len(FULL, n) == room).unwrap();
+        let group = |i: u64, n| (meta(i), payload(i, n));
+        let (m, p) = group(FULL, n);
+        assert_eq!(log.append(&[(m, &p[..])]).unwrap(), FULL);
+        let (m, p) = group(FULL + 1, 0);
+        let r = log.append(&[(m, &p[..])]);
+        assert!(matches!(r, Err(Error::Full(_))), "{r:?}");
+        drop(log);
+        let log = Log::open(cfg(d.path(), 8 * KB)).unwrap();
+        assert_eq!(log.next_lsn(), FULL + 1);
+    }
+
     fn copy(from: &Path) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         for e in std::fs::read_dir(from).unwrap().flatten() {
