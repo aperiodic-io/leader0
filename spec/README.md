@@ -3548,7 +3548,10 @@ purge in the history test. The hand-off reaches the voter it names (`Msg::Transf
 `handle_transfer_leader`; a node that is rejoining refuses it, as it stands for no election,
 and a hand-off is taken only from the leader it names, as the connection authenticated it:
 `a_hand_off_is_refused_by_a_rejoining_node_and_taken_only_from_its_leader`, which fails with
-either check taken out),
+either check taken out; so are a vote asked for, a leader's entries and its snapshot:
+`a_vote_and_a_leader_s_messages_are_taken_only_from_the_node_they_name`; not checked: that a
+holder of the peers' token is the node it says it is as it connects, nor that the leader a vote's
+`leadership_transfer_from` names did hand its leadership on, which only that leader knows),
 which leads within a heartbeat, not after an election timer
 (`a_leader_that_cannot_clear_a_node_hands_its_leadership_to_the_voter_it_names`, which failed
 while the network had no `transfer_leader`; `a_caught_up_follower_wiped_rejoins` pins the
