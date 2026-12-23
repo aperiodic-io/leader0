@@ -49,6 +49,53 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     When a writer appends 200 batches of 2000 bytes with 1 copy
     Then every acknowledged batch is readable from node 0
 
+  # The log's manifest has room for 1,336 segments, and new writes are refused past 1,300: the
+  # node goes on serving what it holds, and starts as often as it is asked to.
+  @node
+  Scenario: A node whose log is full of segments refuses appends, starts again with every batch, and takes appends once retention drops some
+    Given a 1-node cluster with 1 MiB segments
+    When the operator sets "segment_size" to 8192 in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 1 batches of 3000 bytes to stream "full" with 1 copy
+    And the writer appends up to 3000 more batches, while they are acknowledged
+    Then node 0 reports at least 1300 segments
+    And node 0's log says "the log is full"
+    And node 0 holds exactly the writer's acknowledged batches
+    When node 0 is killed and restarted
+    Then node 0 holds exactly the writer's acknowledged batches
+    When the operator sets "retention_bytes" to 4194304 in node 0's config
+    And node 0 is killed and restarted
+    And retention has run on node 0
+    And a writer appends 50 batches of 3000 bytes to stream "after" with 1 copy
+    Then node 0 keeps at most 1000 segments
+    And a cursor reads every batch of stream "after" from every node
+
+  # A write that fails at a node once the batch is on its way to a peer fences the node, which
+  # exits: a cluster's nodes refuse new writes before their logs are that full.
+  @cluster
+  Scenario: The nodes of a cluster whose logs fill refuse appends and stay up, and take them once retention drops some
+    Given a 2-node cluster with 1 MiB segments
+    When the operator sets "segment_size" to 8192 in node 0's config
+    And the operator sets "segment_size" to 8192 in node 1's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And a writer appends 1 batches of 3000 bytes to stream "full" with 2 copies
+    And the writer appends up to 3000 more batches, while they are acknowledged
+    Then node 0 reports at least 1300 segments
+    And node 1 reports at least 1300 segments
+    And node 0 holds exactly the writer's acknowledged batches
+    And node 1 holds exactly the writer's acknowledged batches
+    When the operator sets "retention_bytes" to 4194304 in node 0's config
+    And the operator sets "retention_bytes" to 4194304 in node 1's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And retention has run on node 0
+    And retention has run on node 1
+    And a writer appends 50 batches of 3000 bytes to stream "after" with 2 copies
+    Then node 0 keeps at most 1000 segments
+    And node 1 keeps at most 1000 segments
+    And a cursor reads every batch of stream "after" from every node
+
   @community
   Scenario: A node whose oldest segment no longer reads refuses to start, and drops none of its log
     Given a 1-node cluster with 1 MiB segments

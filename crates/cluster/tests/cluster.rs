@@ -4834,7 +4834,13 @@ mod props_move {
         };
         let mc = client(&c).await;
         let version = async || match mc
-            .control(0, &Control::Placement { have: None })
+            .control(
+                0,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
             .await
             .unwrap()
         {
@@ -4889,7 +4895,13 @@ mod props_move {
         settle(&nodes).await;
         for asked in 0..5 {
             let q = mc
-                .control(asked, &Control::Placement { have: None })
+                .control(
+                    asked,
+                    &Control::Placement {
+                        have: None,
+                        last: None,
+                    },
+                )
                 .await
                 .unwrap();
             let want = list(&c, &all);
@@ -4952,6 +4964,7 @@ mod props_move {
             .unwrap_err();
         assert!(e.to_string().contains("placement scheme 2"), "{e}");
         let place = Control::Place {
+            before: None,
             version: 3,
             nodes: list(&c, &all),
             rules: unknown,
@@ -5266,6 +5279,92 @@ mod props_move {
         panic!("the cluster does not settle");
     }
 
+    /// Node 0 is down while each of `out` was the list of nodes: what it says of `stream`, on it by
+    /// the first list and by the one it comes back to, when a batch was acknowledged meanwhile.
+    async fn back_after(out: &[&[u32]]) {
+        let mut c = cluster(3, &DOMAINS);
+        for cfg in &mut c.cfgs {
+            cfg.repair_interval_ms = 0;
+        }
+        let mut nodes = start_all(&c).await;
+        let mc = MeshClient::new(c.addrs.clone(), "secret-token".into()).unwrap();
+        let all = [0, 1, 2];
+        // (as `leader0-node place` gives them: to each node up, with the newest any goes by)
+        let place = |version: u64, ids: &[u32], before: Option<&[u32]>| Control::Place {
+            version,
+            nodes: list(&c, ids),
+            rules: rules(2, &[]),
+            before: before.map(|ids| {
+                Box::new(leader0_cluster::proto::ListBefore {
+                    version: version - 1,
+                    nodes: list(&c, ids),
+                    rules: rules(2, &[]),
+                })
+            }),
+        };
+        let give = async |to: &[usize], list: Control| {
+            for &i in to {
+                let took = mc.control(i, &list).await.unwrap();
+                assert!(
+                    matches!(took, ControlResp::Placed { adopted: true }),
+                    "{took:?}"
+                );
+            }
+        };
+        give(&all, place(1, &[0, 1, 2], None)).await;
+        settle(&nodes).await;
+        let pairs = list(&c, &[0, 1, 2]);
+        let pairs: Vec<_> = pairs.iter().map(|m| (m.id, m.domain.as_str())).collect();
+        let on = |s: &String| nodes_of(s, &pairs, 2).contains(&0);
+        let stream = (0..100).map(|i| format!("session-{i}")).find(on).unwrap();
+        nodes[0].shutdown().await;
+        let mut before: &[u32] = &[0, 1, 2];
+        for (v, ids) in (2..).zip(out) {
+            give(&[1, 2], place(v, ids, Some(before))).await;
+            settle(&nodes[1..]).await;
+            before = ids;
+        }
+        let ack = mc.append(1, &batch(&stream, 0), 2).await.unwrap();
+        assert_eq!(ack.ack.status, AckStatus::Ok);
+        settle(&nodes[1..]).await;
+        nodes[0] = start(&c, 0).await;
+        give(&all, place(2 + out.len() as u64, &[0, 1, 2], Some(before))).await;
+        let read = Control::ReadCursor {
+            stream: stream.clone(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        // (a reader takes one node's word for the end of a stream of two copies)
+        let said = mc
+            .call(0, Kind::Control, serde_json::to_vec(&read).unwrap().into())
+            .await;
+        let why = said
+            .map(|f| f.body.len())
+            .expect_err("the end, without the batch");
+        assert!(format!("{why:#}").contains("says nothing more"), "{why:#}");
+        settle(&nodes).await;
+        let f = mc
+            .call(0, Kind::Control, serde_json::to_vec(&read).unwrap().into())
+            .await
+            .unwrap();
+        assert!(!f.body.is_empty(), "the batch, once it has settled");
+    }
+
+    /// Why (SkippedLists `learns`, `MC_skips_one_unlearned`, `MC_skips_two_unlearned`:
+    /// crates/models/src/skips.rs): a node that went from a list with it to a list with it held
+    /// itself for one of the stream's nodes all along, and told a reader its old log was the
+    /// whole of it. The one list before says as much as the others it skipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_taken_out_while_down_and_put_back_says_no_end() {
+        back_after(&[&[1, 2]]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_taken_out_by_two_lists_while_down_and_put_back_says_no_end() {
+        back_after(&[&[1, 2], &[2, 1]]).await;
+    }
+
     /// Why: a cluster gains room only if the nodes added to it take streams from the others,
     /// and those then give them up. Nothing acknowledged may be lost or become unreadable on
     /// the way, through any node, while clients go on writing.
@@ -5299,6 +5398,7 @@ mod props_move {
         );
         // the operator gives every node the list; a node takes it once
         let place = Control::Place {
+            before: None,
             version: 1,
             nodes: list(&c, &all),
             rules: rules(3, &[]),
@@ -5312,7 +5412,13 @@ mod props_move {
             let again = mc.control(i, &place).await.unwrap();
             assert!(matches!(again, ControlResp::Placed { adopted: false }));
             let q = mc
-                .control(i, &Control::Placement { have: None })
+                .control(
+                    i,
+                    &Control::Placement {
+                        have: None,
+                        last: None,
+                    },
+                )
                 .await
                 .unwrap();
             let want = list(&c, &all);
@@ -6820,6 +6926,7 @@ mod props_move {
         }
         let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
         let place = Control::Place {
+            before: None,
             version: 1,
             nodes: list(&c, &rest),
             rules: rules(3, &[]),
@@ -8203,11 +8310,131 @@ mod props_list {
             after: after.into(),
             limit,
             local: false,
+            have: None,
         };
         match mc.control(node, &q).await? {
-            ControlResp::Streams { names, more } => Ok((names, more)),
+            ControlResp::Streams { names, more, .. } => Ok((names, more)),
             r => anyhow::bail!("{r:?}"),
         }
+    }
+
+    /// Five nodes settled under list 1, two copies a stream, `acme/1` acknowledged on both its
+    /// nodes, which are returned.
+    async fn placed_on_two() -> (Cluster, Vec<Arc<Node>>, Arc<MeshClient>, Vec<u32>) {
+        let mut c = cluster(5, &DOMAINS);
+        c.cfgs.iter_mut().for_each(|cfg| cfg.target_copies = 2);
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        gives(&c, &nodes, 1, &[0, 1, 2, 3, 4]).await;
+        for _ in 0..3 {
+            for n in &nodes {
+                n.repair_step().await;
+            }
+        }
+        let mc = client(&c).await;
+        let its = mc.nodes_of("acme/1", 0).await.unwrap();
+        let its: Vec<u32> = its.into_iter().map(|n| n.1).collect();
+        mc.append(its[0] as usize, &batch("acme/1", 0), 2)
+            .await
+            .unwrap();
+        (c, nodes, mc, its)
+    }
+
+    /// Every node goes by the list of `ids`, and has handed nothing off yet.
+    async fn gives(c: &Cluster, nodes: &[Arc<Node>], version: u64, ids: &[u32]) {
+        let member = |&id: &u32| Member {
+            id,
+            domain: DOMAINS[id as usize].into(),
+            addr: c.addrs[id as usize].to_string(),
+        };
+        for n in nodes {
+            let list = ids.iter().map(member).collect();
+            assert!(n.adopt(version, list).await.unwrap());
+        }
+    }
+
+    /// Why: a list of streams must be whole while the list of nodes changes, and the nodes that
+    /// left it may be the only ones that hold a stream until they handed it off. They are asked
+    /// as the others are, by a node that stays and by one that left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_on_nodes_that_left_the_list_is_listed_until_they_hand_it_off_and_after() {
+        let (c, nodes, mc, its) = placed_on_two().await;
+        let stay: Vec<u32> = (0..5).filter(|i| !its.contains(i)).collect();
+        gives(&c, &nodes, 2, &stay).await;
+        let want = (names_of(&["acme/1"]), false);
+        for i in 0..5 {
+            assert_eq!(page(&mc, i, "acme/", "", 10).await.unwrap(), want, "{i}");
+        }
+        for _ in 0..3 {
+            for n in &nodes {
+                n.repair_step().await;
+            }
+        }
+        for &i in &its {
+            let held = nodes[i as usize].local.streams("acme/", "", 10, true).await;
+            assert_eq!(held.unwrap().0, names_of(&[]), "handed off");
+        }
+        for i in 0..5 {
+            assert_eq!(page(&mc, i, "acme/", "", 10).await.unwrap(), want, "{i}");
+        }
+    }
+
+    /// Why: a node forgets the lists before once it settled, and others may not have by then: the
+    /// node asked must learn of them from those. With one of the stream's nodes silent the other,
+    /// which left the list, still names it; with both silent the list is an error, whatever
+    /// the number of nodes of the newest list that answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_settled_first_asks_the_nodes_the_others_still_wait_for() {
+        let (c, nodes, mc, its) = placed_on_two().await;
+        let stay: Vec<u32> = (0..5).filter(|&i| i != its[1]).collect();
+        gives(&c, &nodes, 2, &stay).await;
+        let now: Vec<u32> = (mc.nodes_of("acme/1", stay[0] as usize).await.unwrap())
+            .into_iter()
+            .map(|n| n.1)
+            .collect();
+        let asked = *stay.iter().find(|i| !now.contains(i)).unwrap() as usize;
+        for _ in 0..3 {
+            nodes[asked].repair_step().await;
+        }
+        let q = Control::Placement {
+            have: None,
+            last: None,
+        };
+        let settled = mc.control(asked, &q).await.unwrap();
+        assert!(matches!(
+            settled,
+            ControlResp::Placement { settled: true, .. }
+        ));
+        nodes[its[0] as usize].shutdown().await;
+        let got = page(&mc, asked, "acme/", "", 10).await;
+        assert_eq!(got.unwrap(), (names_of(&["acme/1"]), false));
+        nodes[its[1] as usize].shutdown().await;
+        let e = page(&mc, asked, "acme/", "", 10).await.unwrap_err();
+        assert!(e.to_string().contains("2 did not answer"), "{e}");
+    }
+
+    /// Why: which lists a node goes by, with every node's address, is for its peers. A client that
+    /// asks as one does gets the names alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_is_not_told_the_lists_of_nodes() {
+        let (_c, _nodes, mc, its) = placed_on_two().await;
+        let q = Control::Streams {
+            prefix: "acme/".into(),
+            after: String::new(),
+            limit: 10,
+            local: true,
+            have: Some(leader0_wire::proto::Heard {
+                key: (0, 0),
+                changing: true,
+            }),
+        };
+        let r = mc.control(its[0] as usize, &q).await.unwrap();
+        let ControlResp::Streams { names, of, .. } = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!((names, of), (names_of(&["acme/1"]), None));
     }
 
     /// Why: a tenant asks one node for its sessions, and each session is on three of five.
@@ -8578,9 +8805,10 @@ mod props_list {
                 after: "".into(),
                 limit: 2,
                 local: true,
+                have: None,
             };
             match mc.control(node, &q).await.unwrap() {
-                ControlResp::Streams { names, more } => {
+                ControlResp::Streams { names, more, .. } => {
                     assert_eq!((names, more), (names_of(&["long/1", "tall/1"]), true))
                 }
                 r => panic!("{r:?}"),
@@ -9281,6 +9509,7 @@ mod model_voter_replaced {
                 copies: Default::default(),
                 owned: Default::default(),
             },
+            before: None,
         };
         for i in 0..4 {
             mc.control(i, &list).await.unwrap();

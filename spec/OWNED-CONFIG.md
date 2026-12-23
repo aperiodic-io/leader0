@@ -304,7 +304,14 @@ The record and which streams it covers, against a reference:
 **Not covered.** A node that joins, or is wiped, after the others settled knows of no node they
 settled without: a claim whose every node is such a one misses the batch. Closing it needs the
 record in a peer's answer (`ControlResp::Placement`, a wire change). And a node wiped and back
-under its id is taken as having held nothing, as it is anywhere here.
+under its id is taken as having held nothing, as it is anywhere here: nor does it count the list
+before the one it is given (below), whose nodes may be gone for good
+(`a_node_emptied_after_a_move_waits_for_no_node_of_the_list_before`). Nor does one that began empty
+and has not heard a peer's list yet, whatever peers sent it since. So one that peers reach, and that
+reaches none of them, while one list takes it out and the next puts it back, can settle without the
+nodes of the first. And one that a node of the release before gave its list, without the one before,
+counts that one once it holds data and a peer says it: if its nodes are gone for good, it settles
+without them, and refuses the claims they may have held a plain batch of, as for any node lost.
 
 Two more, by reading the code; neither has a test, and both were there before:
 
@@ -367,19 +374,49 @@ how far its own is held, though a newer claim fenced it, and keeps the fence
 (`owned::decide::accept`). No owner sends it and none counts its answer, so an owner fenced out
 stays so.
 
-**Known gaps**, by reading the code; none has a test, and all were there before:
+Two gaps this section named are closed:
 
-- **A list a node skipped.** A node that was down while a list came and went goes from the one before
-  to the one after, and asks the nodes of neither the skipped list nor any it does not know. If the
-  nodes of the first had handed the stream to those of the skipped one and let it go, they answer
-  with no log, and count: it can settle on an old log before the skipped list's nodes hand off, and a
-  claim then numbers over acknowledged events. `leader0-node place` gives no list while two nodes have
-  not settled, `--force` aside.
-- **An owner that died in its takeover** leaves its log, with none of its events yet, on the nodes it
-  reached first. Such a node ranks newest, and refuses the older owner's copy: with it go the word of
-  how far retention took that log, and its checkpoint. If it alone stays, the next owner may number
-  over acknowledged events above what retention took everywhere, or be handed no checkpoint. In
-  `OwnedSettle` a failed claim leaves its fence and no log, so it does not show this.
+- **A list a node skipped** (`OwnedConfig`'s `skip_learns`). A node that was down while a list came
+  and went goes from the one before to the one after. It asked the nodes of the lists it knew, and
+  not those of the one between. If the first list's nodes had handed the stream on and let it go,
+  they answered with no log, and counted: where that node is then a majority by itself (the
+  stream's nodes `AB`, `C`, `A`), it settled on its old log and the next owner numbered over
+  acknowledged events (`MC_owned_config_skip_unlearned`, `_three`). Now a list carries the one
+  before it: `leader0-node place` sends the newest it read (`Control::Place`'s `before`), a node keeps it
+  with its list and says it to its peers (`ControlResp::Placement`'s `before`), and a node that
+  skipped it counts it among the lists it went by since it settled (`Node::adopt_after`), or once a
+  peer says it, before it settles (`Node::learn_before`; a peer on the same list sends it with
+  "the same": ListPull rule `before`). One list is enough for a
+  node that skipped several: `place` gives none while two nodes have not settled, and the others
+  settle under a list only once each of its nodes goes by it, so every list the node skipped left it
+  out, and what the older ones moved is on the last one's nodes (`SkippedLists`,
+  crates/models/src/skips.rs). With `--force` (`MC_skips_back_ungated`), or from nodes of the release
+  before alone, a skipped list may still go unheard: a node still on that list, asked by one given
+  the next without it, sends it, but as its own, and is waited for, not taken to say what was before.
+  If it stops for good then, the list is lost with it.
+  Where copies are not lowered the skipper meets a node that knows better, and two rules the code
+  had keep it: a node settles only by the very list its peers go by (`settle_hears`,
+  `MC_owned_config_skip_settled_unheard`), and strikes off a node it forgot only once that one
+  settled by its list (`meet_settled`, `MC_owned_config_skip_met_unsettled`).
+- **An owner that died in its takeover** (`OwnedSettle`'s `older_marks`) left its log, with none of
+  its events yet, on the nodes it reached first. Such a node ranks newest, and refused the older
+  owner's copy whole: with it went the word of how far retention took that log, and its checkpoint
+  (`MC_owned_settle_dies_older_refused`, `_ckpt`). Now it takes those marks, where its own log goes
+  on from the older one, and keeps its own log and fence (`owned::decide::older_marks`).
+
+Tests, each failed first: `model_owner_shrunk::a_node_waits_for_the_nodes_of_a_list_it_skipped`,
+`a_node_learns_from_a_peer_of_a_list_it_skipped` ("settled without the nodes of the list it
+skipped") and `a_node_an_owner_died_at_takes_the_checkpoint_of_the_owner_before`
+(crates/cluster/tests/owned.rs), `a_node_an_owner_died_at_takes_the_marks_of_the_log_before`
+(crates/node/src/node/props_edition.rs), and "A node that was down while a list came and went takes
+the log of the node that list named" (crates/cluster/tests/acceptance/features/owned.feature).
+
+**Known gaps**; none has a test of the code, and all were there before:
+
+- **Every holder silent** (`MC_owned_config_holders_silent`, the one here with a model). If every
+  node that held the stream under an earlier list is down, and left out, as a node settles without
+  it, nothing the node hears says that they had promised a claim: it may acknowledge a plain batch
+  while that claim completes (docs/runbooks/replace-a-node.md, 5).
 - **A joiner that a hand-off gave a log** counts its config's list again, and waits for a lost node
   only that names (docs/runbooks/replace-a-node.md, 6).
 - **A joiner that hears no old node but one with no owner's log** ignores the lists that one names.

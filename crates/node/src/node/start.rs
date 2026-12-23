@@ -295,7 +295,10 @@ impl<A: Addon> LocalNode<A> {
         {
             bail!("stream {k:?} export: that takes the node's export");
         }
-        if let Some(w) = cfg.retained_share_warning() {
+        for w in [cfg.retained_share_warning(), cfg.segments_warning()]
+            .into_iter()
+            .flatten()
+        {
             tracing::warn!("{w}");
         }
         #[cfg(feature = "export")]
@@ -514,7 +517,12 @@ impl<A: Addon> LocalNode<A> {
         drop(reporting);
         tracing::info!(node = cfg.id, batches = n, "recovered log");
         let cfg_id = cfg.id;
-        let gate = crate::gate::Gate::new(cfg.disk_reserve(), cfg.memory_reserve());
+        let gate = crate::gate::Gate::new(
+            cfg.disk_reserve(),
+            cfg.memory_reserve(),
+            cfg.segment_size.saturating_sub(leader0_storage::SEG_HEADER),
+            wal.stats.clone(),
+        );
         gate.look(
             volume(&cfg.data_dir).map(|v| v.0),
             crate::gate::available_memory(),
@@ -649,6 +657,7 @@ impl<A: Addon> LocalNode<A> {
             per_stream: Default::default(),
             requests: Default::default(),
             replicate_frames: AtomicU64::new(0),
+            admissions: Default::default(),
             append_frames: AtomicU64::new(0),
             connections: Default::default(),
             retention_seconds: Histogram::new(SECONDS),

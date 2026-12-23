@@ -383,6 +383,7 @@ mod props_gateway {
                         after: "".into(),
                         limit: 10,
                         local: false,
+                        have: None,
                     }),
                 )
                 .await,
@@ -391,8 +392,15 @@ mod props_gateway {
             forbidden(mc.call(0, Kind::Control, ctl(Control::Status)).await);
             forbidden(mc.call(0, Kind::Control, ctl(Control::Repair)).await);
             forbidden(
-                mc.call(0, Kind::Control, ctl(Control::Placement { have: None }))
-                    .await,
+                mc.call(
+                    0,
+                    Kind::Control,
+                    ctl(Control::Placement {
+                        have: None,
+                        last: None,
+                    }),
+                )
+                .await,
             );
             forbidden(
                 mc.call(
@@ -403,6 +411,7 @@ mod props_gateway {
                         after: "".into(),
                         limit: 10,
                         local: true,
+                        have: None,
                     }),
                 )
                 .await,
