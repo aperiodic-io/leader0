@@ -101,7 +101,8 @@ From the Actions tab: **cut-release**, *Run workflow*, on `main` (`.github/workf
 Or from a shell: `gh workflow run cut-release.yml --ref main -f bump=patch`.
 
 It refuses any ref but `main`, a `main` whose head has no green `ci`, `models` and `pr` runs, and a version that is
-tagged already. A bump runs `scripts/release.sh set-version`, which sets every version source
+tagged already. A newer push to `main` cancels the older run, so a release waits for a `main`
+head whose runs have finished: merge nothing until they have. A bump runs `scripts/release.sh set-version`, which sets every version source
 (`scripts/release.sh versions` lists them), the lockfiles' workspace crates, the README's version
 references, the Go README's install line and `CHANGELOG.md` (the entries in `changelog.d/` are
 gathered into its `Unreleased` section and their files removed, and that section becomes the
