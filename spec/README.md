@@ -1252,7 +1252,9 @@ the newest list is down: one at a time still.
 | `MC_replace_nocommit` | Commit off (a decision is published whatever was committed) | expects `VersionUp` to fail: two deciders each give a list of one version without another node, and a node goes from one to the other |
 | `MC_replace_dies_unsettled` | Waits off, 4 nodes, copies 2, a stop taken out, then a death before the others settled (`die_any`), under weak fairness | expects `Heals` to fail: the nodes left wait for the dead one to settle, the decider waits for them to settle, and nothing moves (the scenario "A node switched off is replaced" raced into it) |
 | `MC_replace_heals_unsettled` | the same with Waits on | `Heals`: 357,358 distinct states, 0.4 s |
-| `MC_replace_unsettled` | Waits on, 4 nodes, copies 2, acks at 2, a death at any time, a stop and a cut-off | `AckedKept`, `FloorKept`, `OneAtATime`, `NoReAdd`, `VersionUp`: 12,090,090 distinct states, 25 s. The node dropped while the others waited for it (its log not yet followed, a hand-off to it not done) takes no acknowledged batch with it: one of `Ack` of them still holds it |
+| `MC_replace_unsettled` | Waits on, 4 nodes, copies 2, acks at 2, a death at any time, a stop and a cut-off | `AckedKept`, `FloorKept`, `OneAtATime`, `NoReAdd`, `VersionUp`, `SettledHandedOff` (a node that settled holds nothing its list takes from it), `GivenSettled` (a list is given only once each node that stays has settled under the one before, or waits only for the node gone): 12,090,090 distinct states, 25 s. The node dropped while the others waited for it (its log not yet followed, a hand-off to it not done) takes no acknowledged batch with it: one of `Ack` of them still holds it |
+| `MC_replace_clears_after` | ClearsFirst off (a node clears its settled flag after it takes a list, not before: `Node::adopt_list`), the bounds of `MC_replace_unsettled` | expects `GivenSettled` to fail |
+| `MC_replace_unlooked` | Looks off (a node settles with streams in hand that its list takes from it), the bounds of `MC_replace_unsettled` | expects `SettledHandedOff` to fail |
 
 What the model settled before the code:
 - **Why a decision carries the version it was made from.** Look and Publish are two steps
@@ -1264,6 +1266,10 @@ What the model settled before the code:
   a batch acknowledged on two nodes after it is on two until repair copies it, and two deaths
   in that window lose it (`MC_replace_twice` found it with the first `Calm`). That is the
   window of acks at 2 of 3, not the controller's; the fault model waits for repair.
+- **A node settles once it looked at what it holds (rule `looks`).** The model's Settled reads what a node
+  holds as it settles; the code looks once a list, in the first hand-off pass after the node took it, and
+  `Node::record_handed_off` records no settle before that look
+  (`a_node_settles_only_once_it_looked_at_what_it_holds`).
 - **Settle is "settled, or waits only for the node gone" (rule `waits`).** A node settles once
   it followed every peer and handed off to each, so one killed before its peers settled
   holds them unsettled until it is replaced, and Settle held its replacement until they
