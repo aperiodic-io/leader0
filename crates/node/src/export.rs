@@ -5897,10 +5897,13 @@ mod model_export {
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
         );
+        // (half the minute the next pass is on by: the appends are neither past it at the first
+        // pass nor within it at the next, on a machine that takes seconds over them)
+        const KEPT: u64 = 30_000;
         let class = StreamConfig {
             retention_ms: Some(AGE),
             tier: true,
-            remote_retention_ms: Some(1000),
+            remote_retention_ms: Some(KEPT),
             export: true,
             ..Default::default()
         };
@@ -5929,7 +5932,7 @@ mod model_export {
         {
             let st = x.root().await;
             let t = st.table.as_ref().unwrap();
-            let edge = t.files.values().map(|f| f.max_accept_ms).max().unwrap() + 1000;
+            let edge = t.files.values().map(|f| f.max_accept_ms).max().unwrap() + KEPT;
             assert!(
                 x.follow(&node, t, edge).is_empty(),
                 "at its retention, kept"

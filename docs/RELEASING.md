@@ -103,10 +103,11 @@ Or from a shell: `gh workflow run cut-release.yml --ref main -f bump=patch`.
 It refuses any ref but `main`, a `main` whose head has no green `ci`, `models` and `pr` runs, and a version that is
 tagged already. A bump runs `scripts/release.sh set-version`, which sets every version source
 (`scripts/release.sh versions` lists them), the lockfiles' workspace crates, the README's version
-references, the Go README's install line and the `CHANGELOG.md` heading (its `Unreleased` section
-becomes the release's), and begins `docs/releases/X.Y.Z.md` if there are no notes. It commits
-`build(release): cut vX.Y.Z` to `main`. Write the notes and the changelog's `Unreleased` section
-before you run it. If `main` refuses the push of `GITHUB_TOKEN` (branch protection), it opens that
+references, the Go README's install line and `CHANGELOG.md` (the entries in `changelog.d/` are
+gathered into its `Unreleased` section and their files removed, and that section becomes the
+release's), and begins `docs/releases/X.Y.Z.md` if there are no notes. It commits
+`build(release): cut vX.Y.Z` to `main`. Write the notes before you run it. If `main`
+refuses the push of `GITHUB_TOKEN` (branch protection), it opens that
 commit as a pull request instead and stops: merge it once its checks are green, then run
 cut-release again with `bump` `none`. A bump pushed to `main` by `GITHUB_TOKEN` starts no `ci` run
 of its own; the gate is on the commit before it, and the bump changes versions only.

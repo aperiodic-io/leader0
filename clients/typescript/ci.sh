@@ -60,7 +60,7 @@ done_
 step pkg
 npm pack --dry-run 2>&1 | tee pack.txt | tail -3
 grep -q 'dist/index.js' pack.txt && grep -q 'dist/index.d.ts' pack.txt
-grep -q 'gateway/index.js' pack.txt && grep -q 'gateway/resumable-stream.d.ts' pack.txt && grep -q 'gateway/claude-agent-sdk.d.ts' pack.txt
+grep -q 'gateway/index.js' pack.txt && grep -q 'gateway/resumable-stream.d.ts' pack.txt && grep -q 'gateway/claude-agent-sdk.d.ts' pack.txt && grep -q 'gateway/langgraph.d.ts' pack.txt
 grep -q 'gateway/codec.wasm' pack.txt && grep -q 'gateway/codec.NOTICES' pack.txt
 node --input-type=module -e "
   const m = await import('$PWD/dist/index.js');
@@ -70,7 +70,8 @@ node --input-type=module -e "
   const gateway = await import('@aperiodic-io/leader0-client/gateway');
   const resumable = await import('@aperiodic-io/leader0-client/resumable-stream');
   const store = await import('@aperiodic-io/leader0-client/claude-agent-sdk');
-  if (!('Leader0SessionStore' in store) || !('Leader0' in gateway) || !('createResumableStreamContext' in resumable)) throw new Error('a gateway export is missing');
+  const saver = await import('@aperiodic-io/leader0-client/langgraph');
+  if (!('Leader0SessionStore' in store) || !('Leader0Saver' in saver) || !('Leader0' in gateway) || !('createResumableStreamContext' in resumable)) throw new Error('a gateway export is missing');
   console.log('dist exports ok');
 "
 rm -f pack.txt coverage.txt

@@ -304,7 +304,8 @@ jobs:
         run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node cargo test --locked -p leader0-cluster --test acceptance -- --tags "(@core or @cluster) and not @node and $SKIP"
       # (the agents' scenarios run the SDKs and other tools' clients against the gateway: the SDKs'
       # codec, node, and python3 with the OpenTelemetry SDK, what docs/QUERY-TRACES.md's examples
-      # import, the A2A SDK, the OpenAI and Claude Agent SDKs and LangGraph, all pinned and hashed whole)
+      # import, the A2A SDK, the OpenAI and Claude Agent SDKs, LangGraph, and docs/OTLP.md's
+      # LangSmith and OpenInference, all pinned and hashed whole)
       - if: matrix.suite == 'agents'
         run: clients/codec/build.sh
       - if: matrix.suite == 'agents'
@@ -315,6 +316,7 @@ jobs:
             polars==2.2.0 deltalake==1.7.0 pyarrow==27.0.0
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/a2a-requirements.txt
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/agents-requirements.txt
+          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/otlp-requirements.txt
           python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/langgraph-requirements.txt
       # (both, whatever the first says)
       - if: matrix.suite == 'agents'
