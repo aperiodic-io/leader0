@@ -1,5 +1,5 @@
 # Cuts a release from main, by hand (Actions, cut-release, Run workflow; docs/RELEASING.md):
-#   1. refuses any ref but main, and a main whose head has no green `ci` run;
+#   1. refuses any ref but main, and a main whose head has no green `ci`, `models` and `pr` runs;
 #   2. bumps the version (`bump`: patch, minor or major; `version`: an exact X.Y.Z instead; `none`:
 #      the version main is at), with scripts/release.sh set-version, and commits
 #      `build(release): cut vX.Y.Z` to main. Where main refuses GITHUB_TOKEN's push (branch
@@ -46,9 +46,12 @@ jobs:
         with: { fetch-depth: 0 }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)
-          [ "$green" -gt 0 ] || { echo "::error::main's head $GITHUB_SHA has no green ci run: wait for it, or fix main"; exit 1; }
-          echo "main's head $GITHUB_SHA has a green ci run"
+          # (what ci.yml ran as one before its models and its names check were workflows of their own)
+          for w in ci models pr; do
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$w.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)
+            [ "$green" -gt 0 ] || { echo "::error::main's head $GITHUB_SHA has no green $w run: wait for it, or fix main"; exit 1; }
+            echo "main's head $GITHUB_SHA has a green $w run"
+          done
       - id: v
         env: { BUMP: "${{ inputs.bump }}", VERSION: "${{ inputs.version }}" }
         run: |

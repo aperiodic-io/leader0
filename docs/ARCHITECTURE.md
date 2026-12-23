@@ -429,9 +429,9 @@ Not built: copies in segments of their own and a drop of the emptiest segment, w
 remove the rewriting and so the trade (an earlier change). Modelled first (`CopyBound` (`crates/models/src/store.rs`),
 `MC_copybound_emptiest`): at a stream retaining 7 of a cap of 8 it copies no more than the
 node takes in and cuts nothing, where the oldest-first drop copies more. It drops segments
-from the middle of the log, which the storage log, a writer log's floor and repair do not
-allow yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and says what each needs
-(spec/README.md).
+from the middle of the log, which the storage log allows (`Log::begin_drop_segments`) and the
+store and the node do not use yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and
+says what each needs (spec/README.md).
 
 1. Each stream's own retention runs first: it forgets the stream's oldest batches, oldest first
    by (append time, sequence, LSN), logically (`Store::trim_stream`).
@@ -458,12 +458,13 @@ and filtered under it (`Store::retained`, `Store::vacate`); the batches leave RA
 time (`Store::absorb`). Measured after it: the longest wait for the lock in a pass is 20 to
 40 ms (`private:results/copy-forward.md`).
 
-What an operator can size. A log's run in one segment is still filtered in one hold (no I/O),
-and a roll still writes the sealed segment's index on the WAL thread, with the log held: about
-0.3 s for 373k records (1.2 s before an earlier change), during which no append is acknowledged. Both grow
-with the records a segment holds, so a smaller `segment_size` bounds them (the copies of a
-pass do not: they are written in 4 MiB groups whatever the segment). `leader0_append_seconds`
-shows an append's wait, `leader0_retention_seconds` the pass, and
+What an operator can size. A log's run in one segment is still filtered in one hold (no I/O).
+A roll hands the sealed segment's index to a thread of its own (`leader0-seal`), and appends go
+on while it is written, at the preallocator's pace; until it is published the segment is read
+from RAM. A roll that comes before the last one's index is written waits for it. The filter's
+hold and the index's writing both grow with the records a segment holds, so a smaller `segment_size`
+bounds them (the copies of a pass do not: they are written in 4 MiB groups whatever the segment).
+`leader0_append_seconds` shows an append's wait, `leader0_retention_seconds` the pass, and
 `leader0_retention_copied_bytes_total` what it copied.
 
 Streams without a retention of their own keep what the node cap leaves, as before. A compacted
