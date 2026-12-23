@@ -31,12 +31,12 @@ pub const TYPED: [(&str, &str); 7] = [
 ];
 /// Other conventions' attributes that fill a field of `TYPED`'s where its GenAI one does not,
 /// each field's in the order they are taken (the precedence: GenAI's, then OpenInference's,
-/// LangSmith's, Traceloop's). Each stays among the other attributes too. As
+/// LangSmith's, Traceloop's, then Codex CLI 0.179.0's). Each stays among the other attributes too. As
 /// openinference-semantic-conventions 0.1.48, langsmith 0.18.2 (its OTel exporter and its
 /// threads' metadata keys) and opentelemetry-semantic-conventions-ai 0.5.1 (OpenLLMetry
 /// 0.64.2; its token counts are GenAI's earlier names) write them. LangSmith's
 /// `langsmith.trace.session_id` is its project, not a conversation, and is not here.
-pub const ALIASES: [(&str, &str); 13] = [
+pub const ALIASES: [(&str, &str); 14] = [
     ("session.id", "conversationId"),
     ("langsmith.metadata.session_id", "conversationId"),
     ("langsmith.metadata.thread_id", "conversationId"),
@@ -44,6 +44,7 @@ pub const ALIASES: [(&str, &str); 13] = [
         "traceloop.association.properties.session_id",
         "conversationId",
     ),
+    ("conversation.id", "conversationId"),
     ("openinference.span.kind", "operationName"),
     ("langsmith.span.kind", "operationName"),
     ("traceloop.span.kind", "operationName"),
@@ -4097,6 +4098,35 @@ mod props {
             let odd = with(kv(k, "user 7/chat"));
             assert_eq!(stream_of("acme/", &odd), Ok(trace.clone()));
             assert_eq!(span_json(&odd)["conversationId"], "user 7/chat");
+        }
+    }
+
+    /// Why: Codex CLI names its conversation `conversation.id`, on events of no trace and on
+    /// spans of one: they are one conversation's, not scattered by trace and service. Any
+    /// tool may write so plain a key, so every other convention's id goes before it.
+    #[test]
+    fn a_codex_conversation_is_a_conversation() {
+        let kv = |pairs: &[(&str, &str)]| -> Vec<(String, Value)> {
+            (pairs.iter())
+                .map(|(k, v)| (k.to_string(), Value::Str(v.to_string())))
+                .collect()
+        };
+        let codex = kv(&[("conversation.id", "c-1")]);
+        let event = Log {
+            attributes: codex.clone(),
+            ..Log::default()
+        };
+        for stream in [
+            stream_of("acme/", &event),
+            stream_of("acme/", &with(codex.clone())),
+        ] {
+            assert_eq!(stream, Ok("acme/c-1".into()));
+        }
+        assert_eq!(log_json(&event)["conversationId"], "c-1");
+        for other in ["session.id", "traceloop.association.properties.session_id"] {
+            let both = with(kv(&[("conversation.id", "c-1"), (other, "s-1")]));
+            assert_eq!(stream_of("acme/", &both), Ok("acme/s-1".into()), "{other}");
+            assert_eq!(span_json(&both)["conversationId"], "s-1", "{other}");
         }
     }
 

@@ -42,8 +42,11 @@ that have a field of their own.
 | `inputTokens` (`input_tokens`) | `gen_ai.usage.input_tokens` | `llm.token_count.prompt` | | `gen_ai.usage.prompt_tokens` |
 | `outputTokens` (`output_tokens`) | `gen_ai.usage.output_tokens` | `llm.token_count.completion` | | `gen_ai.usage.completion_tokens` |
 
-**Precedence:** left to right. GenAI's attribute wins, then OpenInference's, LangSmith's and
-Traceloop's.
+Codex CLI names its conversation `conversation.id`, which fills `conversationId` too (as sent
+by 0.179.0).
+
+**Precedence:** left to right. GenAI's attribute wins, then OpenInference's, LangSmith's,
+Traceloop's and Codex's.
 
 A span kind is written in GenAI's words, in any case it was sent: `llm` is `chat`, `tool` is
 `execute_tool`, `agent` is `invoke_agent`, `embedding` is `embeddings`, `retriever` is
