@@ -1,0 +1,57 @@
+# What every pull request and push runs, documentation-only ones too, in one short job: no stale
+# name, every commit signed off, and no change that the other workflows' `paths` leave unchecked.
+name: pr
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # (a main head that GITHUB_TOKEN pushed starts nothing, and cut-release.yml asks for this one)
+  workflow_dispatch:
+concurrency:
+  group: pr-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions: { contents: read, actions: read }
+jobs:
+  pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      # A public repository names no non-public repository, product or plan: checked here, in
+      # the one job a documentation-only change runs too, where most such names were.
+      - name: No stale internal references
+        run: |
+          if git grep -inE 'dark[f]iber|pre[c]og|cel[e]sto|poly[f]orm'; then
+            echo "::error::stale internal reference (see above): rewrite it as plain prose"
+            exit 1
+          fi
+      # Every commit of a pull request carries a Developer Certificate of Origin sign-off
+      # (CONTRIBUTING.md): `git commit -s`.
+      - name: DCO
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env: { BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.event.pull_request.head.sha }}" }
+        run: |
+          bad=0
+          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            git log -1 --format=%B "$c" | grep -qiE '^Signed-off-by: .+ <.+>$' \
+              || { echo "::error::$(git log -1 --format='%h %s' "$c"): no Signed-off-by (git commit -s)"; bad=1; }
+          done
+          exit $bad
+      - name: Every file is some workflow's
+        if: ${{ !cancelled() }}
+        run: scripts/ci-paths.py test
+      # GitHub reads `paths` against the first files of a large change alone (300, then 3,000 as its
+      # documentation has it), so one past them may start no workflow. Such a pull request needs a
+      # run of each workflow that its whole change calls for, by hand if need be.
+      - name: No workflow left out by a large change
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.changed_files >= 300 }}
+        env: { GH_TOKEN: "${{ github.token }}", BASE: "${{ github.event.pull_request.base.sha }}", HEAD: "${{ github.event.pull_request.head.sha }}", REF: "${{ github.head_ref }}" }
+        run: |
+          bad=0
+          workflows=$(scripts/ci-paths.py needs "$BASE...$HEAD")
+          for w in $workflows; do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$w.yml/runs?head_sha=$HEAD&per_page=1" --jq .total_count)
+            [ "$n" -gt 0 ] || { echo "::error::$w.yml did not run: gh workflow run $w.yml --ref '$REF', then run this job again"; bad=1; }
+          done
+          exit $bad

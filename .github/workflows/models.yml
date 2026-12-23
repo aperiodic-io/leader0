@@ -1,0 +1,62 @@
+# The protocol models (crates/models), their configs at the pull request's bounds: on every push to
+# main, and on the pull requests that change them or what decides their result. A workflow of its
+# own, for its `paths` (ci.yml says why); cut-release.yml asks for it green, as for ci.yml.
+name: models
+on:
+  pull_request:
+    paths: ["crates/models/**", "crates/storage/src/clock.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/models.yml"]
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: models-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions: { contents: read }
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+jobs:
+  # The runner's own check, the models' tests, and what ci.yml's lint checks of the workspace, for
+  # the pull request that changes models alone, which ci.yml leaves out
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: models }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p leader0-models --all-targets -- -D warnings
+      - run: cargo run --release --locked -p leader0-models -- test
+      - run: cargo test --release --locked -p leader0-models
+
+  # Every config at the pull request's bounds, every third one a job. A config that passed is not
+  # run again while nothing that decides its result changed: a pass is kept by the hash of the
+  # checker, the model and the modules it uses, the locked dependencies and the toolchain
+  # (checker.rs, `cache_key`), and the caches' names by what that leaves out, the release profile
+  # (Cargo.toml) and this file's flags. Only main's passes are kept, a cache a shard; each shard
+  # reads all three, for a config added moves the ones after it to other shards.
+  pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { shard: [0, 1, 2] }
+    env: { MODELS_CACHE_DIR: "${{ github.workspace }}/target/models-passes" }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: models }
+      - run: |
+          echo "PASSES=models-passes-${{ hashFiles('Cargo.toml', '.github/workflows/models.yml') }}" >> "$GITHUB_ENV"
+          echo "HASH=${{ hashFiles('crates/models/**', 'Cargo.lock', 'rust-toolchain.toml') }}" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/models-passes, key: "${{ env.PASSES }}-0-${{ env.HASH }}", restore-keys: "${{ env.PASSES }}-0-" }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/models-passes, key: "${{ env.PASSES }}-1-${{ env.HASH }}", restore-keys: "${{ env.PASSES }}-1-" }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/models-passes, key: "${{ env.PASSES }}-2-${{ env.HASH }}", restore-keys: "${{ env.PASSES }}-2-" }
+      - run: SHARD=${{ matrix.shard }}/3 cargo run --release --locked -p leader0-models -- pr
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/models-passes, key: "${{ env.PASSES }}-${{ matrix.shard }}-${{ env.HASH }}" }

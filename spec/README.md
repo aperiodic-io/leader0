@@ -190,7 +190,7 @@ if it stops failing).
 A property or model test is a test in a module named `props` or `model` (or `props_*`,
 `model_*`), covering both `proptest!` property tests and deterministic invariant/model tests
 (for example in `crates/cluster/tests/cluster.rs`, `private:tenant-suite/tests/gateway_model.rs`, and
-`clients/rust/tests/model.rs`). The `formal-coverage` job reads what only those ran under
+`clients/rust/tests/model.rs`). The `gates` job reads what only those ran under
 `cargo llvm-cov` (each `test` shard runs them first and reports, then the rest) and fails if a line the pull request adds or changes in
 a crate's or a client's `src` that `scripts/formal-gate.py` names is not run by one (test code, lines llvm-cov does not instrument, the CLIs, and TCP
 dialing are not gated). A top-level test or proof module exempts its own lines using Rustfmt's
@@ -239,7 +239,7 @@ should take (node restarts in the cluster model need a `Node` that can stop).
 The C client implements the wire again, natively, so it is held to the same corpus and rules as
 the Rust and Go SDKs; the C++ types wrap it and add no wire code. `formal-gate.py` and
 cargo-mutants read Rust alone: these checks stand in for them (`clients/c/ci.sh`, CI's
-`c-client`).
+`clients`).
 
 | What | Tool | Checks |
 |---|---|---|
@@ -267,7 +267,7 @@ modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust 
 The TypeScript client implements the wire again, natively (Node's `net`, `tls` and `zlib`, no
 addon), a port of the C client's rules, held to the layers, error classes and rules every client
 shares (`clients/ARCHITECTURE.md`) and to the conformance suite (`clients/conformance`). Its tests
-run under Node and again under Bun (`clients/typescript/ci.sh`, CI's `ts-native-client`);
+run under Node and again under Bun (`clients/typescript/ci.sh`, CI's `clients`);
 `formal-gate.py` and cargo-mutants read Rust alone, and StrykerJS stands in for cargo-mutants.
 
 | What | Tool | Checks |
@@ -297,7 +297,7 @@ owner's rules by fake-node tests and acceptance scenarios only, no state machine
 
 The Python client also implements the wire again, natively in pure Python, so it is held to the
 same corpus and rules as the C, Rust and Go SDKs. `formal-gate.py` and cargo-mutants read only
-Rust, so these checks stand in for them (`clients/python/ci.sh`, CI's `python-client`,
+Rust, so these checks stand in for them (`clients/python/ci.sh`, CI's `clients`,
 on Python 3.10 and 3.14). Its layers, errors and rules (R1 to R17) are `clients/ARCHITECTURE.md`'s.
 
 | What | Tool | Checks |

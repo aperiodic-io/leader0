@@ -264,12 +264,24 @@ def num(x):
     return f"{x:,.3f}" if abs(x) < 10 else f"{x:,.1f}"
 
 
+def shard(groups, spec):
+    """The rows of shard `k/n` (0-based), every n-th: all n together are every row once."""
+    try:
+        k, n = map(int, spec.split("/"))
+    except ValueError:
+        sys.exit(f"--shard {spec}: want k/n")
+    if not 0 <= k < n <= len(groups):
+        sys.exit(f"--shard {spec}: want 0 <= k < n <= {len(groups)}")
+    return groups[k::n]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
     ap.add_argument("--head", required=True)
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--threshold", type=float, default=0.15)
+    ap.add_argument("--shard", default="0/1", help="k/n: every n-th row, from the k-th")
     a = ap.parse_args()
     global HEAD
     HEAD = a.head
@@ -391,7 +403,7 @@ def main():
         (lambda b, k: (go_sdk(go_dir[b], work),), [("Go SDK batch path MB/s (4,096 events of 200 B)", a.threshold, False)]),
     ]
     rows, failed, k = [], False, 0
-    for fn, names in groups:
+    for fn, names in shard(groups, a.shard):
         base, head = [[] for _ in names], [[] for _ in names]
         for confirm in (False, True):  # the second round confirms a regression
             for _ in range(a.runs):
