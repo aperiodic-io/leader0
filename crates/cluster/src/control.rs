@@ -1030,6 +1030,14 @@ mod props_core {
         };
         assert_eq!(give(&mut s, 32), Ok(()));
         assert_eq!(s.bytes(), room + LIST_BYTES);
+        // (nor into what the suspended prefixes take)
+        let mut held = s.clone();
+        held.apply(&suspend(&["a/"], Some(Level::Writes), 1))
+            .unwrap();
+        let full = held.bytes() + 2 * LIST_BYTES;
+        assert!(full > MAX_STATE_BYTES && full < MAX_STATE_BYTES + LIST_BYTES);
+        assert_eq!(held.apply(&replace(1, 96)), Err(FULL));
+        assert_eq!(held.apply(&replace(1, 64)), Ok(()));
         assert_eq!(give(&mut s, 97), Err(FULL), "a frame more than there is");
         assert_eq!(give(&mut s, 96), Ok(()));
         assert_eq!(s.bytes(), MAX_STATE_BYTES);

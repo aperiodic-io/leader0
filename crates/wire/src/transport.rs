@@ -274,6 +274,7 @@ mod tests {
         let within = Duration::from_secs(5);
         trust(&at[1].0).unwrap();
         assert!(connect(&at[0].1, within).await.is_err());
+        connect(&at[1].1, within).await.unwrap();
         trust_all(&[&at[0].0, &at[1].0]).unwrap();
         for (_, a) in &at {
             connect(a, within).await.unwrap();
