@@ -111,7 +111,8 @@ mod retry {
     }
 }
 
-/// A hedged append (`leader0_wire::client::MeshClient::append`): the client sends one batch to
+/// A hedged append (`leader0_wire::client::MeshClient::append`, and one
+/// round of it, `append_round`): the client sends one batch to
 /// a node, and, while that one has not answered, the same batch to the next node, and so on;
 /// it takes the first answer that settles it. A node it stops waiting for (rpc_timeout) may
 /// still store the batch later. Each node holds at most one content of the batch's id

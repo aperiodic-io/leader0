@@ -185,6 +185,8 @@ CONFORMANCE_FAILS = sorted([
 
 def durable_conformance(gw):
     report = json.loads((gw.work / "report.json").read_text())
-    failed = sorted(t["title"] for f in report["testResults"] for t in f["assertionResults"] if t["status"] == "failed")
-    assert failed == CONFORMANCE_FAILS, f"failed {failed}"
+    cases = [t for f in report["testResults"] for t in f["assertionResults"] if t["status"] == "failed"]
+    failed = sorted(t["title"] for t in cases)
+    why = [(t["title"], t.get("failureMessages")) for t in cases if t["title"] not in CONFORMANCE_FAILS]
+    assert failed == CONFORMANCE_FAILS, f"failed {failed}: {why}"
     assert report["numPassedTests"] >= 320, report["numPassedTests"]

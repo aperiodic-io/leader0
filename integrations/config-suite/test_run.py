@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """The runner's own tests: `python3 integrations/config-suite/test_run.py` (no tool, no gateway)."""
+import json
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+import checks
 import run
 
 
@@ -28,6 +31,15 @@ class Runner(unittest.TestCase):
             stat = Path(f"/proc/{Path(tmp, 'pid').read_text().strip()}/stat")
             time.sleep(0.2)
             self.assertTrue(not stat.exists() or stat.read_text().split()[2] == "Z", "the server lives")
+
+    def test_a_conformance_case_that_fails_says_why(self):
+        """Why: CI's log had the title of a case that failed once, and nothing to find its cause by."""
+        with tempfile.TemporaryDirectory() as tmp:
+            case = {"title": "reads", "status": "failed", "failureMessages": ["expected 404 to be 200"]}
+            report = {"testResults": [{"assertionResults": [case]}], "numPassedTests": 320}
+            Path(tmp, "report.json").write_text(json.dumps(report))
+            with self.assertRaisesRegex(AssertionError, "reads.*expected 404 to be 200"):
+                checks.durable_conformance(SimpleNamespace(work=Path(tmp)))
 
     def test_a_tool_whose_pin_changed_is_installed_again(self):
         """Why: a bumped binary that was not fetched again passes as the old one."""
