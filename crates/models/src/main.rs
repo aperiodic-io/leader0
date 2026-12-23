@@ -57,6 +57,7 @@ mod seed;
 mod skips;
 mod storage;
 mod store;
+mod suspend;
 mod sync;
 mod tiered;
 mod voter_swap;
@@ -150,6 +151,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(storage::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
+    out.extend(suspend::cases());
     out.extend(sync::cases());
     out.extend(tiered::cases());
     out.extend(wal::cases());
@@ -247,6 +249,7 @@ mod tests {
                 ("skips", skips::cases().len(), 7),
                 ("storage", storage::cases().len(), 23),
                 ("store", store::cases().len(), 39),
+                ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
                 ("wal", wal::cases().len(), 9),

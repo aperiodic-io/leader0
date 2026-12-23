@@ -3035,6 +3035,7 @@ mod model_settle_order {
             member: m.member,
             peers: m.peers.clone(),
             all_hold: m.all_hold,
+            placed: Default::default(),
             ask_key: m.ask_key,
         });
         let mut newer = own(None, 1);

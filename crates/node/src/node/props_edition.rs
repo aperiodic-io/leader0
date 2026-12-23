@@ -1830,6 +1830,7 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
         r#"{"op":"tenants"}"#.into(),
         r#"{"op":"repair"}"#.into(),
         r#"{"op":"placement"}"#.into(),
+        r#"{"op":"suspension","prefix":"a/","token":1}"#.into(),
         r#"{"op":"place","version":1,"nodes":[],"scheme":1,"target_copies":1}"#.into(),
         format!(r#"{{"op":"lacks","log":{log},"batches":[]}}"#),
         r#"{"op":"inventory","from":0,"max":1,"incarnation":0}"#.into(),
