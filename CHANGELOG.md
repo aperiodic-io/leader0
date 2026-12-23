@@ -82,6 +82,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   keeps a stream from its last checkpoint on, and the door serves what is kept (410 for what is
   not); before, a stream that retention had trimmed was 404.
 
+- The Python SDK holds a LangGraph checkpointer (`leader0_client.langgraph.Leader0Saver`,
+  docs/LANGGRAPH.md): a thread's checkpoints in a stream of the gateway, resumed by any process, and,
+  if it is `exclusive`, one run of a thread at a time.
+
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
   the Python package has everything else, and encodes where `LEADER0_CODEC` names the library.
