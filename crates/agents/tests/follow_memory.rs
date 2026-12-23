@@ -55,9 +55,10 @@ mod model {
     /// they hold is in the door's room, so the room bounds it: nothing they parsed is held. Each
     /// is answered with its whole task all the same.
     ///
-    /// It goes by what the door holds and answers, not by the clock: a slow runner's node took
-    /// longer than the door gives one (1.5 s), a send not yet stored was taken for one that
-    /// waits, and was answered 503.
+    /// It goes by what the door and its node hold and answer: a slow runner's node took longer
+    /// than the door gives one (1.5 s), a send not yet stored was taken for one that waits, and
+    /// was answered 503. The one clock left is a send's own `MAX_WAIT` (60 s): the sends are all
+    /// waiting, and their tasks canceled, within it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn requests_that_wait_hold_no_more_than_their_room() {
         const WAITS: usize = 8;
@@ -77,6 +78,8 @@ mod model {
             let mut client = client.unwrap();
             client.set_append_deadline(long).unwrap();
             (d.admitted, d.client) = (own, client);
+            // (a send that waits opens one feed, not one each 15 s)
+            d.keep_alive = long;
         })
         .await;
         // (bounded only so that room never given back fails here, and does not hang)
@@ -100,8 +103,8 @@ mod model {
         free().await;
         let before = LIVE.load(Relaxed);
         let asks: Vec<_> = (0..WAITS).map(|i| send(i, false)).collect();
-        // (a send gives back all but its body's length once its task is stored, and no sooner:
-        // so much held is each of them waiting on its task)
+        // (a send gives back all but its body's length once its task is stored, then reads the
+        // task and waits on a feed of it: so much held, and a feed each, is all of them waiting)
         let bodies: usize = asks.iter().map(String::len).sum();
         let waits: Vec<_> = (asks.into_iter())
             .map(|ask| {
@@ -112,24 +115,35 @@ mod model {
                 })
             })
             .collect();
+        let feeds = || {
+            let ok = "leader0_requests_total{kind=\"subscribe\",outcome=\"ok\"} ";
+            let said = node.metrics();
+            let n = said.lines().find_map(|l| l.strip_prefix(ok));
+            n.map_or(0, |n| n.parse::<usize>().unwrap())
+        };
         // (beside them: the node's and its client's copies of the events, as text. Asked until
-        // it holds, as each reads its task once more before it waits, or until one is answered:
+        // it holds, as a read's bytes may be let go a moment after, or until a send is answered:
         // with no update to its task, that is after `MAX_WAIT`)
         let beside = 16 << 20;
         loop {
             let (held, live) = (meter.held(), LIVE.load(Relaxed).saturating_sub(before));
-            if held == bodies && live <= held + beside {
+            if feeds() == WAITS && held == bodies && live <= held + beside {
                 break;
             }
             assert!(
                 waits.iter().all(|w| !w.is_finished()),
-                "one ended: {live} bytes live, {held} of room, {bodies} of bodies"
+                "one ended: {live} bytes live, {held} of room, {bodies} of bodies, {} feeds",
+                feeds()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        for i in 0..WAITS {
+        // (together: each must end its task within its send's `MAX_WAIT`)
+        let cancels = (0..WAITS).map(|i| {
             let id = leader0_agents::a2a::task_id(&format!("m{i}"));
-            rpc(at, body("CancelTask", json!({ "id": id }))).await;
+            tokio::spawn(rpc(at, body("CancelTask", json!({ "id": id }))))
+        });
+        for c in cancels.collect::<Vec<_>>() {
+            c.await.unwrap();
         }
         for w in waits {
             let (small, status) = w.await.unwrap();
