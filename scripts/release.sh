@@ -356,9 +356,12 @@ EOF
 self_test() {
   publishers_build_nothing
   # (a fragment set-version would refuse is found on its pull request, not at the release)
+  # (and one it would not gather at all: another name, or in a directory below)
   local f
-  for f in "$root"/changelog.d/*.md; do
-    [ ! -f "$f" ] || [[ $(< "$f") == "- "* ]] || die "changelog.d/${f##*/}: not a list of entries (it starts with no '- ')"
+  for f in "$root"/changelog.d/*; do
+    [ -e "$f" ] || continue
+    [[ -f $f && $f == *.md ]] || die "changelog.d/${f##*/}: not a .md file, so set-version would not gather it"
+    [[ $(< "$f") == "- "* ]] || die "changelog.d/${f##*/}: not a list of entries (it starts with no '- ')"
   done
   local t; t=$(mktemp -d)
   trap 'rm -rf "$t"' RETURN
@@ -379,14 +382,14 @@ self_test() {
   # (the pull requests' entries, one file each, over the copy's Unreleased section as it is)
   mkdir -p "$t/changelog.d"
   printf -- '- entry b\n  of two lines.\n' > "$t/changelog.d/b.md"
-  printf -- '- entry a.\n' > "$t/changelog.d/a.md"
+  printf -- '- entry a, a \\1 and a \\n as written.\n' > "$t/changelog.d/a.md"
   echo 'no bullet' > "$t/changelog.d/c.md"
   ! "$t/scripts/release.sh" set-version "$new" 2026-01-02 > /dev/null 2>&1 \
     || die "self-test: set-version gathered a changelog fragment that is no list"
   "$t/scripts/release.sh" versions "$old" > /dev/null || die "self-test: a refused set-version changed the copy"
   rm "$t/changelog.d/c.md"
   "$t/scripts/release.sh" set-version "$new" 2026-01-02 > /dev/null
-  expect "the release's first entries" "$(sed -n "/^## \[$new\]/,+5p" "$t/CHANGELOG.md" | tail -n +3)" $'- entry a.\n\n- entry b\n  of two lines.'
+  expect "the release's first entries" "$(sed -n "/^## \[$new\]/,+5p" "$t/CHANGELOG.md" | tail -n +3)" $'- entry a, a \\1 and a \\n as written.\n\n- entry b\n  of two lines.'
   [ -z "$(ls -A "$t/changelog.d" 2> /dev/null)" ] || die "self-test: set-version left changelog fragments"
   "$t/scripts/release.sh" versions "$new" > /dev/null || die "self-test: after set-version, a source is not at $new"
   ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: after set-version, versions still passes for $old"
