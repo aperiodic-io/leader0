@@ -1320,14 +1320,17 @@ pub async fn demo_many(w: &mut Mesh, count: usize, streams: usize, copies: usize
             "{said}{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let named: Vec<Vec<usize>> = said
-            .lines()
+        // (each copy counted is named, the domains being a node each; at least those asked for:
+        // a node that confirms in time is counted past them)
+        let named: Vec<Vec<usize>> = (said.lines())
             .filter_map(|l| {
-                serde_json::from_str(l.split_once(&format!(" copies {copies} nodes "))?.1).ok()
+                let (of, nodes) = l.split_once(" copies ")?.1.split_once(" nodes ")?;
+                let nodes: Vec<usize> = serde_json::from_str(nodes).ok()?;
+                let of: usize = of.parse().ok()?;
+                (nodes.len() == of && of >= copies).then_some(nodes)
             })
             .collect();
         assert_eq!(named.len(), count, "{said}");
-        assert!(named.iter().all(|n| n.len() == copies), "{said}");
         w.demo_told.push((stream, named));
     }
 }
