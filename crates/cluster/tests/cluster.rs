@@ -8310,11 +8310,131 @@ mod props_list {
             after: after.into(),
             limit,
             local: false,
+            have: None,
         };
         match mc.control(node, &q).await? {
-            ControlResp::Streams { names, more } => Ok((names, more)),
+            ControlResp::Streams { names, more, .. } => Ok((names, more)),
             r => anyhow::bail!("{r:?}"),
         }
+    }
+
+    /// Five nodes settled under list 1, two copies a stream, `acme/1` acknowledged on both its
+    /// nodes, which are returned.
+    async fn placed_on_two() -> (Cluster, Vec<Arc<Node>>, Arc<MeshClient>, Vec<u32>) {
+        let mut c = cluster(5, &DOMAINS);
+        c.cfgs.iter_mut().for_each(|cfg| cfg.target_copies = 2);
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        gives(&c, &nodes, 1, &[0, 1, 2, 3, 4]).await;
+        for _ in 0..3 {
+            for n in &nodes {
+                n.repair_step().await;
+            }
+        }
+        let mc = client(&c).await;
+        let its = mc.nodes_of("acme/1", 0).await.unwrap();
+        let its: Vec<u32> = its.into_iter().map(|n| n.1).collect();
+        mc.append(its[0] as usize, &batch("acme/1", 0), 2)
+            .await
+            .unwrap();
+        (c, nodes, mc, its)
+    }
+
+    /// Every node goes by the list of `ids`, and has handed nothing off yet.
+    async fn gives(c: &Cluster, nodes: &[Arc<Node>], version: u64, ids: &[u32]) {
+        let member = |&id: &u32| Member {
+            id,
+            domain: DOMAINS[id as usize].into(),
+            addr: c.addrs[id as usize].to_string(),
+        };
+        for n in nodes {
+            let list = ids.iter().map(member).collect();
+            assert!(n.adopt(version, list).await.unwrap());
+        }
+    }
+
+    /// Why: a list of streams must be whole while the list of nodes changes, and the nodes that
+    /// left it may be the only ones that hold a stream until they handed it off. They are asked
+    /// as the others are, by a node that stays and by one that left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_on_nodes_that_left_the_list_is_listed_until_they_hand_it_off_and_after() {
+        let (c, nodes, mc, its) = placed_on_two().await;
+        let stay: Vec<u32> = (0..5).filter(|i| !its.contains(i)).collect();
+        gives(&c, &nodes, 2, &stay).await;
+        let want = (names_of(&["acme/1"]), false);
+        for i in 0..5 {
+            assert_eq!(page(&mc, i, "acme/", "", 10).await.unwrap(), want, "{i}");
+        }
+        for _ in 0..3 {
+            for n in &nodes {
+                n.repair_step().await;
+            }
+        }
+        for &i in &its {
+            let held = nodes[i as usize].local.streams("acme/", "", 10, true).await;
+            assert_eq!(held.unwrap().0, names_of(&[]), "handed off");
+        }
+        for i in 0..5 {
+            assert_eq!(page(&mc, i, "acme/", "", 10).await.unwrap(), want, "{i}");
+        }
+    }
+
+    /// Why: a node forgets the lists before once it settled, and others may not have by then: the
+    /// node asked must learn of them from those. With one of the stream's nodes silent the other,
+    /// which left the list, still names it; with both silent the list is an error, whatever
+    /// the number of nodes of the newest list that answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_settled_first_asks_the_nodes_the_others_still_wait_for() {
+        let (c, nodes, mc, its) = placed_on_two().await;
+        let stay: Vec<u32> = (0..5).filter(|&i| i != its[1]).collect();
+        gives(&c, &nodes, 2, &stay).await;
+        let now: Vec<u32> = (mc.nodes_of("acme/1", stay[0] as usize).await.unwrap())
+            .into_iter()
+            .map(|n| n.1)
+            .collect();
+        let asked = *stay.iter().find(|i| !now.contains(i)).unwrap() as usize;
+        for _ in 0..3 {
+            nodes[asked].repair_step().await;
+        }
+        let q = Control::Placement {
+            have: None,
+            last: None,
+        };
+        let settled = mc.control(asked, &q).await.unwrap();
+        assert!(matches!(
+            settled,
+            ControlResp::Placement { settled: true, .. }
+        ));
+        nodes[its[0] as usize].shutdown().await;
+        let got = page(&mc, asked, "acme/", "", 10).await;
+        assert_eq!(got.unwrap(), (names_of(&["acme/1"]), false));
+        nodes[its[1] as usize].shutdown().await;
+        let e = page(&mc, asked, "acme/", "", 10).await.unwrap_err();
+        assert!(e.to_string().contains("2 did not answer"), "{e}");
+    }
+
+    /// Why: which lists a node goes by, with every node's address, is for its peers. A client that
+    /// asks as one does gets the names alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_is_not_told_the_lists_of_nodes() {
+        let (_c, _nodes, mc, its) = placed_on_two().await;
+        let q = Control::Streams {
+            prefix: "acme/".into(),
+            after: String::new(),
+            limit: 10,
+            local: true,
+            have: Some(leader0_wire::proto::Heard {
+                key: (0, 0),
+                changing: true,
+            }),
+        };
+        let r = mc.control(its[0] as usize, &q).await.unwrap();
+        let ControlResp::Streams { names, of, .. } = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!((names, of), (names_of(&["acme/1"]), None));
     }
 
     /// Why: a tenant asks one node for its sessions, and each session is on three of five.
@@ -8685,9 +8805,10 @@ mod props_list {
                 after: "".into(),
                 limit: 2,
                 local: true,
+                have: None,
             };
             match mc.control(node, &q).await.unwrap() {
-                ControlResp::Streams { names, more } => {
+                ControlResp::Streams { names, more, .. } => {
                     assert_eq!((names, more), (names_of(&["long/1", "tall/1"]), true))
                 }
                 r => panic!("{r:?}"),

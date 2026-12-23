@@ -283,9 +283,8 @@ impl ext::Ext for ToggleExt {
     fn streams(
         self: Arc<Self>,
         _: (String, String, u32),
-        here: (Vec<String>, bool),
     ) -> BoxFuture<'static, Result<(Vec<String>, bool)>> {
-        Box::pin(async move { Ok(here) })
+        unreachable!("no list is asked for")
     }
     fn durable(&self, _: &Batch) {}
     fn retained(&self) {}
