@@ -1858,17 +1858,13 @@ Config defaults that changed (a config that names the field keeps what it says):
   perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
   ack p99 up to 2x); a roll still never stalls on them.
 
-Tests: `features/upgrade.feature`, on real processes of both releases. On every pull request,
-a node of this release beside two of the previous one (until a release is tagged:
-`origin/main`, and on main itself its first parent, so that the two are never one commit;
-`scripts/previous-node.sh`), written and read through, and rolled back; nightly,
-every node rolled in turn under a writer, with every acknowledged batch served by a node
-that is up while one is down and by every node after repair, then one rolled back. (A node rolled
-back across the summaries' format 4, pinned to the release before an earlier change, was a scenario until
-the formats before the oldest pinned release, the parent of an earlier change, were dropped: no release
-kept crosses a format change now; the pin to the parent of an earlier change, a release before frames of
-replicates and appends, went with protocol 0: a node or client now refuses a node whose hello
-answer says a peer protocol below the oldest it takes (9, `OLDEST_PEER_PROTOCOL`; it speaks 11), naming it.) Not tested: an upgrade that skips a release, the
+Tests: `features/upgrade.feature`, on real processes of both releases, in CI's `upgrade` job:
+a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
+`scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
+turn under a writer, with every acknowledged batch served by a node that is up while one is
+down and by every node after repair, then one rolled back; and a node that wrote with write
+caching, whose rollback the previous release refuses (MANIFEST 3). Not tested: an upgrade that
+skips a release, the
 control plane's log and the gateway across versions (the previous release has neither), and
 a rollback with streams out of RAM at scale.
 
