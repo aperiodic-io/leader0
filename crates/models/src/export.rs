@@ -718,15 +718,53 @@ mod tests {
     /// does under `leader0-models pr`.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        for c in cases()
+        for c in parts_cases()
             .into_iter()
-            .chain(parts_cases())
             .chain(window_cases())
             .chain(takeover_cases())
             .chain(shared_cases())
         {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
+    }
+
+    /// Why: as below for the base cases, with the states each reaches: a lost list, a log its
+    /// peers fill again and an earlier incarnation's commit change what the model explores, and
+    /// a step of theirs that goes wrong without an invariant broken changes a count.
+    #[test]
+    fn the_base_cases_reach_the_states_they_did() {
+        let got: Vec<_> = (cases().into_iter())
+            .map(|c| {
+                let r = (c.run)();
+                assert_eq!(r.violated, c.expect, "{}", c.name);
+                (c.name, r.distinct)
+            })
+            .collect();
+        let want = vec![
+            ("export/MC_export", 1418942),
+            ("export/MC_export_tier_false", 2169688),
+            ("export/MC_export_reaches_the_end", 22338),
+            ("export/MC_export_not_durable", 468),
+            ("export/MC_export_no_window", 22277),
+            ("export/MC_export_no_rebuild", 133298),
+            ("export/MC_export_ids_after_commit", 426214),
+            ("export/MC_export_ids_above_watermark", 3179),
+            ("export/MC_export_ids_lost", 1198446),
+            ("export/MC_export_ids_lost_not_whole", 1192687),
+            ("export/MC_export_ids_lost_short_log", 1140779),
+            ("export/MC_export_ids_gap_not_read", 307024),
+            ("export/MC_export_ids_lost_not_filled", 385034),
+            ("export/MC_export_deletes_kept", 60059),
+            ("export/MC_export_resurrect", 1550),
+            ("export/MC_export_never_expires", 2912),
+            ("export/MC_export_partial_expiry", 48236),
+            ("export/MC_export_txn_apart", 20440),
+            ("export/MC_export_overwrite", 31419),
+            ("export/MC_export_tier_skips", 249),
+            ("export/MC_export_skip_uncounted", 615),
+            ("export/MC_export_names_reused", 41065),
+        ];
+        assert_eq!(got, want);
     }
 
     /// Why (E5): compaction and the messages table keep each span and each message once, and
