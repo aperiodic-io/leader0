@@ -17,6 +17,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
   that misses a batch in the middle: it reads its window back from the next node that has it all.
 
+- A node whose log holds as many segments as its manifest has room for (1,336: 1.3 TiB of 1 GiB
+  segments, with no `retention_bytes` or one above that) starts again, one that a release before
+  left unable to start included. It refuses the appends that need another segment ("the log is
+  full") and serves what it holds, and takes appends again once retention has dropped a segment
+  (docs/MEMORY.md, "A full manifest").
+
 - A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
   tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for
   that node as long as the tenant's SDK waits for the gateway, on every retry, so no append to a

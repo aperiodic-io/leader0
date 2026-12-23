@@ -27,7 +27,7 @@ How to read the last column:
 | Batches in RAM (`Log::batches`, `Inner::order`, `StreamLog::order`): ~340 B each | batches of the active segment and of sealed ones not yet absorbed | `segment_size` / the smallest record (64 B header + key + batch): ~3 GB per 1 GiB segment of minimal batches | **evicted** at the next pass after the segment seals (`Store::absorb`) |
 | Waiters of pending batches (`Inner::pending`) | concurrent duplicates of batches in flight | the appends in flight | dropped when the batch is durable |
 | `dead`, `superseded`, `copied` LSN sets | replacements, duplicates logged twice, batches copied forward | until their segments are dropped | pruned by `trim` |
-| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's 1,149 segments | (the log fences past that) |
+| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's 1,336 segments | **refused**: the log is full, and appends wait for retention ("A full manifest", below) |
 | A replay's kept runs (`Inner::ran`, during `Store::replay` only): a log's batches in one absorbed segment, ~40 B each | batches of the log that are not clear of what the replay met (a copy of a pass that died before its drop, a batch logged twice), each keeping its log's runs in the segments it overlaps | nothing but the log: at most the runs of the segments those batches' originals are in (a pass's: about the segments it was dropping) | **weak**, freed when the replay ends; `absorb` evicts a run whose segment it adds to |
 | The checkpoint in flight (`begin_checkpoint`): every changed stream's summary, encoded, at once | streams changed since the last pass | nothing (~100 B a stream, transient) | **weak** |
 | The event-time read (`Store::read`, `Control::Read`) | before: every event of the stream, decoded, sorted, then cut to `limit`. Now: `limit` events (10,000) and `READ_BYTES` (4 MiB) of them | `READ_BYTES`, `limit` | a shorter page (finding 1) |
@@ -437,7 +437,7 @@ says, until the active segment fills. The options:
    the next pass. The data moves to disk and nothing is refused. It needs two things from the
    storage layer that it does not have: a roll on request, and a sealed segment's file cut to
    what it holds (segments are preallocated at `segment_size`, so early seals would otherwise
-   cost disk, and the manifest holds 1,149 segments).
+   cost disk, and the manifest holds 1,336 segments).
 
 **Built: 3, with 2 as its backstop** (service plan, stage 10).
 
@@ -451,8 +451,8 @@ says, until the active segment fills. The options:
 - An early seal takes a spare segment, as every roll does, and waits for one (the next relief
   tries again): with none ready the roll would zero-fill a whole segment on the WAL thread,
   with every append behind it. Each early seal costs the preallocator one spare's zero-fill.
-- The storage log's manifest holds 1,149 segments (57 bytes each of 64 KiB), and a roll past
-  them fails. With 1,000 in the log, full or cut, the node seals none early; while it is then
+- The storage log's manifest holds 1,336 segments (49 bytes each of 64 KiB), and a roll past
+  them is refused ("A full manifest", below). With 1,000 in the log, full or cut, the node seals none early; while it is then
   over the budget (`leader0_streams_crowded` is 1), an append to a stream that is not in RAM
   is answered `Unknown` with no copy, which a client retries, and appends to the streams in
   RAM go on. Once the node is under its budget (the segment filled, or retention dropped
@@ -466,6 +466,43 @@ stream leaving), `::at_the_bound_of_early_seals_new_streams_wait_and_streams_in_
 `wal::model::an_early_seal_waits_for_a_spare_segment`,
 the storage log's model test (the step `Seal`: cut files, retention over them, lost indexes,
 reopens) and `features/dormant.feature`.
+
+## A full manifest
+
+The storage log's manifest lists its segments in a slot of 64 KiB, at 49 bytes each: 1,336 of
+them, or 1,335 with write caching (`flush_delay_ms`), whose own 24 bytes take one's room. That is
+1.3 TiB of 1 GiB segments, which a node reaches with `retention_bytes` unset (the default) or
+above it. The log is then full:
+
+- An append that needs a new segment is refused, with nothing written: the node's log says
+  "the log is full", and a client's append is not acknowledged. One small enough for what the
+  active segment has left is still taken.
+- Nothing already acknowledged is at risk. The log is not fenced: reads and retention go on, and
+  the node starts again with every batch as often as it is restarted. The exception is a node
+  that dedups by id (`dedup_window_ms`): a refused batch that carries ids fences it, as any batch
+  that claimed its ids and was not stored does, and it exits (70) and starts again.
+- It takes appends again once a retention pass has dropped a segment.
+
+To recover, let retention drop the oldest segments: set `retention_bytes` (or `retention_ms`)
+below what the log holds, and restart the node; it drops them at its first pass
+(`retention_interval_ms`, 10 s, after the start). To keep the batches as well, put them in the
+object store first (`tier: true` on their streams, docs/ARCHITECTURE.md, "Tiered streams"), then
+set the node's `retention_bytes`: tiering by itself drops no segment. On a node that dedups by id, stop the
+clients until the first pass has run.
+
+A batch that a stream still retains under its own `retention_bytes` or `retention_ms` is copied
+forward before its segment goes, and a copy needs room in the log as an append does. In a full
+log that pass is refused and drops nothing ("retention: storage: the log is full"). Set the
+node's bound high enough that the segments it drops hold nothing a stream still retains (a few
+segments are enough to go on with, and the next passes can copy), or shorten what the streams
+retain.
+
+To stay clear of it, bound the log: `retention_bytes` below 1,300 times `segment_size`, or larger
+segments (`segment_size`). `leader0_segments` says how many segments the log holds.
+
+A log filled without write caching and started with it has no room to say so, and is written with
+an fsync per group until a restart finds room. Checked by the `FullRoll` model (spec/README.md),
+`props_full_manifest` (`crates/storage/tests/log.rs`) and `features/storage.feature`.
 
 ## What is and is not verified
 

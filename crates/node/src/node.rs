@@ -836,9 +836,10 @@ fn relief_wait(left: Option<usize>) -> u64 {
 }
 
 /// Sealed segments past which none is sealed early. The bound is on all the log's segments,
-/// because it is the manifest's: that holds 1,149 (`MF_SLOT`, 57 bytes each) and a roll past
-/// them fails, so the rest is for the segments that fill. A log configured to hold 1,000
-/// full segments (its cap over `segment_size`) therefore seals none early.
+/// because it is the manifest's: that holds 1,336 (`MF_SLOT`, 49 bytes each) and a roll past
+/// them is refused (docs/MEMORY.md, "A full manifest"), so the rest is for the segments that
+/// fill. A log configured to hold 1,000 full segments (its cap over `segment_size`) therefore
+/// seals none early.
 const EARLY_SEALS: usize = 1000;
 
 /// The least an active segment holds for it to be sealed early: this part of a segment, and

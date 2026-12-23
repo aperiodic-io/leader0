@@ -4744,3 +4744,264 @@ mod props_torn_bytes {
         }
     }
 }
+
+/// A log whose manifest lists as many segments as it has room for.
+mod props_full_manifest {
+    use super::*;
+
+    /// One record a segment.
+    const SIZE: usize = 3_000;
+    /// The segments a manifest has room for without write caching: 49 bytes each, of a slot of
+    /// 64 KiB with 52 of its own.
+    const FULL: u64 = 1_336;
+
+    /// Appends records until one is refused; returns the log's end and the refusal.
+    fn append_until_refused(log: &mut Log) -> (u64, Error) {
+        loop {
+            let i = log.next_lsn();
+            if let Err(e) = log.append(&[(meta(i), &payload(i, SIZE)[..])]) {
+                return (i, e);
+            }
+        }
+    }
+
+    /// Why: a roll past what the manifest lists made its segment durable and then failed, and
+    /// every open after it adopted that segment and failed on the same write: the node never
+    /// started again, with all it had acknowledged on its disk. A full log keeps every record,
+    /// opens as often as it is asked to, says that it is full, and takes appends again once
+    /// retention has dropped a segment.
+    #[test]
+    fn a_full_log_opens_again_refuses_appends_and_goes_on_once_retention_makes_room() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path(), 8 * KB);
+        let mut log = Log::open(c.clone()).unwrap();
+        let (acked, e) = append_until_refused(&mut log);
+        assert_eq!(acked, FULL, "{e}");
+        drop(log);
+        for _ in 0..2 {
+            let mut log = Log::open(c.clone()).unwrap();
+            assert_eq!(log.next_lsn(), acked);
+            check_all(&log, 0, acked, SIZE);
+            let (end, e) = append_until_refused(&mut log);
+            assert_eq!(end, acked, "nothing acknowledged past the manifest's room");
+            assert!(e.to_string().contains("full"), "{e}");
+        }
+        let mut log = Log::open(c.clone()).unwrap();
+        append_until_refused(&mut log);
+        // (refused, not fenced: the log that said so drops its oldest and goes on)
+        let floor = log.drop_until(10).unwrap();
+        assert_eq!(floor, 10);
+        let (end, _) = append_until_refused(&mut log);
+        assert_eq!(end, acked + 10);
+        drop(log);
+        let log = Log::open(c).unwrap();
+        assert_eq!((log.first_lsn(), log.next_lsn()), (10, end));
+        check_all(&log, 10, end, SIZE);
+    }
+
+    fn copy(from: &Path) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            std::fs::copy(e.path(), d.path().join(e.file_name())).unwrap();
+        }
+        d
+    }
+
+    /// Full, `FULL` segments of a record each, without a spare.
+    fn full() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg(d.path(), 8 * KB);
+        c.spares = 0;
+        append_until_refused(&mut Log::open(c).unwrap());
+        d
+    }
+
+    /// The successor a roll of the release before made durable before it failed, holding
+    /// `records`.
+    fn plant(d: &Path, records: &[u8]) -> PathBuf {
+        let (id, generation, base) = header_of(segment_files(d).last().unwrap());
+        let mut b = seg_header_bytes(id + 1, generation + 1, base + 1);
+        b.resize(4 * KB as usize, 0);
+        b.extend_from_slice(records);
+        b.resize(8 * KB as usize, 0);
+        let p = d.join(format!("seg-{:016}.log", id + 1));
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    /// Why: recovery fails closed. Nothing is appended to a segment before a manifest lists
+    /// it, so an unlisted successor that holds a record, whole or damaged, is a manifest that
+    /// lost it: a full log is refused then, and the file kept.
+    #[test]
+    fn a_full_log_s_successor_that_holds_anything_is_refused_and_kept() {
+        let d = full();
+        let generation = header_of(segment_files(d.path()).last().unwrap()).1 + 1;
+        let mut b = vec![];
+        record::encode(
+            &mut b,
+            generation,
+            4 * KB,
+            FULL,
+            &meta(FULL),
+            b"acknowledged",
+        );
+        for damaged in [false, true] {
+            if damaged {
+                *b.last_mut().unwrap() ^= 0xff;
+                b[record::HEADER] ^= 0xff;
+            }
+            let p = plant(d.path(), &b);
+            let was = std::fs::read(&p).unwrap();
+            let r = Log::open(cfg(d.path(), 8 * KB));
+            assert!(
+                matches!(r, Err(Error::Corrupt(_))),
+                "{damaged}: {:?}",
+                r.err()
+            );
+            assert_eq!(std::fs::read(&p).unwrap(), was);
+        }
+    }
+
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        /// A record that needs a segment of its own, or one the active segment may have room for
+        Append(bool),
+        Drop(u64),
+        /// The process killed and started again, with write caching or without
+        Reopen(bool),
+        /// The next roll crashes at this step, and the log is opened again
+        CrashRoll(&'static str),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        const STEPS: [&str; 4] = [
+            "roll:after_spare_rename",
+            "roll:after_header",
+            "roll:after_manifest",
+            "roll:after_switch",
+        ];
+        prop_oneof![
+            4 => any::<bool>().prop_map(Op::Append),
+            1 => (1u64..3).prop_map(Op::Drop),
+            1 => any::<bool>().prop_map(Op::Reopen),
+            1 => prop::sample::select(&STEPS[..]).prop_map(Op::CrashRoll),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        /// Why: a log at its manifest's room is the FullRoll model's (`crates/models`): after
+        /// any crash of a roll, and with the successor the release before left, it opens, holds
+        /// what it acknowledged and nothing else, refuses an append that needs a segment there
+        /// is no room for without fencing, and takes it once a drop has made room.
+        #[test]
+        fn a_log_at_its_manifest_s_room_agrees_with_the_model(
+            left in any::<bool>(),
+            caching in any::<bool>(),
+            ops in prop::collection::vec(op(), 1..14),
+        ) {
+            static BASE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+            let d = copy(BASE.get_or_init(full).path());
+            if left {
+                plant(d.path(), &[]);
+            }
+            let open = |caching: bool, fail_at| {
+                let mut c = cfg(d.path(), 8 * KB);
+                (c.spares, c.failpoints.fail_at) = (0, fail_at);
+                c.flush_delay_ms = if caching { 60_000 } else { 0 };
+                Log::open(c)
+            };
+            // the sizes of the records acknowledged, the first held, and each segment's first
+            let mut sizes = vec![SIZE; FULL as usize];
+            let mut first = 0;
+            let mut bases: Vec<u64> = (0..FULL).collect();
+            // what the active segment has room for
+            let len = |i: u64, n: usize| record::encoded_len(meta(i).key.len(), n);
+            let mut room = 4 * KB as usize - len(0, SIZE);
+            let mut log = open(caching, None).unwrap();
+            for op in ops {
+                match op {
+                    Op::Append(large) => {
+                        let (i, n) = (log.next_lsn(), if large { SIZE } else { 300 });
+                        let r = log.append(&[(meta(i), &payload(i, n)[..])]);
+                        let rolls = len(i, n) > room;
+                        // (the manifest's room: a segment fewer once it says it is written
+                        // with caching, whose word it takes only when there is room for it)
+                        if rolls && bases.len() as u64 >= FULL {
+                            prop_assert!(matches!(r, Err(Error::Full(_))), "{r:?}");
+                            prop_assert!(!log.is_fenced());
+                        } else if let Err(e) = r {
+                            prop_assert!(matches!(e, Error::Full(_)), "{e}");
+                            prop_assert!(rolls && caching_word(d.path()) , "{e}");
+                            prop_assert_eq!(bases.len() as u64, FULL - 1);
+                        } else {
+                            if rolls {
+                                bases.push(i);
+                                room = 4 * KB as usize;
+                            }
+                            room -= len(i, n);
+                            sizes.push(n);
+                        }
+                    }
+                    Op::Drop(k) => {
+                        first = bases[k as usize];
+                        bases.drain(..k as usize);
+                        prop_assert_eq!(log.drop_until(first).unwrap(), first);
+                    }
+                    Op::Reopen(caching) => {
+                        drop(log);
+                        log = open(caching, None).unwrap();
+                    }
+                    Op::CrashRoll(step) => {
+                        drop(log);
+                        log = open(false, Some(step)).unwrap();
+                        let i = log.next_lsn();
+                        let r = log.append(&[(meta(i), &payload(i, SIZE)[..])]);
+                        let full = bases.len() as u64 >= FULL;
+                        prop_assert!(r.is_ok() == (len(i, SIZE) <= room), "{r:?}");
+                        prop_assert_eq!(log.is_fenced(), r.is_err() && !full);
+                        drop(log);
+                        log = open(false, None).unwrap();
+                        if r.is_ok() {
+                            room -= len(i, SIZE);
+                            sizes.push(SIZE);
+                        } else if !full && step != "roll:after_spare_rename" {
+                            // (the roll's segment was there: adopted, or listed)
+                            bases.push(i);
+                            room = 4 * KB as usize;
+                        }
+                    }
+                }
+                prop_assert_eq!((log.first_lsn(), log.next_lsn()), (first, sizes.len() as u64));
+                prop_assert_eq!(log.stats().segments, bases.len());
+                // (its ends: all of it is read below)
+                for i in (first..first + 3).chain(sizes.len() as u64 - 3..sizes.len() as u64) {
+                    let r = log.reader().read(i).unwrap().unwrap();
+                    prop_assert_eq!(&r.payload[..], &payload(i, sizes[i as usize])[..]);
+                }
+            }
+            drop(log);
+            let log = open(false, None).unwrap();
+            prop_assert_eq!((log.first_lsn(), log.next_lsn()), (first, sizes.len() as u64));
+            for i in first..sizes.len() as u64 {
+                let r = log.reader().read(i).unwrap().unwrap();
+                prop_assert_eq!(r.meta, meta(i));
+                prop_assert_eq!(&r.payload[..], &payload(i, sizes[i as usize])[..]);
+            }
+            let files = segment_files(d.path()).len();
+            prop_assert_eq!(files, log.stats().segments, "no segment left unlisted");
+        }
+    }
+
+    /// Whether the newest manifest slot says its active segment is written with caching
+    /// (format 3).
+    fn caching_word(d: &Path) -> bool {
+        let b = std::fs::read(d.join("MANIFEST")).unwrap();
+        let (x, y) = b.split_at(b.len() / 2);
+        let seq = |s: &[u8]| u64::from_le_bytes(s[8..16].try_into().unwrap());
+        let newest = if seq(x) > seq(y) { x } else { y };
+        newest[4] == 3
+    }
+}

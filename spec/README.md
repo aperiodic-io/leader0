@@ -217,7 +217,7 @@ and after it:
 | Module | Before | After | Checks | Not reached, and why |
 |---|---|---|---|---|
 | `storage/src/record.rs` | 97% | 97% | Kani, `SegmentLog`, crash props | error formatting |
-| `storage/src/log.rs` | 58% | 88% | `SegmentLog`, `SegmentRoll`, Kani, crash props, `model` | roll failpoints and damaged-file paths (unit-tested), spare pacing |
+| `storage/src/log.rs` | 58% | 88% | `SegmentLog`, `SegmentRoll`, `FullRoll`, Kani, crash props, `model` | roll failpoints and damaged-file paths (unit-tested), spare pacing |
 | `mesh/src/proto.rs` | 90% | 98% | `proto::props` | |
 | `mesh/src/wal.rs` | 0% | 95% | `wal::model` | the deferred flush's error log |
 | `mesh/src/dedup.rs` | 0% | 82% | `dedup::model`, `Replication` | `Streams` (per-stream maps, unit-tested) |
@@ -772,6 +772,49 @@ A full disk still fails the roll, not a group commit: `diskfull.feature` and
 disk (`rustix` goes through libc for it, `use-libc`). Not verified: a filesystem that accepts
 `fallocate` and does not reserve the blocks (no such Linux filesystem is known; `st_blocks` is
 what the test reads).
+
+### `FullRoll`: a roll the manifest has no room for
+
+**Found.** The manifest's slot (`MF_SLOT`, 64 KiB) has room for 1,336 segments. A roll past them
+renamed its spare, synced the directory and wrote the new segment's header before it found that
+the manifest did not fit: that fenced the log, and every open after it adopted the durable
+successor and failed on the same write, so the node never started again (nothing acknowledged was
+lost).
+
+**Models.** `Log::roll` and `Log::open` of a log with no room for one more segment, and with room
+once retention dropped one (`Log::drop_until`): the check, the rename, the directory's fsync, the
+header, the manifest; small appends into the active segment, which move the log's end; a power
+loss at any step, with the names not yet synced on disk or not; and an open that crashes in turn.
+It starts as a full log that is up, and as one the release before left: down, its successor
+durable and unlisted.
+
+**Invariants.** `OpensAfterAnyCrash`, `FullIsNotFenced` (a full log goes on: it is refused an
+append, not fenced) and `ListedIsDurable` (the manifest lists no segment that is not there). Each
+rule has a config that turns it off and fails:
+
+| Config | Rule off | Fails |
+|---|---|---|
+| `MC_full_nocheck` | the roll asks for the manifest's room before it renames the spare | `FullIsNotFenced` |
+| `MC_full_adopt` | the open does not adopt an empty successor the manifest has no room for | `OpensAfterAnyCrash` |
+| `MC_full_leave` | it removes it, rather than leave it there: an append moves the log's end off the LSN its header names, and the next open refuses it | `OpensAfterAnyCrash` |
+| `MC_full_nosync` | the removal is synced before the log takes an append | `OpensAfterAnyCrash` |
+
+`MC_full`, every rule on, is exhaustive (251 states). The code against a reference that takes the
+same steps: `props_full_manifest::a_log_at_its_manifest_s_room_agrees_with_the_model`
+(`crates/storage/tests/log.rs`: appends, drops, restarts with write caching and without, a roll
+crashed at each of its steps, from the successor the release before left and without it);
+`model_full` (`crates/storage/tests/sim_disk.rs`) loses the power after the open that removed the
+successor. `props_full_manifest::a_full_log_opens_again_refuses_appends_and_goes_on_once_retention_makes_room`
+failed first ("manifest exceeds 65536 bytes (1337 segments)", at the first reopen). A successor
+that holds anything, whole or damaged, is refused and kept
+(`a_full_log_s_successor_that_holds_anything_is_refused_and_kept`): nothing is appended to a
+segment before a manifest lists it. A full log whose active segment is of an older format, which
+the open rolls past, opens too
+(`a_full_log_whose_active_segment_is_of_format_2_opens_and_rolls_once_there_is_room`).
+
+**Not modelled.** The manifest's torn slot (`SegmentRoll`), and what a node's retention pass does
+in a full log: a copy forward of what a stream retains needs room as an append does, and the pass
+that needs one drops nothing (docs/MEMORY.md, "A full manifest").
 
 ### Kani proofs in `crates/storage`
 
