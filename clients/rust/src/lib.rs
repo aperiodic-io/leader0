@@ -2290,8 +2290,6 @@ impl<R: Rebuild> Consumer<R> {
 
     /// `read_back` from `node`: false if it does not hold every batch from where it says the
     /// window starts.
-    /// Limitation: it says the first batch it holds in the window; one it misses before that is
-    /// not noticed, and a later copy of its id is delivered
     async fn read_back_from(
         &mut self,
         node: usize,
