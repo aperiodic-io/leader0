@@ -56,8 +56,10 @@ impl Compactor {
     /// the next.
     pub async fn pass(&mut self, now: u64) -> Result<()> {
         let prefix = self.st.prefix.clone();
-        if let Some(table) = self.st.table.as_mut() {
-            self.x.missed(&prefix, table, false).await?;
+        // (one it fails to follow, made again say, is read whole at the next pass)
+        if let Some(mut table) = self.st.table.take() {
+            self.x.missed(&prefix, &mut table, false).await?;
+            self.st.table = Some(table);
         } else {
             let table = self.x.read_log_table(&prefix).await?;
             if table.next == 0 {
@@ -352,6 +354,33 @@ mod model_compactor {
         let want: Vec<_> = (0..seq).map(|s| (1, s)).collect();
         assert_eq!(rows(table.path()).await, want);
         assert_eq!((c.merged(), files(table.path()).await.len()), (1, 1));
+    }
+
+    /// Why: a table made again where the last was (its directory emptied) is not the one read:
+    /// the pass that finds so fails, and the next reads the new one.
+    #[tokio::test]
+    async fn a_table_made_again_is_read_at_the_next_pass() {
+        let table = tempfile::tempdir().unwrap();
+        let mut c = Compactor::open(&table_cfg(table.path(), 2)).unwrap();
+        for n in [5, 2] {
+            let data = tempfile::tempdir().unwrap();
+            let node = node(data.path(), table.path()).await;
+            for seq in 0..n {
+                export(&node, 1, seq).await;
+            }
+            if n == 2 {
+                let e = c.pass(now()).await.unwrap_err();
+                assert!(format!("{e:#}").contains("made again"), "{e:#}");
+            }
+            c.pass(now()).await.unwrap();
+            let want: Vec<_> = (0..n).map(|s| (1, s)).collect();
+            assert_eq!(rows(table.path()).await, want);
+            assert_eq!(files(table.path()).await.len(), 1);
+            node.shutdown().await;
+            for e in std::fs::read_dir(table.path()).unwrap().flatten() {
+                std::fs::remove_dir_all(e.path()).unwrap();
+            }
+        }
     }
 
     /// Why: a table's log grows till its cleanup. A pass reads the commits since the last alone,

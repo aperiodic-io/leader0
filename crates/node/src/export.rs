@@ -2706,7 +2706,7 @@ impl<X: Ext> Exporter<X> {
     /// writer took it, which `missed` then reads. An error may be of a commit that landed: the
     /// table read again says.
     pub async fn land(&self, prefix: &Path, table: &Table, bytes: &[u8]) -> Result<bool> {
-        if self.cleaned_up(prefix, table).await?.is_some() {
+        if self.past(prefix, table).await?.is_some() {
             return Ok(false);
         }
         let at = commit_path(prefix, table.next);
@@ -2717,27 +2717,26 @@ impl<X: Ext> Exporter<X> {
         }
     }
 
-    /// The table as it is, if the log was cleaned up past `table` (the ExportShared model's
-    /// `look`): Delta deletes the commits a checkpoint covers, and the version after `table`'s
-    /// is then free though taken. None: its last commit is there, or is the log's newest.
-    async fn cleaned_up(&self, prefix: &Path, table: &Table) -> Result<Option<Table>> {
-        let last = commit_path(prefix, table.next - 1);
-        match self
-            .call(
-                "HEAD",
-                object_store::ObjectStoreExt::head(self.store(), &last),
-            )
-            .await
-        {
-            Err(object_store::Error::NotFound { .. }) => {}
-            there => return Ok(there.map(|_| None)?),
+    /// The table as it is, if the log says a version past `table`'s (the ExportShared model's
+    /// `look`). Delta's cleanup deletes the commits a checkpoint covers, in any order, so the
+    /// version after `table`'s may be free though taken: any later file of the log says so,
+    /// and `table`'s last commit still there says nothing. None: `table` is the newest.
+    async fn past(&self, prefix: &Path, table: &Table) -> Result<Option<Table>> {
+        let (dir, last) = (prefix.clone().join("_delta_log"), table.next - 1);
+        let from = dir.clone().join(format!("{last:020}"));
+        let listed = self.list_after(&dir, &from).await?;
+        let newest = (listed.iter())
+            .filter_map(|m| m.location.filename()?.get(..20)?.parse().ok())
+            .max();
+        if newest == Some(last) {
+            return Ok(None);
         }
         let now = self.read_log_table(prefix).await?;
         ensure!(
-            now.next >= table.next && now.layout == table.layout && now.schema == table.schema,
+            now.next > table.next && now.layout == table.layout && now.schema == table.schema,
             "export: the table at {prefix} was made again since it was read"
         );
-        Ok((now.next > table.next).then_some(now))
+        Ok(Some(now))
     }
 
     /// The versions other writers committed past `table`, applied; `need`: one is there.
@@ -2749,7 +2748,7 @@ impl<X: Ext> Exporter<X> {
             table.apply(&bytes)?;
         }
         if table.next == was
-            && let Some(now) = self.cleaned_up(prefix, table).await?
+            && let Some(now) = self.past(prefix, table).await?
         {
             *table = now;
         }
@@ -5315,8 +5314,9 @@ mod model_export {
     }
 
     /// Two nodes that export to one table, each its own writer's log: `a` read it, then `b`
-    /// committed on, and the log was cleaned up to `b`'s checkpoint. With what was appended.
-    async fn cleaned_up() -> (Vec<tempfile::TempDir>, Arc<LocalNode>, Vec<Event>) {
+    /// committed on, and the log was cleaned up to `b`'s checkpoint, the last commit `a` read
+    /// left there if `kept` (its delete failed, or is yet to come). With what was appended.
+    async fn cleaned_up(kept: bool) -> (Vec<tempfile::TempDir>, Arc<LocalNode>, Vec<Event>) {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let open = |i: usize| {
             let mut c = config(dirs[i].path(), dirs[2].path());
@@ -5331,7 +5331,16 @@ mod model_export {
         for seq in 0..5 {
             sent.push(export_of(&b, 2, seq).await);
         }
+        let last = dirs[2]
+            .path()
+            .join("_delta_log")
+            .join(format!("{:020}.json", 2));
+        let bytes = std::fs::read(&last).unwrap();
         clean_log(dirs[2].path());
+        assert!(!last.exists());
+        if kept {
+            std::fs::write(&last, bytes).unwrap();
+        }
         (dirs, a, sent)
     }
 
@@ -5355,20 +5364,22 @@ mod model_export {
     /// and what it commits there no reader finds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_after_the_log_was_cleaned_up_is_in_the_table() {
-        let (dirs, a, mut sent) = cleaned_up().await;
-        for seq in 2..4 {
-            sent.push(export_of(&a, 1, seq).await);
+        for kept in [false, true] {
+            let (dirs, a, mut sent) = cleaned_up(kept).await;
+            for seq in 2..4 {
+                sent.push(export_of(&a, 1, seq).await);
+            }
+            sent.sort();
+            assert_eq!(table(dirs[2].path()).await, sent, "{kept}");
+            let x = a.exporter.as_ref().unwrap();
+            assert_eq!(x.stats.failures.load(Relaxed), 0);
         }
-        sent.sort();
-        assert_eq!(table(dirs[2].path()).await, sent);
-        let x = a.exporter.as_ref().unwrap();
-        assert_eq!(x.stats.failures.load(Relaxed), 0);
     }
 
     /// Why: a merge is a commit too, and the files it removes are deleted after.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_merge_after_the_log_was_cleaned_up_is_in_the_table() {
-        let (dirs, a, mut sent) = cleaned_up().await;
+        let (dirs, a, mut sent) = cleaned_up(false).await;
         let x = a.exporter.as_ref().unwrap();
         {
             let mut states = x.state.lock().await;
@@ -6526,7 +6537,7 @@ mod model_export {
             export: true,
             ..Default::default()
         };
-        let more = serde_json::json!({ "dedup_window_ms": 200 });
+        let more = serde_json::json!({ "dedup_window_ms": 1000 });
         let classes = [("s", class.clone()), ("t", class)];
         let node = open_with(data.path(), table.path(), None, &classes, more).await;
         let mut seqs = std::collections::HashMap::new();
@@ -6547,7 +6558,7 @@ mod model_export {
         append("s", "b", b"x").await;
         append("t", "a", b"z").await;
         append("t", "b", b"z").await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         append("s", "a", b"y").await;
         append("t", "a", b"z").await;
         node.export_pass_at(crate::store::now_ms()).await.unwrap();
