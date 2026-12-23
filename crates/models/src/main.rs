@@ -200,7 +200,7 @@ mod tests {
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
-                ("list_log", list_log::cases().len(), 9),
+                ("list_log", list_log::cases().len(), 11),
                 ("list_pull", list_pull::cases().len(), 6),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
