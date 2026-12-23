@@ -188,13 +188,21 @@ type LastList = ((u64, u64), Arc<Rules>);
 /// versions), and, of a node new to the stream (`Node::gained`), those the nodes with an owner's
 /// log name (`named`, `Node::owner_lists`): it went by none of the lists the stream was placed by
 /// before, though a hand-off may have given it a log. Its config's list (version 0) need never have
-/// placed the stream: with no log of its own (`took`) it does not count itself for it, and goes by
-/// it only if none is named (OwnedSettle rule `old_counts`, `MC_owned_settle_config_counts`).
-fn to_meet(own: &[(u64, Vec<u32>)], took: bool, named: &[Vec<u32>]) -> Vec<(Ids, bool)> {
+/// placed the stream: the node counts itself for it only with a log (`took`) or a promise
+/// (`promised`) of its own, and with no log goes by it only if none is named (OwnedSettle rule
+/// `old_counts`, `MC_owned_settle_config_counts`). A joiner may have promised a stream by its config
+/// alone, and so count itself wrongly: no claim goes by that, for with none named every node asked
+/// that did not answer is one the node settled without (`Node::forgot_none_of`).
+fn to_meet(
+    own: &[(u64, Vec<u32>)],
+    took: bool,
+    promised: bool,
+    named: &[Vec<u32>],
+) -> Vec<(Ids, bool)> {
     let ids = |l: &Vec<u32>| l.iter().copied().collect();
     let own = (own.iter())
         .filter(|l| l.0 > 0 || took || named.is_empty())
-        .map(|l| (ids(&l.1), l.0 > 0 || took));
+        .map(|l| (ids(&l.1), l.0 > 0 || took || promised));
     own.chain(named.iter().map(|l| (ids(l), true))).collect()
 }
 
@@ -2260,8 +2268,8 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// As the node settles under its list (`hand_off`: every peer goes by it and was followed):
-    /// of each owned stream it holds some of and whose nodes changed (`moved`), the best copy of
-    /// enough of the stream's nodes by each list it went by since it last settled to meet every
+    /// of each owned stream it promised or holds some of and whose nodes changed (`moved`), the best
+    /// copy of enough of the stream's nodes by each list it went by since it last settled to meet every
     /// majority of them, to be taken (`take_copies`) as a hand-off's (`LocalNode::handed_copy`'s
     /// word: the log, how far it is held as gone, the mark, the checkpoint). Else it says 0 of the
     /// batches repair brought it, or counts them by an older owner's log, and a takeover from it numbers over what they acknowledged
@@ -2286,6 +2294,10 @@ impl<T: Tenancy> NodeOf<T> {
             .filter(|f| f.log.writer == OWNER)
             .map(|f| f.log.stream)
             .collect();
+        // (and those it promised an owner and holds no event of: OwnedSettle rule `asks_unheld`)
+        let fences = self.local.owned.fences()?.into_iter();
+        let promised: HashSet<String> = fences.map(|f| f.0).collect();
+        streams.extend(promised.iter().cloned());
         streams.sort();
         streams.dedup();
         // Limitation: one stream at a time; several at once if a list that moves many owned
@@ -2300,6 +2312,7 @@ impl<T: Tenancy> NodeOf<T> {
             };
             // (this node's copy is its own: counted, not asked)
             let mine = self.local.owned_control(look.clone()).await?;
+            let promised = promised.contains(stream);
             let took = matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
             let own: Vec<(u64, Vec<u32>)> = (since.iter())
                 .map(|l| (l.version, placed_by(stream, &l.nodes, &l.rules)))
@@ -2341,8 +2354,11 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 answered.insert(p.cfg.id);
             }
-            if let Some((n, of)) = unmet(&to_meet(&own, took, &named), &answered, self.local.cfg.id)
-            {
+            if let Some((n, of)) = unmet(
+                &to_meet(&own, took, promised, &named),
+                &answered,
+                self.local.cfg.id,
+            ) {
                 anyhow::bail!("{n} of {stream:?}'s {of} earlier nodes answered");
             }
             if let Some(c) = pulled(&copies) {
