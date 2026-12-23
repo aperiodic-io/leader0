@@ -1540,18 +1540,20 @@ mod model_owner_rpc {
 
     /// Claims `stream` through node `i` above `epoch`. A node sent the claim that did not answer
     /// may have run it (`MeshClient::once`: the claim is not sent again), so the client claims
-    /// again, at a newer epoch, which settles it. Once a node at most: its link to one that was
-    /// stopped is found dead only as it is used.
+    /// again, at a newer epoch, which settles it. Only after a link found dead as it is used,
+    /// which fails at once and once a node at most: a claim that hangs fails the test.
     async fn claim(c: &Cluster, i: usize, stream: &str, epoch: &mut u64) -> Result<Owner, Error> {
-        let mut unanswered = 0;
+        let mut dead = 0;
         loop {
             *epoch += 1;
+            let asked = std::time::Instant::now();
             match Owner::takeover_on(c.mc.clone(), i, stream, *epoch).await {
                 Err(e)
                     if format!("{e:#}").contains("was sent the request and did not answer")
-                        && unanswered < c.nodes.len() =>
+                        && asked.elapsed() < Duration::from_secs(5)
+                        && dead < c.nodes.len() =>
                 {
-                    unanswered += 1;
+                    dead += 1;
                 }
                 r => return r,
             }
