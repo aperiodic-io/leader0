@@ -2906,6 +2906,57 @@ mod props {
         assert_eq!((p.0, p.2), (Some(vec![("w".into(), 1, 2)]), 1));
     }
 
+    /// Why: a node that answers `end` with a kind no end has, or none, is not counted among those
+    /// that said it: counted, the end would be one too few nodes gave, before an acknowledged batch.
+    #[tokio::test]
+    async fn an_end_answered_by_another_kind_is_no_end() {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let none = ControlResp::Cursor {
+            cursor: None,
+            order: vec![],
+            generation: 0,
+        };
+        for said in [ControlResp::Committed, none] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let node = format!("tcp://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                    let nodes = ControlResp::Nodes {
+                        nodes: vec![Member {
+                            id: 0,
+                            domain: "".into(),
+                            addr: "".into(),
+                        }],
+                        dedup: None,
+                        earlier: 0,
+                    };
+                    let (kind, r) = match f.kind {
+                        Kind::Hello => (
+                            Kind::Hello,
+                            crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                        ),
+                        _ => {
+                            let r = match serde_json::from_slice(&f.body).unwrap() {
+                                Control::Nodes { .. } => &nodes,
+                                _ => &said,
+                            };
+                            (Kind::ControlResp, serde_json::to_vec(r).unwrap())
+                        }
+                    };
+                    let mut b = bytes::BytesMut::new();
+                    Frame::new(kind, f.req_id, r.into()).encode_into(&mut b);
+                    c.write_all(&b).await.unwrap();
+                }
+            });
+            let e = Client::connect(&[&node], "t").unwrap().end("s").await;
+            let e = format!("{:#}", anyhow::Error::from(e.unwrap_err()));
+            assert!(e.contains("unexpected answer"), "{e}");
+        }
+    }
+
     /// Why: a group resumes where it committed (`Client::commit`, `Start::Committed`), and one
     /// with nothing committed starts where it is told: the stream's end as its nodes say it
     /// (`Client::end`, `Start::End`). A scripted node of one copy, which keeps what it is
