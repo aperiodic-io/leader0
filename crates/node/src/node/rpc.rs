@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::addon::Addon;
+use leader0_wire::control::Level;
 
 impl<A: Addon> LocalNode<A> {
     /// A live feed's batches in log order: `b` if it is due, and the batches it releases, by id
@@ -292,6 +293,9 @@ impl<A: Addon> LocalNode<A> {
             let request = f.body;
             drop(body);
             let room = out.room(answer_bound(&c)).await;
+            // (held until the answer is made: `suspend`. After the room, which a client that
+            // reads nothing keeps it waiting for)
+            let _admitted = self.admit_control(&c, ident)?;
             // (applied again, a delete forgets a writer that started in between: an earlier change)
             let once = matches!(c, Control::Delete { .. } | Control::DeleteOwned { .. });
             let answer = x
@@ -310,6 +314,7 @@ impl<A: Addon> LocalNode<A> {
         // the request is parsed: its bytes are gone, and the answer's room comes first
         drop((f, body));
         let room = out.room(answer_bound(&c)).await;
+        let _admitted = self.admit_control(&c, ident)?;
         Ok((self.serve_control(c, id, ident).await?, room))
     }
 
@@ -390,6 +395,16 @@ impl<A: Addon> LocalNode<A> {
                         return reject(b.ident());
                     }
                 }
+                // (a suspended prefix: asked again, of this node or another, until it is lifted. A
+                // tenant's audit record is the cluster's own, and goes on)
+                let audited = |s: &str| self.cfg.audit && crate::keys::is_audit(s.as_bytes());
+                let _admitted = match stream.filter(|s| !audited(s)) {
+                    Some(s) => match self.admit(s, Level::Writes) {
+                        Ok(a) => Some(a),
+                        Err(_) => return unknown(&batch),
+                    },
+                    None => None,
+                };
                 if let Some((crc, why)) = client_refuses(ident, &batch) {
                     tracing::debug!("append refused: {why}");
                     return reject(crc);
@@ -554,9 +569,20 @@ impl<A: Addon> LocalNode<A> {
                     return self.serve_control(own, id, ident).await;
                 }
                 self.allow(ident, Need::Write(req.stream()))?;
-                if let OwnerReq::Fork { from, .. } = &req {
-                    self.allow(ident, Need::Read(from))?;
-                }
+                let level = match &req {
+                    OwnerReq::Read { .. } | OwnerReq::Control { .. } | OwnerReq::Current { .. } => {
+                        Level::Reads
+                    }
+                    _ => Level::Writes,
+                };
+                let _admitted = self.admit(req.stream(), level)?;
+                let _from = match &req {
+                    OwnerReq::Fork { from, .. } => {
+                        self.allow(ident, Need::Read(from))?;
+                        Some(self.admit(from, Level::Reads)?)
+                    }
+                    _ => None,
+                };
                 // (the cluster's owner, else this node's own: `Ext::owner`)
                 let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
                     Some(cluster) => cluster.await,
@@ -854,6 +880,8 @@ impl<A: Addon> LocalNode<A> {
             | Control::Placement { .. }
             | Control::Place { .. }
             | Control::Voters { .. }
+            | Control::Suspend { .. }
+            | Control::Suspension { .. }
             | Control::Lacks { .. }
             | Control::Inventory { .. }) => {
                 let x = self

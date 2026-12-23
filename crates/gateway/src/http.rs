@@ -1047,9 +1047,13 @@ fn appended(
 /// An append stored, metered as the tenant's: `logical` is the event's length as a reader
 /// gets it back (whichever way it was sent), `wire` the body's bytes.
 pub fn metered(tenant: &Tenant, logical: usize, wire: usize) {
-    tenant.meter(Use::AppendedEvents, 1);
-    tenant.meter(Use::AppendedBytes, logical as u64);
-    tenant.meter(Use::AppendedWireBytes, wire as u64);
+    metered_to(&*tenant.held, logical, wire);
+}
+
+fn metered_to(held: &dyn admit::Held, logical: usize, wire: usize) {
+    held.meter(Use::AppendedEvents, 1);
+    held.meter(Use::AppendedBytes, logical as u64);
+    held.meter(Use::AppendedWireBytes, wire as u64);
 }
 
 /// What a read answers with, and what a tail sends as one message: the events, and the

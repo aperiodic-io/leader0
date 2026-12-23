@@ -174,7 +174,29 @@ impl Http {
                 let at = serde_json::json!({
                     "writer": writer, "epoch": epoch, "seq": seq, "next_seq": p.position().1,
                 });
-                match p.sync().await {
+                // (a task of its own, with the request's room: a client that hangs up leaves its
+                // append going on, and what it stored is metered, as its retry's will not be)
+                let (held, wire) = (tenant.held.clone(), body.len());
+                let one = p.position().1 - seq == 1; // (batch: else several, in as many events)
+                let task = tokio::spawn(async move {
+                    let _room = _room;
+                    let r = p.sync().await;
+                    // (an event stored in part is its retry's to complete, and metered then)
+                    if r.is_err() && !one {
+                        return r;
+                    }
+                    let mut meter = Box::pin(async move {
+                        if p.stored().await > 0 {
+                            metered_to(&*held, logical, wire);
+                        }
+                    });
+                    // (before its answer, unless a slower node's `Ok` may still come)
+                    if futures_util::poll!(&mut meter).is_pending() {
+                        tokio::spawn(meter);
+                    }
+                    r
+                });
+                match task.await.expect("the append's task") {
                     Err(e) if e.downcast_ref::<Refused>().is_some() => {
                         let why = format!(
                             "{e:#}: the key names other bytes, or a log the stream takes no \
@@ -192,7 +214,7 @@ impl Http {
             }
         };
         match stored {
-            Ok(at) => Ok(appended(tenant, (at, logical), body.len())),
+            Ok(at) => Ok(json(StatusCode::OK, at)),
             Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
         }
     }

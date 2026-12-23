@@ -343,6 +343,22 @@ fn fly(
     futures::future::join(std::future::ready(i), a)
 }
 
+/// An append's outcome `r`, and whether any node says `Ok` of it, the attempts left `flying`
+/// waited for: another may have said `Duplicate` of what this same append stored.
+fn settled(
+    r: Result<Receipt>,
+    flying: Flying,
+) -> (Result<Receipt>, impl Future<Output = bool> + Send + 'static) {
+    let ok = r.as_ref().is_ok_and(|r| r.ack.status == AckStatus::Ok);
+    let stored = async move {
+        let is_ok = |a: &Ack| a.status == AckStatus::Ok;
+        ok || flying
+            .any(async |(_, r)| matches!(r, Ok(Ok(Ok(a))) if is_ok(&a)))
+            .await
+    };
+    (r, stored)
+}
+
 pub struct MeshClient {
     /// The nodes the client was given, then those it learned of (`nodes_of`): a node keeps
     /// its index.
@@ -678,7 +694,7 @@ impl MeshClient {
     /// twin at a node that does not hold the stream is passed on to the slow ones it was sent
     /// for), and failed over to the client's other nodes once none of `nodes` is in flight.
     pub async fn append_to(&self, nodes: &[usize], batch: &Bytes, copies: u8) -> Result<Receipt> {
-        self.append_started(nodes, batch, copies, None).await
+        self.append_started(nodes, batch, copies, None).await.0
     }
 
     /// `append_to`'s first attempt, at `nodes[0]`, queued in that node's next frame before this
@@ -724,18 +740,21 @@ impl MeshClient {
         Started { node: i, answer }
     }
 
-    /// `append_to`, its first attempt `first` (`start_append`) already sent.
+    /// `append_to`, its first attempt `first` (`start_append`) already sent. With it, whether a
+    /// node says `Ok`, of this answer and those still to come (`settled`).
     pub async fn append_started(
         &self,
         nodes: &[usize],
         batch: &Bytes,
         copies: u8,
         first: Option<Started>,
-    ) -> Result<Receipt> {
+    ) -> (Result<Receipt>, impl Future<Output = bool> + Send + 'static) {
         let deadline = self.append_deadline;
         let mut flying = Flying::new();
-        self.append_within(nodes, batch, copies, first, deadline, false, &mut flying)
-            .await
+        let r = self
+            .append_within(nodes, batch, copies, first, deadline, false, &mut flying)
+            .await;
+        settled(r, flying)
     }
 
     /// One round of `append` for a caller that waits no longer for this client than this client
@@ -743,8 +762,7 @@ impl MeshClient {
     /// node sent it once from `start`, hedged after a third of `rpc_timeout` at most, and the outcome unknown once none is left or an
     /// `rpc_timeout` has passed. Asked one after another, a node that takes the request and
     /// answers nothing (frozen) used up the caller's wait before the next was asked.
-    /// With it, whether a node says `Ok`, of this answer and those still to come, once that is
-    /// known: another may have said `Duplicate` of what this same append stored.
+    /// With it, whether a node says `Ok`, of this answer and those still to come (`settled`).
     pub async fn append_round(
         &self,
         start: usize,
@@ -760,14 +778,7 @@ impl MeshClient {
         let r = self
             .append_within(&order, batch, copies, first, deadline, true, &mut flying)
             .await;
-        let ok = r.as_ref().is_ok_and(|r| r.ack.status == AckStatus::Ok);
-        let stored = async move {
-            let is_ok = |a: &Ack| a.status == AckStatus::Ok;
-            ok || flying
-                .any(async |(_, r)| matches!(r, Ok(Ok(Ok(a))) if is_ok(&a)))
-                .await
-        };
-        (r, stored)
+        settled(r, flying)
     }
 
     /// `append_started`, for `deadline`; with `once_each`, over once each node was sent the batch.
@@ -2933,6 +2944,7 @@ mod model_append_many {
         let r = client
             .append_started(&[0, 1], &b, 1, Some(first))
             .await
+            .0
             .unwrap();
         assert_eq!(r.node, 1);
         assert!(
