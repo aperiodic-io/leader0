@@ -518,6 +518,7 @@ impl Client {
             open: false,
             gate: Default::default(),
             riders: 0,
+            stored: Default::default(),
         }
     }
 
@@ -1357,6 +1358,8 @@ pub struct Producer<T: Transform = Plain> {
     gate: Arc<std::sync::Mutex<Gate>>,
     /// The riders in flight, which `MAX_IN_FLIGHT` does not count: the batches do (`hold`).
     riders: usize,
+    /// The batches a node said `Ok` of, and those answered whose other answers are still to come.
+    stored: tokio::sync::watch::Sender<(u64, u64)>,
 }
 
 impl<T: Transform> Producer<T> {
@@ -1364,6 +1367,19 @@ impl<T: Transform> Producer<T> {
     /// takes.
     pub fn position(&self) -> (&LogId, u64) {
         (&self.log, self.next_seq + self.events.len() as u64)
+    }
+
+    /// How many of its batches answered so far were stored by this producer, as they were sent
+    /// (flushes may share one): not one the nodes said they held before, sent again by a
+    /// `producer_at` that resumes. A batch sent to a second node while the first is slow may be
+    /// answered by the second, which held it by then: this waits for the first's answer too, or
+    /// its timeout. One whose first answer was lost may be said held, and one sent again after its
+    /// deadline counts for each time a node stored it. 0 after a `sync`: nothing new, as far as
+    /// the nodes said.
+    pub async fn stored(&self) -> u64 {
+        let mut stored = self.stored.subscribe();
+        // (the producer holds a sender, so there is one)
+        stored.wait_for(|s| s.1 == 0).await.map_or(0, |s| s.0)
     }
 
     /// Payloads go as one compressed block per batch (on by default, zstd: `set_batch_codec`).
@@ -1429,6 +1445,7 @@ impl<T: Transform> Producer<T> {
             open: false,
             gate: Default::default(),
             riders: 0,
+            stored: Default::default(),
         }
     }
 
@@ -1931,7 +1948,7 @@ impl<T: Transform> Producer<T> {
         b: impl Future<Output = anyhow::Result<(Bytes, Option<mesh::Started>)>> + Send + 'static,
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
-        let (gone, order) = (self.moved.clone(), self.tries.clone());
+        let (gone, order, stored) = (self.moved.clone(), self.tries.clone(), self.stored.clone());
         #[cfg(test)]
         let answer = gate.lock().expect("the gate").answer.clone();
         tokio::spawn(async move {
@@ -1941,7 +1958,21 @@ impl<T: Transform> Producer<T> {
                 if let Some(a) = answer {
                     return a(b).await;
                 }
-                mc.append_started(&order, &b, copies, first).await.map(|r| {
+                let (r, any) = mc.append_started(&order, &b, copies, first).await;
+                match &r {
+                    Ok(r) if r.ack.status == proto::AckStatus::Ok => {
+                        stored.send_modify(|s| s.0 += 1)
+                    }
+                    // (counted as waited for before this answer is told: `stored`)
+                    _ => {
+                        stored.send_modify(|s| s.1 += 1);
+                        tokio::spawn(async move {
+                            let any = any.await;
+                            stored.send_modify(|s| *s = (s.0 + any as u64, s.1 - 1));
+                        });
+                    }
+                }
+                r.map(|r| {
                     if moved(to, r.node, &r.ack.nodes) {
                         gone.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -6495,13 +6526,22 @@ mod model_send_order {
     use crate::proto::{Ack, AckStatus, Frame, Member};
     use tokio::io::AsyncWriteExt;
 
-    /// A node that acks every append after `delay`, and records the first sequence of each
-    /// batch in the order the batches came, frame by frame.
+    /// A node that acks every append after `delay` (`Duplicate` for a sequence it was sent
+    /// before), and records the first sequence of each batch in the order the batches came,
+    /// frame by frame.
     async fn recording(delay: std::time::Duration) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        (one_of(delay, got.clone(), true).await, got)
+    }
+
+    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is, or not.
+    async fn one_of(
+        delay: std::time::Duration,
+        g: Arc<parking_lot::Mutex<Vec<u64>>>,
+        says: bool,
+    ) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
-        let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        let g = got.clone();
         tokio::spawn(async move {
             while let Ok((c, _)) = l.accept().await {
                 let g = g.clone();
@@ -6525,9 +6565,13 @@ mod model_send_order {
                                 for p in parts {
                                     let (_, batch) = proto::decode_append(p).unwrap();
                                     let seq = Batch::parse(batch.clone()).unwrap().id.first_seq;
+                                    let held = g.lock().contains(&seq);
                                     g.lock().push(seq);
                                     acks.push(Ack {
-                                        status: AckStatus::Ok,
+                                        status: match held {
+                                            true => AckStatus::Duplicate,
+                                            false => AckStatus::Ok,
+                                        },
                                         copies: 1,
                                         nodes: vec![0],
                                         crc: proto::ack_crc(proto::batch_ident(&batch)),
@@ -6547,6 +6591,7 @@ mod model_send_order {
                                 });
                                 continue;
                             }
+                            _ if !says => Frame::new(Kind::ControlResp, f.req_id, "null".into()),
                             _ => {
                                 let m = Member {
                                     id: 0,
@@ -6571,7 +6616,7 @@ mod model_send_order {
                 });
             }
         });
-        (addr, got)
+        addr
     }
 
     /// Why: each batch's append was a task of its own, which joined its connection's frame when
@@ -6607,6 +6652,50 @@ mod model_send_order {
             got.len()
         );
         assert!(got.len() > 1, "{got:?}");
+    }
+
+    /// Why: a door meters a request by what its producer stored: its first try's batches, those
+    /// a later try adds, and nothing for one that only repeats them.
+    #[tokio::test]
+    async fn a_producer_says_how_many_of_its_batches_it_stored() {
+        let (addr, _) = recording(std::time::Duration::ZERO).await;
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        for (batches, stored) in [(1, 1), (3, 2), (3, 0)] {
+            let mut p = client.producer_at("s", "w", 1, 0);
+            for n in 0..batches {
+                p.send(7, b"", &[n]);
+                p.sync().await.unwrap(); // (a flush while others are unanswered joins their batch)
+            }
+            assert_eq!(told(&p).await, stored, "{batches} batches");
+        }
+    }
+
+    /// `stored`, which waits no longer than its nodes' answers.
+    async fn told(p: &Producer) -> u64 {
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, p.stored()).await.expect("told")
+    }
+
+    /// Why: a batch's second node may say it held the batch before the first, slow, says it
+    /// stored it. Its producer goes on at once, and `stored` waits for the first's answer.
+    #[tokio::test]
+    async fn a_batch_a_slow_node_stored_counts_once_that_node_says_so() {
+        let late = std::time::Duration::from_millis(500);
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        let slow = one_of(late, got.clone(), false).await;
+        let quick = one_of(std::time::Duration::ZERO, got.clone(), false).await;
+        let client = Client::connect(&[slow.as_str(), quick.as_str()], "tok").unwrap();
+        let mut streams = (0..).map(|i| i.to_string());
+        let s = streams.find(|s| client.preferred(s) == 0).unwrap();
+        let mut p = client.producer_at(&s, "w", 1, 0);
+        p.send(7, b"", b"x");
+        let begun = crate::clock::now();
+        p.sync().await.unwrap();
+        assert!(
+            crate::clock::now() - begun < late,
+            "answered by the quick node"
+        );
+        assert_eq!(told(&p).await, 1);
     }
 }
 
