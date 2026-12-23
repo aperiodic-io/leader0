@@ -7814,6 +7814,30 @@ mod model_acked {
         }
     }
 
+    /// Why: a client whose list is behind sends an append to a node the stream has left. That
+    /// node stores nothing and says Unknown, which the client sends again, to another node:
+    /// Rejected would end the append, of a batch the stream's own nodes take (`Confine`).
+    #[tokio::test]
+    async fn an_append_at_a_node_the_stream_has_left_is_to_be_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        let other = nodes[1].local.cfg.id;
+        let list = nodes[0].members().nodes.clone();
+        let list = list.into_iter().filter(|m| m.id == other).collect();
+        assert!(nodes[0].adopt(1, list).await.unwrap());
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let (ack, _) = nodes[0].append_timed(1, bytes, vec![]).await;
+        assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 0));
+        assert_eq!(ack.nodes, [0u32; 0]);
+        let id = BatchId { log, first_seq: 0 };
+        assert!(nodes[0].local.store.get(&id).is_none());
+    }
+
     /// Why: the re-send is only for what the peer is counted for once the append's own attempts
     /// are over: one still in flight is the append's to send, and a batch counted for another
     /// peer only is not this peer's (sent to it, it would take a copy it is not one of).
