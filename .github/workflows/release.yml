@@ -64,25 +64,27 @@ jobs:
       python: ${{ steps.v.outputs.python }}
       npm: ${{ steps.v.outputs.npm }}
       sha: ${{ steps.v.outputs.sha }}
-      docs_only: ${{ steps.changed.outputs.docs_only }}
+      skip_build: ${{ steps.changed.outputs.skip_build }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 0, ref: "${{ env.RELEASE_REF }}" }
-      # Documentation-only pull requests still run this check (it validates the version references
-      # and release machinery) but skip the artifact builds below.
+      # A pull request that can change no artifact (documentation, or only crates no release ships:
+      # `scripts/ci-paths.py released`) still runs this check (it validates the version references
+      # and release machinery) but skips the artifact builds below.
       - id: changed
         env:
           EVENT: "${{ github.event_name }}"
-          BASE: "${{ github.event.pull_request.base.sha || github.event.before }}"
-          HEAD: "${{ github.event.pull_request.head.sha || github.sha }}"
+          BASE: "${{ github.event.pull_request.base.sha }}"
+          HEAD: "${{ github.event.pull_request.head.sha }}"
         run: |
-          docs_only=false
-          if [ "$EVENT" = pull_request ] && [ -n "$BASE" ] \
-            && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
-            && scripts/docs-only.sh "$BASE" "$HEAD"; then
-            docs_only=true
+          skip_build=false
+          if [ "$EVENT" = pull_request ]; then
+            released=$(scripts/ci-paths.py released "$BASE...$HEAD")
+            if [ "$released" = false ] || scripts/docs-only.sh "$BASE" "$HEAD"; then
+              skip_build=true
+            fi
           fi
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "skip_build=$skip_build" >> "$GITHUB_OUTPUT"
       - id: v
         env: { EVENT: "${{ github.event_name }}", REF_TYPE: "${{ github.ref_type }}", REF_NAME: "${{ github.ref_name }}", NPM_PUBLISH: "${{ vars.NPM_PUBLISH }}", TAG: "${{ inputs.tag }}" }
         run: |
@@ -150,7 +152,7 @@ jobs:
   # THIRD-PARTY.txt.
   build:
     needs: check
-    if: needs.check.outputs.docs_only != 'true'
+    if: needs.check.outputs.skip_build != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env: { V: "${{ needs.check.outputs.version }}" }
@@ -208,7 +210,7 @@ jobs:
 
   crates:
     needs: check
-    if: needs.check.outputs.docs_only != 'true'
+    if: needs.check.outputs.skip_build != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -223,7 +225,7 @@ jobs:
 
   npm:
     needs: check
-    if: needs.check.outputs.docs_only != 'true'
+    if: needs.check.outputs.skip_build != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults: { run: { working-directory: clients/typescript } }
@@ -243,7 +245,7 @@ jobs:
 
   python:
     needs: check
-    if: needs.check.outputs.docs_only != 'true'
+    if: needs.check.outputs.skip_build != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -263,7 +265,7 @@ jobs:
 
   go:
     needs: check
-    if: needs.check.outputs.docs_only != 'true'
+    if: needs.check.outputs.skip_build != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults: { run: { working-directory: clients/go } }

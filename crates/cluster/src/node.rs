@@ -26,6 +26,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod follow;
+
 mod lists;
 
 mod peer;
@@ -481,6 +483,13 @@ fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
     )
 }
 
+/// `placed_by`, as the list's members.
+fn members_on(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<Member> {
+    (placed_by(stream, nodes, rules).into_iter())
+        .filter_map(|id| nodes.iter().find(|n| n.id == id).cloned())
+        .collect()
+}
+
 /// The list the node last adopted (in streams.redb, `Db::placement`), else its config's (itself
 /// and its peers), whether it has handed off every stream the list took from it, and the lists
 /// since it last settled. A placement.json is refused (`no_placement_file`: `leader0-node
@@ -782,6 +791,8 @@ pub struct NodeOf<T: Tenancy> {
     inventory_frontiers: AtomicU64,
     dropped_frontiers: AtomicU64,
     repair_lock: tokio::sync::Mutex<()>,
+    /// Held while a follow fetches a writer log (`fetch_missing`), by a hash of the log.
+    fetching: [tokio::sync::Mutex<()>; 64],
     /// Batches this node accepted that a peer it sent them to has not confirmed, by log and
     /// first sequence: (end sequence, checksum, those peers). A peer confirms by repair's
     /// inventory of its log (`confirm`). By log in order: a pass re-sends from it log by log
@@ -1013,6 +1024,7 @@ impl<T: Tenancy> NodeOf<T> {
             inventory_frontiers: Default::default(),
             dropped_frontiers: Default::default(),
             repair_lock: Default::default(),
+            fetching: std::array::from_fn(|_| Default::default()),
             under: Default::default(),
             tail: Arc::new(tokio::sync::Semaphore::new(
                 (local.cfg.inflight_bytes).min(tokio::sync::Semaphore::MAX_PERMITS),
@@ -1288,8 +1300,8 @@ impl<T: Tenancy> NodeOf<T> {
         let ids = std::iter::once(self.local.cfg.id).chain(peers.iter().map(|p| p.cfg.id));
         let all: Vec<u32> = ids.filter(|id| heard.contains(id)).collect();
         let t = crate::clock::now();
-        let (ack, dup) = self.append_waiting(n.min(2) as u8, all, b, peers).await;
-        self.local.appended(&ack, dup, t);
+        let ack = self.append_waiting(n.min(2) as u8, all, b, peers).await;
+        self.local.appended(&ack, t);
         anyhow::ensure!(
             ack.copies as usize >= n.min(2),
             "delete not acknowledged: {ack:?}"
@@ -1461,6 +1473,11 @@ impl<T: Tenancy> NodeOf<T> {
             }
         });
         let node = Arc::downgrade(self);
+        let grace = self
+            .local
+            .cfg
+            .replace_voters_after_ms
+            .map(Duration::from_millis);
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;
@@ -1489,6 +1506,12 @@ impl<T: Tenancy> NodeOf<T> {
                         let nodes = m.nodes.iter().map(|m| m.id as u64).collect();
                         // (version 0 is this node's own config: an operator's list may be newer)
                         let _ = c.reconcile(&nodes, m.version > 0).await;
+                        let Some(grace) = grace else { return };
+                        let list = (m.nodes.iter())
+                            .map(|m| (m.id as u64, m.domain.clone()))
+                            .collect();
+                        let swap = c.replace_voter(&list, m.version > 0, grace).await;
+                        let _ = swap.inspect_err(|e| tracing::warn!("no voter is replaced: {e:#}"));
                     }));
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
@@ -1839,15 +1862,12 @@ impl<T: Tenancy> NodeOf<T> {
             | Control::Scope { .. }
             | Control::ScopeOf { .. }) => T::request(self, c).await?,
             Control::Nodes { stream } => {
-                let m = self.members();
-                let member = |id| m.nodes.iter().find(|n| n.id == id).cloned();
+                let asks = !matches!(ident, Ident::Peer(..));
+                let (nodes, earlier) = self.named(&stream, asks).await?;
                 ControlResp::Nodes {
-                    nodes: self
-                        .nodes_of(&stream)
-                        .into_iter()
-                        .filter_map(member)
-                        .collect(),
+                    nodes,
                     dedup: self.local.dedup_window(),
+                    earlier,
                 }
             }
             Control::Placement { have } => {
@@ -2146,6 +2166,86 @@ impl<T: Tenancy> NodeOf<T> {
             l.version == 0 || !placed_by(stream, &l.nodes, &l.rules).contains(&self.local.cfg.id)
         };
         self.holds(stream) && self.since.lock().iter().any(new)
+    }
+
+    /// The lists since the node last settled by which `stream` was on more nodes than now: its
+    /// nodes by each (ListChange, crates/models/src/lists.rs). A batch acknowledged by one of
+    /// them may be missing from more of the stream's nodes than a reader by the list now allows
+    /// for: `named`, `unsettled`. None of a stream of the nodes' own, which every node keeps.
+    fn fewer(&self, stream: &str) -> Vec<Vec<Member>> {
+        let since = self.since.lock();
+        if since.is_empty() || stream.starts_with("__") {
+            return vec![];
+        }
+        let m = self.members();
+        let now = placed_by(stream, &m.nodes, &m.rules).len();
+        (since.iter())
+            .map(|l| members_on(stream, &l.nodes, &l.rules))
+            .filter(|on| on.len() > now)
+            .collect()
+    }
+
+    /// The nodes a client is told `stream` is on (`Control::Nodes`), and how many of them, the
+    /// last, only the lists `fewer` names have. A reader is caught up once all but one of them
+    /// say they hold nothing more, so it waits for as many as those lists need (ListChange rule
+    /// `fewer_names`). A node that heard no peer since it started names none (`look_names`), nor
+    /// does one its own list leaves out (`out_names`): the others may have settled without it
+    /// under a list by which the stream is on more nodes. The latter `asks` one its list has,
+    /// for a client that knows no other address; that one, asked by a peer, asks no further.
+    async fn named(&self, stream: &str, asks: bool) -> Result<(Vec<Member>, u64)> {
+        let looked = self.look(false).await;
+        anyhow::ensure!(
+            looked,
+            "this node does not say where stream {stream:?} is: it has heard no peer since it \
+             started, and the list of nodes may have changed"
+        );
+        let m = self.members();
+        if !m.member {
+            let peers = match asks {
+                true => self.holders(stream),
+                false => vec![],
+            };
+            for p in peers {
+                if let Some(named) = self.named_by(&p, stream).await {
+                    return Ok(named);
+                }
+            }
+            bail!(
+                "this node does not say where stream {stream:?} is: the list of nodes leaves it out"
+            );
+        }
+        let mut named = match stream.starts_with("__") {
+            true => m.nodes.clone(),
+            false => members_on(stream, &m.nodes, &m.rules),
+        };
+        let now = named.len();
+        for n in self.fewer(stream).into_iter().flatten() {
+            if !named.iter().any(|k| k.id == n.id) {
+                named.push(n);
+            }
+        }
+        let earlier = (named.len() - now) as u64;
+        Ok((named, earlier))
+    }
+
+    /// What peer `p` answers `named` with; None if it does not.
+    async fn named_by(&self, p: &Peer, stream: &str) -> Option<(Vec<Member>, u64)> {
+        let q = Control::Nodes {
+            stream: stream.into(),
+        };
+        let f = self.peer_control(p, &q).await.ok()?;
+        match serde_json::from_slice(&f.body).ok()? {
+            ControlResp::Nodes {
+                mut nodes, earlier, ..
+            } => {
+                // (a node on its config's list names itself with no address)
+                for n in nodes.iter_mut().filter(|n| n.addr.is_empty()) {
+                    n.addr = p.cfg.addr.clone();
+                }
+                Some((nodes, earlier))
+            }
+            _ => None,
+        }
     }
 
     /// The node holds `stream`, and a list it went by since it last settled placed it on other
@@ -2510,6 +2610,8 @@ impl<T: Tenancy> NodeOf<T> {
             self.followed.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
+        // (before the list, which an answer reads first: Replace rule `clears_first`)
+        self.handed_off.store(false, Ordering::Release);
         *self.members.write() = Arc::new(new);
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
@@ -2521,7 +2623,6 @@ impl<T: Tenancy> NodeOf<T> {
             });
             !m.is_empty()
         });
-        self.handed_off.store(false, Ordering::Release);
         *self.settle_waits.lock() = None;
         self.look.store(true, Ordering::Release);
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks
@@ -2829,8 +2930,9 @@ impl<T: Tenancy> NodeOf<T> {
     async fn record_handed_off(&self, under: &Arc<Members>, silent: &[u32]) -> Result<()> {
         let _g = self.adopting.lock().await;
         let m = self.members();
-        // (the very list: two may have one version, `adopt_list`)
-        if Arc::ptr_eq(&m, under) {
+        // (the very list: two may have one version, `adopt_list`; and what the node holds looked at
+        // since it took the list, the Replace model's Settled: else the next pass settles)
+        if Arc::ptr_eq(&m, under) && !self.look.load(Ordering::Acquire) {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             let mut forgot = self.forgot.lock().clone();
             forgot.add(silent, &self.since.lock());
@@ -3318,8 +3420,8 @@ impl<T: Tenancy> NodeOf<T> {
     /// `copies` of them in distinct failure domains (`leader0_append_seconds` times it).
     async fn append_to(self: &Arc<Self>, copies: u8, bytes: Bytes, targets: Vec<Arc<Peer>>) -> Ack {
         let t = crate::clock::now();
-        let (ack, dup) = self.append_timed(copies, bytes, targets).await;
-        self.local.appended(&ack, dup, t);
+        let ack = self.append_timed(copies, bytes, targets).await;
+        self.local.appended(&ack, t);
         ack
     }
 }
@@ -3454,23 +3556,6 @@ impl<T: Tenancy> NodeOf<T> {
 }
 
 impl<T: Tenancy> NodeOf<T> {
-    /// Follows every peer's log to its end under the list `m` names: the peer loop of a repair
-    /// pass, also used by `hand_off` before it settles a list (`Node::record_handed_off`).
-    async fn follow_peers(&self, m: &Members) -> (u64, Vec<String>, Ids) {
-        let (mut fetched, mut errors, mut waits) = (0, Vec::new(), Ids::new());
-        for p in &m.peers {
-            self.resend_unconfirmed(p).await;
-            match self.repair_peer(p).await {
-                Ok(n) => fetched += n,
-                Err(e) => {
-                    waits.insert(p.cfg.id);
-                    errors.push(format!("peer {}: {e}", p.cfg.id));
-                }
-            }
-        }
-        (fetched, errors, waits)
-    }
-
     /// Anti-entropy: pull every batch a peer made durable since our cursor that
     /// we lack. Peers' inventories are their local WAL order, so after a
     /// restart (cursor 0) this is a full scan, otherwise an incremental tail.
@@ -3590,101 +3675,140 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Fetches from the peer what its frontiers `theirs` hold that ours lack (from our
-    /// contiguous end on).
+    /// contiguous end on). One follow fetches a log at a time: several peers hold the same logs,
+    /// and are followed at once. A log another follow is fetching is left for the last, waited
+    /// for, and looked at again, as the other's peer may fail (the ParallelRepair model,
+    /// crates/models/src/parallel_repair.rs, rules `wait`, `release`); the first let go of goes
+    /// first, and one not let go of in time is fetched all the same (rule `patience`).
     async fn fetch_missing(&self, p: &Peer, theirs: Vec<Frontier>) -> Result<u64> {
-        let mut fetched = 0;
+        let (mut fetched, mut later) = (0, Vec::new());
         for t in theirs {
             // (the Placement model in crates/models/src/mesh_b.rs, Confine: a peer's log holds streams this node does not)
             if !self.holds(&t.log.stream) {
                 self.dropped_frontiers.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            // from the first sequence we lack up to the peer's high (nothing, if we lack none)
-            let mut from = self.local.store.frontier(&t.log).contiguous;
-            while from < t.high {
-                // (with when each was accepted, which it is logged with here: not when repair
-                // takes it)
-                let req = Control::FetchLog {
-                    log: t.log.clone(),
-                    from_seq: from,
-                    max_bytes: 4 << 20,
-                    times: true,
-                    end: None,
-                };
-                let f = self.peer_control(p, &req).await?;
-                let (times, all) = match f.kind {
-                    Kind::TimedBatches => decode_timed_batches(f.body)?,
-                    k => anyhow::bail!("unexpected fetch response {k:?}"),
-                };
-                let mut body = &all[..];
-                let mut end = from;
-                let mut page = Vec::new();
-                for i in 0.. {
-                    if body.len() < 4 {
-                        break;
-                    }
-                    let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-                    anyhow::ensure!(body.len() >= 4 + n, "a fetch's batches cut short");
-                    let mut b = Batch::parse(all.slice_ref(&body[4..4 + n]))?;
-                    b.accept_ms = times.get(i).copied().filter(|&t| t > 0);
-                    body = &body[4 + n..];
-                    end = end.max(b.end_seq());
-                    // (HoldArena: not one whose arena's start this node has trimmed)
-                    if self.local.orphan(&b) {
-                        continue;
-                    }
-                    page.push(b);
-                }
-                // (the write gate's floor, crates/models/src/gate.rs `repair_floor`: the page,
-                // counted whole as it is written, must leave what retention needs to free any)
-                let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
-                let Some(_taken) = self.local.gate.repair(bytes) else {
-                    anyhow::bail!(
-                        "the disk is under the write gate's floor: repair waits for room"
-                    );
-                };
-                // the page's batches go to the log together: one group commit, not one each.
-                // Every batch that was stored has its dedup ids recorded, whichever failed
-                let stored = futures::future::join_all(
-                    page.iter().map(|b| self.local.store_local(b, false)),
-                );
-                let mut failed = None;
-                let stored =
-                    (stored.await.into_iter()).map(|r| r.map_err(|e| failed.get_or_insert(e)).ok());
-                for (b, r) in page.iter().zip(stored).filter_map(|(b, r)| Some((b, r?))) {
-                    match r {
-                        Local::Stored => {
-                            fetched += 1;
-                            p.fetched_bytes
-                                .fetch_add(b.bytes.len() as u64, Ordering::Relaxed);
-                            self.local.count(&b.id.log.stream, |c| {
-                                c.replicated_events += b.kept();
-                                c.replicated_bytes += b.bytes.len() as u64;
-                            });
-                            // as a replica records the ids the origin kept: a node that got the
-                            // batch only by repair dedups its events too. Limitation: its ids count
-                            // from the repair, so an old batch's are kept up to a window too long
-                            // (not one past a gap its writer's newer epoch left: never read)
-                            let stranded = self.local.store.stranded(&b.id);
-                            if let Some(d) = self.local.dedup.lock().as_mut().filter(|_| !stranded)
-                            {
-                                let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
-                                d.record(&b.id.log.stream, &ds, dedup_now_s());
-                            }
-                        }
-                        // (what this node forgot is a peer's to keep, not missing here)
-                        Local::Duplicate | Local::Expired(_) => {}
-                        Local::Conflict(e) | Local::Closed(e) => {
-                            tracing::error!("repair conflict from peer {}: {e}", p.cfg.id)
-                        }
-                    }
-                }
-                failed.map_or(Ok(()), Err)?;
-                if end == from {
+            if self.local.store.frontier(&t.log).contiguous >= t.high {
+                continue; // (nothing to fetch, so none to wait for)
+            }
+            match self.fetching_of(&t.log).try_lock() {
+                Ok(held) => fetched += self.fetch_log(p, t, Some(held)).await?,
+                Err(_) => later.push(t),
+            }
+        }
+        while !later.is_empty() {
+            let any = later.iter().map(|t| self.fetching_of(&t.log).lock());
+            let any = futures::future::select_all(any.map(Box::pin));
+            let (i, held) = match tokio::time::timeout(self.patience(), any).await {
+                Ok((held, i, _)) => (i, Some(held)),
+                Err(_) => (0, None),
+            };
+            let t = later.remove(i);
+            fetched += self.fetch_log(p, t, held).await?;
+        }
+        Ok(fetched)
+    }
+
+    /// Fetches from the peer what it holds of one log (its frontier `t`) that this node lacks,
+    /// `held` for its first page if no other follow fetches the log. It lets go after each page:
+    /// a long log is then fetched by its follows in turn, and none waits for all of it.
+    async fn fetch_log(
+        &self,
+        p: &Peer,
+        t: Frontier,
+        mut held: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) -> Result<u64> {
+        let (mut fetched, mut from, mut first) = (0, 0, true);
+        let next = |from| self.local.store.frontier(&t.log).contiguous.max(from);
+        loop {
+            if !std::mem::take(&mut first) && next(from) < t.high {
+                let lock = self.fetching_of(&t.log).lock();
+                held = tokio::time::timeout(self.patience(), lock).await.ok();
+            }
+            // from the first sequence we lack up to the peer's high (nothing, if we lack none;
+            // past the last page, if it left a gap)
+            from = next(from);
+            if from >= t.high {
+                break;
+            }
+            // (with when each was accepted, which it is logged with here: not when repair
+            // takes it)
+            let req = Control::FetchLog {
+                log: t.log.clone(),
+                from_seq: from,
+                max_bytes: 4 << 20,
+                times: true,
+                end: None,
+            };
+            let f = self.peer_control(p, &req).await?;
+            let (times, all) = match f.kind {
+                Kind::TimedBatches => decode_timed_batches(f.body)?,
+                k => anyhow::bail!("unexpected fetch response {k:?}"),
+            };
+            let mut body = &all[..];
+            let mut end = from;
+            let mut page = Vec::new();
+            for i in 0.. {
+                if body.len() < 4 {
                     break;
                 }
-                from = end;
+                let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+                anyhow::ensure!(body.len() >= 4 + n, "a fetch's batches cut short");
+                let mut b = Batch::parse(all.slice_ref(&body[4..4 + n]))?;
+                b.accept_ms = times.get(i).copied().filter(|&t| t > 0);
+                body = &body[4 + n..];
+                end = end.max(b.end_seq());
+                // (HoldArena: not one whose arena's start this node has trimmed)
+                if !self.local.orphan(&b) {
+                    page.push(b);
+                }
             }
+            // (the write gate's floor, crates/models/src/gate.rs `repair_floor`: the page,
+            // counted whole as it is written, must leave what retention needs to free any)
+            let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
+            let Some(_taken) = self.local.gate.repair(bytes) else {
+                anyhow::bail!("the disk is under the write gate's floor: repair waits for room");
+            };
+            // the page's batches go to the log together: one group commit, not one each.
+            // Every batch that was stored has its dedup ids recorded, whichever failed
+            let stored =
+                futures::future::join_all(page.iter().map(|b| self.local.store_local(b, false)));
+            let mut failed = None;
+            let stored =
+                (stored.await.into_iter()).map(|r| r.map_err(|e| failed.get_or_insert(e)).ok());
+            for (b, r) in page.iter().zip(stored).filter_map(|(b, r)| Some((b, r?))) {
+                match r {
+                    Local::Stored => {
+                        fetched += 1;
+                        p.fetched_bytes
+                            .fetch_add(b.bytes.len() as u64, Ordering::Relaxed);
+                        self.local.count(&b.id.log.stream, |c| {
+                            c.replicated_events += b.kept();
+                            c.replicated_bytes += b.bytes.len() as u64;
+                        });
+                        // as a replica records the ids the origin kept: a node that got the
+                        // batch only by repair dedups its events too. Limitation: its ids count
+                        // from the repair, so an old batch's are kept up to a window too long
+                        // (not one past a gap its writer's newer epoch left: never read)
+                        let stranded = self.local.store.stranded(&b.id);
+                        if let Some(d) = self.local.dedup.lock().as_mut().filter(|_| !stranded) {
+                            let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
+                            d.record(&b.id.log.stream, &ds, dedup_now_s());
+                        }
+                    }
+                    // (what this node forgot is a peer's to keep, not missing here)
+                    Local::Duplicate | Local::Expired(_) => {}
+                    Local::Conflict(e) | Local::Closed(e) => {
+                        tracing::error!("repair conflict from peer {}: {e}", p.cfg.id)
+                    }
+                }
+            }
+            failed.map_or(Ok(()), Err)?;
+            if end == from {
+                break;
+            }
+            from = end;
+            drop(held.take());
         }
         Ok(fetched)
     }
@@ -3902,7 +4026,11 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
     }
 
     fn unsettled(&self, stream: &str) -> bool {
-        !self.looked.load(Ordering::Acquire) || self.gained(stream) || !self.config_agrees()
+        !self.looked.load(Ordering::Acquire)
+            || self.gained(stream)
+            // (ListChange rule `fewer_silent`)
+            || !self.fewer(stream).is_empty()
+            || !self.config_agrees()
     }
 
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {

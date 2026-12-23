@@ -258,6 +258,31 @@ fn a_span_s_attribute_is_taken_by_its_key() {
     assert_eq!(take("x"), Some(1.into()));
 }
 
+/// Why (docs/OTLP.md: a column is its stored field): a GenAI attribute the door could not
+/// use for a field (empty, or a count that is text) stays among a span's attributes, and the
+/// field is another convention's: the column is the field's.
+#[test]
+fn a_field_the_door_filled_wins_over_an_attribute_it_could_not_use() {
+    let doc = serde_json::json!({
+        "attributes": {"gen_ai.conversation.id": "", "gen_ai.usage.input_tokens": "99"},
+        "conversationId": "s-1", "inputTokens": 11,
+    });
+    assert_eq!(
+        super::take("gen_ai.conversation.id", &doc),
+        Some("s-1".into())
+    );
+    assert_eq!(
+        super::take("gen_ai.usage.input_tokens", &doc),
+        Some(11.into())
+    );
+    // (no field: the attribute, as it is)
+    let doc = serde_json::json!({"attributes": {"gen_ai.usage.input_tokens": "99"}});
+    assert_eq!(
+        super::take("gen_ai.usage.input_tokens", &doc),
+        Some("99".into())
+    );
+}
+
 /// Why: a span names its input messages, its output messages, both or neither; each list it
 /// names goes to the messages table, and one it does not is no message (E5).
 #[test]

@@ -203,9 +203,64 @@ pub async fn delete_once(w: &mut Mesh, tenant: String, stream: String) {
     assert!(r.expect("the delete's answer").deleted().is_some());
 }
 
+/// The answer of the tenant's append, sent again.
+#[derive(Default)]
+pub struct Again(pub Option<leader0_wire::proto::AckStatus>);
+
+/// The gateway stored the batch, and its answer is never read: the connection ends once the
+/// batch is there to read.
+#[when(
+    regex = r#"^the tenant "(\w+)" appends a batch of (\d+) bytes to stream "([\w/-]+)" and loses its answer$"#
+)]
+pub async fn loses_answer(w: &mut Mesh, tenant: String, size: usize, stream: String) {
+    use leader0_wire::proto::{Frame, Kind, encode_append};
+    use tokio::io::AsyncWriteExt;
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", w.gateway_port))
+        .await
+        .unwrap();
+    let batch = tenant_batch(&stream, 0, size);
+    let mut out = bytes::BytesMut::new();
+    let hello = serde_json::json!({"token": format!("tok-{tenant}")});
+    let hello = Bytes::from(serde_json::to_vec(&hello).unwrap());
+    Frame::new(Kind::Hello, 1, hello).encode_into(&mut out);
+    let append = encode_append(w.n.min(2) as u8, &batch);
+    Frame::new(Kind::Append, 2, append).encode_into(&mut out);
+    c.write_all(&out).await.unwrap();
+    // (asked of each node, past the gateway: whichever takes the batch again held it)
+    for i in 0..w.n {
+        comes_to_hold(w, stream.clone(), 1, i).await;
+    }
+}
+
+#[when(
+    regex = r#"^the tenant "(\w+)" sends that batch of (\d+) bytes to stream "([\w/-]+)" again$"#
+)]
+pub async fn sends_again(w: &mut Mesh, tenant: String, size: usize, stream: String) {
+    let batch = tenant_batch(&stream, 0, size);
+    let mc = w.tenants[&tenant].clone();
+    let r = mc.append(0, &batch, w.n.min(2) as u8).await.unwrap();
+    w.ext.get::<Again>().0 = Some(r.ack.status);
+}
+
+/// `Duplicate`: stored, as durably as `Ok`, and not by this append, so whoever counts what a
+/// tenant stored counts the batch once.
+#[then(regex = r"^the tenant is told the batch is stored, and was before it was sent again$")]
+pub async fn told_stored(w: &mut Mesh) {
+    use leader0_wire::proto::AckStatus;
+    assert_eq!(w.ext.get::<Again>().0, Some(AckStatus::Duplicate));
+}
+
 #[when(regex = r#"^the node the gateway asks first about stream "([\w/-]+)" is frozen$"#)]
 pub async fn freeze_gateway_first(w: &mut Mesh, stream: String) {
     signal(w, leader0_gateway::frames::preferred(&stream, w.n), "STOP");
+}
+
+#[when(
+    regex = r#"^node (\d+), the one the gateway asks first about stream "([\w/-]+)", is stopped$"#
+)]
+pub async fn stop_gateway_first(w: &mut Mesh, i: usize, stream: String) {
+    assert_eq!(i, leader0_gateway::frames::preferred(&stream, w.n));
+    w.kill(i);
 }
 
 #[then(

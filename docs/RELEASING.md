@@ -34,9 +34,12 @@ licence file of its own gets the Apache-2.0 text if it offers that licence, else
 ## The workflow
 
 On a pull request that changes code (and by hand), the workflow is a dry run. It builds and checks
-every artifact above and publishes nothing. A documentation-only pull request runs only `check`;
-the build, crate, npm, Python and Go jobs are skipped, while `ci.yml` similarly skips its heavy
-jobs. Markdown files, `docs/`, `LICENSE` and `NOTICE` count as documentation.
+every artifact above and publishes nothing. A pull request that can change no artifact runs only
+`check`, and the build, crate, npm, Python and Go jobs are skipped: documentation (Markdown files,
+`docs/`, `LICENSE` and `NOTICE`; `ci.yml` does not run for it either, and `pr.yml` checks the names
+and the sign-offs), or only the sources of crates no release ships, `jepsen/`, `fuzz/`, `bench/`, `integrations/` and other
+workflows
+(`scripts/ci-paths.py released`).
 
 - `check`: every manifest is at the workspace's version (`scripts/release.sh versions`), runs
   `scripts/release.sh test` (including the README version references) and actionlint, and reports
@@ -100,13 +103,15 @@ From the Actions tab: **cut-release**, *Run workflow*, on `main` (`.github/workf
 
 Or from a shell: `gh workflow run cut-release.yml --ref main -f bump=patch`.
 
-It refuses any ref but `main`, a `main` whose head has no green `ci` run, and a version that is
-tagged already. A bump runs `scripts/release.sh set-version`, which sets every version source
+It refuses any ref but `main`, a `main` whose head has no green `ci`, `models` and `pr` runs, and a version that is
+tagged already. A newer push to `main` cancels the older run, so a release waits for a `main`
+head whose runs have finished: merge nothing until they have. A bump runs `scripts/release.sh set-version`, which sets every version source
 (`scripts/release.sh versions` lists them), the lockfiles' workspace crates, the README's version
-references, the Go README's install line and the `CHANGELOG.md` heading (its `Unreleased` section
-becomes the release's), and begins `docs/releases/X.Y.Z.md` if there are no notes. It commits
-`build(release): cut vX.Y.Z` to `main`. Write the notes and the changelog's `Unreleased` section
-before you run it. If `main` refuses the push of `GITHUB_TOKEN` (branch protection), it opens that
+references, the Go README's install line and `CHANGELOG.md` (the entries in `changelog.d/` are
+gathered into its `Unreleased` section and their files removed, and that section becomes the
+release's), and begins `docs/releases/X.Y.Z.md` if there are no notes. It commits
+`build(release): cut vX.Y.Z` to `main`. Write the notes before you run it. If `main`
+refuses the push of `GITHUB_TOKEN` (branch protection), it opens that
 commit as a pull request instead and stops: merge it once its checks are green, then run
 cut-release again with `bump` `none`. A bump pushed to `main` by `GITHUB_TOKEN` starts no `ci` run
 of its own; the gate is on the commit before it, and the bump changes versions only.

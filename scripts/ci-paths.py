@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""The workflows' `paths` (ci.yml, models.yml) leave no file of the repository unchecked: ci.yml
+runs for every file that scripts/docs-only.sh does not call documentation, but the models' own
+sources, which models.yml runs for; perf-gate.yml runs for every crate its binaries are built
+from; and release.yml's dry run is left out only for what no release ships.
+
+usage: scripts/ci-paths.py                 # checks every tracked file
+       scripts/ci-paths.py test            # and its own check: a pattern that leaves a file out is caught
+       scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
+       scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
+"""
+import json
+import re
+import subprocess
+import sys
+import tomllib
+
+
+def paths(workflow):
+    """The `paths` of a workflow's `pull_request`, a list on one line (YAML's flow style, JSON)."""
+    text = open(f".github/workflows/{workflow}.yml").read()
+    return json.loads(re.search(r"^  pull_request:\n(?:    #.*\n)*    paths: (\[.*\])$", text, re.M)[1])
+
+
+def glob(pattern):
+    """GitHub's filter pattern as a regex: `**` any characters, `*` any but `/`."""
+    return "".join({"**": ".*", "*": "[^/]*"}.get(t) or re.escape(t) for t in re.split(r"(\*\*|\*)", pattern) if t)
+
+
+def runs(patterns, file):
+    """Whether a change of `file` starts the workflow: the last pattern that matches it decides."""
+    on = False
+    for p in patterns:
+        if re.fullmatch(glob(p.removeprefix("!")), file):
+            on = not p.startswith("!")
+    return on
+
+
+def is_docs(file):
+    # (scripts/docs-only.sh's own patterns, read from it: one place says what documentation is)
+    script = open("scripts/docs-only.sh").read()
+    code, docs = re.search(r"! grep -qE '([^']+)'.* ! grep -qvE '([^']+)'", script).groups()
+    return not re.search(code, file) and bool(re.search(docs, file))
+
+
+def unchecked(ci, models, files):
+    return [f for f in files if not is_docs(f) and not runs(ci, f) and not runs(models, f)]
+
+
+def closure(roots, dev=()):
+    """The directories of the crates that a default-feature build of `roots` compiles (of `dev`'s
+    too: their dev-dependencies)."""
+
+    def on(features):
+        """The optional dependencies that the default feature turns on."""
+        todo, seen = ["default"], set()
+        while todo:
+            f = todo.pop()
+            if f not in seen:
+                seen.add(f)
+                todo += features.get(f, [])
+        return {f.removeprefix("dep:").split("/")[0] for f in seen if "?/" not in f}
+
+    # (every kind of table but dev-dependencies, a target's own too; a renamed dependency's `package`)
+    def deps(manifest, dev, enabled):
+        for name, table in manifest.items():
+            if name == "target":
+                for t in table.values():
+                    yield from deps(t, dev, enabled)
+            elif name in ("dependencies", "build-dependencies") or dev and name == "dev-dependencies":
+                for n, d in table.items():
+                    d = d if isinstance(d, dict) else {}
+                    if not d.get("optional") or n in enabled:
+                        yield d.get("package", n)
+
+    files = subprocess.run(["git", "ls-files", "crates/*/Cargo.toml", "clients/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split()
+    crates = {(m := tomllib.load(open(f, "rb")))["package"]["name"]: (f, m) for f in files}
+    todo, seen = list(roots), set()
+    while todo:
+        name = todo.pop()
+        if name in crates and name not in seen:
+            seen.add(name)
+            m = crates[name][1]
+            todo += deps(m, name in dev, on(m.get("features", {})))
+    return sorted(crates[name][0].removesuffix("Cargo.toml") for name in seen)
+
+
+def measured():
+    """The directories of the crates in the perf gate's binaries: leader0-node and leader0-bench,
+    and leader0-storage's example, which its dev-dependencies are built for too."""
+    return closure(["leader0-cluster", "leader0-bench", "leader0-storage"], dev=["leader0-storage"])
+
+
+def released(file):
+    """Whether a change of `file` can change what release.yml's dry run builds: anything but
+    documentation, jepsen, fuzz, bench, integrations, the other workflows and the sources of a
+    crate no release ships. (Its manifest counts: the release builds at the workspace's root,
+    where cargo unifies the features every member asks for.)"""
+    if file.startswith("crates/") and not file.endswith("/Cargo.toml"):
+        shipped = closure(["leader0-cluster", "leader0-node", "leader0-wire", "leader0-client", "leader0-codec"])
+        return any(file.startswith(d) for d in shipped)
+    if file.startswith(".github/"):
+        return file in (".github/workflows/release.yml", ".github/workflows/cut-release.yml")
+    return not file.startswith(("changelog.d/", "docs/", "spec/", "jepsen/", "fuzz/", "bench/", "integrations/"))
+
+
+def changed(range):
+    return subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", range], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
+
+
+def unmeasured(perf):
+    return [d for d in measured() if not runs(perf, d + "src/lib.rs")]
+
+
+def main():
+    if sys.argv[1:2] == ["needs"]:
+        files = changed(sys.argv[2])
+        print(*(w for w in ("ci", "models", "perf-gate") if any(runs(paths(w), f) for f in files)))
+        return
+    if sys.argv[1:2] == ["released"]:
+        print(str(any(map(released, changed(sys.argv[2])))).lower())
+        return
+    ci, models, perf = paths("ci"), paths("models"), paths("perf-gate")
+    files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
+    left = unchecked(ci, models, files)
+    slow = unmeasured(perf)
+    idle = [f for f in files if is_docs(f) and runs(ci, f)]
+    if sys.argv[1:] == ["test"]:
+        # a filter that leaves the storage crate out, and one with no exception for the pages the
+        # config suite runs, are each found; both kinds of file are in the repository
+        assert "crates/storage/src/log.rs" in unchecked(ci + ["!crates/storage/**"], models, files)
+        assert any(f.startswith("docs/integrations/") for f in unchecked([p for p in ci if p != "docs/integrations/**"], models, files))
+        assert "crates/models/src/wal.rs" in unchecked(ci, [], files)
+        assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
+        assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
+        # perf-gate.yml runs for what its binaries are built from, not for the agents' crates,
+        # which no default feature builds into them, nor for a crate's own tests
+        assert all(runs(perf, f) for f in ("crates/cluster/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
+        assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cluster/tests/cluster.rs", "clients/codec/src/lib.rs"))
+        # release.yml's dry run builds for what a release ships, not for the gateway's products
+        assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/c/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
+        assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md")))
+    for d in slow:
+        print(f"::error::{d} is built into the perf gate's binaries, and perf-gate.yml's paths leave it out")
+    for f in left:
+        print(f"::error file={f}::a change to {f} runs neither ci.yml nor models.yml, and it is no documentation")
+    for f in idle:
+        print(f"::error file={f}::{f} is documentation (scripts/docs-only.sh), and ci.yml runs for it")
+    if left or idle or slow:
+        sys.exit(1)
+    print(f"scripts/ci-paths.py: ok ({len(files)} files)")
+
+
+if __name__ == "__main__":
+    main()

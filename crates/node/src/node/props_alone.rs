@@ -32,7 +32,7 @@ async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
         "{said:?}"
     );
     let nodes = Control::Nodes { stream: "s".into() };
-    let ControlResp::Nodes { nodes, dedup } = node.control(nodes, Ident::Client).await.unwrap()
+    let ControlResp::Nodes { nodes, dedup, .. } = node.control(nodes, Ident::Client).await.unwrap()
     else {
         panic!("not a list of nodes");
     };
@@ -42,6 +42,27 @@ async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
         addr: String::new(),
     };
     assert_eq!((nodes, dedup), (vec![me], Some((60_000, 7))));
+}
+
+/// Why: a client whose answer was lost sends its batch again, and a gateway in between counts
+/// what its tenant stored by the answers: the batch the node held is answered `Duplicate`, as
+/// durable as `Ok`, and only the one stored now is `Ok`. After a restart too.
+#[tokio::test]
+async fn a_batch_the_node_held_is_answered_as_a_duplicate() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let first = node.append(1, batch(1, 0)).await;
+    let again = node.append(1, batch(1, 0)).await;
+    assert_eq!((first.status, first.copies), (AckStatus::Ok, 1));
+    let duplicate = Ack {
+        status: AckStatus::Duplicate,
+        ..first
+    };
+    assert_eq!(again, duplicate);
+    assert_eq!(node.append(1, batch(1, 1)).await.status, AckStatus::Ok);
+    drop(node);
+    let node = Node::open(config(d.path())).await.unwrap();
+    assert_eq!(node.append(1, batch(1, 0)).await, duplicate);
 }
 
 /// Why: a client told "rejected" gives up and one told "unknown" retries. A node alone

@@ -11,9 +11,13 @@ your prefix).
 
 ## Where the records go
 
-A span with a `gen_ai.conversation.id` or `session.id` attribute is stored in that
-conversation's stream, `<prefix>/<id>`; any other in its trace's, `<prefix>/traces/<trace id>`.
-Each is one event of JSON with every attribute it was sent. Read them like any stream:
+A span or log record with a conversation or session id (`gen_ai.conversation.id`, `session.id`,
+LangSmith's or Traceloop's, or Codex's `conversation.id`) is stored in that conversation's stream, `<prefix>/<id>`; any other
+in its trace's, `<prefix>/traces/<trace id>`; a log record of neither in its service's,
+`<prefix>/services/<service.name>`. Each is one event of JSON with every attribute it was sent.
+The model, the token counts and the kind of call are also fields, whether the tool names them
+as GenAI, OpenInference, LangSmith or Traceloop does ([the rules](../OTLP.md)). Read them like
+any stream:
 
 ```console
 curl -sSf "$LEADER0_URL/v1/streams?prefix=dev/" -H "Authorization: Bearer $LEADER0_KEY"
@@ -60,8 +64,8 @@ trace.get_tracer_provider().force_flush()
 
 <!-- tool: langsmith -->
 
-The LangSmith SDK exports over OTLP instead of to LangSmith. `langsmith.*` attributes are kept
-as they are, so the prompt and reply are attributes, not message fields.
+The LangSmith SDK exports over OTLP instead of to LangSmith. The model and the token counts
+arrive as fields; `langsmith.*` attributes are kept as they are.
 
 ```console
 pip install "langsmith[otel]==0.18.2" openai==3.74.1 opentelemetry-sdk==1.46.2 opentelemetry-exporter-otlp-proto-http==1.46.2
@@ -129,8 +133,8 @@ print(answer.choices[0].message.content)
 
 <!-- tool: openinference -->
 
-Give `register` the traces path: a bare origin means gRPC. OpenInference's own attribute names
-(`llm.input_messages.*`, `llm.token_count.*`) are kept as attributes.
+Give `register` the traces path: a bare origin means gRPC. The model and the token counts arrive
+as fields. OpenInference's messages (`llm.input_messages.*`) are kept as attributes.
 
 ```console
 pip install arize-phoenix-otel==0.17.4 openinference-instrumentation-openai==0.1.81 openai==3.74.1

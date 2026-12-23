@@ -216,8 +216,9 @@ next() {
   esac
 }
 
-# Every version source (`manifests`), the lockfiles' workspace crates, the CHANGELOG (its
-# Unreleased section becomes <version>'s, under a new empty Unreleased), the README's version
+# Every version source (`manifests`), the lockfiles' workspace crates, the CHANGELOG (the pull
+# requests' entries, changelog.d/*.md, gathered into its Unreleased section and removed, and that
+# section becomes <version>'s, under a new empty Unreleased), the README's version
 # references and the Go README's install line, from the workspace's version to <version>; the
 # release's notes, docs/releases/<version>.md, begun where there are none. Text edits only: no
 # cargo, no npm.
@@ -230,6 +231,12 @@ root, new, date = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 old = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 if new == old:
     sys.exit(f"release.sh: the workspace is at {new} already")
+# (read and checked before anything is written)
+fragments = sorted((root / "changelog.d").glob("*.md"))
+entries = [f.read_text().strip() for f in fragments]
+for f, e in zip(fragments, entries):
+    if not e.startswith("- "):
+        sys.exit(f"release.sh: changelog.d/{f.name}: not a list of entries (it starts with no '- ')")
 def edit(path, fn):
     f = root / path
     if not f.exists():
@@ -274,14 +281,19 @@ def readme(t):
 edit("README.md", readme)
 def changelog(t):
     heading = f"## [{new}] - {date}"
+    gathered = "".join(e + "\n\n" for e in entries)
     if re.search(r'^## \[Unreleased\]$', t, re.M):
-        t = re.sub(r'^## \[Unreleased\]$', "## [Unreleased]\n\n" + heading, t, count=1, flags=re.M)
+        # (a function: an entry's backslashes are text, not a replacement's)
+        t = re.sub(r'^## \[Unreleased\]\n\n?', lambda _: f"## [Unreleased]\n\n{heading}\n\n{gathered}", t, count=1, flags=re.M)
     else:
-        t = re.sub(r'^(## \[)', heading + "\n\n- Version " + new + ".\n\n" + r'\1', t, count=1, flags=re.M)
+        first = gathered or f"- Version {new}.\n\n"
+        t = re.sub(r'^(?=## \[)', lambda _: f"{heading}\n\n{first}", t, count=1, flags=re.M)
     link = f"[{new}]: https://github.com/aperiodic-io/leader0/releases/tag/v{new}"
     m = re.search(r'^\[\d+\.\d+\.\d+\]: ', t, re.M)
     return t[:m.start()] + link + "\n" + t[m.start():] if m else t.rstrip("\n") + "\n\n" + link + "\n"
 edit("CHANGELOG.md", changelog)
+for f in fragments:
+    f.unlink()
 notes = root / "docs/releases" / f"{new}.md"
 if not notes.exists():
     notes.parent.mkdir(parents=True, exist_ok=True)
@@ -343,6 +355,14 @@ EOF
 # passes for the new version and fails for the old.
 self_test() {
   publishers_build_nothing
+  # (a fragment set-version would refuse is found on its pull request, not at the release)
+  # (and one it would not gather at all: another name, or in a directory below)
+  local f
+  for f in "$root"/changelog.d/*; do
+    [ -e "$f" ] || continue
+    [[ -f $f && $f == *.md ]] || die "changelog.d/${f##*/}: not a .md file, so set-version would not gather it"
+    [[ $(< "$f") == "- "* ]] || die "changelog.d/${f##*/}: not a list of entries (it starts with no '- ')"
+  done
   local t; t=$(mktemp -d)
   trap 'rm -rf "$t"' RETURN
   expect() { [ "$2" = "$3" ] || die "self-test: $1: got '$2', want '$3'"; }
@@ -359,7 +379,18 @@ self_test() {
   cp "$root/docs/releases/$old.md" "$t/docs/releases/"
   for f in $VERSIONED; do mkdir -p "$t/$(dirname "$f")"; cp "$root/$f" "$t/$f"; done
   "$t/scripts/release.sh" versions "$old" > /dev/null || die "self-test: the copy is not at $old"
+  # (the pull requests' entries, one file each, over the copy's Unreleased section as it is)
+  mkdir -p "$t/changelog.d"
+  printf -- '- entry b\n  of two lines.\n' > "$t/changelog.d/b.md"
+  printf -- '- entry a, a \\1 and a \\n as written.\n' > "$t/changelog.d/a.md"
+  echo 'no bullet' > "$t/changelog.d/c.md"
+  ! "$t/scripts/release.sh" set-version "$new" 2026-01-02 > /dev/null 2>&1 \
+    || die "self-test: set-version gathered a changelog fragment that is no list"
+  "$t/scripts/release.sh" versions "$old" > /dev/null || die "self-test: a refused set-version changed the copy"
+  rm "$t/changelog.d/c.md"
   "$t/scripts/release.sh" set-version "$new" 2026-01-02 > /dev/null
+  expect "the release's first entries" "$(sed -n "/^## \[$new\]/,+5p" "$t/CHANGELOG.md" | tail -n +3)" $'- entry a, a \\1 and a \\n as written.\n\n- entry b\n  of two lines.'
+  [ -z "$(ls -A "$t/changelog.d" 2> /dev/null)" ] || die "self-test: set-version left changelog fragments"
   "$t/scripts/release.sh" versions "$new" > /dev/null || die "self-test: after set-version, a source is not at $new"
   ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: after set-version, versions still passes for $old"
   grep -q "^## \[$new\] - 2026-01-02$" "$t/CHANGELOG.md" || die "self-test: no CHANGELOG heading for $new"

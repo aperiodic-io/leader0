@@ -44,11 +44,20 @@ def litellm(gw):
     assert r["outputMessages"][0]["parts"] == [{"type": "text", "content": REPLY}], r
 
 
-def langsmith(gw):
+def mapped(gw):
+    """A call whose attributes fill the typed fields, whichever convention it speaks
+    (docs/OTLP.md); its messages stay attributes, where they are not GenAI's."""
+    return a_call(gw, operationName="chat", requestModel=MODEL, inputTokens=TOKENS[0], outputTokens=TOKENS[1])
+
+
+langsmith = openllmetry = openinference = mapped
+
+
+def logfire(gw):
     a_call(gw)
 
 
-openllmetry = openinference = logfire = mlflow = langsmith
+mlflow = logfire
 
 
 def codex(gw):
@@ -59,6 +68,10 @@ def codex(gw):
     a = prompt[0]["attributes"]
     assert a["prompt"] == PROMPT and a["conversation.id"], a
     assert any(r.get("name") == "run_turn" for r in got), "no span of the turn"
+    # (the conversation's stream holds its events, sent outside a span too)
+    stream = f"dev/{a['conversation.id']}"
+    held = {r.get("attributes", {}).get("event.name") for s, r in spans(gw) if s == stream}
+    assert {"codex.user_prompt", "codex.sse_event"} <= held, (stream, held, gw.streams())
 
 
 def otelcol(gw):
@@ -84,7 +97,7 @@ def gemini(gw):
 
 
 def agent_router(gw):
-    _, r = a_call(gw)
+    _, r = mapped(gw)
     a = r["attributes"]
     assert a["llm.input_messages.0.message.content"] == PROMPT, a
     assert a["llm.output_messages.0.message.content"] == REPLY, a

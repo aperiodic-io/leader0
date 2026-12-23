@@ -41,6 +41,7 @@ impl Store {
             reader,
             db,
             writing: Mutex::new(cp.as_ref().map(encode_checkpoint).unwrap_or_default()),
+            turn: Default::default(),
             in_flight: AtomicU64::new(0),
             known,
             unlocked_reads: Default::default(),

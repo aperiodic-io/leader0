@@ -1,6 +1,7 @@
 //! Checkpoints of the summaries.
 
 use super::*;
+use tokio::sync::OwnedMutexGuard;
 
 impl Store {
     /// Takes a checkpoint under the lock: every changed stream's summary and the store's other
@@ -114,10 +115,17 @@ impl Store {
         self.count_known()
     }
 
+    /// Once the checkpoint before has ended, which written after the next would undo it (the
+    /// Dormant model's `one_at_a_time`). Waited for on no blocking thread: that one needs one to end.
+    pub async fn turn(&self) -> OwnedMutexGuard<()> {
+        self.turn.clone().lock_owned().await
+    }
+
     /// `begin_checkpoint`, for a caller that may be cancelled before it ends it (an async one:
-    /// `LocalNode::checkpoint`). The Dormant model's `abandon_restores`.
-    pub fn begin(self: &Arc<Self>) -> Begun {
-        Begun(self.clone(), Some(self.begin_checkpoint()))
+    /// `LocalNode::checkpoint`). The Dormant model's `abandon_restores`. `turn`: this store's
+    /// (`turn`).
+    pub fn begin(self: &Arc<Self>, turn: OwnedMutexGuard<()>) -> Begun {
+        Begun(self.clone(), Some(self.begin_checkpoint()), turn)
     }
 
     /// `begin_checkpoint` and `end_checkpoint` at once, for a log that syncs every write.
@@ -130,7 +138,11 @@ impl Store {
 /// begin and the write: a task aborted mid-pass), its streams count as changed again, as on a
 /// failed write: else they counted as written, the next checkpoint covered their batches
 /// without their summaries, and a crash after it lost them.
-pub struct Begun(Arc<Store>, Option<Pending>);
+pub struct Begun(
+    Arc<Store>,
+    Option<Pending>,
+    #[allow(dead_code)] OwnedMutexGuard<()>,
+);
 
 impl Begun {
     /// `Store::unchanged`.
