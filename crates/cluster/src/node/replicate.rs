@@ -1137,7 +1137,7 @@ mod props {
                             // acknowledgement)
                             let placement = || {
                                 serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                             };
                             if f.kind == Kind::Control && placement() {
                                 let mut out = BytesMut::new();
@@ -1282,7 +1282,7 @@ mod props {
                                 Kind::Control => match serde_json::from_slice(&f.body).unwrap() {
                                     // (a list, as a peer answers a node that looks before
                                     // its first acknowledgement)
-                                    Control::Placement => {
+                                    Control::Placement { .. } => {
                                         (Kind::ControlResp, crate::node::tests::list_answer())
                                     }
                                     c => {
@@ -1446,7 +1446,7 @@ mod props {
                             // acknowledgement)
                             let placement = || {
                                 serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement))
+                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
                             };
                             if f.kind == Kind::Control && placement() {
                                 let mut out = BytesMut::new();
