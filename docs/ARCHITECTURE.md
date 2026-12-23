@@ -228,6 +228,17 @@ then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch ea
 node's first pass after a start still hears every peer, or its timeout, before it follows any
 (`NodeOf::look`).
 
+**A connection to a peer that no request has used for `peer_idle_ms`** (60,000; 0: never) is
+closed, and the next request opens another (`NodeOf::close_idle`; PeerLink,
+crates/models/src/peer_link.rs). Repair asks every peer each pass, so this comes up only where passes
+are further apart. `leader0_peer_links` counts the open ones. `leader0_peer_up` is 1 while the
+connection is open and once it was closed for being idle, and 0 after a request that failed, or once
+the peer closed it (it restarted), until a request reaches it again: a peer
+that dies while its connection is closed reads as up until something is asked of it. The batches
+queued for peers are within one budget for all of them (`LocalNode::peer_answers`; PeerAnswers,
+crates/models/src/peer_answers.rs), of which one peer holds 64 MiB at most, over however many
+connections. Live feeds relayed to a peer are outside it, each within its connection's 64 MiB.
+
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
