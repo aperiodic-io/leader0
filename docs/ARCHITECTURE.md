@@ -1670,6 +1670,29 @@ the nodes the list adds, and off the nodes it leaves out.
   crates/models/src/owned.rs). The count alone, read from one node, let the copies change
   under it: raised from three to five, two of five took an append and it was acknowledged. An
   append a node answers fenced is not acknowledged: the owner steps down.
+- **A reader waits while a stream's copies are lowered.** A batch acknowledged on two of three
+  nodes may be missing from the third, and a reader of a stream on two nodes is caught up at one
+  "nothing more". So a node that has not settled since a list by which the stream was on more nodes
+  says nothing more of none, and names the nodes of that list too (`Node::fewer`, `Node::named`;
+  ListChange, crates/models/src/lists.rs): consumers get their events and are told they are caught
+  up only once the nodes settle. A node down through the change holds the settle up, and with it the
+  readers' end. An owner's majority is of the stream's nodes now (`ControlResp::nodes_now`) and of
+  each list its nodes name (below). A producer asks for two copies of a stream named on two nodes
+  or more: one opened before the nodes settle under a list that lowers its stream to one copy is
+  refused by the nodes on that list, as is one opened before the list. Open it again once they have
+  settled.
+- **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
+  knows no other address: by its own list the stream may be on fewer nodes than it is now.
+- **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is
+  an error, and the client asks its next address): the list may have changed while it was down.
+  While every other node is down, a new consumer therefore gets no event from a node that
+  restarted, not only no end, and a client given that node's address alone reads a compacted
+  stream's newest values from it alone: give clients several nodes' addresses.
+- **A node that does not answer is taken out alone**: `leader0-node place` refuses a list that takes
+  out a node that does not answer together with another. The other may have the only copy left of
+  what both acknowledged, and if it stops before it handed that off, the nodes left settle without
+  it and tell readers they are caught up (ListChange rule `one_out`). `--force` gives the list
+  anyway, says so, and can lose acknowledged events.
 - **One list at a time**: `leader0-node place` refuses a new list while more than one
   node has not settled under the one the cluster goes by, as the controller replaces a node
   only while every other has (`--force` gives it anyway, and says what it can lose). Lists

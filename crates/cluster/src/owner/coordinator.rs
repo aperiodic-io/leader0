@@ -907,8 +907,12 @@ impl Coordinator {
                 if c != *call {
                     return None;
                 }
-                if let Ok(Answer::Resp(ControlResp::Nodes { nodes, .. })) = reply {
-                    t.nodes = nodes.len();
+                let said = match reply {
+                    Ok(Answer::Resp(r)) => r.nodes_now(),
+                    _ => None,
+                };
+                if let Some(nodes) = said {
+                    t.nodes = nodes;
                     let (round, acts) = self.round(self.ids.len(), self.promise_req());
                     t.at = TakeoverAt::Promise(round);
                     return Some(acts);
