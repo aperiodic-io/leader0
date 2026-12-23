@@ -6,6 +6,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- With the new `replace_voters_after_ms` set, the control plane's leader replaces a voter that has not answered
+  for that long, or that the operator's list leaves out, with a learner. Before, an operator ran
+  `leader0-node voters --replace`, and another voter down meanwhile stopped the control plane.
+  Unset (the default), nothing changes.
+
 - The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
   `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
   OpenInference's and Traceloop's attributes too, and files a record by their session ids

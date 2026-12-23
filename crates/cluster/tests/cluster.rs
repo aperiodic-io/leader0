@@ -8956,3 +8956,116 @@ mod model_accept {
         }
     }
 }
+
+/// Why: which voter is replaced is `Consensus::replace_voter`'s; that a node asks for it, with the
+/// list it goes by, is its own loop's (`open_control`). Over TCP, a voter stopped for longer than
+/// `replace_voters_after_ms` gives its place to the learner; unset, it stays a voter, whatever
+/// `replace_after_ms` says of the list.
+mod model_voter_replaced {
+    use super::*;
+
+    async fn voters(mc: &MeshClient, node: usize) -> Vec<u64> {
+        match mc.control(node, &Control::Voters { change: None }).await {
+            Ok(ControlResp::Voters { voters, .. }) => voters,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Four nodes, of which the first three vote.
+    async fn four(voters_after: Option<u64>) -> (Cluster, Vec<Arc<Node>>, Arc<MeshClient>) {
+        let mut c = cluster(4, &["a", "b", "c", "d"]);
+        for cfg in &mut c.cfgs {
+            cfg.control = true;
+            cfg.repair_interval_ms = 300;
+            cfg.replace_voters_after_ms = voters_after;
+            cfg.replace_after_ms = voters_after.is_none().then_some(4_000);
+        }
+        let mut nodes = vec![];
+        for i in 0..4 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let t = std::time::Instant::now();
+        // (a node that starts after the first leader is rejoins: it gives up its vote until it holds
+        // the log, and names the voters it has read so far meanwhile)
+        let settled = |n: &Arc<Node>| {
+            let m = n.local.metrics();
+            m.lines().any(|l| l == "leader0_control_rejoining 0")
+        };
+        loop {
+            match mc.control(0, &Control::Voters { change: None }).await {
+                Ok(ControlResp::Voters {
+                    leader: Some(_),
+                    voters,
+                    learners,
+                    ..
+                }) if voters == [0, 1, 2] && learners == [3] && nodes.iter().all(settled) => break,
+                r => assert!(t.elapsed() < PATIENCE, "no first start: {r:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        (c, nodes, mc)
+    }
+
+    /// The voters once node 2 has been stopped for a while.
+    async fn after_a_stop(voters_after: Option<u64>, want: &[u64]) -> Vec<u64> {
+        let (_c, nodes, mc) = four(voters_after).await;
+        nodes[2].shutdown().await;
+        let t = std::time::Instant::now();
+        while voters(&mc, 0).await != want && t.elapsed() < PATIENCE {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if voters_after.is_none() {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+        voters(&mc, 0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_s_loop_replaces_a_voter_stopped_for_the_grace_and_only_if_it_is_set() {
+        let (set, unset) = tokio::join!(
+            after_a_stop(Some(4_000), &[0, 1, 3]),
+            after_a_stop(None, &[0, 1, 2])
+        );
+        assert_eq!((set, unset), (vec![0, 1, 3], vec![0, 1, 2]));
+    }
+
+    /// Why (mutants; VoterSwap's `listed`): the leader that the operator's list leaves out is up
+    /// and silent to no one, so only the list takes its vote. Any other node left out is out of
+    /// the leader's reach, and replaced for its silence whatever the list says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leader_that_the_list_leaves_out_gives_its_vote_though_it_is_up() {
+        let (c, _nodes, mc) = four(Some(4_000)).await;
+        let leader = match mc.control(0, &Control::Voters { change: None }).await {
+            Ok(ControlResp::Voters {
+                leader: Some(l), ..
+            }) => l as usize,
+            r => panic!("{r:?}"),
+        };
+        let left: Vec<usize> = (0..4).filter(|&i| i != leader).collect();
+        let member = |&i: &usize| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: c.addrs[i].to_string(),
+        };
+        let list = Control::Place {
+            version: 1,
+            nodes: left.iter().map(member).collect(),
+            rules: leader0_cluster::proto::Rules {
+                scheme: leader0_cluster::proto::PLACEMENT_SCHEME,
+                target_copies: 3,
+                copies: Default::default(),
+                owned: Default::default(),
+            },
+        };
+        for i in 0..4 {
+            mc.control(i, &list).await.unwrap();
+        }
+        let want: Vec<u64> = left.iter().map(|&i| i as u64).collect();
+        let t = std::time::Instant::now();
+        while voters(&mc, left[0]).await != want {
+            assert!(t.elapsed() < PATIENCE, "{:?}", voters(&mc, left[0]).await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}

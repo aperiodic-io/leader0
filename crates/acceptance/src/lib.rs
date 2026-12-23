@@ -599,7 +599,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -722,8 +722,12 @@ pub async fn cluster(
         if audit {
             v["audit"] = true.into();
         }
-        if let Ok(secs) = replace_s.parse::<u64>() {
-            v["replace_after_ms"] = (secs * 1000).into();
+        if let Some((who, secs)) = replace_s.split_once(" unreachable for ") {
+            let field = match who {
+                "voter" => "replace_voters_after_ms",
+                _ => "replace_after_ms",
+            };
+            v[field] = (secs.parse::<u64>().unwrap() * 1000).into();
         }
         if w.lossy.is_some() || flags.contains("only a scenario's repair runs") {
             // a copy a node lost is not quietly brought back, nor a stream handed off or a
@@ -3910,6 +3914,62 @@ pub async fn control_elections(w: &mut Mesh, i: usize, low: u64, high: u64) {
     let (p, mut v) = node_config(w, i);
     v["control_election_ms"] = serde_json::json!([low, high]);
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+#[when(
+    regex = r"^the operator gives every node the list without the node that leads the control plane$"
+)]
+pub async fn place_without_leader(w: &mut Mesh) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let leader = 'found: loop {
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            if gauge(w, i, "leader0_control_leader").await == 1.0 {
+                break 'found i;
+            }
+        }
+        assert!(Instant::now() < deadline, "no node leads the control plane");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let said = run_place(w, members(w, (0..w.n).filter(|&i| i != leader)));
+    assert!(
+        said.contains(&format!("with {0} of {0} nodes", w.n)),
+        "{said}"
+    );
+}
+
+#[then(
+    regex = r"^within (\d+) seconds every node of the list says the control plane has (\d+) voters, all of the list$"
+)]
+pub async fn voters_of_the_list(w: &mut Mesh, secs: u64, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (mut listed, mut newest) = (Vec::new(), 0);
+        for i in (0..w.n).filter(|&i| w.is_up(i)) {
+            let r = w
+                .client()
+                .control(i, &Control::Placement { have: None })
+                .await;
+            if let Ok(ControlResp::Placement { version, nodes, .. }) = r
+                && version > newest
+            {
+                (listed, newest) = (nodes.iter().map(|m| m.id as u64).collect(), version);
+            }
+        }
+        let mut seen = Vec::new();
+        for &i in &listed {
+            seen.push((i, voters_of(w, i as usize, &[]).await));
+        }
+        let good = |v: &[u64]| v.len() == count && v.iter().all(|id| listed.contains(id));
+        let all = (seen.iter()).all(|(_, v)| v.as_ref().is_ok_and(|v| good(&v.0)));
+        if !listed.is_empty() && all {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "list {newest} is of nodes {listed:?}, which say {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 #[when(regex = r"^the node that leads the control plane is killed$")]
@@ -7534,6 +7594,25 @@ pub async fn set_flag(w: &mut Mesh, how: String, field: String, to: String, i: u
         _ => drop(v.as_object_mut().unwrap().remove(&field)),
     }
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// One node at a time, each back with a leader before the next goes: a voter wiped or down with
+/// another would be two of three.
+#[when(regex = r#"^the nodes are restarted one by one with "(\w+)" (set to \d+|on|removed)$"#)]
+pub async fn rolling_setting(w: &mut Mesh, field: String, to: String) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
+        w.kill(i);
+        let (p, mut v) = node_config(w, i);
+        match to.strip_prefix("set to ") {
+            Some(n) => v[&field] = n.parse::<u64>().unwrap().into(),
+            None if to == "on" => v[&field] = true.into(),
+            None => drop(v.as_object_mut().unwrap().remove(&field)),
+        }
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.start(i);
+        w.wait_ready(i).await;
+        control_confirmed(w, 60).await;
+    }
 }
 
 #[when(regex = r#"^the tenant "(\w+)" follows (\d+) streams under "([\w/-]+)" with one feed$"#)]

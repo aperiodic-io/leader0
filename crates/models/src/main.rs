@@ -56,6 +56,7 @@ mod storage;
 mod store;
 mod sync;
 mod tiered;
+mod voter_swap;
 mod voters;
 mod wal;
 
@@ -101,6 +102,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(consumers::cases());
     out.extend(control::cases());
     out.extend(voters::cases());
+    out.extend(voter_swap::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
     out.extend(deletes::cases());
@@ -189,6 +191,7 @@ mod tests {
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),
+                ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),

@@ -869,7 +869,8 @@ nothing.
   nothing. The leader adds every node of the list that the log lacks as a learner, and removes
   a learner the list leaves out (`Consensus::reconcile`, after each confirmation that succeeded, in a task of its own so that
   a change waiting on the voters holds up no confirmation); a voter
-  the list leaves out stays a voter until an operator changes it.
+  the list leaves out stays a voter until an operator changes it, or, with `replace_voters_after_ms`,
+  the leader does (below).
 - **An operator changes the voters one at a time**, through any node (`leader0-node voters
   --cluster cluster.json [--promote ID | --demote ID | --replace DEAD --with ID]`,
   `Control::Voters`, the cluster's token; it prints the leader's voters, learners and leader once the log holds the
@@ -890,9 +891,32 @@ nothing.
   fewest voters a demotion may leave are counted of the membership's nodes. A wiped voter
   probes the voters the answers name as well as its config's nodes (a voter a newer list
   added).
+- **With `replace_voters_after_ms` set the leader replaces a voter by itself** (`Consensus::replace_voter`,
+  after each confirmation; the VoterSwap model, `crates/models/src/voter_swap.rs`): one it has not
+  heard from for that long (since it leads, if it never did), one that was rejoining first; else
+  one that the operator's list leaves out, up or not, the leader itself too, once it has led for as
+  long (its own list may be older than its peers' when it starts). It makes the operator's `--replace`: a learner of
+  the list that answers and holds the log is promoted, then the voter demoted. The learner is
+  one of the failure domain with the fewest of the voters that stay, the lowest id of those. A
+  leader lost between the two leaves an even set, and the next one demotes the voter gone and
+  promotes no other learner; so an operator who adds voters by hand (`--promote`, twice) while one
+  is gone sees that one demoted in between. With no learner to promote, an odd set stays as it is (a
+  cluster of three, or of five where all vote), and of an even one, as four nodes that all vote, the
+  one gone is demoted. While a voter rejoins, no other is replaced if that would leave fewer than
+  three that hold the log: it waits for the rejoin, or for that node's own silence. Fewer than three voters are left to the operator, as
+  one lost of two leaves no majority to make a change. A voter cut off from the leader and not
+  dead is replaced too, and is a learner when it is back: no stream moves for it. Unset (the
+  default), only an operator changes the voters, whatever `replace_after_ms` says of the list: that
+  one takes a dead node out of the list, this one takes its vote, and either is set without the other.
+  It is turned on, changed or off by a rolling restart, and what counts is the setting of the node that
+  leads: with some nodes on and some off voters are replaced or not as one or the other leads, and
+  nothing worse. Turned off in the middle of a swap it may leave one voter too many
+  (`leader0-node voters` shows it; `--demote` the one gone). Every node must know the voter set's
+  learners (message version 5) first.
 - **A cluster upgraded from a release where every node voted keeps every node a voter**: its
   log says so. The operator shrinks it with `--demote`, one voter at a time, when it suits;
-  nothing changes the voters by itself during a rolling upgrade. (The alternative, a shrink at
+  nothing changes the voters by itself during a rolling upgrade, but for one gone, with
+  `replace_voters_after_ms` set (above). (The alternative, a shrink at
   the first start of the new release, would be a membership change made by whichever node
   leads in the middle of the rollout.)
 - **Formats.** Control-plane messages are version 5 (`consensus::WIRE`: `Change`, and a
@@ -1738,9 +1762,10 @@ then put each of its streams back on `target_copies` nodes. Off by default.
 Limits.
 - **Only a list an operator gave** (`place`, version 1 or more) is ever replaced: the lists of
   the nodes' configs (version 0) are each node's own, and nothing checks they agree.
-- **The voters of the control plane stay the config's**: a dead node is still a voter. With
-  four voters one dead leaves three, a majority; a second death of four leaves no leader, and
-  nothing more is replaced.
+- **Its place among the control plane's voters is a change of its own**: a learner takes it if
+  `replace_voters_after_ms` is set too ("The control plane's voters"), or by an operator's hand. Until
+  then, or with no learner left, the dead node stays a voter, and once a majority of the voters is down there is no leader, and nothing more is
+  replaced.
 - **A false positive spends the margin.** A node cut off from the leader for longer than the
   grace, while up, is taken out like a dead one (it hands off when it is back). If another
   dies before an operator adds it back, the cluster may be at `target_copies` nodes with one
@@ -1822,6 +1847,11 @@ Not built, in the order they are worth building:
    node's work not grow with the cluster: [proposals/scale-out.md](proposals/scale-out.md). A
    stream's copies are in at most 64 failure domains (`MAX_DOMAINS`).
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
+8. **One question to the leader for every confirmation that waits there** (each node asks its own,
+   every 2.5 s; the leader's round is with the voters alone, whatever the cluster's size): when a
+   leader is seen to spend its time on them.
+9. **A control-plane state past one message** (`control::MAX_STATE_BYTES`, a snapshot sent in parts):
+   more tenants than it holds are for another cluster.
 
 ## Upgrading and rolling back
 

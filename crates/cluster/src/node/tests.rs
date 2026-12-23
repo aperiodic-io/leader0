@@ -6332,7 +6332,22 @@ mod model_replace {
         let e = Node::open(cfg.clone()).await.err().expect("refused");
         assert!(format!("{e:#}").contains("at least 6000"), "{e:#}");
         cfg.replace_after_ms = Some(least);
-        Node::open(cfg).await.unwrap();
+        Node::open(cfg.clone()).await.unwrap();
+        // (a voter's grace is a setting of its own, held to the same)
+        cfg.replace_after_ms = None;
+        cfg.replace_voters_after_ms = Some(least - 1);
+        let e = Node::open(cfg.clone()).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("replace_voters_after_ms 5999: at least 6000"),
+            "{e}"
+        );
+        cfg.replace_voters_after_ms = Some(least);
+        Node::open(cfg.clone()).await.unwrap();
+        cfg.control = false;
+        let e = Node::open(cfg).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(e.contains("replace_voters_after_ms needs control"), "{e}");
     }
 
     /// Why: a leader that just started has heard from no one. It must give every node the
