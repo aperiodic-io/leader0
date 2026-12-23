@@ -4,7 +4,8 @@
 //! or compares them.
 //!
 //! An operator's run has a token, higher than any run's before it, and sends its commands under
-//! it. A run can die with a command on its way, which commits late.
+//! it. A run can die with a command on its way, which commits late. The next one suspends the prefix
+//! under its own token, or takes it over as it is: suspended, or lifted by the run that died.
 //!
 //! Actions: `Commit` (the control plane's log takes a command: `control::StateOf::apply`),
 //! `Confirm` (a node confirms its copy with the leader: `Consensus::confirm`), `Say` (a node tells
@@ -13,8 +14,9 @@
 //! `Check`, `Store` (a client's write: `LocalNode::serve`), `Crash`, `Wipe` (the node
 //! comes back with an empty disk) and `Die` (the operator's run ends, and another begins).
 //!
-//! Invariant `Quiet`: once every node has said so to a run, no write is stored until that run
-//! lifts the suspension.
+//! Invariants: `Quiet`, that once every node has said so to a run, no write is stored until that run
+//! lifts the suspension; and `Lifted`, that a prefix taken over is not suspended by that where it had
+//! been lifted (its clients may be back).
 //!
 //! Its rules, a switch each:
 //! - `token`: a command of a lower token than the state has seen is refused. Off: a dead run's
@@ -34,6 +36,8 @@
 //! - `until_copy`: it is taken for empty until then, started again or not, and not until it has
 //!   some of the log back. Off: what it has back may end before the suspension it had said it
 //!   goes by.
+//! - `as_it_is`: taken over, a prefix keeps what is suspended of it as the log takes the command.
+//!   Off: it is suspended, as the run that asked saw it.
 //!
 //! Abstracted: the control plane's log is one committed list (its elections are the control
 //! model's); a run's token is given; one prefix, and one write at a time on each node.
@@ -55,8 +59,16 @@ enum Write {
     Uncounted,
 }
 
-/// A command: the run's token, and whether it suspends or lifts.
-type Command = (u8, bool);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum What {
+    Lift,
+    Suspend,
+    Take,
+}
+use What::*;
+
+/// A command: the run's token, and what it does.
+type Command = (u8, What);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct State {
@@ -82,7 +94,7 @@ struct State {
 }
 
 #[derive(Clone, Copy)]
-struct Suspend {
+struct Suspended {
     token: bool,
     by_token: bool,
     every: bool,
@@ -92,9 +104,10 @@ struct Suspend {
     disk: bool,
     wiped: bool,
     until_copy: bool,
+    as_it_is: bool,
 }
 
-const ON: Suspend = Suspend {
+const ON: Suspended = Suspended {
     token: true,
     by_token: true,
     every: true,
@@ -104,22 +117,27 @@ const ON: Suspend = Suspend {
     disk: true,
     wiped: true,
     until_copy: true,
+    as_it_is: true,
 };
 
-fn bit((token, on): Command) -> u8 {
-    1 << (2 * (token - 1) + on as u8)
+fn bit((token, what): Command) -> u8 {
+    1 << (3 * (token - 1) + what as u8)
 }
 
-impl Suspend {
+impl Suspended {
     /// The suspension the first `len` entries make, by its token, if they leave one.
     fn holds(&self, s: &State, len: u8) -> Option<u8> {
         let (mut seen, mut held) = (0, None);
-        for &(token, on) in &s.log[..len as usize] {
+        for &(token, what) in &s.log[..len as usize] {
             if self.token && token < seen {
                 continue;
             }
             seen = seen.max(token);
-            held = on.then_some(token);
+            held = match what {
+                Lift => None,
+                Take if self.as_it_is => held.map(|_| token),
+                Suspend | Take => Some(token),
+            };
         }
         held
     }
@@ -128,7 +146,7 @@ impl Suspend {
     fn refuses(&self, s: &State, i: usize) -> bool {
         match s.copy[i] {
             NONE => {
-                let ever = s.log[..s.disk[i] as usize].iter().any(|c| c.1);
+                let ever = s.log[..s.disk[i] as usize].iter().any(|c| c.1 != Lift);
                 (self.disk && ever) || (self.wiped && s.empty[i])
             }
             len => self.holds(s, len).is_some(),
@@ -141,13 +159,13 @@ impl Suspend {
     }
 }
 
-impl Model for Suspend {
+impl Model for Suspended {
     type State = State;
 
     fn init(&self) -> Vec<State> {
         vec![State {
-            sent: bit((1, true)),
-            log: [(0, false); LOG],
+            sent: bit((1, Suspend)),
+            log: [(0, Lift); LOG],
             len: 1,
             copy: [0; NODES],
             disk: [0; NODES],
@@ -163,7 +181,7 @@ impl Model for Suspend {
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
         // Commit
-        for c in [(1, true), (1, false), (2, true), (2, false)] {
+        for c in [(1, Suspend), (1, Lift), (2, Suspend), (2, Take), (2, Lift)] {
             if s.sent & bit(c) != 0 {
                 let mut ns = *s;
                 ns.sent &= !bit(c);
@@ -176,15 +194,17 @@ impl Model for Suspend {
         if self.quiet(s) {
             let mut ns = *s;
             ns.lifted = true;
-            ns.sent |= bit((s.run, false));
+            ns.sent |= bit((s.run, Lift));
             out.push(ns);
         }
-        // Die: the next run suspends again, under its own token
-        if s.run == 1 {
-            let mut ns = *s;
-            (ns.run, ns.told, ns.lifted) = (2, 0, false);
-            ns.sent |= bit((2, true));
-            out.push(ns);
+        // Die: the next run suspends again, under its own token, or takes over what there is
+        for what in [Suspend, Take] {
+            if s.run == 1 {
+                let mut ns = *s;
+                (ns.run, ns.told, ns.lifted) = (2, 0, false);
+                ns.sent |= bit((2, what));
+                out.push(ns);
+            }
         }
         for i in 0..NODES {
             // Confirm
@@ -242,14 +262,20 @@ impl Model for Suspend {
     }
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        let undoes = |i| {
+            s.log[i as usize].1 == Take
+                && self.holds(s, i).is_none()
+                && self.holds(s, i + 1).is_some()
+        };
         match s.late {
             true => Err("Quiet"),
+            false if (0..s.len).any(undoes) => Err("Lifted"),
             false => Ok(()),
         }
     }
 }
 
-fn run(m: Suspend) -> CheckResult {
+fn run(m: Suspended) -> CheckResult {
     check_safety(&m)
 }
 
@@ -266,44 +292,50 @@ pub fn cases() -> Vec<Case> {
     vec![
         case("suspend/MC_suspend", None, || run(ON)),
         case("suspend/MC_suspend_late_lift", off, || {
-            run(Suspend { token: false, ..ON })
+            run(Suspended { token: false, ..ON })
         }),
         case("suspend/MC_suspend_other_run", off, || {
-            run(Suspend {
+            run(Suspended {
                 by_token: false,
                 ..ON
             })
         }),
         case("suspend/MC_suspend_one_node", off, || {
-            run(Suspend { every: false, ..ON })
+            run(Suspended { every: false, ..ON })
         }),
         case("suspend/MC_suspend_undrained", off, || {
-            run(Suspend {
+            run(Suspended {
                 drained: false,
                 ..ON
             })
         }),
         case("suspend/MC_suspend_uncounted", off, || {
-            run(Suspend {
+            run(Suspended {
                 count_first: false,
                 ..ON
             })
         }),
         case("suspend/MC_suspend_in_memory", off, || {
-            run(Suspend {
+            run(Suspended {
                 durable: false,
                 ..ON
             })
         }),
         case("suspend/MC_suspend_restarted", off, || {
-            run(Suspend { disk: false, ..ON })
+            run(Suspended { disk: false, ..ON })
         }),
         case("suspend/MC_suspend_wiped", off, || {
-            run(Suspend { wiped: false, ..ON })
+            run(Suspended { wiped: false, ..ON })
         }),
         case("suspend/MC_suspend_rejoined", off, || {
-            run(Suspend {
+            run(Suspended {
                 until_copy: false,
+                ..ON
+            })
+        }),
+        case("suspend/MC_suspend_taken_anew", Some("Lifted"), || {
+            run(Suspended {
+                as_it_is: false,
                 ..ON
             })
         }),

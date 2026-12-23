@@ -963,7 +963,9 @@ answers "ask again later" until then. The Suspend model (`crates/models/src/susp
   one than a prefix has seen is refused, so one that an operator's lost command line sent and
   that arrives late lifts nothing. Within a run a prefix goes only onward, writes, reads,
   lifted: to suspend it again is a new run. An operator who does not know whether a command took runs it
-  again with the token it printed.
+  again with the token it printed. One who does not know how far a run got goes on from it with
+  `suspend --take`: what is suspended stays so under the new run's token, which ends what the lost
+  run may still send, and a prefix that it had lifted is not suspended again (the command says so).
 - **It holds across restarts.** A node has what it goes by on disk before it says so. Started
   again, and until it has confirmed its copy, it refuses what its own log had suspended. One whose
   control directory was found empty refuses every stream until it has a copy, unless most nodes say

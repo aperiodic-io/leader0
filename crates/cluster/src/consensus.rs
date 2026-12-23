@@ -5328,6 +5328,7 @@ mod model {
                 prefixes: vec!["a/".into()],
                 level: Some(Level::Writes),
                 token: 1,
+                take: false,
             };
             c.commit(1, &suspend).await.unwrap();
             c.wipe(3).await;

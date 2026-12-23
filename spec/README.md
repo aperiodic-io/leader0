@@ -3372,10 +3372,11 @@ Not verified:
 
 **Model.** The control plane's log as one committed list, two nodes with a copy and a disk each, a
 write on each, and an operator's run with a token, which may die with a command on its way.
-**Invariant** `Quiet`: once every node has said to a run that it is, no write is stored until that
-run lifts the suspension. `MC_suspend`: 10,029 states.
+**Invariants** `Quiet`: once every node has said to a run that it is, no write is stored until that
+run lifts the suspension; `Lifted`: a prefix that a run takes over (`--take`) is not suspended by that.
+`MC_suspend`: 16,156 states.
 
-**Rules, each a switch with a config that turns it off and fails `Quiet`:**
+**Rules, each a switch with a config that turns it off and fails `Quiet` (the last, `Lifted`):**
 
 | Rule | Code |
 |---|---|
@@ -3388,6 +3389,7 @@ run lifts the suspension. `MC_suspend`: 10,029 states.
 | `disk`: started again, it refuses what its log suspended until its copy is confirmed | `ConsensusOf::suspended_unconfirmed` |
 | `wiped`: with an empty directory it refuses everything until then | the same |
 | `until_copy`: it is taken for empty until then, rejoined or not, started again or not (`MC_suspend_rejoined`: the code went by the rejoin, which may be done with a log that ends before the suspension) | `consensus::wiped`, `ConsensusOf::has_a_copy` |
+| `as_it_is`: taken over, a prefix keeps what is suspended of it as the log takes the command | `StateOf::suspend`, `take` |
 
 **The code against it.** `control::props_core` (the token, the whole command or none of it, the
 snapshot, against a map); `suspend::model` (a drain against a list of the requests under way);

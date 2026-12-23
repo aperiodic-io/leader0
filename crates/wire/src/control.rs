@@ -70,11 +70,16 @@ pub enum Command {
     /// with None lifts it, for all of them or none. `token`: the operator's run's, one for each
     /// prefix; refused below one the state has seen for a prefix, so that a command of a run
     /// that died changes nothing when it arrives late (the Suspend model, `token`:
-    /// crates/models/src/suspend.rs). Every node of the cluster runs a version that knows it.
+    /// crates/models/src/suspend.rs). `take`: a prefix that is not suspended as this is applied
+    /// stays so, its token raised all the same: a run that goes on from one that died finds what
+    /// that one left, and nothing of it changes that after (the model, `as_it_is`). Every node of
+    /// the cluster runs a version that knows it.
     Suspend {
         prefixes: Vec<String>,
         level: Option<Level>,
         token: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        take: bool,
     },
     /// One part of the state restored (`State::restore_commands`): a tenant's commands, or
     /// the deleted ids' (each created and deleted), applied as one, all or none. A pass of the

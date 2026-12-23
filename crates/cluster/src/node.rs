@@ -1770,12 +1770,14 @@ impl<T: Tenancy> NodeOf<T> {
                 prefixes,
                 level,
                 token,
+                take,
             } => {
                 let c = (self.consensus.get()).context("this node keeps no control plane")?;
                 let command = crate::control::Command::Suspend {
                     prefixes,
                     level,
                     token,
+                    take,
                 };
                 let refused = c.propose(command).await?.err();
                 ControlResp::Suspended { refused }
@@ -4264,6 +4266,7 @@ mod model_suspend {
             prefixes: vec!["a/".into()],
             level,
             token,
+            take: false,
         };
         for _ in 0..200 {
             if let Ok(r) = ask(node, &c, Ident::Client).await {

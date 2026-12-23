@@ -185,6 +185,10 @@ pub enum Cmd {
         prefix: Vec<String>,
         #[arg(long)]
         reads: bool,
+        /// Go on from a run that died: a prefix that it had lifted, or never suspended, stays so,
+        /// and the command says that and fails; none of that run's commands counts after this.
+        #[arg(long)]
+        take: bool,
         /// This run's number: a command of a lower one than a prefix has seen is refused, so
         /// one that arrives late changes nothing. The time in milliseconds, unless given.
         #[arg(long)]
@@ -302,11 +306,18 @@ async fn known(c: &MeshClient, prefix: &str, token: u64) -> Result<()> {
 
 /// Commits a suspension, or its end (None), through a node that answers. Sent again while there
 /// is no leader (one may have just died): its token makes it the same command.
-async fn suspend(c: &MeshClient, of: &[String], level: Option<Level>, token: u64) -> Result<()> {
+async fn suspend(
+    c: &MeshClient,
+    of: &[String],
+    level: Option<Level>,
+    token: u64,
+    take: bool,
+) -> Result<()> {
     let asked = Control::Suspend {
         prefixes: of.to_vec(),
         level,
         token,
+        take,
     };
     println!("token {token}");
     let mut last = None;
@@ -351,6 +362,11 @@ async fn quiet(c: &MeshClient, of: &[String], token: u64) -> Result<()> {
                     }
                     Ok(ControlResp::Suspension { now: Some(now), .. }) if now.token > token => {
                         anyhow::bail!("a later run has suspended or lifted {prefix:?}")
+                    }
+                    Ok(ControlResp::Suspension { now: Some(now), .. })
+                        if now.token == token && now.level.is_none() =>
+                    {
+                        anyhow::bail!("{prefix:?} is not suspended: its clients may be back")
                     }
                     r if !std::mem::replace(&mut told, true) => {
                         eprintln!("waiting for node {at} of --cluster: {r:?}")
@@ -785,13 +801,14 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             cluster,
             prefix,
             reads,
+            take,
             token,
         } => {
             let level = if reads { Level::Reads } else { Level::Writes };
             let token = token.unwrap_or_else(leader0_node::store::now_ms);
             let c = client_from(&cluster)?;
             known(&c, &prefix[0], token).await?;
-            suspend(&c, &prefix, Some(level), token).await?;
+            suspend(&c, &prefix, Some(level), token, take).await?;
             quiet(&c, &prefix, token).await
         }
         Cmd::Resume {
@@ -801,7 +818,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
         } => {
             let token = token.unwrap_or_else(leader0_node::store::now_ms);
             let c = client_from(&cluster)?;
-            suspend(&c, &prefix, None, token).await
+            suspend(&c, &prefix, None, token, false).await
         }
         Cmd::Copy {
             from,

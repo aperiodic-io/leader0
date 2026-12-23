@@ -38,3 +38,16 @@ Feature: An operator suspends the writes to a prefix of streams
     And a reader tails stream "a/s" from its start through node 0
     And the operator suspends the reads and writes to prefix "a/"
     Then the reader's tail ends, and says the stream is suspended
+
+  # An operator whose host died does not know how far it got. Suspending again would stop clients
+  # that are back, and a command of the lost run may still arrive.
+  Scenario: An operator goes on from a run that died, and stops nobody whom that run let back in
+    Given a 3-node cluster with 4 MiB segments, where the nodes keep the control plane
+    When a writer appends 5 batches of 1000 bytes to stream "a/s" with 2 copies
+    And the operator suspends the writes to prefix "a/"
+    Then the operator takes over the suspension of prefix "a/", which is suspended
+    When 3 writers each send stream "a/s" a batch with 2 copies that is not acknowledged
+    And the operator resumes prefix "a/"
+    Then the operator takes over the suspension of prefix "a/", which had been lifted
+    When the writer appends 5 more batches
+    Then every writer's acknowledged batches are read once each from every node
