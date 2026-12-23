@@ -807,12 +807,12 @@ mod props_gateway {
     }
 
     /// Why: a node that takes connections and answers nothing is the failure a tenant must
-    /// never see as a hang of its own: the gateway gives it one timeout, lets go of the
-    /// connection (a hung one is not asked again as if it were fine), and asks the next
-    /// node. And a feed whose node dies under it must end with an error the reader sees, so
+    /// never see as a hang of its own: the gateway asks the next node before its timeout for
+    /// that one is over (the tenant's own wait is no longer), and lets go of the connection (a
+    /// hung one is not asked again as if it were fine). And a feed whose node dies under it must end with an error the reader sees, so
     /// that it opens another: a feed that just went quiet would look like an idle session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_node_that_hangs_costs_one_timeout_and_a_feed_whose_node_dies_says_so() {
+    async fn a_node_that_hangs_costs_less_than_a_timeout_and_a_feed_whose_node_dies_says_so() {
         let c = alone();
         let _node = start(&c).await;
         let tenants = || vec![tenant("acme", "acme/", true)];
@@ -825,8 +825,9 @@ mod props_gateway {
         let r = acme.append(0, &batch(&stream, 0), 1).await.unwrap();
         assert!(r.ack.copies == 1, "{:?}", r.ack);
         assert!(
-            t.elapsed() >= Duration::from_millis(350),
-            "the hung node was asked first"
+            t.elapsed() < Duration::from_millis(350),
+            "the hung node held the append: {:?}",
+            t.elapsed()
         );
         assert_eq!(read(&acme, 0, &stream).await.unwrap(), [0]);
         // a delete the hung node was sent is of unknown outcome, and no other node is asked:

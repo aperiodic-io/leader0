@@ -162,9 +162,13 @@ pub async fn sdk_sends_session(w: &mut Mesh, calls: usize, stream: String, reset
     }));
     for (i, e) in w.session.iter().enumerate() {
         p.send(i as u64, b"", e);
-        // (several batches in flight, and a reader's poll that ends inside the session)
-        if i % 10 == 9 {
-            p.flush().await.unwrap();
+        // (several batches in flight, and a reader's poll that ends inside the session. A flush
+        // joins the batch held while an append is unanswered, all of them if the first is
+        // answered late, so each 40 requests are waited for: at least a batch each)
+        match i % 40 {
+            39 => p.sync().await.unwrap(),
+            i if i % 10 == 9 => p.flush().await.unwrap(),
+            _ => {}
         }
     }
     p.sync().await.unwrap();
@@ -208,7 +212,8 @@ pub async fn extents_reads_all(w: &mut Mesh, stream: String) {
     regex = r#"^an extents SDK reader that stops inside the session and resumes from its position reads every request of stream "([\w/-]+)" once$"#
 )]
 pub async fn extents_resumes(w: &mut Mesh, stream: String) {
-    // three batches in: inside the session, and inside an arena
+    // three batches in: inside the session (`sdk_sends_session`: 200 requests are 5 or more), and
+    // inside an arena
     let (some, at, _) = extents_read(w, &stream, Default::default(), Some(3)).await;
     assert!(
         !some.is_empty() && some.len() < w.session.len(),

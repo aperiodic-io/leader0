@@ -1,0 +1,9 @@
+{
+  "name": "leader0-acceptance-claude-agent-sdk",
+  "private": true,
+  "type": "module",
+  "description": "The Claude Agent SDK, as features/clients.feature and features/cluster/claude-agent-sdk.feature drive it, without its bundled Claude Code",
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.356"
+  }
+}

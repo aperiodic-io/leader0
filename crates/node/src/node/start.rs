@@ -177,8 +177,12 @@ impl<A: Addon> LocalNode<A> {
         rec: Arc<Recovery>,
         cluster: bool,
     ) -> Result<Arc<LocalNode<A>>> {
-        anyhow::ensure!(cfg.id < 32, "node id must be < 32");
-        anyhow::ensure!(cfg.peers.len() <= 31, "too many peers");
+        anyhow::ensure!(cfg.id < HANDOFF, "bad node id {}", cfg.id);
+        let n = cfg.peers.len() + 1;
+        anyhow::ensure!(
+            n <= MAX_NODES,
+            "{n} nodes: a cluster has at most {MAX_NODES}"
+        );
         anyhow::ensure!(
             cfg.control || !cfg.audit,
             "audit is kept by the control plane: set control too"
@@ -288,6 +292,10 @@ impl<A: Addon> LocalNode<A> {
             bail!("stream {k:?} export: that takes the node's export");
         }
         if let Some(w) = cfg.retained_share_warning() {
+            tracing::warn!("{w}");
+        }
+        #[cfg(feature = "export")]
+        if let Some(w) = crate::export::ids::short_logs(&cfg) {
             tracing::warn!("{w}");
         }
         let _ = cfg.spare_fill_warning().inspect(|w| tracing::warn!("{w}"));

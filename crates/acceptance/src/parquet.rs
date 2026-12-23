@@ -597,18 +597,61 @@ pub async fn puts_bounded(w: &mut Mesh, i: usize, rows: u64, most: u64) {
     assert_eq!(metric(w, i, "leader0_export_skipped_total").await, 0.0);
 }
 
+#[when("every Parquet file of the export table is gone from the directory")]
+pub async fn data_files_gone(w: &mut Mesh) {
+    fn remove(dir: &std::path::Path) -> usize {
+        let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        let mut n = 0;
+        for p in entries {
+            if p.is_dir() {
+                n += remove(&p);
+            } else if p.extension().is_some_and(|x| x == "parquet") {
+                std::fs::remove_file(p).unwrap();
+                n += 1;
+            }
+        }
+        n
+    }
+    assert!(remove(&table(w)) > 0);
+}
+
+#[then(
+    regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) copies skipped by the export, and no failed pass$"
+)]
+pub async fn copies_skipped(w: &mut Mesh, secs: u64, i: usize, want: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let got = metric(w, i, "leader0_export_late_copies_total").await as u64;
+        assert_eq!(metric(w, i, "leader0_export_failures_total").await, 0.0);
+        if got == want {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "{got} copies skipped");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 // ---- a cluster's export (features/export-cluster.feature) ----
 
 #[given(
-    regex = r#"^every node exports (the gateway's spans as otel_traces, )?class "([\w./*-]+)" to the export table every (\d+) ms$"#
+    regex = r#"^every node exports (the gateway's spans as otel_traces, )?class "([\w./*-]+)" to the export table every (\d+) ms(?:, with a dedup window of (\d+) seconds)?$"#
 )]
-pub async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64) {
+pub async fn every_node_exports(
+    w: &mut Mesh,
+    spans: String,
+    class: String,
+    ms: u64,
+    window: String,
+) {
     let url = format!("file://{}", table(w).display());
     super::archive::reconfigure(w, |v| {
         v["export"] = serde_json::json!({
             "url": url, "interval_ms": ms, "max_delay_ms": 0, "compact_grace_ms": 0,
         });
         v["streams"][&class] = serde_json::json!({ "export": true });
+        if let Ok(secs) = window.parse::<u64>() {
+            v["export"]["dedup_window_ms"] = (secs * 1000).into();
+        }
         if !spans.is_empty() {
             // (the gateway stores the spans encoded, as every event it writes)
             v["export"]["kind"] = "otel_traces".into();
@@ -641,6 +684,19 @@ pub async fn exporter_killed(w: &mut Mesh, stream: String) {
     assert_eq!(exporters.len(), 1, "one node exports it: {exporters:?}");
     w.kill(exporters[0]);
     w.killed = Some(exporters[0]);
+}
+
+#[when(regex = r#"^the node that exports stream "([\w./-]+)" is replaced by an empty one$"#)]
+pub async fn exporter_replaced(w: &mut Mesh, stream: String) {
+    within(w, 60, &stream, |r| !r.is_empty()).await;
+    let mut exporters = vec![];
+    for i in 0..w.n {
+        if exported_rows(w, i).await > 0 {
+            exporters.push(i);
+        }
+    }
+    assert_eq!(exporters.len(), 1, "one node exports it: {exporters:?}");
+    super::replace_node(w, exporters[0]).await;
 }
 
 fn duckdb_ext(ext: &str, sql: &str) -> Vec<serde_json::Value> {
