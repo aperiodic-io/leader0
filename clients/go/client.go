@@ -1053,9 +1053,8 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 // the other two acknowledged.
 func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 	start := cl.preferred(stream)
-	its, _, err := cl.nodesOf(ctx, stream, start)
-	nodes := readers(its, err, len(cl.addrs), start)
-	need := len(nodes) - min(len(nodes), 2) + 1 // the producers' copies: two at most
+	its, total, err := cl.nodesOf(ctx, stream, start)
+	nodes, need := cl.quorum(readers(its, err, len(cl.addrs), start), total)
 	answers, err := cl.askQuorum(ctx, nodes, need, control{Op: "latest", Stream: stream}, "latest")
 	if err != nil {
 		return nil, err
@@ -1312,6 +1311,22 @@ func readers(its []int, err error, n, last int) []int {
 		}
 	}
 	return append(append([]int(nil), its[at:]...), its[:at]...)
+}
+
+// quorum is the nodes to ask for what every acknowledged batch is in, and how many must answer: of
+// the stream's `total` nodes, all but one. `its` first; the client's others too, if
+// the stream has more nodes than those (one this client was not given, or knows by another name):
+// one that does not hold the stream passes a read on, and says no "nothing more" of its own.
+func (cl *Client) quorum(its []int, total int) ([]int, int) {
+	total = max(total, len(its))
+	if len(its) < total {
+		for i := range cl.addrs {
+			if !slices.Contains(its, i) {
+				its = append(its, i)
+			}
+		}
+	}
+	return its, total - min(total, 2) + 1 // the producers' copies: two at most
 }
 
 // ends is what a fold of a cursor of `stream` goes by (Control::Ends): the answer of each of
@@ -1942,6 +1957,7 @@ type Consumer struct {
 	foldAfter time.Time
 	// the nodes it reads from (readers), and until when they are good for (nodesAge)
 	nodes      []int
+	need       int // how many of them must answer (quorum)
 	nodesUntil time.Time
 	// the ids it delivered within the stream's dedup window, once a node said the window
 	//: a later copy of one is skipped; rebuilt: it indexed what its cursor is past
@@ -2138,10 +2154,10 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	if len(c.cursor) > maxCursorLogs {
 		return nil, 0, nil
 	}
-	nodes := c.nodes
+	nodes, need := c.nodes, c.need
 	asked := nodes == nil || !time.Now().Before(c.nodesUntil)
 	if asked {
-		its, _, dedup, err := c.cl.nodesAndDedup(ctx, c.stream, c.node)
+		its, on, dedup, err := c.cl.nodesAndDedup(ctx, c.stream, c.node)
 		if dedup != nil && c.seen == nil {
 			c.seen = c.newWindow(dedup[0], dedup[1])
 		}
@@ -2150,7 +2166,8 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 		if err != nil && c.seen == nil && c.dedupCap > 0 {
 			return nil, 0, fmt.Errorf("leader0: a read of %s waits for a node that says its dedup window: %w", c.stream, err)
 		}
-		nodes, c.nodesUntil = readers(its, err, len(c.cl.addrs), c.node), time.Now().Add(nodesAge)
+		nodes, need = c.cl.quorum(readers(its, err, len(c.cl.addrs), c.node), on)
+		c.need, c.nodesUntil = need, time.Now().Add(nodesAge)
 	}
 	// (before its first delivery: what its cursor is past, indexed, rule rebuild; with no node
 	// up that holds it, it waits, rule whole: an error, as an empty poll says caught up)
@@ -2171,7 +2188,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	// holds a copy of every acked batch, as Client.end counts them (EndCoversAcked: any
 	// n - copies + 1; the producers' copies are min(n, 2))
 	var last error
-	answered, need := 0, len(nodes)-min(len(nodes), 2)+1
+	answered := 0
 	for _, node := range nodes {
 		f, err := c.cl.call(ctx, node, kindControl, body)
 		switch {

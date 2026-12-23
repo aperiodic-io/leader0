@@ -634,6 +634,37 @@ describe("reads", () => {
     assert.deepEqual(await said(), []);
   });
 
+  // Why: nodes that name each other as this client does not (inside a network, by a mapped port) say
+  // which is themselves and no address of the others: it asks every node it has.
+  test("nodes known by other names are asked", async () => {
+    const ns = await cluster(3, (r) => {
+      if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ["", "tcp://in:1", "tcp://in:2"].map((addr, id) => ({ id, domain: "", addr })) });
+      if (r.json?.op === "latest") return json({ op: "latest", entries: [], order: [], floor: 0 });
+      return { kind: K.Batches, body: batches() };
+    });
+    const c = client(ns);
+    assert.deepEqual(await c.consumerAt("s").poll(1024), []);
+    assert.deepEqual(await c.latest("s"), []);
+  });
+
+  // Why (R11): copies raised onto a node this client was not given, it counted its quorum of the
+  // nodes it knows: one "nothing more", or one node's newest values, was enough without a batch
+  // the other two hold.
+  test("a node the client was not given counts in the quorum", async () => {
+    const ns = await cluster(3);
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
+        if (i === 0) return { kind: K.Error, body: enc.encode("down") };
+        if (r.json?.op === "latest") return json({ op: "latest", entries: [], order: [], floor: 0 });
+        return { kind: K.Batches, body: batches() };
+      };
+    });
+    const c = client(ns.slice(0, 2));
+    await assert.rejects(c.consumerAt("s").poll(1024), /needs 2 nodes, 1 answered/);
+    await assert.rejects(c.latest("s"), /1 of the 2 nodes/);
+  });
+
   test("a read that enough nodes do not answer fails, and does not say caught up", async () => {
     const ns = await cluster(3, () => undefined);
     const r = client(ns).consumerAt("s");

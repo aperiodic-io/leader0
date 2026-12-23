@@ -5251,7 +5251,8 @@ all, so a rule that refuses holds nothing up for good.
 
 In the code: `fewer_names`, `look_names` and `out_names` are `Node::named` (`Control::Nodes`),
 `fewer_silent` is `Ext::unsettled`, both by `Node::fewer`; `asks_again` is every SDK's `poll`, which
-keeps the nodes it was told of only from one read with events to the next; `gate` is `cli::unsettled` and `one_out`
+keeps the nodes it was told of only from one read with events to the next, and counts those it was
+not given (a quorum of the nodes it knows is not one of the stream's); `gate` is `cli::unsettled` and `one_out`
 is `cli::silent_out`, both at `leader0-node place`, which `--force` turns off. The lowered and raised
 cases were reproduced on real nodes before the rules
 (`props_move` in `crates/cluster/tests/cluster.rs`, one test a rule: a consumer caught up with none

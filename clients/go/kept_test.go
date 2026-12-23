@@ -76,3 +76,73 @@ func TestAReadIsNotCaughtUpByTheNodesItKept(t *testing.T) {
 		t.Fatalf("%+v, %v", evs, err)
 	}
 }
+
+// Why: nodes that name each other as this client does not (inside a network, by a mapped port) say
+// which is themselves and no address of the others: it asks every node it has, and is caught up.
+func TestNodesKnownByOtherNamesAreAsked(t *testing.T) {
+	var addrs []string
+	for range 3 {
+		addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+			switch {
+			case strings.Contains(string(body), `"nodes"`):
+				return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""},{"id":1,"domain":"","addr":"tcp://in:1"},{"id":2,"domain":"","addr":"tcp://in:2"}]}`), true
+			case strings.Contains(string(body), `"latest"`):
+				return kindControlResp, []byte(`{"op":"latest","entries":[],"order":[],"floor":0}`), true
+			}
+			return kindBatches, nil, true
+		})
+		addrs = append(addrs, addr)
+	}
+	cl, err := Connect(addrs, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if evs, err := cl.ConsumerAt("s", Cursor{}).Poll(context.Background(), 1<<20); err != nil || len(evs) != 0 {
+		t.Fatalf("%+v, %v", evs, err)
+	}
+	if _, err := cl.Latest(context.Background(), "s"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Why (rule R11 in clients/ARCHITECTURE.md): copies raised onto a node this client was not given,
+// it counted its quorum of the nodes it knows: one "nothing more", or one node's newest values,
+// was enough without a batch the other two hold.
+func TestANodeTheClientWasNotGivenCountsInTheQuorum(t *testing.T) {
+	var mu sync.Mutex
+	var addrs []string
+	for i := range 3 {
+		addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.Contains(string(body), `"nodes"`):
+				var its []string
+				for id, a := range addrs {
+					its = append(its, fmt.Sprintf(`{"id":%d,"domain":"","addr":%q}`, id, a))
+				}
+				return kindControlResp, []byte(`{"op":"nodes","nodes":[` + strings.Join(its, ",") + `]}`), true
+			case i == 0:
+				return kindError, []byte("down"), true
+			case strings.Contains(string(body), `"latest"`):
+				return kindControlResp, []byte(`{"op":"latest","entries":[],"order":[],"floor":0}`), true
+			}
+			return kindBatches, nil, true
+		})
+		mu.Lock()
+		addrs = append(addrs, addr)
+		mu.Unlock()
+	}
+	cl, err := Connect(addrs[:2], "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if evs, err := cl.ConsumerAt("s", Cursor{}).Poll(context.Background(), 1<<20); err == nil {
+		t.Fatalf("caught up by one of three nodes: %+v", evs)
+	}
+	if es, err := cl.Latest(context.Background(), "s"); err == nil {
+		t.Fatalf("the newest values of one of three nodes: %+v", es)
+	}
+}

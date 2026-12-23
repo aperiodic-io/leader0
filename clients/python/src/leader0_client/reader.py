@@ -24,7 +24,6 @@ from .errors import (
     RemoteError,
     TransportError,
 )
-from .mesh import need_of
 
 if TYPE_CHECKING:
     from .mesh import Mesh
@@ -63,6 +62,7 @@ class Consumer:
         self._node = c.preferred(stream)
         self._gen: int | None = None
         self._nodes: list[int] = []
+        self._need = 1  # how many of them must answer
         self._nodes_until = 0.0
 
     @property
@@ -89,10 +89,11 @@ class Consumer:
         loop = asyncio.get_running_loop()
         asked = not self._nodes or loop.time() >= self._nodes_until
         if asked:
-            self._nodes = (await c._readers(self.stream, self._node))[0]
+            its, total, _, _ = await c._readers(self.stream, self._node)
+            self._nodes, self._need = c._quorum(its, total)
             self._nodes_until = loop.time() + NODES_AGE
         req = codec.ctl_read_cursor(self.stream, self._cursor, max_bytes)
-        need, answered = need_of(len(self._nodes)), 0
+        need, answered = self._need, 0
         last: Leader0Error | None = None
         for i in self._nodes:
             try:

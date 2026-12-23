@@ -446,6 +446,17 @@ export class Client {
   // ---- the stream's nodes ----
 
   /**
+   * The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
+   * stream's nodes, all but one. Those this client knows first; its others too, if the stream has
+   * more nodes than those (one this client was not given, or knows by another name): one that does
+   * not hold the stream passes a read on, and says no "nothing more" of its own.
+   */
+  quorum({ its, total }: Readers): { its: number[]; need: number } {
+    const others = its.length < total ? this.#addrs.map((_, i) => i).filter((i) => !its.includes(i)) : [];
+    return { its: [...its, ...others], need: needOf(total) };
+  }
+
+  /**
    * The stream's nodes as the first node that answers from `start` has them (`nodesOf`), the one
    * asked first, first. Without an answer, every node of the client's from start.
    */
@@ -596,8 +607,7 @@ export class Client {
 
   /** A compacted stream's newest value of every key, by key, merged from enough of its nodes. */
   async latest(stream: string): Promise<Entry[]> {
-    const { its } = await this.readers(stream, this.preferred(stream));
-    const need = needOf(its.length);
+    const { its, need } = this.quorum(await this.readers(stream, this.preferred(stream)));
     const answers: JsonValue[] = [];
     const req = ctlStream("latest", stream);
     let last: unknown;

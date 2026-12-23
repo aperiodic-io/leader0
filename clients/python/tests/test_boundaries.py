@@ -799,6 +799,53 @@ def test_a_read_is_not_caught_up_by_the_nodes_it_kept() -> None:
     run(go)
 
 
+def test_nodes_known_by_other_names_are_asked() -> None:
+    """Why: nodes that name each other as this client does not (inside a network, by a mapped port)
+    say which is themselves and no address of the others: it asks every node it has."""
+
+    async def go() -> None:
+        def answer(n: FakeNode, k: int, body: bytes) -> Reply:
+            if b'"nodes"' in body:
+                return [ctl({"op": "nodes", "nodes": [{"addr": a} for a in ("", "tcp://in:1", "tcp://in:2")]})]
+            if b'"latest"' in body:
+                return [ctl({"op": "latest", "entries": [], "order": [], "floor": 0})]
+            return [(codec.K_BATCHES, b"")]
+
+        async with client(await nodes(3, answer)) as c:
+            assert await c.consumer_at("s", None).poll() == []
+            assert await c.latest("s") == []
+
+    run(go)
+
+
+def test_a_node_the_client_was_not_given_counts_in_the_quorum() -> None:
+    """Why (R11): copies raised onto a node this client was not given, it counted its quorum of the
+    nodes it knows: one "nothing more", or one node's newest values, was enough without a batch
+    the other two hold."""
+
+    async def go() -> None:
+        ns = await nodes(3)
+
+        def answer(n: FakeNode, k: int, body: bytes) -> Reply:
+            if b'"nodes"' in body:
+                return [ctl({"op": "nodes", "nodes": [{"addr": m.addr} for m in ns]})]
+            if n is ns[0]:
+                return [(codec.K_ERROR, b"down")]
+            if b'"latest"' in body:
+                return [ctl({"op": "latest", "entries": [], "order": [], "floor": 0})]
+            return [(codec.K_BATCHES, b"")]
+
+        for n in ns:
+            n.handler = answer
+        async with client(ns[:2]) as c:
+            with pytest.raises(errors.TransportError, match="needs 2 nodes, 1 answered"):
+                await c.consumer_at("s", None).poll()
+            with pytest.raises(errors.TransportError, match="1 of the 2 nodes"):
+                await c.latest("s")
+
+    run(go)
+
+
 def test_a_consumer_reads_timed_batches() -> None:
     b = codec.encode_batch("s", "w", 1, 0, [EventIn(5, b"", b"t")])
 

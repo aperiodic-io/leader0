@@ -1069,6 +1069,19 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
 /* need: as many of n nodes as meet every two a batch is acknowledged on (n - min(n, 2) + 1) */
 static size_t need_of(size_t n) { return n - (n < 2 ? n : 2) + 1; }
 
+/* The nodes to ask for what every acknowledged batch is in, and how many must answer (the return):
+ * of the stream's `total` nodes, all but one. its[] first; the client's others too, if the stream
+ * has more nodes than those (one this client was not given, or knows by another name): one that does
+ * not hold the stream passes a read on, and says no "nothing more" of its own. */
+static size_t quorum(const l0_client *c, size_t *its, size_t *k, size_t total) {
+    for (size_t i = 0, known = *k; known < total && i < c->n; i++) {
+        size_t j = 0;
+        while (j < known && its[j] != i) j++;
+        if (j == known && *k < c->n) its[(*k)++] = i;
+    }
+    return need_of(total);
+}
+
 /* ---- positions ---- */
 
 /* the join of two of a group's positions (`joinPositions`): the higher generation's whole; of one,
@@ -1185,7 +1198,7 @@ struct l0_consumer {
     size_t node;
     uint64_t gen;
     bool has_gen;
-    size_t *nodes, nn, total;
+    size_t *nodes, nn, total, need; /* the nodes asked (quorum), and how many must answer */
     uint64_t nodes_until;
 };
 
@@ -1275,12 +1288,13 @@ static l0_status poll_once(l0_consumer *r, uint32_t max_bytes, l0_events *out, s
     bool asked = r->nn == 0 || now_ms() >= r->nodes_until;
     if (asked) {
         readers(c, r->stream, r->node, r->nodes, &r->nn, &r->total, NULL);
+        r->need = quorum(c, r->nodes, &r->nn, r->total);
         r->nodes_until = now_ms() + NODES_AGE_MS;
     }
     buf req = {0}, resp = {0};
     ctl_read_cursor(&req, r->stream, &r->cursor, max_bytes, false);
     if (req.oom) return L0_NOMEM;
-    size_t answered = 0, need = need_of(r->nn);
+    size_t answered = 0, need = r->need;
     l0_status st = L0_OK, last = L0_IO;
     for (size_t k = 0; k < r->nn; k++) {
         size_t i = r->nodes[k];
@@ -1620,7 +1634,7 @@ l0_status l0_latest(l0_client *c, const char *stream, l0_entries *out) {
     if (!nodes) return L0_NOMEM;
     size_t start = l0_preferred(c, stream);
     readers(c, stream, start, nodes, &nn, &total, NULL);
-    size_t need = need_of(nn), answered = 0;
+    size_t need = quorum(c, nodes, &nn, total), answered = 0;
     buf req = {0}, resp = {0};
     ctl_stream(&req, "latest", stream);
     jdoc docs[64];

@@ -1281,7 +1281,8 @@ Limits.
   the stream; `MeshClient::nodes_of`), and sends to its nodes itself. The SDK's producer
   sends to the stream's first node, so the append is taken there and a stream's producers
   still meet one dedup index; it asks again when another node took an append. Its consumer
-  reads from the stream's nodes only, and asks again every 10 seconds or after an error.
+  reads from the stream's nodes only, and asks again every 10 seconds, after an error, and
+  before it is caught up.
   `Client::end` asks the stream's nodes and counts their answers: two answers through nodes
   that pass the question on can be one node's end. A stream's first request costs one more
   round trip; a request to any other node is still passed on, as before. Nodes of a version
@@ -1571,7 +1572,7 @@ the nodes the list adds, and off the nodes it leaves out.
   says nothing more of none, and names the nodes of that list too (`Node::fewer`, `Node::named`;
   ListChange, crates/models/src/lists.rs): consumers get their events and are told they are caught
   up only once the nodes settle. A node down through the change holds the settle up, and with it the
-  readers' end, the Rust SDK's `end` and a compacted stream's `latest`, which are an error until then. An owner's majority is of the stream's nodes now (`ControlResp::nodes_now`) and of
+  readers' end, the Rust SDK's `end` and a compacted stream's `latest`, which are an error until then (and the HTTP door's export, which goes to that end, a 502). An owner's majority is of the stream's nodes now (`ControlResp::nodes_now`) and of
   each list its nodes name (below). A producer asks for two copies of a stream named on two nodes
   or more: one opened before the nodes settle under a list that lowers its stream to one copy is
   refused by the nodes on that list, as is one opened before the list. Open it again once they have
@@ -1579,7 +1580,9 @@ the nodes the list adds, and off the nodes it leaves out.
 - **A reader is caught up only by the nodes it was told of in that read** (ListChange rule
   `asks_again`). It keeps them from one read with events to the next, at most 10 s; copies raised
   meanwhile, too few answers would be enough by them. An empty poll asks one node where the stream is,
-  beside its reads.
+  beside its reads. Nodes a client was not given count in how many must answer: the Rust SDK asks
+  them too, the others ask every node they were given (one may be the stream's under
+  another name), and fail the poll if too few answer.
 - **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
   knows no other address: by its own list the stream may be on fewer nodes than it is now.
 - **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is

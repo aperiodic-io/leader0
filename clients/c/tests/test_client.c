@@ -743,6 +743,8 @@ static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uin
             buf_put(out, bt, len);
             free(bt);
         }
+    } else if (!strcmp(op, "latest")) {
+        buf_str(out, "{\"op\":\"latest\",\"entries\":[],\"order\":[],\"floor\":0}");
     } else if (!strcmp(op, "cursor_at")) {
         buf_str(out, "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,3]]}");
     } else if (!strcmp(op, "position")) {
@@ -806,6 +808,30 @@ static void consumers(void) {
     CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
     l0_consumer_free(r);
     fs[0]->state = 0;
+    /* a client not given one of the stream's nodes counts it all the same (R11): one of the two it
+     * has is not enough, for the end or for the newest values */
+    l0_client *two = client_of(fs, 2, 200, 1000);
+    l0_entries es = {0};
+    fs[0]->state = 9;
+    REQUIRE(l0_consumer_at(two, "s", NULL, &r) == L0_OK);
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) != L0_OK);
+    CHECK(l0_latest(two, "s", &es) != L0_OK);
+    fs[0]->state = 0;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(l0_latest(two, "s", &es) == L0_OK && es.n == 0);
+    l0_consumer_free(r);
+    l0_close(two);
+    /* nodes that name each other as this client does not (inside a network, by a mapped port) say
+     * which is themselves and no address of the others: it asks every node it has */
+    for (int i = 0; i < 3; i++)
+        fs[i]->json = "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"\",\"addr\":\"\"},{\"id\":1,\"domain\":\"\","
+                      "\"addr\":\"tcp://in:1\"},{\"id\":2,\"domain\":\"\",\"addr\":\"tcp://in:2\"}]}";
+    REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(l0_latest(c, "s", &es) == L0_OK && es.n == 0);
+    for (int i = 0; i < 3; i++) fs[i]->json = nodes;
+    l0_entries_free(&es);
+    l0_consumer_free(r);
     /* the end, a time, a committed position of generation 4, a rewind to 5 */
     REQUIRE(l0_consumer_open(c, "s", "g", L0_START_END, 0, &r) == L0_OK);
     CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
