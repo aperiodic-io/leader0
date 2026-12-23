@@ -79,6 +79,14 @@ nodes in the way are gone for good and what they alone held is given up.
 While a list lowers a stream's copies, its consumers get their events but are not told they are
 caught up until the cluster has settled.
 
+If the node taken out is up, let it settle before you switch it off: on that node `leader0_fatal` is
+0 (a node that stopped on a disk error hands nothing off, and shows no stream leaving),
+`leader0_placement_version` is the new list's and `leader0_streams_leaving` stays 0 over a few more
+repair passes (`leader0_repair_pass_seconds_count`), and no node has `leader0_settle_waits_for`.
+Until then it may hold what its streams' new nodes lack, and if it and another node are silent at
+once a list of streams may leave a stream out, with no error (docs/ARCHITECTURE.md, Listing
+streams). No stream is lost by that: it is listed again once its nodes answer.
+
 ## 4. A node whose directory was emptied comes back as it was
 
 A node started on an empty data directory (a disk replaced) rejoins: a voter as a voter, a

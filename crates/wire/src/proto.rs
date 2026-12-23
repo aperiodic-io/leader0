@@ -1713,6 +1713,10 @@ pub enum Control {
         limit: u32,
         #[serde(default)]
         local: bool,
+        /// A peer's, with `local`: the answer then says whose page it is, and the lists of nodes
+        /// it goes by (`PageOf`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        have: Option<Heard>,
     },
     /// What the streams with this prefix hold on this node, and how many hold something
     /// (`Store::stored`): the usage meter's sample. A node answers for itself; the asker asks
@@ -2187,6 +2191,9 @@ pub enum ControlResp {
     Streams {
         names: Vec<String>,
         more: bool,
+        /// To a peer alone, which asked with `have`: whose page it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<PageOf>,
     },
     /// A command committed (`Control::Tenant`); `refused`: why the state did not take it.
     Tenant {
@@ -2391,7 +2398,8 @@ pub struct Rules {
     pub owned: std::collections::BTreeMap<String, bool>,
 }
 
-/// The list of nodes before the one it is sent with (`Control::Place`, `ControlResp::Placement`):
+/// A list of nodes: one a node names in its page of streams (`PageOf`), or the one before the list
+/// it is sent with (`Control::Place`, `ControlResp::Placement`):
 /// a node that was down for it goes from an older list straight to the newer, and does not settle
 /// without this one's nodes, which may hold what it was given since (OwnedConfig rule
 /// `skip_learns`: crates/models/src/owned_config.rs). A node of a version without it ignores it.
@@ -2426,6 +2434,30 @@ pub struct Member {
     pub id: u32,
     pub domain: String,
     pub addr: String,
+}
+
+/// What a node that asks another for its page of streams knows of the lists of nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    /// The list it goes by, keyed as `Placement`'s `have`.
+    pub key: (u64, u64),
+    /// It heard of more than one: the list of nodes is changing.
+    pub changing: bool,
+}
+
+/// The node a page of streams is from, as another node must know it (crates/models/src/
+/// list_streams.rs, rule `named`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageOf {
+    /// The node that answers: another may have the address of the one that was asked.
+    pub node: u32,
+    /// The list it goes by and those it went by since it last settled, whose nodes may hold a
+    /// stream too. Empty if the asker's list is the only one.
+    pub lists: Vec<ListBefore>,
+    /// To an asker that heard of more than one (`Heard::changing`), the list it last settled from:
+    /// its nodes are asked too, and may be gone (rule `before`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ListBefore>,
 }
 
 impl ControlResp {
@@ -4116,6 +4148,49 @@ mod props {
             assert_eq!(sent.contains("before"), before.is_some(), "{sent}");
             let read = serde_json::from_str(&sent).unwrap();
             assert!(matches!(read, ControlResp::PlacementSame { before: b, .. } if b == before));
+        }
+    }
+
+    /// Why: a node counts another's streams by whose page it is, and asks the nodes of the lists
+    /// it names: both must reach it as they were said. A client's page has neither.
+    #[test]
+    fn a_page_of_streams_says_whose_it_is_to_a_peer_alone() {
+        let list = ListBefore {
+            version: 3,
+            nodes: vec![Member {
+                id: 7,
+                domain: "a".into(),
+                addr: "tcp://h:1".into(),
+            }],
+            rules: Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 2,
+                copies: Default::default(),
+                owned: Default::default(),
+            },
+        };
+        for (lists, before) in [(vec![], None), (vec![list.clone()], Some(list))] {
+            let its = PageOf {
+                node: 9,
+                lists,
+                before,
+            };
+            for of in [None, Some(its)] {
+                let page = ControlResp::Streams {
+                    names: vec!["s".into()],
+                    more: true,
+                    of: of.clone(),
+                };
+                let said = serde_json::to_string(&page).unwrap();
+                if of.is_none() {
+                    assert_eq!(said, r#"{"op":"streams","names":["s"],"more":true}"#);
+                }
+                let ControlResp::Streams { of: read, .. } = serde_json::from_str(&said).unwrap()
+                else {
+                    panic!("{said}")
+                };
+                assert_eq!(read, of);
+            }
         }
     }
 
