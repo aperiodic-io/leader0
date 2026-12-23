@@ -133,9 +133,9 @@ class Cluster:
         waits till it listens."""
         path = self.dir / f"node-{i}.json"
         cfg: dict[str, Any] = json.loads(path.read_text())
-        # (`rpc_timeout_ms` stays as `init` writes it, 1 s: a claim waits that long for its
-        # peers' promises, each made durable, and at 300 ms a busy runner failed claims)
-        cfg.update(streams={"state": {"compacted": True}}, dedup_window_ms=300000)
+        # (a peer's time spans its fsyncs: at 300 ms, 100 ms more for each, as on a busy runner,
+        # failed a claim, which needs every node of a new stream)
+        cfg.update(streams={"state": {"compacted": True}}, dedup_window_ms=300000, rpc_timeout_ms=1000)
         if self.tls:
             cfg["tls"] = {"cert": f"{self.dir}/node.pem", "key": f"{self.dir}/node.key", "ca": f"{self.dir}/ca.pem"}
         text = json.dumps(cfg)
@@ -577,9 +577,7 @@ def test_c16_outcome_unknown_at_a_stalled_node_an_owners_append(cluster: Cluster
     three(cluster)
 
     async def go() -> None:
-        # (the client's own timeout, above the node's: an owner's append waits for every
-        # node's answer)
-        async with cluster.client() as cl:
+        async with cluster.client(rpc_timeout=2.0) as cl:
             o = await cl.own("py.c16")
             await o.append([OwnedEvent(1, b"o0")])
             node = o._node

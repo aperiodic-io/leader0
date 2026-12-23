@@ -305,6 +305,43 @@ The stream holds `{"items": [...]}` for each `add_items`, and a marker for each 
 `clear_session`: the history is what they add up to. An add whose answer was lost is looked for
 before it is sent again, so the items are stored once.
 
+## A Claude Agent SDK session store
+
+`Leader0SessionStore` (Python, `leader0_client.claude_agent_sdk`) is a
+[session store](https://code.claude.com/docs/en/agent-sdk/session-storage) for the Claude Agent
+SDK: with `ClaudeAgentOptions(session_store=store)` the SDK mirrors each session's transcript to
+streams, and resumes it from them on another machine. What the SDK does with it:
+
+```python
+import asyncio
+import os
+import uuid
+
+from leader0_client.claude_agent_sdk import Leader0SessionStore
+from leader0_client.gateway import Leader0
+
+leader0 = Leader0(os.environ["LEADER0_URL"], os.environ["LEADER0_KEY"])
+
+
+def entry(kind, text):
+    return {"type": kind, "uuid": str(uuid.uuid4()), "message": {"role": kind, "content": text}}
+
+
+async def main():
+    key = {"project_key": "-home-me-project", "session_id": str(uuid.uuid4())}
+    await Leader0SessionStore(leader0).append(key, [entry("user", "hello"), entry("assistant", "hi")])
+
+    store = Leader0SessionStore(leader0)  # another machine
+    latest = max(await store.list_sessions(key["project_key"]), key=lambda s: s["mtime"])
+    print("the latest is this one:", latest["session_id"] == key["session_id"])
+    print([e["message"]["content"] for e in await store.load(key)])
+
+
+asyncio.run(main())
+```
+
+With an agent, what it keeps and what it does not: [CLAUDE-AGENT-SDK.md](CLAUDE-AGENT-SDK.md).
+
 ## Running a gateway beside a node
 
 `dev` is a node and a door in one process. To run them apart, start the
@@ -326,7 +363,7 @@ cargo run --release -p leader0-gateway-community -- --config gateway.json
 The door stores long context a session re-sends once, where the stream's class on the node sets
 `"extents": true` (retention then keeps what a kept event needs). Set it only for streams that
 take plain appends, proxy recordings or OTLP: a stream of such a class takes no owner, so
-claims, forks, journals and `Leader0Session` fail there (503). Give those another class. `tls` (a certificate and key) serves the door over HTTPS.
+claims, forks, journals, `Leader0Session` and `Leader0SessionStore` fail there (503). Give those another class. `tls` (a certificate and key) serves the door over HTTPS.
 
 ### Durable Streams through more than one gateway
 

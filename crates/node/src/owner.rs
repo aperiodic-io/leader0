@@ -381,6 +381,7 @@ mod props_batches {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         };
         let frame = |own| Frame::new(Kind::Owner, 1, encode_owner(&OwnerReq::Peer { own }, b""));
         let peer = crate::node::Ident::Peer(2, 0);
