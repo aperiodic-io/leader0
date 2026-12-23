@@ -370,3 +370,33 @@ fn a_config_that_does_not_name_flush_bytes_holds_8_mib_unsynced() {
     let c: NodeConfig = serde_json::from_str(json).unwrap();
     assert_eq!(c.storage().flush_bytes, 8 << 20);
 }
+
+/// Why: a node refused an id past 31 and more than 31 peers, its own and a peer's hello, which
+/// its masks had no bit for. It takes any id a replicate can name (`HANDOFF` is its other bit)
+/// and `MAX_NODES` nodes, and says which limit a config is past.
+#[tokio::test]
+async fn a_node_takes_ids_past_31_and_a_cluster_s_most_nodes() {
+    let open = |id: u32, peers: u32| async move {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = crate::test_util::single(id, "a", d.path().into(), "tok".into());
+        c.peers = (1..=peers)
+            .map(|i| PeerConfig {
+                id: id - i,
+                ..peer(0)
+            })
+            .collect();
+        let opened = Node::open_with_as(c, Default::default(), true).await;
+        opened.map(|n| (n, d)).map_err(|e| e.to_string())
+    };
+    let (node, _d) = open(HANDOFF - 1, 127).await.unwrap();
+    let hello =
+        |id: u32| node.authenticate(format!(r#"{{"token":"tok","node_id":{id}}}"#).as_bytes());
+    assert_eq!(hello(HANDOFF - 2).unwrap(), Ident::Peer(HANDOFF - 2, 0));
+    assert!(hello(HANDOFF).is_err() && hello(HANDOFF - 1).is_err());
+    let e = open(200, 128).await.err().unwrap();
+    assert_eq!(e, "129 nodes: a cluster has at most 128");
+    assert_eq!(
+        open(HANDOFF, 0).await.err().unwrap(),
+        format!("bad node id {HANDOFF}")
+    );
+}

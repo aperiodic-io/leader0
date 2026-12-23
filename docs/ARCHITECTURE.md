@@ -1299,6 +1299,16 @@ Limits.
   with what it has so far. An append whose outcome that node cannot say goes on to the
   stream's next node. A node that does not answer costs the requests passed to it one RPC
   timeout, then is left alone for a moment.
+- **The gateway's frames door goes past a node that does not answer** (frozen: it takes the
+  request and says nothing) within one RPC timeout, since a tenant's SDK waits that long for the
+  gateway. An append is hedged as the SDK's own, each node sent it once
+  (`MeshClient::append_round`). A read is asked of one more node for each third of the timeout
+  it waits (`MeshClient::ask_in_turn`), so a read slower than that is served more than once. A
+  feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
+  commit of a reader's position and a delete are on one node at a time: the first one after a
+  node freezes with its connection open can time out at the tenant. A node asked for the list of
+  streams, or given a delete, asks its peers one after another, so either can time out while one
+  of them does not answer (a delete's outcome is then unknown).
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,
@@ -1477,9 +1487,11 @@ the nodes the list adds, and off the nodes it leaves out.
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
-  version and a hash of all of it (of a config's list, all but the addresses), and a peer that goes by that one says so in place of sending it
-  (`NodeOf::ask_list`; ListPull, crates/models/src/list_pull.rs). Of two lists given one version,
-  every node ends on the same one. The list is in `<data_dir>/streams.redb` (format 4, `Db::placement`;
+  version and a hash of all of it (of a config's list, all but the addresses), and a peer that
+  goes by that one says so in place of sending it (`NodeOf::ask_list`; ListPull,
+  crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
+  earlier list the node has not settled from names an id past 31;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
@@ -1769,9 +1781,9 @@ Left as they are, each for a reason:
 
 - **Rendezvous hashing.** Against a ring of 64 or 256 virtual nodes it spreads streams more
   evenly at every size measured (max/mean 1.02 against 1.16 and 1.09 at 32 nodes) and moves
-  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at the
-  32-node cap. A ring's one advantage, that a node shares streams with few others, does not
-  appear below about 300 nodes.
+  the ideal share when a node is added. It costs a hash per node per lookup: 0.8 µs at 32
+  nodes, and grows with them. A ring's one advantage, that a node shares streams with few
+  others, does not appear below about 300 nodes.
 - **An operator's versioned list, spread by pull.** Every node asks every peer for its list
   each repair pass, so a list given to one node reaches all within a repair interval. No
   failure detector evicts a node by default: with acks on 2 of 3, a false positive would
@@ -1805,10 +1817,13 @@ Not built, in the order they are worth building:
 4. **Reader positions on the stream's nodes**. Today every commit ends up on every node.
 5. **Weights and per-prefix pins**: new placement schemes, which is what the list's scheme
    number is for.
-6. **More than 32 nodes**. An ack names its nodes by id (peer protocol 12); a node still keeps
-   its own sets of nodes as 32-bit masks, and refuses a list of more. What makes a node's work not
-   grow with the cluster, and what the cap still needs:
-   [proposals/scale-out.md](proposals/scale-out.md).
+6. **More than 128 nodes** (`MAX_NODES`). An ack and an owner's answer name nodes by id, so no
+   layout holds a cluster to a number; 128 is what a node takes and what the control plane keeps
+   room for (`control::list_bound`). Real nodes are run at 40 (`large_cluster.feature`); 128 is
+   checked for its configs, its list and that list's place in the state, not as a cluster that
+   runs. Every node still talks to every other, so past it run a second cluster; what makes a
+   node's work not grow with the cluster: [proposals/scale-out.md](proposals/scale-out.md). A
+   stream's copies are in at most 64 failure domains (`MAX_DOMAINS`).
 7. **The Go client's producer asking where a stream is**: built (`nodesAndDedup`).
 
 ## Upgrading and rolling back
