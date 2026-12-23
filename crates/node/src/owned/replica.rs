@@ -62,6 +62,8 @@ pub enum Event {
         gone: u64,
         acked: u64,
         ckpt: Option<u64>,
+        /// A copy handed off or pulled, no owner's write (`Control::Own`'s `handed`).
+        handed: bool,
     },
     Owned {
         id: Id,
@@ -239,6 +241,7 @@ struct Pending {
     gone_in: u64,
     acked_in: u64,
     ckpt_in: Option<u64>,
+    handed_in: bool,
     floor: Option<u64>,
     // The copy before the request (for `keep`'s checkpoint comparison).
     before_ckpt: Option<Option<u64>>,
@@ -271,6 +274,7 @@ impl Pending {
             gone_in: 0,
             acked_in: 0,
             ckpt_in: None,
+            handed_in: false,
             floor: None,
             before_ckpt: None,
             staged: Copy::default(),
@@ -346,6 +350,7 @@ impl Replica {
                 gone: p.gone_in,
                 acked: p.acked_in,
                 ckpt: p.ckpt_in,
+                handed: p.handed_in,
             }),
             Kind::Owned => Some(Event::Owned { id: p.id }),
             Kind::Release => Some(Event::Release { id: p.id }),
@@ -368,6 +373,7 @@ impl Replica {
                 gone,
                 acked,
                 ckpt,
+                handed,
             } => {
                 if self.pending.is_some() {
                     return Vec::new();
@@ -379,6 +385,7 @@ impl Replica {
                 p.gone_in = gone;
                 p.acked_in = acked;
                 p.ckpt_in = ckpt;
+                p.handed_in = handed;
                 p.own = true;
                 self.pending = Some(p);
                 vec![Action::Observe(Observe::Floor { id })]
@@ -563,7 +570,7 @@ impl Replica {
             Kind::Own => {
                 p.before_ckpt = Some(self.copy.ckpt);
                 p.own = true;
-                let staged = match decide::accept(&self.copy, p.epoch, &p.log, floor) {
+                let staged = match decide::accept(&self.copy, p.epoch, &p.log, floor, p.handed_in) {
                     Err(r) => {
                         p.refused = Some(r);
                         p.phase = Phase::WaitHeld;
@@ -588,9 +595,10 @@ impl Replica {
                         }
                     }
                 };
+                let gone = decide::gone_of(p.handed_in, p.gone_in);
                 let old_still = staged
                     .ckpt
-                    .is_some_and(|k| decide::checkpoint_still(k, p.gone_in));
+                    .is_some_and(|k| decide::checkpoint_still(k, gone));
                 p.old_still = old_still;
                 let candidate = decide::keep_candidate(
                     staged.acked,
@@ -604,7 +612,7 @@ impl Replica {
                 p.asked = candidate.is_some();
                 p.staged = staged;
                 if let Some(k) = candidate
-                    && decide::checkpoint_still(k, p.gone_in)
+                    && decide::checkpoint_still(k, gone)
                 {
                     p.phase = Phase::WaitPin;
                     let (id, log) = (p.id, p.log.clone());
