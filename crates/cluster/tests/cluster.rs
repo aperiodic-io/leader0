@@ -9143,6 +9143,38 @@ mod model_place_logged {
         all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
     }
 
+    /// Why: with `place_through_log` off a node still goes by the last list of the log where
+    /// `replace_after_ms` is set, as before the setting: the leader that replaced a node may stop
+    /// before any peer had the list to pass on. It does as its controller looks, and says no list
+    /// of the log's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_replaces_goes_by_the_log_s_list_with_the_setting_off() {
+        let mut c = control_cluster();
+        for cfg in &mut c.cfgs {
+            cfg.replace_after_ms = Some(4_000_000); // (no node is replaced meanwhile)
+        }
+        c.cfgs[1].place_through_log = false;
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 2], (1, 1)).await;
+        let version = async || match mc.control(1, &Control::Placement).await.unwrap() {
+            ControlResp::Placement { version, .. } => version,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(version().await, 0, "handed a list, or confirmed");
+        let t = std::time::Instant::now();
+        while version().await != 1 {
+            assert!(
+                t.elapsed() < PATIENCE,
+                "node 1 never goes by the log's list"
+            );
+            nodes[1].replace().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(given(&mc, 1).await, None);
+    }
+
     /// Why: a list is looked at against the one before it, which a node just back may not know
     /// of (it was handed to the others with no log). It gives none made from that one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
