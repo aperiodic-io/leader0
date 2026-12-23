@@ -4019,6 +4019,43 @@ mod tests {
         assert_eq!(r.distinct, 55_897);
     }
 
+    /// Why (Replace, `SettledHandedOff`): whichever node it is that settled with what is not its
+    /// own in hand, the check says so.
+    #[test]
+    fn any_node_that_settled_with_what_is_not_its_own_is_seen() {
+        let m = Replace {
+            n_nodes: 4,
+            copies: 2,
+            ack: 2,
+            n_batches: 1,
+            max_version: 3,
+            max_die: 0,
+            max_down: 0,
+            max_cut: 0,
+            floor: true,
+            one: true,
+            settle: true,
+            waits: true,
+            clears_first: true,
+            looks: true,
+            waits_anew: true,
+            again: false,
+            die_any: false,
+            commit: true,
+            invs: ALL_R_INVS,
+        };
+        for n in 0..4 {
+            let mut s = m.init().remove(0);
+            // (n goes by a list that leaves it out)
+            s.cur[n] = pack_cur(2, 0b1111 & !(1 << n));
+            assert_eq!(m.check_inv(&s, true), Ok(()), "node {n} holds nothing");
+            s.has[0] = 1 << n;
+            assert_eq!(m.check_inv(&s, true), Err("SettledHandedOff"), "node {n}");
+            s.settled &= !(1 << n);
+            assert_eq!(m.check_inv(&s, true), Ok(()), "node {n} has not settled");
+        }
+    }
+
     /// Why (Replace rule `waits_anew`, Placement rule `by_rank`): with either off, a list is given,
     /// or a node settles, by what was said of another list.
     #[test]
