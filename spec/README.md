@@ -191,7 +191,7 @@ if it stops failing).
 A property or model test is a test in a module named `props` or `model` (or `props_*`,
 `model_*`), covering both `proptest!` property tests and deterministic invariant/model tests
 (for example in `crates/cluster/tests/cluster.rs`, `private:tenant-suite/tests/gateway_model.rs`, and
-`clients/rust/tests/model.rs`). The `formal-coverage` job reads what only those ran under
+`clients/rust/tests/model.rs`). The `gates` job reads what only those ran under
 `cargo llvm-cov` (each `test` shard runs them first and reports, then the rest) and fails if a line the pull request adds or changes in
 a crate's or a client's `src` that `scripts/formal-gate.py` names is not run by one (test code, lines llvm-cov does not instrument, the CLIs, and TCP
 dialing are not gated). A top-level test or proof module exempts its own lines using Rustfmt's
@@ -240,7 +240,7 @@ should take (node restarts in the cluster model need a `Node` that can stop).
 The C client implements the wire again, natively, so it is held to the same corpus and rules as
 the Rust and Go SDKs; the C++ types wrap it and add no wire code. `formal-gate.py` and
 cargo-mutants read Rust alone: these checks stand in for them (`clients/c/ci.sh`, CI's
-`c-client`).
+`clients`).
 
 | What | Tool | Checks |
 |---|---|---|
@@ -268,7 +268,7 @@ modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust 
 The TypeScript client implements the wire again, natively (Node's `net`, `tls` and `zlib`, no
 addon), a port of the C client's rules, held to the layers, error classes and rules every client
 shares (`clients/ARCHITECTURE.md`) and to the conformance suite (`clients/conformance`). Its tests
-run under Node and again under Bun (`clients/typescript/ci.sh`, CI's `ts-native-client`);
+run under Node and again under Bun (`clients/typescript/ci.sh`, CI's `clients`);
 `formal-gate.py` and cargo-mutants read Rust alone, and StrykerJS stands in for cargo-mutants.
 
 | What | Tool | Checks |
@@ -298,7 +298,7 @@ owner's rules by fake-node tests and acceptance scenarios only, no state machine
 
 The Python client also implements the wire again, natively in pure Python, so it is held to the
 same corpus and rules as the C, Rust and Go SDKs. `formal-gate.py` and cargo-mutants read only
-Rust, so these checks stand in for them (`clients/python/ci.sh`, CI's `python-client`,
+Rust, so these checks stand in for them (`clients/python/ci.sh`, CI's `clients`,
 on Python 3.10 and 3.14). Its layers, errors and rules (R1 to R17) are `clients/ARCHITECTURE.md`'s.
 
 | What | Tool | Checks |
@@ -5592,7 +5592,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
 | `SessionStore` | a Claude Agent SDK session store over a transcript's stream and its project's index: batches given again, dropped after their tries, a process killed anywhere, a batch refused for good, a delete cut and asked again, or come between a batch's tries, the session then written by another process. `StoredOnce`, `InOrder`, `Listed`, `AckedStored`, `NoConflict`, `Deleted`; each of its nine rules off fails | `crates/models/src/session_store.rs` | `clients/python/src/leader0_client/claude_agent_sdk.py`, `clients/typescript/gateway/claude-agent-sdk.js` (its `model:` and `props:` tests, `clients/typescript/tests/gateway/claude-agent-sdk.test.js`, are these too); `test_model_a_store_agrees_with_what_the_sdk_was_told`, `test_props_the_last_record_is_the_latest_session_whatever_the_clocks_said` in `clients/python/tests/gateway/test_claude_agent_sdk.py`, and the SDK's own conformance suite and a node and a machine killed (`features/clients.feature`, `features/cluster/claude-agent-sdk.feature`) |
 | `CheckpointSaver` | a LangGraph checkpointer over a thread's stream: two processes, checkpoints whole and in parts, writes stored before their checkpoint, state records, answers lost, crashes. `OneChild` (an exclusive saver's checkpoint has one child), `StoredNotRefused`, `StoredOnce`, `SameAnswer` (a process that opens the thread at a state record answers as the whole log does, or knows that it cannot); each of its eight rules off fails. Bound: three appends, one answer lost | `crates/models/src/checkpoint_saver.rs` | `clients/python/src/leader0_client/langgraph.py`; `clients/python/tests/gateway/test_langgraph.py`: the same answers as LangGraph's in-memory saver after any steps of two processes, and a test for each rule; LangGraph's conformance suite, two runners of a thread, and a process and a node lost (`features/clients.feature`, `features/cluster/langgraph.feature`). Not in the model: `drop` records, a thread deleted while it is written, several namespaces, and with them when a replay's subgraph may begin again (the tests have them), and the versions of a channel's values, which two branches give apart (`test_two_branches_of_a_thread_keep_their_own_values`) |
-| `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
+| `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node; forks, by example: `a_source_written_through_another_gateway_is_forked_whole`, `a_stream_is_forked_as_soon_as_its_append_is_answered`, `a_fork_no_node_can_take_yet_is_asked_again`), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
 | `StreamState` | an append that says where the stream ends, a read that says it is up to date, and a takeover from a checkpoint in the log: two writers, two gateways, answers lost, requests that arrive again, crashes (`ExpectedEnd`, `OneWinner`, `NoDuplicate`, `StoredNotRefused`, `RefusedAtEnd`, `FreshRead`; eight rules, each off in a config that must fail). Not in the model: retention, which takes the log's start (`a_stream_that_retention_trimmed_is_served_from_what_is_kept`, and a scenario) | `crates/models/src/stream_state.rs` | `crates/durable`: `props` (`a_checkpoint_s_state_says_what_the_whole_log_says_or_that_it_does_not_know`), `model` (`a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`, `a_read_of_the_whole_log_cut_short_leaves_no_half_of_the_state`: cut at each step) |
 | `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |
 | `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |

@@ -1427,12 +1427,21 @@ async fn fork(
     drop(room);
     // the source, as its log says: its config, and where the fork ends
     let from_held = http.part::<Durable>().streams.held(&src, http.open_streams);
-    let (source, at, part) = {
+    let (source, at, part, telling) = {
         let mut g = from_held.ds.write().await;
         known(http, &src, &mut g).await?;
         let mut again = false;
         loop {
-            let (ds, _) = ready(http, &from_held, &src, &mut g, request_time()).await?;
+            let (ds, fresh) = ready(http, &from_held, &src, &mut g, request_time()).await?;
+            // (model rule `fresh_answers`: what another gateway stored since is forked too)
+            // Limitation: a fork takes a source another gateway writes from it, a reader's too
+            // (that one takes it over again for its next append); ask the nodes for the
+            // source's end with no claim if streams are forked often while written
+            if !fresh && !ds.owner.current().await.unwrap_or(false) {
+                *g = None;
+                known(http, &src, &mut g).await?;
+                continue;
+            }
             if !ds.exists() {
                 return Err(not_found());
             }
@@ -1457,9 +1466,13 @@ async fn fork(
                         .ok_or_else(|| bad("Stream-Fork-Sub-Offset is past the message there"))?,
                 },
             };
-            break (ds.config.clone().expect("it exists"), at, part);
+            let config = ds.config.clone().expect("it exists");
+            break (config, at, part, ds.owner.telling());
         }
     };
+    // (the nodes take a fork up to what they heard is acknowledged, which the source's owner
+    // tells them just after an append's answer; waited for holding neither stream)
+    telling.await;
     let content_type = match ct {
         Some(c) if c != source.content_type => {
             let why = "a fork has its source's content type";
@@ -1546,16 +1559,17 @@ async fn fork(
     Ok(reply(StatusCode::CREATED, Bytes::new(), &h))
 }
 
-/// What a fork `leader0_client_agents::fork` refused is answered: the door's refusal (quota, rate, room) as
-/// it is, an offset past the source's end 400, a source not owned 404, a stream in the way
-/// 409, anything else a failure.
+/// What a fork `leader0_client_agents::fork` refused is answered: the door's refusal (quota, rate,
+/// room) as it is, a source its node holds less of than its owner 503 (`fork` checked the
+/// offset: the node is behind), a source not owned 404, a stream in the way 409, anything else a
+/// failure.
 fn fork_refused(e: leader0_client::Error) -> Response<Body> {
     let e = match e.downcast::<Refusal>() {
         Ok(r) => return from_refusal(r),
         Err(e) => e,
     };
     match e.downcast_ref::<ForkRefused>() {
-        Some(ForkRefused::BeyondEnd(_)) => bad("Stream-Fork-Offset is past the stream's end"),
+        Some(ForkRefused::BeyondEnd(_)) => failed(&e),
         Some(ForkRefused::NotOwned) => not_found(),
         Some(_) => refused(StatusCode::CONFLICT, &format!("{e:#}"), &[]),
         None => failed(&e),
@@ -2394,15 +2408,15 @@ mod props {
     use proptest::prelude::*;
 
     /// Why: what a fork refused is answered with tells the client what to do: the door's own
-    /// refusal as it is (429, and wait), an offset past the end 400, a source gone 404, a
-    /// stream in the way 409, and anything else 503 (ask again).
+    /// refusal as it is (429, and wait), a source gone 404, a stream in the way 409, and
+    /// anything else 503 (ask again), a node that is behind the source's owner included.
     #[test]
     fn a_fork_s_refusals_are_answered_as_they_mean() {
         use leader0_client::Error;
         let of = |e: Error| fork_refused(e).status().as_u16();
         let rate = Refusal(StatusCode::TOO_MANY_REQUESTS, serde_json::json!({}));
         assert_eq!(of(Error::new(rate)), 429);
-        assert_eq!(of(Error::new(ForkRefused::BeyondEnd(3))), 400);
+        assert_eq!(of(Error::new(ForkRefused::BeyondEnd(3))), 503);
         assert_eq!(of(Error::new(ForkRefused::NotOwned)), 404);
         assert_eq!(of(Error::new(ForkRefused::Conflict)), 409);
         assert_eq!(of(Error::new(ForkRefused::Exists)), 409);
@@ -3101,6 +3115,143 @@ mod model {
         assert_eq!(got.body.len(), 2 * big.len());
     }
 
+    /// Waits until the node heard what the door's owner of `acme/{name}` stored last, its
+    /// checkpoint included: it is told just after the append's answer, and a claim or a fork
+    /// asked before then does not know of it.
+    async fn told(h: &Http, name: &str) {
+        let held = h.part::<Durable>().streams.held(&format!("acme/{name}"), 1);
+        held.ds.read().await.as_ref().unwrap().owner.told().await;
+    }
+
+    /// A relay to `node`, which hears an owner's append is acknowledged as late as it may:
+    /// only once it answered an owner that asks that it is told, a while after, or `never` (the
+    /// node tells it on its own just after the append's answer, which a test cannot hold back).
+    /// A fork before then is refused as the node refuses one.
+    async fn told_late(node: SocketAddr, never: bool) -> SocketAddr {
+        use leader0_wire::proto::{Frame, Kind, OwnerCode, OwnerReq, OwnerResp};
+        use leader0_wire::proto::{decode_owner, encode_owner};
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes = |f: &Frame| {
+            let mut b = Default::default();
+            f.encode_into(&mut b);
+            b
+        };
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let via = relay.local_addr().unwrap();
+        let untold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(async move {
+            while let Ok((from, _)) = relay.accept().await {
+                let to = TcpStream::connect(node).await.unwrap();
+                let ((mut fr, fw), (mut tr, mut tw)) = (from.into_split(), to.into_split());
+                let fw = Arc::new(tokio::sync::Mutex::new(fw));
+                let (untold, answers) = (untold.clone(), fw.clone());
+                let telling = Arc::new(parking_lot::Mutex::new(None));
+                let (asked, heard) = (telling.clone(), untold.clone());
+                tokio::spawn(async move {
+                    let mut buf = Default::default();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut tr, &mut buf).await {
+                        if *telling.lock() == Some(f.req_id) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            heard.store(never, Relaxed);
+                        }
+                        let _ = fw.lock().await.write_all(&bytes(&f)).await;
+                    }
+                });
+                tokio::spawn(async move {
+                    let mut buf = Default::default();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut fr, &mut buf).await {
+                        let req = (f.kind == Kind::Owner)
+                            .then(|| decode_owner::<OwnerReq>(&f.body).unwrap().0);
+                        match req {
+                            Some(OwnerReq::Append { .. }) => untold.store(true, Relaxed),
+                            Some(OwnerReq::Current { told: true, .. }) => {
+                                *asked.lock() = Some(f.req_id)
+                            }
+                            Some(OwnerReq::Fork { .. }) if untold.load(Relaxed) => {
+                                let (code, why) = (OwnerCode::BeyondEnd, "not told yet".into());
+                                let no = OwnerResp::Refused { code, at: 0, why };
+                                let no = Frame::new(Kind::Owner, f.req_id, encode_owner(&no, &[]));
+                                let _ = answers.lock().await.write_all(&bytes(&no)).await;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let _ = tw.write_all(&bytes(&f)).await;
+                    }
+                });
+            }
+        });
+        via
+    }
+
+    /// Why: a stream may be forked at its end as soon as its append is answered. A node takes a
+    /// fork up to what the source's owner told it is acknowledged, which it is told just after
+    /// the answer: asked before, it said an acknowledged end is past the stream's (400).
+    #[tokio::test]
+    async fn a_stream_is_forked_as_soon_as_its_append_is_answered() {
+        let (node, _n, _d) = node().await;
+        let (h, at) = door(told_late(node, false).await, |_| {}).await;
+        assert_eq!(
+            ask(at, "PUT", "/v1/stream/src", TEXT, "a").await.status,
+            201
+        );
+        let epoch = async || {
+            let held = h.part::<Durable>().streams.held("acme/src", 1);
+            let g = held.ds.read().await;
+            g.as_ref().unwrap().owner.epoch()
+        };
+        let owner = epoch().await;
+        let from = "stream-forked-from: /v1/stream/src\r\n";
+        let f = ask(at, "PUT", "/v1/stream/fork", from, "").await;
+        assert_eq!(f.status, 201, "{f:?}");
+        assert_eq!(ask(at, "GET", "/v1/stream/fork", "", "").await.body, "a");
+        // (nor is the source taken over again for it, while no other owner came)
+        assert_eq!(epoch().await, owner);
+    }
+
+    /// Why: a node that is behind takes the fork once it caught up: the client is told to come
+    /// back (503), not that an acknowledged end is not one (400).
+    #[tokio::test]
+    async fn a_fork_no_node_can_take_yet_is_asked_again() {
+        let (node, _n, _d) = node().await;
+        let (_h, at) = door(told_late(node, true).await, |_| {}).await;
+        let made = ask(at, "PUT", "/v1/stream/src", TEXT, "a").await;
+        assert_eq!(made.status, 201);
+        let from = "stream-forked-from: /v1/stream/src\r\n";
+        let f = ask(at, "PUT", "/v1/stream/fork", from, "").await;
+        assert_eq!(f.status, 503, "{f:?}");
+    }
+
+    /// Why: a fork is of its source as it is, whichever gateway wrote it last: one that still
+    /// held the source from before forked it without what another was acknowledged since, and
+    /// refused the offset that one had answered.
+    #[tokio::test]
+    async fn a_source_written_through_another_gateway_is_forked_whole() {
+        let (node, _n, _d) = node().await;
+        let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
+        assert_eq!(ask(a, "PUT", "/v1/stream/src", TEXT, "a").await.status, 201);
+        let from = "stream-forked-from: /v1/stream/src\r\n";
+        for (fork, says) in [("end", false), ("offset", true)] {
+            // (the other gateway's append, while this one holds the stream)
+            assert_eq!(
+                ask(a, "POST", "/v1/stream/src", TEXT, "b").await.status,
+                204
+            );
+            let last = ask(b, "POST", "/v1/stream/src", TEXT, "c").await;
+            assert_eq!(last.status, 204);
+            let end = last.h("stream-next-offset").unwrap();
+            let from = match says {
+                true => format!("{from}stream-fork-offset: {end}\r\n"),
+                false => from.to_string(),
+            };
+            let fork = format!("/v1/stream/{fork}");
+            let f = ask(a, "PUT", &fork, &from, "").await;
+            assert_eq!(f.status, 201, "{f:?}");
+            let source = ask(b, "GET", "/v1/stream/src", "", "").await.body;
+            assert_eq!(ask(a, "GET", &fork, "", "").await.body, source);
+        }
+    }
+
     /// Why: a fork's own last append (its config and its body's messages, `store`) is bytes
     /// in flight as any append's, and takes room among them (with its
     /// body's room given back before the copy, it took none). Taken again once the copy is
@@ -3265,6 +3416,7 @@ mod model {
             panic!("{made:?}")
         };
         // (the copy, and no config: as `fork` leaves it when the gateway dies there)
+        told(&h, "a").await;
         let epoch = leader0_client::epoch_nanos();
         let o = leader0_client_agents::fork(&h.client, "acme/a", len, "acme/f", epoch);
         drop(o.await.unwrap());
@@ -4349,8 +4501,12 @@ mod model {
             drop.store(true, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(ask(at, "POST", s, TEXT, "b").await.status, 503);
             assert_eq!(ask(at, "GET", s, "", "").await.body, first + "b");
+            // (looked for in the log: the claim the read made may have come before the node was
+            // told of it, and then no later claim is handed it)
             let owner = h.client.own("acme/lost").await.unwrap();
-            assert_eq!(owner.checkpoint_seq().is_some(), every == 1);
+            let log = owner.read(0, 1 << 20).await.unwrap();
+            let made = log.iter().any(|e| Snapshot::decode(&e.1).is_some());
+            assert_eq!(made, every == 1);
         }
     }
 
@@ -5369,6 +5525,7 @@ mod model {
                 .checkpoint_seq();
             assert_eq!(made.is_some(), seq == 3, "{seq}");
         }
+        told(&h, "long").await;
         let mut owner = h.client.own("acme/long").await.unwrap();
         assert!(owner.checkpoint_seq().is_some(), "no checkpoint");
         // (what a gateway that takes the stream over reads of it, and says of it)
@@ -5391,6 +5548,7 @@ mod model {
         ] {
             owner = h.client.own("acme/long").await.unwrap();
             owner.checkpoint(1, state).await.unwrap();
+            owner.told().await;
             let (at, read) = looked().await;
             assert!(read > 4 * body.len() as u64, "{read}");
             let got = ask(at, "POST", s, &producing("p", 0, 0), &body).await;
