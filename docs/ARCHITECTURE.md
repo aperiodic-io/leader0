@@ -1919,7 +1919,8 @@ Config defaults that changed (a config that names the field keeps what it says):
   perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
   ack p99 up to 2x); a roll still never stalls on them.
 
-Tests: `features/upgrade.feature`, on real processes of both releases, in CI's `upgrade` job:
+Tests: `features/upgrade.feature`, on real processes of both releases (no CI job runs it: before
+v1.0 there is no rolling upgrade to keep):
 a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
 `scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
 turn under a writer, with every acknowledged batch served by a node that is up while one is

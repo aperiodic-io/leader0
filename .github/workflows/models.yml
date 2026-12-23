@@ -9,8 +9,9 @@ on:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  group: models-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # (a newer push to the branch, main's too, ends the older run: its change holds the older one's)
+  group: models-${{ github.ref }}
+  cancel-in-progress: true
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
