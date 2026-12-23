@@ -26,11 +26,11 @@
 //! - `rounds`: the nodes are asked as many times as lists were heard of. Off: once. A node asked
 //!   before it takes the stream and another asked once it gave it up both hold nothing. A stream
 //!   moves at most once for each list after the first, and each move hides it from one round.
-//! - `before`: once more than one list was heard of, a node asked after that also names the list it last settled
-//!   from. Off: a list all but one node settled from is not known of, if that one passed over it
-//!   and the others are settled or silent; and it holds the stream on nodes it alone names. Those
-//!   are asked, but their silence is no error: they may have been switched off since, and would
-//!   end every list while the next node joins.
+//! - `before`: once more than one list was heard of, a node asked after that also names the list it
+//!   last settled from. Off: a list all but one node settled from is not known of, if that one
+//!   passed over it and the others are settled or silent; and it holds the stream on nodes it alone
+//!   names. Those are asked, but their silence is no error: they may have been switched off since,
+//!   and would end every list while the next node joins.
 //! - `each_list`: the silent nodes are counted against each list. Off: against the asked node's
 //!   alone, and both nodes of an earlier list go unheard.
 //!
