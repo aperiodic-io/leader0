@@ -32,6 +32,8 @@ mod lists;
 
 mod peer;
 
+mod placed;
+
 mod replicate;
 
 use peer::Peer;
@@ -45,6 +47,8 @@ struct Members {
     /// What an ask for a peer's list names this one by (`lists::ask_key`).
     ask_key: (u64, u64),
     version: u64,
+    /// Streams' nodes by this list, as last worked out (`NodeOf::nodes_of`).
+    placed: placed::Placed,
     /// How the list places streams: its own word, or the config's for the config's list.
     rules: Rules,
     /// Every node of the list, this one included if it is in it.
@@ -607,6 +611,7 @@ impl Members {
             key: list_key(version, &nodes, &rules),
             ask_key: lists::ask_key(version, &nodes, &rules),
             version,
+            placed: Default::default(),
             rules,
             domain: me.map_or(&cfg.domain, |n| &n.domain).clone(),
             member: me.is_some(),
@@ -2423,7 +2428,8 @@ impl<T: Tenancy> NodeOf<T> {
             return std::iter::once(self.local.cfg.id).chain(peers).collect();
         }
         // (a node the list leaves out is in none of its nodes: a node of no stream)
-        placed_by(stream, &m.nodes, &m.rules)
+        m.placed
+            .of(stream, || placed_by(stream, &m.nodes, &m.rules))
     }
 
     /// This node takes a peer's batch of the stream: it is one of the stream's nodes by its
