@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the libFuzzer targets (clang) and runs each for $1 seconds (default 60), from a corpus of
 # the shared golden fixtures (clients/fixtures: every batch, frame and answer there), as CI's
-# c-client job runs it. A crash's input is left in clients/c/fuzz/crash-*.
+# clients job runs it. A crash's input is left in clients/c/fuzz/crash-*.
 #   clients/c/fuzz/run.sh [seconds] [target...]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

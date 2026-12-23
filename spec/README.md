@@ -112,6 +112,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | Giving a stream up at the code: gone by identity, feed, read and to the cleaner, taken again whole, through checkpoints and crashes; moves on a five-node cluster against the model's invariants | proptest, model-based | The model's Release is the store's `release`; its rules (Recompare, Quiesce) are checks under the store's lock. The cluster test takes the model's steps in any order | `store::model_release`, `props_move` in `crates/cluster/tests/cluster.rs` |
 | A node that stays unreachable taken out of the list with no operator: who decides, when, and what the other nodes see | `leader0-models`, proptest model-based | Decisions made from stale answers by nodes that each think they lead, interleaved with deaths, restarts, cut-offs and the lists' pull: which rules keep a list from shrinking past a stream's copies, losing two nodes in a step or coming back to a node it left. At the code, `replacement` and `Command::Replace` on a simulated cluster against the model's invariants | `Replace` (`crates/models/src/mesh_b.rs`), `node::model_replace`, `tenants::model` |
 | The operator's list of nodes given through the control plane's log: two givers, a leader or the node asked lost on the way, the setting off at some of the nodes | `leader0-models`, model test at the code, proptest, acceptance | Which nodes go by which list, and what a giver whose answer was lost may be told, is a matter of interleavings | `ListLog` (`crates/models/src/list_log.rs`), `model_place_logged` in `crates/cluster/tests/cluster.rs`, `features/place-log.feature` |
+| Placement groups: a stream on nodes of one group, a settle and a replacement that wait for a group and not for every node, probes by the control plane's leader alone (modelled before they are built) | `leader0-models` | Waiting for fewer nodes is safe only if none of the others can still act on the old list: which nodes those are, and what a node that skipped a list or started again may answer, are questions of nodes on different lists | `GroupPlace`, `GroupMove`, `GroupReplace`, `LeaderProbe` (`crates/models/src/groups.rs`) |
 | The end of a stream for a client that reaches it through nodes that do not hold it | `leader0-models` | Whether two answers are two nodes' is a question about who answers for whom | `End` (`crates/models/src/mesh_b.rs`) |
 | A reader's empty poll (caught up: the Rust and Go SDKs' `Consumer::poll`, and every reader built on it, the gateway's reads and a fork's look at the stream it would take over) | model test at the code, Go integration test, acceptance | The claim an empty poll makes is the end's (`EndCoversAcked`: the answers of any n - copies + 1 of the stream's nodes hold a copy of every acknowledged batch, copies = min(n, 2)): caught up only when that many answered and none had more, else the poll says how many answered. Found from a Go SDK fork that took over a plain stream (owned_test's `ForkExists`, CI on an earlier change): the poll took one empty answer, from a node that missed the batch, for the end, the two that held it not answering. `sdk::model_poll::a_poll_is_caught_up_only_when_enough_of_the_stream_s_nodes_answered` (failed first: an empty poll with the batch on the two nodes down) and the Go SDK's `TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered` (failed first: 0 events, no error); `features/mesh.feature` (a reader with only the node that missed a batch is told, and reads it once another node is back; failed first with the old poll). Not verified: a producer that asks for one copy (`copies` = 1 on a stream of several nodes): its batch can be on a node that does not answer, and a poll of the others' n - 1 is caught up past it, as `Client::end` is | `sdk::model_poll` (`crates/cluster/tests`), `clients/go/integration_test.go`, `features/mesh.feature` |
 | A stream's nodes at the code: the choice (one per failure domain, the same from any order of the list, a node added moves no stream between the others), and a five-node cluster against the model's invariants | proptest, model-based | The choice is a pure function every node and version must agree on; the cluster test takes the model's steps (appends through any node, repair) | `placement::props`, `props_placement` in `crates/cluster/tests/cluster.rs` |
@@ -192,7 +193,7 @@ if it stops failing).
 A property or model test is a test in a module named `props` or `model` (or `props_*`,
 `model_*`), covering both `proptest!` property tests and deterministic invariant/model tests
 (for example in `crates/cluster/tests/cluster.rs`, `private:tenant-suite/tests/gateway_model.rs`, and
-`clients/rust/tests/model.rs`). The `formal-coverage` job reads what only those ran under
+`clients/rust/tests/model.rs`). The `gates` job reads what only those ran under
 `cargo llvm-cov` (each `test` shard runs them first and reports, then the rest) and fails if a line the pull request adds or changes in
 a crate's or a client's `src` that `scripts/formal-gate.py` names is not run by one (test code, lines llvm-cov does not instrument, the CLIs, and TCP
 dialing are not gated). A top-level test or proof module exempts its own lines using Rustfmt's
@@ -241,7 +242,7 @@ should take (node restarts in the cluster model need a `Node` that can stop).
 The C client implements the wire again, natively, so it is held to the same corpus and rules as
 the Rust and Go SDKs; the C++ types wrap it and add no wire code. `formal-gate.py` and
 cargo-mutants read Rust alone: these checks stand in for them (`clients/c/ci.sh`, CI's
-`c-client`).
+`clients`).
 
 | What | Tool | Checks |
 |---|---|---|
@@ -269,7 +270,7 @@ modelled for C (the Pipeline model in `crates/models/src/client.rs` is the Rust 
 The TypeScript client implements the wire again, natively (Node's `net`, `tls` and `zlib`, no
 addon), a port of the C client's rules, held to the layers, error classes and rules every client
 shares (`clients/ARCHITECTURE.md`) and to the conformance suite (`clients/conformance`). Its tests
-run under Node and again under Bun (`clients/typescript/ci.sh`, CI's `ts-native-client`);
+run under Node and again under Bun (`clients/typescript/ci.sh`, CI's `clients`);
 `formal-gate.py` and cargo-mutants read Rust alone, and StrykerJS stands in for cargo-mutants.
 
 | What | Tool | Checks |
@@ -299,7 +300,7 @@ owner's rules by fake-node tests and acceptance scenarios only, no state machine
 
 The Python client also implements the wire again, natively in pure Python, so it is held to the
 same corpus and rules as the C, Rust and Go SDKs. `formal-gate.py` and cargo-mutants read only
-Rust, so these checks stand in for them (`clients/python/ci.sh`, CI's `python-client`,
+Rust, so these checks stand in for them (`clients/python/ci.sh`, CI's `clients`,
 on Python 3.10 and 3.14). Its layers, errors and rules (R1 to R17) are `clients/ARCHITECTURE.md`'s.
 
 | What | Tool | Checks |
@@ -1292,6 +1293,78 @@ Not in the model:
   not to run `place` while `replace_after_ms` is set;
 - Raft itself (`consensus` and its own tests), and several streams (each stream is placed
   alone; the rules are about the list).
+
+## Placement groups: `GroupPlace`, `GroupMove`, `GroupReplace`, `LeaderProbe` (`crates/models/src/groups.rs`)
+
+Modelled before the code: no node has groups yet. Nodes are laid out in groups and a stream is on
+nodes of one of them, chosen from the groups' ids and weights alone. A node then shares streams
+with its group and not with the whole cluster, and the models say which waits may shrink with it.
+
+**`GroupPlace`**: every layout of 6 nodes, in 3 failure domains, into two groups, every pair of
+nodes a hash could choose in a group, then a domain lost. **`GroupMove`**: one stream, one batch, 5
+nodes and up to 3 lists, each given only once every node but one has settled under the one before
+(`leader0-node place`'s gate); nodes crash, learn of a list in their own time and may skip one, and
+one that starts hears others before it answers. A list that takes out every holder of an
+acknowledged batch, all of them down, is not explored: they may be down for good.
+**`GroupReplace`**: two groups, a stream in each, any node deciding and committing later through the
+control plane's log; a node dies while its own group is calm, whatever the other is at. **`LeaderProbe`**: two nodes that lead in turn, a peer that answers or not.
+
+| Config | Bounds | Checks |
+|---|---|---|
+| `MC_group_place` | every layout whose groups span as many domains as a stream has copies | `Placed` (a stream has all its copies), `DomainLossKeeps` (a domain lost takes no stream's every copy): 522,360 distinct states |
+| `MC_group_place_narrow` | `spans` off: a group of one domain | expects `Placed` to fail |
+| `MC_group_place_one_domain` | `per_domain` off | expects `DomainLossKeeps` to fail |
+| `MC_group_move_within` | a node taken out of a group, a node of another group apart | `EndCoversAcked`, `AckedDurable`, `SettlesApart` (the group settles with that node down for good): 36,531 distinct states |
+| `MC_group_move_added` | a group added, a third group beside | `EndCoversAcked`, `AckedDurable`: 257,823 distinct states |
+| `MC_group_move_back` | a group's weight raised and put back, 3 lists | the same: 248,103 distinct states |
+| `MC_group_move_raised` | a class's copies raised from 2 to 3 | the same: 24,219 distinct states |
+| `MC_group_move_readd` | a node taken out by one list and back by the next, 3 lists | the same: 18,495 distinct states |
+| `MC_group_move_regroup` | a node of another group comes to the stream's, 3 lists | the same: 248,724 distinct states |
+| `MC_group_move_halved` | two of a group of four taken out by one list | the same: 53,856 distinct states |
+| `MC_group_move_all_wait` | `scoped` off, as built | expects `SettlesApart` to fail: a node of another group holds the settle up |
+| `MC_group_move_newest_scope` | `since_too` off: the scope by the newest list alone | expects `EndCoversAcked` to fail: the node the list took out still answers readers |
+| `MC_group_move_unlinked` | `linked` off: the scope without the group the stream came from | expects `EndCoversAcked` to fail |
+| `MC_group_move_raised_scoped` | `rules_all` off: a change of copies settled by group | expects `EndCoversAcked` to fail: a node of another group tells a reader the old number of copies |
+| `MC_group_move_forced` | `gate` off: a list given while nodes have not settled (`place --force`) | expects `EndCoversAcked` to fail (below) |
+| `MC_group_move_look_any` | `look_group` off, as built: a node that starts hears any one peer | expects `EndCoversAcked` to fail (below) |
+| `MC_group_move_look_alone` | `look_alone` off: a node alone in its group hears no other | expects `LooksAgain` (while every node is up, one that started can look) to fail |
+| `MC_group_replace` | groups of 3 and 3, copies 2, two deaths, at one time or in turn, a cut-off | `AckedKept`, `FloorKept` (each group keeps as many nodes as a stream has copies), `OneOfGroup` (no node sees two of its own group leave in a step): 10,063,588 distinct states |
+| `MC_group_replace_twice` | groups of 4 and 2 | the same: 4,931,144 distinct states |
+| `MC_group_replace_heals` | 3 and 3, a death in each group, under weak fairness | `Heals`: 256,460 distinct states |
+| `MC_group_replace_one_cluster` | `one_cluster` on, as built: one node gone in the cluster | expects `Heals` to fail: two groups with a dead node each wait for each other |
+| `MC_group_replace_one_cluster_once` | the same with one death | `Heals`: 15,695 distinct states |
+| `MC_group_replace_waits_for_all` | `waits` off: a node that waits only for the one gone has not settled | expects `Heals` to fail |
+| `MC_group_replace_deciders` | 3 and 3, two deaths, two nodes deciding at one time | the invariants of `MC_group_replace`, and `NoReAdd` (no list has a node back that the one before left out): 868,157 distinct states |
+| `MC_group_replace_stale_commit` | the same, the log taking a list made from an older one | expects `NoReAdd` to fail |
+| `MC_group_replace_noone`, `_nosettle` | One off (and Settle), Settle off | expect `OneOfGroup` to fail |
+| `MC_group_replace_floor_cluster` | Floor counted over the cluster | expects `FloorKept` to fail: a group is cut below a stream's copies |
+| `MC_leader_probe` | the leader alone probes and starts afresh when it is elected | `NotEarly` (no peer is gone sooner than the grace): 186 distinct states |
+| `MC_leader_probe_every` | every node probes, as built | `NotEarly`: 12 distinct states |
+| `MC_leader_probe_stale` | the leader alone probes and keeps what it heard when it led before | expects `NotEarly` to fail |
+| `Nightly_group_replace` | `MC_group_replace` with two cut-offs | the same invariants (the nightly job's): 115,759,325 distinct states |
+
+What the models settled before the code:
+- **A list waits for the one before to settle, on every node but one, groups or not.** A node that
+  comes from another group knows nothing of the lists its new group has not settled under, and its
+  own settle does not wait for the nodes on them. That is `place`'s gate as long as every
+  node answers it; `--force` goes without it. The controller's gate is another, checked for a
+  replacement (`GroupReplace`) and not with a settle by group.
+- **A node that starts must hear its own group.** Nothing waited for a node of another group, so it
+  may still go by the old list. In the models it hears one of its group that has looked, or more
+  than half of its group, and it counts every list up to the one it goes to; both are the design's,
+  with no config that leaves them out. A list that takes out half of a group or more, all of it
+  down, is past this.
+- **Only a change of who is in the groups, or of their weights, is settled by group.** Any other
+  change of the list's rules has every node wait for every node, as today. Of those, copies raised
+  from two to three, with no node added or taken out, is what is checked (`_raised`).
+- **A leader that alone probes starts counting when it is elected.** What it heard the last time it
+  led is as old as that.
+
+Not in the models: owned streams (their nodes' own majorities, `OwnedSettle` and `OwnedConfig`, are to be
+checked against the scope when it is built), the nodes' own streams (`__positions`, `__floors`),
+which are on every node whatever its group, a node cut off from some peers and not others, how a
+node learns of the lists it skipped (`Learn` gives it them all), and a settle that asks its peers one after another
+(`Settle` is one step, as `Placement`'s).
 
 ## The cleaner's copy and a batch forgotten meanwhile: `Cleaner` (`crates/models/src/store.rs`)
 
@@ -5596,7 +5669,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
 | `SessionStore` | a Claude Agent SDK session store over a transcript's stream and its project's index: batches given again, dropped after their tries, a process killed anywhere, a batch refused for good, a delete cut and asked again, or come between a batch's tries, the session then written by another process. `StoredOnce`, `InOrder`, `Listed`, `AckedStored`, `NoConflict`, `Deleted`; each of its nine rules off fails | `crates/models/src/session_store.rs` | `clients/python/src/leader0_client/claude_agent_sdk.py`, `clients/typescript/gateway/claude-agent-sdk.js` (its `model:` and `props:` tests, `clients/typescript/tests/gateway/claude-agent-sdk.test.js`, are these too); `test_model_a_store_agrees_with_what_the_sdk_was_told`, `test_props_the_last_record_is_the_latest_session_whatever_the_clocks_said` in `clients/python/tests/gateway/test_claude_agent_sdk.py`, and the SDK's own conformance suite and a node and a machine killed (`features/clients.feature`, `features/cluster/claude-agent-sdk.feature`) |
 | `CheckpointSaver` | a LangGraph checkpointer over a thread's stream: two processes, checkpoints whole and in parts, writes stored before their checkpoint, state records, answers lost, crashes. `OneChild` (an exclusive saver's checkpoint has one child), `StoredNotRefused`, `StoredOnce`, `SameAnswer` (a process that opens the thread at a state record answers as the whole log does, or knows that it cannot); each of its eight rules off fails. Bound: three appends, one answer lost | `crates/models/src/checkpoint_saver.rs` | `clients/python/src/leader0_client/langgraph.py`; `clients/python/tests/gateway/test_langgraph.py`: the same answers as LangGraph's in-memory saver after any steps of two processes, and a test for each rule; LangGraph's conformance suite, two runners of a thread, and a process and a node lost (`features/clients.feature`, `features/cluster/langgraph.feature`). Not in the model: `drop` records, a thread deleted while it is written, several namespaces, and with them when a replay's subgraph may begin again (the tests have them), and the versions of a channel's values, which two branches give apart (`test_two_branches_of_a_thread_keep_their_own_values`) |
-| `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
+| `durable` | Durable Streams' idempotent producers and expiry, and what a read marks up to date (`FreshTail`: 2 gateways, any steps of the other between a read's beginning and its answer; `prove_tail` or `look_after` off fails it; not modelled: one look for several reads, nodes that do not answer, how often a stream is taken over again, and the waking of live reads, which `durable::model` has by example) | `crates/models/src/durable.rs` | `crates/durable`: `props`, `model` (`a_read_that_says_up_to_date_is`: appends, deletes and reads through two gateways on one node; forks, by example: `a_source_written_through_another_gateway_is_forked_whole`, `a_stream_is_forked_as_soon_as_its_append_is_answered`, `a_fork_no_node_can_take_yet_is_asked_again`), and "A stream written through a second gateway is not read stale through the first" in both `durable-streams.feature`s |
 | `StreamState` | an append that says where the stream ends, a read that says it is up to date, and a takeover from a checkpoint in the log: two writers, two gateways, answers lost, requests that arrive again, crashes (`ExpectedEnd`, `OneWinner`, `NoDuplicate`, `StoredNotRefused`, `RefusedAtEnd`, `FreshRead`; eight rules, each off in a config that must fail). Not in the model: retention, which takes the log's start (`a_stream_that_retention_trimmed_is_served_from_what_is_kept`, and a scenario) | `crates/models/src/stream_state.rs` | `crates/durable`: `props` (`a_checkpoint_s_state_says_what_the_whole_log_says_or_that_it_does_not_know`), `model` (`a_stream_s_state_is_the_reference_s_whatever_was_checkpointed`, `a_read_of_the_whole_log_cut_short_leaves_no_half_of_the_state`: cut at each step) |
 | `A2aTasks` | A2A tasks over streams | `crates/models/src/a2a.rs` | `a2a` in `crates/agents`: `a2a::props`, `a2a::model` |
 | `AguiThread` | an AG-UI thread, posted to and followed | `crates/models/src/agui.rs` | `agui` in `crates/gateway`: `agui::props`, `agui::model` |
