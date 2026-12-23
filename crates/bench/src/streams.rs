@@ -411,6 +411,10 @@ mod tests {
         // (the second had an append in flight when its run failed)
         keep(&path, &[AtomicU32::new(7), AtomicU32::new(70_000 | BUSY)]).unwrap();
         let (same, more, fewer) = (kept(&path, 2), kept(&path, 3), kept(&path, 1));
+        assert!(
+            kept(&std::env::temp_dir(), 2).is_err(),
+            "unread is not empty"
+        );
         std::fs::remove_file(&path).unwrap();
         assert_eq!(same.unwrap(), [7, 70_000]);
         assert_eq!(more.unwrap(), [7, 70_000, 0]);
@@ -446,7 +450,7 @@ mod tests {
         let node = leader0_cluster::node::Node::open(c).await.unwrap();
         node.spawn_listeners().await.unwrap();
         let line = "leader0-bench streams --copies 1 --streams 40 --active 4 --rate 200 --cold 20 \
-                    --subscribers 4 --duration 1 --warmup 1 --in-flight 8";
+                    --subscribers 4 --duration 2 --warmup 1 --in-flight 8";
         let cluster = t.path().join("cluster.json");
         let mut args = Args::parse_from(line.split_whitespace());
         args.cluster = cluster.clone();
@@ -464,17 +468,18 @@ mod tests {
         let set = nodes.positions(&seqs).await.unwrap();
         assert_eq!(set["ack"]["n"], json!(40));
 
-        // 200 a second for the warmup's second and the measured one, a fifth of them to any stream
+        // 200 a second for the warmup's second and the two measured, a fifth of them to any stream
         let mix = nodes.mix(&seqs).await.unwrap();
         let sent = at_end().iter().sum::<u32>() as u64 - 40;
-        assert_eq!(sent + mix["unsent"].as_u64().unwrap(), 400, "{mix}");
+        assert_eq!(sent + mix["unsent"].as_u64().unwrap(), 600, "{mix}");
         let [all, quiet, fed] = ["ack", "quiet_ack", "e2e"].map(|k| mix[k]["n"].as_u64().unwrap());
         assert!(
-            all > 100 && all <= 200,
-            "the measured second's alone: {mix}"
+            all > 200 && all <= 400,
+            "the measured seconds' alone: {mix}"
         );
-        assert!(quiet > 0 && quiet < all, "{mix}");
-        assert!(fed > 80 && fed <= 200, "the active streams' feeds: {mix}");
+        // (80 of 400, give or take 8)
+        assert!(quiet > 30 && quiet < 150, "{mix}");
+        assert!(fed > 160 && fed <= 400, "the active streams' feeds: {mix}");
         assert!(
             (100.0..=201.0).contains(&mix["acked_per_s"].as_f64().unwrap()),
             "{mix}"
