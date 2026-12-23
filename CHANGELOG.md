@@ -6,14 +6,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The tests run
-  one of 40.
-  `leader0-node init --nodes N` writes the configs, and a node refuses more by name. Upgrade every
-  node to this release before you give the cluster a list of more than 32 nodes or with an id past
-  31: a node of the release before refuses it. To roll back, first give the cluster a
-  list within the old limits and wait until every node has settled under it: until then a node
-  that still keeps a list with an id past 31 writes its record of the list in format 6, which the
-  release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
+- A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
+  tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
+  name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes
+  or with an id past 31: a node of the release before refuses it. To roll back, first give the
+  cluster a list within the old limits and wait until every node has settled under it: until then a
+  node that still keeps a list with an id past 31 writes its record of the list in format 6, which
+  the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
   list of more domains than that whose rules ask for more copies is refused.
 
 - **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
@@ -54,7 +53,7 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   list (in `streams.redb`) is of format 5, which the release before refuses by name: wait for the metric to go before a rollback.
 
 - A control-plane voter started on an empty directory waits for a majority of each voter set the
-  other nodes name before it takes a leader's word, and its log says for which nodes. Before, half
+  other nodes name before it takes a leader's word, and its log says for which nodes, each minute. Before, half
   of them was enough, and it could help a deposed leader commit over a newer one's entries.
 
 - An owner's append that every node left in the list refused is answered as refused, not with an
@@ -81,6 +80,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The Python SDK holds a session store for the Claude Agent SDK
   (`leader0_client.claude_agent_sdk.Leader0SessionStore`, docs/CLAUDE-AGENT-SDK.md): a session begun
   on one machine is resumed on another, from streams of the gateway.
+- The gateway's Durable Streams door answers a program that keeps its state in a stream
+  (docs/DURABLE-STREAMS.md): `Stream-Expected-Offset` on an append stores it only if the stream still
+  ends there (409 with `Stream-Next-Offset` if not), `?message=` and `?last=` read by message number,
+  and HEAD says how many messages there are. A gateway that takes a long stream over reads it from
+  a checkpoint, which it writes in the stream's log, and no longer from its start. Retention
+  keeps a stream from its last checkpoint on, and the door serves what is kept (410 for what is
+  not); before, a stream that retention had trimmed was 404.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
