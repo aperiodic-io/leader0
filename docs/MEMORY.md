@@ -282,7 +282,7 @@ before this change.
 | Frames claiming 4 GiB; 100 first frames of 15 MiB; a read of everything; a cursor, a fetch and a position of 100,000 entries | 256 | 160 | 1,486 MiB (the first frames alone) | passed, 109; the position refused |
 | A 4 MiB cap turned over ten times by 4 writers that start 30 times each (240 writer logs), one stream kept through the cap by the cleaner | 256 | 96 | (no count of the index) | passed, 32; 240 writer logs, 102 entries for the segments kept |
 | `@stress` 1,000,000 streams of one batch, 200,000 read in random order, a restart | 1,024 | 640 | 908 MiB at 300,000 streams | passed, 452; 577 after the restart. Since then: 274 MiB, then killed restarting (2,868 MiB without a limit); passed, 275 with the restart |
-| `@stress` 500,000 streams of a class, 5,000 appends/s to 50,000 of them for 30 s, a kill, every stream's end and 50,000 streams' batches read back | 2,048 | 1,024 | (new) | passed, 812 to 853 |
+| `@stress` 500,000 streams of a class, 5,000 appends/s to 50,000 of them for 30 s, a kill, every stream's end and 50,000 streams' batches read back | 2,048 | 1,024 | (new) | passed, 812 to 871 |
 | `@stress` one stream of 300,000 writer logs, hostile reads of it, `Status`, a restart | 2,048 | 1,024 | 674 | passed, 691 (not a bound: finding 8) |
 | `@stress` 8 writers appending 3,000 batches each in reverse order, 4 live feeds | 256 | 192 | 987 MiB | passed, 72 |
 | `@stress` 16 connections × 64 batches of 8,000 KiB (8 GiB in flight), `inflight_bytes` 64 MiB | 512 | 448 | **killed** | passed, 387 |

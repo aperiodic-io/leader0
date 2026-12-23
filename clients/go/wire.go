@@ -55,7 +55,7 @@ const (
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
 	// (ackLen)
-	peerProtocol = 12
+	peerProtocol = 13
 	// the oldest it takes, the release before's: a node of 9 speaks every kind this client
 	// sends, as leader0's OLDEST_PEER_PROTOCOL; one of 8 or below is refused (ErrOldProtocol)
 	oldestPeerProtocol = 9
@@ -519,8 +519,11 @@ type hello struct {
 }
 
 type controlResp struct {
-	Op      string         `json:"op"`
-	Cursor  *wireCursor    `json:"cursor"`
+	Op     string      `json:"op"`
+	Cursor *wireCursor `json:"cursor"`
+	// the logs a node lacks a batch of before the cursor it answers a time with, each with where
+	// (absent if there is none, and from a node before it)
+	Gaps    wireCursor     `json:"gaps"`
 	Entries [][2]wireBytes `json:"entries"` // Vec<(Vec<u8>, Vec<u8>)>: arrays of numbers
 	// each entry's order, the node keeps its newest by (absent from a node before it)
 	Order []latestOrder `json:"order"`

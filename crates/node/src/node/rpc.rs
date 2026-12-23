@@ -945,11 +945,28 @@ impl<A: Addon> LocalNode<A> {
             }
             Control::CursorAt { stream, time_ms } => {
                 self.expire(&stream, crate::store::now_ms());
+                let mut gaps = match time_ms {
+                    u64::MAX => vec![],
+                    _ => self.store.frontiers(Some(&stream)),
+                };
                 let c = self.store.cursor_at(&stream, time_ms);
+                // (rule `named` of crates/models/src/dedup_read.rs: a gap up to the position. One
+                // that ends before it is none of what is read from there, and one that fills as
+                // this looks is named, as the position is past it. Limitation: not one that fills
+                // then with an older gap of its log left)
+                gaps.retain(|f| {
+                    let lacks = |seq| self.store.lacks(&f.log, seq);
+                    let up_to = |at| lacks(at - 1) || !lacks(f.contiguous);
+                    c.get(&f.log)
+                        .is_some_and(|&at| at > f.contiguous && up_to(at))
+                });
                 ControlResp::Cursor {
                     order: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     generation: 0,
+                    gaps: (gaps.into_iter())
+                        .map(|f| (f.log.writer, f.log.epoch, f.contiguous))
+                        .collect(),
                 }
             }
             Control::Commit {
@@ -1008,11 +1025,13 @@ impl<A: Addon> LocalNode<A> {
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
                     generation,
+                    gaps: vec![],
                 },
                 None => ControlResp::Cursor {
                     cursor: None,
                     order: vec![],
                     generation: 0,
+                    gaps: vec![],
                 },
             },
             Control::Floor { stream } => ControlResp::Deleted {

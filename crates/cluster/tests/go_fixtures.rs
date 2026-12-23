@@ -157,8 +157,8 @@ fn golden() -> serde_json::Value {
     let resps = json!({
         "cursor": serde_json::to_string(&ControlResp::Cursor {
             cursor: Some(cursor), order: vec![(9, "w".into(), 1, 2)],
-            generation: 0, }).unwrap(),
-        "no_cursor": serde_json::to_string(&ControlResp::Cursor { order: vec![], cursor: None, generation: 0 }).unwrap(),
+            generation: 0, gaps: vec![] }).unwrap(),
+        "no_cursor": serde_json::to_string(&ControlResp::Cursor { order: vec![], cursor: None, generation: 0, gaps: vec![] }).unwrap(),
         "committed": serde_json::to_string(&ControlResp::Committed).unwrap(),
         "latest": serde_json::to_string(&ControlResp::Latest {
             entries: vec![(b"k1".to_vec(), b"v\xff".to_vec())],
