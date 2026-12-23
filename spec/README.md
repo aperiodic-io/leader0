@@ -359,7 +359,7 @@ it). Older versions are refused, naming the format found and the ones read:
 | Format | Read | Refused | Test |
 |---|---|---|---|
 | Stream summary, checkpoint; `REMOTE` rows and `PACK_NAMES` (10 on); the owned streams' copies and the placement (11 on); the compacted streams' snapshots (`compact`, 12 on) | 4 to 12 (a summary of 10 to 12 is one of 9, and none is written; the checkpoint is written as 12, which a release before refuses) | 2, 3; a row of another format, by name | `summary::props::summaries_of_version_4_still_read_and_older_or_another_is_refused`, `summary::props::a_value_that_does_not_read_is_refused_naming_its_format_or_damage`, `summary::props_remote::a_row_of_a_newer_format_is_refused_naming_it` |
-| Control-plane snapshot (`control::VERSION`) | 2 to 8, and 10: until 1.0 a state is written as format 7, the release before's, which it reads (so a cluster rolls back to it), unless it holds what 8 added (`Class::position_groups_max`) or 10 (a list with placement groups, `control::props_core`); 2 to 6 are read as the release before wrote them, the lowest that held the state (`Class::tier` keeps its JSON name `pack`). A Core state (`NoTenants`) is an Enterprise state of no tenant to the byte; a Core node refuses one that holds anything of a tenant's, or a field it does not know | 1 (never written), 9 and 11 on, naming the format found | `tenants::model::a_list_takes_its_room_once_and_an_older_snapshot_reads_without_one` (failed first: format 2 written), `tenants::model::a_snapshot_that_is_not_one_is_refused`, `tenants::model_audit::a_snapshot_keeps_the_audit_log_and_one_of_the_release_before_reads`, `tenants::props_core` (`private:tenant-suite`), `control::props_core` (`crates/cluster`) |
+| Control-plane snapshot (`control::VERSION`) | 2 to 10: until 1.0 a state is written as format 7, the release before's, which it reads (so a cluster rolls back to it), unless it holds what 8 added (`Class::position_groups_max`), 9 (`Command::Suspend`) or 10 (a list with placement groups, `control::props_core`); 2 to 6 are read as the release before wrote them, the lowest that held the state (`Class::tier` keeps its JSON name `pack`). A Core state (`NoTenants`) is an Enterprise state of no tenant to the byte; a Core node refuses one that holds anything of a tenant's, or a field it does not know | 1 (never written) and 11 on, naming the format found | `tenants::model::a_list_takes_its_room_once_and_an_older_snapshot_reads_without_one` (failed first: format 2 written), `tenants::model::a_snapshot_that_is_not_one_is_refused`, `tenants::model_audit::a_snapshot_keeps_the_audit_log_and_one_of_the_release_before_reads`, `tenants::props_core` (`private:tenant-suite`), `control::props_core` (`crates/cluster`) |
 | The placement a node stores (`PLACEMENT_FORMAT`, a row of `streams.redb`) | 3 to 6, and 8: 8 is written only when a list it holds has placement groups, 6 when one names an id past 31, else 4 or 5 | 7, 9 on, and 2 and older, naming the format | `node::props_lists` |
 | `owned.redb` and `placement.json` (a node before streams.redb 11) | none: the release before this one carried them into `streams.redb` | either file, at the start (`Node::open`, `Copies::open`) and at a backup (`members_of`), naming it and saying to start the node once with the release before, and the file kept; a rebuild from the log (`streams.redb` removed) that finds owner logs and no copies (`node::props_edition::a_rebuild_that_finds_owner_batches_and_no_copies_is_refused`). Not verified: a removed `streams.redb` whose owners took a promise and wrote no batch, or whose cluster adopted a list, is rebuilt without them, undetected (the runbooks say not to remove it from 11 on) | `owned::props_carry::an_owned_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept`, `props_export::an_export_refuses_a_placement_file_not_yet_carried`, `props_move::a_placement_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept` |
 | Compacted-stream snapshot (a row of `streams.redb`'s `compact`, 12 on) | `PCS2` | `PCS1` | `node::props_snapshot::a_format_1_snapshot_is_refused_naming_its_format` |
@@ -3505,6 +3505,40 @@ Not verified:
 - **A state past `control::MAX_STATE_BYTES`** (12 MiB): there is none, a command that would
   grow it so far is refused, since a snapshot travels as one message. Sending it in parts is
   not built.
+
+## A prefix suspended: `Suspend` (`crates/models/src/suspend.rs`)
+
+**Model.** The control plane's log as one committed list, two nodes with a copy and a disk each, a
+write on each, and an operator's run with a token, which may die with a command on its way.
+**Invariants** `Quiet`: once every node has said to a run that it is, no write is stored until that
+run lifts the suspension; `Lifted`: a prefix that a run takes over (`--take`) is not suspended by that.
+`MC_suspend`: 16,156 states.
+
+**Rules, each a switch with a config that turns it off and fails `Quiet` (the last, `Lifted`):**
+
+| Rule | Code |
+|---|---|
+| `token`: a command of a lower token than the prefix has seen is refused | `StateOf::suspend` |
+| `by_token`: a node says that it goes by this run's suspension, not some run's | `Control::Suspension` in `Node::control_cluster` |
+| `every`: the operator waits for every node | `cli::quiet` |
+| `drained`: a node says so once what it admitted is answered | `LocalNode::drained` |
+| `count_first`: a request is counted, then checked | `LocalNode::admit` |
+| `durable`: what a node goes by is in its log on disk first | `consensus::Log::append` |
+| `disk`: started again, it refuses what its log suspended until its copy is confirmed | `ConsensusOf::suspended_unconfirmed` |
+| `wiped`: with an empty directory it refuses everything until then | the same |
+| `until_copy`: it is taken for empty until then, rejoined or not, started again or not (`MC_suspend_rejoined`: the code went by the rejoin, which may be done with a log that ends before the suspension) | `consensus::wiped`, `ConsensusOf::has_a_copy` |
+| `as_it_is`: taken over, a prefix keeps what is suspended of it as the log takes the command | `StateOf::suspend`, `take` |
+
+**The code against it.** `control::props_core` (the token, the whole command or none of it, the
+snapshot, against a map); `suspend::model` (a drain against a list of the requests under way);
+`node::model_suspend` (each kind of request through a node: refused, lifted, after a restart, with
+one under way, an open feed); `consensus::model`
+(`a_wiped_node_that_rejoined_admits_nothing_until_it_has_a_copy`, failed first); `features/suspend.feature` on three nodes.
+
+Not verified: that every way into a node goes through `admit` (read, and one test per kind of
+request), and a batch answered `Unknown` that repair completes after, which the model leaves out
+(its writer was not told that it is stored). A first start is told from a cluster that lost most
+nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.md).
 
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 

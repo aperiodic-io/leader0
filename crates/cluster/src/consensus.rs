@@ -25,7 +25,7 @@
 //! and promoted it again (WipedVoter, `Consensus::settle` and `Consensus::rejoin_local`), unless
 //! every other node is as new as it is: then the cluster starts for the first time.
 
-use crate::control::{Command, Edition, PlaneOf, StateOf, Tenancy};
+use crate::control::{Command, Edition, Level, PlaneOf, StateOf, Tenancy};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -218,13 +218,33 @@ fn set_rejoining(db: &redb::Database, on: bool) -> anyhow::Result<()> {
     {
         let mut meta = tx.open_table(META)?;
         match on {
-            true => drop(meta.insert("rejoin", [1u8].as_slice())?),
+            true => {
+                meta.insert("rejoin", [1u8].as_slice())?;
+                meta.insert("unconfirmed", [1u8].as_slice())?;
+            }
             false => drop(meta.remove("rejoin")?),
         }
         let learners = meta.get("learners")?.is_some();
         meta.insert("format", [format_of(on, learners)].as_slice())?;
     }
     Ok(tx.commit()?)
+}
+
+/// Whether the node found its directory empty and has confirmed no copy since
+/// (`meta["unconfirmed"]`; the Suspend model, `until_copy`): its log may be some of the
+/// cluster's, and says nothing of what the rest suspends. A version before it leaves the mark
+/// where it is.
+fn wiped(db: &redb::Database) -> anyhow::Result<bool> {
+    let meta = db.begin_read()?.open_table(META)?;
+    Ok(meta.get("unconfirmed")?.is_some())
+}
+
+fn no_longer_wiped(db: &redb::Database) -> io::Result<()> {
+    commit_now(db, None, |tx| {
+        let mut meta = tx.open_table(META).map_err(io::Error::other)?;
+        meta.remove("unconfirmed").map_err(io::Error::other)?;
+        Ok(())
+    })
 }
 
 /// The oldest format that reads a store: 4 once its log made a learner, 3 while the node
@@ -465,6 +485,29 @@ impl Log {
         let _waiting = committing.start();
         commit(db, hold, write).await
     }
+}
+
+/// Whether `n` of `of` nodes are more than half.
+fn most(n: usize, of: usize) -> bool {
+    2 * n > of
+}
+
+/// The prefixes that the state and the log on disk ever suspend, lifted since or not: which of
+/// the log's entries are committed is the leader's to say.
+fn suspended_on_disk<T: Tenancy>(log: &Log, machine: &Machine<T>) -> BTreeSet<String> {
+    let state = machine.applied.lock().state.clone();
+    let mut all: BTreeSet<String> = state.suspended_prefixes().cloned().collect();
+    for e in log.0.lock().entries.values() {
+        if let EntryPayload::Normal(Command::Suspend {
+            prefixes,
+            level: Some(_),
+            ..
+        }) = &e.payload
+        {
+            all.extend(prefixes.iter().cloned());
+        }
+    }
+    all
 }
 
 /// Commits `write` to `db` on a blocking thread (`blocking`: the simulation's build, on this
@@ -960,6 +1003,11 @@ pub struct ConsensusOf<T: Tenancy> {
     gate: Mutex<Gate>,
     /// Its rejoin answered and not yet said as what (`settle`).
     unsaid: std::sync::atomic::AtomicBool,
+    /// The prefixes its disk had suspended as it opened (`suspended_on_disk`), and whether a
+    /// peer has said that the cluster has a log, once one answered this node's `settle`.
+    suspended: BTreeSet<String>,
+    wiped: std::sync::atomic::AtomicBool,
+    cluster_has_log: Mutex<Option<bool>>,
     /// `settle`, while it runs.
     settling: Mutex<Option<tokio::task::JoinHandle<()>>>,
     applied: Arc<Mutex<Applied<T>>>,
@@ -1273,6 +1321,8 @@ impl<T: Tenancy> ConsensusOf<T> {
             set_rejoining(&db, true)?;
         }
         let gated = rejoining(&db)?;
+        let suspended = suspended_on_disk(&log, &machine);
+        let wiped = wiped(&db)?;
         config.enable_elect = !gated;
         let store = db;
         log.0.lock().hold = cfg.hold_commit.clone();
@@ -1307,6 +1357,9 @@ impl<T: Tenancy> ConsensusOf<T> {
             raft,
             gate: Mutex::new(if gated { Gate::Shut } else { Gate::Open }),
             unsaid: Default::default(),
+            suspended,
+            wiped: wiped.into(),
+            cluster_has_log: Default::default(),
             settling: Mutex::new(None),
             clears: AtomicU64::new(0),
             unclear: AtomicU64::new(0),
@@ -1390,6 +1443,12 @@ impl<T: Tenancy> ConsensusOf<T> {
                      this node's {first:?} (`control_voters` and the list must be the same on every node)"
                 );
             }
+            logged |= answers.iter().any(|(_, a)| heard(a));
+            if logged {
+                *self.cluster_has_log.lock() = Some(true);
+            } else if most(answers.len() + 1, others.len() + beyond.len() + 1) {
+                *self.cluster_has_log.lock() = Some(false);
+            }
             if let Some(gate) = told(&answers, others.len(), &beyond, &self.first) {
                 *self.gate.lock() = gate;
                 match gate {
@@ -1397,7 +1456,6 @@ impl<T: Tenancy> ConsensusOf<T> {
                     _ => break None,
                 }
             }
-            logged |= answers.iter().any(|(_, a)| heard(a));
             let now = silent(others.iter().chain(&beyond), &answers, logged);
             if due(!now.is_empty(), PATIENCE, &mut say) {
                 tracing::warn!(
@@ -1483,8 +1541,12 @@ impl<T: Tenancy> ConsensusOf<T> {
                     .await;
             }
         }
+        let first = match rejoin {
+            None => self.has_a_copy(&db),
+            Some(_) => Ok(()),
+        };
         // (if the mark cannot be cleared, gated still, and so again at the next start)
-        let cleared = set_rejoining(&db, false);
+        let cleared = first.and_then(|()| set_rejoining(&db, false));
         if cleared
             .inspect_err(|e| tracing::error!("the control plane: {e:#}"))
             .is_ok()
@@ -2166,6 +2228,18 @@ impl<T: Tenancy> ConsensusOf<T> {
             .await?;
         let state = self.applied.lock().state.clone();
         self.plane.confirmed(asked, state);
+        if self.wiped.load(Ordering::Acquire)
+            && let Some(db) = self.db.upgrade()
+        {
+            self.has_a_copy(&db)?;
+        }
+        Ok(())
+    }
+
+    /// The node is `wiped` no longer, once that is on disk.
+    fn has_a_copy(&self, db: &redb::Database) -> anyhow::Result<()> {
+        no_longer_wiped(db)?;
+        self.wiped.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -2175,6 +2249,20 @@ impl<T: Tenancy> ConsensusOf<T> {
     pub fn rejoining(&self) -> bool {
         // (the gate first: `settle` sets `unsaid` before it opens it)
         *self.gate.lock() != Gate::Open || self.unsaid.load(Ordering::Acquire)
+    }
+
+    /// What is suspended of a stream as a node that has confirmed no copy since it started
+    /// has to take it (the Suspend model, `disk` and `wiped`): everything, of a prefix that its
+    /// own log had suspended as it started, and of every stream if its directory was found
+    /// empty, unless most nodes have said that they know of no log either: a first start, where
+    /// clients are served before every node is up. (Taken for one: a cluster that lost most
+    /// nodes' directories at once, heard by none that has one.) (It applied nothing that was not
+    /// in its log on disk first, so it has whatever it said it goes by: `durable`.)
+    pub fn suspended_unconfirmed(&self, stream: &str) -> Option<Level> {
+        let wiped =
+            self.wiped.load(Ordering::Acquire) && *self.cluster_has_log.lock() != Some(false);
+        let was = |p: &String| stream.starts_with(p.as_str());
+        (wiped || self.suspended.iter().any(was)).then_some(Level::Reads)
     }
 
     /// The state as this node has applied it.
@@ -5722,6 +5810,53 @@ mod model {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Why (the Suspend model, `wiped` and `until_copy`, `MC_suspend_rejoined`): the node had
+    /// said that it goes by the suspension, and an operator copies the prefix on its word.
+    /// Its directory lost, it admits nothing until it has confirmed a copy: not once it has
+    /// rejoined, with some of the log back, nor when it is started again then. A first start,
+    /// which has nothing to have forgotten, admits what comes.
+    #[test]
+    fn a_wiped_node_that_rejoined_admits_nothing_until_it_has_a_copy() {
+        paused(async {
+            let c = Cluster::start(3).await;
+            let at = |id: u64, s: &str| c.node(id).unwrap().suspended_unconfirmed(s);
+            assert_eq!(
+                [1, 2, 3].map(|id| at(id, "a/s")),
+                [None; 3],
+                "a first start"
+            );
+            c.commit(1, &acme()[0]).await.unwrap();
+            let suspend = Command::Suspend {
+                prefixes: vec!["a/".into()],
+                level: Some(Level::Writes),
+                token: 1,
+                take: false,
+            };
+            c.commit(1, &suspend).await.unwrap();
+            c.wipe(3).await;
+            assert_eq!(at(3, "b/s"), Some(Level::Reads), "wiped");
+            c.settled().await;
+            assert_eq!(at(3, "b/s"), Some(Level::Reads), "rejoined");
+            c.stop(3).await;
+            c.open(3).await;
+            assert_eq!(at(3, "b/s"), Some(Level::Reads), "started again");
+            c.confirmed(3).await;
+            assert_eq!(at(3, "b/s"), None, "with a copy");
+            c.stop(3).await;
+            c.open(3).await;
+            assert_eq!((at(3, "a/s"), at(3, "b/s")), (Some(Level::Reads), None));
+        });
+    }
+
+    /// Why: two nodes whose directories were lost, that hear only each other, took the cluster
+    /// for a new one; while a first start serves its clients with a node still to come.
+    #[test]
+    fn most_nodes_have_to_know_of_no_log() {
+        let first = (1..=5).filter(|&n| most(n, 5)).collect::<Vec<_>>();
+        assert_eq!(first, [3, 4, 5]);
+        assert!(most(1, 1) && !most(1, 2) && most(2, 3));
     }
 
     /// Why (review): the leader of two voters, wiped, has the other's word for its floor and
