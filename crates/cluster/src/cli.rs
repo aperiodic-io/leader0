@@ -940,7 +940,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             // unless the file says how
             let (mut lists, mut said) = (vec![], vec![]);
             for i in 0..c.node_count() {
-                let answer = c.control(i, &Control::Placement).await;
+                let answer = c.control(i, &Control::Placement { have: None }).await;
                 said.push(match answer {
                     Ok(ControlResp::Placement {
                         version,
@@ -984,7 +984,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 let took = match c.control(i, &place).await {
                     Ok(ControlResp::Placed { adopted: true }) => Ok(()),
                     Ok(ControlResp::Placed { adopted: false }) => {
-                        match c.control(i, &Control::Placement).await {
+                        match c.control(i, &Control::Placement { have: None }).await {
                             Ok(has) if goes_by(&has, &place) => Ok(()),
                             Ok(ControlResp::Placement { version, .. }) => {
                                 other += 1;

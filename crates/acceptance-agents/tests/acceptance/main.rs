@@ -37,6 +37,7 @@ mod mesh;
 mod otlp;
 mod owned_http;
 mod proxy;
+mod router;
 mod steps;
 mod traces;
 mod viewer;
