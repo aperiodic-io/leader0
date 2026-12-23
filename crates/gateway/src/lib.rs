@@ -31,8 +31,8 @@
 //! | `POST /v1/streams/{stream}/share?ttl_s=` | A read-only link to the stream, for a week at most: `{share, expires_s}`; `?share=` then reads, tails and digests exactly that stream with no token (`share`) |
 //! | `GET /ui` | The viewer: one page that lists a tenant's streams, follows one live, and shares it; with no token |
 //! | `OPTIONS` any path | A browser's preflight: 204 for a page of a `cors_origins` origin, with no token |
-//! | `POST /v1/traces` | OTLP/HTTP spans (protobuf or JSON, gzip or not): each to its GenAI conversation's stream, or its trace's, under the tenant's first prefix, once however often it is sent, with every attribute, its events and links, and its messages; a prefix `router.prefixes` names, each also to its route stream `_route/<prefix><shard>` (`otlp`, docs/TRACE-ROUTER.md) |
-//! | `POST /v1/logs` | OTLP/HTTP log records (protobuf or JSON, gzip or not): each in its trace's stream (its conversation's, if it names one itself), with the trace and span ids that join it to its span, once however often it is sent (`otlp`) |
+//! | `POST /v1/traces` | OTLP/HTTP spans (protobuf or JSON, gzip or not): each to its conversation's stream, or its trace's, under the tenant's first prefix, once however often it is sent, with every attribute, its events and links, and its messages; a prefix `router.prefixes` names, each also to its route stream `_route/<prefix><shard>` (`otlp`, docs/TRACE-ROUTER.md) |
+//! | `POST /v1/logs` | OTLP/HTTP log records (protobuf or JSON, gzip or not): each in its conversation's stream if it names one, else its trace's, else its service's, with the trace and span ids that join it to its span, once however often it is sent (`otlp`, docs/OTLP.md) |
 //! | `/v1/proxy/{upstream}/...` | Forwards the request to a model provider (`proxy_upstreams`) and streams its answer back, recording both in the stream `Leader0-Session` names; with `Leader0-Replay`, answers from a recording (`http::proxy`, docs/PROXY.md) |
 //! | `POST /mcp` | The streams as MCP tools for agents, both the 2026-07-28 revision (stateless) and 2025-11-25 (`mcp`); `GET` and `DELETE` are 405 |
 //! | `GET /health` | 200, with no token |

@@ -1185,6 +1185,58 @@ async fn an_owned_append_answered_is_read_at_once_from_any_connection() {
     drop(node);
 }
 
+/// A way to the node at `node` that loses the answer of the first append it carries: the node
+/// has stored it when the connection ends. Where it listens, and the appends it carried.
+async fn loses_an_ack(node: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+    use leader0_wire::proto::Kind;
+    use leader0_wire::rpc::read_frame;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, appends) = (l.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+    let seen = appends.clone();
+    tokio::spawn(async move {
+        while let Ok((c, _)) = l.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let n = tokio::net::TcpStream::connect(node).await.unwrap();
+                let ((mut from, mut to), (mut back, mut on)) = (c.into_split(), n.into_split());
+                let (mut asked, mut said) = (bytes::BytesMut::new(), bytes::BytesMut::new());
+                // (one request at a time is enough for a test's client)
+                while let Ok(Some(f)) = read_frame(&mut from, &mut asked).await {
+                    let append = matches!(f.kind, Kind::Append | Kind::AppendMany);
+                    let mut out = bytes::BytesMut::new();
+                    f.encode_into(&mut out);
+                    on.write_all(&out).await.unwrap();
+                    let a = read_frame(&mut back, &mut said).await.unwrap().unwrap();
+                    if append && seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return;
+                    }
+                    out.clear();
+                    a.encode_into(&mut out);
+                    to.write_all(&out).await.unwrap();
+                }
+            });
+        }
+    });
+    (at, appends)
+}
+
+/// Why: the doors' own writer sends a batch again when its answer is lost, and the node, which
+/// holds it, says `Duplicate`: the event is stored, so its sender is told so, it is read once,
+/// and its tenant is charged for it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_whose_ack_the_node_s_link_lost_is_answered_and_metered_once() {
+    let (_at, node, _dir) = door(|_| {}).await;
+    let (link, appends) = loses_an_ack(node.cfg.listen_tcp.unwrap()).await;
+    let (_door, at, counted) = door_counted(link, |_| {}).await;
+    let events = "/v1/streams/acme/lost/events";
+    let (status, said) = ask(at, "POST", events, "acme", b"hi").await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(appends.load(Ordering::Relaxed), 2, "sent again");
+    let (_, read) = ask(at, "GET", events, "acme", b"").await;
+    assert_eq!(read["events"].as_array().map(Vec::len), Some(1), "{read}");
+    assert_eq!(counted.used("acme/", Use::AppendedEvents), 1);
+}
+
 /// Why: who comes with a key is its tenancy's to say (`Admit::key`): a key it takes is its
 /// tenant's, under that tenant's prefix alone and metered to it, and a share link the key
 /// gave reads while the tenancy takes the key (`Admit::key_of`). The door this crate opens
