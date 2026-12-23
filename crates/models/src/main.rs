@@ -216,7 +216,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("storage", storage::cases().len(), 23),
-                ("store", store::cases().len(), 38),
+                ("store", store::cases().len(), 39),
                 ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),

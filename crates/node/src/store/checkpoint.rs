@@ -115,9 +115,11 @@ impl Store {
     }
 
     /// `begin_checkpoint`, for a caller that may be cancelled before it ends it (an async one:
-    /// `LocalNode::checkpoint`). The Dormant model's `abandon_restores`.
+    /// `LocalNode::checkpoint`). The Dormant model's `abandon_restores`. It waits, blocking, for
+    /// the one before it to end, which written after it would undo it (`one_at_a_time`).
     pub fn begin(self: &Arc<Self>) -> Begun {
-        Begun(self.clone(), Some(self.begin_checkpoint()))
+        let turn = self.turn.clone().blocking_lock_owned();
+        Begun(self.clone(), Some(self.begin_checkpoint()), turn)
     }
 
     /// `begin_checkpoint` and `end_checkpoint` at once, for a log that syncs every write.
@@ -130,7 +132,11 @@ impl Store {
 /// begin and the write: a task aborted mid-pass), its streams count as changed again, as on a
 /// failed write: else they counted as written, the next checkpoint covered their batches
 /// without their summaries, and a crash after it lost them.
-pub struct Begun(Arc<Store>, Option<Pending>);
+pub struct Begun(
+    Arc<Store>,
+    Option<Pending>,
+    #[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>,
+);
 
 impl Begun {
     /// `Store::unchanged`.

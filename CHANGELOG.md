@@ -15,6 +15,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   its readers' positions into another cluster, batches, identities and accept times as they were;
   run again it goes on from what is there (docs/ARCHITECTURE.md). Both clusters run this release.
 
+- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
+  retention pass's, and one as streams move between nodes), and the older one, written last, put
+  back what the other had saved: after a restart the node had forgotten what a stream's owner had
+  told it, or what retention dropped.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
