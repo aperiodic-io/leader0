@@ -597,7 +597,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a node unreachable for (\d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -709,6 +709,9 @@ pub async fn cluster(
         }
         if control {
             v["control"] = true.into();
+        }
+        if flags.contains("give lists through the control plane's log") {
+            v["place_through_log"] = true.into();
         }
         // (five: every node of a cluster of five, as a cluster before the fixed set had)
         if flags.contains("every node votes in the control plane") {
@@ -3727,6 +3730,7 @@ pub async fn restart_without_control(w: &mut Mesh) {
     for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
         let (p, mut v) = node_config(w, i);
         v["control"] = false.into();
+        v["place_through_log"] = false.into();
         std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
         w.kill(i);
         w.start(i);
@@ -7395,6 +7399,39 @@ pub async fn set_flag(w: &mut Mesh, how: String, field: String, to: String, i: u
         _ => drop(v.as_object_mut().unwrap().remove(&field)),
     }
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// One node at a time, each back with a leader before the next goes: a voter wiped or down with
+/// another would be two of three.
+#[when(regex = r#"^the nodes are restarted one by one with "(\w+)" (set to \d+|on|removed)$"#)]
+pub async fn rolling_setting(w: &mut Mesh, field: String, to: String) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
+        w.kill(i);
+        let (p, mut v) = node_config(w, i);
+        match to.strip_prefix("set to ") {
+            Some(n) => v[&field] = n.parse::<u64>().unwrap().into(),
+            None if to == "on" => v[&field] = true.into(),
+            None => drop(v.as_object_mut().unwrap().remove(&field)),
+        }
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.start(i);
+        w.wait_ready(i).await;
+        control_confirmed(w, 60).await;
+    }
+}
+
+#[then(
+    regex = r"^the operator forcing the list of all \d+ nodes is refused, as nodes ([\d, and]+) give lists through the log and nodes ([\d, and]+) do not$"
+)]
+pub async fn place_two_modes(w: &mut Mesh, on: String, off: String) {
+    let (ok, said, err) = try_place(w, members(w, 0..w.n), true);
+    assert!(!ok, "{said}");
+    let named = format!(
+        "nodes {:?} give lists through the control plane's log (place_through_log) and nodes {:?} do not",
+        ids(&on),
+        ids(&off)
+    );
+    assert!(err.contains(&named), "{err}");
 }
 
 #[when(regex = r#"^the tenant "(\w+)" follows (\d+) streams under "([\w/-]+)" with one feed$"#)]

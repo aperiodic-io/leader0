@@ -5759,6 +5759,20 @@ mod model_replace {
         Node::open(cfg).await.unwrap();
     }
 
+    /// Why: with no control plane there is no log to give a list through, and a node that
+    /// started so would take lists as if the setting were off.
+    #[tokio::test]
+    async fn lists_through_the_log_need_the_control_plane() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = leader0_node::test_util::single(0, "a", d.path().join("n"), "t".into());
+        cfg.place_through_log = true;
+        let e = Node::open(cfg.clone()).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(e.contains("place_through_log needs control"), "{e}");
+        cfg.control = true;
+        Node::open(cfg).await.unwrap();
+    }
+
     /// Why: a leader that just started has heard from no one. It must give every node the
     /// grace from its own start, not take the whole cluster for gone; and a node of a list
     /// that names more copies than the rest can hold is never taken out.

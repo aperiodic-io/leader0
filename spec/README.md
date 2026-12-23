@@ -110,7 +110,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A stream's nodes in a cluster of more nodes than copies: only they store it, and an ack's copies are among them; and the list of nodes changing under it, each node learning of it in its own time | `leader0-models` | Batches reach nodes from clients, peers and repair, through crashes and a lost disk: which paths must refuse a stream that is not the node's is a question about all of them at once. A move's failure modes are interleavings of nodes on different lists: who may vouch, and what may be given up | `Placement` (`crates/models/src/mesh_b.rs`) |
 | Giving a stream up at the code: gone by identity, feed, read and to the cleaner, taken again whole, through checkpoints and crashes; moves on a five-node cluster against the model's invariants | proptest, model-based | The model's Release is the store's `release`; its rules (Recompare, Quiesce) are checks under the store's lock. The cluster test takes the model's steps in any order | `store::model_release`, `props_move` in `crates/cluster/tests/cluster.rs` |
 | A node that stays unreachable taken out of the list with no operator: who decides, when, and what the other nodes see | `leader0-models`, proptest model-based | Decisions made from stale answers by nodes that each think they lead, interleaved with deaths, restarts, cut-offs and the lists' pull: which rules keep a list from shrinking past a stream's copies, losing two nodes in a step or coming back to a node it left. At the code, `replacement` and `Command::Replace` on a simulated cluster against the model's invariants | `Replace` (`crates/models/src/mesh_b.rs`), `node::model_replace`, `tenants::model` |
-| The operator's list of nodes given through the control plane's log: two givers, a leader or the node asked lost on the way, a node of the release before | `leader0-models`, model test at the code, proptest, acceptance | Which nodes go by which list, and what a giver whose answer was lost may be told, is a matter of interleavings | `ListLog` (`crates/models/src/list_log.rs`), `model_place_logged` in `crates/cluster/tests/cluster.rs`, `features/place-log.feature` |
+| The operator's list of nodes given through the control plane's log: two givers, a leader or the node asked lost on the way, the setting off at some of the nodes | `leader0-models`, model test at the code, proptest, acceptance | Which nodes go by which list, and what a giver whose answer was lost may be told, is a matter of interleavings | `ListLog` (`crates/models/src/list_log.rs`), `model_place_logged` in `crates/cluster/tests/cluster.rs`, `features/place-log.feature` |
 | The end of a stream for a client that reaches it through nodes that do not hold it | `leader0-models` | Whether two answers are two nodes' is a question about who answers for whom | `End` (`crates/models/src/mesh_b.rs`) |
 | A reader's empty poll (caught up: the Rust and Go SDKs' `Consumer::poll`, and every reader built on it, the gateway's reads and a fork's look at the stream it would take over) | model test at the code, Go integration test, acceptance | The claim an empty poll makes is the end's (`EndCoversAcked`: the answers of any n - copies + 1 of the stream's nodes hold a copy of every acknowledged batch, copies = min(n, 2)): caught up only when that many answered and none had more, else the poll says how many answered. Found from a Go SDK fork that took over a plain stream (owned_test's `ForkExists`, CI on an earlier change): the poll took one empty answer, from a node that missed the batch, for the end, the two that held it not answering. `sdk::model_poll::a_poll_is_caught_up_only_when_enough_of_the_stream_s_nodes_answered` (failed first: an empty poll with the batch on the two nodes down) and the Go SDK's `TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered` (failed first: 0 events, no error); `features/mesh.feature` (a reader with only the node that missed a batch is told, and reads it once another node is back; failed first with the old poll). Not verified: a producer that asks for one copy (`copies` = 1 on a stream of several nodes): its batch can be on a node that does not answer, and a poll of the others' n - 1 is caught up past it, as `Client::end` is | `sdk::model_poll` (`crates/cluster/tests`), `clients/go/integration_test.go`, `features/mesh.feature` |
 | A stream's nodes at the code: the choice (one per failure domain, the same from any order of the list, a node added moves no stream between the others), and a five-node cluster against the model's invariants | proptest, model-based | The choice is a pure function every node and version must agree on; the cluster test takes the model's steps (appends through any node, repair) | `placement::props`, `props_placement` in `crates/cluster/tests/cluster.rs` |
@@ -1284,8 +1284,10 @@ Not in the model:
   `a_peer_that_answers_is_not_gone_however_long_its_repair_turn` failed first, and
   `model_replace` now passes repair passes that take time per peer and checks that a node
   never stopped is never replaced;
-- an operator's `place` racing a `Command::Replace` (the model's lists are the deciders' only): it
-  goes through the same log, which is `ListLog`'s two givers (below);
+- an operator's `place` racing a `Command::Replace` (the model's lists are the deciders' only): with
+  `place_through_log` it goes through the same log, which is `ListLog`'s two givers (below); without, the
+  two can be different lists of one version, settled by rank, and ARCHITECTURE's Limits tell an operator
+  not to run `place` while `replace_after_ms` is set;
 - Raft itself (`consensus` and its own tests), and several streams (each stream is placed
   alone; the rules are about the list).
 
@@ -3509,20 +3511,26 @@ model's promotion is one step and says nothing of what the node knows of it.
 what the operator is told. What a list does to the streams is `Placement` and `Replace`; that the log
 keeps what it committed is `Voters`.
 
-**Invariants.** `OneList` (no two lists of one version are ever committed or gone by); `ToldRight`
-(a giver told that its list was refused does not have the log's last); `GivenKept` (one told that it was
-given has it in the log). **Liveness.** `Converge`: every node up ends on the log's last list.
+**The setting** (`place_through_log`, off by default). `MC_list_log_off` is a cluster with it off, as before:
+two givers make two lists of one version (`OneList` fails), which the setting is for. The configs with it
+off at some node do not ask for `OneList`, only that no list differs from one the log gave (`LogKept`).
+
+**Invariants.** `OneList` (no two lists of one version are ever committed or gone by); `LogKept` (none of a
+version that the log gave); `ToldRight` (a giver told that its list was refused does not have the log's
+last); `GivenKept` (one told that it was given has it in the log). **Liveness.** `Converge`: every node up
+ends on the log's last list.
 
 | Rule | Code | Off: fails |
 |---|---|---|
-| `logged`: a list is committed before a node goes by it | `place_logged` | `MC_list_log_direct`: `OneList` (the code before) |
-| `from`: a list made from one older than the log's last is refused | `State::apply` | `MC_list_log_any_version`: `OneList` |
-| `asks_logged`: no list is handed to a node that would take it with no log while another commits lists | `give_logged`, `Placement`'s `logged` | `MC_list_log_mixed_direct`: `OneList` |
+| `from`: a list made from one older than the log's last is refused | `State::apply` | `MC_list_log_any_version`: `LogKept` |
+| `one_mode`: no list is given while the nodes that answer differ in the setting | `through_log` (cli.rs), `Placement`'s `logged` | `MC_list_log_two_modes`: `LogKept` |
 | `again`: the log's last list asked for again is answered given | `give` | `MC_list_log_asked_again`: `ToldRight` |
 | `applied`: every node goes by the list its log gives | `go_by_log`, after each confirmation | `MC_list_log_by_peers`: `Converge` |
 
 `MC_list_log`, 165,366 states: three nodes that vote, one down at a time, two stops, two givers, an answer
-lost; `MC_list_log_mixed`, with a node of the release before. At the code, over TCP:
+lost. `MC_list_log_mixed` and `MC_list_log_one_on`: on at two nodes and at one (77,853 and 1,497).
+`MC_list_log_turned_on` and `MC_list_log_turned_off`: turned at one node after another, each once all are up
+and on one list and none is being given (415,866 and 424,321). At the code, over TCP:
 `model_place_logged` in `crates/cluster/tests/cluster.rs` and `cli::model_place` (the first: each failed first: a second list of a version
 was taken, a list was taken without a majority, and a node not handed the list never had it), the
 answer's codec and the release before's reading of it
@@ -3530,16 +3538,16 @@ answer's codec and the release before's reading of it
 `features/place-log.feature`.
 
 **Not verified, and why.**
-- Two nodes of the release before and one of this, the first step of a rollout: `MC_list_log_two_old`
-  fails `OneList`. The node upgraded commits a list and stops, none that answers says it commits lists, and
-  another is handed to the two. ARCHITECTURE tells the operator to give none while an upgraded node is down.
+- The setting turned at a node while a list is being given, or while the nodes go by different ones: the
+  runbook says when to turn it, and nothing checks it. A list handed out with it off that a node has not
+  heard of is then not in the log; the node declines to give the one after it
+  (`a_node_gives_no_list_made_from_one_it_does_not_know_of`, failed first) and gives no other of the
+  version it goes by (`a_node_gives_no_other_list_of_the_version_it_goes_by`, failed first).
 - What a class owned rules out (`adopt_clean`) is not in the model: that a node gives no list its log's
   last one rules out is `a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out`, and that a list
   nodes cannot go by holds up no later one `a_list_that_nodes_cannot_go_by_holds_up_no_later_one`.
-- Of a rollout, a node of this release that alone took a list and then never comes back: the nodes of the
-  release before do not read lists from the log, and have it once they are upgraded.
-- The release before's command (`place` of an old binary) hands a list to old nodes with no log, as it
-  always did: `asks_logged` is a rule of this release's command.
+- The `place` of a release before hands a list to every node whatever they answer: `one_mode` is a rule of
+  this release's command. A node with the setting on commits it all the same.
 - A node that cannot go by a committed list (it holds a plain writer's batch of a class the list makes
   owned: `adopt_clean`) stays on its own, and says so in its log. Only the node asked looks before the
   commit, as only it knows what it holds.

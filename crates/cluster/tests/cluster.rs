@@ -8943,7 +8943,7 @@ mod model_place_logged {
     fn control_cluster() -> Cluster {
         let mut c = cluster(3, &["a", "b", "c"]);
         for cfg in &mut c.cfgs {
-            cfg.control = true;
+            (cfg.control, cfg.place_through_log) = (true, true);
             cfg.rpc_timeout_ms = 5_000;
         }
         c
@@ -9001,10 +9001,10 @@ mod model_place_logged {
         Arc::new(mc)
     }
 
-    /// Why (ListLog rules `logged`, `from`, `again`): two givers of lists of one version, each
+    /// Why (ListLog rules `from`, `again`): two givers of lists of one version, each
     /// at a node of its own, were both told that theirs was taken. Whatever lists are given at
     /// whatever nodes, the node asked ends on the log's last list, as a reference that takes a
-    /// list newer than its last and no other says, and the same list given again is no other.
+    /// list one newer than its last and no other says, and the same list given again is no other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_asked_goes_by_the_log_s_last_list_as_the_reference_does() {
         let c = control_cluster();
@@ -9016,20 +9016,25 @@ mod model_place_logged {
             (1, 1, 1), // the same at another node
             (2, 1, 2), // another of its version: refused, whatever its rank
             (0, 1, 3),
-            (1, 4, 2), // versions may be skipped
-            (2, 3, 1), // older
-            (0, 4, 2),
-            (0, 5, 1),
-            (1, 5, 3),
+            (1, 2, 2),
+            (2, 1, 1), // older
+            (0, 4, 1), // made from one that nobody gave: refused
+            (0, 2, 2),
+            (0, 3, 1),
+            (1, 3, 3),
         ];
         for (at, version, copies) in steps {
             let was = list(&mc, at).await;
-            if version > last.0 {
+            if version == last.0 + 1 {
                 last = (version, copies);
             }
-            let r = mc.control(at, &place(&c, version, copies)).await.unwrap();
-            let ControlResp::Placed { adopted } = r else {
-                panic!("{r:?}")
+            let r = mc.control(at, &place(&c, version, copies)).await;
+            let adopted = match r {
+                Ok(ControlResp::Placed { adopted }) => adopted,
+                r => {
+                    assert!(version > last.0 + 1, "{version}/{copies}: {r:?}");
+                    false
+                }
             };
             let now = list(&mc, at).await;
             assert_eq!(now, last, "after {version}/{copies} at node {at}");
@@ -9040,12 +9045,12 @@ mod model_place_logged {
         }
         all_go_by(&mc, &[0, 1, 2], last).await;
         // two at once, each at a node of its own: one is the log's, and all end on it
-        let (one, two) = (place(&c, 6, 1), place(&c, 6, 2));
+        let (one, two) = (place(&c, 4, 1), place(&c, 4, 2));
         let (a, b) = tokio::join!(mc.control(0, &one), mc.control(1, &two));
         let took = |r| matches!(r, ControlResp::Placed { adopted: true });
         let (a, b) = (took(a.unwrap()), took(b.unwrap()));
         assert!(a != b, "both or neither given: {a} {b}");
-        all_go_by(&mc, &[0, 1, 2], (6, if a { 1 } else { 2 })).await;
+        all_go_by(&mc, &[0, 1, 2], (4, if a { 1 } else { 2 })).await;
     }
 
     /// Why (ListLog rule `applied`): a node that was not handed the list, or was down when it
@@ -9136,6 +9141,32 @@ mod model_place_logged {
         all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
     }
 
+    /// Why: a list is looked at against the one before it, which a node just back may not know
+    /// of (it was handed to the others with no log). It gives none made from that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_gives_no_list_made_from_one_it_does_not_know_of() {
+        let mut c = control_cluster();
+        for cfg in &mut c.cfgs {
+            cfg.repair_interval_ms = 1_000_000;
+        }
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: n, rules, ..
+        } = place(&c, 2, 1)
+        else {
+            unreachable!()
+        };
+        assert!(nodes[0].adopt_list(2, n, rules).await.unwrap());
+        let r = mc.control(1, &place(&c, 3, 2)).await;
+        let e = format!("{:#}", r.map(|r| format!("{r:?}")).unwrap_err());
+        assert!(e.contains("made from list 2"), "{e}");
+        assert_eq!((list(&mc, 1).await.0, given(&mc, 1).await), (0, Some(0)));
+        // (the node that goes by it gives the next)
+        mc.control(0, &place(&c, 3, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (3, 2)).await;
+    }
+
     /// Why (review): a list the log gave that nodes cannot go by (they hold plain writes of a
     /// class it makes owned) left every later one refused, as each was asked for at its version
     /// again. The nodes say what the log gave last, and one above it is given.
@@ -9163,7 +9194,7 @@ mod model_place_logged {
     }
 
     /// Why: a list no node could go by, once in the log, would hold every later one up at that
-    /// version; and one no majority agreed must be gone by nowhere (ListLog rule `logged`).
+    /// version; and one no majority agreed must be gone by nowhere.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_list_that_cannot_be_given_is_gone_by_nowhere() {
         let c = control_cluster();

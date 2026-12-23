@@ -2083,10 +2083,10 @@ pub enum ControlResp {
         /// version without it, which counts as waiting for itself.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
-        /// The node keeps the control plane, and gives a list it is sent (`Control::Place`)
-        /// through its log. Whoever gives a list hands it to no node that says nothing while
-        /// one says so: that one is of a version that takes a list the log refused (ListLog
-        /// rule `asks_logged`), or keeps no control plane, and learns the list from its peers.
+        /// The node gives a list it is sent (`Control::Place`) through the control plane's log
+        /// (`place_through_log`). One that says nothing has that off, or is of a version before
+        /// it, and would take a list the log refused: no list is given while some say so and
+        /// some do not (ListLog rule `one_mode`).
         /// It is the version of the last list the log gave (0: none), which may be newer than any
         /// a node goes by, if none can go by it: the next is given a version above it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2717,7 +2717,7 @@ mod props {
 
     proptest! {
         /// Why: whoever gives a list hands it to the nodes that say `logged` alone (ListLog
-        /// rule `asks_logged`). A node of the version before must read as one that does not,
+        /// rule `one_mode`). A node of the version before must read as one that does not,
         /// and must read this version's answer as it did, or a rollout stops repair.
         #[test]
         fn a_placement_says_logged_and_the_version_before_reads_it(

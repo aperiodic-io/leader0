@@ -182,7 +182,7 @@ mod tests {
                 ("gate", gate::cases().len(), 9),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
-                ("list_log", list_log::cases().len(), 8),
+                ("list_log", list_log::cases().len(), 10),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),

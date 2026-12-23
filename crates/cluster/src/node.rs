@@ -1382,13 +1382,15 @@ impl<T: Tenancy> NodeOf<T> {
                 // and in a task of its own, one at a time: a change that waits on the voters
                 // holds up no confirmation. One refused, or given up, is made by a later pass)
                 // (and first the node goes by the list the log gives: a node of any list,
-                // whether or not it is handed one, `go_by_log`)
+                // whether or not it is handed one, `go_by_log`; if the setting is on)
                 let idle = reconciling.as_ref().is_none_or(|r| r.is_finished());
                 if answered && idle {
                     let (c, node) = (c.clone(), node.clone());
                     reconciling = Some(tokio::spawn(async move {
                         let Some(node) = node.upgrade() else { return };
-                        node.go_by_log().await;
+                        if node.lists_logged().is_some() {
+                            node.go_by_log().await;
+                        }
                         let m = node.members();
                         drop(node); // (a change that waits on the voters holds up no shutdown)
                         let nodes = m.nodes.iter().map(|m| m.id as u64).collect();
@@ -1763,7 +1765,7 @@ impl<T: Tenancy> NodeOf<T> {
                     rules: m.rules.clone(),
                     settled: self.handed_off.load(Ordering::Acquire),
                     waits: ids(self.waits()),
-                    logged: (self.consensus.get())
+                    logged: (self.lists_logged())
                         .map(|c| c.state().list().map_or(0, |l| l.version)),
                 }
             }
@@ -1789,7 +1791,7 @@ impl<T: Tenancy> NodeOf<T> {
                 nodes,
                 rules,
             } => ControlResp::Placed {
-                adopted: match self.consensus.get() {
+                adopted: match self.lists_logged() {
                     Some(c) => self.place_logged(c, version, nodes, rules).await?,
                     None => self.adopt_list(version, nodes, rules).await?,
                 },
@@ -2363,6 +2365,11 @@ impl<T: Tenancy> NodeOf<T> {
         Members::new(&self.local.cfg, version, nodes, rules, &old.peers)
     }
 
+    /// The control plane, if the operator's lists go through its log (`place_through_log`).
+    fn lists_logged(&self) -> Option<&Arc<ConsensusOf<T>>> {
+        (self.consensus.get()).filter(|_| self.local.cfg.place_through_log)
+    }
+
     /// Goes by the list the control plane's log gave last, if it is newer than the node's own
     /// (ListLog rule `applied`, crates/models/src/list_log.rs; the Replace model's Publish: the
     /// node that gave it may stop before any peer had it to pass on).
@@ -2373,8 +2380,8 @@ impl<T: Tenancy> NodeOf<T> {
         }
     }
 
-    /// The list an operator gives this node (`Control::Place`), on a node that keeps the
-    /// control plane: committed to its log, and only then gone by (ListLog rule `logged`), so
+    /// The list an operator gives this node (`Control::Place`), with `place_through_log` set:
+    /// committed to the control plane's log, and only then gone by, so
     /// that of two lists of one version one is the cluster's whoever was asked. True if the
     /// node now goes by it and did not before; false if it did, or if the log holds another as
     /// new, which it then goes by. Err: nothing the node can say, for it cannot go by the list,
@@ -2424,20 +2431,29 @@ impl<T: Tenancy> NodeOf<T> {
         // the log's last list, from a copy as new as the leader's: None if it is older than
         // this one, else whether it is this one (rule `again`: asked for before, and the answer
         // lost)
-        let last = async || -> Result<Option<bool>> {
+        let is_last = async || -> Result<Option<bool>> {
             c.confirm().await?;
             let state = c.state();
             let last = state.list().filter(|l| l.version >= version);
             Ok(last.map(|l| rank(l.version, &l.nodes, &l.rules) == mine))
         };
-        if let Some(is) = last().await? {
+        if let Some(is) = is_last().await? {
             return Ok(Ok(is));
         }
         // (the log's list first: the node may have just started on an older one, which this one
         // may follow where it cannot follow the log's)
         self.go_by_log().await;
         let own = self.members();
-        // (one it was handed with no log, in a rollout: another of its version is refused)
+        // (made from a list this node has not heard of: what that one rules out it cannot say)
+        let last = self.plane.state().list().map_or(0, |l| l.version);
+        let known = own.version.max(last);
+        if known + 1 < version {
+            return Ok(Err(format!(
+                "made from list {}, and this node knows of none after {known}: it learns that one first",
+                version - 1
+            )));
+        }
+        // (one it was handed with no log, the setting off: another of its version is refused)
         if own.version >= version && rank(own.version, &own.nodes, &own.rules) != mine {
             return Ok(Ok(false));
         }
@@ -2452,7 +2468,7 @@ impl<T: Tenancy> NodeOf<T> {
         match c.propose(command).await? {
             Ok(()) => Ok(Ok(true)),
             // (another list was given meanwhile, or this one, by another node asked for it)
-            Err(why) => Ok(last().await?.ok_or(why)),
+            Err(why) => Ok(is_last().await?.ok_or(why)),
         }
     }
 

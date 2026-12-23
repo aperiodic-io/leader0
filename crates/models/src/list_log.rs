@@ -11,32 +11,32 @@
 //! asks a node for the version after it. That node commits it if the log holds none as new, goes
 //! by it and answers; the answer is lost if the node, or the leader it asked, stops first, and
 //! the same list is asked for again. Every node applies the log in its own time and goes by the
-//! newest list of it, and by a newer one a peer has (`Node::repair_peer`). A node of the release
-//! before (`old`) goes by a peer's list alone, and takes a list handed to it directly.
+//! newest list of it, and by a newer one a peer has (`Node::repair_peer`).
+//!
+//! That is a node with the setting on (`place_through_log`, `on`: a bit a node). One with it off, or
+//! of the release before, goes by a peer's list alone and takes a list handed to it directly. With it
+//! off on every node nothing is agreed: two givers make two lists of one version (`MC_list_log_off`
+//! fails `OneList`: what the setting is for). `turns` turns it on, or off, a node at a
+//! time (docs/runbooks/replace-a-node.md): each once all are up and go by one list, and none is given.
 //!
 //! One rule a switch each, and a config that turns it off and must fail (spec/README.md):
-//! - `logged`: a node that keeps the control plane commits the list it is asked for before it
-//!   goes by it. Off, each node takes the list it is handed (the code before): two givers make
-//!   two lists of one version (`OneList`).
 //! - `from`: a list made from a version older than the log's last is refused (`State::apply`,
-//!   the Replace model's Commit). Off, the same (`OneList`).
-//! - `asks_logged`: the giver hands a list to no node that would take it directly while another
-//!   says that it commits lists (the Placement answer's `logged`). Off, a node of the release
-//!   before takes one that the log refused (`OneList`).
+//!   the Replace model's Commit). Off, two givers make two lists of one version
+//!   (`LogKept`).
+//! - `one_mode`: the giver gives nothing while the nodes that answer differ in the setting (the
+//!   Placement answer's `logged`). Off, a node with it off takes a list that the log refused
+//!   (`LogKept`).
 //! - `again`: a list asked for again that the log holds as its last is answered given, not
 //!   refused. Off, the giver is told that its list lost while the cluster goes by it
 //!   (`ToldRight`).
 //! - `applied`: every node goes by the list the log gives it, not by its peers' alone. Off, a
 //!   node that stops once the log has the list leaves the others without it (`Converge`).
 //!
-//! Invariants: no two lists of one version are ever committed or gone by (`OneList`); a giver
+//! Invariants: no two lists of one version are ever committed or gone by (`OneList`), and with the
+//! setting off at some nodes none of a version that the log gave (`LogKept`); a giver
 //! told that its list was refused has not the log's last (`ToldRight`), and one told that it was
 //! given has it in the log (`GivenKept`). Liveness (`Converge`): every node that is up ends on
 //! the log's last list.
-//!
-//! And one the rules do not hold in (`MC_list_log_two_old`): while the nodes of this release are
-//! all down, none says that it commits lists, and those of the release before are handed one: the
-//! first step of a rollout, with the node upgraded gone just after it gave a list (`OneList`).
 //!
 //! Bounds: three nodes that all vote, one down at a time and two stops in all; two givers, each
 //! of one list and at most one answer lost. The nodes start on a list of version 1 given before
@@ -45,6 +45,7 @@
 use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_safety};
 
 const N: usize = 3;
+const ALL: u8 = (1 << N) - 1;
 /// A list: its version, and whose it is (0: the one every node starts on). Of two of one
 /// version every node takes the same, the higher (`rank`).
 type List = (u8, u8);
@@ -69,6 +70,8 @@ struct State {
     goes: [List; N],
     up: u8,
     stops: u8,
+    /// The nodes with the setting on.
+    on: u8,
     giver: [Giver; 2],
     /// The lists of each version ever committed or gone by, a bit a giver (the checker's).
     seen: [u8; 4],
@@ -77,26 +80,30 @@ struct State {
 
 #[derive(Clone, Copy)]
 struct ListLog {
-    logged: bool,
     from: bool,
-    asks_logged: bool,
+    one_mode: bool,
     again: bool,
     applied: bool,
-    /// The nodes of the release before.
-    old: u8,
+    /// The nodes with the setting on, at the start, and whether it is turned at each of them.
+    on: u8,
+    turns: bool,
+    /// Whether two lists of one version may not be, committed or not (`OneList`).
+    strict: bool,
 }
 
 const RULES: ListLog = ListLog {
-    logged: true,
     from: true,
-    asks_logged: true,
+    one_mode: true,
     again: true,
     applied: true,
-    old: 0,
+    on: ALL,
+    turns: false,
+    strict: true,
 };
-/// A rolling upgrade: one node still of the release before.
+/// One node with the setting off still.
 const MIXED: ListLog = ListLog {
-    old: 0b100,
+    on: 0b011,
+    strict: false,
     ..RULES
 };
 
@@ -117,19 +124,23 @@ impl State {
     }
 
     fn see(&mut self, l: List) {
-        let seen = &mut self.seen[l.0 as usize];
-        *seen |= 1 << l.1;
-        if seen.count_ones() > 1 {
-            self.bad = "OneList";
+        self.seen[l.0 as usize] |= 1 << l.1;
+        if self.two(l.0) && self.log.iter().any(|c| c.0 == l.0) {
+            self.bad = "LogKept";
         }
+    }
+
+    /// Two lists of one version were given.
+    fn two(&self, version: u8) -> bool {
+        self.seen[version as usize].count_ones() > 1
+    }
+
+    fn is_on(&self, n: usize) -> bool {
+        self.on & (1 << n) != 0
     }
 }
 
 impl ListLog {
-    fn is_old(&self, n: usize) -> bool {
-        self.old & (1 << n) != 0
-    }
-
     fn steps(&self, s: &State, mut to: impl FnMut(State, u64)) {
         let with = |f: &dyn Fn(&mut State)| {
             let mut ns = s.clone();
@@ -152,13 +163,16 @@ impl ListLog {
                     );
                 }
                 Giver::Asks { from, lost } => {
+                    let on = ups().filter(|&n| s.is_on(n)).count();
+                    if self.one_mode && on != 0 && on != ups().count() {
+                        // Refuse: some of them commit lists and some do not.
+                        to(with(&|ns| ns.giver[g] = Giver::Told { given: false }), fair);
+                        continue;
+                    }
                     for n in ups() {
                         // Hand: a node that commits nothing takes the list itself.
-                        if !self.logged || self.is_old(n) {
-                            let others = ups().any(|m| !self.is_old(m));
-                            if !self.logged || !self.asks_logged || !others {
-                                to(with(&|ns| ns.go_by(n, mine(from))), 0);
-                            }
+                        if !s.is_on(n) {
+                            to(with(&|ns| ns.go_by(n, mine(from))), 0);
                             continue;
                         }
                         if !commits {
@@ -193,8 +207,8 @@ impl ListLog {
                         };
                         to(ns, fair);
                     }
-                    // (the code before answers for itself: the giver goes on to its end)
-                    if !self.logged {
+                    // (each node handed it answers for itself: the giver goes on to its end)
+                    if on == 0 {
                         to(with(&|ns| ns.giver[g] = Giver::Told { given: false }), fair);
                     }
                 }
@@ -231,7 +245,7 @@ impl ListLog {
                 to(
                     with(&|ns| {
                         ns.applied[n] += 1;
-                        if self.applied && !self.is_old(n) {
+                        if self.applied && s.is_on(n) {
                             ns.go_by(n, s.log[next]);
                         }
                     }),
@@ -253,6 +267,14 @@ impl ListLog {
                 );
             }
         }
+        // Turn: the setting at a node, once all are up and go by one list, and none is given.
+        let idle = |g: &Giver| matches!(g, Giver::New | Giver::Told { .. });
+        let one = s.goes.iter().all(|&l| l == s.goes[0] && l >= s.last());
+        if self.turns && s.up == ALL && one && s.giver.iter().all(idle) {
+            for n in (0..N).filter(|&n| (s.on ^ self.on) & (1 << n) == 0) {
+                to(with(&|ns| ns.on ^= 1 << n), 0);
+            }
+        }
         // Start
         for n in (0..N).filter(|&n| !s.is_up(n)) {
             to(with(&|ns| ns.up |= 1 << n), 0);
@@ -270,6 +292,7 @@ impl Model for ListLog {
             goes: [FIRST; N],
             up: (1 << N) - 1,
             stops: 0,
+            on: self.on,
             giver: [Giver::New; 2],
             seen: [0, 1, 0, 0],
             bad: "",
@@ -282,6 +305,8 @@ impl Model for ListLog {
 
     fn check_inv(&self, s: &State, _: bool) -> Result<(), &'static str> {
         match s.bad {
+            // (with the setting off at a node, two handed out directly are as they always were)
+            "" if self.strict && (0..4).any(|v| s.two(v)) => Err("OneList"),
             "" => Ok(()),
             bad => Err(bad),
         }
@@ -308,39 +333,51 @@ impl FairModel for ListLog {
 
 type Row = (&'static str, Option<&'static str>, ListLog);
 
-const CASES: [Row; 8] = [
+const CASES: [Row; 10] = [
     ("list_log/MC_list_log", None, RULES),
     ("list_log/MC_list_log_mixed", None, MIXED),
     (
-        "list_log/MC_list_log_direct",
-        Some("OneList"),
+        "list_log/MC_list_log_one_on",
+        None,
+        ListLog { on: 0b001, ..MIXED },
+    ),
+    (
+        "list_log/MC_list_log_turned_on",
+        None,
         ListLog {
-            logged: false,
-            ..RULES
+            on: 0,
+            turns: true,
+            ..MIXED
         },
     ),
     (
-        "list_log/MC_list_log_any_version",
+        "list_log/MC_list_log_turned_off",
+        None,
+        ListLog {
+            on: ALL,
+            turns: true,
+            ..MIXED
+        },
+    ),
+    (
+        "list_log/MC_list_log_off",
         Some("OneList"),
+        ListLog { on: 0, ..RULES },
+    ),
+    (
+        "list_log/MC_list_log_any_version",
+        Some("LogKept"),
         ListLog {
             from: false,
             ..RULES
         },
     ),
     (
-        "list_log/MC_list_log_mixed_direct",
-        Some("OneList"),
+        "list_log/MC_list_log_two_modes",
+        Some("LogKept"),
         ListLog {
-            asks_logged: false,
+            one_mode: false,
             ..MIXED
-        },
-    ),
-    (
-        "list_log/MC_list_log_two_old",
-        Some("OneList"),
-        ListLog {
-            old: 0b110,
-            ..RULES
         },
     ),
     (
@@ -371,7 +408,8 @@ fn run<const K: usize>() -> CheckResult {
 }
 
 const RUNS: [fn() -> CheckResult; CASES.len()] = [
-    run::<0>, run::<1>, run::<2>, run::<3>, run::<4>, run::<5>, run::<6>, run::<7>,
+    run::<0>, run::<1>, run::<2>, run::<3>, run::<4>, run::<5>, run::<6>, run::<7>, run::<8>,
+    run::<9>,
 ];
 
 pub fn cases() -> Vec<Case> {
@@ -402,6 +440,11 @@ mod tests {
                 r.distinct
             })
             .collect();
-        assert_eq!(got, [165_366, 118_728, 414, 442, 431, 719, 364, 40_140]);
+        assert_eq!(
+            got,
+            [
+                165_366, 77_853, 1_497, 415_866, 424_321, 414, 442, 431, 364, 40_140
+            ]
+        );
     }
 }

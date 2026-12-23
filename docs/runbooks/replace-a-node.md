@@ -47,17 +47,22 @@ leader0-node voters --cluster cluster.json --replace 2 --with 4
 leader0-node place --cluster cluster.json --nodes nodes.json
 ```
 
-The list is committed to the control plane's log, so this needs a majority of the voters up
-(step 2 first); nodes that are down take it when they are back. If it says that no node took the list,
-or that the control plane does not answer, nothing was given or it may be given yet: look at what the
-nodes go by (`leader0_placement_version`), and run it again.
+With `place_through_log` set the list is committed to the control plane's log, so this needs a majority of
+the voters up (step 2 first); nodes that are down take it when they are back. If it says that no node took
+the list, or that the control plane does not answer, nothing was given or it may be given yet: look at
+what the nodes go by (`leader0_placement_version`), and run it again.
 
 **Most of the voters are gone for good**, or the control plane never had its first start as a node died
-before it: no list can be committed. The streams need not wait. Restart each node that is up with
-`control` off (and `replace_after_ms`, `audit` out of its config), give the list, `--force` if more than
-one node is down, and it is handed to each node with no log. Meanwhile no tenant's key is taken, and the
-control plane stays without a leader, `control` on again, until a majority of its voters is back (or,
-for a first start, until every node of the config and the list is up).
+before it, with `place_through_log` set: no list can be committed. The streams need not wait. Restart each
+node that is up with `control` off (and `place_through_log`, `replace_after_ms`, `audit` out of its config),
+give the list, `--force` if more than one node is down, and it is handed to each node with no log.
+Meanwhile no tenant's key is taken, and the control plane stays without a leader, `control` on again, until
+a majority of its voters is back (or, for a first start, until every node of the config and the list is up).
+
+**Turning `place_through_log` on, or off again:** every node up, on one list (`leader0_placement_version`) and
+settled; then set it (or take it out) in each node's config and restart them one at a time, each once the
+one before is back. Until the last one is, `place` refuses and names the nodes that differ. A node added
+later has it in its config from the start.
 
 `nodes.json` lists the nodes that stay and any added. The streams the dead node held move to
 the others, and the leader removes it from the control plane's learners. A new node in the

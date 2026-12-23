@@ -244,6 +244,10 @@ impl<A: Addon> LocalNode<A> {
             cfg.replace_after_ms.is_none() || cfg.control,
             "replace_after_ms needs control: the control plane's leader replaces a node"
         );
+        anyhow::ensure!(
+            !cfg.place_through_log || cfg.control,
+            "place_through_log needs control: the control plane's log holds the list"
+        );
         // (a peer is gone after `MISSES` probes in a row, each up to a repair interval and an
         // RPC timeout apart: a shorter grace would not be the grace)
         let least = MISSES as u64 * (cfg.repair_interval_ms + cfg.rpc_timeout_ms);
