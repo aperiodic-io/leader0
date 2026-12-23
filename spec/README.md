@@ -2486,7 +2486,11 @@ order), `Complete` (every batch acknowledged once, at its own LSN, and read back
 bytes), and a reader finds every record below the end it saw. `log::model_shuttle`: an
 appender's two groups against a reader (`read`, `read_payload_many`) and a `clear_cache`, the
 cache holding every record, one, or cleared under the read: a record below the end a reader
-saw is read back, the same.
+saw is read back, the same. `node::model_shuttle`: two threads each `begin_local` two batches on a
+real node (its dedup window's, store's and WAL's locks shuttle's). With dedup off, when no lock is
+held from the look at a batch to its write, a batch sent on both is logged once; with a window, a
+copy begun after the first was acknowledged is dropped, no event is dropped of both, and two
+streams drop nothing of each other. A fifth of the schedules of the others: each opens a node.
 
 | Bound | Result |
 |---|---|

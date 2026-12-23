@@ -21,6 +21,16 @@ Feature: A node's metrics and its readers' positions do not grow with the number
     Then node 0's metrics count 3 writer logs and 12 batches in its index
 
   @community
+  Scenario: A node says what its appends waited for and who held it up
+    An append that is slow while the disk is not waited for a lock, and nothing said which, nor
+    what held it: here the checkpoints and evictions of many small streams.
+    Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 1 MiB segments and:
+      | hot_streams_bytes | 1048576 |
+    When 10000 streams named "m/" each get a batch of 100 bytes with 1 copy, 512 in flight
+    Then node 0's metrics count the waits for its store's lock and name what held it longest
+    And node 0's metrics count no wait for a dedup lock, which it was not configured for
+
+  @community
   Scenario: Clients that connect to the metrics port and send nothing do not hold it
     The metrics port takes no token. A client that connected and sent nothing held a task of
     the node for good, and as many as it opened.

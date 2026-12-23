@@ -303,6 +303,9 @@ log, which leaves each store as it is.
 Separately, count the time spent waiting for these locks (`leader0_lock_wait_seconds{lock}`). It is a
 few lines, and the number that later decides section 4.
 
+1, 2 and the metric are built, with the longest hold of each lock by who held it
+(`leader0_lock_hold_max_seconds{lock,caller}`), which [500k-streams.md](500k-streams.md) needs.
+
 ### Invariants and verification
 
 - *Batch identity* and the claim order: `finish_local` fences the node when a batch that claimed ids

@@ -129,8 +129,8 @@ impl<A: Addon> LocalNode<A> {
     /// generation: a client keeps the join of several nodes' of the highest generation, and a
     /// client of peer protocol 8 the newest by the order (`ControlResp::Cursor`'s).
     pub fn position_ordered(&self, group: &str, stream: &str) -> Option<(Order, u64, Cursor)> {
-        let g = self.compact.lock();
-        let (order, _, p) = g.get(POSITIONS)?.get(&position_key(group, stream))?;
+        let g = self.compact.get(POSITIONS)?.lock();
+        let (order, _, p) = g.get(&position_key(group, stream))?;
         let (generation, entries) = decode_position(p).ok()?;
         Some((
             order.clone(),
@@ -153,8 +153,8 @@ impl<A: Addon> LocalNode<A> {
 
     /// A compacted stream's newest value of every key, by key.
     pub fn latest(&self, stream: &str) -> Vec<(Vec<u8>, Bytes)> {
-        self.compact.lock().get(stream).map_or(vec![], |m| {
-            m.iter()
+        self.compact.get(stream).map_or(vec![], |m| {
+            (m.lock().iter())
                 .map(|(k, (_, _, p))| (k.clone(), p.clone()))
                 .collect()
         })
@@ -163,10 +163,10 @@ impl<A: Addon> LocalNode<A> {
     pub(super) fn compacted_durable(&self, batch: &Batch, lsn: u64) {
         let log = &batch.id.log;
         // (not one of a deleted log, reserved before its stream's floor arrived)
-        if let Some(m) = self.compact.lock().get_mut(&log.stream)
+        if let Some(m) = self.compact.get(&log.stream)
             && log.epoch >= self.store.floor(&log.stream)
         {
-            apply_compacted(m, batch, lsn);
+            apply_compacted(&mut m.lock(), batch, lsn);
         }
     }
 
@@ -176,9 +176,8 @@ impl<A: Addon> LocalNode<A> {
     async fn write_snapshots(&self) -> Result<()> {
         let snaps: Vec<(String, Vec<u8>)> = self
             .compact
-            .lock()
             .iter()
-            .map(|(s, m)| (s.clone(), encode_snapshot(m)))
+            .map(|(s, m)| (s.clone(), encode_snapshot(&m.lock())))
             .collect();
         if snaps.is_empty() {
             return Ok(());
@@ -329,8 +328,8 @@ impl<A: Addon> LocalNode<A> {
             budget: self.cfg.hot_streams_bytes as usize,
         };
         self.store.evict(d, now);
-        if let Some(d) = self.dedup.lock().as_mut() {
-            d.sweep(crate::node::dedup_now_s());
+        if let Some(d) = &self.dedup {
+            d.lock().sweep(crate::node::dedup_now_s());
         }
         Ok(())
     }
@@ -347,10 +346,9 @@ impl<A: Addon> LocalNode<A> {
         // an append, a status or a scrape's walk holds on another thread; a tick that finds it
         // held indexes nothing more, and the next takes what is left)
         let recorded = |d: &Streams| d.has_recorded().then(|| d.entries().1 as usize);
-        let left = self
-            .dedup
-            .try_lock()
-            .and_then(|g| g.as_ref().and_then(recorded));
+        let left = (self.dedup.as_ref())
+            .and_then(|d| d.try_lock())
+            .and_then(|d| recorded(&d));
         let Some(mut left) = left.map(|n| n.min(DEDUP_SLICE * TICK_SLICES)) else {
             return 0;
         };
@@ -368,8 +366,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// One slice of `index_dedup`, if the dedup lock is free: how many ids it indexed.
     fn index_slice(&self) -> Option<usize> {
-        let mut g = self.dedup.try_lock()?;
-        Some((g.as_mut()).map_or(0, |d| d.index(DEDUP_SLICE, crate::node::dedup_now_s())))
+        Some((self.dedup.as_ref()?.try_lock()?).index(DEDUP_SLICE, crate::node::dedup_now_s()))
     }
 
     /// Between retention passes (`RELIEF_MS`): if the streams in RAM cost more than

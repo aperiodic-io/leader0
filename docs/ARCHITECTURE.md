@@ -482,6 +482,14 @@ bounds them (the copies of a pass do not: they are written in 4 MiB groups whate
 `leader0_append_seconds` shows an append's wait, `leader0_retention_seconds` the pass, and
 `leader0_retention_copied_bytes_total` what it copied.
 
+What an append waits for in the node, when the disk is not it: `leader0_lock_wait_seconds{lock}`
+is a histogram of the waits for the `store`'s lock (its index, which every append takes), the
+`dedup` window's (only with `dedup_window_ms`) and the `compacted` streams' (a lock each, counted
+together; an append to any other stream takes none, whoever walks the readers' positions).
+`leader0_lock_hold_max_seconds{lock,caller}` is the longest that each place in the code (file and
+line) held one since the last scrape, if a millisecond or more: with two scrapers, each sees the
+holds since the other's.
+
 Streams without a retention of their own keep what the node cap leaves, as before. A compacted
 stream is not copied: it keeps its newest value per key in its snapshot, as before. The node's
 age limit (`retention_ms`) stays a ceiling: nothing older is copied.

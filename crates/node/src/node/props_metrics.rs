@@ -160,7 +160,7 @@ proptest! {
                         let group = format!("g{g}");
                         commit(&node, &group, STREAMS[s], 1).await;
                         let key = position_key(&group, STREAMS[s]);
-                        let at_us = node.compact.lock()[POSITIONS][&key].0.0;
+                        let at_us = node.compact[POSITIONS].lock()[&key].0.0;
                         held.insert((g, s), at_us / 1000);
                         continue;
                     }
@@ -204,7 +204,7 @@ async fn a_position_is_answered_with_the_order_its_node_keeps_it_by() {
     };
     for at in [1, 2] {
         commit(&node, "g", "named", at).await;
-        let kept = node.compact.lock()[POSITIONS][&position_key("g", "named")]
+        let kept = node.compact[POSITIONS].lock()[&position_key("g", "named")]
             .0
             .clone();
         let want = (Some(vec![("w".to_string(), 1, at)]), vec![kept]);
@@ -672,4 +672,63 @@ async fn a_start_that_truncates_its_log_counts_what_it_cut() {
     );
     let cut = value(&m, "leader0_recovery_truncated_bytes").unwrap();
     assert!(cut >= record::HEADER as f64, "{m}");
+}
+
+/// Why: the number that says which lock to split next is no use if it is of another lock, or if a
+/// lock that no append takes is counted. A plain append takes the store's; with a window, that
+/// one's too; a position its own stream's; and each is counted under its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_lock_s_waits_are_counted_under_its_name() {
+    for window in [None, Some(60_000)] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.dedup_window_ms = window;
+        let node = Node::open(c).await.unwrap();
+        let waits = |lock: &str| -> Option<u64> {
+            let of = format!("leader0_lock_wait_seconds_count{{lock=\"{lock}\"}} ");
+            let m = node.metrics();
+            Some(
+                m.lines()
+                    .find_map(|l| l.strip_prefix(&of))?
+                    .parse()
+                    .unwrap(),
+            )
+        };
+        let all = || ["store", "dedup", "compacted"].map(waits);
+        let none = all();
+        assert_eq!(none[1].is_some(), window.is_some());
+        // (a scrape takes them too: what one adds is what the second has over the first)
+        let scrape = all()[2].unwrap() - none[2].unwrap();
+        let before = all();
+        write(&node, "named", 1).await;
+        let after = all();
+        assert!(after[0].unwrap() >= before[0].unwrap() + 2, "{after:?}");
+        assert_eq!(
+            after[2].unwrap() - before[2].unwrap(),
+            scrape,
+            "no position"
+        );
+        commit(&node, "g", "named", 1).await;
+        let last = all();
+        assert!(last[2].unwrap() - after[2].unwrap() > scrape, "{last:?}");
+        // held here, by this line, longer than any other
+        let line = line!() + 1;
+        let held = node.compact[POSITIONS].lock();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(held);
+        let by = format!(
+            "leader0_lock_hold_max_seconds{{lock=\"compacted\",caller=\"node/src/node/props_metrics.rs:{line}\"}} "
+        );
+        let longest = || -> Option<f64> {
+            let m = node.metrics();
+            Some(
+                m.lines()
+                    .find_map(|l| l.strip_prefix(&by))?
+                    .parse()
+                    .unwrap(),
+            )
+        };
+        assert!(longest().unwrap() >= 0.03);
+        assert_eq!(longest(), None, "the scrape before took it");
+    }
 }

@@ -76,7 +76,7 @@ impl<T: Tenancy> NodeOf<T> {
         // (before it is stored: then its epoch is its writer's newest here). Limitation: taken
         // once an epoch, so a copy this node then fails to store leaves them held, the window
         // long; release on a later copy too if replicas failing a store turn out common
-        let dedup = self.local.dedup.lock().is_some();
+        let dedup = self.local.dedup.is_some();
         let gaps = match dedup {
             true => self.local.store.stranded_by(&batch.id.log),
             false => vec![],
@@ -85,9 +85,8 @@ impl<T: Tenancy> NodeOf<T> {
         // the origin decided; record the ids it kept, so this node dedups too after a failover,
         // once this node holds them: ids of a batch it refused would drop a later batch's events
         // as duplicates of events it never stored (the Replication model in crates/models/src/mesh_a.rs, `Refuse`)
-        if let (Ok(Local::Stored | Local::Duplicate), Some(d)) =
-            (&stored, self.local.dedup.lock().as_mut())
-        {
+        if let (Ok(Local::Stored | Local::Duplicate), Some(d)) = (&stored, &self.local.dedup) {
+            let d = &mut *d.lock();
             // as the origin released the ids its writer's older epochs left past their gaps
             self.local.release_stranded(d, &batch.id.log.stream, gaps);
             let ds: Vec<u64> = digests(&batch).into_iter().map(|(_, h)| h).collect();

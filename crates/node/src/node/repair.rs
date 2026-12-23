@@ -34,8 +34,9 @@ impl<A: Addon> LocalNode<A> {
         // leave the window (a claim of one, confirmed, dropped a later copy of an event the
         // node no longer held), and the winner's are recorded as a replica's are (they drop
         // nothing: `drop_acked_only`)
-        let compacted = self.compact.lock().contains_key(&id.log.stream);
-        if let Some(d) = self.dedup.lock().as_mut().filter(|_| !compacted) {
+        let compacted = self.compact.contains_key(&id.log.stream);
+        if let Some(d) = self.dedup.as_ref().filter(|_| !compacted) {
+            let mut d = d.lock();
             let ids = |b: &Batch| -> Vec<u64> { digests(b).into_iter().map(|(_, h)| h).collect() };
             if let Some(ours) = &ours {
                 d.release(&id.log.stream, &ids(ours));

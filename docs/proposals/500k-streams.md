@@ -1,6 +1,6 @@
 # Proposal: 500,000 streams on one node
 
-Status: approved, 2026-12-23 ([Decisions](#decisions)). PR 1 is built. Lines are of `95ba370`. Every number is
+Status: approved, 2026-12-23 ([Decisions](#decisions)). PRs 1 and 2 are built. Lines are of `95ba370`. Every number is
 measured, with its command [below](#how-it-was-measured), unless marked *code* (read, not run) or
 *estimate*.
 
@@ -288,7 +288,7 @@ append, a node with a position on each stream did no better (204 and 364 ms, aga
 the runs beside them). What the positions cost is their rewrite and the scrape, PRs 10 and 11. It is
 here for what it also brings, the count of what is waited for. Add a gauge of the longest hold since
 the last scrape, by caller: it is the target in the definition, what finds the next cost, and what
-`scale.yml` asserts for each PR below. *Scenario:* `metrics.feature`, the new metrics after a
+`scale.yml` asserts for each PR below (a row of `bench/scale/run.py`). *Scenario:* `metrics.feature`, the new metrics after a
 load.
 
 **3. The budget.** Under a memory limit, `hot_streams_bytes` unset becomes a sixteenth of it, never

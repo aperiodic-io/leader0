@@ -3406,11 +3406,11 @@ impl<T: Tenancy> NodeOf<T> {
         };
         if gave {
             // what the node keeps of the stream outside its log
-            if let Some(d) = self.local.dedup.lock().as_mut() {
-                d.forget(stream);
+            if let Some(d) = &self.local.dedup {
+                d.lock().forget(stream);
             }
-            if let Some(m) = self.local.compact.lock().get_mut(stream) {
-                m.clear();
+            if let Some(m) = self.local.compact.get(stream) {
+                m.lock().clear();
             }
         }
         Ok(gave)
@@ -3877,9 +3877,9 @@ impl<T: Tenancy> NodeOf<T> {
                         // from the repair, so an old batch's are kept up to a window too long
                         // (not one past a gap its writer's newer epoch left: never read)
                         let stranded = self.local.store.stranded(&b.id);
-                        if let Some(d) = self.local.dedup.lock().as_mut().filter(|_| !stranded) {
+                        if let Some(d) = self.local.dedup.as_ref().filter(|_| !stranded) {
                             let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
-                            d.record(&b.id.log.stream, &ds, dedup_now_s());
+                            d.lock().record(&b.id.log.stream, &ds, dedup_now_s());
                         }
                     }
                     // (what this node forgot is a peer's to keep, not missing here)
