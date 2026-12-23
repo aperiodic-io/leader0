@@ -45,7 +45,7 @@ fn ok() -> Ack {
     Ack {
         status: AckStatus::Ok,
         copies: 1,
-        nodes: 1,
+        nodes: vec![0],
         crc: 0,
     }
 }

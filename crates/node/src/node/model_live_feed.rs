@@ -275,7 +275,7 @@ impl ext::Ext for ToggleExt {
             Ack {
                 status: AckStatus::Ok,
                 copies: 1,
-                nodes: 1,
+                nodes: vec![0],
                 crc: 0,
             }
         })
@@ -353,7 +353,7 @@ impl ext::Ext for ToggleExt {
             Ack {
                 status: AckStatus::Ok,
                 copies: 1,
-                nodes: 1,
+                nodes: vec![0],
                 crc: 0,
             }
         })

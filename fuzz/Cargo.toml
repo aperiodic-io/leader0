@@ -54,6 +54,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "acks"
+path = "fuzz_targets/acks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "wire_round_trip"
 path = "fuzz_targets/wire_round_trip.rs"
 test = false
