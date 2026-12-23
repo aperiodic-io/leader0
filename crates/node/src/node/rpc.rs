@@ -540,6 +540,7 @@ impl<A: Addon> LocalNode<A> {
                         gone,
                         acked,
                         ckpt,
+                        handed: false,
                     };
                     return self.serve_control(own, id, ident).await;
                 }

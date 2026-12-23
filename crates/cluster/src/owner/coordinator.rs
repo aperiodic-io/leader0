@@ -602,6 +602,7 @@ impl Coordinator {
             gone,
             acked: self.acked,
             ckpt: self.ckpt,
+            handed: false,
         }
     }
 
