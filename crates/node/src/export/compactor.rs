@@ -56,14 +56,6 @@ impl Compactor {
     /// the next.
     pub async fn pass(&mut self, now: u64) -> Result<()> {
         let prefix = self.st.prefix.clone();
-        // (no next version in the log says nothing once the log is cleaned up past it: the last
-        // read is looked for, and the table read again from its checkpoint if it is gone)
-        if let Some(t) = &self.st.table {
-            let last = commit_path(&prefix, t.next - 1);
-            if self.x.get_object(&last, 1 << 30).await?.is_none() {
-                self.st.table = None;
-            }
-        }
         if let Some(table) = self.st.table.as_mut() {
             self.x.missed(&prefix, table, false).await?;
         } else {

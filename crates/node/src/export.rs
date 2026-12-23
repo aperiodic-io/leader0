@@ -2664,15 +2664,12 @@ impl<X: Ext> Exporter<X> {
                 !std::mem::take(&mut self.faults.lock().fail_commit),
                 "a test's fault: no commit"
             );
-            let at = commit_path(&st.prefix, table.next);
-            match (self.put_object(&at, bytes.clone().into(), PutMode::Create)).await {
-                Ok(()) => break (bytes, removed),
-                // (another writer took the version: what it committed is read, and this commit
-                // goes at the next)
-                Err(object_store::Error::AlreadyExists { .. }) => self.catch_up(st, true).await?,
-                // (a commit whose answer did not come may have landed: the table read again says)
-                Err(e) => return Err(e.into()),
+            if self.land(&st.prefix, table, &bytes).await? {
+                break (bytes, removed);
             }
+            // (another writer took the version: what it committed is read, and this commit goes
+            // at the next)
+            self.catch_up(st, true).await?;
         };
         st.table.as_mut().context("no table")?.apply(&bytes)?;
         self.stats.commits.fetch_add(1, Relaxed);
@@ -2705,6 +2702,44 @@ impl<X: Ext> Exporter<X> {
         Ok(())
     }
 
+    /// Commits `bytes` as the version after `table`'s, `PutMode::Create`: false if another
+    /// writer took it, which `missed` then reads. An error may be of a commit that landed: the
+    /// table read again says.
+    pub async fn land(&self, prefix: &Path, table: &Table, bytes: &[u8]) -> Result<bool> {
+        if self.cleaned_up(prefix, table).await?.is_some() {
+            return Ok(false);
+        }
+        let at = commit_path(prefix, table.next);
+        match (self.put_object(&at, bytes.to_vec().into(), PutMode::Create)).await {
+            Ok(()) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The table as it is, if the log was cleaned up past `table` (the ExportShared model's
+    /// `look`): Delta deletes the commits a checkpoint covers, and the version after `table`'s
+    /// is then free though taken. None: its last commit is there, or is the log's newest.
+    async fn cleaned_up(&self, prefix: &Path, table: &Table) -> Result<Option<Table>> {
+        let last = commit_path(prefix, table.next - 1);
+        match self
+            .call(
+                "HEAD",
+                object_store::ObjectStoreExt::head(self.store(), &last),
+            )
+            .await
+        {
+            Err(object_store::Error::NotFound { .. }) => {}
+            there => return Ok(there.map(|_| None)?),
+        }
+        let now = self.read_log_table(prefix).await?;
+        ensure!(
+            now.next >= table.next && now.layout == table.layout && now.schema == table.schema,
+            "export: the table at {prefix} was made again since it was read"
+        );
+        Ok((now.next > table.next).then_some(now))
+    }
+
     /// The versions other writers committed past `table`, applied; `need`: one is there.
     pub async fn missed(&self, prefix: &Path, table: &mut Table, need: bool) -> Result<()> {
         let was = table.next;
@@ -2712,6 +2747,11 @@ impl<X: Ext> Exporter<X> {
             (self.get_object(&commit_path(prefix, table.next), 1 << 30)).await?
         {
             table.apply(&bytes)?;
+        }
+        if table.next == was
+            && let Some(now) = self.cleaned_up(prefix, table).await?
+        {
+            *table = now;
         }
         ensure!(
             !need || table.next > was,
@@ -2964,10 +3004,7 @@ impl<X: Ext> Exporter<X> {
             if picked.iter().any(|(p, _)| !table.files.contains_key(p)) {
                 return Ok(());
             }
-            let at = commit_path(&prefix, table.next);
-            let put = (self.put_object(&at, bytes.clone().into(), PutMode::Create)).await;
-            if !matches!(put, Err(object_store::Error::AlreadyExists { .. })) {
-                put?;
+            if self.land(&prefix, table, &bytes).await? {
                 table.apply(&bytes)?;
                 self.stats.compactions.fetch_add(1, Relaxed);
                 tracing::debug!("export: {} files of {dir} merged", picked.len());
@@ -5275,6 +5312,78 @@ mod model_export {
         node.settle(&batches[1].id);
         node.export_pass_at(crate::store::now_ms()).await.unwrap();
         assert_eq!(seqs(table(dir.path()).await), [0, 1, 2]);
+    }
+
+    /// Two nodes that export to one table, each its own writer's log: `a` read it, then `b`
+    /// committed on, and the log was cleaned up to `b`'s checkpoint. With what was appended.
+    async fn cleaned_up() -> (Vec<tempfile::TempDir>, Arc<LocalNode>, Vec<Event>) {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let open = |i: usize| {
+            let mut c = config(dirs[i].path(), dirs[2].path());
+            c.export.as_mut().unwrap().compact_files = 0;
+            LocalNode::open(c)
+        };
+        let (a, b) = (open(0).await.unwrap(), open(1).await.unwrap());
+        let mut sent = vec![];
+        for seq in 0..2 {
+            sent.push(export_of(&a, 1, seq).await);
+        }
+        for seq in 0..5 {
+            sent.push(export_of(&b, 2, seq).await);
+        }
+        clean_log(dirs[2].path());
+        (dirs, a, sent)
+    }
+
+    /// Appends the event `seq` of the writer's log of `epoch`, and passes.
+    async fn export_of(node: &Arc<LocalNode>, epoch: u64, seq: u64) -> Event {
+        let log = LogId {
+            stream: "s".into(),
+            writer: format!("w{epoch}"),
+            epoch,
+        };
+        let n = format!("{{\"n\":{seq}}}").into_bytes();
+        let at = 1_796_428_800_000_000 + seq;
+        let b = Batch::encode_keyed(&log, seq, &[(at, b"", &n)]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        (epoch, seq, vec![], n)
+    }
+
+    /// Why (the ExportShared model's `look`): Delta's log cleanup deletes the commits that a
+    /// checkpoint covers. A node that slept through it finds the version after its last free,
+    /// and what it commits there no reader finds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_after_the_log_was_cleaned_up_is_in_the_table() {
+        let (dirs, a, mut sent) = cleaned_up().await;
+        for seq in 2..4 {
+            sent.push(export_of(&a, 1, seq).await);
+        }
+        sent.sort();
+        assert_eq!(table(dirs[2].path()).await, sent);
+        let x = a.exporter.as_ref().unwrap();
+        assert_eq!(x.stats.failures.load(Relaxed), 0);
+    }
+
+    /// Why: a merge is a commit too, and the files it removes are deleted after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_after_the_log_was_cleaned_up_is_in_the_table() {
+        let (dirs, a, mut sent) = cleaned_up().await;
+        let x = a.exporter.as_ref().unwrap();
+        {
+            let mut states = x.state.lock().await;
+            let st = states.get_mut("_").unwrap();
+            let picked: Vec<_> = st.table.clone().unwrap().files.into_iter().collect();
+            assert_eq!(picked.len(), 2);
+            let dir = picked[0].0.rsplit_once('/').unwrap().0.to_string();
+            let now = crate::store::now_ms();
+            x.merge(&a, st, &dir, picked, now).await.unwrap();
+            let now = crate::store::now_ms();
+            x.purge(&x.prefix, st.table.as_mut(), now).await.unwrap();
+        }
+        sent.sort();
+        assert_eq!(table(dirs[2].path()).await, sent);
+        assert_eq!(x.read_log_table(&x.prefix).await.unwrap().files.len(), 6);
     }
 
     fn step() -> impl Strategy<Value = Step> {
