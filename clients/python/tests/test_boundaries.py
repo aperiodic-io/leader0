@@ -764,6 +764,41 @@ def test_a_cursor_of_4096_logs_is_read_one_more_refused() -> None:
     run(go)
 
 
+def test_a_read_is_not_caught_up_by_the_nodes_it_kept() -> None:
+    """Why (ListChange rule asks_again, crates/models/src/lists.rs): copies raised while a consumer
+    keeps where a stream is, one "nothing more" of the nodes it kept ended a read that lacked a
+    batch the new nodes had acknowledged."""
+
+    def batch(writer: str) -> bytes:
+        b = codec.encode_batch("s", writer, 1, 0, [EventIn(5, b"", writer.encode())])
+        return len(b).to_bytes(4, "little") + b
+
+    async def go() -> None:
+        ns = await nodes(3)
+        on = 1
+
+        def answer(n: FakeNode, k: int, body: bytes) -> Reply:
+            if b"read_cursor" not in body:
+                return [ctl({"op": "nodes", "nodes": [{"addr": m.addr} for m in ns[:on]]})]
+            read = len(json.loads(body)["cursor"])
+            if n is ns[1]:
+                return [(codec.K_ERROR, b"down")]
+            if n is ns[0] and read == 0:
+                return [(codec.K_BATCHES, batch("a"))]
+            return [(codec.K_BATCHES, batch("b") if n is ns[2] and read == 1 else b"")]
+
+        for n in ns:
+            n.handler = answer
+        async with client(ns) as c:
+            r = c.consumer_at("s", None)
+            assert [e.payload for e in await r.poll()] == [b"a"]
+            on = 3
+            assert [e.payload for e in await r.poll()] == [b"b"]
+            assert await r.poll() == []
+
+    run(go)
+
+
 def test_a_consumer_reads_timed_batches() -> None:
     b = codec.encode_batch("s", "w", 1, 0, [EventIn(5, b"", b"t")])
 

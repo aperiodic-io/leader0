@@ -146,7 +146,7 @@ fn golden() -> serde_json::Value {
                 times: true,
     }).unwrap(),
             "cursor_at": serde_json::to_string(&Control::CursorAt {
-                stream: "s".into(), time_ms: u64::MAX }).unwrap(),
+                stream: "s".into(), time_ms: u64::MAX, settled: false }).unwrap(),
             "commit": serde_json::to_string(&Control::Commit {
                 group: "g".into(), stream: "s".into(), cursor: cursor.clone(),
                 generation: 0, }).unwrap(),

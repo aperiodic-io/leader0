@@ -1272,7 +1272,8 @@ static l0_status poll_once(l0_consumer *r, uint32_t max_bytes, l0_events *out, s
         seterr(c, "leader0: a cursor of %zu writer logs: more than a node reads from", r->cursor.n);
         return L0_INVALID;
     }
-    if (r->nn == 0 || now_ms() >= r->nodes_until) {
+    bool asked = r->nn == 0 || now_ms() >= r->nodes_until;
+    if (asked) {
         readers(c, r->stream, r->node, r->nodes, &r->nn, &r->total, NULL);
         r->nodes_until = now_ms() + NODES_AGE_MS;
     }
@@ -1299,9 +1300,13 @@ static l0_status poll_once(l0_consumer *r, uint32_t max_bytes, l0_events *out, s
             goto done;
         }
     }
-    r->nn = 0; /* (a node that did not answer may be one the stream has left: asked for again) */
+    /* (the next read asks where the stream is. Caught up by nodes it was told of before this read, it
+     * reads on, by one batch: the stream may be on more by now, and one of these be enough without
+     * an acknowledged batch, ListChange rule asks_again in crates/models/src/lists.rs) */
+    r->nn = 0;
     if (answered >= need) {
         l0_events_free(out);
+        *batches = !asked;
     } else {
         char why[sizeof c->err];
         memcpy(why, c->err, sizeof why);

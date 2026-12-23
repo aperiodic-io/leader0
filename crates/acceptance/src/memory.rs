@@ -269,6 +269,7 @@ pub async fn answers(w: &Mesh, i: usize) -> bool {
     let req = Control::CursorAt {
         stream: "nobody".into(),
         time_ms: 0,
+        settled: false,
     };
     let body = Bytes::from(serde_json::to_vec(&req).unwrap());
     let ask = async {

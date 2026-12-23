@@ -596,6 +596,7 @@ impl Gateway {
                     let end = Control::CursorAt {
                         stream: stream.clone(),
                         time_ms: u64::MAX,
+                        settled: false,
                     };
                     let body = Bytes::from(serde_json::to_vec(&end)?);
                     let f = self.forward(first, Kind::Control, body, id).await?;

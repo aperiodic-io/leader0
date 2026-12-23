@@ -835,6 +835,7 @@ impl MeshClient {
         let at = Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled: false,
         };
         Ok(self.control(node, &at).await?.cursor().unwrap_or_default())
     }
@@ -1206,8 +1207,9 @@ mod props {
                     let (kind, body) = match f.kind {
                         Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
                         _ => {
-                            let Control::CursorAt { stream, time_ms } =
-                                serde_json::from_slice(&f.body).unwrap()
+                            let Control::CursorAt {
+                                stream, time_ms, ..
+                            } = serde_json::from_slice(&f.body).unwrap()
                             else {
                                 panic!("not a seek")
                             };

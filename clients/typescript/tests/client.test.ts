@@ -610,6 +610,30 @@ describe("reads", () => {
     assert.ok(ns.reduce((k, n) => k + reads(n).length, 0) >= 3);
   });
 
+  // Why (ListChange rule asks_again, crates/models/src/lists.rs): copies raised while a consumer
+  // keeps where a stream is, one "nothing more" of the nodes it kept ended a read that lacked a
+  // batch the new nodes had acknowledged.
+  test("a read is not caught up by the nodes it kept", async () => {
+    const ns = await cluster(3);
+    let on = 1;
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.slice(0, on).map((m, id) => ({ id, domain: "", addr: m.addr })) });
+        const read = (r.json?.cursor as unknown[]).length;
+        if (i === 1) return { kind: K.Error, body: enc.encode("down") };
+        if (i === 0 && read === 0) return { kind: K.Batches, body: batches(encodeBatch("s", "a", 1n, 0n, [ev("a")])) };
+        if (i === 2 && read === 1) return { kind: K.Batches, body: batches(encodeBatch("s", "b", 1n, 0n, [ev("b")])) };
+        return { kind: K.Batches, body: batches() };
+      };
+    });
+    const r = client(ns).consumerAt("s");
+    const said = async () => (await r.poll(1 << 20)).map((e) => dec.decode(e.payload));
+    assert.deepEqual(await said(), ["a"]);
+    on = 3;
+    assert.deepEqual(await said(), ["b"]);
+    assert.deepEqual(await said(), []);
+  });
+
   test("a read that enough nodes do not answer fails, and does not say caught up", async () => {
     const ns = await cluster(3, () => undefined);
     const r = client(ns).consumerAt("s");

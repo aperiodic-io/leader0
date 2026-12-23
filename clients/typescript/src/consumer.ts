@@ -95,11 +95,13 @@ export class Consumer {
     if (this.#cursor.size > MAX_CURSOR_LOGS) {
       throw new InvalidArgumentError(`leader0: a cursor of ${this.#cursor.size} writer logs: more than a node reads from`);
     }
-    if (!this.#nodes || Date.now() >= this.#nodesUntil) {
-      this.#nodes = await c.readers(this.stream, this.#node);
+    let kept = Date.now() < this.#nodesUntil ? this.#nodes : undefined;
+    const asked = !kept;
+    if (!kept) {
+      kept = this.#nodes = await c.readers(this.stream, this.#node);
       this.#nodesUntil = Date.now() + NODES_AGE_MS;
     }
-    const nodes = this.#nodes.its;
+    const nodes = kept.its;
     const req = ctlReadCursor(this.stream, this.#cursor, maxBytes, false);
     const need = needOf(nodes.length);
     let answered = 0;
@@ -131,8 +133,11 @@ export class Consumer {
         return got;
       }
     }
-    this.#nodes = undefined; // (a node that did not answer may be one the stream has left: asked for again)
-    if (answered >= need) return { events: [], batches: 0 };
+    // (the next read asks where the stream is. Caught up by nodes it was told of before this read, it
+    // reads on, by one batch: the stream may be on more by now, and one of these be enough without
+    // an acknowledged batch, ListChange rule asks_again in crates/models/src/lists.rs)
+    this.#nodes = undefined;
+    if (answered >= need) return { events: [], batches: asked ? 0 : 1 };
     const why = `leader0: a read of ${this.stream} needs ${need} nodes, ${answered} answered: ${(last as Error)?.message}`;
     if (last instanceof Leader0Error) {
       last.message = why;

@@ -26,6 +26,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   cluster's nodes changes how many nodes a stream is on: it waits until the nodes have settled. A node
   that heard no peer since it started no longer says where a stream is.
 
+- A consumer that kept where a stream is from before its copies were raised is no longer told it is
+  caught up without an acknowledged batch (every SDK), and `latest` and the Rust SDK's `end` no longer
+  count a node that has not settled under a new list: they are an error until enough nodes have.
+  Upgrade the clients as well as the nodes.
+
 - `leader0-node place` refuses a list that takes out a node that does not answer together with
   another, which could lose acknowledged events: take the silent node out alone, first. `--force`
   gives the list anyway (docs/runbooks/replace-a-node.md).

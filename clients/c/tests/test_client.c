@@ -791,6 +791,21 @@ static void consumers(void) {
     REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
     CHECK(l0_consumer_commit(r) == L0_INVALID);
     l0_consumer_free(r);
+    /* copies raised while it keeps where the stream is (ListChange rule asks_again,
+     * crates/models/src/lists.rs): one "nothing more" of the nodes it kept is not the end */
+    char one[256];
+    snprintf(one, sizeof one, "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"a\",\"addr\":\"%s\"}]}", fs[0]->addr);
+    for (int i = 0; i < 3; i++) fs[i]->json = one;
+    fs[0]->state = 1;
+    REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 3);
+    for (int i = 0; i < 3; i++) fs[i]->json = nodes;
+    fs[1]->state = fs[2]->state = 9;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) != L0_OK);
+    fs[1]->state = fs[2]->state = 0;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    l0_consumer_free(r);
+    fs[0]->state = 0;
     /* the end, a time, a committed position of generation 4, a rewind to 5 */
     REQUIRE(l0_consumer_open(c, "s", "g", L0_START_END, 0, &r) == L0_OK);
     CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);

@@ -2123,7 +2123,7 @@ func (c *Consumer) Poll(ctx context.Context, maxBytes uint32) ([]Event, error) {
 }
 
 // poll is one read: the events and the number of batches that came back (none: no node had a
-// batch past the cursor).
+// batch past the cursor; one: read on).
 func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, error) {
 	// a cursor that names a log per writer start is folded before a node refuses it, and one
 	// that was kept that long (a group's, a checkpoint's) before it is read from
@@ -2139,7 +2139,8 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 		return nil, 0, nil
 	}
 	nodes := c.nodes
-	if nodes == nil || !time.Now().Before(c.nodesUntil) {
+	asked := nodes == nil || !time.Now().Before(c.nodesUntil)
+	if asked {
 		its, _, dedup, err := c.cl.nodesAndDedup(ctx, c.stream, c.node)
 		if dedup != nil && c.seen == nil {
 			c.seen = c.newWindow(dedup[0], dedup[1])
@@ -2200,12 +2201,15 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 			break
 		}
 	}
-	// (a node that did not answer may be one the stream has left: asked for again)
+	// (the next read asks where the stream is. Caught up by nodes it was told of before this read,
+	// it reads on (Poll, by one batch): the stream may be on more by now, and one of these be
+	// enough without an acknowledged batch, ListChange rule asks_again in
+	// crates/models/src/lists.rs)
 	c.nodes = nil
-	if last == nil {
-		c.nodes = nodes
-	}
 	if answered >= need {
+		if !asked {
+			return nil, 1, nil
+		}
 		return nil, 0, nil
 	}
 	return nil, 0, fmt.Errorf("leader0: a read of %s needs %d nodes, %d answered: %w", c.stream, need, answered, last)

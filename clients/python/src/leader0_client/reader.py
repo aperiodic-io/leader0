@@ -87,7 +87,8 @@ class Consumer:
         if len(self._cursor) > codec.MAX_CURSOR_LOGS:
             raise InvalidArgument(f"leader0: a cursor of {len(self._cursor)} writer logs: more than a node reads from")
         loop = asyncio.get_running_loop()
-        if not self._nodes or loop.time() >= self._nodes_until:
+        asked = not self._nodes or loop.time() >= self._nodes_until
+        if asked:
             self._nodes = (await c._readers(self.stream, self._node))[0]
             self._nodes_until = loop.time() + NODES_AGE
         req = codec.ctl_read_cursor(self.stream, self._cursor, max_bytes)
@@ -113,9 +114,12 @@ class Consumer:
             if n:
                 self._node, self._cursor = i, cur
                 return events, n
-        self._nodes = []  # (a node that did not answer may be one the stream has left: asked again)
+        # (the next read asks where the stream is. Caught up by nodes it was told of before this read,
+        # it reads on, by one batch: the stream may be on more by now, and one of these be enough
+        # without an acknowledged batch, ListChange rule asks_again in crates/models/src/lists.rs)
+        self._nodes = []
         if answered >= need:
-            return [], 0
+            return [], 0 if asked else 1
         if isinstance(last, ProtocolError):
             raise last
         raise TransportError(f"leader0: a read of {self.stream} needs {need} nodes, {answered} answered: {last}")

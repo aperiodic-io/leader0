@@ -211,8 +211,9 @@ const _: () = assert!(
     "two chunks fill a batch"
 );
 
-/// A consumer asks again where its stream is this long after it last did: a list of nodes
-/// that changed meanwhile moved the stream, and its old nodes pass requests on by then.
+/// A consumer asks again where its stream is this long after it last did, or once it is caught
+/// up (ListChange rule `asks_again`, crates/models/src/lists.rs): a list of nodes that changed
+/// meanwhile moved the stream, and its old nodes pass requests on by then.
 const NODES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Where a producer sends: one of the stream's nodes as the cluster has it (index, id), so an
@@ -535,10 +536,12 @@ impl Client {
         let at = |time_ms| Control::CursorAt {
             stream: stream.into(),
             time_ms,
+            settled: false,
         };
         let c = match start {
             Start::Beginning => return Ok(Cursor::new()),
-            Start::End => return self.end_(stream).await,
+            // (a start before an acknowledged event delivers it)
+            Start::End => return self.end_(stream, false).await,
             Start::Time(t) => at(t),
             Start::Committed { or } => match self.position_(group, stream).await?.0 {
                 Some(w) => return Ok(cursor_from_wire(w, stream)),
@@ -682,11 +685,19 @@ impl Client {
     /// the ends of any nodes - copies + 1 nodes, merged per writer log, include one of its copies
     /// (2 of 3 nodes, 3 of 4). A node that lost its disk can make the end short until repair:
     /// a reader starting there then reads a few acked events again (crates/models/src/mesh_b.rs, EndCoversAcked).
+    /// While a list of nodes changes the stream's, an error until enough of them have settled.
     pub async fn end(&self, stream: &str) -> Result<Cursor> {
-        self.end_(stream).await.map_err(Error)
+        self.end_(stream, true).await.map_err(Error)
     }
 
-    async fn end_(&self, stream: &str) -> anyhow::Result<Cursor> {
+    /// `end`, from nodes that have settled or not: it may lack an acknowledged batch. For what
+    /// that does not harm: a door's check of the writer logs a commit names.
+    #[cfg(feature = "wire")]
+    pub async fn end_unsettled(&self, stream: &str) -> Result<Cursor> {
+        self.end_(stream, false).await.map_err(Error)
+    }
+
+    async fn end_(&self, stream: &str, settled: bool) -> anyhow::Result<Cursor> {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
         // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
@@ -697,6 +708,7 @@ impl Client {
         let q = Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled,
         };
         let (mut end, mut answered, mut last) = (Cursor::new(), 0, None);
         for node in its {
@@ -2248,6 +2260,7 @@ impl<R: Rebuild> Consumer<R> {
         let end = Control::CursorAt {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
+            settled: false,
         };
         let mut whole = None;
         for &n in nodes {
@@ -2296,6 +2309,7 @@ impl<R: Rebuild> Consumer<R> {
         let at = Control::CursorAt {
             stream: self.stream.clone(),
             time_ms: from,
+            settled: false,
         };
         let back = match self.client.mc.control(node, &at).await {
             Ok(ControlResp::Cursor {
@@ -2494,7 +2508,9 @@ impl<R: Rebuild> Consumer<R> {
         // (until when they are good for: no later than that)
         let now = crate::clock::now();
         let good = |n: &(Vec<usize>, std::time::Instant)| n.1.checked_duration_since(now).is_some();
-        let nodes = match self.nodes.take().filter(good) {
+        let kept = self.nodes.take().filter(good);
+        let asked = kept.is_none();
+        let nodes = match kept {
             Some(nodes) => nodes,
             None => {
                 let its = mc.nodes_and_dedup(&self.stream, self.node).await;
@@ -2574,10 +2590,11 @@ impl<R: Rebuild> Consumer<R> {
                 Err(e) => last = Some(e),
             }
         }
-        // (a node that did not answer may be one the stream has left: asked for again)
-        self.nodes = last.is_none().then_some(nodes);
+        // (`nodes` is let go: the next read asks where the stream is. Caught up by nodes it was told
+        // of before this read, it reads on (`poll_`): the stream may be on more by now, and one
+        // of these be enough without an acknowledged batch, ListChange rule `asks_again`)
         if answered >= need {
-            return Ok(None);
+            return Ok((!asked).then(Vec::new));
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("no nodes"))).with_context(|| {
             format!(

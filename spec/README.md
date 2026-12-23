@@ -5245,11 +5245,13 @@ all, so a rule that refuses holds nothing up for good.
 | `MC_lists_lowered_unsettled` | as `lowered`, rule `fewer_silent` off | expects it to fail: the same, b on the new list and not settled |
 | `MC_lists_raised_unlooked` | as `raised`, rule `look_names` off | expects it to fail: d, taken out while it was down, starts and names {a, b}, and b lacks the batch a and c acknowledged |
 | `MC_lists_out_named` | as `out_then_raised`, rule `out_names` off | expects it to fail: d, up and settled on the list that took it out, is told of no later one and names {a, b}. (In the code d asks a node of its list, whose own answer the model has too) |
+| `MC_lists_raised_kept` | as `raised`, rule `asks_again` off | expects it to fail: a reader told {a, b} before the list goes by them after it, needs one answer, and b lacks the batch a and c acknowledged |
 | `MC_lists_both_out`, `MC_lists_holders_out` | as `both`, `holders`, rule `one_out` off | expects it to fail: b is down as the list takes a and b out, then a stops before it handed the batch off; c and d settle without both |
 | `MC_lists_ungated` | as `lowered_raised`, rule `gate` off | expects it to fail: a third list while two nodes have not settled under the second |
 
 In the code: `fewer_names`, `look_names` and `out_names` are `Node::named` (`Control::Nodes`),
-`fewer_silent` is `Ext::unsettled`, both by `Node::fewer`; `gate` is `cli::unsettled` and `one_out`
+`fewer_silent` is `Ext::unsettled`, both by `Node::fewer`; `asks_again` is every SDK's `poll`, which
+keeps the nodes it was told of only from one read with events to the next; `gate` is `cli::unsettled` and `one_out`
 is `cli::silent_out`, both at `leader0-node place`, which `--force` turns off. The lowered and raised
 cases were reproduced on real nodes before the rules
 (`props_move` in `crates/cluster/tests/cluster.rs`, one test a rule: a consumer caught up with none
@@ -5260,8 +5262,13 @@ has `place`'s two decisions, and `features/moves.feature` the operator's view of
 An owner's count leaves out the nodes only an earlier list names (`ControlResp::nodes_now`,
 `owner::coordinator::model_coordinator`, whose nodes name two such).
 
-Not verified: a reader that goes by nodes it was told before (the model's asks and reads in one
-step); `latest` and `end`, which count answers of their own; two nodes that both stop after a list took both out ("Not verified", below); sequences
+`Client::end` and `latest` count answers as a reader does, and a node that would say nothing more of
+none gives them none (`LocalNode::has_all`; `end` asks so, `Control::CursorAt`'s `settled`; a node of
+the release before does not know the question, and answers). Reproduced on real nodes as the others.
+
+Not verified: asks and reads are one step in the model, so not a list that changes the stream's nodes
+and settles between a read's ask and its answers; `latest` of a node the stream left, which passes it on
+to one of the stream's and may give one node's values twice (a read and `end` count no such answer); two nodes that both stop after a list took both out ("Not verified", below); sequences
 of lists other than the configs'; copies acknowledged on one node, or by a producer that asked for
 other than two; partitions (`MC_move_end_cut`, above).
 
