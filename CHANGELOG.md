@@ -6,11 +6,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- With the new `place_through_log` set on every node of a cluster that keeps the control plane,
-  `leader0-node place` gives the list of nodes through the control plane's log: of two lists given one
-  version one is refused everywhere, a node that was down has the list from the log when it is back, and
-  `place` may be run with `replace_after_ms` set. It then takes a majority of the voters up. Off (the
-  default), `place` hands the list to each node, as before.
+- With the new `replace_voters_after_ms` set, the control plane's leader replaces a voter that has not answered
+  for that long, or that the operator's list leaves out, with a learner. Before, an operator ran
+  `leader0-node voters --replace`, and another voter down meanwhile stopped the control plane.
+  Unset (the default), nothing changes.
 
 - The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
   `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
@@ -27,6 +26,18 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   node that still keeps a list with an id past 31 writes its record of the list in format 6, which
   the release before refuses at its start. A stream has at most 64 copies, one a failure domain; a
   list of more domains than that whose rules ask for more copies is refused.
+
+- An event of several chunks (`Producer::set_chunked`, Rust SDK) with a dedup id is one event to the
+  nodes' dedup: stored whole or a duplicate, and one that spans batches (one over 1 MiB always does)
+  is read whole once acknowledged. No wire or file format changes, and readers of the release before
+  read these events (after a duplicate their position may stay at its start until its writer's next
+  event). An event that spans batches takes one round trip more: its end is sent once everything
+  before it is acknowledged. Events without an id are sent as before. A reader of parts
+  (`set_deltas`) gets a duplicate's parts, then an `ABORT`. After an append refused inside an event
+  the producer drops the rest of it: send it again, as its error says. SDKs of this release and of
+  the one before do not know each other's ids of such events: one sent by both within the dedup
+  window is stored twice.
+
 - A Rust reader with a dedup window that starts past events no longer waits for repair behind a node
   that misses a batch in the middle: it reads its window back from the next node that has it all.
 
@@ -59,6 +70,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   before it dead-letters it; before, 8 times over about 13 seconds. An event that does not decode
   is dead-lettered alone, not with its batch, and a lease on a stream that was deleted once is
   taken over after one lease time, not two.
+
+- A batch sent again after its answer was lost is answered `Duplicate` (stored, as durably as `Ok`
+  says), where a node said `Ok`: every SDK has always taken both as stored. The gateway's frames door
+  counts only `Ok` as appended in what a tenant used, so a batch its SDK sends again is counted once. One that
+  was first stored by an attempt whose outcome was unknown may not be counted at all
+  (docs/ARCHITECTURE.md has the exceptions).
 
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
@@ -101,6 +118,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
   Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
   still what it says as it connects with the peers' token.)
+- A restarted `leader0-node-single` reads back the ids of every batch its log retains from within
+  `dedup_window_ms` (up to the caps, `dedup_max_entries` and `dedup_max_total_entries`), wherever
+  in the log a delete's or a retention pass's copies of older batches lie.
+
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its
@@ -152,9 +173,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   keeps a stream from its last checkpoint on, and the door serves what is kept (410 for what is
   not); before, a stream that retention had trimmed was 404.
 
-- The Python SDK holds a LangGraph checkpointer (`leader0_client.langgraph.Leader0Saver`,
-  docs/LANGGRAPH.md): a thread's checkpoints in a stream of the gateway, resumed by any process, and,
-  if it is `exclusive`, one run of a thread at a time.
+- The Python and TypeScript SDKs hold a LangGraph checkpointer (`Leader0Saver` of
+  `leader0_client.langgraph` and of `@aperiodic-io/leader0-client/langgraph`, docs/LANGGRAPH.md): a
+  thread's checkpoints in a stream of the gateway, resumed by any process, and, if it is `exclusive`,
+  one run of a thread at a time.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
@@ -204,6 +226,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   over whatever the clocks say, as any takeover does, and a second refusal is the answer. Two
   owners that claim at about the same moment can fence each other once each: an application that
   claims again on every fence takes turns, so it re-claims on `Reclaim` only.
+
+- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
+  retention pass's, and one as streams move between nodes), and the older one, written last, put
+  back what the other had saved: after a restart the node had forgotten what a stream's owner had
+  told it, or what retention dropped.
 
 ## [0.9.0] - 2026-12-15
 

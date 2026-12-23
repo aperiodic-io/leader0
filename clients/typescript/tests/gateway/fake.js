@@ -40,8 +40,9 @@ export async function fake({ pageSize = 3 } = {}) {
   };
   s.drop = () => tails.forEach((_, res) => res.destroy());
   /** The Durable Streams door, as far as a JSON stream's producer and reader go: PUT, POST under
-   *  a producer's identity, GET by offset, DELETE. An offset is a message's index. */
+   *  a producer's identity or where it says the stream ends, GET by offset or number, DELETE. An offset is a message's index. */
   const durable = (req, res, say, name, q, body) => {
+    const offset = (n) => String(n).padStart(20, '0');
     const answer = (status, text = '', headers = {}) => res.writeHead(status, headers).end(text);
     const d = s.durable.get(name);
     if (req.method === 'PUT') {
@@ -53,14 +54,20 @@ export async function fake({ pageSize = 3 } = {}) {
     if (fault === 'mute' || (s.mute && req.method === 'GET')) return;
     if (!d) return say(404, { code: 'not_found', error: 'no such stream' });
     if (req.method === 'GET') {
-      const at = Math.max(Number(q.get('offset')), 0);
+      const [number, last] = [q.get('message'), q.get('last')];
+      if (Number(number) > d.messages.length) return say(400, { code: 'bad_request', error: "past the stream's tail" });
+      const at = last === null ? Math.max(Number(number ?? q.get('offset')), 0) : Math.max(d.messages.length - Number(last), 0);
       const got = d.messages.slice(at, at + pageSize);
       const up = at + got.length === d.messages.length ? { 'stream-up-to-date': 'true' } : {};
-      return answer(200, `[${got}]`, { 'stream-next-offset': String(at + got.length).padStart(20, '0'), ...up });
+      return answer(200, `[${got}]`, { 'stream-next-offset': offset(at + got.length), 'stream-message': String(at), ...up });
     }
     if (req.method === 'DELETE') s.durable.delete(name);
     else {
-      const [id, seq] = [req.headers['producer-id'], Number(req.headers['producer-seq'])];
+      if (![undefined, offset(d.messages.length)].includes(req.headers['stream-expected-offset'])) {
+        return say(409, { code: 'conflict', error: 'the stream does not end there' });
+      }
+      // (one with no identity is stored each time it is sent)
+      const [id, seq] = [req.headers['producer-id'] ?? Symbol(), Number(req.headers['producer-seq'] ?? 0)];
       if (seq && !d.producers.has(id)) return say(400, { code: 'bad_request', error: "a producer's new epoch starts at Producer-Seq 0" });
       if (!d.producers.has(id)) d.producers.set(id, []);
       const had = d.producers.get(id);
@@ -71,7 +78,8 @@ export async function fake({ pageSize = 3 } = {}) {
     }
     if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
     if (fault === 'reset-stored') return req.socket.destroy();
-    answer(req.method === 'POST' ? 200 : 204);
+    if (req.method === 'POST') return answer(200, '', { 'stream-next-offset': offset(d.messages.length) });
+    answer(204);
   };
   const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://door');
@@ -85,7 +93,7 @@ export async function fake({ pageSize = 3 } = {}) {
       const prefix = u.searchParams.get('prefix') ?? 'acme/';
       const after = u.searchParams.get('after') ?? '';
       const limit = Number(u.searchParams.get('limit') ?? 100);
-      const names = [...s.streams.keys()].filter((n) => n.startsWith(prefix) && n > after).sort();
+      const names = [...s.streams.keys(), ...s.durable.keys()].filter((n) => n.startsWith(prefix) && n > after).sort();
       return say(200, { streams: names.slice(0, limit), more: names.length > limit });
     }
     if (u.pathname.startsWith('/v1/stream/')) {

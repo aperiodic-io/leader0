@@ -324,7 +324,7 @@ fn decides(version: u64, member: bool, leader: Option<u64>, me: u32) -> bool {
 
 /// The order of two lists of nodes: the higher version is newer; of two lists an operator
 /// gave one version, every node takes the same one.
-fn rank(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
+pub(crate) fn rank(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
     let mut nodes: Vec<&Member> = nodes.iter().collect();
     nodes.sort_by_key(|n| n.id);
     let bytes = serde_json::to_vec(&(nodes, rules)).unwrap_or_default();
@@ -732,7 +732,7 @@ pub struct NodeOf<T: Tenancy> {
     leaving: parking_lot::Mutex<BTreeSet<String>>,
     look: std::sync::atomic::AtomicBool,
     /// The placement says every stream the list took from the node is handed off.
-    handed_off: std::sync::atomic::AtomicBool,
+    pub(crate) handed_off: std::sync::atomic::AtomicBool,
     /// A repair pass has followed every peer's log under this list with no error: what the
     /// list gave the node is fetched (as far as its peers held it then).
     followed: std::sync::atomic::AtomicBool,
@@ -1426,6 +1426,11 @@ impl<T: Tenancy> NodeOf<T> {
             }
         });
         let node = Arc::downgrade(self);
+        let grace = self
+            .local
+            .cfg
+            .replace_voters_after_ms
+            .map(Duration::from_millis);
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;
@@ -1461,6 +1466,12 @@ impl<T: Tenancy> NodeOf<T> {
                         let nodes = m.nodes.iter().map(|m| m.id as u64).collect();
                         // (version 0 is this node's own config: an operator's list may be newer)
                         let _ = c.reconcile(&nodes, m.version > 0).await;
+                        let Some(grace) = grace else { return };
+                        let list = (m.nodes.iter())
+                            .map(|m| (m.id as u64, m.domain.clone()))
+                            .collect();
+                        let swap = c.replace_voter(&list, m.version > 0, grace).await;
+                        let _ = swap.inspect_err(|e| tracing::warn!("no voter is replaced: {e:#}"));
                     }));
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
@@ -2472,8 +2483,7 @@ impl<T: Tenancy> NodeOf<T> {
             self.followed.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
-        // (before the list: an answer reads the list first, and must not say that the node settled
-        // under one it has just taken, or the next is given over it; `unsettled` in cli.rs)
+        // (before the list, which an answer reads first: Replace rule `clears_first`)
         self.handed_off.store(false, Ordering::Release);
         *self.members.write() = Arc::new(new);
         // a batch counted below target for a node that is no longer one of its stream's:
@@ -2918,8 +2928,9 @@ impl<T: Tenancy> NodeOf<T> {
     async fn record_handed_off(&self, under: &Arc<Members>, silent: &[u32]) -> Result<()> {
         let _g = self.adopting.lock().await;
         let m = self.members();
-        // (the very list: two may have one version, `adopt_list`)
-        if Arc::ptr_eq(&m, under) {
+        // (the very list: two may have one version, `adopt_list`; and what the node holds looked at
+        // since it took the list, the Replace model's Settled: else the next pass settles)
+        if Arc::ptr_eq(&m, under) && !self.look.load(Ordering::Acquire) {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             let mut forgot = self.forgot.lock().clone();
             forgot.add(silent, &self.since.lock());
@@ -3405,8 +3416,8 @@ impl<T: Tenancy> NodeOf<T> {
     /// `copies` of them in distinct failure domains (`leader0_append_seconds` times it).
     async fn append_to(self: &Arc<Self>, copies: u8, bytes: Bytes, targets: Vec<Arc<Peer>>) -> Ack {
         let t = crate::clock::now();
-        let (ack, dup) = self.append_timed(copies, bytes, targets).await;
-        self.local.appended(&ack, dup, t);
+        let ack = self.append_timed(copies, bytes, targets).await;
+        self.local.appended(&ack, t);
         ack
     }
 }

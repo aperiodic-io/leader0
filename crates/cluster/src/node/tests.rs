@@ -1836,27 +1836,6 @@ mod props {
                 Ok(())
             })?;
         }
-
-        /// Every segment with a batch at or past `since` is scanned, and nothing before the last
-        /// that is wholly older.
-        #[test]
-        fn the_dedup_window_starts_after_the_last_wholly_older_segment(
-            gaps in proptest::collection::vec(0u64..3, 0..8),
-            since in 0u64..12,
-        ) {
-            let (mut t, mut segs) = (0, vec![]);
-            for (i, g) in gaps.iter().enumerate() {
-                t += g;
-                let base = 10 + 5 * i as u64;
-                segs.push(leader0_storage::Sealed { base, end: base + 5, bytes: 1, max_time: t });
-            }
-            let at = window_start(&segs, 10, since);
-            for s in &segs {
-                prop_assert!(s.max_time < since || s.base >= at, "{s:?} skipped at {at}");
-            }
-            let last_older = segs.iter().filter(|s| s.max_time < since).map(|s| s.end).max();
-            prop_assert_eq!(at, last_older.unwrap_or(10));
-        }
     }
 }
 
@@ -2337,6 +2316,8 @@ mod model_settle_order {
         peer.gone.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         // (the peer is still gone: asked, it would fail the pull)
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
@@ -2713,6 +2694,8 @@ mod model_settle_order {
             (*gone, *handed) = (1, true);
         }
         n.take_copies(&other, vec![newer]).await.unwrap();
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&other, &[]).await.unwrap();
         let copy = n.local.owned_control(Control::Owned {
             stream: STREAM.into(),
@@ -6353,7 +6336,22 @@ mod model_replace {
         let e = Node::open(cfg.clone()).await.err().expect("refused");
         assert!(format!("{e:#}").contains("at least 6000"), "{e:#}");
         cfg.replace_after_ms = Some(least);
-        Node::open(cfg).await.unwrap();
+        Node::open(cfg.clone()).await.unwrap();
+        // (a voter's grace is a setting of its own, held to the same)
+        cfg.replace_after_ms = None;
+        cfg.replace_voters_after_ms = Some(least - 1);
+        let e = Node::open(cfg.clone()).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("replace_voters_after_ms 5999: at least 6000"),
+            "{e}"
+        );
+        cfg.replace_voters_after_ms = Some(least);
+        Node::open(cfg.clone()).await.unwrap();
+        cfg.control = false;
+        let e = Node::open(cfg).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(e.contains("replace_voters_after_ms needs control"), "{e}");
     }
 
     /// Why: with no control plane there is no log to give a list through, and a node that
@@ -6880,7 +6878,7 @@ mod model_acked {
                 epoch: 1,
             };
             let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-            let (ack, _) = nodes[0].append_timed(1, b, vec![]).await;
+            let ack = nodes[0].append_timed(1, b, vec![]).await;
             assert_eq!(ack.status, AckStatus::Ok);
         }
         let (fetched, errors) = nodes[1].repair_pass().await;
@@ -7362,7 +7360,7 @@ mod model_acked {
         assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 0));
         assert!(!held(1));
         // repair under the floor fetches nothing, and says why
-        let (ack, _) = nodes[0].append_timed(1, b(1), vec![]).await;
+        let ack = nodes[0].append_timed(1, b(1), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         // (lists asked before the passes: the node's looks at its start)
         let lists = |m: &str| -> u64 {
@@ -7378,7 +7376,7 @@ mod model_acked {
         // over it by less than the page it fetches: it waits, the page counted whole (a 4 MiB
         // page uncounted wrote past a 1 MiB floor, review of the gate)
         let big = Batch::encode(&log, 2, &[(2, &vec![7u8; 600 << 10][..])]).unwrap();
-        let (ack, _) = nodes[0].append_timed(1, big, vec![]).await;
+        let ack = nodes[0].append_timed(1, big, vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         nodes[1]
             .local
@@ -7465,7 +7463,7 @@ mod model_acked {
         };
         // node 0 holds it and counts it for node 1, its append's attempts over; node 1 took the
         // replicate and recorded it, and its answer went nowhere
-        let (ack, _) = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
+        let ack = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
         assert_eq!(ack.status, AckStatus::Ok);
         nodes[0].track(&batch, vec![1]);
         nodes[0].sent(&id, true);
@@ -7566,7 +7564,7 @@ mod model_acked {
             epoch: 1,
         };
         let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-        assert!(node.append_timed(1, b.clone(), vec![]).await.0.is_success());
+        assert!(node.append_timed(1, b.clone(), vec![]).await.is_success());
         let syncs = node.local.counters().fsyncs;
         let ask = Control::Lacks {
             log,
@@ -7635,14 +7633,14 @@ mod model_acked {
             Batch::encode(&log, 0, &[(0, b"x")]).unwrap()
         };
         once.store(true, Ordering::Release);
-        let (ack, _) = node.append_timed(2, batch("s0"), vec![peer.clone()]).await;
+        let ack = node.append_timed(2, batch("s0"), vec![peer.clone()]).await;
         assert!(!ack.is_success(), "no success for a write that failed here");
         assert_eq!(*sent.lock(), ["s0"], "the peer was sent it");
         assert!(!once.load(Ordering::Acquire), "the fault fired");
         assert!(node.local.is_fatal(), "the node is fenced");
-        let (ack, _) = node.append_timed(2, batch("s1"), vec![peer]).await;
+        let ack = node.append_timed(2, batch("s1"), vec![peer]).await;
         assert!(!ack.is_success(), "it takes nothing more");
-        let (ack, _) = node.append_timed(1, batch("s2"), vec![]).await;
+        let ack = node.append_timed(1, batch("s2"), vec![]).await;
         assert!(!ack.is_success(), "not even a write to itself alone");
     }
 
@@ -7841,11 +7839,26 @@ mod model_acked {
         assert_eq!(*sent.lock(), want, "each refused and skipped, in order");
     }
 
-    /// Why: `place` and the controller give no list while two nodes have not settled. A node
-    /// that went by a new list before it took back that it settled said, for a moment, that it
-    /// had settled under one it had only just taken, and the next list was given over it.
+    /// Why (the Replace model's Settled): a node settles under a list once it holds nothing that list
+    /// takes from it, so not before it looked at what it holds. The look is its next pass's.
+    #[tokio::test]
+    async fn a_node_settles_only_once_it_looked_at_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let nodes = n.members().nodes.clone();
+        assert!(n.adopt(1, nodes).await.unwrap());
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(!n.handed_off.load(Ordering::Acquire), "settled unlooked");
+        // (what a pass does first)
+        n.look.store(false, Ordering::Release);
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
+    /// that takes a new list says it has not settled, from the moment it names that list.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_node_never_says_that_it_settled_under_a_list_it_just_took() {
+    async fn a_node_that_takes_a_list_says_with_it_that_it_has_not_settled() {
         let dir = tempfile::tempdir().unwrap();
         let n = linked_pair(dir.path()).await.swap_remove(0);
         n.handed_off.store(true, Ordering::Release);
@@ -7924,7 +7937,7 @@ mod model_acked {
             epoch: 1,
         };
         let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-        let (ack, _) = nodes[0].append_timed(1, bytes, vec![]).await;
+        let ack = nodes[0].append_timed(1, bytes, vec![]).await;
         assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 0));
         assert_eq!(ack.nodes, [0u32; 0]);
         let id = BatchId { log, first_seq: 0 };
@@ -7948,7 +7961,7 @@ mod model_acked {
                 epoch: 1,
             };
             let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-            let (ack, _) = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
+            let ack = nodes[0].append_timed(1, bytes.clone(), vec![]).await;
             assert_eq!(ack.status, AckStatus::Ok);
             nodes[0].track(&Batch::parse(bytes).unwrap(), peers);
             let id = BatchId { log, first_seq: 0 };
@@ -8012,7 +8025,7 @@ mod model_acked {
         // one it never held, then one it holds
         for (log, bytes, held) in [counted("never", false), counted("held", true)] {
             if held {
-                let (ack, _) = node.append_timed(1, bytes.clone(), vec![]).await;
+                let ack = node.append_timed(1, bytes.clone(), vec![]).await;
                 assert_eq!(ack.status, AckStatus::Ok);
             }
             node.track(&Batch::parse(bytes).unwrap(), vec![1]);
@@ -8042,7 +8055,7 @@ mod model_acked {
         for seq in 0..3 {
             let bytes = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
             let targets = nodes[0].targets("s");
-            let (ack, _) = nodes[0].append_timed(1, bytes, targets).await;
+            let ack = nodes[0].append_timed(1, bytes, targets).await;
             assert_eq!(ack.status, AckStatus::Ok);
         }
         // the acks are recorded as the replies land, after the appends answered and in any
@@ -8081,7 +8094,7 @@ mod model_acked {
                 let bytes = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
                 let targets = node.targets("s");
                 assert_eq!(
-                    node.append_timed(1, bytes, targets).await.0.status,
+                    node.append_timed(1, bytes, targets).await.status,
                     AckStatus::Ok
                 );
             }

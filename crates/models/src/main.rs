@@ -10,6 +10,7 @@
 mod append_many;
 mod archive;
 mod archive_pack;
+mod chunked_dedup;
 mod client;
 mod consumers;
 mod control;
@@ -46,6 +47,7 @@ mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
 mod peer_link;
+mod rebalance;
 mod repairskip;
 mod replicate_many;
 mod restore;
@@ -55,6 +57,7 @@ mod storage;
 mod store;
 mod sync;
 mod tiered;
+mod voter_swap;
 mod voters;
 mod wal;
 
@@ -95,10 +98,12 @@ fn all_cases() -> Vec<Case> {
     out.extend(identity::cases());
     out.extend(kafka::cases());
     out.extend(seed::cases());
+    out.extend(chunked_dedup::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
     out.extend(control::cases());
     out.extend(voters::cases());
+    out.extend(voter_swap::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
     out.extend(deletes::cases());
@@ -133,6 +138,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
     out.extend(peer_link::cases());
+    out.extend(rebalance::cases());
     out.extend(repairskip::cases());
     out.extend(replicate_many::cases());
     out.extend(restore::cases());
@@ -182,10 +188,12 @@ mod tests {
                 ("archive_pack", archive_pack::cases().len(), 21),
                 ("dedup_gap", dedup_gap::cases().len(), 9),
                 ("dedup_read", dedup_read::cases().len(), 14),
+                ("chunked_dedup", chunked_dedup::cases().len(), 6),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),
+                ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
@@ -209,7 +217,7 @@ mod tests {
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("mesh_a", mesh_a::cases().len(), 59),
-                ("mesh_b", mesh_b::cases().len(), 49),
+                ("mesh_b", mesh_b::cases().len(), 51),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("latest", latest::cases().len(), 4),
@@ -225,13 +233,14 @@ mod tests {
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_link", peer_link::cases().len(), 5),
+                ("rebalance", rebalance::cases().len(), 15),
                 ("repairskip", repairskip::cases().len(), 39),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("storage", storage::cases().len(), 23),
-                ("store", store::cases().len(), 38),
+                ("store", store::cases().len(), 39),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
                 ("wal", wal::cases().len(), 9),

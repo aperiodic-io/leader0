@@ -22,6 +22,15 @@ learner, and step 3 takes it out). A rejoining node is never taken out by a list
 
 ## 2. Replace the voter with a learner
 
+With `replace_voters_after_ms` set the leader does this step itself once the voter has not answered for
+that long, or the list leaves it out: read `voters` again, and go on only if the dead node is
+still a voter. It has no learner to promote if every node votes, or none of the others is up: of
+four or six voters it then demotes the dead one alone, and of three or five it changes nothing.
+To turn it on, set it (in ms, at least three times `repair_interval_ms` + `rpc_timeout_ms`) in every
+node's config and restart them one at a time, each once the one before is back; to turn it off, take
+it out the same way, and look at `voters` after: one more of them than before is a replacement half made,
+ended with `--demote` of the dead one.
+
 With three voters, one dead leaves the control plane one failure from stopping: replace it
 before anything else.
 
@@ -68,7 +77,7 @@ later has it in its config from the start.
 the others, and the leader removes it from the control plane's learners. A new node in the
 list joins the control plane as a learner by itself; promote it if it is to vote. With
 `replace_after_ms` set the cluster gives this list itself, and the voter must still be
-replaced (step 2).
+replaced (step 2) unless `replace_voters_after_ms` is set too.
 
 ## 4. A node whose directory was emptied comes back as it was
 

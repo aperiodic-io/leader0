@@ -252,14 +252,22 @@ impl<A: Addon> LocalNode<A> {
             !cfg.place_through_log || cfg.control,
             "place_through_log needs control: the control plane's log holds the list"
         );
+        anyhow::ensure!(
+            cfg.replace_voters_after_ms.is_none() || cfg.control,
+            "replace_voters_after_ms needs control: the control plane's leader replaces a voter"
+        );
         // (a peer is gone after `MISSES` probes in a row, each up to a repair interval and an
         // RPC timeout apart: a shorter grace would not be the grace)
         let least = MISSES as u64 * (cfg.repair_interval_ms + cfg.rpc_timeout_ms);
-        if let Some(after) = cfg.replace_after_ms {
+        for (field, after) in [
+            ("replace_after_ms", cfg.replace_after_ms),
+            ("replace_voters_after_ms", cfg.replace_voters_after_ms),
+        ] {
             anyhow::ensure!(
-                after >= least,
-                "replace_after_ms {after}: at least {least} ({MISSES} times repair_interval_ms \
-                 and rpc_timeout_ms), or a node is replaced for missing fewer probes"
+                after.is_none_or(|after| after >= least),
+                "{field} {}: at least {least} ({MISSES} times repair_interval_ms \
+                 and rpc_timeout_ms), or a node is replaced for missing fewer probes",
+                after.unwrap_or_default()
             );
         }
         // the node's age limit drops a segment whole, held by the store or not; its byte cap
@@ -434,7 +442,6 @@ impl<A: Addon> LocalNode<A> {
         // the dedup window's batches rebuild its index: the segments logged within it
         let mut rebuild_unread = 0;
         if let (Some(d), Some(since)) = (dedup.as_mut(), since) {
-            // append times never go back: a segment's newest is no older than any before it
             let at = window_start(&wal.retirable(None, None).0, wal.reader.first_lsn(), since);
             rec.phase(
                 "dedup window",
