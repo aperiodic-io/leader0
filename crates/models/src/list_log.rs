@@ -46,7 +46,7 @@
 //! of one list and at most one answer lost. The nodes start on a list of version 1 given before
 //! the log had any, as an upgraded cluster's.
 
-use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness, check_safety};
+use crate::checker::{Case, CheckResult, FairModel, Model, check_liveness};
 
 const N: usize = 3;
 const ALL: u8 = (1 << N) - 1;
@@ -398,12 +398,7 @@ const CASES: [Row; 9] = [
 ];
 
 fn run<const K: usize>() -> CheckResult {
-    let m = CASES[K].2;
-    match m.applied {
-        // (a space of one checker each: the safety one stops at its first counterexample)
-        true if CASES[K].1.is_some() => check_safety(&m),
-        _ => check_liveness(&m),
-    }
+    check_liveness(&CASES[K].2)
 }
 
 const RUNS: [fn() -> CheckResult; CASES.len()] = [
@@ -444,5 +439,69 @@ mod tests {
                 165_366, 77_853, 415_866, 424_321, 414, 442, 431, 364, 40_140
             ]
         );
+    }
+
+    /// Why (mutants): less fairness, or an answer lost twice, changes no config's outcome or count.
+    /// Each action that must happen is fair on its own, or `Converge` is asked of less than the
+    /// nodes and givers do; and an answer is lost once at most while its node is up, as the bounds
+    /// say.
+    #[test]
+    fn each_node_and_giver_is_fair_on_its_own_and_loses_one_answer() {
+        let s = State {
+            log: vec![(2, 1)],
+            goes: [(2, 1), FIRST, FIRST],
+            giver: [
+                Giver::Asks {
+                    from: 1,
+                    lost: true,
+                },
+                Giver::New,
+            ],
+            ..RULES.init().remove(0)
+        };
+        let mut fair = 0;
+        let mut each = |s: &State| {
+            RULES.steps(s, |ns, bits| {
+                let of = |changed: &dyn Fn(usize) -> bool, n| (0..n).find(|&i| changed(i));
+                let want = if let Some(n) = of(&|n| ns.applied[n] != s.applied[n], N) {
+                    1 << n
+                } else if let Some(n) = of(&|n| ns.goes[n] != s.goes[n], N) {
+                    1 << (N + n)
+                } else if let Some(g) = of(&|g| ns.giver[g] != s.giver[g], 2) {
+                    1 << (2 * N + g)
+                } else {
+                    0
+                };
+                assert_eq!(bits, want, "{s:?} to {ns:?}");
+                fair |= bits;
+            });
+        };
+        each(&s);
+        // (a pull of node 0's too)
+        each(&State {
+            goes: [FIRST, (2, 1), FIRST],
+            ..s.clone()
+        });
+        assert_eq!(fair, (1 << RULES.num_fair_actions()) - 1);
+
+        let held = |lost| State {
+            giver: [
+                Giver::Held {
+                    from: 1,
+                    at: 0,
+                    lost,
+                },
+                Giver::New,
+            ],
+            ..s.clone()
+        };
+        let loses = |s: State| {
+            let mut n = 0;
+            RULES.steps(&s, |ns, _| {
+                n += matches!(ns.giver[0], Giver::Asks { .. }) as u32
+            });
+            n
+        };
+        assert_eq!((loses(held(false)), loses(held(true))), (1, 0));
     }
 }

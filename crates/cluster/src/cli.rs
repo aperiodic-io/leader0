@@ -330,6 +330,31 @@ async fn hand(c: &MeshClient, i: usize, place: &Control) -> Result<(), NotTaken>
     }
 }
 
+/// Asks node `i` until it goes by the list, or by another as new.
+async fn learn(c: &MeshClient, i: usize, place: &Control) -> Result<(), NotTaken> {
+    loop {
+        match has_list(c, i, place).await {
+            Err(not) if !not.other => tokio::time::sleep(Duration::from_millis(200)).await,
+            has => return has,
+        }
+    }
+}
+
+/// What `place` ends with, of what each node did (`took`): Err if none goes by the list, or if one
+/// goes by another as new, as the operator whose list lost must be told.
+fn given(took: &[Result<(), NotTaken>]) -> Result<()> {
+    let other = (took.iter())
+        .filter(|t| matches!(t, Err(not) if not.other))
+        .count();
+    anyhow::ensure!(took.iter().any(Result::is_ok), "no node took the list");
+    anyhow::ensure!(
+        other == 0,
+        "{other} nodes go by another list as new as this one: the cluster ends on one \
+         of the two. Look at what the nodes go by, and give the list again if it is not this"
+    );
+    Ok(())
+}
+
 /// How long `place` waits, once the log has the list, for the nodes it handed none to go by it.
 const LEARN: Duration = Duration::from_secs(15);
 
@@ -347,19 +372,11 @@ async fn give_logged(
     let mut slow = std::sync::Arc::into_inner(client_from(cluster)?).context("a new client")?;
     slow.rpc_timeout = crate::node::GIVE + 2 * crate::consensus::PATIENCE;
     let slow = &slow;
-    let learns = |i| async move {
-        loop {
-            match has_list(c, i, place).await {
-                Err(not) if !not.other => tokio::time::sleep(Duration::from_millis(200)).await,
-                has => return has,
-            }
-        }
-    };
     let first = (0..said.len()).map(|i| async move {
         match said[i].is_some() {
             true => tokio::select! {
                 took = hand(slow, i, place) => took,
-                has = learns(i) => has,
+                has = learn(c, i, place) => has,
             },
             // (one that did not answer is asked once more, and handed nothing)
             false => has_list(c, i, place).await,
@@ -373,7 +390,7 @@ async fn give_logged(
             .enumerate()
             .map(|(i, (took, said))| async move {
                 let waits = matches!(took, Err(not) if !not.other) && said.is_some();
-                if waits && let Ok(has) = tokio::time::timeout(LEARN, learns(i)).await {
+                if waits && let Ok(has) = tokio::time::timeout(LEARN, learn(c, i, place)).await {
                     *took = has;
                 }
             });
@@ -946,28 +963,18 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                     took
                 }
             };
-            let (mut told, mut other) = (0, 0);
-            for (i, took) in took.into_iter().enumerate() {
-                match took {
-                    Ok(()) => told += 1,
-                    Err(not) => {
-                        other += not.other as usize;
-                        println!("node {i} did not take the list: {}", not.why);
-                    }
+            for (i, took) in took.iter().enumerate() {
+                if let Err(not) = took {
+                    println!("node {i} did not take the list: {}", not.why);
                 }
             }
+            let told = took.iter().filter(|t| t.is_ok()).count();
             println!(
                 "list {} is with {told} of {} nodes; the others take it from them",
                 version + 1,
                 c.node_count()
             );
-            anyhow::ensure!(told > 0, "no node took the list");
-            anyhow::ensure!(
-                other == 0,
-                "{other} nodes go by another list as new as this one: the cluster ends on one \
-                 of the two. Look at what the nodes go by, and give the list again if it is not this"
-            );
-            Ok(())
+            given(&took)
         }
         Cmd::Repair { cluster, node } => {
             let c = client_from(&cluster)?;
@@ -1659,7 +1666,9 @@ mod model_place {
         // node 3 hears its peers' lists only once the list was given for a while
         let learns = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            let t = crate::clock::now();
             while f.nodes[3].placement().0 != 1 {
+                assert!(crate::clock::now() - t < LEARN, "the list was never given");
                 f.nodes[3].repair_pass().await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -1692,5 +1701,42 @@ mod model_place {
             crate::clock::now() - t < LEARN,
             "waited for a node that is down"
         );
+    }
+
+    /// Why (mutants): of two lists given one version the cluster ends on one, and an operator told
+    /// that theirs was given when it lost would go on as if the nodes it adds were in.
+    #[test]
+    fn the_operator_whose_list_lost_at_any_node_is_told_so() {
+        let not = |other| {
+            let why = String::new();
+            Err(NotTaken { other, why })
+        };
+        let ends = |took: &[_]| given(took).map_err(|e| format!("{e:#}"));
+        assert_eq!(ends(&[Ok(()), not(false), Ok(())]), Ok(()));
+        let e = ends(&[not(true), Ok(()), not(true)]).unwrap_err();
+        assert!(e.starts_with("2 nodes go by another list"), "{e}");
+        assert_eq!(ends(&[not(false)]).unwrap_err(), "no node took the list");
+    }
+
+    /// Why (mutants): a node that goes by another list as new never goes by this one: asked for it
+    /// on and on, the command would end with the node said to be late, and not that the list lost.
+    /// And a node waits out an election before it says that a list cannot be given: a command
+    /// that gave up sooner would say that the node did not answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_lost_and_a_log_with_no_majority_are_each_said_to_be() {
+        let f = four().await;
+        let c = client_from(&f.file).unwrap();
+        assert!(hand(&c, 0, &place(&f, 1, 3)).await.is_ok());
+        let other = place(&f, 1, 2);
+        let said = tokio::time::timeout(LEARN, learn(&c, 0, &other)).await;
+        let not = said.expect("asked on and on").expect_err("it lost");
+        assert!(not.other, "{}", not.why);
+
+        f.nodes[1].shutdown().await;
+        f.nodes[2].shutdown().await;
+        let up = [Some((1, true)), None, None, None];
+        let took = give_logged(&f.file, &c, &place(&f, 2, 3), &up).await;
+        let not = took.unwrap().swap_remove(0).expect_err("no majority");
+        assert!(!not.other && not.why.contains("ask again"), "{}", not.why);
     }
 }
