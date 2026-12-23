@@ -13,7 +13,7 @@ or otherwise have the right to submit it under the project's licence.
 git commit -s -m "storage: what changed"
 ```
 
-which adds `Signed-off-by: Your Name <you@example.com>`. CI's `dco` job fails a pull request with a
+which adds `Signed-off-by: Your Name <you@example.com>`. CI's `pr` job fails a pull request with a
 commit that has none (`git commit --amend -s`, or `git rebase --signoff main`, then push).
 
 ## How a change is made

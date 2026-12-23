@@ -58,6 +58,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
 
+- A Durable Streams fork (`Stream-Forked-From`) at its source's end holds every message the source
+  was acknowledged, whichever gateway stored it. Before, a gateway that held the source from
+  earlier forked it without what was stored through another since. A fork asked just after an
+  append is taken; before, it could be refused with "Stream-Fork-Offset is past the stream's end"
+  (400), as the node had not heard yet that the append was acknowledged. A node still behind is
+  503: ask again.
+
 - The MCP and A2A doors hold a request's room (`inflight_bytes`) until the message, update or
   task it carries is stored, not until it is parsed, and its write takes no more beside it.
   An A2A send that waits, and a stream, no longer hold their message and task as parsed values
