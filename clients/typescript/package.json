@@ -28,6 +28,10 @@
       "types": "./gateway/index.d.ts",
       "import": "./gateway/index.js"
     },
+    "./claude-agent-sdk": {
+      "types": "./gateway/claude-agent-sdk.d.ts",
+      "import": "./gateway/claude-agent-sdk.js"
+    },
     "./resumable-stream": {
       "types": "./gateway/resumable-stream.d.ts",
       "import": "./gateway/resumable-stream.js"

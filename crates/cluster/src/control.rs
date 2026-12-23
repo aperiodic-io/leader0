@@ -14,7 +14,7 @@
 //! - The snapshot's bytes are the edition's fields, then the cluster's, as one JSON object: a
 //!   Core state is an Enterprise state of no tenant, byte for byte (`NoTenants`'s `Serialize`).
 
-use crate::proto::{Member, Rules};
+use crate::proto::{MAX_NODES, Member, Rules};
 use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
@@ -62,8 +62,15 @@ pub struct List {
 /// as they come.
 /// Limitation: send a snapshot in parts when a cluster has more tenants than this holds.
 pub const MAX_STATE_BYTES: usize = 12 << 20;
-/// A list of nodes at its longest (`Command::Replace`): 32 nodes of some 500 bytes.
-pub const LIST_BYTES: usize = 16 << 10;
+/// A list of 32 nodes at its longest, some 500 bytes a node (`list_bound`).
+const LIST_BYTES: usize = 16 << 10;
+
+/// A list of `nodes` nodes at its longest (`Command::Replace`): `LIST_BYTES` for each 32, up to
+/// a cluster's most. By the list's own size, so a node of a release before, which knew 32 nodes
+/// and `LIST_BYTES` alone, applies every list it can be a node of as this one does.
+fn list_bound(nodes: usize) -> usize {
+    LIST_BYTES * nodes.clamp(1, MAX_NODES).div_ceil(32)
+}
 pub const FULL: &str = "the state is full: delete a tenant";
 
 /// What an edition adds to the control plane's state: every command but the cluster's own
@@ -362,10 +369,13 @@ impl<T: Tenancy> StateOf<T> {
             return Err("a list of no nodes");
         }
         let len = serde_json::to_vec(&(nodes, rules)).map_or(usize::MAX, |b| b.len());
-        if len > LIST_BYTES {
+        let bound = list_bound(nodes.len());
+        if len > bound {
             return Err("a list too long");
         }
-        if self.list.is_none() && self.bytes() + LIST_BYTES > MAX_STATE_BYTES {
+        if bound > self.list_bytes()
+            && self.ext.bytes() + self.suspended_bytes() + bound > MAX_STATE_BYTES
+        {
             return Err(FULL);
         }
         self.list = Some(List {
@@ -454,7 +464,7 @@ impl<T: Tenancy> StateOf<T> {
     }
 
     fn list_bytes(&self) -> usize {
-        LIST_BYTES * self.list.is_some() as usize
+        (self.list.as_ref()).map_or(0, |l| list_bound(l.nodes.len()))
     }
 
     fn suspended_bytes(&self) -> usize {
@@ -907,6 +917,111 @@ mod props_core {
             },
         }
     }
+    /// Why: every node applies the log alone, so two that disagree on a command hold two states.
+    /// A list of up to 32 nodes is taken and refused exactly as by a release before
+    /// (`before`), whose nodes can be of such a cluster; only one of more, which they are never
+    /// a node of, has more room, enough for the most nodes at the longest a node is planned for.
+    #[test]
+    fn a_list_has_room_by_its_nodes_and_one_of_32_what_a_release_before_gave_it() {
+        let list = |n: u32, addr: usize| {
+            let Command::Replace {
+                from,
+                mut nodes,
+                rules,
+            } = replace(1, n)
+            else {
+                unreachable!()
+            };
+            nodes.iter_mut().for_each(|m| m.addr = "a".repeat(addr));
+            Command::Replace { from, nodes, rules }
+        };
+        let took = |c: &Command| Core::default().apply(c);
+        for n in [1, 3, 31, 32] {
+            for addr in [10, 460, 470, 480, 490, 5_400, 16_500] {
+                let c = list(n, addr);
+                let Command::Replace { nodes, rules, .. } = &c else {
+                    unreachable!()
+                };
+                let before = serde_json::to_vec(&(nodes, rules)).unwrap().len() <= 16_384;
+                assert_eq!(took(&c).is_ok(), before, "{n} nodes of {addr}");
+            }
+        }
+        for n in [33, 64, 65, MAX_NODES as u32] {
+            assert_eq!(took(&list(n, 460)), Ok(()), "{n} nodes");
+        }
+        assert_eq!(took(&list(128, 520)), Err("a list too long"));
+        let bounds = [0, 1, 32, 33, 64, 65, 96, 97, 128, 1000].map(list_bound);
+        assert_eq!(
+            bounds.map(|b| b / LIST_BYTES),
+            [1, 1, 1, 2, 2, 3, 3, 4, 4, 4]
+        );
+    }
+
+    /// Why: a snapshot is sent in one frame, so what a list may take of the state is counted as
+    /// it is given, not found out as the snapshot fails to send. A list that needs more room
+    /// than the one before it is refused when tenants have taken that; one that needs no more is
+    /// always taken, or a full cluster could not replace a dead node. To the byte: the tenants
+    /// and a list of 65 to 96 nodes are together the most a state is.
+    #[test]
+    fn a_list_grows_only_into_the_room_the_tenants_leave() {
+        use super::test_edition::Tenanted;
+        let mut s = StateOf::<Tenanted>::default();
+        let tenant = |i: usize| Command::CreateTenant { id: i.to_string() };
+        let room = MAX_STATE_BYTES - 3 * LIST_BYTES;
+        for i in 0..room / 320 {
+            s.apply(&tenant(i)).unwrap();
+        }
+        assert_eq!(s.bytes(), room);
+        let mut version = 0;
+        let mut give = |s: &mut StateOf<Tenanted>, n: u32| {
+            let r = s.apply(&replace(version, n));
+            version += r.is_ok() as u64;
+            r
+        };
+        assert_eq!(give(&mut s, 32), Ok(()));
+        assert_eq!(s.bytes(), room + LIST_BYTES);
+        assert_eq!(give(&mut s, 97), Err(FULL), "a frame more than there is");
+        assert_eq!(give(&mut s, 96), Ok(()));
+        assert_eq!(s.bytes(), MAX_STATE_BYTES);
+        assert_eq!(
+            s.apply(&tenant(room)),
+            Err(FULL),
+            "the list's room is taken"
+        );
+        // (a key of a tenant there is, which this edition does not count as it issues it)
+        let key = Command::IssueKey {
+            tenant: "0".into(),
+            key: "k".into(),
+            digest: [0; 32],
+            read: true,
+            write: true,
+            expires_ms: None,
+        };
+        s.apply(&key).unwrap();
+        assert!(s.bytes() > MAX_STATE_BYTES);
+        assert_eq!(give(&mut s, 65), Ok(()), "a node replaced in a full state");
+        assert_eq!(give(&mut s, 3), Ok(()));
+        assert_eq!(s.bytes(), room + 80 + LIST_BYTES);
+        assert_eq!(give(&mut s, 96), Err(FULL));
+    }
+
+    /// Why: a list is held to its room to the byte, on every node alike.
+    #[test]
+    fn a_list_fills_its_room_and_no_more() {
+        for (n, most) in [(1, LIST_BYTES), (32, LIST_BYTES), (33, 2 * LIST_BYTES)] {
+            let of = |more: usize| {
+                let mut c = replace(0, n);
+                let Command::Replace { nodes, rules, .. } = &mut c else {
+                    unreachable!()
+                };
+                let len = serde_json::to_vec(&(&*nodes, &*rules)).unwrap().len();
+                nodes[0].addr += &"a".repeat(most - len + more);
+                Core::default().apply(&c)
+            };
+            assert_eq!((of(0), of(1)), (Ok(()), Err("a list too long")), "{n}");
+        }
+    }
+
     /// Why: a Core node (`NodeOf<NoTenants>`, in any build) has no entitlement and no tenant.
     /// Told to read an entitlement file it refuses to start, rather than run without what the
     /// operator thinks it enforces; asked a tenant's request it says that needs the Enterprise
