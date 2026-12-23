@@ -1732,7 +1732,7 @@ func (p *Producer) Flush(ctx context.Context) error {
 	for _, id := range ids {
 		p.flying[id] = true
 	}
-	// once: the stream's nodes, and as many copies as they say, two at most (not the one of a
+	// once a node says: the stream's nodes, and as many copies as they say, two at most (not the one of a
 	// cluster of one, for a client given one node of many; nor more than a stream on one node
 	// takes). Without a dedup window, independent writer logs spread across all holders so one
 	// node does not take every origin append; with dedup, all writers stay on its[0].
@@ -1749,7 +1749,7 @@ func (p *Producer) Flush(ctx context.Context) error {
 			}
 			p.home = home
 		}
-		p.asked = true
+		p.asked = n > 0 // (none said: asked again by the next flush, the copies as they are)
 	}
 	p.put(ctx, ids, b, p.log.Epoch)
 	p.nextSeq += uint64(len(p.events))

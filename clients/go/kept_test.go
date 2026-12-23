@@ -292,3 +292,44 @@ func TestNodesOfOtherNamesSayTheCopiesAndTheWindow(t *testing.T) {
 		t.Fatalf("a batch of a stream on three nodes sent with %d copies", got)
 	}
 }
+
+// Why: a producer whose first ask of where its stream is was refused (a node that just restarted
+// says nothing till it heard a peer) kept the copies of its one address for good: each later batch
+// was acknowledged on one node alone.
+func TestAProducerAsksAgainTillANodeSaysWhereItsStreamIs(t *testing.T) {
+	var mu sync.Mutex
+	var copies []byte
+	asks := 0
+	addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if kind == kindAppend {
+			copies = append(copies, body[0])
+			return kindAck, []byte{0, 2, 0, 0, 0, 0, 0, 0, 0, 0}, true // (ok)
+		}
+		if asks++; asks == 1 {
+			return kindError, []byte("it has heard no peer"), true
+		}
+		return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""},{"id":1,"domain":"","addr":"tcp://in:1"}]}`), true
+	})
+	cl, err := Connect([]string{addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	p := cl.Producer("s", "w")
+	for range 3 {
+		p.Send(1, nil, []byte("x"))
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(copies, []byte{1, 2, 2}) || asks != 2 {
+		t.Fatalf("copies %v, asked %d times", copies, asks)
+	}
+}

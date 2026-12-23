@@ -718,6 +718,7 @@ l0_status l0_producer_at(l0_client *c, const char *stream, const char *writer, u
     p->c = c;
     p->epoch = epoch;
     p->next = next_seq;
+    p->copies = copies_of(c, 0);
     p->codec = (l0_features() & L0_FEATURE_ZSTD) ? L0_CODEC_ZSTD : L0_CODEC_NONE;
     *out = p;
     return L0_OK;
@@ -777,12 +778,11 @@ static void home(l0_producer *p) {
     l0_client *c = p->c;
     if (p->asked) return;
     p->home = l0_preferred(c, p->stream);
-    p->copies = (uint8_t)(c->n < 2 ? c->n : 2);
     size_t *its = calloc(c->n, sizeof *its), k, total;
     bool dedup;
     if (!its) return;
     bool named = readers(c, p->stream, p->home, its, &k, &total, &dedup);
-    p->copies = (uint8_t)(total < 2 ? total : 2); /* (by whatever names; of no answer, the client's nodes) */
+    if (total) p->copies = (uint8_t)(total < 2 ? total : 2); /* (by whatever names; what a node said stands) */
     if (!named) {
         free(its);
         return; /* (asked again by the next flush) */
@@ -1022,8 +1022,8 @@ l0_status l0_producer_flush(l0_producer *p) {
 
 /* The stream's nodes as the first node that answers from `start` has them (`nodesOf`), as
  * indexes of this client's: into its[] (c->n of them at most), *k how many; *total how many the
- * stream has; *dedup whether they keep a dedup window. If none names one this client has (false),
- * every node of the client's, from start (of a stream on as many as they said, else on all). */
+ * stream has (0: no node said); *dedup whether they keep a dedup window. If none names one this
+ * client has (false), every node of the client's, from start. */
 static bool readers(l0_client *c, const char *stream, size_t start, size_t *its, size_t *k, size_t *total,
                     bool *dedup) {
     buf req = {0};
@@ -1054,7 +1054,6 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
     if (*k == 0) {
         for (size_t i = 0; i < c->n; i++) its[i] = (start + i) % c->n;
         *k = c->n;
-        if (!*total) *total = c->n;
         return false;
     }
     /* (the one asked first, first) */
@@ -1080,7 +1079,7 @@ static const char *not_given(char s[128], size_t known, size_t total) {
 }
 
 /* The nodes to ask for what every acknowledged batch is in, and how many must answer (the return):
- * of the stream's `total` nodes, all but one. its[] first; the client's others too, if the stream
+ * of the stream's `total` nodes, all but one (0: no node said, and it is on *k). its[] first; the client's others too, if the stream
  * has more nodes than those (one this client was not given, or knows by another name): one that does
  * not hold the stream passes a read on, and gives no "nothing more" and no newest values. */
 static size_t quorum(const l0_client *c, size_t *its, size_t *k, size_t total) {
@@ -1089,7 +1088,7 @@ static size_t quorum(const l0_client *c, size_t *its, size_t *k, size_t total) {
         while (j < known && its[j] != i) j++;
         if (j == known && *k < c->n) its[(*k)++] = i;
     }
-    return need_of(total);
+    return need_of(total ? total : *k);
 }
 
 /* ---- positions ---- */

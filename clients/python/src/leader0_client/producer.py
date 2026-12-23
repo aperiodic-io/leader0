@@ -154,7 +154,8 @@ class Producer:
             return
         c = self._c
         its, total, dedup, ok = await c._readers(self.stream, c.preferred(self.stream))
-        self._copies = min(total, 2)  # (by whatever names)
+        if total:  # (by whatever names; what a node said stands while none says)
+            self._copies = min(total, 2)
         if not ok:
             return  # (asked again by the next flush)
         key = self.stream.encode() + b"\0" + self.writer.encode()

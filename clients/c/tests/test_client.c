@@ -877,6 +877,9 @@ static void consumers(void) {
     REQUIRE(l0_producer_new(alone, "s", "w", &pr) == L0_OK);
     CHECK(l0_producer_send(pr, 1, NULL, 0, (const uint8_t *)"x", 1) == L0_OK && l0_producer_flush(pr) == L0_OK);
     CHECK(l0_producer_sync(pr) == L0_OK && one_of->appends == 1 && one_of->bodies[0].p[0] == 2);
+    one_of->json = "{\"op\":\"none\"}"; /* (and what a node said stands while none says) */
+    CHECK(l0_producer_send(pr, 1, NULL, 0, (const uint8_t *)"x", 1) == L0_OK && l0_producer_flush(pr) == L0_OK);
+    CHECK(l0_producer_sync(pr) == L0_OK && one_of->appends == 2 && one_of->bodies[1].p[0] == 2);
     l0_producer_free(pr);
     l0_close(alone);
     /* its other nodes are asked only while too few of the stream's answered: each may be slow */

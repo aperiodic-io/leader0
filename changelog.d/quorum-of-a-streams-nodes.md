@@ -10,4 +10,5 @@
   as two). A node that does not hold a stream no longer answers `latest` for one that does.
 
 - A Go, Python, TypeScript or C producer given one address of a cluster, by another name than its nodes
-  give, asks for two copies of a stream on two nodes or more, as any other; it asked for one.
+  give, asks for two copies of a stream on two nodes or more, as any other; it asked for one. A Go or
+  Rust producer that no node told where its stream is (they just restarted) asks again.

@@ -252,11 +252,11 @@ fn tries(its: &[(usize, u32)], start: usize, n: usize) -> Arc<[usize]> {
 
 /// An append sent to `home` was taken by another node: `home` is down, or no longer one of
 /// the stream's nodes (the ack names the nodes that hold the batch, and the node that took
-/// it is always one). The producer asks again where the stream is.
+/// it is always one). The producer asks again where the stream is. So it does once a node takes
+/// a batch and none had said where the stream is (`u32::MAX`): it may ask too few copies.
 fn moved(home: (usize, u32), answered: usize, holders: &[u32]) -> bool {
-    // (a node of no known id, `u32::MAX`, is in no ack's list: only who answered tells)
-    let left = home.1 != u32::MAX && !holders.contains(&home.1);
-    answered != home.0 || left
+    // (a node of no known id is in no ack's list)
+    answered != home.0 || !holders.contains(&home.1)
 }
 
 /// Nodes' answers of a compacted stream's newest values, merged: each key's newest by the
@@ -3618,18 +3618,22 @@ mod props {
 
     /// Why: an acked batch is on two of its stream's nodes (`Client::end` reads n - 2 + 1 of
     /// them). A producer of a client given one node of many asked for one copy, as for a
-    /// cluster of one: it asks for as many as the stream's nodes say, two at most.
+    /// cluster of one: it asks for as many as the stream's nodes say, two at most. A node that
+    /// says nothing yet (it just restarted) is asked again once it took a batch, not taken at
+    /// one copy for good.
     #[tokio::test]
     async fn a_producer_given_one_node_asks_two_copies_of_a_stream_on_two() {
-        use crate::proto::{Frame, Member};
+        use crate::proto::{Ack, AckStatus, Frame, Member};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         let asked = Arc::new(parking_lot::Mutex::new(vec![]));
         let a = asked.clone();
+        let says = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = says.clone();
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
-                let a = a.clone();
+                let (a, s) = (a.clone(), s.clone());
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
@@ -3639,11 +3643,19 @@ mod props {
                                 f.req_id,
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
-                            // (the copies asked are read; the append is never answered)
                             Kind::Append => {
-                                a.lock()
-                                    .push(crate::proto::decode_append(f.body).unwrap().0);
-                                continue;
+                                let (copies, batch) = crate::proto::decode_append(f.body).unwrap();
+                                a.lock().push(copies);
+                                let ack = Ack {
+                                    status: AckStatus::Ok,
+                                    copies,
+                                    nodes: vec![0],
+                                    crc: crate::proto::ack_crc(crate::proto::batch_ident(&batch)),
+                                };
+                                Frame::new(Kind::Ack, f.req_id, ack.encode())
+                            }
+                            _ if !s.load(std::sync::atomic::Ordering::SeqCst) => {
+                                Frame::new(Kind::Error, f.req_id, "no peer yet".into())
                             }
                             _ => {
                                 let member = |id, addr: &str| Member {
@@ -3669,18 +3681,14 @@ mod props {
                 });
             }
         });
-        let mut client = Client::connect(&[addr.as_str()], "tok").unwrap();
-        client
-            .set_append_deadline(std::time::Duration::from_millis(300))
-            .unwrap();
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
         let mut p = client.producer("s", "w");
         p.send(0, b"id", b"x");
-        assert!(p.sync().await.is_err());
-        let asked = asked.lock().clone();
-        assert!(
-            !asked.is_empty() && asked.iter().all(|&c| c == 2),
-            "{asked:?}"
-        );
+        p.sync().await.unwrap();
+        says.store(true, std::sync::atomic::Ordering::SeqCst);
+        p.send(0, b"id2", b"y");
+        p.sync().await.unwrap();
+        assert_eq!(*asked.lock(), [1, 2]);
     }
 
     /// A test's `Transform`: each event stored behind a `T`, and an event "bad" refused.
@@ -4315,8 +4323,8 @@ mod props {
         /// nodes by a hash of (stream, writer), the Go SDK's, so one node does not take every
         /// append (market-data benchmark #4: one node took them all). Either way the append
         /// costs no hop, it must notice when its home no longer takes its appends (the node
-        /// is down, or the stream moved off it), and nodes that do not say where a stream is
-        /// must be written to as before.
+        /// is down, or the stream moved off it), and while no node says where a stream is, one is
+        /// written to all the same, and its ack has the producer ask again.
         #[test]
         fn a_producer_s_home_is_its_writer_s_node_of_the_stream_until_another_takes_its_appends(
             its in prop::collection::vec((0usize..8, 0u32..64), 0..4), hashed in 0usize..8,
@@ -4334,7 +4342,7 @@ mod props {
                 None => prop_assert_eq!(to, (hashed, u32::MAX)),
             }
             let elsewhere = answered != to.0;
-            let not_a_holder = to.1 != u32::MAX && !holders.contains(&to.1);
+            let not_a_holder = !holders.contains(&to.1);
             let holders: Vec<u32> = holders.into_iter().collect();
             prop_assert_eq!(moved(to, answered, &holders), elsewhere || not_a_holder);
         }

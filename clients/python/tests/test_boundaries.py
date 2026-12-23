@@ -324,7 +324,7 @@ def test_a_streams_nodes_as_a_node_answers_them() -> None:
                 ({"op": "nodes", "nodes": [{"addr": addr[0]}, {"addr": addr[1]}]}, ([1, 0], 2, False, True)),
                 # no node it knows (of as many as they said), another answer: every node from the one asked
                 ({"op": "nodes", "nodes": [{"addr": "tcp://x:1"}]}, ([1, 2, 0], 1, False, False)),
-                ({"op": "other", "nodes": [{"addr": addr[0]}]}, ([1, 2, 0], 3, False, False)),
+                ({"op": "other", "nodes": [{"addr": addr[0]}]}, ([1, 2, 0], 0, False, False)),
                 # more than the client has: as many as it has
                 ({"op": "nodes", "nodes": [{"addr": a} for a in addr + addr]}, ([1, 0, 2], 6, False, True)),
             ]
@@ -897,18 +897,25 @@ def test_a_producer_asks_the_copies_of_a_stream_whose_nodes_have_other_names() -
     caught up by the two others never got."""
 
     async def go() -> None:
+        asks = 0
+
         def answer(n: FakeNode, k: int, body: bytes) -> Reply:
+            nonlocal asks
             if k == codec.K_CONTROL:
+                asks += 1
+                if asks > 1:
+                    return [(codec.K_ERROR, b"it has heard no peer")]
                 return [ctl({"op": "nodes", "nodes": [{"addr": f"tcp://in:{i}"} for i in range(3)]})]
             return acks_ok(n, k, body)
 
         ns = await nodes(1, answer)
         async with client(ns) as c:
             p = c.producer("s", "w")
-            p.send(1, b"", b"x")
-            await p.flush()
-            await p.sync()
-        assert [b[0] for b in ns[0].of(codec.K_APPEND)] == [2]
+            for _ in range(2):  # (and what a node said stands while none says)
+                p.send(1, b"", b"x")
+                await p.flush()
+                await p.sync()
+        assert [b[0] for b in ns[0].of(codec.K_APPEND)] == [2, 2]
 
     run(go)
 

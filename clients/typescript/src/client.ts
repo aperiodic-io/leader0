@@ -140,7 +140,7 @@ export const needOf = (n: number): number => n - Math.min(n, 2) + 1;
 /** The stream's nodes as a node has them (`nodesOf`): indexes of this client's. */
 export interface Readers {
   its: number[];
-  /** how many the stream has */
+  /** how many the stream has (0: no node said) */
   total: number;
   /** whether they keep a dedup window */
   dedup: boolean;
@@ -459,12 +459,13 @@ export class Client {
 
   /**
    * The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
-   * stream's nodes, all but one. Those this client knows first; its others too, if the stream has
+   * stream's nodes, all but one (as many as the client's, if no node said). Those this client knows first; its others too, if the stream has
    * more nodes than those (one this client was not given, or knows by another name): one that does
    * not hold the stream passes a read on, and gives no "nothing more" and no newest values. Then an
    * error says so too (`short`).
    */
-  quorum({ its, total, answered }: Readers): Quorum {
+  quorum({ its, total: said, answered }: Readers): Quorum {
+    const total = said || its.length;
     const others = its.length < total ? this.#addrs.map((_, i) => i).filter((i) => !its.includes(i)) : [];
     const short = its.length < total ? ` (the stream has ${total} nodes, and this client was given the addresses of ${its.length})` : "";
     return { its: [...its, ...others], known: answered ? its.length : 0, need: needOf(total), short };
@@ -472,18 +473,17 @@ export class Client {
 
   /**
    * The stream's nodes as the first node that answers from `start` has them (`nodesOf`), the one
-   * asked first, first. If none names one this client has, every node of the client's from start (of
-   * a stream on as many as they said, else on all of them).
+   * asked first, first. If none names one this client has, every node of the client's from start.
    */
   async readers(stream: string, start: number): Promise<Readers> {
     const n = this.#addrs.length;
     const its: number[] = [];
-    let total = n;
+    let total = 0;
     let dedup = false;
     try {
       const { node: asked, doc } = await this.control(start, ctlStream("nodes", stream));
       if (doc.op === "nodes" && Array.isArray(doc.nodes)) {
-        total = doc.nodes.length || n;
+        total = doc.nodes.length;
         dedup = Array.isArray(doc.dedup);
         for (const m of doc.nodes) {
           const a = isObject(m) ? m.addr : undefined;

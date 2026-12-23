@@ -1324,6 +1324,8 @@ Limits.
   `Client::end` is an error. Upgrade nodes before clients. The Go client's consumer reads
   from the stream's nodes as the Rust one does (a node it was not given is not read from, and
   counts in how many must answer); its producer asks where the stream is too.
+  Until a node says, a producer asks for as many copies as its client has addresses, two at
+  most: give it two addresses or more, or a batch sent then may be on one node alone.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer
   holders per stream than `copies`, as it had fewer copies per ack.
 
