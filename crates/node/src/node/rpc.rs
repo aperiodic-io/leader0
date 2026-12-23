@@ -244,7 +244,7 @@ impl<A: Addon> LocalNode<A> {
             edition_serves(f.kind, None, cluster)?;
             if f.kind == Kind::Import {
                 self.allow(ident, Need::All)?;
-                let room = out.room(MAX_FRAME_BYTES / 2).await;
+                let room = out.room(import::BYTES).await;
                 return Ok((self.import(f).await?, room));
             }
             // an ack: a line, whatever was sent
@@ -863,7 +863,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Tenant { .. }
             | Control::Tenants
             | Control::Admit { .. }
-            | Control::Placement
+            | Control::Placement { .. }
             | Control::Place { .. }
             | Control::Voters { .. }
             | Control::Suspend { .. }

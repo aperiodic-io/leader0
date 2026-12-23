@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 const PAGE: usize = if cfg!(test) { 2 } else { 1000 };
 /// Writer logs an answer names at most: a stream may have a million, retired ones counted.
 const LOGS: usize = if cfg!(test) { 2 } else { 20_000 };
+/// The bytes of batches, or of positions, an answer holds at most, but for a first that is larger.
+/// (A test's: two of its batches, each with its length.)
+pub(super) const BYTES: usize = if cfg!(test) { 124 } else { MAX_FRAME_BYTES / 2 };
 
 impl<A: Addon> LocalNode<A> {
     /// Serves a copy's request, which only the cluster's token may make.
@@ -140,10 +143,9 @@ impl<A: Addon> LocalNode<A> {
     /// first hole. What this node's log lacks there the object store may hold, so the next ask,
     /// from the hole, looks there first. An error where it holds more and cannot give it.
     async fn fetch_for_copy(&self, log: &LogId, from: u64) -> Result<(Vec<u64>, Bytes)> {
-        let max = MAX_FRAME_BYTES / 2;
         let next = || self.store.ids(log, from, 1).map_err(anyhow::Error::msg);
         let was = next()?;
-        let here = (self.log_batches_shared(log, from, max, leader0_storage::Lsn::MAX))
+        let here = (self.log_batches_shared(log, from, BYTES, leader0_storage::Lsn::MAX))
             .map_err(anyhow::Error::msg)?;
         let mut of = vec![];
         for (b, lsn) in here {
@@ -172,7 +174,7 @@ impl<A: Addon> LocalNode<A> {
         }
         let (mut times, mut out, mut end) = (vec![], BytesMut::new(), first(&of));
         for (at, b) in of {
-            let full = !times.is_empty() && out.len() + b.bytes.len() > max;
+            let full = !times.is_empty() && out.len() + b.bytes.len() > BYTES;
             if full || b.id.first_seq > end {
                 break;
             }
@@ -210,7 +212,7 @@ impl<A: Addon> LocalNode<A> {
         });
         for (group, stream, payload) in named {
             if stream.starts_with(prefix) {
-                more = of.len() == PAGE || bytes > MAX_FRAME_BYTES / 4;
+                more = of.len() == PAGE || bytes > BYTES;
                 if more {
                     break;
                 }
@@ -421,6 +423,19 @@ mod model {
             after = got.last().unwrap().clone();
         }
         assert_eq!(got, names);
+        let (prefix, after) = ("a/".into(), "a/2".into());
+        let r = ask(&node, Import::Streams { prefix, after }, &[]).await;
+        let Imported::Streams {
+            names: last, more, ..
+        } = r.unwrap()
+        else {
+            panic!("not streams")
+        };
+        assert_eq!(
+            (last.len(), more),
+            (PAGE, false),
+            "a full page, and the last"
+        );
         let (mut got, mut after) = (vec![], None);
         loop {
             let prefix = "a/".into();
@@ -446,6 +461,64 @@ mod model {
             logs.iter()
                 .all(|l| (l.whole, l.end) == (1, 1) && l.gone.is_empty())
         );
+    }
+
+    /// Why: a group's name and a cursor are as long as their reader makes them, and an answer over a
+    /// frame's size ends the copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_of_positions_ends_where_its_bytes_do() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let stream = "a/session-1";
+        append(&node, &log(stream, "w"), &[0]).await;
+        let cursor = node.store.cursor_at(stream, u64::MAX);
+        let page = async |groups: [&str; 2]| {
+            for g in groups {
+                node.commit_ranked(g, stream, &cursor, 0).await.unwrap();
+            }
+            let r = node.positions_for_copy("a/", None).unwrap();
+            let Imported::Positions { of, more } = r else {
+                panic!("not positions")
+            };
+            (of.len(), more)
+        };
+        assert_eq!(page([&"g".repeat(20), &"h".repeat(20)]).await, (2, false));
+        assert_eq!(page([&"e".repeat(BYTES), "f"]).await, (1, true));
+    }
+
+    /// Why: retention goes by when a batch was accepted, so one that arrived without its time
+    /// would be kept in the target as long as a new one, and one with none is as old as its copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copied_batch_keeps_the_time_it_was_accepted_at() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let l = log("a/s", "w");
+        let before = crate::store::now_ms();
+        for (seq, at) in [(0, 7), (1, 0)] {
+            let b = batch(&l, seq);
+            let mut body = BytesMut::new();
+            body.put_u32_le(b.len() as u32);
+            body.put_slice(&b);
+            let body = encode_timed_batches(&[at], &body);
+            node.take_copied(None, None, body).await.unwrap();
+        }
+        assert_eq!(node.fetch_for_copy(&l, 0).await.unwrap().0[0], 7);
+        assert!(node.fetch_for_copy(&l, 1).await.unwrap().0[0] >= before);
+    }
+
+    /// Why: what is gone may lie around a batch the node holds, past a gap that is still to be
+    /// filled: taken for one range, the batch would go too, or the look for the next never ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_gone_around_a_batch_leaves_it() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let l = log("a/s", "w");
+        let two = Batch::encode(&l, 5, &[(5, b"w5"), (6, b"w6")]).unwrap();
+        ask(&node, TAKE, &[batch(&l, 0), two]).await.unwrap();
+        node.store.gone_between(&l, 2, 10);
+        let logs = held(&node, "a/s").await;
+        assert_eq!(logs[0].gone, [(2, 5), (7, 10)]);
+        assert_eq!((logs[0].whole, logs[0].end), (1, 10));
     }
 
     /// Why: a request that is not a copy's, a batch that is another under its identity, and a range
@@ -532,7 +605,9 @@ mod model {
         let url = format!("file://{}", store.display());
         c.object_store = Some(serde_json::from_value(serde_json::json!({"url": url})).unwrap());
         let class = serde_json::json!({"retention_ms": 3_600_000, "tier": true});
-        (c.streams).insert("a/s".into(), serde_json::from_value(class).unwrap());
+        for s in ["a/s", "a/t", "a/u", "b/s"] {
+            (c.streams).insert(s.into(), serde_json::from_value(class.clone()).unwrap());
+        }
     }
 
     /// Why (the Import model, `batches_first`): of a tier stream the object store alone may hold
@@ -547,6 +622,10 @@ mod model {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let between = crate::store::now_ms() - 200;
         append(&node, &l, &[0, 3]).await;
+        for s in ["a/t", "a/u", "b/s"] {
+            node.store.gone_between(&log(s, "w"), 0, 5);
+            append(&node, &log(s, "w"), &[5]).await;
+        }
         node.upload_pass().await.unwrap();
         assert_eq!(given(&node, &l).await, [0, 1, 2, 3]);
         node.apply_retention_at(between + 3_600_000).await.unwrap();
@@ -555,17 +634,32 @@ mod model {
         node.shutdown().await;
 
         let node = open(&d.path().join("empty"), |c| tiered(c, store.path())).await;
-        let prefix = "a/".into();
-        let after = String::new();
-        let r = ask(&node, Import::Streams { prefix, after }, &[]).await;
-        let Imported::Streams { names, more, .. } = r.unwrap() else {
-            panic!("not streams")
-        };
-        assert_eq!((names, more), (vec!["a/s".to_string()], false));
+        for (prefix, after, want, last) in [
+            ("a/", "", &["a/s", "a/t"][..], false),
+            ("a/", "a/s", &["a/t", "a/u"], true),
+            ("a/", "a/u", &[], true),
+            ("b/", "", &["b/s"], true),
+        ] {
+            let (prefix, after) = (prefix.into(), after.into());
+            let r = ask(&node, Import::Streams { prefix, after }, &[]).await;
+            let Imported::Streams { names, more, .. } = r.unwrap() else {
+                panic!("not streams")
+            };
+            assert_eq!(
+                (names, more),
+                (want.iter().map(|s| s.to_string()).collect(), !last)
+            );
+        }
+        // (one that begins past 0 lacks what was before)
+        assert_eq!(held(&node, "a/t").await[0].gone, [(0, 5)]);
         let logs = held(&node, "a/s").await;
         assert_eq!((logs[0].whole, logs[0].end), (0, 4));
         assert!(logs[0].gone.is_empty());
         assert_eq!(given(&node, &l).await, [0, 1, 2, 3]);
+        // a chunk is as large as a pass made it: an answer holds a frame's worth
+        let one = batch(&l, 0).len();
+        assert_eq!(BYTES, 2 * one + 4);
+        assert_eq!(node.fetch_for_copy(&l, 0).await.unwrap().0.len(), 2);
     }
 
     /// Why: a copy writes as much as a prefix holds. Past the room retention needs to free any,
@@ -632,6 +726,7 @@ mod model {
         ask(&node, take(2), &all[..1]).await.unwrap();
         node.store.trim_stream("a/s", Some(0), None, 0);
         assert_eq!(given(&node, &l).await, [1, 2, 3]);
+        assert_eq!(held(&node, "a/s").await[0].gone, [(0, 1)]);
         ask(&node, own(1), &[]).await.unwrap();
         // (and from no earlier once its copy is there, though a node of the source lags)
         ask(&node, own(2), &[]).await.unwrap();

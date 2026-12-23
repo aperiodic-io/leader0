@@ -152,7 +152,7 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Repair | Control::Inventory { .. } | Control::Lacks { .. } => {
             Edition::Cluster("repair between nodes")
         }
-        Control::Placement | Control::Place { .. } => {
+        Control::Placement { .. } | Control::Place { .. } => {
             Edition::Cluster("the cluster's placement")
         }
         Control::Voters { .. } => Edition::Cluster("the control plane's voters"),
@@ -1658,7 +1658,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Scrub
         | Control::Fetch { .. }
         | Control::Inventory { .. }
-        | Control::Placement
+        | Control::Placement { .. }
         | Control::Place { .. }
         | Control::Voters { .. }
         | Control::Suspend { .. }
@@ -1707,7 +1707,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Scrub
         | Control::Fetch { .. }
         | Control::Inventory { .. }
-        | Control::Placement
+        | Control::Placement { .. }
         | Control::Place { .. }
         | Control::Suspend { .. }
         | Control::Suspension { .. }

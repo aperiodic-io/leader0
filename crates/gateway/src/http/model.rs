@@ -2012,6 +2012,119 @@ async fn a_tenant_s_claims_count_against_its_rate() {
     drop(node);
 }
 
+proptest::proptest! {
+    /// Why: told a stream has an owner, OTLP drops its spans for good. Whatever claims took
+    /// or failed (a fence left on some nodes) at a majority of the stream's nodes, and whatever
+    /// deletes reached the two of them that acknowledge one, any majority with one node silent
+    /// at most says so exactly when a claim took since the last delete, a node that missed the
+    /// delete and still holds the log of an owner before it among them; and fewer never do
+    /// (of five nodes, three may all have missed the delete).
+    #[test]
+    fn a_majority_says_whether_a_stream_has_an_owner(
+        n in 1usize..6,
+        listed in proptest::bool::ANY,
+        steps in proptest::collection::vec((0u8..3, 0usize..6, 0usize..6), 0..8),
+        (asked, first) in (0usize..6, 0usize..6),
+        moved in proptest::option::of(0usize..6),
+    ) {
+        use super::owned::{CopySaid, owned_by};
+        // (each node: its owner's log and its floor; a promise's fence is not asked for)
+        let mut copies = vec![(vec![], 0u64); n];
+        let mut owned = false;
+        let some = |count: usize, first: usize| (0..count.min(n)).map(move |i| (first + i) % n);
+        for (at, (what, more, first)) in steps.into_iter().enumerate() {
+            let (epoch, most) = (at as u64 + 1, n / 2 + 1);
+            let least = if what == 1 { n.min(2) } else { most };
+            for i in some(least + more, first) {
+                match what {
+                    0 => copies[i].0 = vec![(epoch, 0)],
+                    1 => copies[i] = (vec![], epoch),
+                    _ => {}
+                }
+            }
+            owned = match what {
+                0 => true,
+                1 => false,
+                _ => owned,
+            };
+        }
+        let said: Vec<_> = some(asked, first)
+            .map(|i| CopySaid {
+                node: i as u32,
+                log: copies[i].0.clone(),
+                floor: copies[i].1,
+                // (one node may go by a list of nodes the others do not know, a stream that
+                // moves: a majority of that one, too, must have answered)
+                lists: match (listed, moved) {
+                    (true, Some(m)) if m == i => vec![(1 << n) - 1, 0b111 << n | 1 << i],
+                    (true, _) => vec![(1 << n) - 1],
+                    _ => vec![],
+                },
+            })
+            .collect();
+        let other = listed && said.iter().any(|c| c.lists.len() > 1);
+        let enough = said.len() > n / 2 && said.len() + 1 >= n && !other;
+        proptest::prop_assert_eq!(owned_by(&said, n), enough && owned);
+    }
+}
+
+/// Why: an append to a stream an owner holds is refused for good, and one to any other may be
+/// taken later: OTLP's answer for a batch turns on which it is. A stream is owned once a
+/// claim of it took, this door's or another's, and after its delete once it is claimed anew;
+/// asking fences no owner, and a node that does not say is no owner's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_held, node_at) = leader0_node::test_util::reserve();
+    let mut node = one_node(dir.path());
+    node.listen_tcp = Some(node_at);
+    let node = Node::open_as(node).await.unwrap();
+    node.spawn_listeners().await.unwrap();
+    let config = format!(
+        r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
+            "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
+    );
+    let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
+    assert!(!http.has_owner("acme/none").await, "no such stream");
+    let mut p = http.client.producer("acme/plain", "w");
+    p.send(0, &[], b"x");
+    p.sync().await.unwrap();
+    assert!(!http.has_owner("acme/plain").await, "a writer's");
+
+    // (a claim that failed, a node's promise its last trace: writers' appends are taken by the
+    // nodes that hold their batches, so a span refused now may be taken later)
+    let promise = leader0_wire::proto::Control::Promise {
+        stream: "acme/tried".into(),
+        epoch: 7,
+    };
+    node.owned_control(promise).await.unwrap();
+    assert!(!http.has_owner("acme/tried").await, "a fence alone");
+
+    let mut owner = http.client.own("acme/owned").await.unwrap();
+    assert!(http.has_owner("acme/owned").await);
+    let kept = owner.append(&[(0, b"y")]).await;
+    assert_eq!(kept.unwrap(), 0, "asked, and not fenced");
+    assert!(http.has_owner("acme/owned").await);
+    http.client.delete("acme/owned").await.unwrap();
+    assert!(!http.has_owner("acme/owned").await, "deleted");
+    let _again = http.client.own("acme/owned").await.unwrap();
+    assert!(http.has_owner("acme/owned").await, "claimed anew");
+
+    // (a node that takes the call and never answers)
+    let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = config.replace(
+        &node_at.to_string(),
+        &deaf.local_addr().unwrap().to_string(),
+    );
+    let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
+    let asked = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        http.has_owner("acme/owned"),
+    );
+    assert_eq!(asked.await, Ok(false), "said within its two seconds");
+    drop(node);
+}
+
 /// Why: a commit is a record on every node of the stream: a key's commits count against
 /// its tenant's rate as its claims do, so no key keeps the nodes busy with them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
