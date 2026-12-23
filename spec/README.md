@@ -180,7 +180,7 @@ A marker the Enterprise build writes when it opens with peers would close it.
 Run them:
 
 ```sh
-cargo run --release --locked -p leader0-models -- pr       # all 598 PR model configs
+cargo run --release --locked -p leader0-models -- pr       # all 599 PR model configs
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
