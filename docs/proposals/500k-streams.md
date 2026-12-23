@@ -17,22 +17,26 @@ every append and read takes.
 ## Summary
 
 1. **A node holds 500,000 streams today**, in 515 MiB, restarts in 4 s, takes 5,000 appends/s and
-   loses nothing. It does not hold its *latency*: an append's p99 goes from 5 ms at 100,000 streams
-   to 59 on one node, 221 with a reader's position on each stream, and 700 on three nodes.
-2. **The time is spent waiting for two locks, not working**: the node uses 0.7 of a core. The
-   streams stop fitting in the 256 MiB they are given at 174,762, and from there each 100 ms can
-   bring an eviction and a checkpoint that walk all of those in RAM under the store lock. The
-   positions are walked under a lock that every append takes too.
-3. **First, what is small**: let a large machine give its streams 1 GiB (three nodes with feeds: 700
-   to 168 ms, and 107 with the next), take the positions' lock off the append path, and keep 16
-   batches ahead of a feed instead of 256 (2.9 to 1.6 GiB with 50,000 feeds).
-4. **Then the walks themselves**: a checkpoint, an eviction and a read of every stream that each let
-   the lock go between slices, modelled first. That is what holds at the next size, and on a small
-   machine.
-5. **Then moving streams**: several at once, which scale-out plans already. A replaced node needs
-   nothing.
-6. **Guard it**: a perf-gate row with more streams than fit in RAM on each pull request, and 500,000
-   each night.
+   loses nothing. It does not hold its *latency*. Without feeds, an append's p99 goes from 5 ms at
+   100,000 streams to 62 on one node and 277 on three; with a reader's position on each stream it is
+   167 to 267 on one, and with 50,000 feeds 700 on three.
+2. **The time is spent waiting, not working**: the node uses 0.7 of a core. The streams stop fitting
+   in the 256 MiB they are given at 174,762, and from there each 100 ms can bring an eviction and a
+   checkpoint that walk all of those in RAM under the store lock. The positions add a rewrite of all
+   of them, 52 MB, every 10 s, and a scrape that walks them.
+3. **More RAM alone is not the answer.** 1 GiB for the streams takes one node from 62 to 21 ms, but
+   only until a class covers them or a segment seals: then the same walks are three times as long,
+   and p99 is 310 to 857 ms. So the walks go first and the budget after them.
+4. **The walks**: a checkpoint, an eviction, retention's visit of a class's streams and a read of
+   every stream that each let the lock go between slices, modelled first where a restart rests on
+   them.
+5. **Beside them, what is small or apart**: 16 batches ahead of a feed instead of 256 (2.9 to 1.6
+   GiB with 50,000 feeds), a scrape that walks nothing, positions written only when they change, a
+   database that uses its freed pages again.
+6. **Then moving streams**: several at once, which scale-out plans already. A replaced node needs
+   nothing. **And guard it all**: a perf-gate row with more streams than fit in RAM on each pull
+   request, and 500,000 each night.
+
 7. **Dropped:** a sharded store lock, a smaller index entry, splitting `streams.redb`, a parallel
    rebuild. The reasons are [below](#not-worth-building-for-this).
 
@@ -47,13 +51,13 @@ holds 500,000 streams, does all of this at once, and keeps every invariant of AG
 | Load | 5,000 appends/s of one 200 B event, durable, on an open loop | sustained | sustained |
 | Readers | a live feed on each active stream, none on a quiet one; one reader group's position on each stream | | |
 | Classes | every stream under a class of the config, as an operator with this many has them | | |
-| Ack, one node | p50 / p99, from when the append was due | 4.2 / 59 ms; **6.2 / 221 ms with the positions** | 5 / 25 ms |
+| Ack, one node | p50 / p99, from when the append was due | 4.2 / 59 ms; **3.5 to 6.2 / 167 to 267 ms with the positions**, no feeds | 5 / 25 ms |
 | Ack, three nodes, `copies` 3 | the same (all three on one such machine) | **41 / 700 ms** | 5 / 50 ms |
-| Longest hold of the store lock | but for a restart | **216 ms; 0.7 s with a `status`** | 20 ms |
+| Longest hold of the store lock | but for a restart | **222 ms; 519 while loading; 0.7 s with a `status`** | 20 ms |
 | RAM, no feeds | anonymous memory once loaded | 515 MiB | 1.2 GiB, every stream hot |
 | RAM with 50,000 feeds | the same | 2,852 MiB | 2.5 GiB, the positions' 0.35 GiB included |
 | Start, clean or after a kill | until it serves | 2.3 to 5.5 s | 10 s |
-| Retention pass | its work, without the feeds | 0.1 to 0.3 s; 0.75 with the positions | 1 s |
+| Retention pass | its work | 0.1 to 0.3 s without feeds; 0.75 with the positions; **0.6 to 1.5 s with feeds, three nodes** | 1 s |
 | A replaced, empty node | until it holds its streams again | 137 s over loopback | 10 min |
 | A node taken out of the list | until it holds nothing, repair running meanwhile | 31 s for 100,000 over loopback, repair stopped | 10 min |
 | Archive or tier | a pass within its interval of 5 s, the hourly look with no long hold | about 1.2 s (*estimate*, from 46 µs a changed stream); the look holds the lock 0.7 s | 5 s; 20 ms |
@@ -78,8 +82,9 @@ over a core; on three machines the CPU is less of a limit and the network more.
 
 ### As it is
 
-One node, default config, `segment_size` 256 MiB, 200 B events. *Active* is a tenth of the streams,
-the rate a hundredth of them a second, for 30 s. Memory is anonymous memory.
+One node, default config but for a `segment_size` of 256 MiB, a quarter of the default, so that
+segments seal within a run; no class; 200 B events. *Active* is a tenth of the streams, the rate a
+hundredth of them a second, for 30 s. Memory is anonymous memory.
 
 | Streams | Written at | Memory | Ack p50 / p99, no feeds | with a feed on each active one | Memory with feeds | Clean restart | `streams.redb` |
 |---:|---:|---:|---|---|---:|---:|---:|
@@ -97,9 +102,8 @@ Three nodes on the same machine, `target_copies` 3, a feed on each active stream
 | 250,000 | 23,000/s | **37 / 139** / 255 ms | 1,011 MiB | 1.8 s |
 | 500,000 | 17,000/s | **41 / 700** / 871 ms | 1,464 to 1,654 MiB | 2.3 s |
 
-**The step is the budget, not the number.** Nothing is wrong until the streams stop fitting in 256
-MiB, at 174,762; then everything is. A node uses under one core throughout (0.7 at 500,000), so it
-is not work that takes the time but waiting for a lock.
+**The step comes where the streams stop fitting** in 256 MiB, at 174,762. A node uses under one core
+throughout (0.7 at 500,000), so it is not work that takes the time but waiting for a lock.
 
 ### With a change each
 
@@ -107,33 +111,53 @@ The same 500,000 streams and 5,000 appends/s, 30 s:
 
 | Change | One node, no feeds | One node, 50,000 feeds | Three nodes |
 |---|---|---|---|
-| none | 3.6 / 62 ms, 515 MiB | 4.2 / 59 ms, 2,852 MiB | 41 / 700 ms, feeds |
+| none | 3.6 / 62 ms, 515 MiB | 4.2 / 59 ms, 2,852 MiB | 41 / 700 ms, feeds; 32 / 277 ms, no feeds |
 | **`hot_streams_bytes` 1 GiB** (config alone) | 2.5 / **21** ms, 1,019 MiB | | 3.5 / **168** ms, 2,065 MiB, feeds; 3.1 / 69 ms, 1,212 MiB, no feeds |
 | both this and the next | | | 3.4 / **107** ms, 1,545 MiB, feeds |
 | evict to 7/8 of the budget, and a feed's ring of 16 batches instead of 256 | 2.5 / 41 ms | **2.6 / 25** ms, **1,605** MiB | **3.8** / 642 ms, 1,050 MiB, feeds |
 
-The two lines changed for the last row are `LIVE_BROADCAST_CAP` (`crates/node/src/store.rs:396`) and
-the budget `Node::relieve` passes to the store (`crates/node/src/node/read.rs:381`).
+**What the larger budget hides.** In those runs no class covered the streams, and no segment sealed.
+One node, no feeds, 1 GiB, 30 or 50 s:
+
+| | Ack p99 | Work of a retention pass |
+|---|---:|---:|
+| no class, no seal | 21 ms | 0.2 s |
+| no class, a segment sealed about every 13 s (`segment_size` 64 MiB) | 167 ms | 1.0 s |
+| **a class on every stream** | **310, 327 and 857 ms** | 0.5 to 1.9 s |
+| the same, the sweep below pausing 1 ms every 256 streams | **63 and 66 ms** | spread over 4.5 s |
+| both a class and the seals | 541 ms; three nodes 1,250 | 1.4 s |
+| for comparison, 256 MiB: a class; a class and the seals | 67; 123 ms | 0.2 s |
+
+A pass with a class asks every hot stream whether anything of it is due, one after another without a
+pause (`node/read.rs:309`). No single hold is long, but together they crowd out the appends: pausing
+takes p99 down five times. A seal marks every stream it touches as changed, so the next checkpoint
+takes nearly all of them at once: a hold of 317 to 770 ms at 1 GiB, and a commit of up to 1.0 s
+beside the log on the same disk.
+
+The two lines changed for the last row of the first table are `LIVE_BROADCAST_CAP`
+(`crates/node/src/store.rs:396`) and the budget `Node::relieve` passes to the store
+(`crates/node/src/node/read.rs:381`).
 
 ### What holds the store lock
 
 A build that times each hold over 5 ms, three nodes, 500,000 streams, the 30 s mix without feeds (25
-/ 306 ms). One node's; the others' are within a tenth:
+/ 306 ms). One node's; the others' are within about an eighth:
 
 | Under the lock | Times | In all | Longest |
 |---|---:|---:|---:|
 | `Store::relieve`'s eviction | 161 | 5.2 s | 75 ms |
-| `begin_checkpoint` | 160 | 1.8 s | 195 ms (216 on another node) |
+| `begin_checkpoint` | 160 | 1.8 s | 195 ms (222 on another node) |
 | Batches leaving RAM for a sealed segment (`absorb`, already in slices) | 64 | 0.5 s | 13 ms |
 | Everything else | 7 | 0.1 s | 22 ms |
 
 That is five of each a second, and a quarter of the run spent in long holds. One node alone does the
-same: 170 evictions of 48 ms on average, 8.1 s of 31, and 164 checkpoints of at most 11 ms. The
-write of the checkpoint itself, 25 to 60 ms and once 484, is off the lock, and no read of
-`streams.redb` for a waking stream took 5 ms. While the streams were being loaded, the longest
-eviction was 146 ms. With room for an eighth of the budget (the last row above) there are 24 of each
-in a load and a mix together, but each eviction then has more to sweep, 225 ms at the longest: fewer
-stalls and not shorter ones, which is why three nodes kept their p99.
+same: 170 evictions of 48 ms on average, 8.1 s of 31, and 164 checkpoints of at most 11 ms, no
+segment having sealed in it: the long ones follow a seal. The write of the checkpoint itself, 25 to
+60 ms and once 484, is off the lock, and no read of `streams.redb` for a waking stream took 5 ms.
+While the streams were being loaded, the longest eviction was 146 ms on three nodes and 519 on one,
+and the longest checkpoint 411. With room for an eighth of the budget (the last row above) there are
+24 of each in a load and a mix together, but each eviction then has more to sweep, 225 ms at the
+longest: fewer stalls and not shorter ones, which is why three nodes kept their p99.
 
 ### Other operations
 
@@ -142,7 +166,7 @@ stalls and not shorter ones, which is why three nodes kept their p99.
 | `leader0-node status`, beside 2,000 appends/s | 500,000 streams | 0.64 to 0.76 s each, and **every append waits for it**: p99 656 ms, worst 809 |
 | `leader0-node streams` of 100,000 names, beside the same load | 100 pages | 3.1 to 5.0 s; appends p50 29, p99 168 ms |
 | One reader group's position on 100,000 streams, no class | 22,000 commits/s | a scrape then takes 1.4 s and **wakes all 100,000 streams** |
-| The same on all 500,000, under a class | 28,000 commits/s, and 340 MiB more memory | with no commit under way, the mix goes from 3.6 / 62 to **6.2 / 221 ms**, a scrape takes 0.8 to 1.6 s, and `streams.redb` is 272 MiB instead of 68 |
+| The same on all 500,000, under a class | 28,000 commits/s, and 340 MiB more memory | with no commit under way, the mix goes from 64 to 67 ms p99 (a class alone) to **122** with nobody scraping, and to **167 to 267** (three runs) with a scrape every 5 s, which takes 0.8 to 1.6 s. Every retention pass writes all of them again, 52 MB |
 | A replaced, empty node of three (`target_copies` 3) | 50,000 streams 9.8 s; 100,000 17.4 s; 250,000 63.7 s | **137 s** |
 | A node of four taken out of the list (`target_copies` 2) | the 25,000 streams it held 6.3 s; 50,000 13.1 s; 100,000 31.0 s | about 155 s (*estimate*, 3,200 a second) |
 | Owned streams, each claimed and written once, three nodes | 22,000 streams: a claim 12.4 / 32 ms, the first ack 3.1 / 9.6 ms | 22,000 leave **`streams.redb` at 1.1 to 2.1 GiB**, and take about 4 to 5 KB of RAM each |
@@ -162,8 +186,8 @@ walk is.
 | # | Cost | Grows with | Where | PR |
 |---|---|---|---|---|
 | | **Under the store lock, on a node at work** | | | |
-| 1 | The checkpoint walks every hot stream and encodes each one changed, in one hold: up to 216 ms | hot + changed streams | `Store::begin_checkpoint`, `crates/node/src/store/checkpoint.rs:12` | 4 |
-| 2 | An eviction sums, sorts and sweeps every hot stream, in one hold: 32 to 48 ms on average, up to 146. It stops exactly at the budget, so the next stream to wake starts another: five a second measured, ten at most | hot streams, each pass | `Inner::evict`, `store/inner.rs:1446`; `Node::relieve`, `node/read.rs:381` | 5 |
+| 1 | The checkpoint walks every hot stream and encodes each one changed, in one hold: up to 222 ms, 411 while loading; 317 to 770 at a budget of 1 GiB | hot + changed streams | `Store::begin_checkpoint`, `crates/node/src/store/checkpoint.rs:12` | 4 |
+| 2 | An eviction sums, sorts and sweeps every hot stream, in one hold: 32 to 48 ms on average, up to 519 while loading. It stops exactly at the budget, so the next stream to wake starts another: five a second measured, ten at most | hot streams, each pass | `Inner::evict`, `store/inner.rs:1446`; `Node::relieve`, `node/read.rs:381` | 5 |
 | 3 | Status, and each other caller of `frontiers(None)`, decodes every dormant summary in one hold: 0.7 s | all streams | `store/frontier.rs:283`. Callers: `node/status.rs:14`, `cluster/src/node.rs:2230` (owned copies), `:2948` (hand-off), the archive's and the tier's hourly look, the export | 6 |
 | 4 | A page of a list of streams filters every hot stream | hot streams, a page of 1,000 names | `store/retention.rs:292` | 7 |
 | | **Memory** | | | |
@@ -187,7 +211,8 @@ walk is.
 | 18 | The first wake after a checkpoint opens a read of `streams.redb` that stays open until the next, up to 10 s; no page freed meanwhile is used again, so each owned write grows the file | owned writes between checkpoints | `Db::stream`, `node/src/summary.rs:973` | 15 |
 | 19 | An owned stream's copy and marks stay in RAM when the stream leaves it (part of 16) | owned streams since the start | `held`, `committed`, `node/src/node.rs:631` | 16 |
 | | **Shorter holds, which are over the target once 500,000 are hot** | | | |
-| 20 | The name of every hot stream is copied in one hold: 16 to 24 ms at 174,762. Each retention pass and each scrape do it where a class is set, and a cluster's replication now and then | hot streams | `streams_in_ram`, `node/src/store.rs:1243` | 6 |
+| 20 | The name of every hot stream is copied in one hold: 16 to 24 ms at 174,762, 73 to 90 at 500,000. Each retention pass and each scrape do it where a class is set, and a cluster's replication now and then | hot streams | `streams_in_ram`, `node/src/store.rs:1243` | 17 |
+| 25 | Retention asks each hot stream of a class whether anything is due, without a pause: 0.2 s a pass at 174,762, up to 1.9 at 500,000 | hot streams, each pass | `apply_retention`, `node/src/node/read.rs:309` | 17 |
 | 21 | A scrape walks every hot log twice more: 5 to 12 ms | hot logs, a scrape | `store/memory.rs:50`, `store/frontier.rs:225` | 10 |
 | 22 | The checkpoint's header lists the batches in RAM by walking each one | batches of the active segment | `store/checkpoint.rs:43` | 4 |
 | 23 | What the streams of a prefix hold is asked of every hot stream | hot streams, a request | `Store::stored`, `store/retention.rs:337` | 7 |
@@ -211,10 +236,10 @@ brings its measurement, before and after, from the driver of PR 1.
 |---|---|---|---|---|
 | 1 | `test(bench): drive many streams on a node` | M | | |
 | 2 | node-scale-up's PR 7: no dedup or compaction lock on an append that needs neither, and the locks' waits, with their longest hold by caller | S | | 7 |
-| 3 | `feat(node): give the streams in RAM a part of a large memory limit` | S | 1 | 6 |
+| 3 | `feat(node): give the streams in RAM a part of a large memory limit` | S | 4, 5, 17 | 6 |
 | 4 | `perf(node): take a checkpoint without holding the store` | L | 1, 2 | 1, 22 |
 | 5 | `perf(node): evict a slice at a time, to below the budget` | M | 4 | 2 |
-| 6 | `perf(node): walk every stream a slice at a time` | L | 1, #148, #175, #181 | 3, 20, 24 |
+| 6 | `perf(node): walk every stream a slice at a time` | L | 1, #148, #175, #181 | 3, 24 |
 | 7 | `perf(node): page a list of streams by the index` | S | 6, #150, #169 | 4, 23 |
 | 8 | `perf(node): keep fewer batches ahead of a live feed` | S | 1 | 5 |
 | 9 | `perf(node): start a feed from its own streams' logs` | S | #139 | 12, 13 |
@@ -225,10 +250,12 @@ brings its measurement, before and after, from the driver of PR 1.
 | 14 | `feat(node): forget a stream that holds nothing` | L | 6, #150, #151 | 15, 16 |
 | 15 | `fix(node): let the streams database use its freed pages again` | S | | 18 |
 | 16 | `perf(node): let an owned stream's state leave RAM with it` | M | #42, #179, #180 | 19 |
+| 17 | `perf(node): let appends in while retention visits a class's streams` | S | 1 | 20, 25 |
 
-PRs 1, 2, 10 and 15 need nothing. **2 to 6, 8, 10 and 11 are what meets the definition's ack and
-memory, 12 its hand-off**; 7, 9, 13 and 14 keep other requests and passes from spoiling it, and 15
-and 16 are for owned streams.
+PRs 1, 2, 10 and 15 need nothing. The numbers are names, not the order, which is
+[below](#with-everything-in-flight). **3 to 6, 8, 10, 11 and 17 are what meets the definition's ack
+and memory, 12 its hand-off**; 2 measures them; 7, 9, 13 and 14 keep other requests and passes from
+spoiling it, and 15 and 16 are for owned streams.
 
 ### What each one does
 
@@ -249,10 +276,13 @@ and 16 are for owned streams.
 
 **2. The append path's locks.** node-scale-up's PR 7 as written there: whether a stream is compacted
 is answered from the config's names, so an append no longer waits for a walk of the positions. That
-plan had no measurement to rank it by; its effect with a position on each stream is being measured.
-It also counts what is waited for. Add a gauge of the longest hold since the last scrape, by caller:
-it is the target in the definition, and what the nightly run asserts for each PR below. *Scenario:*
-`metrics.feature`, the new metrics after a load.
+plan had no measurement to rank it by; this one says it can wait: with the lock taken off the
+append, a node with a position on each stream did no better (204 and 364 ms, against 167 and 267 in
+the runs beside them). What the positions cost is their rewrite and the scrape, PRs 10 and 11. It is
+here for what it also brings, the count of what is waited for. Add a gauge of the longest hold since
+the last scrape, by caller: it is the target in the definition, what finds the next cost, and what
+the nightly run asserts for each PR below. *Scenario:* `metrics.feature`, the new metrics after a
+load.
 
 **3. The budget.** Under a memory limit, `hot_streams_bytes` unset becomes a sixteenth of it, never
 less than today's 256 MiB nor more than 1 GiB; without a limit it stays 256 MiB, and the docs say
@@ -261,8 +291,10 @@ scenario of the memory suite changes, their limits being under 4 GiB. The memory
 budgets only shrink from their default, because a bigger tail cache cost CPU; this one would be the
 first to grow, so MEMORY.md's sentence on that changes, and the perf gate says what it costs.
 *Covered by* `props_config`, and a scenario that reads the plan's line in the log under a limit.
-*Proof:* the row above. It is the cheapest large gain and not a cure: the checkpoint after a segment
-seals still takes every stream at once. 4 and 6 come with it.
+*Proof:* the definition's mix with its class, across a seal, better than at 256 MiB. It is a line of
+code, and the last of these, not the first: until 4, 5 and 17 are in, it makes their walks three
+times as long. An operator whose streams no class covers can set it today: three nodes went from 277
+to 69 ms without feeds and from 700 to 168 with them, but for the stall after a seal.
 
 **4. The checkpoint.** What is on disk stays as it is: one transaction, every summary as of one
 moment, the header's. Only the taking changes:
@@ -311,10 +343,10 @@ the walk is no longer one moment for the whole node. So each caller is settled b
 | The archive's and the tier's hourly look, the export | no: what is written meanwhile is marked as changed, for the next pass |
 | Owned copies pulled (`:2230`), the hand-off's look (`:2948`) | a stream written meanwhile under the old list must not be missed: each asks for the walk after the list is adopted, and the model says whether that is enough |
 
-`streams_in_ram` and `held_logs` use the same slices. *Model first:* the walk in `Dormant`, with a
-rule that a slice reads RAM and summaries in one hold, and the invariant that a stream held
-throughout is in the walk; and the hand-off's look beside a write in `mesh_b.rs`. *Scenario:*
-`dormant.feature`'s Status, under load. *Proof:* cost 3, 0.7 s to under 20 ms a hold.
+`held_logs` uses the same slices. *Model first:* the walk in `Dormant`, with a rule that a slice
+reads RAM and summaries in one hold, and the invariant that a stream held throughout is in the walk;
+and the hand-off's look beside a write in `mesh_b.rs`. *Scenario:* `dormant.feature`'s Status, under
+load. *Proof:* cost 3, 0.7 s to under 20 ms a hold.
 
 **7. Lists.** The page of names from the same slice, and what a prefix holds (`Store::stored`): the
 cost is the page or the prefix, not the node. #150 adds a third such walk, which this takes too.
@@ -337,12 +369,13 @@ same way. A stream out of RAM is counted, not woken, whether a class covers it o
 outside a class are named up to 1,000 series, and past that counted together, as ARCHITECTURE.md
 will say. *Property test:* the counts equal a walk's after any commits, expiries and deletes.
 *Scenario:* `metrics.feature`, 1,001 streams with a position and no class: dormant ones stay dormant
-across a scrape. *Proof:* 1.6 s to under 0.1.
+across a scrape. *Proof:* 1.6 s to under 0.1, and a scrape no longer moves the ack.
 
 **11. Positions.** A row a key in `streams.redb`, written for the keys that changed since the last
-pass, in place of one value with all of them, about 35 MB (*estimate*). "Only if anything changed"
-would not be enough where readers commit all the time. The same snapshot holds every compacted
-stream: the operator's own, and `__floors`, which keeps deleted streams deleted. So the rules are:
+pass, in place of one value with all of them, 52 MB each pass at 500,000 positions. "Only if
+anything changed" would not be enough where readers commit all the time. The same snapshot holds
+every compacted stream: the operator's own, and `__floors`, which keeps deleted streams deleted. So
+the rules are:
 - a segment is dropped only once the rows of what it held are durable;
 - a key counts as written only after the commit, and as changed again if that fails;
 - a key that expires, or whose stream is handed off, has its row removed.
@@ -355,7 +388,7 @@ rules, a crash at any step, and two invariants: a committed position is not lost
 stream does not return. *Property test:* a restart at each step of a pass, against the map.
 *Scenarios:* a node killed between the rows and the drop (`recovery.feature`), and a database of
 version 12 refused by name (`formats.feature`). *Proof:* a pass with nothing committed writes no
-byte.
+byte, and the mix with positions and no scrape goes from 122 ms back to 64.
 
 **12. The hand-off.** Several streams at once within a budget of bytes a second, `Lacks` naming
 several logs, stopped while the write gate is shut, and repair running meanwhile. `Rebalance`
@@ -399,6 +432,15 @@ that no reader goes back. *Scenario:* `owned.feature`, an idle owned stream read
 left RAM and after a restart. The definition above is of streams that clients write; owned ones,
 which the agent features use, are held to the same RAM after this.
 
+**17. Retention's visit of a class.** It takes the hot streams' names 1,024 at a time, by index, and
+gives way to appends after each slice, instead of copying every name in one hold and asking after
+each without a pause. A pass may then take some seconds; the next waits for it, as now, and a stream
+is never trimmed early, only that much later. `prune_acked`, the scrape and a delete take their
+names the same way. *Covered by* a property test: a stream in RAM throughout a pass is asked,
+whatever wakes or leaves beside it. *Scenario:* `dormant.feature`, a class's `retention_ms` kept
+under load. *Proof*, measured with a pause added to the loop: 310 to 327 ms to 63 to 66 at 1 GiB;
+the names' hold, still 73 to 90 ms in those, goes too.
+
 ## With everything in flight
 
 | Open work | Here |
@@ -408,14 +450,13 @@ which the agent features use, are held to the same RAM after this.
 | one-node-binary's move 2 (the adapters' workspace) | independent. PR 1's driver uses only the client, and stays in `crates/bench` |
 | its move 1, PR 12 (extents in every node) | touches `node.rs`, append and start, not the store. Do 4 and 5 before it or after, not during. Extents streams are hot and dormant like others, and its scenarios should run over 5 |
 | node-scale-up 1 to 4 (shares, middle drops) | before 13. 4 and 5 here can go first: they share `checkpoint.rs` with none of it but the list of segments |
-| node-scale-up 7 | **is** PR 2 here, extended, and moves to the front of that plan's speed work; 8 (dedup stripes) independent |
+| node-scale-up 7 | **is** PR 2 here, extended; 8 (dedup stripes) independent |
 | node-scale-up 9 (lists asked at once) | independent of 7: one is the node's page, the other who is asked |
 | node-scale-up 13 and 14 (positions placed) | after 11, and not needed for 500,000 |
 | scale-out 3, #155 | independent |
 | scale-out 7, #143 and #184 (groups) | before 12, which must pace moves between groups too |
 | scale-out 9 (moving under a budget) | **is** 12 |
 | scale-out 10 (rebuild from all peers) | not needed here: 500,000 streams took 137 s from two peers over loopback, one request a log. Do it for clusters whose nodes are a millisecond or more apart |
-
 | #148, #175, #181 (lists of nodes, settling) | before 6 and 12: all change `node.rs` where a node settles and hands off |
 | #179, #180 | before 12, which hands owned streams off several at a time, and 16; #42 before 16 too |
 | #169 | before 7: both rewrite a node's page of names |
@@ -426,14 +467,16 @@ which the agent features use, are held to the same RAM after this.
 | #139, #151 | #139 before 9 (it changes `node/feed.rs`), #151 before 14 |
 | #123 | touches `node/read.rs` and `node/metrics.rs`: before 10 and 11, or they are rebased |
 
-**Order.** 1, 2, 3 and 15 at once, and 8 and 10 beside them, as none touches the files of #148,
-#168, #175 or #179 to #181. Then 11, 4 and 5, in the store alone. Then 6, once the fixes to settling
-are in, and 7, 9 and 16. 12, 13 and 14 come last, behind the most open work.
+**Order.** 1, 2, 15 and 17 at once, and 8 and 10 beside them, as none touches the files of #148,
+#168, #175 or #179 to #181. Then 11, 4 and 5, in the store alone, and 3 once they are in. Then 6,
+once the fixes to settling are in, and 7, 9 and 16. 12, 13 and 14 come last, behind the most open
+work.
 
-**In all**, about 10,000 lines and 110 to 180 hours of open pull requests by one-node-binary's
+**In all**, about 10,000 lines and 115 to 185 hours of open pull requests by one-node-binary's
 measure (3 to 5 hours for an S, 6 to 10 for an M, 12 to 20 for an L). The longest chain among what
-meets the ack and the memory, 1, 4, 5 and 6, is 36 to 60 hours, and 12 waits for others' work. After
-1, 2, 3, 8, 10 and 15, in two or three days, an operator with 16 GiB has most of it.
+meets the ack and the memory, 1, 4, 5 and 3, is 27 to 45 hours, and 12 waits for others' work. The
+first group, two or three days, brings the feeds' memory, the scrape and the owned streams'
+database; the ack waits for 4 and 5.
 
 ## Not worth building for this
 
@@ -452,8 +495,9 @@ meets the ack and the memory, 1, 4, 5 and 6, is 36 to 60 hours, and 12 waits for
 
 - **PR 4 changes what a restart rests on.** That is why its bytes on disk do not change, and its
   model and the comparison with the one-hold checkpoint come first.
-- **PR 3 makes O(hot) work bigger** (a pass over 500,000 instead of 174,762). Measured: a retention
-  pass takes about 0.25 s of work, and p99 falls all the same.
+- **PR 3 makes O(hot) work bigger** (a pass over 500,000 instead of 174,762). Measured: with a class
+  it is worse than nothing until 17 and 4 are in, which is why it follows them. It may turn out that
+  4, 5 and 17 meet the target at 256 MiB, and that it is not needed.
 - **The three-node numbers share four cores** with each other and the client. They overstate the CPU
   a node lacks, and understate the network.
 - **The network is loopback.** Nothing here measured a hand-off or a rebuild over a real one; PR
@@ -474,9 +518,10 @@ meets the ack and the memory, 1, 4, 5 and 6, is 36 to 60 hours, and 12 waits for
 ## How it was measured
 
 2026-12-23, release build of `95ba370`; a VM of 4 vCPUs (2.1 GHz), 15 GiB and an SSD whose fsync
-takes 0.17 ms at p50 and 0.90 at p99. Nodes and client share it. One run of each, so a difference
-under about 20% says nothing. An append's latency runs from when it was due, so a stall counts for
-every append it held up.
+takes 0.17 ms at p50 and 0.90 at p99. Nodes and client share it. One run of each, but for those
+given as several, and those differed by up to half in their p99 (167 and 267 ms): read a p99 as its
+size, not its digits. The rates of loading differed by a third. An append's latency runs from when
+it was due, so a stall counts for every append it held up.
 
 The driver is an example against the Rust client (its source is in this pull request's description;
 PR 1 brings it into `leader0-bench`):
@@ -493,7 +538,8 @@ many_streams commit ADDRS TOKEN - 0 100000
 the copies, an event's bytes and the seconds. Memory is `RssAnon` of `/proc/PID/status`; the rest is
 the node's `/metrics`. The restarts are timed from `exec` to the first answer. A replaced node is
 killed, its directory removed, and timed until it holds as many streams as before; a node taken out
-is timed from `leader0-node place` until `leader0_streams_leaving` is back at 0. The holds are from
-a build whose store lock prints each one over 5 ms. The owned streams' row is `leader0-bench
-owned-scale --copies 3 --streams 20000`. The archive's is `cargo test --release -p leader0-cluster
---lib quiet_streams -- --ignored --nocapture` with its `N` changed.
+is timed from `leader0-node place` until `leader0_streams_leaving` is back at 0. The metrics are
+read every 5 s during a mix. The holds are from a build whose store lock prints each one over 5 ms.
+The owned streams' row is `leader0-bench owned-scale --copies 3 --streams 20000`. The archive's is
+`cargo test --release -p leader0-cluster --lib quiet_streams -- --ignored --nocapture` with its `N`
+changed.
