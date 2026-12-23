@@ -2914,7 +2914,7 @@ fn a_log_out_of_ram_begins_past_the_segments_the_log_dropped() {
         0,
     );
     assert!(!t.s.in_ram("s"));
-    assert_eq!(t.s.begins(&id("s")), (0, 0), "nothing dropped");
+    assert_eq!(t.s.begins(&id("s")).unwrap(), (0, 0), "nothing dropped");
     t.s.evict(
         Dormancy {
             idle_ms: 0,
@@ -2925,13 +2925,13 @@ fn a_log_out_of_ram_begins_past_the_segments_the_log_dropped() {
     let sealed = t.log.reader().sealed();
     let floor = t.log.drop_until(sealed[sealed.len() / 2].1).unwrap();
     // (asked as the archive may ask: the log has dropped them, the store not trimmed yet)
-    let early = t.s.begins(&id("s"));
+    let early = t.s.begins(&id("s")).unwrap();
     t.s.trim(floor);
     let held = drain(&t.s, "s", Cursor::new(), 1 << 20).0;
     let begins = held.first().map_or(0, |b| b.first_seq);
     assert!(begins > 1 && begins < 40, "{held:?}");
     assert_eq!(early, (begins, 0), "before the trim");
-    assert_eq!(t.s.begins(&id("s")), (begins, 0));
+    assert_eq!(t.s.begins(&id("s")).unwrap(), (begins, 0));
 }
 
 #[test]

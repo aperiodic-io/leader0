@@ -106,9 +106,9 @@ async fn the_index_is_rebuilt_from_the_log_after_a_restart() {
     append(&node, &keyed("b", 0, &["t2", "t9"])).await;
     assert_eq!(payloads(&node), ["a:t1", "a:t2", "b:t9"]);
     assert!(
-        node.local.status().unwrap().dedup_dropped >= 1,
+        node.local.status().dedup_dropped >= 1,
         "{:?}",
-        node.local.status().unwrap()
+        node.local.status()
     );
 }
 

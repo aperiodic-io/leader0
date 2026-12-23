@@ -745,7 +745,8 @@ impl Store {
         if let Some(s) = stream {
             g.wake(&self.db, &self.reader, s, true)?;
         }
-        let (dormant, since) = self.dormant_logs(&mut g, stream)?;
+        let (dormant, since, unread) = self.dormant_logs(&mut g, stream);
+        unread.map_or(Ok(()), Err)?;
         let retired = self.retired_logs(&g, stream, &since)?;
         let pos = g.contiguous;
         // batches durable at or past `pos` (out of LSN order; all in RAM) cut a log's run

@@ -1777,6 +1777,8 @@ pub struct State<X: Ext = NoExt> {
     known: HashMap<String, u64>,
     /// The streams this pass does not read: they wait for the ids of their logs.
     waits: std::collections::BTreeSet<String>,
+    /// Why the last pass left a stream's logs out (`Exporter::readable`).
+    unread: Option<anyhow::Error>,
     /// The bound of the last sweep (`Seen::sweep`), and of the last whose pass is in the table.
     swept: u64,
     landed: u64,
@@ -1805,6 +1807,8 @@ pub struct Exporter<X: Ext = NoExt> {
     /// Each table's: a scope's (a tenant's, under `<url>/<tenant>`; the others', `_`, at
     /// `<url>` itself).
     pub state: tokio::sync::Mutex<BTreeMap<String, State<X>>>,
+    /// Streams whose summaries did not read when it looked for what the node holds.
+    unread: tokio::sync::Mutex<crate::store::Unread>,
     /// The node's upload limit (`obj::Uploads`, the object store's), which its PUTs wait for.
     pub uploads: Option<Arc<crate::obj::Uploads>>,
     /// The table a stream goes to from this node now, by scope (`_`: the root's), or None: a
@@ -1881,6 +1885,7 @@ impl<X: Ext> Exporter<X> {
             interval: Duration::from_millis(cfg.interval_ms.max(1)),
             cfg: cfg.clone(),
             state: Default::default(),
+            unread: Default::default(),
             uploads: None,
             route: Default::default(),
             filled: Default::default(),
@@ -1926,8 +1931,12 @@ impl<X: Ext> Exporter<X> {
         // (a table not loaded (the node's start, a failed pass): every export log the node
         // holds is noted, so what was read and lost, and the tail of a stream it takes over
         // later, is read from the table's watermark: the ExportShared model's `note_held`)
-        if states.is_empty() || states.values().any(|s| !s.loaded) {
-            for f in node.store.frontiers(None)? {
+        // (a stream that does not read is the pass's error once the others' tables are done)
+        let (mut unread, mut failed) = (self.unread.lock().await, None);
+        if states.is_empty() || states.values().any(|s| !s.loaded) || unread.due() {
+            let (held, e) = unread.look(&node.store);
+            failed = e.map(anyhow::Error::from);
+            for f in held {
                 if node.class(&f.log.stream).is_some_and(|c| c.1.export) {
                     self.dirty.note(&f.log);
                 }
@@ -1957,11 +1966,13 @@ impl<X: Ext> Exporter<X> {
                 None => _ = done.insert(log),
             }
         }
-        let mut failed = None;
         for (scope, mut logs) in scopes {
             let st = (states.entry(scope.clone())).or_insert_with(|| self.state_of(&scope));
             match (self.pass_inner(node, now, st, &mut logs, synced)).await {
-                Ok(()) => done.extend(logs),
+                Ok(()) => {
+                    done.extend(logs);
+                    failed = failed.or(st.unread.take());
+                }
                 // (its logs wait, the lag of their table growing)
                 Err(e) => {
                     *st = self.state_of(&scope);
@@ -2044,6 +2055,25 @@ impl<X: Ext> Exporter<X> {
         }
     }
 
+    /// Leaves out of `logs` those of a stream whose summary does not read: they wait, noted, and
+    /// the rest of the table goes on. The pass's error once it has (`pass_all`).
+    fn readable<A: Addon>(
+        &self,
+        node: &LocalNode<A>,
+        logs: &mut std::collections::BTreeSet<LogId>,
+        st: &mut State<X>,
+    ) {
+        logs.retain(|l| {
+            let read = node.store.reads(&l.stream);
+            if let Err(e) = read {
+                let e = anyhow::Error::from(e).context(format!("{l:?}"));
+                st.unread.get_or_insert(e);
+                return false;
+            }
+            true
+        });
+    }
+
     async fn pass_inner_delta<A: Addon>(
         &self,
         node: &LocalNode<A>,
@@ -2065,6 +2095,7 @@ impl<X: Ext> Exporter<X> {
             st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
+        self.readable(node, logs, st);
         st.waits.clear();
         self.fill(node, now, logs, st).await?;
         for log in logs.clone() {
@@ -2262,7 +2293,7 @@ impl<X: Ext> Exporter<X> {
         };
         let (mut full, mut held) = (false, false);
         while !full && !held {
-            let (local, floor) = node.store.begins(log);
+            let (local, floor) = node.store.begins(log)?;
             let floor = floor.max(self.floor(node, &log.stream));
             let Some(got) = self
                 .source_batches(node, log, at, synced, local, class.tier)
@@ -5589,6 +5620,29 @@ mod model_export {
         LocalNode::open(c).await.unwrap()
     }
 
+    /// Why: one stream whose summary never reads again must not keep the others' events out of
+    /// the table; the pass says what it lacks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_that_never_reads_again_keeps_no_other_out_of_the_table() {
+        use crate::test_util::{put, unreadable};
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let class = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        let classes = [("bad", class.clone()), ("good", class)];
+        let more = serde_json::json!({});
+        let node = open_with(data.path(), table.path(), None, &classes, more).await;
+        for stream in ["bad", "good"] {
+            put(&node, stream, 0).await;
+        }
+        unreadable(&node, "bad").await;
+        let e = (node.export_pass_at(crate::store::now_ms()).await).unwrap_err();
+        assert!(format!("{e:#}").contains("\"bad\""), "{e:#}");
+        let url = format!("file://{}", table.path().display());
+        assert_eq!(scan(&url).await.unwrap().len(), 1, "good's event");
+    }
+
     const AGE: u64 = 60_000;
 
     /// Why: a `tier: false` class's sequences that local retention took before the export read
@@ -6093,7 +6147,11 @@ mod model_export {
                 .unwrap();
             let b = Batch::encode(&log("s"), long + 1, &[(2, b"y")]).unwrap();
             assert!(node.append(1, b).await.is_success());
-            assert_eq!(node.store.begins(&log("s")).0, long + 1, "trimmed past it");
+            assert_eq!(
+                node.store.begins(&log("s")).unwrap().0,
+                long + 1,
+                "trimmed past it"
+            );
             let x = node.exporter.as_ref().unwrap();
             for pass in 1..4u64 {
                 let b = Batch::encode(&log("t"), pass, &[(3, b"z")]).unwrap();

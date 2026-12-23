@@ -3441,7 +3441,10 @@ mod model_archive {
             give(&a, &log, 40 + seq..41 + seq).await;
         }
         a.local.apply_retention().await.unwrap();
-        let (kept, kept_late) = (a.local.store.begins(&log).0, a.local.store.begins(&late).0);
+        let (kept, kept_late) = (
+            a.local.store.begins(&log).unwrap().0,
+            a.local.store.begins(&late).unwrap().0,
+        );
         assert!(
             kept > 40 && kept_late > 0 && kept_late < 40,
             "{kept} {kept_late}"
@@ -3464,7 +3467,7 @@ mod model_archive {
         a.local.apply_retention().await.unwrap();
         dest(&a).packer.faults.lock().down = false;
         a.archive_pass().await.unwrap();
-        let lost = a.local.store.begins(&late).0 - 40;
+        let lost = a.local.store.begins(&late).unwrap().0 - 40;
         assert!(lost > 0);
         assert_eq!(stat(&a, |s| &s.skipped), kept + lost);
         assert_eq!(stat(&a, |s| &s.unknown_starts), 1);

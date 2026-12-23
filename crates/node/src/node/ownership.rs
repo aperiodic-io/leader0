@@ -210,7 +210,7 @@ impl<A: Addon> LocalNode<A> {
                         let copy = engine
                             .awaiting_copy(id)
                             .context("a held observation for another request")?;
-                        (self.held_copy(stream, copy), self.acked_of(stream, copy))
+                        (self.held_copy(stream, copy)?, self.acked_of(stream, copy))
                     };
                     let next = engine.step(Event::Held { id, held, acked });
                     crate::owned::push_front(&mut queue, next);
@@ -241,7 +241,7 @@ impl<A: Addon> LocalNode<A> {
                             refused: Some(r), ..
                         } => {
                             let copy = self.owned.get(stream)?;
-                            let held = self.held_copy(stream, &copy);
+                            let held = self.held_copy(stream, &copy)?;
                             let acked = self.acked_of(stream, &copy);
                             let log = crate::owned::decide::reply_log(copy.clone(), held, own);
                             crate::owned::replica::Answer::Copy {
@@ -331,7 +331,7 @@ impl<A: Addon> LocalNode<A> {
         if copy.log.last().is_none() {
             return Ok(None);
         }
-        let held = self.held_copy(stream, &copy);
+        let held = self.held_copy(stream, &copy)?;
         let acked = self.acked_of(stream, &copy);
         // (no further than an owner's word may go, `Copy::go`: what it inherited, or acked)
         let handoff = crate::owned::decide::handoff(&copy.log, held, acked).expect("a log");
@@ -602,13 +602,17 @@ impl<A: Addon> LocalNode<A> {
 
     /// How far this node holds the copy's log without a gap (`owned::Copy::held`), from where
     /// it last found the same log held. Limitation: an index read a batch from there.
-    fn held_copy(&self, stream: &str, copy: &crate::owned::Copy) -> u64 {
+    /// An error: what the node holds of it does not read. A takeover ranks the copies by this
+    /// and numbers on from the best: one said short of what it holds is numbered over.
+    fn held_copy(&self, stream: &str, copy: &crate::owned::Copy) -> Result<u64> {
+        let unread = || format!("what this node holds of owned stream {stream:?} does not read");
+        self.store.reads(stream).with_context(unread)?;
         let mut known = self.held.lock();
         // a log that names a deleted owner log holds nothing (its batches are forgotten)
         let floor = self.store.floor(stream);
         if crate::owned::decide::names_deleted(&copy.log, floor) {
             known.remove(stream);
-            return 0;
+            return Ok(0);
         }
         // (what retention took of the log is held: an owner numbers on past it, F1-2; up to
         // each owner log's contiguous end, not its trim, below which a batch the node never
@@ -625,16 +629,21 @@ impl<A: Addon> LocalNode<A> {
                 self.store.frontier(&log).contiguous
             })),
         };
+        let mut failed = None;
         let held = copy.held(from, |epoch, seq| {
             let log = LogId {
                 stream: stream.into(),
                 writer: OWNER.into(),
                 epoch,
             };
-            let ids = self.store.ids(&log, seq, 1).ok()?;
+            let ids = self.store.ids(&log, seq, 1);
+            let ids = ids.map_err(|e| failed = Some(e)).ok()?;
             ids.first().filter(|x| x.0 == seq).map(|x| seq + x.1 as u64)
         });
+        if let Some(e) = failed {
+            return Err(anyhow::Error::msg(e).context(unread()));
+        }
         known.insert(stream.into(), (copy.clone(), held));
-        held
+        Ok(held)
     }
 }

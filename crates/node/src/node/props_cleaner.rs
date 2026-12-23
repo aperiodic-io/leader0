@@ -887,10 +887,7 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
             prop_assert!(waiting || bytes <= cap, "log {bytes} over the cap {cap}");
             let metrics = node.metrics();
             prop_assert!(metrics.contains("leader0_retention_copied_batches_total"));
-            prop_assert_eq!(
-                node.status().unwrap().logs,
-                node.store.frontiers(None).unwrap()
-            );
+            prop_assert_eq!(node.status().logs, node.store.frontiers(None).unwrap());
             // (the metric starts again with the process)
             cut.extend(node.forced.lock().keys().cloned());
             for (s, w) in written.iter().enumerate() {

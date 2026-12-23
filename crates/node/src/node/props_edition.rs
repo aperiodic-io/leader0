@@ -118,6 +118,55 @@ async fn a_node_keeps_an_owned_stream_s_checkpoint_through_retention() {
 }
 
 #[tokio::test]
+async fn a_copy_that_does_not_read_is_said_to_no_owner_as_a_short_one() {
+    // Why: a takeover ranks the copies by how far each node says it holds the log, and numbers
+    // on from the best; a hand-off's word is taken the same way. A node whose summary did
+    // not read handed the log on as held to 0: with the other copies behind, the new owner
+    // numbered over acknowledged entries.
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = community(d.path());
+    cfg.segment_size = 1 << 20;
+    let node = LocalNode::start(cfg).await.unwrap();
+    let owner = LogId {
+        stream: "s".into(),
+        writer: OWNER.into(),
+        epoch: 1,
+    };
+    let own = |q: u64| Control::Own {
+        stream: "s".into(),
+        epoch: 1,
+        log: vec![(1, 0)],
+        batch: Some(
+            Batch::encode(&owner, q, &[(q, &b"e"[..])])
+                .unwrap()
+                .to_vec(),
+        ),
+        gone: 0,
+        acked: q,
+        ckpt: None,
+        handed: false,
+    };
+    let promise = |epoch| Control::Promise {
+        stream: "s".into(),
+        epoch,
+    };
+    node.owned_control(promise(1)).await.unwrap();
+    for q in 0..4 {
+        node.owned_control(own(q)).await.unwrap();
+    }
+    // (as after a restart: nothing found before says how far the log is held)
+    node.held.lock().clear();
+    crate::test_util::unreadable(&node, "s").await;
+    let handed = node.handed_copy("s");
+    assert!(handed.is_err(), "{handed:?}");
+    let look = Control::Owned { stream: "s".into() };
+    for ask in [look, promise(2)] {
+        let answer = node.owned_control(ask.clone()).await;
+        assert!(answer.is_err(), "{ask:?}: {answer:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
     // Why: a node that got an owned stream by hand-off alone had no copy and said it
     // held none of it, and a takeover from such nodes started at 0. The copy a hand-off hands
