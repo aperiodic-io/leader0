@@ -1896,13 +1896,11 @@ fn decode_held<R: Record>(
         // (the whole of the door's room at most, as `Meter::admit`)
         let held = room.as_ref().map_or(0, |r| r.num_permits());
         let want = (copies + decoded).min(limit).saturating_sub(held);
-        if want > 0 {
-            let mut got = door.admitted.try_admit(want).ok_or(NO_ROOM)?;
-            if let Some(had) = room.take() {
-                got.merge(had);
-            }
-            *room = Some(got);
+        let mut got = door.admitted.try_admit(want).ok_or(NO_ROOM)?;
+        if let Some(had) = room.take() {
+            got.merge(had);
         }
+        *room = Some(got);
         Ok(n)
     };
     let out = decode_protobuf_in(body, Left::new(Some(&mut more)))?;
@@ -4881,6 +4879,89 @@ mod model {
         drop(node);
     }
 
+    /// Why: room is asked for only when what was given is used up, and only for what is
+    /// missing: asked for more, a request is told there is none while there is.
+    #[test]
+    fn a_request_asks_for_the_room_it_lacks_and_no_more() {
+        let asked = std::cell::RefCell::new(vec![]);
+        let mut room = |n: usize| {
+            asked.borrow_mut().push(n);
+            Ok(n.max(10))
+        };
+        let mut left = Left::new(Some(&mut room));
+        // (4 of 10 given; the other 6; 3 of the next 10; 9, of which 7 are there)
+        for n in [4, 6, 3, 9] {
+            left.bytes(n).unwrap();
+        }
+        assert_eq!(*asked.borrow(), [4, 3, 2]);
+    }
+
+    /// Why (`Bounded` of `DoorRoom`): a request holds its body, the strings copied out of it
+    /// and what it decodes to, in steps: let in with an ordinary one's, and, decoded, with what
+    /// it came to. One that comes to exactly all the door's room is let in.
+    #[tokio::test]
+    async fn a_protobuf_request_s_room_is_its_body_twice_and_what_it_decodes_to() {
+        let nowhere = || "127.0.0.1:1".parse().unwrap();
+        let (door, at): (Arc<Http>, _) = door_to(nowhere(), |_| {}).await;
+        let mut conn = TcpStream::connect(at).await.unwrap();
+        let begun = format!(
+            "POST /v1/traces HTTP/1.1\r\nhost: x\r\nauthorization: Bearer acme{PB}\r\ncontent-length: 1000\r\n\r\n\n"
+        );
+        conn.write_all(begun.as_bytes()).await.unwrap();
+        let let_in = 2 * 1000 + 8 * 1000 + (64 << 10);
+        let begun = async {
+            while door.admitted.held() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        (tokio::time::timeout(Duration::from_secs(20), begun).await).expect("its room");
+        assert_eq!(door.admitted.held(), let_in, "as it is let in");
+
+        let body = protobuf(&[span(1, 1, Some(&"c".repeat(500)))]);
+        let (compressed, step) = (10, 64 << 10);
+        let mut room = door.admitted.admit(1 << 20).await;
+        decode_held::<Span>(&door, &body, compressed, &mut room).unwrap();
+        let held = room.map(|r| r.num_permits());
+        assert_eq!(held, Some(compressed + 2 * body.len() + step), "decoded");
+
+        for (limit, fits) in [(step, Ok(1)), (step - 1, Err(PAST_ROOM))] {
+            let (door, _): (Arc<Http>, _) = door_to(nowhere(), |h| {
+                h.admitted = leader0_wire::rpc::Meter::new(limit);
+            })
+            .await;
+            let got = decode_held::<Span>(&door, &body, 0, &mut None);
+            assert_eq!(got.map(|d| d.records.len()), fits, "{limit}");
+        }
+    }
+
+    /// A tenancy that counts what is asked to be stored.
+    #[derive(Default)]
+    struct Asked(std::sync::atomic::AtomicU64);
+
+    impl leader0_gateway::admit::Held for Asked {
+        fn admit<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> leader0_gateway::admit::Fut<'a, Result<(), leader0_gateway::admit::Refused>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn rate(
+            &self,
+            _: u64,
+        ) -> leader0_gateway::admit::Fut<'_, Result<(), leader0_gateway::admit::Refused>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn meter(&self, _: leader0_gateway::admit::Use, _: u64) {}
+
+        fn meters(&self) -> bool {
+            false
+        }
+    }
+
     /// Why: a batch is a gateway's or a collector's, of many conversations: one whose stream
     /// refuses its spans for good (an owner has it; the tenant's quota) must not hold the
     /// others back. They are stored, and the answer is a partial success that counts the spans
@@ -4939,6 +5020,13 @@ mod model {
         let got = store(&door, &one, spans, STORE_FOR).await.ok();
         assert_eq!(got, Some((1, "at its quota: acme/q2".into())));
         assert_eq!(events(at, "acme/q1").await.len(), 2);
+        // a stream that said it has an owner is not asked again, nor its tenant charged for it
+        let asked = Arc::new(Asked::default());
+        let one = leader0_gateway::testkit::tenant_held(&door, 0, asked.clone());
+        let spans = (1..4).map(|n| span(3, n, Some("owned"))).collect();
+        let got = store(&door, &one, spans, STORE_FOR).await.ok();
+        assert_eq!(got.map(|g| g.0), Some(3));
+        assert_eq!(asked.0.load(std::sync::atomic::Ordering::Relaxed), 1);
         // no node to ask: the request's answer, to be sent again
         drop((client, node));
         let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |h| {
