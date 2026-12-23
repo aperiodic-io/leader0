@@ -4804,6 +4804,19 @@ pub async fn delete_through(mc: &MeshClient, i: usize, stream: &str) -> anyhow::
     }
 }
 
+#[when(regex = r"^within (\d+) seconds node (\d+) has copied (\d+) batches or more past a delete$")]
+pub async fn rewritten(w: &mut Mesh, secs: u64, i: usize, n: u64) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let got = metric(w, i, "leader0_retention_copied_batches_total").await as u64;
+        if got >= n {
+            return;
+        }
+        assert!(Instant::now() < end, "{got} batches copied");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[when(regex = r#"^stream "([\w./-]+)" is deleted through node (\d+)$"#)]
 pub async fn delete_stream(w: &mut Mesh, stream: String, node: usize) {
     let invoked = clock();
