@@ -13,8 +13,11 @@ pub enum Import {
     /// The streams with `prefix` the node knows, after `after`: those it holds nothing of any
     /// more too, whose writers go on where they were, and deleted ones.
     Streams { prefix: String, after: String },
-    /// What the node holds of a stream.
-    Held { stream: String },
+    /// What the node holds of a stream, its writer logs after `after`'s (writer, epoch).
+    Held {
+        stream: String,
+        after: Option<(String, u64)>,
+    },
     /// A log's batches from `from` on, those only the object store holds too: answered as
     /// `Kind::TimedBatches`, each with when it was accepted (0: not known). None: no more.
     Fetch { log: LogId, from: u64 },
@@ -23,8 +26,12 @@ pub enum Import {
         prefix: String,
         after: Option<(String, String)>,
     },
-    /// Batches to store, `encode_timed_batches`' body after the head.
-    Take { token: Option<u64> },
+    /// Batches to store, `encode_timed_batches`' body after the head. `keep`: an owned stream's
+    /// checkpoint, from which the node's retention keeps it as the source's does.
+    Take {
+        token: Option<u64>,
+        keep: Option<u64>,
+    },
     /// What a stream's batches do not say, once the node has them. Answered once it is on disk.
     Settle {
         token: Option<u64>,
@@ -46,8 +53,8 @@ pub enum Import {
 pub struct Settle {
     /// It is deleted below this epoch.
     pub floor: u64,
-    /// (writer, epoch, sequence): what a log lacks below the sequence is gone for good.
-    pub begins: Vec<(String, u64, u64)>,
+    /// (writer, epoch, from, to): what a log lacks of the range is gone for good.
+    pub gone: Vec<(String, u64, u64, u64)>,
 }
 
 /// A reader group's position in a stream.
@@ -64,9 +71,9 @@ pub struct Position {
 pub struct HeldLog {
     pub writer: String,
     pub epoch: u64,
-    /// Retention took it to here.
-    pub trimmed: u64,
-    /// It is whole to here.
+    /// The ranges retention took. What lies between two and is not held may still be written.
+    pub gone: Vec<(u64, u64)>,
+    /// It is whole to here, but for those.
     pub whole: u64,
     /// One past the highest sequence on its disk.
     pub end: u64,
@@ -84,6 +91,7 @@ pub enum Imported {
     Held {
         floor: u64,
         logs: Vec<HeldLog>,
+        more: bool,
         /// An owned stream's copy as the node hands it over (`Control::Own`), which goes to the
         /// target's nodes in an `Import::Own`.
         own: Option<Box<Control>>,

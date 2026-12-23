@@ -816,7 +816,17 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 c1.rpc_timeout = std::time::Duration::from_secs(30);
                 Ok(c)
             };
-            let (from, to) = (client(&from)?, client(&cluster)?);
+            let (source, target) = (client(&from)?, client(&cluster)?);
+            // (each file's CA, once both clients have set their own)
+            let mut cas = vec![];
+            for f in [&from, &cluster] {
+                cas.extend(read_json::<ClusterFile>(f)?.ca);
+            }
+            if !cas.is_empty() {
+                let cas: Vec<&std::path::Path> = cas.iter().map(|c| c.as_ref()).collect();
+                crate::transport::trust_all(&cas)?;
+            }
+            let (from, to) = (source, target);
             for p in prefix {
                 let c = crate::import::copy(&from, &to, &p, token).await?;
                 println!(

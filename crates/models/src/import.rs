@@ -2,9 +2,10 @@
 //! log's prefix in both clusters (the Suspend model), copies what the source holds of it to each
 //! of the target's nodes, and lifts the target's suspension. Its writers and readers go on there.
 //!
-//! The source's log is one of five: some of it gone with retention, a gap in it that its writer
-//! has yet to fill (what is past it was acknowledged all the same), both, all of it gone, or some
-//! of what its nodes dropped still held by its object store. A log of an older epoch was deleted
+//! The source's log is one of six: some of it gone with retention, a gap in it that its writer
+//! has yet to fill (what is past it was acknowledged all the same), both, in either order (retention
+//! goes by when a batch arrived), all of it gone, or some of what its nodes dropped still held by
+//! its object store. A log of an older epoch was deleted
 //! in the source, and its writer sends a batch of it again. An earlier run of the importer died
 //! with a request on its way.
 //!
@@ -25,11 +26,11 @@
 //! Its rules, a switch each:
 //! - `past_gap`: the log is copied as repair does, and not as a reader reads it. Off: what is past
 //!   a gap stays behind.
-//! - `begins`: each node is told where the log begins. Off: a reader waits for what is gone.
+//! - `begins`: each node is told what is gone. Off: a reader waits for it.
 //! - `batches_first`: and is told so once it has the batches. Off: what the object store holds is
 //!   refused as gone.
-//! - `gap_stays`: it begins where the source's log is whole from, and not at the first batch the
-//!   source holds. Off: a gap is taken for gone, and its writer refused.
+//! - `gap_stays`: it is told of each range that is gone, and not that all below the last is. Off: a
+//!   gap between them is taken for gone, and its writer refused.
 //! - `every`: every node is told, as no repair says it. Off: the other's readers wait.
 //! - `on_disk`: a node answers once that is on disk. Off: a node that starts again forgot it.
 //! - `floors`: the source's deletes are copied. Off: a deleted log's batch comes back.
@@ -42,9 +43,16 @@
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
 const NODES: usize = 2;
-/// The source's logs: gone from its nodes below, and the batches held (a bit each) of 0, 1 and 2
-/// (one below that is its object store's).
-const SOURCES: [(u8, u8); 5] = [(1, 0b110), (0, 0b101), (1, 0b100), (3, 0), (2, 0b110)];
+/// The source's logs: which of the batches 0, 1 and 2 (a bit each) its nodes dropped, and which it
+/// holds (one that is both is its object store's).
+const SOURCES: [(u8, u8); 6] = [
+    (0b001, 0b110),
+    (0, 0b101),
+    (0b001, 0b100),
+    (0b100, 0b001),
+    (0b111, 0),
+    (0b011, 0b110),
+];
 /// The log's next batch once the target is open.
 const NEXT: u8 = 3;
 
@@ -52,7 +60,7 @@ const NEXT: u8 = 3;
 struct Node {
     /// The log's batches, on disk as they are answered.
     held: u8,
-    /// Gone below, as the node goes by it and as its disk has it.
+    /// The batches that are gone, as the node goes by it and as its disk has it.
     gone: u8,
     gone_disk: u8,
     /// The deleted log: its floor, and its batch.
@@ -106,7 +114,7 @@ const ON: Import = Import {
 /// How far a log is whole: up to the first batch that is neither held nor gone.
 fn whole(gone: u8, held: u8) -> u8 {
     (0..=NEXT)
-        .find(|&q| q >= gone && held & (1 << q) == 0)
+        .find(|&q| (gone | held) & (1 << q) == 0)
         .unwrap_or(NEXT + 1)
 }
 
@@ -120,7 +128,7 @@ impl Import {
     /// A write of batch `q` that node `i` takes, or refuses as gone (`Store::reserve`).
     fn write(&self, s: &State, i: usize, q: u8) -> State {
         let mut ns = *s;
-        if q < s.node[i].gone {
+        if s.node[i].gone & (1 << q) != 0 {
             ns.refused = true;
         } else {
             ns.node[i].held |= 1 << q;
@@ -163,9 +171,9 @@ impl Model for Import {
                 if !n.batches {
                     let read = match self.past_gap {
                         true => held,
-                        false => held & ((1 << whole(gone, held)) - 1),
+                        false => held & !(u8::MAX << whole(gone, held)),
                     };
-                    let read = read & !((1 << n.gone) - 1);
+                    let read = read & !n.gone;
                     to(Node {
                         held: n.held | read,
                         batches: true,
@@ -178,13 +186,13 @@ impl Model for Import {
                     && (self.every || i == 0)
                     && (n.batches || !self.batches_first)
                 {
-                    let begin = match self.gap_stays {
+                    let told = match self.gap_stays {
                         true => gone,
-                        false => (held.trailing_zeros() as u8).min(NEXT),
+                        false => u8::MAX.checked_shr(gone.leading_zeros()).unwrap_or(0),
                     };
-                    let gone_disk = if self.on_disk { begin } else { n.gone_disk };
+                    let gone_disk = if self.on_disk { told } else { n.gone_disk };
                     to(Node {
-                        gone: begin,
+                        gone: told,
                         gone_disk,
                         begins: true,
                         ..n
@@ -201,7 +209,7 @@ impl Model for Import {
             }
             // Repair
             let theirs = s.node[1 - i];
-            let lacks = theirs.held & !n.held & !((1 << n.gone) - 1);
+            let lacks = theirs.held & !n.held & !n.gone;
             if lacks != 0 || (theirs.old && !n.old && !n.floor) {
                 to(Node {
                     held: n.held | lacks,
@@ -219,7 +227,7 @@ impl Model for Import {
             if s.open {
                 // Fill, Next
                 for q in [1, NEXT] {
-                    if q >= gone && held & (1 << q) == 0 && s.acked & (1 << q) == 0 && !s.refused {
+                    if (gone | held) & (1 << q) == 0 && s.acked & (1 << q) == 0 && !s.refused {
                         out.push(self.write(s, i, q));
                     }
                 }

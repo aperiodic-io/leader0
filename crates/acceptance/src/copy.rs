@@ -52,6 +52,19 @@ pub async fn resumes_there(w: &mut Mesh, prefix: String) {
     let args = ["resume", "--token", TOKEN, "--prefix", &prefix];
     let (ok, said) = operator(other, &args).await;
     assert!(ok, "{said}");
+    // (a node that has not heard of it yet says "ask again later", which the steps' reads do not)
+    let token = TOKEN.parse().unwrap();
+    let asked = Control::Suspension { prefix, token };
+    let until = Instant::now() + Duration::from_secs(20);
+    for node in 0..other.n {
+        loop {
+            match other.client().control(node, &asked).await {
+                Ok(ControlResp::Suspension { now: Some(s), .. }) if s.level.is_none() => break,
+                r => assert!(Instant::now() < until, "node {node}: {r:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 #[when(regex = r#"^the operator copies prefix "([\w/-]+)" to the other cluster$"#)]

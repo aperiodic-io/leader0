@@ -9,7 +9,9 @@ use leader0_wire::import::{HeldLog, Import, Imported, Position, Settle};
 use std::collections::BTreeSet;
 
 /// Streams, or positions, an answer names at most.
-const PAGE: usize = 1000;
+const PAGE: usize = if cfg!(test) { 2 } else { 1000 };
+/// Writer logs an answer names at most: a stream may have a million, retired ones counted.
+const LOGS: usize = if cfg!(test) { 2 } else { 20_000 };
 
 impl<A: Addon> LocalNode<A> {
     /// Serves a copy's request, which only the cluster's token may make.
@@ -18,21 +20,28 @@ impl<A: Addon> LocalNode<A> {
         let answer = match req {
             Import::Streams { prefix, after } => {
                 let (names, more) = self.store.known(&prefix, &after, PAGE)?;
-                let node = self.cfg.id;
-                Imported::Streams { node, names, more }
+                let mut names: BTreeSet<String> = names.into_iter().collect();
+                let cold = self.remote_logs(b"").await?.into_iter().map(|l| l.stream);
+                names.extend(cold.filter(|s| *s > after && s.starts_with(&prefix)));
+                Imported::Streams {
+                    node: self.cfg.id,
+                    more: more || names.len() > PAGE,
+                    names: names.into_iter().take(PAGE).collect(),
+                }
             }
-            Import::Held { stream } => self.held_for_copy(&stream)?,
+            Import::Held { stream, after } => self.held_for_copy(&stream, after).await?,
             Import::Fetch { log, from } => {
                 let (times, batches) = self.fetch_for_copy(&log, from).await?;
                 let body = encode_timed_batches(&times, &batches);
                 return Ok(Frame::new(Kind::TimedBatches, f.req_id, body));
             }
             Import::Positions { prefix, after } => self.positions_for_copy(&prefix, after)?,
-            Import::Take { token } => self.take_copied(token, tail).await?,
+            Import::Take { token, keep } => self.take_copied(token, keep, tail).await?,
             Import::Own { token, own } => {
-                let Control::Own { stream, .. } = &*own else {
+                let Control::Own { stream, ckpt, .. } = &*own else {
                     bail!("a copy hands over a Control::Own")
                 };
+                let handed = *ckpt;
                 let _admitted = self.admit_copy(stream, token)?;
                 // (as a hand-off's: one fenced at a newer owner, or deleted, keeps its own)
                 let answer = self.owned_control(*own).await?;
@@ -40,6 +49,12 @@ impl<A: Addon> LocalNode<A> {
                 ensure!(
                     matches!(&answer, ControlResp::Copy { refused, .. } if refused.as_ref().is_none_or(kept)),
                     "the owner's copy is not taken: {answer:?}"
+                );
+                // (a checkpoint the node does not hold is dropped, and an owner could not build
+                // its state here)
+                ensure!(
+                    matches!(&answer, ControlResp::Copy { refused, ckpt, .. } if refused.is_some() || *ckpt >= handed),
+                    "the log from the owner's checkpoint {handed:?} on is not here: {answer:?}"
                 );
                 Imported::Done
             }
@@ -73,65 +88,96 @@ impl<A: Addon> LocalNode<A> {
         self.admit_import(stream, token)
     }
 
-    fn held_for_copy(&self, stream: &str) -> Result<Imported> {
-        let here: HashMap<LogId, (u64, u64)> = (self.store.frontiers(Some(stream)).into_iter())
-            .map(|f| (f.log, (f.contiguous, f.high)))
-            .collect();
-        let (ends, _) = self.store.ends(stream)?;
-        let logs = ends.into_iter().map(|(l, (trimmed, _))| {
-            // (none: retention took all of it. Its end is not that of `ends`, which counts a
-            // batch still on its way to the disk)
-            let (whole, end) = here.get(&l).copied().unwrap_or_default();
-            HeldLog {
-                writer: l.writer,
-                epoch: l.epoch,
-                trimmed,
-                whole: whole.max(trimmed),
-                end: end.max(trimmed),
+    /// A log the node's disk knows nothing of, and its object store does, too (a node replaced
+    /// empty: `read_tier_cold`).
+    async fn held_for_copy(&self, stream: &str, after: Option<(String, u64)>) -> Result<Imported> {
+        let floor = self.store.floor(stream);
+        let mut held = self.store.logs_held(stream).map_err(anyhow::Error::msg)?;
+        let mut key = (stream.len() as u16).to_le_bytes().to_vec();
+        key.extend_from_slice(stream.as_bytes());
+        for log in self.remote_logs(&key).await? {
+            let db = self.store.db();
+            let first = db.remote_after(&log, 0).map_err(anyhow::Error::msg)?;
+            let ends = db.remote_ends(&log).map_err(anyhow::Error::msg)?;
+            if let Some(((_, row), (_, end))) = first.zip(ends)
+                && log.epoch >= floor
+            {
+                let first = row.from;
+                let (writer, epoch) = (log.writer, log.epoch);
+                (held.entry((writer.clone(), epoch))).or_insert_with(|| HeldLog {
+                    writer,
+                    epoch,
+                    gone: if first > 0 { vec![(0, first)] } else { vec![] },
+                    whole: 0,
+                    end,
+                });
             }
-        });
+        }
+        let mut logs = held.into_iter().filter(|(k, _)| Some(k) > after.as_ref());
+        let page: Vec<_> = logs.by_ref().take(LOGS).map(|(_, l)| l).collect();
         Ok(Imported::Held {
-            floor: self.store.floor(stream),
-            logs: logs.collect(),
+            floor,
+            logs: page,
+            more: logs.next().is_some(),
             own: self.handed_copy(stream)?.map(Box::new),
         })
     }
 
-    /// The log's batches from `from` on that this node's log holds, or the object store's where
-    /// that begins earlier: about half a frame of them, or none.
+    /// The logs the object store holds chunks of, of a tier stream (`read_tier_cold` reads no
+    /// other's there), whose key begins with `key`: all of them, as the store is looked at first.
+    async fn remote_logs(&self, key: &[u8]) -> Result<Vec<LogId>> {
+        let Some(u) = &self.uploader else {
+            return Ok(vec![]);
+        };
+        u.adopted(self).await?;
+        let logs = self.store.db().remote_logs(key);
+        let mut logs = logs.map_err(anyhow::Error::msg)?;
+        logs.retain(|l| self.tier_class(&l.stream));
+        Ok(logs)
+    }
+
+    /// The log's batches from `from` on, or none past it: about half a frame of them, up to the
+    /// first hole. What this node's log lacks there the object store may hold, so the next ask,
+    /// from the hole, looks there first.
     async fn fetch_for_copy(&self, log: &LogId, from: u64) -> Result<(Vec<u64>, Bytes)> {
         let max = MAX_FRAME_BYTES / 2;
         let here = (self.log_batches_shared(log, from, max, leader0_storage::Lsn::MAX))
             .map_err(anyhow::Error::msg)?;
-        let mut of: Vec<(u64, Bytes)> = (here.into_iter())
-            .map(|(b, lsn)| (self.store.time_at(lsn).unwrap_or(0), b))
-            .collect();
-        if let Some(u) = &self.uploader {
+        let mut of = vec![];
+        for (b, lsn) in here {
+            of.push((self.store.time_at(lsn).unwrap_or(0), Batch::parse(b)?));
+        }
+        of.retain(|(_, b)| b.end_seq() > from);
+        let first = |of: &[(u64, Batch)]| of.first().map_or(u64::MAX, |(_, b)| b.id.first_seq);
+        if first(&of) > from
+            && let Some(u) = &self.uploader
+        {
             u.adopted(self).await?;
-            let cold = u
-                .read_cold(self, log, from, &crate::obj::BACKGROUND)
-                .await?;
-            let first = |b: Option<&Bytes>| match b {
-                Some(b) => Batch::parse(b.clone()).map(|b| b.id.first_seq),
-                None => Ok(u64::MAX),
-            };
-            if let Some(c) = cold
-                && first(c.batches.first())? < first(of.first().map(|x| &x.1))?
-            {
-                of = c.accept_ms.into_iter().zip(c.batches).collect();
+            let read = u.read_cold(self, log, from, &crate::obj::BACKGROUND);
+            if let Some(c) = read.await? {
+                let mut cold = vec![];
+                for (at, b) in c.accept_ms.into_iter().zip(c.batches) {
+                    let b = Batch::parse(b)?;
+                    // (a chunk is whole: it may begin before)
+                    if b.end_seq() > from {
+                        cold.push((at, b));
+                    }
+                }
+                if first(&cold) < first(&of) {
+                    of = cold;
+                }
             }
         }
-        let (mut times, mut out) = (vec![], BytesMut::new());
+        let (mut times, mut out, mut end) = (vec![], BytesMut::new(), first(&of));
         for (at, b) in of {
-            if Batch::parse(b.clone())?.end_seq() <= from {
-                continue; // (a chunk is whole: it may begin before)
-            }
-            if !times.is_empty() && out.len() + b.len() > max {
+            let full = !times.is_empty() && out.len() + b.bytes.len() > max;
+            if full || b.id.first_seq > end {
                 break;
             }
+            end = b.end_seq();
             times.push(at);
-            out.put_u32_le(b.len() as u32);
-            out.put_slice(&b);
+            out.put_u32_le(b.bytes.len() as u32);
+            out.put_slice(&b.bytes);
         }
         Ok((times, out.freeze()))
     }
@@ -178,7 +224,12 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// Stores a copy's batches as a restore's are, unfenced and each with when it was accepted.
-    async fn take_copied(&self, token: Option<u64>, body: Bytes) -> Result<Imported> {
+    async fn take_copied(
+        &self,
+        token: Option<u64>,
+        keep: Option<u64>,
+        body: Bytes,
+    ) -> Result<Imported> {
         let (times, mut rest) = decode_timed_batches(body)?;
         let mut batches = vec![];
         for at in times {
@@ -191,6 +242,16 @@ impl<A: Addon> LocalNode<A> {
         let _admitted = (streams.iter())
             .map(|s| self.admit_copy(s, token))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(k) = keep {
+            for s in &streams {
+                let k = self.store.kept(s).map_or(k, |at| at.min(k));
+                self.store.keep(s, Some(k));
+            }
+        }
+        // (as repair's: what retention needs to free any room is not taken)
+        let bytes = batches.iter().map(|b| b.bytes.len() as u64).sum();
+        let _taken = (self.gate.repair(bytes))
+            .context("the disk is under the write gate's floor: copy again once there is room")?;
         let stored = batches.iter().map(|b| self.store_local(b, false));
         let mut expired = vec![];
         for (i, stored) in futures::future::join_all(stored)
@@ -207,8 +268,8 @@ impl<A: Addon> LocalNode<A> {
         Ok(Imported::Took { expired })
     }
 
-    /// The stream's delete floor and where its logs begin, on disk as this returns (the Import
-    /// model, `floors`, `begins` and `on_disk`).
+    /// The stream's delete floor and what its logs lack for good, on disk as this returns, with
+    /// all the node took before (the Import model, `floors`, `begins` and `on_disk`).
     async fn settle_copied(&self, stream: &str, with: Settle) -> Result<()> {
         if with.floor > self.store.floor(stream) {
             let below = with.floor - 1;
@@ -217,17 +278,312 @@ impl<A: Addon> LocalNode<A> {
                 self.deleted(stream, epoch, at);
             }
         }
-        for (writer, epoch, seq) in with.begins {
+        for (writer, epoch, lo, hi) in with.gone {
             let stream = stream.into();
-            self.store.gone_below(
-                &LogId {
-                    stream,
-                    writer,
-                    epoch,
-                },
-                seq,
-            );
+            let log = LogId {
+                stream,
+                writer,
+                epoch,
+            };
+            self.store.gone_between(&log, lo, hi);
         }
         self.checkpoint().await
+    }
+}
+
+#[cfg(test)]
+mod model {
+    use super::*;
+
+    type Node = Arc<LocalNode>;
+
+    async fn open(dir: &std::path::Path, with: impl FnOnce(&mut NodeConfig)) -> Node {
+        let mut c = NodeConfig::single(0, "a", dir.into(), "t".into());
+        c.segment_size = 1 << 20;
+        with(&mut c);
+        LocalNode::open(c).await.unwrap()
+    }
+
+    async fn ask(node: &Node, req: Import, batches: &[Bytes]) -> Result<Imported> {
+        let (mut body, times) = (BytesMut::new(), vec![7; batches.len()]);
+        for b in batches {
+            body.put_u32_le(b.len() as u32);
+            body.put_slice(b);
+        }
+        let tail = encode_timed_batches(&times, &body);
+        let f = Frame::new(Kind::Import, 1, encode_owner(&req, &tail));
+        Ok(serde_json::from_slice(&node.import(f).await?.body)?)
+    }
+
+    const TAKE: Import = Import::Take {
+        token: None,
+        keep: None,
+    };
+
+    fn log(stream: &str, writer: &str) -> LogId {
+        let (stream, writer, epoch) = (stream.into(), writer.into(), 1);
+        LogId {
+            stream,
+            writer,
+            epoch,
+        }
+    }
+
+    fn batch(log: &LogId, seq: u64) -> Bytes {
+        Batch::encode(
+            log,
+            seq,
+            &[(seq, format!("{}{seq}", log.writer).as_bytes())],
+        )
+        .unwrap()
+    }
+
+    async fn append(node: &Node, log: &LogId, seqs: &[u64]) {
+        for &q in seqs {
+            assert!(node.append(1, batch(log, q)).await.is_success(), "{q}");
+        }
+    }
+
+    /// The first sequences a node gives of a log, asked as the copier does until there is no more.
+    async fn given(node: &Node, log: &LogId) -> Vec<u64> {
+        let (mut all, mut from) = (vec![], 0);
+        loop {
+            let (times, mut rest) = node.fetch_for_copy(log, from).await.unwrap();
+            if times.is_empty() {
+                return all;
+            }
+            for at in times {
+                let len = rest.get_u32_le() as usize;
+                let b = Batch::parse(rest.split_to(len)).unwrap();
+                assert!(
+                    b.end_seq() > from && at > 0,
+                    "from {from}: {}",
+                    b.id.first_seq
+                );
+                all.push(b.id.first_seq);
+                from = b.end_seq();
+            }
+        }
+    }
+
+    async fn held(node: &Node, stream: &str) -> Vec<HeldLog> {
+        let (mut all, mut after) = (vec![], None);
+        loop {
+            let stream = stream.into();
+            match ask(node, Import::Held { stream, after }, &[])
+                .await
+                .unwrap()
+            {
+                Imported::Held { logs, more, .. } => {
+                    assert!(logs.len() <= LOGS);
+                    all.extend(logs);
+                    if !more {
+                        return all;
+                    }
+                }
+                r => panic!("{r:?}"),
+            }
+            after = all.last().map(|l| (l.writer.clone(), l.epoch));
+        }
+    }
+
+    /// Why: a stream, a writer's log or a position left off the end of a page is left behind for
+    /// good, and one frame does not hold those of a large prefix.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_page_together_names_all_of_it_once() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let names = ["a/", "a/1", "a/2", "a/3", "a/4"];
+        for s in ["a", "b/1"].iter().chain(&names) {
+            append(&node, &log(s, "w"), &[0]).await;
+            let cursor = node.store.cursor_at(s, u64::MAX);
+            node.commit_ranked("g", s, &cursor, 0).await.unwrap();
+        }
+        for w in ["v", "x", "y", "z"] {
+            append(&node, &log("a/1", w), &[0]).await;
+        }
+        let (mut got, mut after) = (vec![], String::new());
+        loop {
+            let prefix = "a/".into();
+            let r = ask(&node, Import::Streams { prefix, after }, &[]).await;
+            let Imported::Streams { names, more, .. } = r.unwrap() else {
+                panic!("not streams")
+            };
+            assert_eq!(names.len(), if more { PAGE } else { 1 });
+            got.extend(names);
+            if !more {
+                break;
+            }
+            after = got.last().unwrap().clone();
+        }
+        assert_eq!(got, names);
+        let (mut got, mut after) = (vec![], None);
+        loop {
+            let prefix = "a/".into();
+            let r = ask(&node, Import::Positions { prefix, after }, &[]).await;
+            let Imported::Positions { of, more } = r.unwrap() else {
+                panic!("not positions")
+            };
+            assert_eq!(of.len(), if more { PAGE } else { 1 });
+            got.extend(of);
+            if !more {
+                break;
+            }
+            after = got
+                .last()
+                .map(|p: &Position| (p.group.clone(), p.stream.clone()));
+        }
+        assert_eq!(got.iter().map(|p| &p.stream).collect::<Vec<_>>(), names);
+        assert_eq!(got[1].cursor, [("w".to_string(), 1, 1)]);
+        let logs = held(&node, "a/1").await;
+        let writers: Vec<_> = logs.iter().map(|l| &*l.writer).collect();
+        assert_eq!(writers, ["v", "w", "x", "y", "z"]);
+        assert!(
+            logs.iter()
+                .all(|l| (l.whole, l.end) == (1, 1) && l.gone.is_empty())
+        );
+    }
+
+    /// Why (the Import model, `gap_stays`): retention goes by when a batch arrived, so what it
+    /// took may lie on both sides of a gap that its writer has yet to fill. The gap taken for
+    /// gone, the writer is refused in the target, or its batch, taken by the source meanwhile, is
+    /// left out of the last copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gap_between_two_ranges_that_are_gone_stays_a_gap() {
+        let d = tempfile::tempdir().unwrap();
+        let from = open(&d.path().join("a"), |_| ()).await;
+        let l = log("a/s", "w");
+        append(&from, &l, &[1, 3]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        append(&from, &l, &[0]).await;
+        let one = batch(&l, 0).len() as u64;
+        from.store.trim_stream("a/s", Some(one), None, 0);
+        assert_eq!(given(&from, &l).await, [0]);
+        let logs = held(&from, "a/s").await;
+        assert_eq!(logs[0].gone, [(1, 2), (3, 4)]);
+        assert_eq!((logs[0].whole, logs[0].end), (2, 4));
+
+        let to = open(&d.path().join("b"), |_| ()).await;
+        ask(&to, TAKE, &[batch(&l, 0)]).await.unwrap();
+        let gone = (logs[0].gone.iter()).map(|&(lo, hi)| ("w".to_string(), 1, lo, hi));
+        let settle = Import::Settle {
+            token: None,
+            stream: "a/s".into(),
+            with: Settle {
+                floor: 0,
+                gone: gone.collect(),
+            },
+        };
+        ask(&to, settle.clone(), &[]).await.unwrap();
+        assert_eq!(held(&to, "a/s").await, logs);
+        let Imported::Took { expired } =
+            ask(&to, TAKE, &[batch(&l, 1), batch(&l, 0), batch(&l, 3)])
+                .await
+                .unwrap()
+        else {
+            panic!("not taken")
+        };
+        assert_eq!(expired, [0, 2]);
+        append(&to, &l, &[2, 4]).await;
+        // (told again, what it holds by now stays)
+        ask(&to, settle, &[]).await.unwrap();
+        assert_eq!(given(&to, &l).await, [0, 2, 4]);
+        assert_eq!(held(&to, "a/s").await[0].whole, 5);
+    }
+
+    fn tiered(c: &mut NodeConfig, store: &std::path::Path) {
+        std::fs::create_dir_all(store).unwrap();
+        let url = format!("file://{}", store.display());
+        c.object_store = Some(serde_json::from_value(serde_json::json!({"url": url})).unwrap());
+        let class = serde_json::json!({"retention_ms": 3_600_000, "tier": true});
+        (c.streams).insert("a/s".into(), serde_json::from_value(class).unwrap());
+    }
+
+    /// Why (the Import model, `batches_first`): of a tier stream the object store alone may hold
+    /// what lies between two batches still on the disk, or, once each of its nodes was replaced,
+    /// all of it: passed over, it is taken for gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_object_store_alone_holds_is_given_wherever_it_lies() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = open(&d.path().join("a"), |c| tiered(c, store.path())).await;
+        let l = log("a/s", "w");
+        append(&node, &l, &[1, 2]).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let between = crate::store::now_ms() - 200;
+        append(&node, &l, &[0, 3]).await;
+        node.upload_pass().await.unwrap();
+        assert_eq!(given(&node, &l).await, [0, 1, 2, 3]);
+        node.apply_retention_at(between + 3_600_000).await.unwrap();
+        assert_eq!(held(&node, "a/s").await[0].gone, [(1, 3)]);
+        assert_eq!(given(&node, &l).await, [0, 1, 2, 3]);
+        node.shutdown().await;
+
+        let node = open(&d.path().join("empty"), |c| tiered(c, store.path())).await;
+        let prefix = "a/".into();
+        let after = String::new();
+        let r = ask(&node, Import::Streams { prefix, after }, &[]).await;
+        let Imported::Streams { names, more, .. } = r.unwrap() else {
+            panic!("not streams")
+        };
+        assert_eq!((names, more), (vec!["a/s".to_string()], false));
+        let logs = held(&node, "a/s").await;
+        assert_eq!((logs[0].whole, logs[0].end), (0, 4));
+        assert!(logs[0].gone.is_empty());
+        assert_eq!(given(&node, &l).await, [0, 1, 2, 3]);
+    }
+
+    /// Why: a copy writes as much as a prefix holds. Past the room retention needs to free any,
+    /// the log's next write would fail, and the node with it, for every tenant on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_waits_for_room_on_the_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let l = log("a/s", "w");
+        node.gate.look(Some(0), None);
+        let e = ask(&node, TAKE, &[batch(&l, 0)]).await.unwrap_err();
+        assert!(e.to_string().contains("write gate"), "{e}");
+        assert!(given(&node, &l).await.is_empty());
+        node.gate.look(None, None);
+        ask(&node, TAKE, &[batch(&l, 0)]).await.unwrap();
+        assert_eq!(given(&node, &l).await, [0]);
+    }
+
+    /// Why: an owned stream's next owner builds its state from the checkpoint on. The target's
+    /// retention knows of none until the owner's copy comes, which is last; and a copy that came
+    /// too late for it is not to be taken for one that is whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owned_stream_is_kept_from_its_checkpoint_while_it_is_copied() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let l = log("a/s", crate::proto::OWNER);
+        let all: Vec<Bytes> = (0..4).map(|q| batch(&l, q)).collect();
+        let own = || Import::Own {
+            token: None,
+            own: Box::new(Control::Own {
+                stream: "a/s".into(),
+                epoch: 1,
+                log: vec![(1, 0)],
+                batch: None,
+                gone: 0,
+                acked: 4,
+                ckpt: Some(1),
+                handed: true,
+            }),
+        };
+        let take = |k| Import::Take {
+            token: None,
+            keep: Some(k),
+        };
+        ask(&node, take(1), &all).await.unwrap();
+        ask(&node, take(2), &all[..1]).await.unwrap();
+        node.store.trim_stream("a/s", Some(0), None, 0);
+        assert_eq!(given(&node, &l).await, [1, 2, 3]);
+        ask(&node, own(), &[]).await.unwrap();
+
+        let node = open(&d.path().join("late"), |_| ()).await;
+        ask(&node, TAKE, &all).await.unwrap();
+        node.store.trim_stream("a/s", Some(0), None, 0);
+        let e = ask(&node, own(), &[]).await.unwrap_err();
+        assert!(e.to_string().contains("from the owner's checkpoint"), "{e}");
     }
 }

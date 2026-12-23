@@ -230,6 +230,11 @@ impl Store {
     /// the node then says less than it holds (which no owner takes for more) until an owner
     /// tells it again.
     pub fn gone_below(&self, log: &LogId, seq: u64) {
+        self.gone_between(log, 0, seq);
+    }
+
+    /// `gone_below`, of what the log lacks of `lo..hi`.
+    pub fn gone_between(&self, log: &LogId, lo: u64, hi: u64) {
         let mut g = self.inner.lock();
         let inner = &mut *g;
         if inner.wake_log(&self.db, &self.reader, log, false).is_err()
@@ -239,16 +244,22 @@ impl Store {
         }
         let ix = inner.intern(log);
         inner.join(ix);
+        let mut at = lo;
         loop {
-            let lo = inner.logs[ix as usize].contiguous();
-            // up to the next batch it holds (`trim_log` moves the log's end on past it); an
-            // index that does not read: nothing more goes, and the node says what it holds
-            let next = inner.overlap(&self.reader, ix, lo, seq);
-            let hi = next.map_or(lo, |n| n.map_or(seq, |(first, _)| first));
-            if hi <= lo {
+            at = at.max(inner.logs[ix as usize].contiguous());
+            if at >= hi {
                 return;
             }
-            inner.trim_log(&self.reader, ix, lo, hi);
+            // up to the next batch it holds, and on past it; an index that does not read:
+            // nothing more goes, and the node says what it holds
+            let Ok(next) = inner.overlap(&self.reader, ix, at, hi) else {
+                return;
+            };
+            let (first, end) = next.map_or((hi, hi), |(s, e)| (s, s + e.count as u64));
+            if first > at {
+                inner.trim_log(&self.reader, ix, at, first);
+            }
+            at = end;
         }
     }
 

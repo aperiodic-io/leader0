@@ -3402,21 +3402,21 @@ nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.
 
 ## A prefix copied into another cluster: `Import` (`crates/models/src/import.rs`)
 
-**Model.** One log of five kinds in the source (trimmed, with a gap, both, gone, some of it only in
+**Model.** One log of six kinds in the source (trimmed, with a gap, both in either order, gone, some of it only in
 the object store), a deleted log whose writer retries, two nodes of the target, a dead run's
 request that arrives late, a crash, and writers that go on in the target. **Invariants** `Whole`
 (every batch the source holds), `Reads` (a reader gets to the end, or to a gap the source has),
 `Taken` (the gap's batch is taken from its writer), `Deleted` (nothing deleted returns), `Quiet`
-(nothing is stored under another run's suspension). `MC_import`: 1,328 states.
+(nothing is stored under another run's suspension). `MC_import`: 1,664 states.
 
 **Rules, each a switch with a config that turns it off and fails:**
 
 | Rule | Fails | Code |
 |---|---|---|
 | `past_gap`: the log is copied past its gaps | `Whole` | `LocalNode::fetch_for_copy` |
-| `begins`: each node is told where the log begins | `Reads` | `Import::Settle` |
+| `begins`: each node is told what is gone | `Reads` | `Import::Settle` |
 | `batches_first`: once it has the batches | `Whole` | `cluster::import::copy_stream` |
-| `gap_stays`: a gap is not taken for gone | `Taken` | `HeldLog::trimmed` |
+| `gap_stays`: a gap between two ranges that are gone is not taken for gone | `Taken` | `HeldLog::gone`, `Store::gone_between` |
 | `every`: every node is told | `Reads` | `copy_stream` |
 | `on_disk`: a node answers once it is on disk | `Reads` | `LocalNode::settle_copied` |
 | `floors`: the deletes are copied | `Deleted` | the same |
@@ -3424,7 +3424,8 @@ request that arrives late, a crash, and writers that go on in the target. **Inva
 
 **The code against it.** `import::model_copy` (random logs with gaps, trims and deletes copied over
 and over into a node whose disk is taken as a kill leaves it, compared with the source; an owner's
-copy; accept times from the object store; the token); `suspend::model`; `features/copy.feature`
+copy; accept times from the object store; the token; a stream deleted in the target alone); `node::import::model` (pages, a gap
+between two ranges that are gone, what only the object store holds, the write gate, a checkpoint kept); `suspend::model`; `features/copy.feature`
 on two clusters of three nodes.
 
 Not verified: a source whose nodes hold a batch of one identity with different bytes (the copy
