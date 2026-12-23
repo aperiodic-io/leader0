@@ -11,9 +11,10 @@
 //!   (`ALIASES`) where it has none, the rest a map within `MAX_ATTRIBUTES`), a span's events and
 //!   links, the message content wherever it was sent (`Content`) as one list in and one out,
 //!   and its resource's attributes whole (`service.name` among them).
-//! - **Answers.** 200 `{}`, or `partialSuccess` naming the records no stream could take; 400
-//!   for bad data; a refused append's own answer (429, 503) otherwise, which the exporter
-//!   retries.
+//! - **Answers.** 200 `{}`, or `partialSuccess` counting the records no stream could take and
+//!   those a stream refuses for good (it has an owner, the tenant is at its quota), the others
+//!   stored; 400 for bad data; a refused append's own answer (429, 503) otherwise, which the
+//!   exporter retries.
 #![forbid(unsafe_code)]
 
 /// The GenAI attributes stored as fields of their own (a string's not empty, a count an
@@ -78,6 +79,19 @@ pub const MAX_EVENTS: usize = 128;
 /// is 100K, a collector's of 8,192, 1.6M.
 pub const MAX_VALUES: usize = MAX_REQUEST / 8;
 pub const TOO_MANY: Bad = "more records than a request may hold";
+/// No room now for what a request decodes to: 503, sent again.
+const NO_ROOM: Bad = "no room for the request among those in flight: try again";
+/// A request that decodes to more than all the door's room: 413.
+const PAST_ROOM: Bad = "a request that decodes to more than the door holds in flight";
+/// Times its length an ordinary protobuf request decodes to, beside its strings, at most (a
+/// span's attribute is ~35 bytes and 56 decoded): let in with its body, as room taken without
+/// waiting there is none of while another waits for some.
+const ORDINARY: usize = 8;
+/// The most of it let in with a body: an exporter's batch is ~1 MiB, and a body of no length
+/// said counts as the largest there is.
+const ORDINARY_MOST: usize = 8 << 20;
+/// What a request's room grows by, at least, as it decodes.
+const ROOM_STEP: usize = 64 << 10;
 
 /// A request's records, and how many it held whose ids were bad (`BAD_ID`).
 #[derive(Debug, PartialEq)]
@@ -187,9 +201,9 @@ pub trait Record: Sized + Send + 'static {
     /// request of its own (`encode_spans`), which the router decodes as the door does; a log
     /// record is not.
     fn route_body(&self) -> Option<Vec<u8>>;
-    /// It decoded, taking each value it holds of the request's `left` (`MAX_VALUES`).
-    fn pb(b: &[u8], left: &mut usize) -> Result<Self, Bad>;
-    fn js(v: &Json, left: &mut usize) -> Result<Self, Bad>;
+    /// It decoded, taking each value it holds of what is `left` to the request.
+    fn pb(b: &[u8], left: &mut Left<'_>) -> Result<Self, Bad>;
+    fn js(v: &Json, left: &mut Left<'_>) -> Result<Self, Bad>;
     fn set_resource(&mut self, r: Resource);
     fn attributes(&self) -> &[(String, Value)];
     fn resource(&self) -> &[(String, Value)];
@@ -207,10 +221,10 @@ impl Record for Span {
     fn route_body(&self) -> Option<Vec<u8>> {
         Some(encode_spans(std::slice::from_ref(self)))
     }
-    fn pb(b: &[u8], left: &mut usize) -> Result<Self, Bad> {
+    fn pb(b: &[u8], left: &mut Left<'_>) -> Result<Self, Bad> {
         pb_span(b, left)
     }
-    fn js(v: &Json, left: &mut usize) -> Result<Self, Bad> {
+    fn js(v: &Json, left: &mut Left<'_>) -> Result<Self, Bad> {
         js_span(v, left)
     }
     fn set_resource(&mut self, r: Resource) {
@@ -241,10 +255,10 @@ impl Record for Log {
     }
     const JSON: [&'static str; 3] = ["resourceLogs", "scopeLogs", "logRecords"];
     const REJECTED: &'static str = "rejectedLogRecords";
-    fn pb(b: &[u8], left: &mut usize) -> Result<Self, Bad> {
+    fn pb(b: &[u8], left: &mut Left<'_>) -> Result<Self, Bad> {
         pb_log(b, left)
     }
-    fn js(v: &Json, left: &mut usize) -> Result<Self, Bad> {
+    fn js(v: &Json, left: &mut Left<'_>) -> Result<Self, Bad> {
         js_log(v, left)
     }
     fn set_resource(&mut self, r: Resource) {
@@ -384,19 +398,71 @@ fn nonzero<const N: usize>(id: Option<[u8; N]>) -> Option<[u8; N]> {
     id.filter(|i| *i != [0; N])
 }
 
-/// Takes one of a request's `MAX_VALUES` values: past them, `TOO_LARGE`.
-fn charge(left: &mut usize) -> Result<(), Bad> {
-    *left = left.checked_sub(1).ok_or(TOO_LARGE)?;
-    Ok(())
+/// What a request may still decode to: values (`MAX_VALUES`), and the bytes they take, taken of
+/// the request's room before they are built.
+pub struct Left<'a> {
+    values: usize,
+    /// Bytes `room` gave and nothing took yet.
+    free: usize,
+    /// Asked for this many bytes more: how many it gives (that many at least), or why none.
+    /// None: not counted (a JSON body's room is `JSON_FACTOR` times its length; the router's
+    /// batches are bounded by theirs).
+    room: Option<&'a mut Room<'a>>,
+}
+
+type Room<'a> = dyn FnMut(usize) -> Result<usize, Bad> + 'a;
+
+/// What a value's strings take past their bytes (an allocation each, a key's and its own).
+const VALUE: usize = 32;
+
+impl<'a> Left<'a> {
+    fn new(room: Option<&'a mut Room<'a>>) -> Left<'a> {
+        Left {
+            values: MAX_VALUES,
+            free: 0,
+            room,
+        }
+    }
+
+    /// Takes one of the request's values: past them, `TOO_LARGE`.
+    fn value(&mut self) -> Result<(), Bad> {
+        self.values = self.values.checked_sub(1).ok_or(TOO_LARGE)?;
+        self.bytes(VALUE)
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<(), Bad> {
+        if let Some(room) = &mut self.room {
+            if n > self.free {
+                self.free += room(n - self.free)?;
+            }
+            self.free -= n;
+        }
+        Ok(())
+    }
+
+    /// `to`, with room for one more: it doubles once full, the bytes it grows by taken first.
+    fn grow<T>(&mut self, to: &mut Vec<T>) -> Result<(), Bad> {
+        if to.len() == to.capacity() {
+            let more = to.len().max(4);
+            self.bytes(more * size_of::<T>())?;
+            to.reserve_exact(more);
+        }
+        Ok(())
+    }
 }
 
 /// The records of an `Export{Trace,Logs}ServiceRequest`.
 pub fn decode_protobuf<R: Record>(b: &[u8]) -> Result<Decoded<R>, Bad> {
+    decode_protobuf_in(b, Left::new(None))
+}
+
+/// `decode_protobuf`, what it builds taken of `left`.
+fn decode_protobuf_in<R: Record>(b: &[u8], mut left: Left<'_>) -> Result<Decoded<R>, Bad> {
     let mut out = Decoded {
         records: vec![],
         bad_ids: 0,
     };
-    let (mut budget, mut left) = (0, MAX_VALUES);
+    let mut budget = 0;
     for f in fields(b) {
         if let (1, w) = f? {
             // Resource{Spans,Logs}: its resource (1: its attributes, 1) and scopes (2)
@@ -408,7 +474,7 @@ pub fn decode_protobuf<R: Record>(b: &[u8]) -> Result<Decoded<R>, Bad> {
                         bytes += r.len();
                         for f in fields(r) {
                             if let (1, w) = f? {
-                                resource.push(pb_kv(len_of(w)?, 0, &mut left)?);
+                                pb_attribute(w, &mut resource, &mut left)?;
                             }
                         }
                     }
@@ -416,6 +482,7 @@ pub fn decode_protobuf<R: Record>(b: &[u8]) -> Result<Decoded<R>, Bad> {
                         // Scope{Spans,Logs}: its records (2)
                         for f in fields(len_of(w)?) {
                             if let (2, w) = f? {
+                                left.grow(&mut out.records)?;
                                 out.add(R::pb(len_of(w)?, &mut left))?;
                             }
                         }
@@ -449,12 +516,17 @@ fn share<R: Record>(
 }
 
 /// Attributes (`KeyValue`s) as they come, one at a time.
-fn pb_attribute(w: Wire<'_>, to: &mut Vec<(String, Value)>, left: &mut usize) -> Result<(), Bad> {
+fn pb_attribute(
+    w: Wire<'_>,
+    to: &mut Vec<(String, Value)>,
+    left: &mut Left<'_>,
+) -> Result<(), Bad> {
+    left.grow(to)?;
     to.push(pb_kv(len_of(w)?, 0, left)?);
     Ok(())
 }
 
-fn pb_span(b: &[u8], left: &mut usize) -> Result<Span, Bad> {
+fn pb_span(b: &[u8], left: &mut Left<'_>) -> Result<Span, Bad> {
     let (mut trace, mut span, mut parent): (&[u8], &[u8], &[u8]) = (&[], &[], &[]);
     let (mut s, mut bad_link) = (Span::default(), false);
     for f in fields(b) {
@@ -473,7 +545,8 @@ fn pb_span(b: &[u8], left: &mut usize) -> Result<Span, Bad> {
             }
             (11, w) => {
                 // Event: its time (1), name (2), attributes (3), those dropped (4)
-                charge(left)?;
+                left.value()?;
+                left.grow(&mut s.events)?;
                 let mut e = Event::default();
                 for f in fields(len_of(w)?) {
                     match f? {
@@ -494,7 +567,8 @@ fn pb_span(b: &[u8], left: &mut usize) -> Result<Span, Bad> {
             }
             (13, w) => {
                 // Link: its trace id (1), span id (2), attributes (4), those dropped (5)
-                charge(left)?;
+                left.value()?;
+                left.grow(&mut s.links)?;
                 let (mut trace, mut span): (&[u8], &[u8]) = (&[], &[]);
                 let mut attributes = vec![];
                 for f in fields(len_of(w)?) {
@@ -537,7 +611,7 @@ fn pb_span(b: &[u8], left: &mut usize) -> Result<Span, Bad> {
     Ok(s)
 }
 
-fn pb_log(b: &[u8], left: &mut usize) -> Result<Log, Bad> {
+fn pb_log(b: &[u8], left: &mut Left<'_>) -> Result<Log, Bad> {
     let (mut trace, mut span): (&[u8], &[u8]) = (&[], &[]);
     let mut l = Log::default();
     for f in fields(b) {
@@ -559,8 +633,8 @@ fn pb_log(b: &[u8], left: &mut usize) -> Result<Log, Bad> {
     Ok(l)
 }
 
-fn pb_kv(b: &[u8], depth: usize, left: &mut usize) -> Result<(String, Value), Bad> {
-    charge(left)?;
+fn pb_kv(b: &[u8], depth: usize, left: &mut Left<'_>) -> Result<(String, Value), Bad> {
+    left.value()?;
     let (mut k, mut v) = (String::new(), Value::Empty);
     for f in fields(b) {
         match f? {
@@ -572,7 +646,7 @@ fn pb_kv(b: &[u8], depth: usize, left: &mut usize) -> Result<(String, Value), Ba
     Ok((k, v))
 }
 
-fn pb_value(b: &[u8], depth: usize, left: &mut usize) -> Result<Value, Bad> {
+fn pb_value(b: &[u8], depth: usize, left: &mut Left<'_>) -> Result<Value, Bad> {
     if depth > MAX_DEPTH {
         return Err(DEEP);
     }
@@ -587,7 +661,8 @@ fn pb_value(b: &[u8], depth: usize, left: &mut usize) -> Result<Value, Bad> {
                 let mut a = vec![];
                 for f in fields(len_of(w)?) {
                     if let (1, w) = f? {
-                        charge(left)?;
+                        left.value()?;
+                        left.grow(&mut a)?;
                         a.push(pb_value(len_of(w)?, depth + 1, left)?);
                     }
                 }
@@ -597,6 +672,7 @@ fn pb_value(b: &[u8], depth: usize, left: &mut usize) -> Result<Value, Bad> {
                 let mut m = vec![];
                 for f in fields(len_of(w)?) {
                     if let (1, w) = f? {
+                        left.grow(&mut m)?;
                         m.push(pb_kv(len_of(w)?, depth + 1, left)?);
                     }
                 }
@@ -682,7 +758,7 @@ pub fn decode_json<R: Record>(b: &[u8]) -> Result<Decoded<R>, Bad> {
         bad_ids: 0,
     };
     let [groups, scopes, records] = R::JSON;
-    let (mut budget, mut left) = (0, MAX_VALUES);
+    let (mut budget, mut left) = (0, Left::new(None));
     for rs in list(&v, groups)? {
         let from = out.records.len();
         for ss in list(rs, scopes)? {
@@ -699,7 +775,7 @@ pub fn decode_json<R: Record>(b: &[u8]) -> Result<Decoded<R>, Bad> {
     Ok(out)
 }
 
-fn js_attributes(v: &Json, left: &mut usize) -> Result<Vec<(String, Value)>, Bad> {
+fn js_attributes(v: &Json, left: &mut Left<'_>) -> Result<Vec<(String, Value)>, Bad> {
     (list(v, "attributes")?.iter())
         .map(|kv| js_kv(kv, 0, left))
         .collect()
@@ -710,7 +786,7 @@ fn js_dropped(v: &Json) -> Result<u32, Bad> {
     Ok(number(v, "droppedAttributesCount")?.unwrap_or(0))
 }
 
-fn js_span(v: &Json, left: &mut usize) -> Result<Span, Bad> {
+fn js_span(v: &Json, left: &mut Left<'_>) -> Result<Span, Bad> {
     let missing = || BAD_ID;
     let mut s = Span {
         trace_id: hex_id(v, "traceId")?.ok_or_else(missing)?,
@@ -735,7 +811,7 @@ fn js_span(v: &Json, left: &mut usize) -> Result<Span, Bad> {
             s.dropped_events = s.dropped_events.saturating_add(1);
             continue;
         }
-        charge(left)?;
+        left.value()?;
         s.dropped_attributes = s.dropped_attributes.saturating_add(js_dropped(e)?);
         s.events.push(Event {
             time_ns: number(e, "timeUnixNano")?.unwrap_or(0),
@@ -748,7 +824,7 @@ fn js_span(v: &Json, left: &mut usize) -> Result<Span, Bad> {
             s.dropped_links = s.dropped_links.saturating_add(1);
             continue;
         }
-        charge(left)?;
+        left.value()?;
         s.dropped_attributes = s.dropped_attributes.saturating_add(js_dropped(l)?);
         s.links.push(Link {
             trace_id: hex_id(l, "traceId")?.ok_or_else(missing)?,
@@ -759,7 +835,7 @@ fn js_span(v: &Json, left: &mut usize) -> Result<Span, Bad> {
     Ok(s)
 }
 
-fn js_log(v: &Json, left: &mut usize) -> Result<Log, Bad> {
+fn js_log(v: &Json, left: &mut Left<'_>) -> Result<Log, Bad> {
     let body = match v.get("body") {
         None | Some(Json::Null) => Value::Empty,
         Some(b) => js_value(b, 0, left)?,
@@ -779,8 +855,8 @@ fn js_log(v: &Json, left: &mut usize) -> Result<Log, Bad> {
     })
 }
 
-fn js_kv(v: &Json, depth: usize, left: &mut usize) -> Result<(String, Value), Bad> {
-    charge(left)?;
+fn js_kv(v: &Json, depth: usize, left: &mut Left<'_>) -> Result<(String, Value), Bad> {
+    left.value()?;
     let k = text(v, "key")?.to_string();
     match v.get("value") {
         None | Some(Json::Null) => Ok((k, Value::Empty)),
@@ -788,7 +864,7 @@ fn js_kv(v: &Json, depth: usize, left: &mut usize) -> Result<(String, Value), Ba
     }
 }
 
-fn js_value(v: &Json, depth: usize, left: &mut usize) -> Result<Value, Bad> {
+fn js_value(v: &Json, depth: usize, left: &mut Left<'_>) -> Result<Value, Bad> {
     if depth > MAX_DEPTH {
         return Err(DEEP);
     }
@@ -809,7 +885,7 @@ fn js_value(v: &Json, depth: usize, left: &mut usize) -> Result<Value, Bad> {
         Value::Array(
             values
                 .map(|x| {
-                    charge(left)?;
+                    left.value()?;
                     js_value(x, depth + 1, left)
                 })
                 .collect::<Result<_, _>>()?,
@@ -1846,13 +1922,16 @@ async fn ingest<R: Record>(
     // counts for nothing of what it holds once inflated. In the body's own admission: taken
     // after it, holding it, two exporters each waited for the other's (`MC_door_room_extra_
     // after`)
+    // (and a protobuf body for the strings copied out of it and what an ordinary one decodes
+    // to; what is past that is taken as it decodes, `decode_held`)
     let inflating = match (protobuf, gzip) {
-        (true, false) => 0,
+        (true, false) => len + (len * ORDINARY).min(ORDINARY_MOST) + ROOM_STEP,
         (true, true) => MAX_REQUEST,
         (false, false) => len * (JSON_FACTOR - 1),
         (false, true) => gz_most * JSON_FACTOR,
     };
-    let (body, room) = door.body(req, len, inflating).await?;
+    let (body, mut room) = door.body(req, len, inflating).await?;
+    let compressed = if gzip { body.len() } else { 0 };
     let bad = |why: Bad| {
         Refusal(
             StatusCode::BAD_REQUEST,
@@ -1872,7 +1951,7 @@ async fn ingest<R: Record>(
         },
     };
     let decoded = match protobuf {
-        true => decode_protobuf::<R>(body),
+        true => decode_held::<R>(door, body, compressed, &mut room),
         false => decode_json::<R>(body),
     };
     let decoded = match decoded {
@@ -1880,6 +1959,8 @@ async fn ingest<R: Record>(
             let why = format!("a request of more than {MAX_SPANS} records");
             return refuse(StatusCode::PAYLOAD_TOO_LARGE, why);
         }
+        Err(PAST_ROOM) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, PAST_ROOM),
+        Err(NO_ROOM) => return refuse(StatusCode::SERVICE_UNAVAILABLE, NO_ROOM),
         d => d.map_err(bad)?,
     };
     // (stored apart from the request, holding the request's room until it ends: an exporter
@@ -1897,9 +1978,57 @@ async fn ingest<R: Record>(
     Ok((rejected, why))
 }
 
+/// `decode_protobuf` of `body` (inflated from `compressed` bytes, if any), in `room`: what it
+/// decodes to is counted there as it is built, as a JSON body's is at once: a value takes
+/// 2 bytes on the wire and 50 times that decoded, so small bodies held far more than their
+/// length (`MC_door_room_extra_uncounted`). Room past what the request holds is taken only if
+/// there is some now (`Extra::Try` of `DoorRoom`): waiting for it, holding its body's, two
+/// requests would each wait for the other (`MC_door_room_extra_after`); room for the most it
+/// may decode to, taken with its body, would let few requests in at once.
+fn decode_held<R: Record>(
+    door: &Http,
+    body: &[u8],
+    compressed: usize,
+    room: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<Decoded<R>, Bad> {
+    let limit = door.admitted.limit();
+    // (the body, and the strings copied out of it)
+    let copies = compressed + 2 * body.len();
+    let mut decoded = 0;
+    let mut more = |n: usize| {
+        let n = n.max(ROOM_STEP);
+        decoded += n;
+        if decoded > limit {
+            return Err(PAST_ROOM);
+        }
+        // (the whole of the door's room at most, as `Meter::admit`)
+        let held = room.as_ref().map_or(0, |r| r.num_permits());
+        let want = (copies + decoded).min(limit).saturating_sub(held);
+        let mut got = door.admitted.try_admit(want).ok_or(NO_ROOM)?;
+        if let Some(had) = room.take() {
+            got.merge(had);
+        }
+        *room = Some(got);
+        Ok(n)
+    };
+    let out = decode_protobuf_in(body, Left::new(Some(&mut more)))?;
+    // (what a gzip body was held as and did not inflate to)
+    Http::shrink(room, copies + decoded);
+    Ok(out)
+}
+
+/// Whether an append refused with `status` is refused however often it is sent: the event is
+/// too large for its stream, or not one it takes, or the tenant is at its quota (507, which no
+/// exporter sends again).
+fn for_good(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 400 | 413 | 507)
+}
+
 /// Each record appended to its stream as `tenant`'s (`Http::append_as`), but those stored
-/// already or storing (`Spans`): how many no stream could take, and why. A refused append is
-/// the request's answer (429 and 503 are retried): what was stored before it is not again.
+/// already or storing (`Spans`): how many no stream could take, and why. An append refused for
+/// good (`for_good`) is its record's alone, counted among those: the others are stored. One
+/// refused for now is the request's answer (429 and 503 are retried): what was stored before it
+/// is not again.
 /// Past `deadline`, between two records, the rest is told to come back (503).
 // Limitation: a record an append, one after another; appends of a stream's records in one batch
 // if exporters' requests take long
@@ -1912,7 +2041,9 @@ async fn store<R: Record>(
     let started = leader0_gateway::clock::now();
     let prefix = tenant.cfg.prefixes.first().map_or("", String::as_str);
     let (mut rejected, mut why) = (0, String::new());
-    for s in spans {
+    // (the streams an owner has: asked about once, not a record each)
+    let mut owned = std::collections::BTreeSet::new();
+    'records: for s in spans {
         if leader0_gateway::clock::elapsed(started) >= deadline {
             let why = "the request's records took past their deadline: send it again for the rest";
             return refuse(StatusCode::SERVICE_UNAVAILABLE, why);
@@ -1954,11 +2085,33 @@ async fn store<R: Record>(
                 },
             };
             // (in the request's room: its body's and what it inflates to, `Http::body`)
-            match own {
-                false => door.append_as_held(tenant, &to, body).await?,
-                true => door.append_own(&to, body).await?,
+            let stored = match own {
+                _ if owned.contains(&to) => Err(None),
+                false => door.append_as_held(tenant, &to, body).await.map_err(Some),
+                true => door.append_own(&to, body).await.map_err(Some),
             };
-            storing.ok = true;
+            let no = match stored {
+                Ok(_) => {
+                    storing.ok = true;
+                    continue;
+                }
+                Err(Some(Refusal(status, body))) if for_good(status) => {
+                    body["error"].as_str().unwrap_or("refused").to_string()
+                }
+                // (a tenant past its rate is told so, and costs the nodes no question)
+                Err(Some(refusal))
+                    if refusal.0 == StatusCode::TOO_MANY_REQUESTS || !door.has_owner(&to).await =>
+                {
+                    return Err(refusal);
+                }
+                Err(_) => {
+                    let no = format!("{to} has an owner, which alone writes to it");
+                    owned.insert(to);
+                    no
+                }
+            };
+            (rejected, why) = (rejected + 1, no);
+            continue 'records;
         }
     }
     Ok((rejected, why))
@@ -2672,6 +2825,89 @@ mod props {
             let spans = std::slice::from_ref(&s);
             assert_eq!(pb_spans(&protobuf(spans, 1)).map(|s| s.len()), want);
             assert_eq!(js_spans(&json(spans, false)).map(|s| s.len()), want);
+        }
+    }
+
+    /// The bytes the lists of `kv` take, and how many values are in them.
+    fn lists(kv: &[(String, Value)], capacity: usize) -> (usize, usize) {
+        let of = |v: &Value| match v {
+            Value::Map(m) => lists(m, m.capacity()),
+            Value::Array(a) => array(a, a.capacity()),
+            _ => (0, 0),
+        };
+        fn array(a: &[Value], capacity: usize) -> (usize, usize) {
+            let own = (capacity * size_of::<Value>(), a.len());
+            a.iter().fold(own, |(b, n), v| {
+                let (x, y) = match v {
+                    Value::Map(m) => lists(m, m.capacity()),
+                    Value::Array(a) => array(a, a.capacity()),
+                    _ => (0, 0),
+                };
+                (b + x, n + y)
+            })
+        }
+        let own = (capacity * size_of::<(String, Value)>(), kv.len());
+        kv.iter().fold(own, |(b, n), (_, v)| {
+            let (x, y) = of(v);
+            (b + x, n + y)
+        })
+    }
+
+    /// The bytes `records` were decoded to, their strings' own left out.
+    fn decoded_to(records: &Vec<Span>) -> usize {
+        let (mut bytes, mut values) = (records.capacity() * size_of::<Span>(), 0);
+        let mut add = |(b, n): (usize, usize)| (bytes, values) = (bytes + b, values + n);
+        // (one group: one resource, shared)
+        if let Some(s) = records.first() {
+            add(lists(&s.resource, s.resource.capacity()));
+        }
+        for s in records {
+            add(lists(&s.attributes, s.attributes.capacity()));
+            add((s.events.capacity() * size_of::<Event>(), s.events.len()));
+            add((s.links.capacity() * size_of::<Link>(), s.links.len()));
+            (s.events.iter()).for_each(|e| add(lists(&e.attributes, e.attributes.capacity())));
+            (s.links.iter()).for_each(|l| add(lists(&l.attributes, l.attributes.capacity())));
+        }
+        bytes + values * VALUE
+    }
+
+    proptest! {
+        /// Why: what a request's values take decoded is many times their bytes on the wire, and
+        /// the door's room must know of it before it is built: whatever the spans, what was
+        /// asked for is what they came to, and with a byte less than that the request stops
+        /// there, told there is no room.
+        #[test]
+        fn a_request_takes_room_for_what_it_decodes_to(
+            spans in proptest::collection::vec(span(), 0..6), less in 1usize..2000,
+        ) {
+            let b = protobuf(&spans, 1);
+            let mut taken = 0;
+            let mut give = |n: usize| {
+                taken += n;
+                Ok(n)
+            };
+            let got = decode_protobuf_in::<Span>(&b, Left::new(Some(&mut give))).unwrap();
+            prop_assert_eq!(got.records.len(), spans.len());
+            let want = decoded_to(&got.records);
+            prop_assert_eq!(taken, want);
+            // (room given in steps past what is asked is used before more is asked for)
+            let (mut asked, mut given) = (0, 0);
+            let mut give = |n: usize| {
+                asked += 1;
+                given += n + 1000;
+                Ok(n + 1000)
+            };
+            decode_protobuf_in::<Span>(&b, Left::new(Some(&mut give))).unwrap();
+            prop_assert!(asked <= 1 + want / 1000 && given >= want, "{} {} {}", asked, given, want);
+            if want > 0 {
+                let mut left = want.saturating_sub(less);
+                let mut give = |n: usize| {
+                    left = left.checked_sub(n).ok_or(NO_ROOM)?;
+                    Ok(n)
+                };
+                let got = decode_protobuf_in::<Span>(&b, Left::new(Some(&mut give)));
+                prop_assert_eq!(got.err(), Some(NO_ROOM));
+            }
         }
     }
 
@@ -4447,9 +4683,13 @@ mod model {
             len(2, &s.span_id, &mut o);
             len(5, s.name.as_bytes(), &mut o);
             for (k, v) in &s.attributes {
-                let Value::Str(v) = v else { unreachable!() };
                 let (mut kv, mut any) = (vec![], vec![]);
-                len(1, v.as_bytes(), &mut any);
+                match v {
+                    Value::Str(v) => len(1, v.as_bytes(), &mut any),
+                    // (of empty values: an `ArrayValue`'s `values`, 1)
+                    Value::Array(a) => len(5, &[0x0a, 0].repeat(a.len()), &mut any),
+                    _ => unreachable!(),
+                }
                 len(1, k.as_bytes(), &mut kv);
                 len(2, &any, &mut kv);
                 len(9, &kv, &mut o);
@@ -4901,6 +5141,283 @@ mod model {
         let taken = door.admitted.admit((1 << 20) - gz_cost - small.len()).await;
         assert_eq!(post(at, "acme", &gz, &small).await.0, 200);
         drop(taken);
+    }
+
+    /// Why (`Bounded` of `DoorRoom`): a protobuf value is 4 bytes on the wire and ~90 decoded,
+    /// and a request held its bytes alone: requests let in together held many times the door's
+    /// room. What it decodes to is held too, until its spans are stored; with no room for it now
+    /// it is told to come back (503), and one that decodes to more than all of the room is too
+    /// large (413). All it took is given back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_protobuf_request_holds_what_it_decodes_to_until_it_is_stored() {
+        const VALUES: usize = 80_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, node_at) = leader0_node::test_util::reserve();
+        let mut node = one_node(dir.path());
+        node.listen_tcp = Some(node_at);
+        let node = Node::open_as(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let limit = 8 << 20;
+        let body_of = |id: u8| {
+            // (the costliest there is: past what an ordinary request is let in with; of a few
+            // spans, each an event its stream takes)
+            let spans = (0..4).map(|n| {
+                let mut s = span(id, n + 1, Some("v"));
+                let empty = Value::Array(vec![Value::Empty; VALUES / 4]);
+                s.attributes.push((String::new(), empty));
+                s
+            });
+            protobuf(&spans.collect::<Vec<_>>())
+        };
+        let (door, at): (Arc<Http>, _) = door_to(node_at, |h| {
+            h.admitted = leader0_wire::rpc::Meter::new(limit);
+        })
+        .await;
+        let decoded = VALUES * size_of::<Value>();
+        assert!(decoded > (ORDINARY + 1) * body_of(1).len() / 2 + ROOM_STEP);
+        let gz = format!("{PB}\r\ncontent-encoding: gzip");
+        for (head, body) in [(PB.to_string(), body_of(1)), (gz, gzip(&body_of(2)))] {
+            let sent = tokio::spawn(async move { post(at, "acme", &head, &body).await.0 });
+            // (what it holds while its span's append is under way)
+            let (mut least, mut most) = (usize::MAX, 0);
+            while !sent.is_finished() {
+                let storing = |d: &Http| {
+                    let otlp = d.part::<Otlp>();
+                    !otlp.spans.lock().of("acme/").storing.is_empty()
+                };
+                if storing(&door) {
+                    let held = door.admitted.held();
+                    if storing(&door) {
+                        (least, most) = (least.min(held), most.max(held));
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(sent.await.unwrap(), 200);
+            assert!((decoded..limit).contains(&least), "{least}, of {decoded}");
+            assert!(most < limit, "a gzip body's bound is given back: {most}");
+            assert_eq!(door.admitted.held(), 0);
+        }
+        // no room for its values beside another's: it does not wait holding its body's
+        let other = door.admitted.admit(limit - (2 << 20)).await;
+        let started = leader0_gateway::clock::now();
+        assert_eq!(post(at, "acme", PB, &body_of(3)).await.0, 503);
+        assert!(
+            leader0_gateway::clock::now() - started < door.body_timeout,
+            "it waited"
+        );
+        assert_eq!(door.admitted.held(), limit - (2 << 20));
+        drop(other);
+        assert_eq!(post(at, "acme", PB, &body_of(3)).await.0, 200);
+        assert_eq!(events(at, "acme/v").await.len(), 12);
+        // an ordinary request, let in behind others that wait for the door's room: a semaphore
+        // with a queue has none to take without waiting, so what one decodes to is let in with it
+        let mut others = door.admitted.admit(limit).await.unwrap();
+        let ordinary: Vec<_> = (10..60).map(|id| span(2, id, Some("o"))).collect();
+        let ordinary = protobuf(&ordinary);
+        let next = tokio::spawn(async move { post(at, "acme", PB, &ordinary).await.0 });
+        // (it asks for its room, and then the other does)
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let queued = tokio::spawn({
+            let admitted = door.admitted.clone();
+            async move { admitted.admit(limit).await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(others.split(1 << 20));
+        assert_eq!(next.await.unwrap(), 200);
+        assert!(!queued.is_finished(), "it still waits");
+        drop(others);
+        assert!(queued.await.unwrap());
+        // a body of no length said, its first part sent: held as the most it may be, not as
+        // many times that, or two that stall hold the door
+        let (door, slow): (Arc<Http>, _) = door_to(node_at, |_| {}).await;
+        let mut conn = tokio::net::TcpStream::connect(slow).await.unwrap();
+        let begun = format!(
+            "POST /v1/traces HTTP/1.1\r\nauthorization: Bearer acme{PB}\r\ntransfer-encoding: chunked\r\n\r\n1\r\n\n\r\n"
+        );
+        conn.write_all(begun.as_bytes()).await.unwrap();
+        let begun = async {
+            while door.admitted.held() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        (tokio::time::timeout(Duration::from_secs(20), begun).await).expect("its room");
+        assert!(
+            door.admitted.held() < 3 * MAX_REQUEST,
+            "{}",
+            door.admitted.held()
+        );
+        drop(conn);
+        // more than all of the room
+        let (door, at): (Arc<Http>, _) = door_to(node_at, |h| {
+            h.admitted = leader0_wire::rpc::Meter::new(1 << 20);
+        })
+        .await;
+        assert_eq!(post(at, "acme", PB, &body_of(4)).await.0, 413);
+        assert_eq!(door.admitted.held(), 0);
+        drop(node);
+    }
+
+    /// Why: room is asked for only when what was given is used up, and only for what is
+    /// missing: asked for more, a request is told there is none while there is.
+    #[test]
+    fn a_request_asks_for_the_room_it_lacks_and_no_more() {
+        let asked = std::cell::RefCell::new(vec![]);
+        let mut room = |n: usize| {
+            asked.borrow_mut().push(n);
+            Ok(n.max(10))
+        };
+        let mut left = Left::new(Some(&mut room));
+        // (4 of 10 given; the other 6; 3 of the next 10; 9, of which 7 are there)
+        for n in [4, 6, 3, 9] {
+            left.bytes(n).unwrap();
+        }
+        assert_eq!(*asked.borrow(), [4, 3, 2]);
+    }
+
+    /// Why (`Bounded` of `DoorRoom`): a request holds its body, the strings copied out of it
+    /// and what it decodes to, in steps: let in with an ordinary one's, and, decoded, with what
+    /// it came to. One that comes to exactly all the door's room is let in.
+    #[tokio::test]
+    async fn a_protobuf_request_s_room_is_its_body_twice_and_what_it_decodes_to() {
+        let nowhere = || "127.0.0.1:1".parse().unwrap();
+        let (door, at): (Arc<Http>, _) = door_to(nowhere(), |_| {}).await;
+        let mut conn = TcpStream::connect(at).await.unwrap();
+        let begun = format!(
+            "POST /v1/traces HTTP/1.1\r\nhost: x\r\nauthorization: Bearer acme{PB}\r\ncontent-length: 1000\r\n\r\n\n"
+        );
+        conn.write_all(begun.as_bytes()).await.unwrap();
+        let let_in = 2 * 1000 + 8 * 1000 + (64 << 10);
+        let begun = async {
+            while door.admitted.held() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        (tokio::time::timeout(Duration::from_secs(20), begun).await).expect("its room");
+        assert_eq!(door.admitted.held(), let_in, "as it is let in");
+
+        let body = protobuf(&[span(1, 1, Some(&"c".repeat(500)))]);
+        let (compressed, step) = (10, 64 << 10);
+        let mut room = door.admitted.admit(1 << 20).await;
+        decode_held::<Span>(&door, &body, compressed, &mut room).unwrap();
+        let held = room.map(|r| r.num_permits());
+        assert_eq!(held, Some(compressed + 2 * body.len() + step), "decoded");
+
+        for (limit, fits) in [(step, Ok(1)), (step - 1, Err(PAST_ROOM))] {
+            let (door, _): (Arc<Http>, _) = door_to(nowhere(), |h| {
+                h.admitted = leader0_wire::rpc::Meter::new(limit);
+            })
+            .await;
+            let got = decode_held::<Span>(&door, &body, 0, &mut None);
+            assert_eq!(got.map(|d| d.records.len()), fits, "{limit}");
+        }
+    }
+
+    /// A tenancy that counts what is asked to be stored.
+    #[derive(Default)]
+    struct Asked(std::sync::atomic::AtomicU64);
+
+    impl leader0_gateway::admit::Held for Asked {
+        fn admit<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> leader0_gateway::admit::Fut<'a, Result<(), leader0_gateway::admit::Refused>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn rate(
+            &self,
+            _: u64,
+        ) -> leader0_gateway::admit::Fut<'_, Result<(), leader0_gateway::admit::Refused>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn meter(&self, _: leader0_gateway::admit::Use, _: u64) {}
+
+        fn meters(&self) -> bool {
+            false
+        }
+    }
+
+    /// Why: a batch is a gateway's or a collector's, of many conversations: one whose stream
+    /// refuses its spans for good (an owner has it; the tenant's quota) must not hold the
+    /// others back. They are stored, and the answer is a partial success that counts the spans
+    /// refused and says why, which an exporter does not send again; told 503 for the whole
+    /// batch, it sent it again until it gave all of it up. A stream that refuses for now is
+    /// still the whole request's answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_that_refuses_its_spans_for_good_does_not_hold_the_others_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, node_at) = leader0_node::test_util::reserve();
+        let mut node = one_node(dir.path());
+        node.listen_tcp = Some(node_at);
+        let node = Node::open_as(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let (door, at): (Arc<Http>, _) = door_to(node_at, |_| {}).await;
+        let client = leader0_client::Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
+        let _owner = client.own("acme/owned").await.unwrap();
+        let batch = [
+            span(1, 1, Some("owned")),
+            span(1, 2, Some("free")),
+            span(1, 3, Some("owned")),
+            span(1, 4, None),
+        ];
+        for _ in 0..2 {
+            let (status, body) = post(at, "acme", PB, &protobuf(&batch)).await;
+            let said = String::from_utf8_lossy(&body);
+            assert_eq!(status, 200, "{said}");
+            // (`partial_success`, 1: `rejected_spans`, 1, and `error_message`, 2)
+            assert_eq!((body[0], &body[2..4]), (0x0a, &[0x08, 2][..]), "{said}");
+            assert!(said.contains("acme/owned has an owner"), "{said}");
+        }
+        assert_eq!(events(at, "acme/free").await.len(), 1);
+        let trace = format!("acme/traces/{}", "01".repeat(16));
+        assert_eq!(events(at, &trace).await.len(), 1);
+        // the same of a log record's stream
+        let head = format!("POST /v1/logs HTTP/1.1\r\nauthorization: Bearer acme{JS}");
+        let logs = serde_json::json!({ "resourceLogs": [{ "scopeLogs": [{ "logRecords": [
+            { "body": { "stringValue": "x" }, "attributes": [
+                { "key": "gen_ai.conversation.id", "value": { "stringValue": "owned" } }] },
+        ]}]}]});
+        let (status, body) = ask(at, &head, &serde_json::to_vec(&logs).unwrap(), None).await;
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (status, &j["partialSuccess"]["rejectedLogRecords"]),
+            (200, &serde_json::json!("1"))
+        );
+        // a tenant that may store to one stream more: the others are refused, by its quota
+        let counted = leader0_gateway::admit::testing::Counted::new();
+        let held = counted.quota(leader0_gateway::admit::testing::Room::Streams(1));
+        let one = leader0_gateway::testkit::tenant_held(&door, 0, held);
+        let spans = vec![
+            span(2, 1, Some("q1")),
+            span(2, 2, Some("q2")),
+            span(2, 3, Some("q1")),
+        ];
+        let got = store(&door, &one, spans, STORE_FOR).await.ok();
+        assert_eq!(got, Some((1, "at its quota: acme/q2".into())));
+        assert_eq!(events(at, "acme/q1").await.len(), 2);
+        // a stream that said it has an owner is not asked again, nor its tenant charged for it
+        let asked = Arc::new(Asked::default());
+        let one = leader0_gateway::testkit::tenant_held(&door, 0, asked.clone());
+        let spans = (1..4).map(|n| span(3, n, Some("owned"))).collect();
+        let got = store(&door, &one, spans, STORE_FOR).await.ok();
+        assert_eq!(got.map(|g| g.0), Some(3));
+        assert_eq!(asked.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // no node to ask: the request's answer, to be sent again
+        drop((client, node));
+        let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |h| {
+            h.body_timeout = Duration::from_millis(200);
+            let nowhere = ["tcp://127.0.0.1:1".to_string()];
+            let mut client = leader0_client::Client::connect(&nowhere, "tok").unwrap();
+            let soon = Duration::from_millis(200);
+            client.set_append_deadline(soon).unwrap();
+            h.client = client;
+        })
+        .await;
+        assert_eq!(post(at, "acme", PB, &protobuf(&batch)).await.0, 503);
     }
 
     /// Why: a request's bytes are held among the door's requests in flight for as long as
