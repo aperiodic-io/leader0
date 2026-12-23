@@ -135,7 +135,9 @@ export class Cluster {
     const cfg = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
     cfg.streams = { state: { compacted: true } };
     cfg.dedup_window_ms = 300000;
-    cfg.rpc_timeout_ms = 300;
+    // (every SDK's test cluster: a claim waits this long for its peers' promises, and at
+    // 300 ms a busy runner failed claims)
+    cfg.rpc_timeout_ms = 1000;
     if (this.tls) {
       cfg.tls = { cert: join(this.dir, "node.pem"), key: join(this.dir, "node.key"), ca: join(this.dir, "ca.pem") };
       // (its peers at their tls:// addresses)
