@@ -304,10 +304,16 @@ export class Leader0 {
     return { baseURL, headers };
   }
 
+  /** For this package's own modules: a request safe to send again, and what `take` makes of its
+   *  answer. */
+  _ask(method, at, body, headers, deadline, take) {
+    return this.#ask(method, at, body, (status) => [0, 429, 502, 503].includes(status), { ...this.#headers, ...headers }, deadline, take);
+  }
+
   /** One request, sent again while `again(status)` says its answer allows it (status 0: no
-   *  answer at all). The answer's JSON, or the error its status is. `deadline` (a signal): no
+   *  answer at all). What `take` makes of the answer (its JSON), or the error its status is. `deadline` (a signal): no
    *  try waits past it, nor a wait between tries, and none starts after it: its reason then. */
-  async #ask(method, at, body, again, headers = this.#headers, deadline = undefined) {
+  async #ask(method, at, body, again, headers = this.#headers, deadline = undefined, take = async (res) => parse(await res.text())) {
     for (let tries = 0, closed = 0; ; tries++) {
       let status = 0;
       let said;
@@ -317,7 +323,7 @@ export class Leader0 {
         const res = await this.#fetch(this.#url + at, { method, headers, body, signal });
         status = res.status;
         // (an answer of 200 that does not parse was cut on its way: no answer at all)
-        if (res.ok) return parse(await res.text().finally(() => (status = 0)));
+        if (res.ok) return await take(res).finally(() => (status = 0));
         said = await res.text().then(parse).catch(() => ({}));
       } catch (e) {
         // a connection the service closed as it sat in the pool (a gateway that restarted
