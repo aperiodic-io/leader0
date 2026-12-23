@@ -778,6 +778,14 @@ impl<A: Addon> LocalNode<A> {
     /// This node's answer to its own owner's request, as a peer's owner is answered.
     #[doc(hidden)] // (a cluster's owner: `ext::Ext::owner`)
     pub async fn owner_call(self: &Arc<Self>, c: Control) -> Result<Frame> {
+        // (the write gate's floor, as a peer's owner's batch waits under: a fork's copies and a
+        // claim's catch-up are many, and what they take is not known when they are admitted)
+        let len = match &c {
+            Control::Own { batch: Some(b), .. } => Some(b.len() as u64),
+            _ => None,
+        };
+        let taken = len.map(|len| self.gate.repair(len));
+        anyhow::ensure!(!matches!(taken, Some(None)), crate::gate::UNDER_FLOOR);
         self.serve_control(c, 0, Ident::Peer(self.cfg.id, self.incarnation))
             .await
     }

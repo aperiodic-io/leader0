@@ -534,7 +534,7 @@ impl<A: Addon> LocalNode<A> {
                     // (the write gate: a copy of what its coordinator admitted waits under the
                     // floor, as a hand-off's does; refused before any side effect)
                     let Some(_admitted) = self.gate.repair(tail.len() as u64) else {
-                        bail!("the disk or the log is under the write gate's floor")
+                        bail!(crate::gate::UNDER_FLOOR)
                     };
                     let batch = Some(tail.to_vec());
                     let own = Control::Own {
@@ -562,7 +562,7 @@ impl<A: Addon> LocalNode<A> {
                         code: OwnerCode::Unknown,
                         at: 0,
                         why: format!(
-                            "the write gate is closed ({}): nothing was stored, try again",
+                            "the write gate is closed ({}): nothing was stored: claim again and retry",
                             crate::gate::RESOURCES[r]
                         ),
                     };

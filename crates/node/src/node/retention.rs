@@ -238,7 +238,7 @@ impl<A: Addon> LocalNode<A> {
         // in the log and in `leader0_deleted_oldest_seconds`, rather than fill either)
         if whole_cost > 0
             && (self.free_bytes().is_some_and(|free| free < 2 * whole_cost)
-                || !self.gate.log_takes(whole_cost + cost.min(room)))
+                || !self.gate.log_takes(whole_cost + cost.min(room), limit))
         {
             self.rewrite_waits.store(whole_cost, Ordering::Relaxed);
             tracing::warn!(
@@ -261,7 +261,7 @@ impl<A: Addon> LocalNode<A> {
         // this pass and the next: none is made, and what room there is stays)
         let copies = |k: &HashMap<String, Vec<Kept>>| k.values().flatten().map(|k| k.cost).sum();
         let (dooms, keeps): (u64, u64) = (copies(&whole), copies(&keep));
-        if !self.gate.log_takes(dooms + keeps) {
+        if !self.gate.log_takes(dooms + keeps, limit) {
             tracing::warn!(
                 "retention: the log is full: it has no room for the {} bytes that streams \
                  retain in the segments to drop, and drops none (docs/MEMORY.md, \"A full \

@@ -7399,6 +7399,24 @@ mod model_acked {
         let (req, batch) = own(0);
         let r = owner(req, batch).await;
         assert!(matches!(r, OwnerResp::Stored { seq: 0 }), "{r:?}");
+        // nor does this node, of its own owner: a fork admitted while the gate was open copies on
+        let room = &nodes[0].local.wal.stats;
+        let less = room.room.load(Ordering::Relaxed) - 18;
+        room.room_less.store(less, Ordering::Relaxed);
+        let own_copy = Control::Own {
+            stream: "o".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: Some(own(1).1.to_vec()),
+            gone: 0,
+            acked: 1,
+            ckpt: None,
+            handed: false,
+        };
+        let r = nodes[0].local.owner_call(own_copy).await;
+        let e = r.map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("floor"), "{e}");
+        room.room_less.store(0, Ordering::Relaxed);
         // a peer under its floor takes no owner's batch: refused before any side effect
         nodes[1].local.wal.stats.room.store(0, Ordering::Relaxed);
         let was = segments(&nodes[1]);

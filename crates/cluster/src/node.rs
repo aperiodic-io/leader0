@@ -3581,7 +3581,7 @@ impl<T: Tenancy> NodeOf<T> {
             let req = Control::FetchLog {
                 log: t.log.clone(),
                 from_seq: from,
-                max_bytes: 4 << 20,
+                max_bytes: self.local.gate.repair_page(4 << 20),
                 times: true,
                 end: None,
             };

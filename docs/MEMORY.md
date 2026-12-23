@@ -479,7 +479,8 @@ The write gate (docs/ARCHITECTURE.md, "The write gate") closes before then, once
 room for fewer than 36 more (past 1,300 segments):
 
 - A client's append (an owned stream's and a fork too) and a peer's fresh replicate are refused
-  before any side effect, with the answer a client retries. The node's log says "the log is full", `leader0_write_gate_closed` is 1
+  before any side effect, with the answer a client retries (an owner is told `unknown`, and
+  claims its stream again); a fork under way stops once there is room for fewer than 18. The node's log says "the log is full", `leader0_write_gate_closed` is 1
   for `resource="log"` (unless the disk or the memory closes the gate first), and `leader0_write_gate_refused_total` counts what was refused. Copies made
   by repair and hand-offs wait once there is room for fewer than 18.
 - Nothing already acknowledged is at risk, and the node is not fenced: reads, retention and deletes
@@ -503,7 +504,7 @@ segments it drops hold nothing a stream still retains (a few dozen segments are 
 with, and the next passes can copy), or shorten what the streams retain. Deleting a stream frees
 nothing in a log without room for that seal.
 
-To stay clear of it, bound the log (`retention_bytes` below 1,300 times `segment_size`) or use
+To stay clear of it, bound the log (`retention_bytes` well below 1,300 times `segment_size`: segments seal a little short) or use
 larger segments: with a cap above that the gate closes before the cap drops anything, and the node
 warns at its start. Lower such a cap before an upgrade from a release without this gate. In any
 case watch `leader0_segments`, which counts them: the bytes do not say how many

@@ -24,6 +24,9 @@ pub const RESOURCES: [&str; 3] = ["disk", "memory", "log"];
 /// ids, then fences the node.
 pub const LOG_RESERVE: u64 = 36;
 
+/// Why a copy waits (`Gate::repair`).
+pub const UNDER_FLOOR: &str = "the disk or the log is under the write gate's floor";
+
 pub struct Gate {
     /// `disk_reserve_bytes` and `memory_reserve_bytes` (0: that half is open).
     pub reserve: [u64; 2],
@@ -83,10 +86,13 @@ impl Gate {
         }
     }
 
-    /// The most segments writes of `bytes` begin: one, and two more a segment's worth (two begun
-    /// one after the other hold more than one's worth, or the second had not been).
-    fn begin(&self, bytes: u64) -> u64 {
-        bytes.min(1) + bytes.saturating_mul(2) / self.segment_room.max(1)
+    /// The most segments writes of `bytes` begin, in groups of at most `group` bytes: one, and
+    /// one more for each segment filled, which was left for a group it had no room for (more
+    /// than its room less a group in it), or with groups larger than half of it two for each
+    /// segment's worth (two begun one after the other hold more than that).
+    fn begin(&self, bytes: u64, group: u64) -> u64 {
+        let filled = (self.segment_room.saturating_sub(group)).max(self.segment_room / 2);
+        bytes.min(1) + bytes / filled.max(1)
     }
 
     fn log_room(&self) -> u64 {
@@ -99,13 +105,21 @@ impl Gate {
     /// Whether the log would have room for fewer segments than its reserve once `pending` bytes
     /// are written.
     fn log_short(&self, pending: u64) -> bool {
-        self.log_room() < LOG_RESERVE + self.begin(pending)
+        self.log_room() < LOG_RESERVE + self.begin(pending, u64::MAX)
     }
 
-    /// Whether the log has room for the copies of a retention pass, `bytes` of them: one that
-    /// ran out of it would drop nothing, and leave none for the next.
-    pub fn log_takes(&self, bytes: u64) -> bool {
-        self.begin(bytes) <= self.log_room()
+    /// Whether the log has room for the copies of a retention pass, `bytes` of them in groups of
+    /// `group` at most: one that ran out of it would drop nothing, and leave none for the next.
+    pub fn log_takes(&self, bytes: u64, group: u64) -> bool {
+        self.begin(bytes, group) <= self.log_room()
+    }
+
+    /// The most bytes a page of repair asks for: what a part of the log's room over the floor
+    /// takes, so that `repair` admits it (small segments; else `most`).
+    pub fn repair_page(&self, most: u32) -> u32 {
+        let over = (self.log_room()).saturating_sub(LOG_RESERVE / 2 + 1);
+        let bytes = (over / 4).saturating_mul(self.segment_room / 2);
+        bytes.clamp(1, most as u64) as u32
     }
 
     /// What a delete's rewrite copies a pass at most, for it to take about half the log's room
@@ -185,14 +199,12 @@ impl Gate {
 
     /// The model's `repair_floor`: a copy repair or a hand-off makes of `len` bytes, counted
     /// as an admission is, or None (it waits for the next pass) if it would leave the volume
-    /// or the log under half the reserve, which is for what retention writes to free any (a
-    /// copy that would begin more segments than that half waits for no more: a page larger than
-    /// a few small segments would never be taken).
+    /// or the log under half the reserve, which is for what retention writes to free any.
     pub fn repair(&self, len: u64) -> Option<Admitted<'_>> {
         let before = self.pending.fetch_add(len, Ordering::Relaxed);
         let disk = self.free(before).saturating_sub(len) < self.reserve[DISK] / 2;
-        let own = self.begin(len).min(LOG_RESERVE / 2);
-        if disk || self.log_room() < LOG_RESERVE / 2 + self.begin(before) + own {
+        let begin = self.begin(before + len, u64::MAX);
+        if disk || self.log_room() < LOG_RESERVE / 2 + begin {
             self.pending.fetch_sub(len, Ordering::Relaxed);
             return None;
         }
@@ -294,7 +306,7 @@ mod props {
             (1..64u64).prop_map(Step::Admit),
             (1..64u64).prop_map(Step::Repair),
             // (a page of many segments' worth)
-            (512..2048u64).prop_map(Step::Repair),
+            (64..1024u64).prop_map(Step::Repair),
             any::<usize>().prop_map(Step::Done),
             (0..256u64).prop_map(Step::Free),
             (0..256u64).prop_map(Step::Memory),
@@ -310,8 +322,7 @@ mod props {
         /// an admission (a repair's 4 MiB page uncounted wrote past a 1 MiB floor, review of
         /// this gate); the memory half refuses under its own reserve, and the log's while its
         /// manifest has room for less than 36 segments (18 for repair) and those the pending
-        /// writes may begin (one, and two more a segment's worth; for a repair's own copies 18 at
-        /// most). Each step agrees
+        /// writes may begin (one, and two more a segment's worth). Each step agrees
         /// with the reference.
         #[test]
         fn the_gate_admits_exactly_what_the_model_admits(
@@ -343,7 +354,7 @@ mod props {
                         }
                     }
                     Step::Repair(len) => {
-                        let waits = segments < 18 + begin(pending) + begin(len).min(18)
+                        let waits = segments < 18 + begin(pending + len)
                             || free.is_some_and(|f| room(f).saturating_sub(len) < disk / 2);
                         match gate.repair(len) {
                             Some(a) => { prop_assert!(!waits); live.push((a, len)); }
@@ -362,10 +373,15 @@ mod props {
                         segments = n;
                         log.room.store(n, Ordering::Relaxed);
                         // (a pass's copies: what fits, and a share of the room that does)
-                        prop_assert_eq!(gate.log_takes(100), n >= 4);
-                        prop_assert!(gate.log_takes(0));
+                        prop_assert_eq!(gate.log_takes(100, 64), n >= 4);
+                        prop_assert!(gate.log_takes(0, 64));
                         prop_assert_eq!(gate.log_share(), n / 4 * 64);
-                        prop_assert!(n < 2 || gate.log_takes(gate.log_share()));
+                        prop_assert!(n < 2 || gate.log_takes(gate.log_share(), 64));
+                        // (a page of repair as large as it asks for is taken, if one is)
+                        let page = gate.repair_page(1024) as u64;
+                        prop_assert!((1..=1024).contains(&page));
+                        prop_assert!(n < 19 || 18 + begin(page) <= n);
+                        prop_assert!(n < 23 || page == ((n - 19) / 4 * 32).min(1024));
                         prop_assert_eq!(gate.warn_full(0), n < 36 && !said);
                         said = n < 36;
                     }
@@ -379,6 +395,42 @@ mod props {
             }
             drop(live);
             prop_assert_eq!(gate.pending.load(Ordering::Relaxed), 0, "every guard gives its bytes back");
+        }
+    }
+
+    proptest! {
+        /// Why: a pass's copies are made only if the log has room for the segments they begin,
+        /// so the count must never be too low (the log fills, and the pass drops nothing), nor
+        /// near twice what groups much smaller than a segment take (a pass that fits refused,
+        /// at every pass; review of this gate). Against the log's own rule: a group that does
+        /// not fit the active segment begins one.
+        #[test]
+        fn copies_begin_no_more_segments_than_the_gate_counts(
+            active in 0..=1000u64,
+            most in 1..=1000u64,
+            groups in prop::collection::vec(any::<prop::sample::Index>(), 0..200),
+        ) {
+            let gate = Gate::new(0, 0, 1000, Arc::new(WalStats::default()));
+            let (mut at, mut begun, mut bytes) = (active, 0, 0);
+            for g in groups {
+                let g = g.index(most as usize) as u64 + 1;
+                if at + g > 1000 {
+                    (at, begun) = (0, begun + 1);
+                }
+                at += g;
+                bytes += g;
+            }
+            let count = gate.begin(bytes, most);
+            prop_assert!(begun <= count, "{begun} of {count}");
+            if most <= 100 {
+                prop_assert!(count <= 1 + bytes / 900);
+            }
+            gate.log.room.store(count, Ordering::Relaxed);
+            prop_assert!(gate.log_takes(bytes, most));
+            if count > 0 {
+                gate.log.room.store(count - 1, Ordering::Relaxed);
+                prop_assert!(!gate.log_takes(bytes, most));
+            }
         }
     }
 
