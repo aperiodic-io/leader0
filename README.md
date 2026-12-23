@@ -278,9 +278,9 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
   [sessions on one node](docs/SESSION-LOG.md), [owned streams and forks](docs/FORKS.md),
   [Durable Streams](docs/DURABLE-STREAMS.md), the
   [model providers' proxy](docs/PROXY.md), [session digests](docs/DIGEST.md),
-  [querying traces](docs/QUERY-TRACES.md), the [trace router](docs/TRACE-ROUTER.md) a
-  [Claude Agent SDK session store](docs/CLAUDE-AGENT-SDK.md) and a
-  [LangGraph checkpointer](docs/LANGGRAPH.md).
+  [traces and logs over OTLP](docs/OTLP.md), [querying traces](docs/QUERY-TRACES.md), the
+  [trace router](docs/TRACE-ROUTER.md), a [Claude Agent SDK session store](docs/CLAUDE-AGENT-SDK.md)
+  and a [LangGraph checkpointer](docs/LANGGRAPH.md).
 - **Build an application:** [Rust](https://leader0.com/docs/guides/rust),
   [Go](https://leader0.com/docs/guides/go), or the other [client guides](clients/).
 - **Operate a cluster:** [configuration and deployment](https://leader0.com/docs/operate/cluster),

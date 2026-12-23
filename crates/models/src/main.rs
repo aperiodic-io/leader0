@@ -71,6 +71,7 @@ mod fork;
 mod journal;
 mod mailbox;
 mod otlp;
+mod parallel_repair;
 mod router;
 mod router_lease;
 mod session;
@@ -112,6 +113,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(list_log::cases());
     out.extend(groups::cases());
     out.extend(list_pull::cases());
+    out.extend(parallel_repair::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
@@ -202,6 +204,7 @@ mod tests {
                 ("kafka", kafka::cases().len(), 9),
                 ("list_log", list_log::cases().len(), 11),
                 ("list_pull", list_pull::cases().len(), 6),
+                ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),

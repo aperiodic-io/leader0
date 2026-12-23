@@ -5350,6 +5350,17 @@ and librdkafka (`bench/kafka`).
 Not modelled: a collision of the 64-bit hash (two lists of one version); a config's list (version 0),
 which is named without its addresses, and which no node takes from another.
 
+## Repair of several peers at once: `ParallelRepair` (`crates/models/src/parallel_repair.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| A pass that follows two peers at once, which hold any of the same batches of two logs and log more meanwhile; either follow fails at any step | `leader0-models` (`ParallelRepair`: one pass in `pr`, two in `nightly`) | `Skipped`: no position is past a batch the node lacks once the follow is over. `Settled`: a pass with no error brought every batch a peer held as it began. `Leaked`: no log is held for a follow that ended. `HeldUp`: a follow whose peer answers is never left with nothing to do. Rules off that fail: `wait`, `after`, `every`, `release`, `patience` | `crates/models/src/parallel_repair.rs` |
+| The same, in the code | cluster tests against scripted and real peers, proptest | A peer that hangs holds up its own follow alone, and no more than 8 are followed at once; a log another follow fetches is waited for, after the page's others; whatever each of three peers holds and whether one is down, a pass brings every batch one that is up holds and asks for a log once for each length of it at most; a log held by a follow that hangs is fetched all the same, and of several waited for the first let go of goes first | `node::follow::model_follow`, `features/mesh.feature` |
+
+Not modelled: two logs whose hashes share a lock (a follow holds one at a time, so none waits in a
+circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
+in which order a follow takes the logs it waited for (the code's tests have these).
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
 
 `spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each
@@ -5693,6 +5704,7 @@ What the code is checked for beyond them:
 | The Kafka door's admission | proptest | a token signs in to its first prefix with its rights; a revoked key's recheck finds nothing; an open prefix signs nothing in; each produce and scan is admitted and metered | `kafka::props` in `crates/gateway` |
 | A stream's digest (docs/DIGEST.md) | proptest, a published vector | a digest of any prefix verifies against the stream however its logs were read; any edit, drop or reordering of what it covers fails; the separators (`leader0-chain-v1`, `leader0-digest-v1`) are its format's version, and a digest made with others is refused | `chain::props` in `crates/gateway` |
 | OTLP's decoders of an exporter's bytes | Kani, proptest | `varint` over every 11 bytes agrees with a reference and never panics, `fields` never takes more than the message holds, an id is its length or refused; any bytes are spans or refused; protobuf and JSON decode to the same spans; the bounds on spans, values, events and depth | `proofs`, `props` in `crates/otlp/src/lib.rs` (CI job `kani`) |
+| OTLP's records as stored and where they go (docs/OTLP.md) | proptest | every convention's attributes fill the GenAI fields, unknown ones are kept, the precedence by key holds and a useless value is passed over; a session id of any convention names the record's stream; a log record of no id is in a stream named after its service, whatever the name; a column is its field where an attribute under its GenAI key could not be used | `props` in `crates/otlp/src/lib.rs` and `crates/node-agents/src/export/props.rs` |
 | The proxy's paths, headers and recording | proptest, model tests against a provider | a call stays under its upstream's host and path; a hop's headers and Leader0's do not go on; an answer is recorded whole however it is cut, and replays as it was; a key in a call's query, under the names the proxy knows one by, is never in the path recorded, and a page's token is; over slow appends, the session holds a call's `end` when the client's answer ends, whole or broken off | `props`, `model` in `crates/proxy/src/lib.rs` |
 | MCP's and A2A's JSON-RPC | proptest | any bytes are a call or refused with the specification's code; parameters are kept as the values they were, without decoding a body to many times its size | `mcp::props`, `a2a::props`, `tests/decode_memory.rs` in `crates/agents` |
 | The router's config, addresses and redaction | proptest | a destination is a public address unless the operator allows any, checked where its name is resolved; redaction leaves no match in a string value and is idempotent; a trace is kept or dropped whole | `props`, `transform::props` in `crates/router` |
