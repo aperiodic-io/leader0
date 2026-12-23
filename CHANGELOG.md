@@ -54,6 +54,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   is dead-lettered alone, not with its batch, and a lease on a stream that was deleted once is
   taken over after one lease time, not two.
 
+- A batch sent again after its answer was lost is answered `Duplicate` (stored, as durably as `Ok`
+  says), where a node said `Ok`: every SDK has always taken both as stored. The gateway's frames door
+  counts only `Ok` as appended in what a tenant used, so a batch its SDK sends again is counted once. One that
+  was first stored by an attempt whose outcome was unknown may not be counted at all
+  (docs/ARCHITECTURE.md has the exceptions).
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.

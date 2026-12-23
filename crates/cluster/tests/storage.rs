@@ -62,7 +62,7 @@ async fn batches_are_served_from_disk_after_restart() {
     }
     // a retry of an old batch is still recognised as a duplicate after restart
     let ack = node.append(1, written[3].clone()).await;
-    assert_eq!(ack.status, AckStatus::Ok);
+    assert_eq!(ack.status, AckStatus::Duplicate);
     assert_eq!(node.local.store.totals().0, 120);
 }
 
@@ -138,7 +138,7 @@ async fn a_node_retaining_many_small_batches_restarts_and_serves_them_from_disk(
     );
     // an old retry is still a duplicate, not a new batch
     let ack = node.append(1, written[7].clone()).await;
-    assert_eq!(ack.status, AckStatus::Ok);
+    assert_eq!(ack.status, AckStatus::Duplicate);
     assert_eq!(node.local.store.totals().0, 1500);
 }
 
