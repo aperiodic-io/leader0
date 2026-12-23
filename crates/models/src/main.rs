@@ -221,7 +221,7 @@ mod tests {
                 ("a2a", a2a::cases().len(), 6),
                 ("agui", agui::cases().len(), 6),
                 ("client_agents", client_agents::cases().len(), 7),
-                ("door_room", door_room::cases().len(), 8),
+                ("door_room", door_room::cases().len(), 10),
                 ("durable", durable::cases().len(), 15),
                 ("extents", extents::cases().len(), 9),
                 ("fork", fork::cases().len(), 7),
