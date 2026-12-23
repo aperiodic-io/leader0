@@ -804,16 +804,19 @@ file edited and no node restarted.
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
 - **A batch sent again is metered once.** A node that held the batch answers `Duplicate` (as
-  durable as `Ok`), and the frames door meters `Ok` alone: once an append, if any node it was
-  sent to says so, after the tenant was answered too. A batch may be answered `Duplicate` every
-  time, and is then never metered, the tenant's favour, if it was first stored by an attempt that
-  ended `Unknown` (too few copies in time, or its answer to the gateway lost), if two nodes were
-  sent it at once (by its tenant, or by the gateway when the first was slow) and each held it when
-  the other's copy came, if a repair pass brought it to a peer before its own replicate did, or if
-  the gateway stopped before a slower node's `Ok`. A node of a release before this one says `Ok`
-  each time: until every node is upgraded, a batch sent again is metered again. One acknowledged on fewer copies than a majority of the stream's nodes and sent
-  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again
-  at the HTTP door with its `Idempotency-Key` is still metered each time.
+  durable as `Ok`), and an append of the frames door, or of the HTTP door with an
+  `Idempotency-Key`, is metered if any node it was sent to says `Ok`: once, after the tenant was
+  answered too. A batch may be answered `Duplicate` every time, and is then never metered, the
+  tenant's favour, if it was first stored by an attempt that ended `Unknown` (too few copies in
+  time, or its answer to the gateway lost), if two nodes were sent it at once (by its tenant, or by
+  the gateway when the first was slow) and each held it when the other's copy came, if a repair
+  pass brought it to a peer before its own replicate did, or if the gateway stopped before a slower
+  node's `Ok`. One acknowledged on fewer copies than a majority of the stream's nodes and sent
+  again to a node that has none of them is new to it, `Ok`, and metered again. An event the HTTP
+  door sends in several batches (over 1 MiB encoded) is metered by the request that is answered for
+  it and stored any of them (`Producer::stored`): twice if two at once stored some each, never if
+  one that failed stored all. That door's other appends, which have no identity of the client's,
+  are metered each time, one with a `Leader0-Dedup-Id` too.
 - **A tenant's quota** is its class's `stored_bytes` (`leader0-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node
@@ -995,6 +998,48 @@ clock, from its own question, so a wall clock that is stepped and the difference
 nodes' clocks do not move the bound; what does is that clock's drift over one lease, and a
 machine suspended and thawed (the clock stands still: it takes keys for the rest of its lease).
 A key's expiry (`expires_ms`) is a date, by each node's wall clock.
+
+### Suspending a prefix's writes
+
+An operator who copies a prefix's streams, or compares or repairs them, needs them to stand still.
+`leader0-node suspend --cluster cluster.json --prefix a/` (more than one `--prefix`, all of them at
+once) commits it to the control plane's log (`Command::Suspend`), and ends once **every** node has
+said that it goes by it and has answered each request it took before. `--reads` suspends the
+streams' reads too, and ends their open feeds. `leader0-node resume --prefix a/` lifts it. The
+Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
+
+- **What a client sees.** An append is answered `Unknown`, which a client sends again, and any
+  other request with an error, "is suspended: ask again later". A reader's commit of its position
+  and an owner's claim are writes. A tenant's audit records, the nodes' repair, retention and the
+  upload to the object store go on.
+- **A run has a number**, `--token` (the time in milliseconds unless given): a command of a lower
+  one than a prefix has seen is refused, so one that an operator's lost command line sent and
+  that arrives late lifts nothing. Within a run a prefix goes only onward, writes, reads,
+  lifted: to suspend it again is a new run. An operator who does not know whether a command took runs it
+  again with the token it printed. One who does not know how far a run got goes on from it with
+  `suspend --take`: what is suspended stays so under the new run's token, which ends what the lost
+  run may still send, and a prefix that it had lifted is not suspended again (the command says so).
+- **It holds across restarts.** A node has what it goes by on disk before it says so. Started
+  again, and until it has confirmed its copy, it refuses what its own log had suspended. One whose
+  control directory was found empty refuses every stream until it has a copy, unless most nodes say
+  that they know of no log: a first start. (So a cluster that loses most nodes' control directories
+  at once, and hears none of the others, is taken for a new one.)
+- **Every node is waited for, first and last.** Before it suspends anything the command asks every
+  node whether it knows of suspensions: a node of a version before them cannot read one in the
+  control plane's log, and takes nothing after it. A node that is down may hold a write it took. One that is gone for good
+  leaves the list first (docs/runbooks/replace-a-node.md).
+- **The nodes may still level out after it.** An append is answered at its `target_copies`, and
+  its other copies come after; so do an owner's, and a delete's at a node that missed it. A batch
+  that a node logged, and answered `Unknown` for want of copies, is copied by repair later. So
+  compare what the streams hold and not one node's copy, and expect a batch that its writer was
+  told is of unknown outcome.
+- **A reader that takes nothing** holds up `--reads`, and not a suspension of writes alone, until
+  its connection's `write_timeout_ms`. A feed of several streams ends when one of them is
+  suspended; opened again, it says which it is refused.
+
+Limits: 4,096 prefixes of 256 bytes, those lifted since counted too (the token each has seen
+stays). A cluster with no control plane has none of this. A snapshot that holds a suspension is of
+format 9, which the release before refuses by name; one that never had any is as before.
 
 ## The audit log: what was done to a tenant, in its own stream
 
@@ -1288,6 +1333,7 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   node added to the list takes a share of the streams without moving any between the others.
   In a cluster of no more nodes than copies, each in its own failure domain, every node holds
   every stream, as before.
+  A node keeps the answers for the streams it was last asked for, with the list (`node::placed`).
 - **Only a stream's nodes store it.** One of them accepts an append, takes its own copy and
   hands the batch to the others; the ack's copies are among them. A node asked to replicate a
   batch of a stream it does not hold refuses, and repair fetches only the logs of the streams
@@ -1512,7 +1558,8 @@ the nodes the list adds, and off the nodes it leaves out.
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
   version and a hash of all of it (of a config's list, all but the addresses), and a peer that
-  goes by that one says so in place of sending it (`NodeOf::ask_list`; ListPull,
+  goes by that one says so in place of sending it, with the list before for a node that has not
+  settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
   one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
   earlier list the node has not settled from names an id past 31;

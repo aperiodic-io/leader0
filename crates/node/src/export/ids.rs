@@ -1508,6 +1508,7 @@ mod model_ids {
             size: 1,
             max_accept_ms: at,
             max_epoch: 1,
+            min_epoch: 1,
         };
         let mut st = State::<crate::export::NoExt>::default();
         let mut t = crate::export::Table::default();
