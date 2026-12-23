@@ -22,10 +22,7 @@ impl<A: Addon> LocalNode<A> {
         };
         let stream = stream.clone();
         let own = matches!(c, Control::Own { .. });
-        // a class whose retention cuts by its own path keeps neither an owner's numbering nor
-        // its checkpoint (`Store::keep` is `trim_stream`'s and `cut`'s alone): no owner there
-        let other = |c: &StreamConfig| c.tier || c.extents || c.compacted;
-        if !matches!(c, Control::Owned { .. }) && self.class(&stream).is_some_and(|c| other(&c.1)) {
+        if !matches!(c, Control::Owned { .. }) && self.no_owner(&stream) {
             bail!("forbidden: an owned stream cannot be of a pack, extents or compacted class");
         }
         // (the delete's floor: owned::Copy, rule delete_refuses)
@@ -75,6 +72,7 @@ impl<A: Addon> LocalNode<A> {
                 acked,
                 gone,
                 ckpt,
+                handed,
                 ..
             } => {
                 // (only an `Own` that can raise the fence takes the write gate: once the
@@ -96,6 +94,7 @@ impl<A: Addon> LocalNode<A> {
                             gone,
                             acked,
                             ckpt,
+                            handed,
                         },
                     )
                 });
@@ -163,6 +162,11 @@ impl<A: Addon> LocalNode<A> {
             lists: vec![],
             floor,
         })
+    }
+
+    /// Whether no owner may write `stream`, by its class (`StreamConfig::no_owner`).
+    pub fn no_owner(&self, stream: &str) -> bool {
+        self.class(stream).is_some_and(|c| c.1.no_owner())
     }
 
     /// Whether the node holds a writer's log of `stream` above its delete floor (`Store::ends`,
@@ -318,7 +322,8 @@ impl<A: Addon> LocalNode<A> {
     /// The copy a hand-off hands over after the stream's batches (`Node::hand_off_stream`;
     /// crates/models/src/owned.rs, OwnedLists rules `handoff_copy`, `handoff_gone`): the log
     /// this node took, at its owner's epoch, with how far it holds it as `gone`, a catch-up's
-    /// word (what the node handed to lacks below it went here with retention), and its mark.
+    /// word (what the node handed to lacks below it went here with retention), its mark and its
+    /// checkpoint (OwnedSettle rule `keeps_ckpt`).
     /// None: it took no log. Else a node that got the stream by hand-off alone says it holds
     /// none of it, and a takeover from such nodes starts at 0.
     pub fn handed_copy(&self, stream: &str) -> Result<Option<Control>> {
@@ -337,7 +342,8 @@ impl<A: Addon> LocalNode<A> {
             batch: None,
             gone: handoff.gone,
             acked,
-            ckpt: None,
+            ckpt: copy.ckpt,
+            handed: true,
         }))
     }
 

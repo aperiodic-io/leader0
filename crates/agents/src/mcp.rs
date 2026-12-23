@@ -841,8 +841,16 @@ impl crate::AgentDoor {
         };
         let id = rpc.id.clone().unwrap_or(Value::Null);
         let stepped = step(&rpc);
-        // (parsed: what is held now is the body's own)
-        Http::shrink(&mut room, body.len());
+        let uri = match stepped {
+            Step::Read(_) => rpc.params.get::<String>("uri").unwrap_or_default(),
+            _ => String::new(),
+        };
+        // (parsed: what is held now is the body's own, but a task's arguments, `task_create`)
+        let len = body.len();
+        drop((rpc, body));
+        if !matches!(stepped, Step::TaskCreate(..)) {
+            Http::shrink(&mut room, len);
+        }
         let result = match stepped {
             Step::Accepted => {
                 let mut r = Response::new(Full::new(Bytes::new()).boxed());
@@ -853,7 +861,9 @@ impl crate::AgentDoor {
             Step::Done(v) => v,
             Step::Door(d) => tool_result(self.door_as(&tenant, d).await.map_err(|r| r.1)),
             // (a tenant that cannot write its tasks' streams gets the tool's answer itself)
-            Step::TaskCreate(d, ..) if !crate::tasks::writes_tasks(&tenant) => {
+            Step::TaskCreate(d, tool, args) if !crate::tasks::writes_tasks(&tenant) => {
+                drop((tool, args));
+                Http::shrink(&mut room, len);
                 tool_result(self.door_as(&tenant, d).await.map_err(|r| r.1))
             }
             Step::TaskCreate(d, tool, args) => match self.task_create(&tenant, d, tool, args).await
@@ -871,15 +881,12 @@ impl crate::AgentDoor {
                 }
             },
             Step::Read(stream) => match self.read_as(&tenant, &stream, "", READ_BYTES).await {
-                Ok((events, cursor)) => {
-                    let uri = rpc.params.get::<String>("uri").unwrap_or_default();
-                    resource_result(&uri, &page(&events, &cursor))
-                }
+                Ok((events, cursor)) => resource_result(&uri, &page(&events, &cursor)),
                 // (the door's refusal, as the resource's: a stream the token does not
                 // reach is not found)
                 Err(Refusal(_, body)) => {
                     return Ok(answer(&Fail {
-                        data: json!({ "uri": rpc.params.value("uri"), "refusal": body }),
+                        data: json!({ "uri": uri, "refusal": body }),
                         ..fail(200, &id, err::INVALID_PARAMS, "Resource not found")
                     }));
                 }
@@ -888,10 +895,14 @@ impl crate::AgentDoor {
         Ok(answer_json(StatusCode::OK, reply(&id, result)))
     }
 
-    /// The door's request `d`, on `tenant`'s behalf: its answer, or its refusal.
+    /// The door's request `d`, on `tenant`'s behalf: its answer, or its refusal. An append's
+    /// event is in the room the request holds, and takes none beside it
+    /// (`MC_door_room_extra_after`).
     pub(crate) async fn door_as(&self, tenant: &Tenant, d: Door) -> Result<Value, Refusal> {
         match d {
-            Door::Append { stream, body } => self.append_as(tenant, &stream, body.into()).await,
+            Door::Append { stream, body } => {
+                self.append_as_held(tenant, &stream, body.into()).await
+            }
             Door::Read {
                 stream,
                 cursor,
@@ -952,7 +963,7 @@ impl crate::AgentDoor {
                 expect_seq,
                 body,
             } => {
-                self.owned_as(tenant, &stream, epoch, expect_seq, &body, false)
+                self.owned_as(tenant, &stream, epoch, expect_seq, &body, true)
                     .await
             }
         }
@@ -1849,6 +1860,15 @@ mod model {
         let (bad, read) = tool(at, "acme", "read", json!({"stream": "acme/s"})).await;
         assert!(!bad);
         assert_eq!(read, page);
+        // (and as a resource: the same page, named by the URI it was asked for)
+        let uri = "leader0://streams/acme/s";
+        let (head, body) = modern("resources/read", json!({"uri": uri}));
+        let (status, said) = ask_with(at, "POST", "/mcp", "acme", &head, &body).await;
+        assert_eq!(status, 200, "{said}");
+        let got = &said["result"]["contents"][0];
+        assert_eq!(got["uri"], uri, "{said}");
+        let text: Value = serde_json::from_str(got["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, page);
         let (_, rest) = tool(
             at,
             "acme",

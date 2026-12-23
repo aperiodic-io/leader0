@@ -52,7 +52,9 @@ class Fake:
     saying so (a keep-alive connection the door timed out). `tls`: (cert, key) to serve HTTPS. `cut_reads`: so many reads are answered 200 with
     a body that does not parse. Owned streams: `owners` (name -> the newest claim's epoch,
     whether this door holds its owner, the delete's floor), `restart()` (the door holds no
-    owner), `owned` (each owned append's headers, as sent). Agents: `dedup_ids` (each raw
+    owner), `owned` (each owned append's headers, as sent). Durable Streams (`/v1/stream/<name>`):
+    `durable` (name -> its messages and each producer's bodies), `faults` one a POST or DELETE,
+    "503", "401" and "400" refuse it unstored. Agents: `dedup_ids` (each raw
     event's `Leader0-Dedup-Id`), `groups` ((stream, group) -> its committed position)."""
 
     def __init__(self, page_size: int = 3, tls: tuple[str, str] | None = None):
@@ -68,6 +70,7 @@ class Fake:
         self.slow, self.moved = 0.0, False
         self.owners: dict[str, dict] = {}
         self.owned: list[dict] = []
+        self.durable: dict[str, dict] = {}
         # agents' mailboxes: each raw event's Leader0-Dedup-Id, as sent; groups' positions
         self.dedup_ids: list[str] = []
         self.groups: dict[tuple[str, str], str] = {}
@@ -101,7 +104,7 @@ class Fake:
             def do_GET(self):
                 door.serve(self)
 
-            do_POST = do_DELETE = do_GET
+            do_POST = do_PUT = do_DELETE = do_GET
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -131,6 +134,58 @@ class Fake:
         events = [_event(b, at + i) for i, b in enumerate(got)]
         return {"events": events, "cursor": _token(at + len(got))}
 
+    def serve_durable(self, h: BaseHTTPRequestHandler, name: str, q: dict, body: bytes):
+        """The Durable Streams door, as far as a JSON stream's producer and reader go: PUT, POST
+        under a producer's identity, GET by offset, DELETE. An offset is a message's index."""
+
+        def say(status: int, v: bytes = b"", **headers: str):
+            h.send_response(status)
+            for k, x in headers.items():
+                h.send_header(k.replace("_", "-"), x)
+            if status != 204:
+                h.send_header("Content-Length", str(len(v)))
+            h.end_headers()
+            h.wfile.write(v)
+
+        time.sleep(self.slow)
+        with self.changed:
+            s = self.durable.get(name)
+            if h.command == "PUT":
+                self.durable.setdefault(name, {"messages": [], "producers": {}})
+                return say(200 if s else 201)
+            fault = self.faults.pop(0) if self.faults and h.command in ("POST", "DELETE") else None
+            if fault in ("429", "503", "400", "401", "409", "413"):
+                return h.say(int(fault), {"code": "refused", "error": f"refused: {fault}"})
+            if s is None:
+                return h.say(404, {"code": "not_found", "error": "no such stream"})
+            if h.command == "GET":
+                at = max(int(q["offset"]), 0)
+                got = s["messages"][at : at + self.page_size]
+                up = {"Stream_Up_To_Date": "true"} if at + len(got) == len(s["messages"]) else {}
+                return say(200, b"[" + b",".join(got) + b"]", Stream_Next_Offset=f"{at + len(got):020}", **up)
+            if h.command == "DELETE":
+                del self.durable[name]
+            else:
+                id, seq = h.headers["Producer-Id"], int(h.headers["Producer-Seq"])
+                if seq and id not in s["producers"]:
+                    return h.say(
+                        400, {"code": "bad_request", "error": "a producer's new epoch starts at Producer-Seq 0"}
+                    )
+                had = s["producers"].setdefault(id, [])
+                if seq < len(had):
+                    if had[seq] != body:
+                        return h.say(409, {"code": "conflict", "error": "stored with other bytes"})
+                    return say(204)
+                if seq > len(had):
+                    return h.say(409, {"code": "conflict", "error": "a gap in the producer's batches"})
+                had.append(body)
+                s["messages"] += [json.dumps(m).encode() for m in json.loads(body)]
+            if fault == "503-stored":
+                return h.say(503, {"code": "unavailable", "error": "no answer in time"})
+            if fault == "reset-stored":
+                return h.connection.shutdown(socket.SHUT_RDWR)
+            return say(200 if h.command == "POST" else 204)
+
     def serve(self, h: BaseHTTPRequestHandler):
         drops = self.drops  # (before the key is looked at: a tail of a key since revoked ends)
         u = urlsplit(h.path)
@@ -155,6 +210,8 @@ class Fake:
             prefix, after, limit = q.get("prefix", "acme/"), q.get("after", ""), int(q.get("limit", 100))
             names = sorted(n for n in self.streams if n.startswith(prefix) and n > after)
             return h.say(200, {"streams": names[:limit], "more": len(names) > limit})
+        if u.path.startswith("/v1/stream/"):
+            return self.serve_durable(h, "acme/" + unquote(u.path[len("/v1/stream/") :]), q, body)
         m = re.fullmatch(r"/v1/streams/(.+?)(/events|/tail|/claim|/cursor)?", u.path)
         if not m:
             return h.say(404, {"code": "not_found", "error": "no such request"})
