@@ -546,6 +546,11 @@ impl<A: Addon> LocalNode<A> {
                     else {
                         bail!("a peer's owner request is a Control::Own")
                     };
+                    // (the write gate: a copy of what its coordinator admitted waits under the
+                    // floor, as a hand-off's does; refused before any side effect)
+                    let Some(_admitted) = self.gate.repair(tail.len() as u64) else {
+                        bail!(crate::gate::UNDER_FLOOR)
+                    };
                     let batch = Some(tail.to_vec());
                     let own = Control::Own {
                         stream,
@@ -574,6 +579,21 @@ impl<A: Addon> LocalNode<A> {
                     }
                     _ => None,
                 };
+                // the write gate (crates/models/src/gate.rs, Admit): an owner's append and a
+                // fork's copies are new writes, refused before any side effect
+                let write = matches!(req, OwnerReq::Append { .. } | OwnerReq::Fork { .. });
+                let admitted = write.then(|| self.gate.admit(tail.len() as u64));
+                if let Some(Err(r)) = admitted {
+                    let refused = OwnerResp::Refused {
+                        code: OwnerCode::Unknown,
+                        at: 0,
+                        why: format!(
+                            "the write gate is closed ({}): nothing was stored: claim again and retry",
+                            crate::gate::RESOURCES[r]
+                        ),
+                    };
+                    return Ok(Frame::new(Kind::Owner, id, encode_owner(&refused, &[])));
+                }
                 // (the cluster's owner, else this node's own: `Ext::owner`)
                 let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
                     Some(cluster) => cluster.await,

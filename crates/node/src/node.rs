@@ -789,6 +789,14 @@ impl<A: Addon> LocalNode<A> {
     /// This node's answer to its own owner's request, as a peer's owner is answered.
     #[doc(hidden)] // (a cluster's owner: `ext::Ext::owner`)
     pub async fn owner_call(self: &Arc<Self>, c: Control) -> Result<Frame> {
+        // (the write gate's floor, as a peer's owner's batch waits under: a fork's copies and a
+        // claim's catch-up are many, and what they take is not known when they are admitted)
+        let len = match &c {
+            Control::Own { batch: Some(b), .. } => Some(b.len() as u64),
+            _ => None,
+        };
+        let taken = len.map(|len| self.gate.repair(len));
+        anyhow::ensure!(!matches!(taken, Some(None)), crate::gate::UNDER_FLOOR);
         self.serve_control(c, 0, Ident::Peer(self.cfg.id, self.incarnation))
             .await
     }
@@ -847,9 +855,10 @@ fn relief_wait(left: Option<usize>) -> u64 {
 }
 
 /// Sealed segments past which none is sealed early. The bound is on all the log's segments,
-/// because it is the manifest's: that holds 1,149 (`MF_SLOT`, 57 bytes each) and a roll past
-/// them fails, so the rest is for the segments that fill. A log configured to hold 1,000
-/// full segments (its cap over `segment_size`) therefore seals none early.
+/// because it is the manifest's: that holds 1,336 (`MF_SLOT`, 49 bytes each) and new writes
+/// are refused past 1,300 (docs/MEMORY.md, "A full manifest"), so the rest is for the segments that
+/// fill. A log configured to hold 1,000 full segments (its cap over `segment_size`) therefore
+/// seals none early.
 const EARLY_SEALS: usize = 1000;
 
 /// The least an active segment holds for it to be sealed early: this part of a segment, and

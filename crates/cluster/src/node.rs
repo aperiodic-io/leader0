@@ -3820,7 +3820,7 @@ impl<T: Tenancy> NodeOf<T> {
             let req = Control::FetchLog {
                 log: t.log.clone(),
                 from_seq: from,
-                max_bytes: 4 << 20,
+                max_bytes: self.local.gate.repair_page(4 << 20),
                 times: true,
                 end: None,
             };
@@ -3851,7 +3851,9 @@ impl<T: Tenancy> NodeOf<T> {
             // counted whole as it is written, must leave what retention needs to free any)
             let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
             let Some(_taken) = self.local.gate.repair(bytes) else {
-                anyhow::bail!("the disk is under the write gate's floor: repair waits for room");
+                anyhow::bail!(
+                    "the disk or the log is under the write gate's floor: repair waits for room"
+                );
             };
             // the page's batches go to the log together: one group commit, not one each.
             // Every batch that was stored has its dedup ids recorded, whichever failed
