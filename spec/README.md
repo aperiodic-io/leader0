@@ -132,6 +132,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A token's append rate: what is admitted, what waits, what is refused | proptest | For any appends at any times, what is admitted carries no more over any stretch than the rate allows plus one burst; a refusal charges nothing; a writer at its rate never waits | `node::model_limiter` |
 | TLS: which addresses parse and how they are dialed; who a node serves; a certificate replaced on disk | proptest, examples | An address keeps its scheme, host and port and nothing else parses (property); 3 nodes over TLS, a plain client, another CA and another name refused, half a pair not served (examples: the handshake itself is rustls's) | `transport::props`, `props_tls` in `tests/cluster.rs` |
 | Events larger than a batch: the SDK's chunk codec and the reader's reassembly | proptest, model-based | Any events round-trip in chunks of any size; a reader from any position yields exactly the events that begin at or after it and resumes at an event's start; whatever chunks are missing it yields only events that were sent, in order; on a cluster against the events sent | `leader0-client`: `props`, `model` |
+| An event larger than a batch under a dedup id: acknowledged, it is read whole, once, whichever producer's chunks the nodes dropped as duplicates | `leader0-models` (`ChunkedDedup`), proptest model-based, cluster test, acceptance | Two producers of one event, one stopped or refused at any step: each rule of the producer (`last`, `wait`, `rest`, `derived`) off fails `AckedWhole`. At the code, the producer and the reader against a node of the model's rules, over events of 0 to 3.5 chunks, any delays, a stop and a refusal anywhere | `crates/models/src/chunked_dedup.rs`, `leader0-client`: `model_chunked_dedup`; `sdk_model::an_event_a_second_producer_is_acknowledged_is_read_whole`; `features/large.feature` |
 | A producer's retry of an event beside its first copy in flight | `leader0-models` | The node keeps the copy of a dedup id that reaches it first, and batches in flight reach it in any order: `MC_retry` (4 batches, 2 ids, 3 in flight) keeps `FirstSentIsKept` (of the copies that did not fail) with the rule of `Producer::flush` (a batch repeating an id in flight waits), `MC_retry_pipelined` fails it without, and `MC_retry_forgets` fails it for a producer that forgot every id in flight when one batch failed (a review found it; `a_failed_batch_frees_its_own_ids_and_no_others`). In code: the client's model test `events_larger_than_a_batch_come_back_whole_once_and_in_order` (a nightly run of 2,000 cases found it). Not modelled: two producers of one stream sending the same id, where the first to arrive is kept by design; a failed batch of unknown outcome that reaches the node after its retry (no producer can order that) | `Retry` (`crates/models/src/client.rs`) |
 | A hedged append: one batch sent to the next node while the first has not answered (`MeshClient::append`) | Rust model (`crates/models`), model test | Attempts that arrive, are answered, or are given up on and arrive later, at any nodes in any order, the batch spreading between nodes, and the append deadline passing at any step with attempts in flight (an outcome unknown; that it is said by the deadline, not an attempt's `rpc_timeout` after it, is timing the model has no clock for: `client::props::an_attempt_in_flight_does_not_outlast_the_append_deadline`): `client/MC_hedge` keeps `AckedOnce`, `HedgeNeverConflicts` and `RefusedStoresNothing`; `client/MC_hedge_encoded_again` (each attempt encoded anew) fails `AckedOnce`, and on one node (`_one_node`) `HedgeNeverConflicts`, `MC_hedge_refuses_in_flight` (a refusal said while another attempt flies) and `MC_hedge_forgets_silence` (a refusal said after an attempt given up on) fail `RefusedStoresNothing`. The mesh side, two attempts of a batch at any two of 3 nodes at once, crashes and a lost disk: `mesh/MC_append_hedged` (one batch; two batches outgrow 15 GB). The code against a reference that tries the nodes in turn: `client::props::a_hedged_append_settles_as_the_nodes_tried_in_turn_say`, for one round of it too (`MeshClient::append_round`, the gateway's for a tenant: the same attempts, at most one to each node, given up on by an `rpc_timeout`, which the model's given-up attempts cover). Which node is next is the model's free choice (any node, any order), so a producer's, hedged among the stream's nodes and failed over to the client's others once none of those flies (`MeshClient::append_to`, `tries` in `clients/rust`), keeps the same invariants; that it is that order: `client::props::a_hedge_goes_to_the_next_node_it_is_told_to_try`, `client::props::a_slow_stream_s_node_is_not_hedged_to_another_but_one_down_is_failed_over`, `props::an_append_is_hedged_among_the_stream_s_nodes_from_its_home_or_all_if_none_say` | `crates/models/src/client.rs` (`hedge`), `crates/models/src/mesh_a.rs` |
 | A tenant is answered through the gateway within its own timeout while a node is frozen: an append, a read, the newest values and a position of several nodes, a feed's opening; a delete is sent past it (the node that takes it may wait for its peers longer than the tenant does); a commit when sent again | proptest, unit, acceptance | `client::props::a_request_in_turn_is_answered_in_time_by_a_node_that_can`: 1 to 3 nodes, each answering, refusing the dial, frozen before it or silent after it, any first node: the first that can answers, no later node is asked, a commit is never at two nodes at once. `client::props::a_round_asks_each_node_once_and_a_slow_or_old_one_does_not_hold_it`. The door: `frames::model_append_many::a_tenant_is_answered_within_its_timeout_while_the_node_asked_first_is_frozen`, `frames::model_latest::what_several_nodes_answer_comes_within_the_tenant_s_timeout_with_one_frozen` (each of 3 nodes frozen in turn). An append's safety is the row above's; a read changes nothing, so it needs no protocol model; that it ends in time is timing the models have no clock for | `crates/wire/src/client.rs` (`ask_in_turn`, `append_round`), `crates/gateway/src/frames.rs`, `features/cluster/gateway.feature` |
@@ -3579,9 +3580,65 @@ On real nodes: `features/control-voters.feature`.
   checks the floor across changes (the next section).
 - Liveness: a promotion needs the learner up and caught up (`heard` within the election range's
   end, a lease); a learner killed within a lease of the promotion is promoted and is a dead voter
-  until replaced. A first start waits for every node of the list, learners too, as before.
+  until replaced (`VoterSwap`, below, or an operator). A first start waits for every node of the list, learners too, as before.
 - A rollback to the release before across format 4 is refused by that release's format check;
   `features/upgrade.feature`'s previous-release scenarios do not run the control plane.
+
+## A voter replaced with no operator: `VoterSwap` (`crates/models/src/voter_swap.rs`)
+
+`Consensus::replace_voter` and `voter_to_replace` (`crates/cluster/src/consensus.rs`): which change
+the leader makes of its voters, and when. That a change of one voter is safe whoever asks for it
+and whenever its leader is lost is `Voters` (above), so a change here is one step on the committed
+set, made only while a majority of the set as it is now is up.
+
+**Invariants.** `Available` (no change takes a set a majority of which is up to one it is not of);
+`Floor` (nor leaves fewer than three voters that hold the log); `Least` (never fewer voters than at the
+start, those that rejoin counted); `Fixed` (never more than one over). **Liveness.**
+`Heals`, under weak fairness of the leader's two changes, of an election where none leads and of the rejoin of a node that is up: once
+faults stop, no voter is gone while a learner that is up could take its place.
+
+**The setting** (`replace_voters_after_ms`, off by default). Off on every node: `Untouched`, the voters are
+those the operator left, whatever fails, and so nothing heals (`MC_voter_swap_off` fails `Heals`, 3,966
+states). On at some nodes only, as during the rolling restart that turns it on or off:
+`MC_voter_swap_mixed`, 44,918 states, keeps every invariant; whether it heals depends on who leads.
+On real nodes, "An operator turns the replacement of voters on, and off again" and "A dead node is taken
+out of the list and stays a voter unless its vote is to be replaced too" (failed first: `replace_after_ms`
+took the vote as well).
+
+| Rule | Code | Off: fails |
+|---|---|---|
+| `up_only`: only a learner that answers is promoted | `replace_voter`'s `spare` (heard within a lease, and holds what the leader applied) | `MC_voter_swap_down`: `Available` |
+| `promote_first`: promoted before the voter gone is demoted | `change_local` | `MC_voter_swap_demote_first`: `Floor` |
+| `finish`: of an even set the voter gone is demoted alone | `voter_to_replace` | `MC_voter_swap_unfinished`: `Fixed` |
+| `listed`: a voter the list leaves out is replaced, up or not | `voter_to_replace` | `MC_voter_swap_unlisted`: `Heals` |
+| `rejoin_first`: one that died while it rejoined goes before a voter | `voter_to_replace` | `MC_voter_swap_rejoin_last`: `Heals` (the code before review) |
+
+`MC_voter_swap` (five nodes, three voters), 65,832 states; `MC_voter_swap_five` (seven, five),
+607,106: two crashes, one return, one node dropped from the list, two leaders deposed, one
+directory lost. At the code:
+`consensus::props::a_voter_gone_is_replaced_by_the_rules` (the choice, over any sets, and the
+domain it takes a learner of), `a_voter_silent_for_the_grace_is_replaced_and_the_log_goes_on_without_another`,
+`a_swap_half_made_is_finished_and_a_voter_the_list_leaves_out_is_replaced` (each failed first:
+nothing was replaced), `a_node_dead_while_it_rejoined_holds_up_no_replacement` (failed first: no
+change was ever made), `a_learner_that_is_down_is_passed_over_for_one_that_answers`,
+`an_operator_s_demotion_counts_no_voter_that_rejoins_and_the_leader_s_does` (two that rejoin at once, which the model's one
+wipe does not reach; failed first: an operator's demotion was let leave two voters),
+`a_leader_that_the_list_leaves_out_gives_its_vote_though_it_is_up` (`listed` at the node: only the leader itself can be left
+out and not silent, as the list is also whom it can reach), `a_voter_is_replaced_once_the_grace_is_passed_and_not_as_it_is_reached`,
+`the_leader_gives_up_on_no_rejoining_voter_that_leaves_two` (each fails under mutants the earlier tests let live), and on real
+nodes the last five scenarios of `features/control-voters.feature`.
+
+**Not verified, and why.**
+- A voter cut off from the leader alone is a crash and a return here: its vote counts for less than
+  it does.
+- One list for all: that a leader's own may be older than the one its peers go by is not modelled. It
+  acts on a list only once it has led for the grace, three probes of its peers at least
+  (`a_new_leader_waits_the_grace_before_its_list_takes_a_vote`), so one that reaches no peer with the
+  newer list for that long may still replace a voter that list has: a vote moved, nothing lost.
+- That a change is given up after `PATIENCE` when no majority answers: no test reaches it.
+- A crash that leaves no majority up is not taken: no change of the voters can be committed then.
+  From the promotion to the demotion (milliseconds, in one call) four voters with one dead go on
+  only with the other three up, as three with one dead do only with both.
 
 ## The control plane's voters: a wiped voter's floor, and the list a leader reconciles
 
@@ -3784,8 +3841,9 @@ node that wrote with write caching, whose MANIFEST 3 it refuses (that scenario s
 v0.9.0, the release that reads no MANIFEST 3). A release that writes another format by default
 fails the rollback steps, to be decided then. Not run: a rollback of a node that records one it
 settled without (placement format 5, which v0.9.0 refuses), and the control plane across
-releases. CI's `upgrade` job runs every
-`@upgrade` scenario, the `@nightly` one too.
+releases. No CI job runs the `@upgrade`
+scenarios: there is no backward compatibility or rolling upgrade before v1.0 (the owner's
+decision), so they are not a gate, and go with the old-version code.
 
 ### Power cuts: `features/lostwrites.feature`
 
@@ -4861,6 +4919,35 @@ a retry that sends other bytes. `a_burst_without_linger_while_the_window_is_busy
 and the riders' outcomes above. `model_window` and
 `TestABatchGoesAtOnceWhileTheWindowHasRoomForIt` take `COALESCE_AT` into their reference.
 
+## Large events under a dedup id: `ChunkedDedup` (`crates/models/src/chunked_dedup.rs`), `model_chunked_dedup`
+
+An event larger than a chunk is several events of its writer log, in one batch or several, and the
+nodes' dedup knows only the ids of a log's events. The producer makes the whole event one unit of
+it.
+
+**Model.** One event of two batches. Producer `A` sends it, may be refused once (it goes on in a
+new epoch and its application sends the event again) and may stop at any step, its batches in
+flight stored or lost; producer `B` sends the same event under the same id. One node holds every
+copy. **Properties.** `AckedWhole` (acknowledged to either, the event is read whole from the ack
+on) and `Once` (from one log at most). **Rules.** `last` (the id on the last chunk: `Producer::
+send`), `wait` (the batch that ends an event goes once those before it are acknowledged:
+`ends_event`), `rest` (a refusal drops the rest of the event: `Producer::drop_rest`), `derived`
+(the key is not the bare id: `chunked_key`).
+
+| Config | Bound | Result |
+|---|---|---|
+| `chunked/MC_chunked_dedup` | every rule | holds, 156 states |
+| `chunked/MC_chunked_dedup_old` | every rule in `B`, `A` an SDK of 0.9.0: `AckedWhole` of what `B` is acknowledged, `Once` not checked | holds, 702 states |
+| `chunked/MC_chunked_dedup_first` (expect) | `last` off | `AckedWhole` fails |
+| `chunked/MC_chunked_dedup_no_wait` (expect) | `wait` off | `AckedWhole` fails |
+| `chunked/MC_chunked_dedup_rest_sent` (expect) | `rest` off | `AckedWhole` fails |
+| `chunked/MC_chunked_dedup_bare_id` (expect) | `derived` off beside an SDK of 0.9.0 | `AckedWhole` fails |
+
+**Not verified.** An event whose chunks all fit one batch has the ceiling of any event
+(`DedupGap`, below). Which node a batch reaches, and claims that wait for an ack, are
+`Replication`'s: two copies accepted by two nodes are both stored, and a chunked consumer delivers
+both.
+
 ## Dedup past a gap: `DedupGap` (`crates/models/src/dedup_gap.rs`), `model_dedup_gap`
 
 A batch told refused may be stored already, past the refused batch's gap, where no reader reads
@@ -5567,10 +5654,10 @@ others settled without a node (they know of none: a known gap, `spec/OWNED-CONFI
   rustls's and are not verified here; what is ours is which side uses TLS, with which roots and
   name, and when a certificate is loaded again, and those are tested by example, not modelled:
   the reload is one lock around a pair and two file times.
-- **Chunked events in a protocol model or Kani.** A chunk's tag is one byte and the reassembly is a state
+- **Chunk reassembly in a protocol model or Kani.** A chunk's tag is one byte and the reassembly is a state
   machine over one writer log's events in sequence order, which the broker already delivers;
-  its properties are checked for every input shape by the property tests. No new message, no
-  new interleaving.
+  its properties are checked for every input shape by the property tests. (Chunks under a dedup id
+  are modelled: `ChunkedDedup`.)
 - **`Node::read_event` under concurrent trims at the code.** The model has the interleavings;
   the code's tests trim before the read, not between its store reads (there is no seam to
   stop a read between two of them).
