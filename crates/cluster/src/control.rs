@@ -1049,6 +1049,7 @@ mod props_core {
         assert_eq!(held.apply(&replace(1, 64)), Ok(()));
         // (six bytes for one of its name, and its number and level; past the most, no prefix more)
         assert_eq!(held.bytes(), room + 2 * LIST_BYTES + 6 * 2 + 64);
+        assert_eq!(held.apply(&tenant(room)), Ok(()), "there is room yet");
         for i in (0..).take_while(|i| i * 80 <= LIST_BYTES) {
             held.apply(&key(i)).unwrap();
         }
