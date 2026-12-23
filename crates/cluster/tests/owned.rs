@@ -2386,6 +2386,11 @@ mod model_owner_dropped {
             let len = p.metadata().unwrap().len();
             let f = std::fs::File::options().write(true).open(&p).unwrap();
             f.write_all_at(&vec![0xff; len as usize], 0).unwrap();
+            // (and its segment's first record: the node would rebuild the index from it)
+            let seg = std::fs::File::options()
+                .write(true)
+                .open(p.with_extension("log"));
+            seg.unwrap().write_all_at(&[0xff; 64], 4096).unwrap();
         }
     }
 

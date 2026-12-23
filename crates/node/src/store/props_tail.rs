@@ -368,9 +368,13 @@ fn a_log_whose_index_does_not_read_is_an_error_not_a_short_answer() {
     }
     s.absorb(); // (its entries out of RAM: a read walks the segments' indexes)
     let id = b(0).id.log;
+    // (its segment's first record too: the node would rebuild the index from it)
     let cut = |i: usize| {
-        let f = std::fs::File::options().write(true).open(&indexes[i]);
-        f.unwrap().set_len(0).unwrap();
+        use std::os::unix::fs::FileExt;
+        let open = |p: &std::path::Path| std::fs::File::options().write(true).open(p).unwrap();
+        let seg = open(&indexes[i].with_extension("log"));
+        seg.write_all_at(&[0xff; 64], 4096).unwrap();
+        open(&indexes[i]).set_len(0).unwrap();
     };
     let batches = |from| s.log_batches(&id, from, 1 << 20).map(|v| v.len());
     let cursor = |at| {

@@ -510,9 +510,8 @@ impl IdxFile {
         #[cfg(not(feature = "sim"))]
         {
             let t = std::thread::Builder::new().name("leader0-index".into());
-            if t.spawn(run).is_err() {
-                self.0.rebuilding.store(false, Ordering::Release);
-            }
+            let spawned = t.spawn(run).is_ok();
+            self.0.rebuilding.fetch_and(spawned, Ordering::AcqRel);
         }
     }
 }
@@ -5967,6 +5966,63 @@ mod props_bounds {
                 prop_assert!(now == good, "the file is not what it was");
             }
         }
+    }
+
+    /// Why: an index is rebuilt from its segment. One whose segment is damaged too has nothing to
+    /// be rebuilt from: built of the records before the damage, it would say that the log never
+    /// had the rest. Its reads go on failing, and say why; the file stays as it is.
+    #[test]
+    fn an_index_whose_segment_is_damaged_too_is_not_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::open(Config::new(dir.path())).unwrap();
+        for first_seq in 0..3 {
+            let m = Meta {
+                key: b"k".to_vec(),
+                first_seq,
+                count: 1,
+                ..Meta::default()
+            };
+            log.append(&[(m, &[7u8; 100][..])]).unwrap();
+        }
+        assert!(log.seal_active().unwrap());
+        let r = log.reader();
+        r.wait_indexed();
+        // (its last record: those before it still read)
+        let last = r.entries(2, 1).unwrap()[0].offset;
+        let open = |p: PathBuf| OpenOptions::new().write(true).open(p).unwrap();
+        open(seg_path(dir.path(), 1))
+            .write_all_at(&[0xff; 64], last)
+            .unwrap();
+        open(idx_path(dir.path(), 1))
+            .write_all_at(&[0xff; 8], IDX_HEADER as u64)
+            .unwrap();
+        let bad = fs::read(idx_path(dir.path(), 1)).unwrap();
+        let until = crate::clock::now() + std::time::Duration::from_secs(20);
+        loop {
+            let e = r.by_key(0, b"k").unwrap_err().to_string();
+            if e.contains("the records of segment 1 are damaged too") {
+                break;
+            }
+            assert!(crate::clock::now() < until, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(r.by_key(0, b"k").is_err());
+        assert_eq!(
+            fs::read(idx_path(dir.path(), 1)).unwrap(),
+            bad,
+            "written over"
+        );
+        // (and a read past the file's end is refused, not read short)
+        let segs = r.shared.segs.read().unwrap();
+        let file = &segs
+            .iter()
+            .find(|s| s.id == 1)
+            .unwrap()
+            .disk
+            .get()
+            .unwrap()
+            .file;
+        assert!(file.read(bad.len() as u64 - 1, 2).is_err());
     }
 
     /// Why: the bound refuses what no append writes, nothing more: a record of `MAX_RECORD` bytes,
