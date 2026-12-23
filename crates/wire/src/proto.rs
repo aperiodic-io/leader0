@@ -4031,14 +4031,22 @@ mod props {
         /// others, by the client that reads it and by a node that counts it.
         #[test]
         fn an_ack_whose_nodes_are_not_in_ascending_order_is_refused(
-            ids in prop::collection::vec(prop_oneof![30u32..36, any::<u32>()], 0..5),
+            // (ids that meet at a carry into each byte: 255 and 256 are in order)
+            ids in prop::collection::vec(
+                prop_oneof![30u32..36, 254u32..258, 65_534u32..65_538, 0xff_fffeu32..0x100_0002, any::<u32>()],
+                0..5,
+            ),
+            status in 0u8..5,
         ) {
             let ordered = ids.windows(2).all(|w| w[0] < w[1]);
-            let mut a = vec![0x80, 2, 7, 0, 0, 0, ids.len() as u8, 0];
+            let mut a = vec![0x80 | status, 2, 7, 0, 0, 0, ids.len() as u8, 0];
             ids.iter().for_each(|id| a.extend_from_slice(&id.to_le_bytes()));
             prop_assert_eq!(Ack::decode(a.clone().into()).is_ok(), ordered);
             prop_assert_eq!(decode_acks([&a[..], &a[..]].concat().into(), 2).is_ok(), ordered);
             prop_assert_eq!(acks_succeed(&a).count(), ordered as usize);
+            prop_assert_eq!(ack_succeeds(&a), ordered && status < 2);
+            a.push(0x80);
+            prop_assert!(!ack_succeeds(&a), "an ack and more");
         }
 
         /// Why: an ack is what a client counts a batch stored by, and a fan-out a peer's copy.
