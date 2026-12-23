@@ -35,6 +35,7 @@
 //!   reserve       `key_value`: a value that starts with `_` gets one more, so none is `_other`
 
 mod bounds;
+pub mod compactor;
 pub use bounds::split_by;
 mod delta;
 mod iceberg;
@@ -58,7 +59,7 @@ use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -1277,6 +1278,8 @@ pub struct File {
     pub size: u64,
     pub max_accept_ms: u64,
     pub max_epoch: u64,
+    /// Its rows' oldest epoch (0 where its `add` does not say: an earlier release's).
+    pub min_epoch: u64,
 }
 
 /// The table as its log says, replayed (`apply`, a commit at a time).
@@ -1369,6 +1372,10 @@ impl Table {
                     size: add.size,
                     max_accept_ms: tag("maxAcceptMs")?,
                     max_epoch: tag("maxEpoch")?,
+                    min_epoch: match add.tags.contains_key("minEpoch") {
+                        true => tag("minEpoch")?,
+                        false => 0,
+                    },
                 };
                 next.removed.remove(&add.path);
                 next.files.insert(add.path, file);
@@ -1496,6 +1503,7 @@ fn checkpoint_table_actions(t: &Table) -> Result<Vec<Action>> {
                 tags: BTreeMap::from([
                     ("maxAcceptMs".into(), f.max_accept_ms.to_string()),
                     ("maxEpoch".into(), f.max_epoch.to_string()),
+                    ("minEpoch".into(), f.min_epoch.to_string()),
                 ]),
             }),
             ..Default::default()
@@ -1639,6 +1647,16 @@ impl Table {
         t.next = next;
         Ok(t)
     }
+}
+
+/// The `txn` that says the epoch `stream` is deleted below (`Exporter::unsaid`).
+fn floor_id(stream: &str) -> String {
+    format!("leader0-floor:{stream}")
+}
+
+/// The epoch `stream` is deleted below, as the table says (0: it says none).
+fn floor_said(table: &Table, stream: &str) -> u64 {
+    table.txns.get(&floor_id(stream)).copied().unwrap_or(0)
 }
 
 /// The name of commit `v` under the table.
@@ -1855,6 +1873,16 @@ impl<X: Ext> Bucket for Exporter<X> {
     fn uploads(&self) -> Option<&crate::obj::Uploads> {
         self.uploads.as_deref()
     }
+}
+
+/// Who merges files, and what it knows of their stream (`Exporter::merge_by`).
+struct By<'a> {
+    /// Its name in the merged file's.
+    id: String,
+    /// The class's `remote_retention_ms`.
+    keep: Option<u64>,
+    /// The epoch the stream is deleted below, the table read as far as it is.
+    floor: &'a (dyn Fn(&Table) -> u64 + Sync),
 }
 
 /// About what one read of a log asks for.
@@ -2085,6 +2113,7 @@ impl<X: Ext> Exporter<X> {
         let removes = self.follow(node, table, now);
         // (a build's own tables' removes commit too, though no row came)
         let mremoves = self.named() && X::due(self, node, st, now);
+        let floors = !self.unsaid(node, table).is_empty();
         // (rows wait: a watermark past skipped or copied sequences alone waits for the next file)
         let due = st.since.is_some_and(|t| {
             st.bytes >= self.cfg.target_file_bytes || now.saturating_sub(t) >= self.cfg.max_delay_ms
@@ -2093,7 +2122,7 @@ impl<X: Ext> Exporter<X> {
         if !removes.is_empty() && self.route.get().is_some() {
             self.purge.store(true, Relaxed);
         }
-        if !removes.is_empty() || mremoves || due {
+        if !removes.is_empty() || mremoves || floors || due {
             self.commit(node, st, removes, now).await?;
         }
         self.compact(node, st, now).await?;
@@ -2471,6 +2500,17 @@ impl<X: Ext> Exporter<X> {
         out
     }
 
+    /// The floors the node knows and the table does not say yet, of the streams it holds files
+    /// of: a compactor beside the nodes learns of a delete from the table alone (the
+    /// ExportCompactor model's `publish`). As a Delta long: one past it deletes every epoch.
+    fn unsaid<A: Addon>(&self, node: &LocalNode<A>, table: &Table) -> Vec<(String, u64)> {
+        let topics: BTreeSet<&String> = table.files.values().map(|f| &f.topic).collect();
+        (topics.into_iter())
+            .map(|t| (t.clone(), self.floor(node, t).min(i64::MAX as u64)))
+            .filter(|(t, floor)| floor_said(table, t) < *floor)
+            .collect()
+    }
+
     /// What waits written, a file a partition, and committed with `removes` and the logs'
     /// watermarks in one version (`atomic`), `PutMode::Create` (`create`): refused, another
     /// writer took the version, and this one reads the versions it missed and commits at the
@@ -2545,6 +2585,10 @@ impl<X: Ext> Exporter<X> {
                     "maxEpoch".into(),
                     rows.iter().map(|r| r.epoch).max().unwrap_or(0).to_string(),
                 ),
+                (
+                    "minEpoch".into(),
+                    rows.iter().map(|r| r.epoch).min().unwrap_or(0).to_string(),
+                ),
             ]);
             self.stats.rows.fetch_add(rows.len() as u64, Relaxed);
             self.stats.files.fetch_add(1, Relaxed);
@@ -2599,6 +2643,16 @@ impl<X: Ext> Exporter<X> {
                         ..Default::default()
                     });
                 }
+            }
+            for (stream, floor) in self.unsaid(node, table) {
+                actions.push(Action {
+                    txn: Some(Txn {
+                        app_id: floor_id(&stream),
+                        version: floor,
+                        last_updated: Some(now),
+                    }),
+                    ..Default::default()
+                });
             }
             if actions.is_empty() {
                 return Ok(());
@@ -2785,25 +2839,48 @@ impl<X: Ext> Exporter<X> {
         now: u64,
     ) -> Result<()> {
         let topic = picked[0].1.topic.clone();
-        let floor = self.floor(node, &topic);
-        let keep = node.class(&topic).and_then(|c| c.1.remote_retention_ms);
+        let by = By {
+            id: node.cfg.id.to_string(),
+            keep: node.class(&topic).and_then(|c| c.1.remote_retention_ms),
+            floor: &|_| self.floor(node, &topic),
+        };
+        self.merge_by(&by, st, dir, picked, now).await
+    }
+
+    /// `merge`, by the node or by a compactor beside the nodes (`compactor`): one file alone is
+    /// written again without what is under the floor (the model's `repair`).
+    async fn merge_by(
+        &self,
+        by: &By<'_>,
+        st: &mut State<X>,
+        dir: &str,
+        picked: Vec<(String, File)>,
+        now: u64,
+    ) -> Result<()> {
+        let (keep, least) = (by.keep, picked.len().min(2));
+        let floor = (by.floor)(st.table.as_ref().context("no table")?);
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let prefix = st.prefix.clone();
         let (mut accept, mut epoch, mut rows, mut dropped) = (0, 0, vec![], false);
+        let mut oldest = u64::MAX;
         let (mut bytes, mut taken) = (0, vec![]);
         for (path, f) in picked {
             let at = Self::at(&prefix, &un_uri(&path).map_err(anyhow::Error::msg)?)?;
             let (_, data) = (self.get_object(&at, f.size).await?)
                 .with_context(|| format!("{path}: a file of the table not in the store"))?;
             let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
-            let Some(file) = self.mergeable(&path, rows_of(data), &mut bytes, charge) else {
-                continue;
+            // (one file alone was put whole, within what a merge takes)
+            let file = match least {
+                1 => Some(Some(rows_of(data)?)),
+                _ => self.mergeable(&path, rows_of(data), &mut bytes, charge),
             };
+            let Some(file) = file else { continue };
             let Some(file) = file else { break };
             for r in file {
                 match r.epoch >= floor && live(r.accept_ms) {
                     true => {
                         (accept, epoch) = (accept.max(r.accept_ms), epoch.max(r.epoch));
+                        oldest = oldest.min(r.epoch);
                         rows.push(r);
                     }
                     false => dropped = true,
@@ -2812,7 +2889,7 @@ impl<X: Ext> Exporter<X> {
             taken.push((path, f));
         }
         let picked = taken;
-        if picked.len() < 2 {
+        if picked.len() < least {
             return Ok(());
         }
         let v = st.table.as_ref().context("no table")?.next;
@@ -2839,7 +2916,7 @@ impl<X: Ext> Exporter<X> {
         // (every row of the files dropped: their removes alone)
         if let (Some(min), Some(max)) = (min, max) {
             let dir = un_uri(dir).map_err(anyhow::Error::msg)?;
-            let name = format!("{dir}/{min}-{max}-{}-{v}_c-{r:016x}.parquet", node.cfg.id);
+            let name = format!("{dir}/{min}-{max}-{}-{v}_c-{r:016x}.parquet", by.id);
             let size = bytes.len() as u64;
             self.put_object(&Self::at(&prefix, &name)?, bytes.into(), PutMode::Create)
                 .await?;
@@ -2855,18 +2932,23 @@ impl<X: Ext> Exporter<X> {
                     tags: BTreeMap::from([
                         ("maxAcceptMs".into(), accept.to_string()),
                         ("maxEpoch".into(), epoch.to_string()),
+                        ("minEpoch".into(), oldest.to_string()),
                     ]),
                 }),
                 ..Default::default()
             });
         }
-        // (a delete since the files were read: the merged file may hold its rows; dropped)
-        if self.overtaken()? || self.floor(node, &topic) != floor {
+        if self.overtaken()? {
             return Ok(());
         }
         let bytes = encode(&actions);
         loop {
             let table = st.table.as_mut().context("no table")?;
+            // (a delete since the files were read: the merged file may hold its rows; dropped. Of
+            // each version missed too, the ExportCompactor model's `floor_check`)
+            if (by.floor)(table) != floor {
+                return Ok(());
+            }
             if picked.iter().any(|(p, _)| !table.files.contains_key(p)) {
                 return Ok(());
             }
@@ -3923,7 +4005,7 @@ mod props {
             let mut want = BTreeMap::new();
             for (n, (p, s, a, e)) in adds.iter().enumerate() {
                 let path = uri(&format!("{}/0-1-0-{n}_0.parquet", p.dir()));
-                want.insert(path, File { topic: p.topic.clone(), size: *s, max_accept_ms: *a, max_epoch: *e });
+                want.insert(path, File { topic: p.topic.clone(), size: *s, max_accept_ms: *a, max_epoch: *e, min_epoch: 0 });
             }
             let mut next = 1;
             if !actions.is_empty() {

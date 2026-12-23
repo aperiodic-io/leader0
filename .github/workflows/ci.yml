@@ -277,7 +277,7 @@ jobs:
       # `@node` scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise`
       # and `export` as the release's build has them, from leader0-cluster's)
       - run: |
-          cargo build --locked && cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+          cargo build --locked && cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor
           cargo test --locked -p leader0-cluster --test acceptance --no-run
           cargo build --locked -p leader0-cluster --features agents --bin leader0-node-core-agents
           cargo test --locked -p leader0-acceptance-agents --test acceptance --no-run

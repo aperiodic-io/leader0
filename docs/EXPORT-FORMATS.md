@@ -80,6 +80,32 @@ a new prefix and a fresh export.
 - A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
   `WHERE key = '_x'` finds nothing; `_other` is the overflow partition.
 
+## A compactor beside the nodes (Delta, prototype)
+
+By default a node merges the small files of the table it exports. `leader0-export-compactor` does
+it in a process of its own instead, on any machine that reaches the table, so a merge takes none
+of a broker's CPU or memory. Build it from source (no release ships it yet), and set
+`export.compact_files` to 0 on the nodes:
+
+```sh
+cargo build --release -p leader0-node --features export --bin leader0-export-compactor
+leader0-export-compactor --config node.json --compact-files 10
+```
+
+It reads the `export` section of a node's config (or that section alone) for the table and its
+store, and connects to no node: the table's log tells it all. After a delete a node commits the
+epoch the stream is deleted below as a Delta `txn` (`leader0-floor:<stream>`), and the compactor
+drops what is under it. `--once` makes one pass and exits, for a cron job. Killed at any moment it
+loses nothing; two of them, or one beside nodes that compact too, waste work and merge no file twice.
+
+- One Delta table of events a process: no Iceberg, and not the agents' tables. In a cluster each
+  table is under the configured `url` (`<url>/_`): give a config whose `url` names it.
+- It does not know a class's `remote_retention_ms`: expired events merged with newer ones leave
+  with the newest of them, which is of the same day (or hour). The nodes still remove what expires.
+- Upgrade the nodes first: until a node of this release says a delete in the table, a merge may
+  keep deleted events in a file that also holds newer ones.
+- It logs what it merges and each pass that fails, and serves no metrics.
+
 ## Delta reader compatibility
 
 The Delta reader accepts what Delta Kernel and delta-rs write, using `delta-kernel-rs` 0.31 as

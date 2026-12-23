@@ -73,6 +73,27 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     Then within 30 seconds the export table holds the writer's 40 events of stream "raw.trades.binance", each once
     And within 30 seconds each of the export table's partitions of stream "raw.trades.binance" is one file
 
+  Scenario: A compactor beside the node merges the table's files, killed as it does and started again
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to a directory every 100 ms, merging a partition's files once it holds 0
+    When a writer appends 10 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    And the operator runs the export's compactor with node 0's config, merging a partition's files once it holds 2
+    And the compactor is killed 6 times at a moment of its passes, the writer appending 5 batches a pass apart before each, and started again
+    Then within 30 seconds the export table holds the writer's 40 events of stream "raw.trades.binance", each once
+    And within 30 seconds each of the export table's partitions of stream "raw.trades.binance" is one file
+    And node 0's metrics count no merge of its own and no failed pass
+
+  Scenario: What was deleted leaves the table that a compactor beside the node merges
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to a directory every 100 ms, merging a partition's files once it holds 0
+    When the operator runs the export's compactor with node 0's config, merging a partition's files once it holds 2
+    And a writer appends 20 batches of 100 bytes to stream "raw.trades.okx" with 1 copy
+    And a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    And within 30 seconds the export table holds 20 events of stream "raw.trades.binance"
+    And stream "raw.trades.binance" is deleted through node 0
+    Then within 30 seconds the export table holds no event of stream "raw.trades.binance" and 20 of stream "raw.trades.okx"
+    And within 30 seconds no Parquet file of stream "raw.trades.binance" is left in the export directory
+
   Scenario: DuckDB and a restarted node read the table from its checkpoint, the commits before it deleted
     Given a 1-node cluster with 1 MiB segments
     And the operator exports class "raw.*" of node 0 to a directory every 200 ms, with a checkpoint every commit

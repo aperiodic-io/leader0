@@ -20,6 +20,7 @@ mod deletes;
 mod editions;
 mod emptiest;
 mod export;
+mod export_compactor;
 mod export_iceberg;
 mod gate;
 mod holders;
@@ -105,6 +106,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::takeover_cases());
     out.extend(export::shared_cases());
     out.extend(export::compact_cases());
+    out.extend(export_compactor::cases());
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
     out.extend(list_pull::cases());
@@ -190,6 +192,7 @@ mod tests {
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 6),
                 ("export compact", export::compact_cases().len(), 11),
+                ("export compactor", export_compactor::cases().len(), 10),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("holders", holders::cases().len(), 7),

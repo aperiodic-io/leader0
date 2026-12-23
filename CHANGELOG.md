@@ -56,6 +56,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   from the node's log where the list is short of the table (a disk lost, an export that moved to
   another node, the first start of this release). A node says at its start which exported streams
   keep their log for less than the window: a copy of an event may be in their tables twice then.
+- A Delta export's small files can be merged by a process beside the nodes,
+  `leader0-export-compactor` (a prototype, built from source: docs/EXPORT-FORMATS.md), with the
+  nodes' `export.compact_files` at 0. For it, a node commits a deleted stream's floor to the table
+  as a `txn`, and each file says its rows' oldest epoch (`minEpoch`).
+
 - The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
   Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
   still what it says as it connects with the peers' token.)
