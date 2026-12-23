@@ -107,9 +107,13 @@ jobs:
       # (this run's alone. The attempt's own, or the newest: a run again of what failed leaves the
       # shard that passed as it was)
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with: { path: lcov-1, key: "lcov-${{ github.run_id }}-1-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-1-", fail-on-cache-miss: true }
+        with: { path: lcov-1, key: "lcov-${{ github.run_id }}-1-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-1-" }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with: { path: lcov-2, key: "lcov-${{ github.run_id }}-2-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-2-", fail-on-cache-miss: true }
+        with: { path: lcov-2, key: "lcov-${{ github.run_id }}-2-${{ github.run_attempt }}", restore-keys: "lcov-${{ github.run_id }}-2-" }
+      - run: |
+          for f in lcov-{1,2}/{formal,all}; do
+            [ -s "$f" ] || { echo "::error::a shard's coverage report is not in the cache (evicted, or the shard did not pass): re-run the whole workflow ($f)"; exit 1; }
+          done
       - if: github.ref != 'refs/heads/main'
         run: |
           cat lcov-1/formal lcov-2/formal > formal.lcov
@@ -265,7 +269,8 @@ jobs:
       SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      # (one cache for the three, the agents' build's: the dependencies of the others' and more)
+      # (one cache of debug dependencies for the three suites, `upgrade` and `config-suite`, saved by
+      # one job, which builds what the others do too, on main alone: a repository has 10 GB)
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' && matrix.suite == 'agents' }}", shared-key: acceptance }
       - run: cargo build --locked
@@ -274,6 +279,10 @@ jobs:
       - if: matrix.suite == 'agents'
         run: cargo build --locked -p leader0-cluster --features agents --bin leader0-node-core-agents
       - run: cargo test --locked -p ${{ matrix.suite == 'agents' && 'leader0-acceptance-agents' || 'leader0-cluster' }} --test acceptance --no-run
+      - if: github.ref == 'refs/heads/main' && matrix.suite == 'agents'
+        run: |
+          cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single
+          cargo test --locked -p leader0-cluster --test acceptance --no-run
       # (the S3 stand-in, a workspace of its own the suites build where they find none: 35 s)
       - id: s3
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -323,7 +332,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 0 }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: upgrade }
+        with: { save-if: "false", shared-key: acceptance } # (what `acceptance` saves)
       - run: scripts/previous-node.sh test
       - run: scripts/previous-node.sh
       - run: cargo build --locked --bin leader0-node
@@ -338,7 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: config-suite }
+        with: { save-if: "false", shared-key: acceptance } # (what `acceptance` saves)
       - run: cargo build --locked -p leader0-gateway-community
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: "22" }

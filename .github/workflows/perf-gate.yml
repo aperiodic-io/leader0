@@ -62,6 +62,8 @@ jobs:
             # (apart: an example's build takes the dev-dependencies, the node's test hooks with them)
             cargo build --release --locked -p leader0-storage --example throughput
             cp target/release/leader0-node target/release/examples/throughput "$1"/
+            # (no debug information: the base kept is 14 MB for these, not 104, of the repository's 10 GB)
+            (cd "$1" && strip leader0-* throughput)
             (cd clients/go && go test -c -o "$1/go-sdk.test" .)
           }
           if [ "${{ steps.kept.outputs.cache-hit }}" != true ]; then
