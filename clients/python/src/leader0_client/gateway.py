@@ -456,9 +456,11 @@ class Leader0:
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
         deadline: float | None = None,
+        take: Callable[[http.client.HTTPResponse], dict[str, Any]] = lambda res: json.loads(res.read()),
     ) -> dict[str, Any]:
         """One request, sent again while `again(status)` says its answer allows it (status 0:
-        no answer at all). The answer's JSON, or the error its status is. `timeout`: seconds
+        no answer at all). What `take` makes of the answer (its JSON; `ValueError`: cut on its
+        way), or the error its status is. `timeout`: seconds
         each try waits, in place of the client's. `deadline`
         (`time.monotonic()`): no try waits past it, nor a wait between tries, and none starts
         after it: `_Expired` then, from the last failure."""
@@ -476,11 +478,11 @@ class Leader0:
                     conn.sock.settimeout(each)
                 conn, res = self._send(method, path, body, each, headers, conn)
                 try:
-                    if res.status == 200:
-                        # (an answer of 200 that does not parse was cut on its way: no
+                    if 200 <= res.status < 300:
+                        # (an answer of 2xx that does not parse was cut on its way: no
                         # answer at all)
                         try:
-                            return cast("dict[str, Any]", json.loads(res.read()))
+                            return take(res)
                         except ValueError as e:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise _Expired from e

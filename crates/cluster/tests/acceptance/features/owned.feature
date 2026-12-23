@@ -145,6 +145,49 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session-8" over
     Then owner "second" reads every acknowledged event of stream "session-8" at its number, 10 of them
 
+  # (crates/models/src/owned_config.rs, MC_owned_config_copies_unpulled)
+  @cluster
+  Scenario: A stream's copies go from 5 to 3, and no event acknowledged on the nodes that leave is lost
+    Two of the three nodes that keep the stream were down as its second owner wrote, so its
+    events are on the two nodes that leave and on one that stays. The others then go down too,
+    before anything brings those two up, and all come back. The operator lists 3 copies.
+    The nodes that stay settle before the two that leave hand anything off, and take the second
+    owner's log as they do: the next owner, with the one that had it down, numbers on from there.
+    Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
+    When the operator gives every node the list of all 5 nodes, with 5 copies of the streams "wide/*"
+    And the cluster has settled
+    And owner "first" takes stream "wide/1" over
+    And owner "first" appends 5 events to stream "wide/1"
+    And owner "first" is done with stream "wide/1"
+    And two of the three nodes that 3 copies of stream "wide/1" keep are stopped
+    And owner "second" takes stream "wide/1" over
+    And owner "second" appends 5 events to stream "wide/1"
+    And owner "second" is done with stream "wide/1"
+    And the nodes still up are killed, and every node is started
+    And the operator gives every node the list of all 5 nodes, with 3 copies of the streams "wide/*"
+    And the three nodes the list kept of stream "wide/1" settle under it
+    And the third of them is stopped
+    And owner "third" takes stream "wide/1" over
+    Then owner "third" reads every acknowledged event of stream "wide/1" at its number, 10 of them
+
+  # (crates/models/src/owned_settle.rs, MC_owned_settle_ckpt_dropped)
+  @cluster
+  Scenario: A checkpoint outlives a change of its stream's copies while no owner holds it
+    Each node of the stream takes the others' copies as it settles under the new list. No owner
+    is there to tell the checkpoint again, and the next one resumes from it all the same.
+    Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
+    When the operator gives every node the list of all 5 nodes, with 3 copies of the streams "wide/*"
+    And the cluster has settled
+    And owner "first" takes stream "wide/2" over
+    And owner "first" appends 4 events to stream "wide/2"
+    And owner "first" writes a checkpoint to stream "wide/2"
+    And owner "first" appends 5 events to stream "wide/2"
+    And owner "first" is done with stream "wide/2"
+    And the operator gives every node the list of all 5 nodes, with 5 copies of the streams "wide/*"
+    And the cluster has settled
+    And owner "second" takes stream "wide/2" over
+    Then owner "second" is handed stream "wide/2"'s checkpoint, and reads every acknowledged event from it on
+
   @cluster
   Scenario: A node down while retention turned the log over is brought up by the next takeover
     A node that missed events while the others' retention took them can be sent them by no
