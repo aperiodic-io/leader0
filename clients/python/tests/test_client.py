@@ -4,6 +4,7 @@ a node can give (an ack of each status, an error, silence, a closed connection).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
@@ -13,7 +14,7 @@ import pytest
 from leader0_client import BatchIn, Changed, Client, OwnedEvent, Start, codec, errors
 from leader0_client.codec import Codec, Cursor, EventIn
 
-from .fakenode import CLOSE, HANG, FakeNode, Reply, ack, acks_ok, ctl, nodes, owner
+from .fakenode import CLOSE, HANG, FakeNode, Reply, ack, acks_ok, ctl, nodes, old_ack, owner
 
 T = TypeVar("T")
 
@@ -115,8 +116,10 @@ def test_an_answer_to_a_request_given_up_on_is_skipped() -> None:
 
 def test_append_statuses() -> None:
     async def go() -> None:
-        for status, reason in [(0, None), (1, None), (2, "conflict"), (4, "rejected")]:
-            [n] = await nodes(1, lambda n, k, b, s=status: [ack(s)])  # type: ignore[misc]
+        # (in the ack of peer protocol 12, which names nodes by id, and in the one before it)
+        statuses: list[tuple[int, str | None]] = [(0, None), (1, None), (2, "conflict"), (4, "rejected")]
+        for (status, reason), of in itertools.product(statuses, [ack, old_ack]):
+            [n] = await nodes(1, lambda n, k, b, s=status, of=of: [of(s)])  # type: ignore[misc]
             async with client([n]) as c:
                 if reason is None:
                     await c.append("s", "w", 1, 0, EV)

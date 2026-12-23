@@ -98,10 +98,22 @@ add("a frame of length 0", "frame_header", "shorter than kind and req_id", heade
 add("a frame of 16 MiB + 1", "frame_header", "longer than a frame may be", header((16 << 20) + 1));
 add("a frame of length 2^32-1", "frame_header", "longer than a frame may be", header(0xffffffff));
 
-const acks = un(wire.append_many_acks);
+const acks = un(wire.append_many_acks_11);
 add("acks of 3 appends for 2", "acks", "not one ack of 10 bytes for each append", acks, 3);
 add("acks cut by a byte", "acks", "not one ack of 10 bytes for each append", acks.subarray(0, 19), 2);
 add("acks with a byte after them", "acks", "not one ack of 10 bytes for each append", insert(acks, acks.length, Uint8Array.of(0)), 2);
+const byId = un(wire.append_many_acks);
+const one = byId.length / 2;
+add("acks by id of 3 appends for 2", "acks", "not one ack for each append", byId, 3);
+add("acks by id cut by a byte", "acks", "an ack cut short", byId.subarray(0, byId.length - 1), 2);
+add("acks by id with a byte after them", "acks", "bytes after the acks", insert(byId, byId.length, Uint8Array.of(0)), 2);
+add("an ack by id cut in its head", "acks", "an ack cut short", byId.subarray(0, 7), 1);
+add("an ack by id whose count claims a node more", "acks", "a claimed count past the bytes", u16(byId.subarray(0, one), 6, 4), 1);
+add("an ack by id whose count claims a node less", "acks", "bytes after the ack", u16(byId.subarray(0, one), 6, 2), 1);
+add("an ack by id with its ids out of order", "acks", "ids not in ascending order", u32(byId.subarray(0, one), 12, 41), 1);
+add("an ack by id with an id twice", "acks", "ids not in ascending order", u32(byId.subarray(0, one), 12, 40), 1);
+add("an ack by id of no status", "acks", "no status", (() => { const v = byId.slice(0, one); v[0] = 0x85; return v; })(), 1);
+add("an ack of no status", "acks", "no status", (() => { const v = acks.slice(0, 10); v[0] = 5; return v; })(), 1);
 
 const owner = Uint8Array.of(2, 0, 0, 0, 0x7b, 0x7d);
 add("an owner's answer cut before its head's length", "owner", "cut short", owner.subarray(0, 3));
