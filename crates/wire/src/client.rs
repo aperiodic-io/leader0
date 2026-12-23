@@ -1336,17 +1336,21 @@ mod props {
     #[test]
     fn an_attempt_in_flight_does_not_outlast_the_append_deadline() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut client = MeshClient::new(vec![frozen()], String::new()).unwrap();
-        Arc::get_mut(&mut client).unwrap().append_deadline = Duration::from_millis(300);
-        let b = batch(0, 0, 1).bytes;
-        let start = crate::clock::now();
-        let r = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
-        });
-        let took = crate::clock::now() - start;
-        let e = r.expect("given up within 10 s").expect_err("no answer");
-        assert!(e.to_string().contains("outcome unknown"), "{e}");
-        assert!(took < Duration::from_millis(450), "given up late: {took:?}");
+        // (nor its hedge, due before the deadline or long after it)
+        for hedge_after in [Duration::from_millis(25), Duration::from_secs(5)] {
+            let mut client = MeshClient::new(vec![frozen()], String::new()).unwrap();
+            let c = Arc::get_mut(&mut client).unwrap();
+            (c.append_deadline, c.hedge_after) = (Duration::from_millis(300), hedge_after);
+            let b = batch(0, 0, 1).bytes;
+            let start = crate::clock::now();
+            let r = rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
+            });
+            let took = crate::clock::now() - start;
+            let e = r.expect("given up within 10 s").expect_err("no answer");
+            assert!(e.to_string().contains("outcome unknown"), "{e}");
+            assert!(took < Duration::from_millis(450), "given up late: {took:?}");
+        }
     }
 
     /// Why: a caller that waits for good gives `Duration::MAX` (`Client::connect_with_timeout`
