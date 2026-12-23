@@ -5870,7 +5870,9 @@ pub async fn sdk_sends(w: &mut Mesh, sizes: String, stream: String, zstd: String
 }
 
 /// A producer of `writer` whose clock is `hours` ahead: its epoch, the clock in nanoseconds
-/// that far ahead. It sends one event, "ahead", and syncs it.
+/// that far ahead. It sends one event, "ahead", and syncs it, and every node then holds it: an
+/// ack is of two nodes, and a third still without it takes a batch of an epoch behind, whose
+/// outcome is unknown once the next node refuses it.
 #[when(
     regex = r#"^a producer of writer "(\w+)" of stream "([\w/-]+)" whose clock is (\d+) hours? ahead syncs an event$"#
 )]
@@ -5879,6 +5881,21 @@ pub async fn producer_ahead(w: &mut Mesh, writer: String, stream: String, hours:
     let mut p = sdk(w).producer_at(&stream, &writer, w.ahead, 0);
     p.send(0, b"", b"ahead");
     p.sync().await.unwrap();
+    let read = Control::Read {
+        stream,
+        from_time_us: 0,
+        limit: 1,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for i in 0..w.n {
+        loop {
+            match w.client().control(i, &read).await {
+                Ok(ControlResp::Read { events, .. }) if !events.is_empty() => break,
+                r => assert!(Instant::now() < deadline, "node {i} holds no event: {r:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// A producer of `writer` at its clock's epoch, below the one ahead: its first batch is
