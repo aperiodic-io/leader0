@@ -447,6 +447,18 @@ mod model_event {
         client.event("s", "w", 1, 0).await.unwrap_err();
     }
 
+    /// Why: "gone" says that no node that answered holds the event. The one that holds it is
+    /// down: the reader is told it is gone, not an error for as long as any node is down.
+    #[tokio::test]
+    async fn an_event_only_a_node_that_is_down_holds_reads_as_gone() {
+        for says in [[Says::Gone, Says::Nothing], [Says::Nothing, Says::Gone]] {
+            let addrs = [node(says[0]).await, node(says[1]).await];
+            let client = Client::connect(&addrs, "tok").unwrap();
+            let got = client.event("s", "w", 1, 0).await.unwrap();
+            assert_eq!(got, None, "{says:?}");
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
