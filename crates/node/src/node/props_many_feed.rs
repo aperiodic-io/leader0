@@ -107,6 +107,7 @@ async fn a_feed_of_several_sends_an_owner_log_s_backlog_at_once() {
         gone: 0,
         acked,
         ckpt: None,
+        handed: false,
     };
     node.owned_control(Control::Promise {
         stream: "o".into(),
@@ -172,6 +173,7 @@ fn own(batch: Option<Bytes>, acked: u64) -> Control {
         gone: 0,
         acked,
         ckpt: None,
+        handed: false,
     }
 }
 

@@ -1729,6 +1729,13 @@ pub enum Control {
         /// before it, or one that knows no checkpoint.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ckpt: Option<u64>,
+        /// The copy of a node that hands the stream off, or that a settling node takes, and no
+        /// owner's write: no owner counts the answer, so a node takes a log newer than its own
+        /// (or its own, for how far it is held) though it promised a newer claim since, and keeps that fence (crates/models/src/
+        /// owned_settle.rs, OwnedSettle rule `under_fence`). A node of a release before it
+        /// reads an owner's write, and refuses the log as fenced.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        handed: bool,
     },
     /// This node's copy of an owned stream, promising nothing: `ControlResp::Copy`.
     Owned {
@@ -2126,9 +2133,9 @@ pub enum ControlResp {
         /// it is handed. None from a node of a release before it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ckpt: Option<u64>,
-        /// How much of its log an owner told the node was acknowledged: a node new to the
-        /// stream that takes this copy (`Node::pull_copies`) holds the log as gone no
-        /// further. 0 from a node of a release before it, and of a copy told nothing.
+        /// How much of its log an owner told the node was acknowledged: a node that takes
+        /// this copy as it settles (`Node::pull_copies`) holds the log as gone no further. 0 from
+        /// a node of a release before it, and of a copy told nothing.
         #[serde(default, skip_serializing_if = "is_zero")]
         acked: u64,
         /// The stream's nodes by the list the node goes by and by each list it went by since it
@@ -3173,11 +3180,35 @@ mod props {
                 acked: 0,
                 gone,
                 ckpt: None,
+                handed: false,
             };
             let json = serde_json::to_string(&c).unwrap();
             prop_assert_eq!(json.contains("gone"), gone != 0);
             let back = serde_json::to_string(&serde_json::from_str::<Control>(&json).unwrap());
             prop_assert_eq!(back.unwrap(), json);
+        }
+
+        /// Why: a node takes a handed log under a newer fence (OwnedSettle rule
+        /// `under_fence`), and never an owner's: left out of an owner's request, which so reads
+        /// to a node of a release before as it always did, and read as an owner's when absent.
+        #[test]
+        fn an_own_says_handed_only_when_it_is(handed in any::<bool>()) {
+            let c = Control::Own {
+                stream: "s".into(),
+                epoch: 1,
+                log: vec![(1, 0)],
+                batch: None,
+                acked: 0,
+                gone: 0,
+                ckpt: None,
+                handed,
+            };
+            let json = serde_json::to_string(&c).unwrap();
+            prop_assert_eq!(json.contains("handed"), handed);
+            match serde_json::from_str::<Control>(&json).unwrap() {
+                Control::Own { handed: back, .. } => prop_assert_eq!(back, handed),
+                c => prop_assert!(false, "{c:?}"),
+            }
         }
 
         /// Why: an owner tells its checkpoint with every request (F1-4), and an owner or a node
@@ -3194,6 +3225,7 @@ mod props {
                 acked: 3,
                 gone: 0,
                 ckpt,
+                handed: false,
             };
             let json = serde_json::to_string(&c).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
@@ -4166,6 +4198,7 @@ mod props_owner {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         };
         let reqs = [
             (

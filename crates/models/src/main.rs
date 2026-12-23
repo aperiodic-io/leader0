@@ -38,6 +38,7 @@ mod owned_coordinator;
 mod owned_group;
 mod owned_local;
 mod owned_replica;
+mod owned_settle;
 mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
@@ -115,6 +116,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_group::cases());
     out.extend(owned_local::cases());
     out.extend(owned_replica::cases());
+    out.extend(owned_settle::cases());
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
@@ -193,11 +195,12 @@ mod tests {
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),
-                ("owned_config", owned_config::cases().len(), 35),
+                ("owned_config", owned_config::cases().len(), 42),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 9),
+                ("owned_settle", owned_settle::cases().len(), 29),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),

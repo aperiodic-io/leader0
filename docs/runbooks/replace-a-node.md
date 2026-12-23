@@ -98,3 +98,18 @@ stream an owner has held is claimed only while a node that has that owner's log 
 - Its disk is lost: what was on it alone is gone. Say so by starting an empty node in its place, with
   its id, its address and a config that names the cluster's nodes; stop it once
   `leader0_settled_without` is gone from every node.
+
+## 6. A node does not settle after the list changed a stream's nodes
+
+A node of an owned stream whose nodes the list changed (its copies lowered or raised, or a node
+replaced) settles once half of the stream's earlier nodes or more, itself counted if it was one, have answered. With
+fewer than that up it waits, and its log says "N of the stream's M earlier nodes answered". Till
+then it acknowledges nothing the nodes of the earlier list lack. So lower a stream's copies with its
+nodes up. If it waits:
+
+- The nodes the list left out still have their disks: start them again, till every node has settled.
+- Their disks are lost, and with them what they alone held: say so by starting empty nodes in their
+  place, as in 5, till every node has settled.
+- It was down while the other nodes of its list were replaced for good, and a list took it back: stop
+  it, and start it empty. What they acknowledged is on the nodes that replaced them; its own old copy
+  is of no use, and till it is gone the stream's owner waits for the lost nodes too.

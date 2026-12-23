@@ -2120,9 +2120,9 @@ mod model_forgot {
         let (n, _back) = node(d.path()).await;
         n.asked_by.store(mask(&[1, 2]), Ordering::Relaxed);
         let said = || buf.text().contains("settled without nodes");
-        n.record_handed_off(0, &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
         assert!(!said() && asked(&n) == mask(&[1, 2]));
-        n.record_handed_off(0, &[2]).await.unwrap();
+        n.record_handed_off(&n.members(), &[2]).await.unwrap();
         assert!(said(), "{}", buf.text());
         assert_eq!(asked(&n), mask(&[1]));
     }
@@ -2209,6 +2209,554 @@ mod model_fewer {
                 assert_eq!(named, (now.0.clone(), 0));
             }
         }
+    }
+}
+
+/// The order a settle takes things in (OwnedSettle: crates/models/src/owned_settle.rs), with a
+/// peer whose owner writes as the settle goes on.
+#[cfg(test)]
+mod model_settle_order {
+    use super::*;
+    use crate::rpc::read_frame;
+    use bytes::BytesMut;
+    use leader0_node::test_util::{reserve, single};
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::AsyncWriteExt;
+
+    const STREAM: &str = "own/1";
+
+    fn own(batch: Option<u64>, acked: u64) -> Control {
+        let log = LogId {
+            stream: STREAM.into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let batch = batch.map(|q| Batch::encode(&log, q, &[(q, b"x")]).unwrap().to_vec());
+        Control::Own {
+            stream: STREAM.into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch,
+            gone: 0,
+            acked,
+            ckpt: None,
+            handed: false,
+        }
+    }
+
+    type Newer = Option<(Vec<Member>, u8)>;
+
+    /// Node 1, and whether it is gone: it takes no connection more, and drops those it has.
+    struct Peer1 {
+        node: Arc<Node>,
+        gone: Arc<AtomicBool>,
+        /// Node 1 is gone once it answered what it is next asked for its copy.
+        last: Arc<AtomicBool>,
+        /// What node 0 adopts as node 1 is next asked for its copy: a list, and its copies.
+        newer: Arc<parking_lot::Mutex<Newer>>,
+    }
+
+    /// Node 0 and its peer, node 1, both with the owner's event 0, on their first list. As node
+    /// 1 is asked for its copy the owner writes it event 1, and tells it that is acknowledged.
+    async fn two(dir: &std::path::Path) -> (Arc<Node>, Peer1) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (at, (_held, own_at)) = (l.local_addr().unwrap(), reserve());
+        let peer = |id: u32, at: std::net::SocketAddr| PeerConfig {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://{at}"),
+        };
+        let mut nodes = vec![];
+        for (id, addr) in [(0, own_at), (1, at)] {
+            let mut c = single(
+                id,
+                &format!("d{id}"),
+                dir.join(id.to_string()),
+                "tok".into(),
+            );
+            c.listen_tcp = Some(addr);
+            c.peers = vec![peer(1 - id, [at, own_at][id as usize])];
+            c.target_copies = 2;
+            // (a starved runner is slow, and no node here is waited for in vain)
+            c.rpc_timeout_ms = 10_000;
+            nodes.push(Node::open(c).await.unwrap());
+        }
+        let (n, front) = (nodes[0].clone(), nodes[1].clone());
+        for n in &nodes {
+            n.local.owned_control(own(Some(0), 0)).await.unwrap();
+            let m = n.members();
+            assert!(n.adopt(1, m.nodes.clone()).await.unwrap());
+        }
+        let serves = front.clone();
+        let gone = Arc::new(AtomicBool::new(false));
+        let down = gone.clone();
+        let newer = Arc::new(parking_lot::Mutex::new(None));
+        let (asker, adopts) = (n.clone(), newer.clone());
+        let last = Arc::new(AtomicBool::new(false));
+        let goes = last.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let (node, down) = (serves.clone(), down.clone());
+                let (asker, adopts) = (asker.clone(), adopts.clone());
+                let goes = goes.clone();
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        if down.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let asks = serde_json::from_slice::<Control>(&f.body);
+                        if f.kind == Kind::Control && matches!(asks, Ok(Control::Owned { .. })) {
+                            node.local.owned_control(own(Some(1), 0)).await.unwrap();
+                            node.local.owned_control(own(None, 2)).await.unwrap();
+                            // (this answer is sent, and none after)
+                            down.store(goes.load(Ordering::Acquire), Ordering::Release);
+                            let next: Newer = adopts.lock().take();
+                            if let Some((nodes, target_copies)) = next {
+                                let old = asker.members().rules.clone();
+                                let rules = Rules {
+                                    target_copies,
+                                    ..old
+                                };
+                                assert!(asker.adopt_list(2, nodes, rules).await.unwrap());
+                            }
+                        }
+                        let id = f.req_id;
+                        let r = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Ack,
+                                id,
+                                PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            _ => node.local.handle(f, Ident::Peer(0, 0)).await.unwrap(),
+                        };
+                        let mut out = BytesMut::new();
+                        r.encode_into(&mut out);
+                        s.write_all(&out).await.unwrap();
+                    }
+                });
+            }
+        });
+        let node = front;
+        let peer = Peer1 {
+            node,
+            gone,
+            last,
+            newer,
+        };
+        (n, peer)
+    }
+
+    /// Why (OwnedSettle rule `look_first`): the copy a settle takes says how far its node holds
+    /// the log, and what this node lacks of that it takes for retention's. A batch written after
+    /// the batches were followed and before the copy was asked for is not: taken for gone, no
+    /// peer is asked for it again, and a node that leaves is told this one has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_written_as_a_node_settles_is_fetched_not_taken_for_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let (_, errors) = n.repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let (_, errors) = n.hand_off().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(n.handed_off.load(Ordering::Acquire), "not settled");
+        let look = Control::Owned {
+            stream: STREAM.into(),
+        };
+        match n.local.owned_control(look).await.unwrap() {
+            ControlResp::Copy { held: 2, .. } => {}
+            r => panic!("{r:?}"),
+        }
+        let log = LogId {
+            stream: STREAM.into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let has = n.local.store.get(&BatchId { log, first_seq: 1 });
+        assert!(has.is_some(), "node 0 says it holds event 1, and has none");
+    }
+
+    /// Why: a source that said it goes by the list, and does not answer as it is asked for its
+    /// copy, may be the one with the newest owner's log. Passed over, though enough of the others
+    /// answered, the node settles without what that one alone could have told: the settle fails,
+    /// and the next pass asks again. Once settled, no list is left to ask any node by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_source_that_stops_answering_holds_the_settle_up_and_a_settled_node_asks_none() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let sources = n.members().peers.clone();
+        peer.gone.store(true, Ordering::Release);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        // (the peer is still gone: asked, it would fail the pull)
+        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+    }
+
+    /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
+    /// log. Lost before that was followed to there, what this node lacks is not retention's: it
+    /// takes no copy, and does not settle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_is_not_taken_if_its_node_is_gone_before_it_was_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let (_, errors) = n.repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        peer.last.store(true, Ordering::Release);
+        let (_, errors) = n.hand_off().await;
+        assert!(!errors.is_empty(), "node 1 is gone");
+        assert_eq!(copy_of(&peer.node).await.0, 2, "it was asked");
+        assert_eq!(copy_of(&n).await.0, 1, "event 1 is taken for retention's");
+        assert!(!n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why: a node that settles asks only of a stream whose nodes changed, and only those a list
+    /// names for it: any other, slow or down, would hold up its settle for nothing. Its config's
+    /// list may place a stream where it never was: by it, every node is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_asks_only_the_nodes_the_lists_name_of_a_stream_that_moved() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let sources = n.members().peers.clone();
+        peer.gone.store(true, Ordering::Release);
+        let (nodes, rules) = (n.members().nodes.clone(), n.members().rules.clone());
+        let listed = |version, nodes: Vec<Member>| {
+            let rules = rules.clone();
+            vec![Listed {
+                version,
+                nodes,
+                rules,
+            }]
+        };
+        // (a list since that placed the stream on the same two nodes)
+        *n.since.lock() = listed(1, nodes.clone());
+        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        // (now on node 0 alone, and before on it and node 6)
+        let me: Vec<Member> = nodes.into_iter().filter(|m| m.id == 0).collect();
+        assert!(n.adopt(2, me.clone()).await.unwrap());
+        let six = Member {
+            id: 6,
+            domain: "d6".into(),
+            addr: "tcp://127.0.0.1:6".into(),
+        };
+        let before: Vec<Member> = me.into_iter().chain([six]).collect();
+        *n.since.lock() = listed(1, before.clone());
+        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        *n.since.lock() = listed(0, before);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(e.contains("peer 1's copy"), "{e}");
+    }
+
+    /// Why: an operator reads what a settle waits for in `leader0_settle_waits_for`: a node whose
+    /// peers all answered and that hears too few of a stream's earlier nodes waits by its own
+    /// account, and names itself. And a repair pass that missed a peer followed not every one: a
+    /// settle by it would take what the peer alone holds for nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_hears_too_few_names_itself_and_one_that_misses_a_peer_does_not_follow() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let (_, errors) = n.repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        // (the list before: node 0, and two nodes gone for good)
+        let lost = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{id}"),
+        };
+        let m = n.members();
+        let me = m.nodes.iter().find(|m| m.id == 0).cloned();
+        let mut rules = m.rules.clone();
+        rules.target_copies = 3;
+        *n.since.lock() = vec![Listed {
+            version: 1,
+            nodes: vec![me.unwrap(), lost(6), lost(7)],
+            rules,
+        }];
+        let (_, errors) = n.hand_off().await;
+        let few = |e: &String| e.contains("of \"own/1\"'s 3 earlier nodes answered");
+        assert!(errors.iter().any(few), "{errors:?}");
+        assert_eq!(*n.settle_waits.lock(), Some(0));
+        peer.gone.store(true, Ordering::Release);
+        // (as a list that moves a stream leaves it)
+        n.followed.store(false, Ordering::Release);
+        let (_, errors) = n.repair_pass().await;
+        assert!(!errors.is_empty(), "node 1 is gone");
+        assert!(
+            !n.followed.load(Ordering::Acquire),
+            "node 1 was not followed"
+        );
+    }
+
+    /// Why (OwnedSettle rule `pull_meets`, `MC_owned_settle_shrink_even_single`): one node of two
+    /// meets every majority of them, so its own copy is enough: with the other lost for good it
+    /// settles under a list of itself alone, and does not hold up its plain streams for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn half_of_an_even_number_of_earlier_nodes_is_enough_to_settle() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        peer.gone.store(true, Ordering::Release);
+        settles_alone(&n, &peer).await;
+    }
+
+    /// Node 0 settles under a list of itself.
+    async fn settles_alone(n: &Arc<Node>, peer: &Peer1) {
+        let me: Vec<Member> = (peer
+            .node
+            .members()
+            .nodes
+            .iter()
+            .filter(|m| m.id == 0)
+            .cloned())
+        .collect();
+        assert!(peer.node.adopt(2, me.clone()).await.unwrap());
+        assert!(n.adopt(2, me).await.unwrap());
+        let (_, errors) = n.repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let (_, errors) = n.hand_off().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(n.handed_off.load(Ordering::Acquire), "not settled");
+    }
+
+    /// Why: a stream whose class came to be one no owner may write takes no copy, and no claim
+    /// either. A settle that failed on it would hold up every other stream of the node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_of_a_class_no_owner_writes_holds_up_no_settle() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let mut c = n.local.cfg.clone();
+        n.shutdown().await;
+        drop(n);
+        let class = StreamConfig {
+            compacted: true,
+            ..Default::default()
+        };
+        c.streams.insert(STREAM.into(), class);
+        let n = Node::open(c).await.unwrap();
+        assert!(n.local.owned_control(own(None, 1)).await.is_err());
+        settles_alone(&n, &peer).await;
+    }
+
+    async fn copy_of(n: &Arc<Node>) -> (u64, Option<u64>) {
+        let stream = STREAM.into();
+        match n.local.owned_control(Control::Owned { stream }).await {
+            Ok(ControlResp::Copy { held, ckpt, .. }) => (held, ckpt),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Why (OwnedSettle rule `keeps_ckpt`): the copy a settle takes says how far its node holds
+    /// the log, not what retention took: it drops no checkpoint this node holds, and brings the
+    /// one its node has. Else a raise of an idle stream's copies loses it on every node, and the
+    /// next owner resumes from nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_keeps_the_checkpoint_and_brings_the_peer_s() {
+        for mine in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let (n, peer) = two(d.path()).await;
+            let mut told = own(None, 1);
+            if let Control::Own { ckpt, .. } = &mut told {
+                *ckpt = Some(0);
+            }
+            let to = if mine { &n } else { &peer.node };
+            to.local.owned_control(told).await.unwrap();
+            assert_eq!(copy_of(to).await, (1, Some(0)));
+            let (_, errors) = n.repair_pass().await;
+            assert!(errors.is_empty(), "{errors:?}");
+            let (_, errors) = n.hand_off().await;
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(n.handed_off.load(Ordering::Acquire), "not settled");
+            assert_eq!(copy_of(&n).await, (2, Some(0)), "node 0's own: {mine}");
+            assert_eq!(n.local.store.kept(STREAM), Some(0), "retention may take it");
+        }
+    }
+
+    /// Why (OwnedSettle rule `same_list`): a newer list adopted as the node settles may take the
+    /// stream off it, and it then follows none of its batches: the copy it asked for under the
+    /// list before says it holds what it never got, and it would hand that word on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_adopts_a_newer_list_as_it_settles_takes_no_copy_for_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let (_, errors) = n.repair_pass().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut nodes = n.members().nodes.clone();
+        nodes.retain(|m| m.id == 1);
+        *peer.newer.lock() = Some((nodes, 1));
+        n.hand_off().await;
+        assert_eq!(n.members().version, 2);
+        assert!(!n.handed_off.load(Ordering::Acquire));
+        let log = LogId {
+            stream: STREAM.into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let has = n.local.store.get(&BatchId { log, first_seq: 1 }).is_some();
+        let (held, _) = copy_of(&n).await;
+        assert_eq!(held, 1 + u64::from(has), "it says it holds event 1: {has}");
+    }
+
+    /// Why (OwnedSettle rule `old_counts`): a node that joins by a config that names it in the
+    /// place of a lost node was never one of the stream's by that list: its own copy, with no
+    /// owner's log, vouches for nothing. Nor does it wait for the lost node, whom only its config
+    /// names: it goes by the lists of the node that has the log, and settles with that log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_new_to_the_stream_settles_by_the_lists_of_those_with_the_log() {
+        let (d, dead) = (tempfile::tempdir().unwrap(), reserve());
+        let (n, peer) = two(&d.path().join("two")).await;
+        let mut c = single(0, "d0", d.path().join("new"), "tok".into());
+        let other = |m: &Member| PeerConfig {
+            id: m.id,
+            domain: m.domain.clone(),
+            addr: m.addr.clone(),
+        };
+        // (each by the other's list, which has its address)
+        let by = |n: &Arc<Node>, id| n.members().nodes.iter().find(|m| m.id == id).cloned();
+        let (me, one) = (by(&peer.node, 0).unwrap(), by(&n, 1).unwrap());
+        let lost = Member {
+            id: 2,
+            domain: "d2".into(),
+            addr: format!("tcp://{}", dead.1),
+        };
+        // (its config: itself and the lost node; the stream is on node 1, and was on the lost)
+        c.peers = vec![other(&lost)];
+        (c.target_copies, c.rpc_timeout_ms) = (2, 5_000);
+        let new = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: STREAM.into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let batch = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let stored = new
+            .local
+            .store_local(&Batch::parse(batch).unwrap(), false)
+            .await;
+        assert!(matches!(stored, Ok(Local::Stored)));
+        assert!(new.adopt(1, vec![me, one]).await.unwrap());
+        new.repair_pass().await;
+        let (_, errors) = new.hand_off().await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(new.handed_off.load(Ordering::Acquire), "not settled");
+        assert_eq!(copy_of(&new).await.0, 2, "settled with no owner's log");
+    }
+
+    /// Why (OwnedSettle rules `old_counts`, `pull_meets`): a list a node must hear enough of is one
+    /// that placed the stream: those it went by, and those the nodes with an owner's log name. A
+    /// joiner's config is neither. With a stale log's node alone to hear, it waits for the others.
+    #[test]
+    fn a_settle_hears_enough_of_each_list_that_placed_the_stream() {
+        const ME: u32 = 0b1000;
+        // (own lists, whether it took a log, those the nodes with a log name, who answered)
+        let short = |own: &[(u64, u32)], took, named: &[u32], answered| {
+            super::unmet(&super::to_meet(own, took, named), answered, ME)
+        };
+        // joined by a config that names it with two lost nodes: ABC placed it, and two answer
+        assert_eq!(short(&[(0, 0b1_1000_1000)], false, &[0b111], 0b011), None);
+        // the one of ABC that answers may be stale, whatever the config says
+        let one = short(&[(0, 0b1001)], false, &[0b1001, 0b111], 0b001);
+        assert_eq!(one, Some((1, 3)));
+        // none it hears has a log: by its config, itself not counted
+        assert_eq!(short(&[(0, 0b1001)], false, &[], 0b000), Some((0, 2)));
+        assert_eq!(short(&[(0, 0b1001)], false, &[], 0b001), None);
+        // a node with a log was one of its config's, and counts itself: one of two, not of three
+        assert_eq!(short(&[(0, 0b1001)], true, &[], 0), None);
+        assert_eq!(short(&[(0, 0b1011)], true, &[], 0), Some((1, 3)));
+        // a joiner that a node leaving handed its old log: still by the lists of those it hears
+        // (a config of A, itself and G; A names ABCDE, and is the one of it that answers)
+        let handed = short(&[(0, 0b100_1001)], true, &[0b11_0111], 0b100_0001);
+        assert_eq!(handed, Some((1, 5)));
+        // a list it went by it always answers for
+        assert_eq!(short(&[(1, 0b1001)], false, &[], 0), None);
+        assert_eq!(short(&[(1, 0b0111)], false, &[0b1001], 0b001), Some((1, 3)));
+        assert_eq!(
+            short(&[(0, 0b1001), (1, 0b0111)], false, &[0b1001], 0b001),
+            Some((1, 3))
+        );
+    }
+
+    /// Why: a node back after the others of its list were replaced for good cannot hear half of
+    /// that list, and waits: what they acknowledged may be on none it hears. It is not to hold up
+    /// the nodes that stay, which went by every list since: they do not wait for its lost ones. A
+    /// node new to the stream does, as that one's log may be all it hears of the lists before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_back_from_a_list_of_lost_nodes_holds_up_none_that_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, peer) = two(d.path()).await;
+        let gone = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{id}"),
+        };
+        let nodes = n.members().nodes.clone();
+        let of = |ids: &[u32]| {
+            let here = nodes.iter().filter(|m| ids.contains(&m.id)).cloned();
+            let lost = [6, 7].into_iter().filter(|id| ids.contains(id)).map(gone);
+            let mut rules = n.members().rules.clone();
+            rules.target_copies = ids.len() as u8;
+            vec![Listed {
+                version: 1,
+                nodes: here.chain(lost).collect(),
+                rules,
+            }]
+        };
+        // node 1 is back from a list of itself and two lost nodes; node 0 was alone, and is met
+        *peer.node.since.lock() = of(&[1, 6, 7]);
+        let sources = n.members().peers.clone();
+        *n.since.lock() = of(&[0]);
+        let took = n.pull_copies(&sources).await.unwrap();
+        assert!(
+            matches!(&took[..], [Control::Own { acked: 2, .. }]),
+            "{took:?}"
+        );
+        // node 0, new to the stream since a list of node 1's alone
+        *n.since.lock() = of(&[1]);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(
+            e.contains("1 of \"own/1\"'s 3 earlier nodes answered"),
+            "{e}"
+        );
+        // and node 0 the one back
+        *n.since.lock() = of(&[0, 6, 7]);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(
+            e.contains("1 of \"own/1\"'s 3 earlier nodes answered"),
+            "{e}"
+        );
+    }
+
+    /// Why (OwnedSettle rule `same_list`): of two lists of one version a node goes by one, then by
+    /// the other: a copy asked for under the first is not taken under the second, nor does the
+    /// node settle by it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_is_of_the_list_it_began_under_not_of_its_version() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let m = n.members();
+        let other = Arc::new(Members {
+            key: m.key,
+            version: m.version,
+            rules: m.rules.clone(),
+            nodes: m.nodes.clone(),
+            domain: m.domain.clone(),
+            member: m.member,
+            peers: m.peers.clone(),
+            all_hold: m.all_hold,
+        });
+        let mut newer = own(None, 1);
+        if let Control::Own { gone, handed, .. } = &mut newer {
+            (*gone, *handed) = (1, true);
+        }
+        n.take_copies(&other, vec![newer]).await.unwrap();
+        n.record_handed_off(&other, &[]).await.unwrap();
+        let copy = n.local.owned_control(Control::Owned {
+            stream: STREAM.into(),
+        });
+        let acked = matches!(copy.await, Ok(ControlResp::Copy { acked: 0, .. }));
+        assert!(acked, "took a copy asked for under another list");
+        assert!(!n.handed_off.load(Ordering::Acquire), "settled");
+        n.record_handed_off(&m, &[]).await.unwrap();
+        assert!(n.handed_off.load(Ordering::Acquire));
     }
 }
 

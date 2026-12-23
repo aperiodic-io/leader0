@@ -81,6 +81,7 @@ fn old_accept(
     epoch: u64,
     log: &[(u64, u64)],
     floor: u64,
+    handed: bool,
 ) -> Result<Option<Copy>, Refused> {
     if !old_is_log(log) || log.last().is_none_or(|r| r.0 != epoch) {
         return Err(Refused::Malformed);
@@ -88,7 +89,12 @@ fn old_accept(
     if log.iter().any(|r| r.0 < floor) {
         return Err(Refused::Deleted(floor));
     }
-    if epoch < copy.fence {
+    // (a copy handed off or pulled: refused only if the node has another log as new)
+    let past = match handed {
+        true => copy.log[..] != *log && copy.log.iter().any(|r| r.0 >= epoch),
+        false => true,
+    };
+    if epoch < copy.fence && past {
         return Err(Refused::Fenced(copy.fence));
     }
     if copy.log == log {
@@ -99,7 +105,7 @@ fn old_accept(
     let gone = old_carry(&copy.log, copy.gone, log, 0);
     let acked = old_carry(&copy.log, copy.acked, log, 0).max(mark);
     Ok(Some(Copy {
-        fence: epoch,
+        fence: copy.fence.max(epoch),
         log: log.to_vec(),
         acked,
         ckpt,
@@ -298,6 +304,7 @@ enum Req {
         ckpt: Option<u64>,
         floor: u64,
         pin_ok: bool,
+        handed: bool,
     },
     Owned,
     Release,
@@ -376,19 +383,22 @@ fn op() -> impl Strategy<Value = (Req, Fault)> {
             0u64..6,
             prop::option::of(0u64..4),
             0u64..4,
-            any::<bool>(),
+            any::<(bool, bool)>(),
         )
             .prop_map(
-                |(epoch, log, batch, batch_refused, gone, acked, ckpt, floor, pin_ok)| Req::Own {
-                    epoch: epoch % 5,
-                    log,
-                    batch,
-                    batch_refused,
-                    gone,
-                    acked,
-                    ckpt,
-                    floor,
-                    pin_ok,
+                |(epoch, log, batch, batch_refused, gone, acked, ckpt, floor, (pin_ok, handed))| {
+                    Req::Own {
+                        epoch: epoch % 5,
+                        log,
+                        batch,
+                        batch_refused,
+                        gone,
+                        acked,
+                        ckpt,
+                        floor,
+                        pin_ok,
+                        handed,
+                    }
                 }
             ),
         Just(Req::Owned),
@@ -473,6 +483,7 @@ impl OldHost {
                 ckpt,
                 floor,
                 pin_ok,
+                handed,
             } => self.own(
                 epoch,
                 log,
@@ -483,6 +494,7 @@ impl OldHost {
                 ckpt,
                 floor,
                 pin_ok,
+                handed,
                 fault,
             ),
             Req::Owned => {
@@ -581,11 +593,12 @@ impl OldHost {
         ckpt: Option<u64>,
         floor: u64,
         pin_ok: bool,
+        handed: bool,
         fault: Fault,
     ) -> Option<Answer> {
         let old = self.disk.clone();
         let before_ckpt = Some(old.ckpt);
-        let accepted = old_accept(&old, epoch, &log, floor);
+        let accepted = old_accept(&old, epoch, &log, floor, handed);
         let mut staged = old.clone();
         let mut accepted_flag = false;
         let mut changed = false;
@@ -599,12 +612,14 @@ impl OldHost {
                     staged = next;
                     changed = true;
                 }
-                let old_still = staged.ckpt.is_some_and(|k| old_checkpoint_still(k, gone));
+                // (a copy handed off or pulled: held that far, not gone)
+                let ckpt_ok = |k| handed || old_checkpoint_still(k, gone);
+                let old_still = staged.ckpt.is_some_and(ckpt_ok);
                 let candidate =
                     old_keep_candidate(staged.acked, staged.ckpt, acked, ckpt, old_still);
                 let asked = candidate.is_some();
                 let told_kept = match candidate {
-                    Some(k) if old_checkpoint_still(k, gone) => self.store.pin(k, pin_ok),
+                    Some(k) if ckpt_ok(k) => self.store.pin(k, pin_ok),
                     _ => false,
                 };
                 let (marked, na, nc) =
@@ -778,6 +793,7 @@ impl NewHost {
                 gone,
                 acked,
                 ckpt,
+                handed,
                 ..
             } => Event::Own {
                 id,
@@ -787,6 +803,7 @@ impl NewHost {
                 gone: *gone,
                 acked: *acked,
                 ckpt: *ckpt,
+                handed: *handed,
             },
             Req::Owned => Event::Owned { id },
             Req::Release => Event::Release { id },
@@ -1025,6 +1042,7 @@ fn stale_events_fence_and_restart_cover_every_shape() {
             gone: 0,
             acked: 1,
             ckpt: None,
+            handed: false,
         },
         Event::Owned { id },
         Event::Release { id },
@@ -1056,6 +1074,7 @@ fn stale_events_fence_and_restart_cover_every_shape() {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         })
         .is_empty()
     );
@@ -1184,6 +1203,7 @@ fn a_go_refusal_still_keeps_the_checkpoint_it_asked_about() {
             gone: 99,
             acked: 1,
             ckpt: Some(0),
+            handed: false,
         })
         .is_empty()
     );
@@ -1234,6 +1254,7 @@ fn completions_only_match_a_waiting_persist() {
             gone: 0,
             acked: 2,
             ckpt: Some(1),
+            handed: false,
         })
         .is_empty()
     );
@@ -1261,6 +1282,7 @@ fn completions_only_match_a_waiting_persist() {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         })
         .is_empty()
     );
@@ -1342,6 +1364,7 @@ fn a_zero_gone_point_emits_no_gone_below() {
             gone: 0,
             acked: 0,
             ckpt: None,
+            handed: false,
         })
         .is_empty()
     );
@@ -1450,6 +1473,7 @@ fn acked_and_gone_actions_name_the_staged_copy_by_id() {
         gone: 0,
         acked: 3,
         ckpt: None,
+        handed: false,
     });
     let actions = r.step(Event::Floor { id, floor: 0 });
     assert!(
@@ -1476,6 +1500,7 @@ fn acked_and_gone_actions_name_the_staged_copy_by_id() {
         gone: 4,
         acked: 6,
         ckpt: None,
+        handed: false,
     });
     let actions = r.step(Event::Floor { id, floor: 0 });
     assert!(

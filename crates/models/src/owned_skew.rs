@@ -12,7 +12,9 @@
 //!   `since`).
 //! - `Pull(n, from)` (`Node::pull_copies`): in every config, a node new to the stream (not on
 //!   `old`) takes the copies of a majority of `old` before it settles; if one source holds the
-//!   old entry, it copies it durably.
+//!   old entry, it copies it durably. (The code pulls in `Node::hand_off`, after the fresh
+//!   follow, and at a node that stays too: here an entry is one thing, batch and log, which a
+//!   follow brings; `OwnedSettle` tells them apart, owned_settle.rs.)
 //! - `Follow(n)` (`Node::repair_pass`): a node follows every peer's log under `new`, sets
 //!   `followed`, and learns an old entry any peer holds. `Settle(n)` requires `followed`,
 //!   `peers_go_by` (every node goes by `new`) and, for a new member, `Pull`. With
@@ -193,7 +195,7 @@ impl Model for OwnedSkew {
             out.push(t);
         }
         // Pull copies from a majority of the old list (a new member before it settles;
-        // `Node::pull_copies` runs in every config).
+        // `Node::pull_copies`, in every config).
         for n in 0..N {
             let c = s.nodes[n];
             if !self.new_member(n)
@@ -218,7 +220,7 @@ impl Model for OwnedSkew {
             }
         }
         // Follow every peer's log under the new list (`Node::repair_pass`: a repair pass that
-        // followed every peer, then `pull_copies` for a new member, then `followed` set true).
+        // followed every peer, then `followed` set true).
         for n in 0..N {
             let c = s.nodes[n];
             if !c.adopted || c.settled || c.followed {

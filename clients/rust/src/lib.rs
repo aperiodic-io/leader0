@@ -992,10 +992,11 @@ impl Client {
 
     async fn latest_ordered_(&self, stream: &str) -> anyhow::Result<LatestAnswer> {
         let start = self.preferred(stream);
-        // (no node says where the stream is: an error, as `end`'s, not the addresses given, one
-        // of which may answer alone with an old copy)
-        let its = self.mc.nodes_of(stream, start).await?;
-        let nodes = readers(Ok(its), self.mc.node_count(), start);
+        let nodes = readers(
+            self.mc.nodes_of(stream, start).await,
+            self.mc.node_count(),
+            start,
+        );
         let n = nodes.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
         let c = Control::Latest {
