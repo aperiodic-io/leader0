@@ -2025,17 +2025,17 @@ impl<T: Tenancy> NodeOf<T> {
             .collect()
     }
 
-    /// The stream's nodes by each list since the node last settled, as a mask, and how many of
+    /// The stream's nodes by each list since the node last settled, and how many of
     /// them an append it accepts must be confirmed by too: `copies`, or as many as the list
     /// places it on (Placement rule `joint_ack`, `MC_move_end_single_ack`: a reader that goes by
     /// a list before finds every acknowledged batch on its nodes). None once it settled.
-    pub(crate) fn joint(&self, stream: &str, copies: u8) -> Vec<(u32, u32)> {
+    pub(crate) fn joint(&self, stream: &str, copies: u8) -> Vec<(Vec<u32>, usize)> {
         let since = self.since.lock();
         (since.iter())
             .map(|l| placed_by(stream, &l.nodes, &l.rules))
             .map(|on| {
-                let of = on.iter().fold(0u32, |m, &id| m | 1 << id);
-                (of, (copies as u32).min(on.len() as u32))
+                let need = (copies as usize).min(on.len());
+                (on, need)
             })
             .collect()
     }

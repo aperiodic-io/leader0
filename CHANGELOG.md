@@ -6,9 +6,16 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
+  32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
+  `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and
+  clients in any order: a node or a gateway answers a client of the release before in the old layout
+  (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
+  reads both.
+
 - A batch sent again after its answer was lost is answered `Duplicate` (stored, as durably as `Ok`
-  says), where a node said `Ok`: every SDK has always taken both as stored. The gateway counts only
-  `Ok` as appended in what a tenant used, so a batch its SDK sends again is counted once. One that
+  says), where a node said `Ok`: every SDK has always taken both as stored. The gateway's frames door
+  counts only `Ok` as appended in what a tenant used, so a batch its SDK sends again is counted once. One that
   was first stored by an attempt whose outcome was unknown may not be counted at all
   (docs/ARCHITECTURE.md has the exceptions).
 

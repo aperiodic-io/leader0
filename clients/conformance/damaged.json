@@ -545,6 +545,76 @@
       "hex": "000205000000070000000301050000000900000000"
     },
     {
+      "name": "acks by id of 3 appends for 2",
+      "kind": "acks",
+      "n": 3,
+      "why": "not one ack for each append",
+      "hex": "80020700000003000000000002000000280000008301090000000300000000000200000028000000"
+    },
+    {
+      "name": "acks by id cut by a byte",
+      "kind": "acks",
+      "n": 2,
+      "why": "an ack cut short",
+      "hex": "800207000000030000000000020000002800000083010900000003000000000002000000280000"
+    },
+    {
+      "name": "acks by id with a byte after them",
+      "kind": "acks",
+      "n": 2,
+      "why": "bytes after the acks",
+      "hex": "8002070000000300000000000200000028000000830109000000030000000000020000002800000000"
+    },
+    {
+      "name": "an ack by id cut in its head",
+      "kind": "acks",
+      "n": 1,
+      "why": "an ack cut short",
+      "hex": "80020700000003"
+    },
+    {
+      "name": "an ack by id whose count claims a node more",
+      "kind": "acks",
+      "n": 1,
+      "why": "a claimed count past the bytes",
+      "hex": "8002070000000400000000000200000028000000"
+    },
+    {
+      "name": "an ack by id whose count claims a node less",
+      "kind": "acks",
+      "n": 1,
+      "why": "bytes after the ack",
+      "hex": "8002070000000200000000000200000028000000"
+    },
+    {
+      "name": "an ack by id with its ids out of order",
+      "kind": "acks",
+      "n": 1,
+      "why": "ids not in ascending order",
+      "hex": "8002070000000300000000002900000028000000"
+    },
+    {
+      "name": "an ack by id with an id twice",
+      "kind": "acks",
+      "n": 1,
+      "why": "ids not in ascending order",
+      "hex": "8002070000000300000000002800000028000000"
+    },
+    {
+      "name": "an ack by id of no status",
+      "kind": "acks",
+      "n": 1,
+      "why": "no status",
+      "hex": "8502070000000300000000000200000028000000"
+    },
+    {
+      "name": "an ack of no status",
+      "kind": "acks",
+      "n": 1,
+      "why": "no status",
+      "hex": "05020500000007000000"
+    },
+    {
       "name": "an owner's answer cut before its head's length",
       "kind": "owner",
       "why": "cut short",

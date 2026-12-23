@@ -18,6 +18,7 @@ batch read is :class:`~leader0_client.errors.Unsupported` and a producer writes 
 from __future__ import annotations
 
 import enum
+import itertools
 import json
 import struct
 import threading
@@ -45,7 +46,7 @@ K_TIMED_BATCHES = 17
 K_OWNER = 19
 
 #: the peer protocol this client speaks, and the oldest it takes (the Go SDK's wire.go)
-PEER_PROTOCOL = 11
+PEER_PROTOCOL = 12
 OLDEST_PEER_PROTOCOL = 9
 MAX_FRAME_BYTES = 16 << 20
 MAX_BATCH_BYTES = 8 << 20
@@ -455,11 +456,38 @@ def append_many_body(appends: Iterable[bytes]) -> bytes:
     return b"".join(struct.pack("<I", len(a)) + a for a in appends)
 
 
+#: set in the first byte of an ack that names its nodes by id (peer protocol 12); the rest of
+#: that byte is its status
+ACK_BY_ID = 0x80
+
+
+def ack_len(b: bytes, at: int = 0) -> int:
+    """The length of the ack at ``at``, or -1 if none is there (the node's ``ack_len``): u8
+    status | u8 copies, then from a node before peer protocol 12 a bit for each node below 32 and
+    the batch's CRC (10 bytes in all), else the CRC, a u16 count and as many u32 node ids, in
+    ascending order."""
+    left = len(b) - at
+    if left < 8 or b[at] & ~ACK_BY_ID > 4:
+        return -1
+    if not b[at] & ACK_BY_ID:
+        return 10 if left >= 10 else -1
+    n = int.from_bytes(b[at + 6 : at + 8], "little")
+    if left < 8 + 4 * n:
+        return -1
+    ids = struct.unpack_from(f"<{n}I", b, at + 8)
+    return 8 + 4 * n if all(x < y for x, y in itertools.pairwise(ids)) else -1
+
+
 def split_acks(body: bytes, n: int) -> list[bytes]:
-    """An AppendMany's answer: its n acks of 10 bytes."""
-    if len(body) != 10 * n:
+    """An AppendMany's answer: its n acks, of either layout."""
+    acks: list[bytes] = []
+    at = 0
+    while len(acks) < n and (size := ack_len(body, at)) > 0:
+        acks.append(body[at : at + size])
+        at += size
+    if len(acks) != n or at != len(body):
         raise ProtocolError(f"leader0: {len(body)} bytes of acks for {n} appends")
-    return [body[10 * i : 10 * i + 10] for i in range(n)]
+    return acks
 
 
 # ---- cursors ----

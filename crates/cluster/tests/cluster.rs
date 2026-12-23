@@ -222,7 +222,7 @@ async fn tcp_replication_degraded_and_repair() {
             .await
             .unwrap();
         assert!(r.ack.copies >= 2, "{r:?}");
-        assert_eq!(r.ack.nodes & 0b11, 0b11);
+        assert!(r.ack.nodes.starts_with(&[0, 1]), "{r:?}");
     }
     let mut w3 = Writer::new(mc.clone(), "s", "w3", 1, 0, 3);
     let err = w3.append(&[(1, b"x")]).await.unwrap_err().to_string();
@@ -382,7 +382,7 @@ async fn duplicate_domain_labels_do_not_count_as_copies() {
     let r = w.append(&[(1, b"x")]).await.unwrap();
     assert_eq!(r.ack.copies, 2);
     assert_eq!(
-        (r.ack.nodes & 0b011).count_ones(),
+        r.ack.nodes.iter().filter(|&&n| n < 2).count(),
         1,
         "one node of a domain holds a stream: its copies there would be lost together"
     );
@@ -3033,8 +3033,10 @@ mod props_placement {
             .collect()
     }
 
-    fn mask(nodes: &[usize]) -> u32 {
-        nodes.iter().fold(0, |m, n| m | 1 << n)
+    /// Nodes as an ack names them (`Ack::nodes`).
+    fn sorted(nodes: &[usize]) -> Vec<u32> {
+        let ids: std::collections::BTreeSet<u32> = nodes.iter().map(|&n| n as u32).collect();
+        ids.into_iter().collect()
     }
 
     fn batch(stream: &str, seq: u64) -> Bytes {
@@ -3147,7 +3149,7 @@ mod props_placement {
                     r.node, node,
                     "the node asked answers, whoever holds {stream}"
                 );
-                assert_eq!((r.ack.copies, r.ack.nodes), (3, mask(&its)), "{stream}");
+                assert_eq!((r.ack.copies, r.ack.nodes), (3, sorted(&its)), "{stream}");
             }
         }
         for round in ["acknowledged", "repaired"] {
@@ -3845,7 +3847,7 @@ mod props_placement {
         let mc = client(&c).await;
         for seq in 0..10 {
             let r = mc.append(other[0], &batch(stream, seq), 2).await.unwrap();
-            assert_eq!((r.ack.copies, r.ack.nodes), (2, mask(&its[1..])));
+            assert_eq!((r.ack.copies, r.ack.nodes), (2, sorted(&its[1..])));
         }
         let e = mc
             .append(other[1], &batch(stream, 10), 3)
@@ -3884,9 +3886,9 @@ mod props_placement {
         for (stream, copies) in [("scratch/1", 2), ("ledger", 5), ("session-1", 3)] {
             let its = placed(stream, copies);
             let r = mc.append(0, &batch(stream, 0), copies as u8).await.unwrap();
-            assert_eq!((r.ack.copies, r.ack.nodes), (copies as u8, mask(&its)));
+            assert_eq!((r.ack.copies, r.ack.nodes), (copies as u8, sorted(&its)));
             let on: Vec<usize> = (0..5).filter(|&i| held(&nodes[i], stream) == 1).collect();
-            assert_eq!(mask(&on), mask(&its), "{stream}");
+            assert_eq!(sorted(&on), sorted(&its), "{stream}");
             // more copies than the stream has nodes cannot be had, and nothing is stored
             if copies < 5 {
                 let e = mc.append(0, &batch(stream, 1), copies as u8 + 1).await;
@@ -3937,7 +3939,7 @@ mod props_placement {
         let ack = Ack::decode(f.body).unwrap();
         assert_eq!(
             (ack.status, ack.copies, ack.nodes),
-            (AckStatus::Unknown, 0, 0)
+            (AckStatus::Unknown, 0, vec![])
         );
         // a peer passes it a client's append (it never passes one on again), and so does a
         // caller in its own process
@@ -4453,7 +4455,7 @@ mod props_placement {
         // (`Duplicate` if the first node's replicate reached the others before its own disk
         // failed: stored either way)
         assert!(ack.is_success(), "{ack:?}");
-        assert_eq!(ack.nodes, mask(&its[1..]), "{ack:?}");
+        assert_eq!(ack.nodes, sorted(&its[1..]), "{ack:?}");
     }
 
     /// Why: a tenant's token is checked by the node the tenant asks, and a request passed on
@@ -4687,8 +4689,12 @@ mod props_placement {
                         let r = r.map_err(|e| TestCaseError::fail(e.to_string()))?;
                         prop_assert!(r.ack.copies >= copies, "{:?}", r);
                         // (its copies are on the stream's nodes: AckedOnItsNodes)
-                        prop_assert_eq!(r.ack.nodes & !mask(&its), 0, "{:?}", r);
-                        prop_assert!(r.ack.nodes.count_ones() >= copies as u32, "{:?}", r);
+                        prop_assert!(
+                            r.ack.nodes.iter().all(|&n| its.contains(&(n as usize))),
+                            "{:?}",
+                            r
+                        );
+                        prop_assert!(r.ack.nodes.len() >= copies as usize, "{:?}", r);
                         // the node that accepted it holds it when the append returns: the one
                         // asked, or the stream's first if that one does not hold the stream
                         let by = if its.contains(&node) { node } else { its[0] };
@@ -5210,7 +5216,7 @@ mod props_move {
                     .append(seq as usize % 3, &batch(stream, seq), 3)
                     .await
                     .unwrap();
-                assert_eq!(r.ack.nodes, 0b111);
+                assert_eq!(r.ack.nodes, [0, 1, 2]);
             }
         }
         for i in 3..5 {
@@ -5250,8 +5256,9 @@ mod props_move {
                     .append(seq as usize % 5, &batch(stream, seq), 2)
                     .await
                     .unwrap();
-                let its = mask(&placed(stream, &all)) | mask(&placed(stream, &was));
-                assert_eq!(r.ack.nodes & !its, 0, "{stream}");
+                let its = [placed(stream, &all), placed(stream, &was)].concat();
+                let on = |&n: &u32| its.contains(&(n as usize));
+                assert!(r.ack.nodes.iter().all(on), "{stream}");
             }
         }
         settle(&nodes).await;
@@ -5311,8 +5318,8 @@ mod props_move {
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(
-            (ack.nodes & 0b011).count_ones() + 1 >= 2,
-            "acknowledged on {:#b}: {{0, 1, 2}} hold one copy",
+            ack.nodes.iter().any(|&n| n < 2),
+            "acknowledged on {:?}: {{0, 1, 2}} hold one copy",
             ack.nodes
         );
     }
@@ -5345,7 +5352,7 @@ mod props_move {
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(ack.is_success(), "{ack:?}");
         assert_eq!(ack.copies, 2, "{ack:?}");
-        assert_eq!(ack.nodes & 0b1111, 0b1111, "on {:#b}", ack.nodes);
+        assert!(ack.nodes.starts_with(&[0, 1, 2, 3]), "on {:?}", ack.nodes);
     }
 
     /// Why (Placement rule `settle_waits`, `MC_move_end_settle_early`): a node that settled
@@ -5378,8 +5385,8 @@ mod props_move {
             .map(|r| r.ack)
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(
-            (ack.nodes & 0b111).count_ones() >= 2,
-            "acknowledged on {:#b} while 0 and 1 go by list 1",
+            ack.nodes.iter().filter(|&&n| n < 3).count() >= 2,
+            "acknowledged on {:?} while 0 and 1 go by list 1",
             ack.nodes
         );
         // once they take the list, the nodes settle and acknowledge by it
@@ -5728,7 +5735,7 @@ mod props_move {
         nodes[2].shutdown().await;
         let mc = client(&c).await;
         let r = mc.append(0, &batch(&stream, 0), 2).await.unwrap();
-        assert_eq!(r.ack.nodes, 0b011);
+        assert_eq!(r.ack.nodes, [0, 1]);
         nodes[2] = start(&c, 2).await;
         for i in 3..5 {
             nodes.push(start(&c, i).await);
@@ -5761,8 +5768,10 @@ mod props_move {
         assert_eq!(read(&mc, 2, &stream).await, 1);
     }
 
-    fn mask(nodes: &[usize]) -> u32 {
-        nodes.iter().fold(0, |m, n| m | 1 << n)
+    /// Nodes as an ack names them (`Ack::nodes`).
+    fn sorted(nodes: &[usize]) -> Vec<u32> {
+        let ids: std::collections::BTreeSet<u32> = nodes.iter().map(|&n| n as u32).collect();
+        ids.into_iter().collect()
     }
 
     /// Why: a hand-off releases what the node held (`Store::release`), checkpoints and writes
@@ -5844,7 +5853,7 @@ mod props_move {
         for stream in &streams {
             let now = placed(stream, &rest);
             let on: Vec<usize> = (0..5).filter(|&i| held(&nodes[i], stream) == 5).collect();
-            assert_eq!(mask(&on), mask(&now), "{stream}");
+            assert_eq!(sorted(&on), sorted(&now), "{stream}");
         }
     }
 
@@ -6409,7 +6418,7 @@ mod props_move {
         settle(&nodes).await;
         let now = placed(stream, &without(&[leaver, ahead]));
         let on: Vec<usize> = (0..5).filter(|&i| held(&nodes[i], stream) == 4).collect();
-        assert_eq!(mask(&on), mask(&now));
+        assert_eq!(sorted(&on), sorted(&now));
         assert_eq!(
             held(&nodes[leaver], stream) + held(&nodes[ahead], stream),
             0
@@ -6981,7 +6990,7 @@ mod props_move {
                         let b = batch(streams[s], acked[s].len() as u64);
                         // (unknown: the same batch is the stream's next again)
                         if let Ok(r) = mc.append(node, &b, copies).await {
-                            prop_assert!(r.ack.nodes.count_ones() >= copies as u32, "{:?}", r);
+                            prop_assert!(r.ack.nodes.len() >= copies as usize, "{:?}", r);
                             acked[s].push(copies);
                         }
                     }
@@ -8708,7 +8717,7 @@ mod props_refused {
                         let ack = |status| Ack {
                             status,
                             copies: 0,
-                            nodes: 0,
+                            nodes: vec![],
                             crc: 0,
                         };
                         let body = match (f.kind, status) {
