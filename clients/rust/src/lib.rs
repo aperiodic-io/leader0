@@ -1759,9 +1759,12 @@ impl<T: Transform> Producer<T> {
             return false; // (none is held below COALESCE_AT: the answer that drops below sends it)
         }
         // (one the encoder may refuse goes as a batch alone, after the one held: its error its
-        // own, and the batch held within the limits, its launch never refused)
+        // own, and the batch held within the limits, its launch never refused; and so one before
+        // which the producer asks again where its stream is, no node having said, however
+        // steadily it flushes)
         let events = &self.events[..n];
-        if n > MAX_BATCH_EVENTS
+        if (to.1 == u32::MAX && self.moved.load(std::sync::atomic::Ordering::Acquire))
+            || n > MAX_BATCH_EVENTS
             || raw > MAX_BATCH_BYTES
             || events.iter().any(|e| e.1.len() > proto::MAX_KEY)
         {
@@ -3644,6 +3647,7 @@ mod props {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             Kind::Append => {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                                 let (copies, batch) = crate::proto::decode_append(f.body).unwrap();
                                 a.lock().push(copies);
                                 let ack = Ack {
@@ -3689,6 +3693,19 @@ mod props {
         p.send(0, b"id2", b"y");
         p.sync().await.unwrap();
         assert_eq!(*asked.lock(), [1, 2]);
+        // (one that flushes on, a batch always unanswered, asks again too)
+        says.store(false, std::sync::atomic::Ordering::SeqCst);
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        let mut p = client.producer("s", "w2");
+        for i in 0..40u8 {
+            p.send(0, &[i], b"z");
+            p.flush().await.unwrap();
+            says.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        p.sync().await.unwrap();
+        let asked = asked.lock().clone();
+        assert!(asked[2] == 1 && asked.ends_with(&[2]), "{asked:?}");
     }
 
     /// A test's `Transform`: each event stored behind a `T`, and an event "bad" refused.

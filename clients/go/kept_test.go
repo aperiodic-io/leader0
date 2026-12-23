@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Why (ListChange rule asks_again, crates/models/src/lists.rs): a consumer keeps where a stream is
@@ -297,6 +298,17 @@ func TestNodesOfOtherNamesSayTheCopiesAndTheWindow(t *testing.T) {
 // says nothing till it heard a peer) kept the copies of its one address for good: each later batch
 // was acknowledged on one node alone.
 func TestAProducerAsksAgainTillANodeSaysWhereItsStreamIs(t *testing.T) {
+	for _, on := range []bool{false, true} { // (each batch acknowledged first; or flushed on, one always unanswered)
+		copies, asks := restartedNode(t, on)
+		if copies[0] != 1 || copies[len(copies)-1] != 2 || asks != 2 || !on && len(copies) != 3 {
+			t.Fatalf("flushed on: %v: copies %v, asked %d times", on, copies, asks)
+		}
+	}
+}
+
+// restartedNode is the copies a producer's batches asked for, and how often it asked where its
+// stream is, of a node that refused the first ask.
+func restartedNode(t *testing.T, on bool) ([]byte, int) {
 	var mu sync.Mutex
 	var copies []byte
 	asks := 0
@@ -304,6 +316,7 @@ func TestAProducerAsksAgainTillANodeSaysWhereItsStreamIs(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if kind == kindAppend {
+			time.Sleep(5 * time.Millisecond)
 			copies = append(copies, body[0])
 			return kindAck, []byte{0, 2, 0, 0, 0, 0, 0, 0, 0, 0}, true // (ok)
 		}
@@ -318,18 +331,25 @@ func TestAProducerAsksAgainTillANodeSaysWhereItsStreamIs(t *testing.T) {
 	}
 	defer cl.Close()
 	p := cl.Producer("s", "w")
-	for range 3 {
+	n := 3
+	if on {
+		n = 40
+	}
+	for range n {
 		p.Send(1, nil, []byte("x"))
 		if err := p.Flush(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if err := p.Sync(context.Background()); err != nil {
+		if on {
+			time.Sleep(time.Millisecond)
+		} else if err := p.Sync(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := p.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(copies, []byte{1, 2, 2}) || asks != 2 {
-		t.Fatalf("copies %v, asked %d times", copies, asks)
-	}
+	return copies, asks
 }

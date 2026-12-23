@@ -1526,8 +1526,10 @@ type Producer struct {
 	bytes   int
 	copies  byte
 	// the stream's first node, once asked (`home`)
-	home     int
-	asked    bool
+	home  int
+	asked bool
+	// no node said: asked again once an append was acknowledged since (gate.acked)
+	unsaid   bool
 	codec    BatchCodec
 	inFlight []flight // oldest first
 	// the bytes of the batches in flight (MaxInFlightBytes)
@@ -1549,9 +1551,10 @@ type Producer struct {
 // gate counts a producer's appends unanswered (CoalesceAt), shared with their goroutines, and
 // holds the batch Flush fills meanwhile, sent once fewer are unanswered (Producer.hold).
 type gate struct {
-	mu   sync.Mutex
-	busy int
-	held *held
+	mu    sync.Mutex
+	busy  int
+	held  *held
+	acked bool // an append was, since the producer last asked where its stream is
 	// tests: the node's answer to an attempt of b (nil: the client's append)
 	appendFn func(b []byte) error
 }
@@ -1598,6 +1601,7 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 // fewer than CoalesceAt, and the outcome told.
 func (g *gate) answered(cl *Client, node int, copies byte, err error, ch chan error) {
 	g.mu.Lock()
+	g.acked = g.acked || err == nil
 	if g.busy--; g.busy < CoalesceAt {
 		g.launch(cl, node, copies)
 	}
@@ -1732,11 +1736,15 @@ func (p *Producer) Flush(ctx context.Context) error {
 	for _, id := range ids {
 		p.flying[id] = true
 	}
-	// once a node says: the stream's nodes, and as many copies as they say, two at most (not the one of a
-	// cluster of one, for a client given one node of many; nor more than a stream on one node
+	// once (again if no node said, once one took a batch: it may say now): the stream's nodes, and
+	// as many copies as they say, two at most (not the one of a cluster of one, for a client given one node of many; nor more than a stream on one node
 	// takes). Without a dedup window, independent writer logs spread across all holders so one
 	// node does not take every origin append; with dedup, all writers stay on its[0].
-	if !p.asked {
+	p.gate.mu.Lock()
+	ask := !p.asked || p.unsaid && p.gate.acked
+	p.gate.acked = p.gate.acked && !ask
+	p.gate.mu.Unlock()
+	if ask {
 		p.home = p.cl.preferred(p.log.Stream)
 		its, n, dedup, err := p.cl.nodesAndDedup(ctx, p.log.Stream, p.home)
 		if n > 0 { // (by whatever names)
@@ -1749,7 +1757,7 @@ func (p *Producer) Flush(ctx context.Context) error {
 			}
 			p.home = home
 		}
-		p.asked = n > 0 // (none said: asked again by the next flush, the copies as they are)
+		p.asked, p.unsaid = true, n == 0
 	}
 	p.put(ctx, ids, b, p.log.Epoch)
 	p.nextSeq += uint64(len(p.events))
@@ -1772,9 +1780,10 @@ func (p *Producer) hold(ids []uint64) bool {
 		return false // (none is held below CoalesceAt: the answer that drops below sends it)
 	}
 	// (one the encoder may refuse goes as a batch alone, after the one held: its error its own,
-	// and the batch held within the limits, its launch never refused)
+	// and the batch held within the limits, its launch never refused; and so one before which the
+	// producer asks again where its stream is, however steadily it flushes)
 	tooLong := func(e pending) bool { return len(e.key) > maxKey }
-	if len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
+	if p.unsaid && g.acked || len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
 		g.launch(p.cl, p.home, p.copies)
 		return false
 	}
