@@ -8906,14 +8906,33 @@ pub async fn roll(w: &mut Mesh, _which: String, node: String, release: String, c
         }
         on_release(w, i, release);
         let told = acked.load(Ordering::Acquire);
-        let mut up = std::collections::BTreeSet::new();
+        let mut up = std::collections::BTreeSet::<u64>::new();
+        let mut serves = vec![];
         for j in (0..w.n).filter(|&j| j != i) {
             let got = tenant_read(&w.client(), j, "s").await.unwrap();
             assert!(got.is_sorted_by(|a, b| a < b), "node {j} serves {got:?}");
-            up.extend(got);
+            up.extend(&got);
+            serves.push((j, got));
         }
         let lost: Vec<u64> = (0..told).filter(|s| !up.contains(s)).take(5).collect();
-        assert!(lost.is_empty(), "node {i} down: no node serves {lost:?}");
+        if let Some(&first) = lost.first() {
+            // (held and not served: behind a gap of the log, which repair closes. Held by none:
+            // lost. What is held is asked after the reads, and node `i` is starting again: a
+            // batch only it held may have been repaired from it since, if it answers by then)
+            let near: Vec<u64> = (first.saturating_sub(5)..told).take(20).collect();
+            let mut said = format!("node {i} down, {told} acknowledged: no node serves {lost:?}");
+            eprintln!("{said}"); // (a fetch that fails panics with its own error)
+            let ws = w.writers.last().unwrap();
+            for (j, got) in serves {
+                let held = w.fetch(j, ws, &near).await;
+                let held: Vec<u64> = held.iter().map(|b| b.id.first_seq).collect();
+                let got: Vec<u64> = got.into_iter().filter(|s| near.contains(s)).collect();
+                said += &format!("; of {near:?} node {j} served {got:?} and then held {held:?}");
+            }
+            let back = w.status(i).await.is_some();
+            said += &format!("; node {i} answers again by now: {back}");
+            panic!("{said}");
+        }
         w.wait_ready(i).await;
         let told = acked.load(Ordering::Acquire);
         let deadline = Instant::now() + Duration::from_secs(60);

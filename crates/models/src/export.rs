@@ -17,11 +17,27 @@
 //!   `Wal::sync`'s LSN). Off: a crash takes back a tail the table's watermark is past.
 //! - `window`: a pass skips an event whose dedup id it exported within the window, by accept
 //!   time (`Seen::admit`). Off: the log's two copies are two rows.
-//! - `rebuild`: a restarted exporter indexes the ids of the table's files first (`Seen` from
-//!   `Exporter::rebuild`, the key and accept_ms columns of the files in the window). Off: the
-//!   copy past the watermark is exported though the first is in the table. From the node's own
-//!   log instead (`from_log`, a tolerance): what local retention took below the watermark is not
-//!   indexed, and its copy is exported again.
+//! - `rebuild`: a restarted exporter indexes the ids it exported first, from the node's own disk
+//!   and never from the table's files: the list it keeps there (`ids`, complete to `idw`), and
+//!   from its log what the table's watermark is past `idw` (a list lost with its disk, or
+//!   another node's commits). Off: the copy past the watermark is exported though the first is
+//!   in the table.
+//! - `ids_first`: a pass writes the ids of what it commits to the list, fsynced, before it sends
+//!   the commit. Off (after the commit lands, the log not read for them): a crash between them
+//!   forgets the ids.
+//! - `ids_below`: of the list, only what is below the table's watermark is held. Off: the ids of
+//!   a commit that never landed hide its own events, which are read again and skipped.
+//! - `ids_whole`: what is written to the list is every id held, those read from the log too,
+//!   before `idw` moves. Off (the commit's own ids alone): the list says it is complete to `idw`
+//!   without the ids the log gave, and the next replay does not read them there.
+//! - `log_window`: local retention keeps the log at least a window long. Off, and the list lost
+//!   (`lose`, a wiped disk): the log no longer holds the first copy, and the second is exported.
+//! - `gap_first`: a log is read on only once the ids up to the table's watermark are held
+//!   (`Exporter::fill`, each pass: another node's commits move the watermark of a table already
+//!   loaded too), the watermark past the list read from the log a step at a time, a crash or a
+//!   read that fails between two. Off: a log is read past ids not held yet.
+//! - `wait_fill`: what the log does not hold yet (a wiped disk, its peers filling it again) is
+//!   waited for. Off: it is given up.
 //! - `deletes`: a pass removes the files of a stream's logs below its delete floor, and those of
 //!   a deleted tenant's streams, a tenant delete being its every stream's floor
 //!   (`Exporter::follow`). Off: a deleted stream stays in the table.
@@ -122,6 +138,15 @@ struct St {
     buf: u8,
     /// The events whose ids the window holds.
     seen: u8,
+    /// On the node's disk: the events whose ids the list holds, and how far it is complete;
+    /// `idq`: those of a commit that landed, not yet written (`ids_first` off).
+    ids: u8,
+    idw: u8,
+    idq: u8,
+    /// How far the ids up to the table's watermark are held.
+    kn: u8,
+    /// How far the peers have filled a wiped node's log again (`NONE`: it is whole).
+    fill: u8,
     staged: bool,
     txn_due: u8,
     skipped: u8,
@@ -144,7 +169,14 @@ struct Export {
     durable: bool,
     window: bool,
     rebuild: bool,
-    from_log: bool,
+    /// Not a rule, a fault: a crash may take the list with it (the log comes back from peers).
+    lose: bool,
+    ids_first: bool,
+    ids_below: bool,
+    ids_whole: bool,
+    log_window: bool,
+    gap_first: bool,
+    wait_fill: bool,
     deletes: bool,
     drop_deleted: bool,
     expire: bool,
@@ -164,7 +196,13 @@ impl Export {
         durable: true,
         window: true,
         rebuild: true,
-        from_log: false,
+        lose: false,
+        ids_first: true,
+        ids_below: true,
+        ids_whole: true,
+        log_window: false,
+        gap_first: true,
+        wait_fill: true,
         deletes: true,
         drop_deleted: true,
         expire: true,
@@ -208,10 +246,14 @@ impl Export {
         s.buf = 0;
         s.staged = false;
         s.txn_due = NONE;
-        s.seen = match (self.rebuild, self.from_log) {
-            (false, _) => 0,
-            (true, false) => Self::live(s).fold(0, |m, f| m | f),
-            (true, true) => below(s.wm) & !below(s.low),
+        let list = if self.ids_below {
+            s.ids & below(s.wm)
+        } else {
+            s.ids
+        };
+        (s.seen, s.kn) = match self.rebuild {
+            true => (list, s.idw.min(s.wm)),
+            false => (0, s.wm),
         };
     }
 
@@ -265,6 +307,9 @@ impl Export {
         }
         if f.mine {
             if applied {
+                if !self.ids_first {
+                    ns.idq |= f.adds;
+                }
                 ns.ver = f.v + 1;
                 ns.buf = 0;
                 ns.staged = false;
@@ -274,6 +319,11 @@ impl Export {
                     ns.txn_due = s.rd;
                 }
                 ns.followed = f.fresh;
+            } else if s.rd == s.wm && s.buf == 0 {
+                // (refused, with nothing read of the log: the version missed is applied and the
+                // table stays loaded, `Exporter::catch_up`)
+                (ns.ver, ns.wm, ns.rd) = (s.nv, Self::tw(s), Self::tw(s));
+                ns.staged = false;
             } else {
                 // (refused: another took the version; the exporter reads the table again)
                 self.replay(&mut ns);
@@ -305,6 +355,11 @@ impl Model for Export {
             rd: 0,
             buf: 0,
             seen: 0,
+            ids: 0,
+            idw: 0,
+            idq: 0,
+            kn: 0,
+            fill: NONE,
             staged: false,
             txn_due: NONE,
             skipped: 0,
@@ -329,12 +384,22 @@ impl Model for Export {
             ns.dur += 1;
             out.push(ns);
         }
+        // Repair: the peers fill a wiped node's log
+        if s.fill != NONE {
+            let mut ns = *s;
+            ns.fill = if s.fill + 1 >= s.dur {
+                NONE
+            } else {
+                s.fill + 1
+            };
+            out.push(ns);
+        }
         if self.tier && s.up < s.dur {
             let mut ns = *s;
             ns.up += 1;
             out.push(ns);
         }
-        if s.low < if self.tier { s.up } else { s.dur } {
+        if !self.log_window && s.low < if self.tier { s.up } else { s.dur } {
             let mut ns = *s;
             ns.low += 1;
             out.push(ns);
@@ -371,6 +436,13 @@ impl Model for Export {
                 ns.zombie = Some(Fly { mine: false, ..f });
             }
             ns.followed = false;
+            ns.idq = 0;
+            if self.lose {
+                let mut wiped = ns;
+                (wiped.ids, wiped.idw, wiped.fill) = (0, 0, 0);
+                self.replay(&mut wiped);
+                out.push(wiped);
+            }
             self.replay(&mut ns);
             out.push(ns);
         }
@@ -381,6 +453,12 @@ impl Model for Export {
             let mut ns = *s;
             ns.zombie = None;
             self.land(&ns, f, out);
+        }
+        // Record (`ids_first` off): the ids of the commit that landed
+        if s.idq != 0 {
+            let mut ns = *s;
+            (ns.ids, ns.idw, ns.idq) = (s.ids | s.idq, s.wm, 0);
+            out.push(ns);
         }
         if Self::busy(s) {
             // SendTxn (`atomic` off): the watermark, a version of its own
@@ -400,9 +478,21 @@ impl Model for Export {
             }
             return;
         }
+        // Fill: the next id the watermark is past the list, from the log; gone with retention,
+        // or not there yet
+        let here = |k: u8| s.fill == NONE || k < s.fill;
+        if s.kn < s.wm && (s.kn < s.low || here(s.kn) || !self.wait_fill) {
+            let mut ns = *s;
+            if s.kn >= s.low && here(s.kn) {
+                ns.seen |= bit(s.kn);
+            }
+            ns.kn += 1;
+            out.push(ns);
+        }
         // Read: the next event, from the node's disk, or `PCAP`, or skipped
         let limit = if self.durable { s.dur } else { s.end };
-        if !s.staged && s.rd < limit {
+        let held = s.kn >= s.wm || !self.gap_first;
+        if held && !s.staged && s.rd < limit && (here(s.rd) || s.rd < s.low) {
             let k = s.rd;
             let mut ns = *s;
             ns.rd += 1;
@@ -418,10 +508,16 @@ impl Model for Export {
             }
             out.push(ns);
         }
-        // Put: the Parquet file of what is buffered
+        // Put: the ids of what is buffered to the node's disk, then its Parquet file
         if !s.staged && s.buf != 0 {
             let mut ns = *s;
             ns.staged = true;
+            if self.ids_first {
+                (ns.ids, ns.idw) = (
+                    s.ids | if self.ids_whole { s.seen } else { s.buf },
+                    s.idw.max(s.rd),
+                );
+            }
             out.push(ns);
         }
         // Send: the commit of the file, the removes and the watermark
@@ -561,9 +657,30 @@ pub fn cases() -> Vec<Case> {
             false),
         case!("MC_export_no_rebuild", Some("DedupOnce"), |m| m.rebuild =
             false),
-        // the tolerance: the index from the node's own log, which retention cuts
-        case!("MC_export_rebuild_from_log", Some("DedupOnce"), |m| {
-            (m.tier, m.from_log) = (false, true);
+        case!("MC_export_ids_after_commit", Some("DedupOnce"), |m| m
+            .ids_first =
+            false),
+        case!("MC_export_ids_above_watermark", Some("NoLoss"), |m| m
+            .ids_below =
+            false),
+        // (a disk wiped, its log filled from the peers: the ids are the log's)
+        case!("MC_export_ids_lost", None, |m| {
+            (m.lose, m.log_window) = (true, true);
+        }),
+        // (the first design: found by this model)
+        case!("MC_export_ids_lost_not_whole", Some("DedupOnce"), |m| {
+            (m.lose, m.log_window, m.ids_whole) = (true, true, false);
+        }),
+        // the tolerance: a log kept for less than the window
+        case!("MC_export_ids_lost_short_log", Some("DedupOnce"), |m| {
+            (m.tier, m.lose) = (false, true);
+        }),
+        // (review of this change: a node that says its log is whole before it is)
+        case!("MC_export_ids_gap_not_read", Some("DedupOnce"), |m| {
+            (m.lose, m.log_window, m.gap_first) = (true, true, false);
+        }),
+        case!("MC_export_ids_lost_not_filled", Some("DedupOnce"), |m| {
+            (m.lose, m.log_window, m.wait_fill) = (true, true, false);
         }),
         case!("MC_export_deletes_kept", Some("DeletesPropagate"), |m| m
             .deletes =
@@ -601,15 +718,53 @@ mod tests {
     /// does under `leader0-models pr`.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        for c in cases()
+        for c in parts_cases()
             .into_iter()
-            .chain(parts_cases())
             .chain(window_cases())
             .chain(takeover_cases())
             .chain(shared_cases())
         {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
+    }
+
+    /// Why: as below for the base cases, with the states each reaches: a lost list, a log its
+    /// peers fill again and an earlier incarnation's commit change what the model explores, and
+    /// a step of theirs that goes wrong without an invariant broken changes a count.
+    #[test]
+    fn the_base_cases_reach_the_states_they_did() {
+        let got: Vec<_> = (cases().into_iter())
+            .map(|c| {
+                let r = (c.run)();
+                assert_eq!(r.violated, c.expect, "{}", c.name);
+                (c.name, r.distinct)
+            })
+            .collect();
+        let want = vec![
+            ("export/MC_export", 1418942),
+            ("export/MC_export_tier_false", 2169688),
+            ("export/MC_export_reaches_the_end", 22338),
+            ("export/MC_export_not_durable", 468),
+            ("export/MC_export_no_window", 22277),
+            ("export/MC_export_no_rebuild", 133298),
+            ("export/MC_export_ids_after_commit", 426214),
+            ("export/MC_export_ids_above_watermark", 3179),
+            ("export/MC_export_ids_lost", 1198446),
+            ("export/MC_export_ids_lost_not_whole", 1192687),
+            ("export/MC_export_ids_lost_short_log", 1140779),
+            ("export/MC_export_ids_gap_not_read", 307024),
+            ("export/MC_export_ids_lost_not_filled", 385034),
+            ("export/MC_export_deletes_kept", 60059),
+            ("export/MC_export_resurrect", 1550),
+            ("export/MC_export_never_expires", 2912),
+            ("export/MC_export_partial_expiry", 48236),
+            ("export/MC_export_txn_apart", 20440),
+            ("export/MC_export_overwrite", 31419),
+            ("export/MC_export_tier_skips", 249),
+            ("export/MC_export_skip_uncounted", 615),
+            ("export/MC_export_names_reused", 41065),
+        ];
+        assert_eq!(got, want);
     }
 
     /// Why (E5): compaction and the messages table keep each span and each message once, and
