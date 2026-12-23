@@ -308,7 +308,7 @@ impl<A: Addon> LocalNode<A> {
             return Ack {
                 status: AckStatus::Rejected,
                 copies: 0,
-                nodes: 0,
+                nodes: vec![],
                 crc: ack_crc(batch_ident(&bytes)),
             };
         }
@@ -343,7 +343,7 @@ impl<A: Addon> LocalNode<A> {
         let reject = Ack {
             status: AckStatus::Rejected,
             copies: 0,
-            nodes: 0,
+            nodes: vec![],
             crc: ack_crc(crc),
         };
         let _permit = self.inflight.acquire().await; // (never closed)
@@ -363,7 +363,7 @@ impl<A: Addon> LocalNode<A> {
         }
         let unknown = Ack {
             status: AckStatus::Unknown,
-            ..reject
+            ..reject.clone()
         };
         let (batch, submitted) = match self.begin_local(batch) {
             Ok(x) => x,
@@ -386,7 +386,7 @@ impl<A: Addon> LocalNode<A> {
                 let ack = Ack {
                     status: AckStatus::Ok,
                     copies: 1,
-                    nodes: 1 << self.cfg.id,
+                    nodes: vec![self.cfg.id],
                     crc: ack_crc(crc),
                 };
                 (ack, matches!(l, Local::Duplicate))
@@ -399,7 +399,7 @@ impl<A: Addon> LocalNode<A> {
                 tracing::debug!("append refused: {e}");
                 let conflict = Ack {
                     status: AckStatus::Conflict,
-                    ..reject
+                    ..reject.clone()
                 };
                 (conflict, false)
             }

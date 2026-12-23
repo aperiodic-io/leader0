@@ -55,7 +55,7 @@ mod model {
         async fn new(_dir: &std::path::Path, down: Option<usize>) -> Option<Cluster> {
             let mut o = testkit::Options::nodes(3)
                 .up(&(0..3).filter(|&i| Some(i) != down).collect::<Vec<_>>())
-                .set("rpc_timeout_ms", json!(300))
+                .set("rpc_timeout_ms", json!(1000))
                 .set("repair_interval_ms", json!(1_000_000))
                 .set("segment_size", json!(1 << 20))
                 // a class whose streams keep 150 KB

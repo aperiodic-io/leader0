@@ -227,10 +227,12 @@ impl<A: Addon> LocalNode<A> {
         let _ = tx.send(ack, &mut None).await;
         // (a connection whose hello says no protocol with times, a relay of a version before
         // them among others, is answered a read's batches without them: an earlier change)
-        let timed = serde_json::from_slice::<Hello>(&hello.body)
+        // (and one that says none with acks by id is answered the acks of before: `acks_for`)
+        let protocol = serde_json::from_slice::<Hello>(&hello.body)
             .ok()
             .and_then(|h| h.protocol)
-            .is_some_and(|p| p >= TIMED_PROTOCOL);
+            .unwrap_or(0);
+        let timed = protocol >= TIMED_PROTOCOL;
         let admitted = &self.admitted[matches!(ident, Ident::Peer(..)) as usize];
         let per_conn = Arc::new(Semaphore::new(4096));
         // live feeds are not requests: each is a task that walks the node's log for as long as
@@ -302,7 +304,8 @@ impl<A: Addon> LocalNode<A> {
                         None,
                     ),
                 };
-                let _ = tx.send(untimed_answer(resp, timed), &mut room).await;
+                let resp = acks_for(untimed_answer(resp, timed), protocol);
+                let _ = tx.send(resp, &mut room).await;
                 drop(permit);
             });
         }

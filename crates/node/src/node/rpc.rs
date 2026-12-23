@@ -207,9 +207,8 @@ impl<A: Addon> LocalNode<A> {
             // each would count)
             Ok((a, _)) if let Some(frames) = many => {
                 frames.fetch_add(1, Ordering::Relaxed);
-                for x in a.body.chunks(10) {
-                    let failed = !matches!(x[0], 0 | 1) as usize;
-                    self.requests[kind][failed].fetch_add(1, Ordering::Relaxed);
+                for ok in acks_succeed(&a.body) {
+                    self.requests[kind][!ok as usize].fetch_add(1, Ordering::Relaxed);
                 }
             }
             _ => _ = self.requests[kind][result].fetch_add(1, Ordering::Relaxed),
@@ -338,7 +337,7 @@ impl<A: Addon> LocalNode<A> {
                     let ack = Ack {
                         status: AckStatus::Rejected,
                         copies: 0,
-                        nodes: 0,
+                        nodes: vec![],
                         crc: ack_crc(crc),
                     };
                     if let Some(t) = traffic {
@@ -359,7 +358,7 @@ impl<A: Addon> LocalNode<A> {
                     let ack = Ack {
                         status: AckStatus::Unknown,
                         copies: 0,
-                        nodes: 0,
+                        nodes: vec![],
                         crc: ack_crc(batch_ident(batch)),
                     };
                     Ok(Frame::new(Kind::Ack, id, ack.encode()))
@@ -419,7 +418,7 @@ impl<A: Addon> LocalNode<A> {
                         answer.and_then(|f| parse_frame_ack(&f)).unwrap_or(Ack {
                             status: AckStatus::Unknown,
                             copies: 0,
-                            nodes: 0,
+                            nodes: vec![],
                             crc: ack_crc(batch_ident(&batch)),
                         })
                     }
@@ -453,7 +452,7 @@ impl<A: Addon> LocalNode<A> {
                     ack.unwrap_or(Ack {
                         status: AckStatus::Unknown,
                         copies: 0,
-                        nodes: 0,
+                        nodes: vec![],
                         crc: 0,
                     })
                 });
