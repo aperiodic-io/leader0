@@ -1178,6 +1178,15 @@ fn changed<A>(
     }
 }
 
+/// What node `me` is once it has rejoined, by the membership its own log gives: a voter, or a
+/// learner no rejoin marked (`Rejoins`). None: its rejoin is still on its way there.
+fn role(m: &openraft::alias::MembershipOf<Types>, me: u64) -> Option<&'static str> {
+    if m.voter_ids().any(|v| v == me) {
+        return Some("a voter");
+    }
+    (m.get_node(&me) == Some(&None)).then_some("a learner")
+}
+
 /// How long a runtime takes to end, after it drops the core's task (`core_panicked`).
 const ENDED: Duration = Duration::from_secs(1);
 
@@ -1465,14 +1474,15 @@ impl<T: Tenancy> ConsensusOf<T> {
                 // no rejoin marked)
                 let me = self.id;
                 let has_its_role = move |m: &openraft::RaftMetrics<Types>| {
-                    let m = m.membership_config.membership();
-                    m.voter_ids().any(|v| v == me) || m.get_node(&me) == Some(&None)
+                    role(m.membership_config.membership(), me).is_some()
                 };
                 let wait = self.raft.wait(None);
                 // (an error is a raft that stopped: not said, and counted as rejoining)
                 let named = wait.metrics(has_its_role, "its role after the rejoin");
-                if named.await.is_ok() {
-                    let role = if self.votes() { "a voter" } else { "a learner" };
+                if let Ok(m) = named.await {
+                    // (the role waited for, not one read again: a rejoin the leader takes twice
+                    // makes the voter a learner for a moment more)
+                    let role = role(m.membership_config.membership(), me).unwrap_or_default();
                     // (cleared before it is said: whoever read the line reads 0)
                     self.unsaid.store(false, Ordering::Release);
                     tracing::warn!("rejoined the control plane as {role}");
@@ -4314,6 +4324,22 @@ mod model {
             assert!(!node.rejoining(), "node {w} never rejoined");
             assert!(node.votes(), "rejoined as a learner: {:?}", node.members());
         });
+    }
+
+    /// Why: a node waited for its role and then read it again to say it: made a learner in
+    /// between, by a rejoin the leader took twice, a voter said that it rejoined as a learner,
+    /// and whoever waited for the other line waited for good. One marked says nothing yet.
+    #[test]
+    fn a_rejoined_node_s_role_is_the_one_its_log_gives() {
+        let of = |voters: &[u64], mark: Rejoins| {
+            let nodes = BTreeMap::from([(1, None), (2, mark)]);
+            let voters = vec![voters.iter().copied().collect::<BTreeSet<u64>>()];
+            role(&openraft::Membership::new(voters, nodes).unwrap(), 2)
+        };
+        assert_eq!(of(&[1, 2], None), Some("a voter"));
+        assert_eq!(of(&[1, 2], Some(true)), Some("a voter"));
+        assert_eq!(of(&[1], Some(true)), None, "demoted while it rejoins");
+        assert_eq!(of(&[1], None), Some("a learner"));
     }
 
     /// Why: the cluster counts a rejoined voter once its promotion commits, before the node
