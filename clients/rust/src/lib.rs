@@ -252,11 +252,9 @@ fn tries(its: &[(usize, u32)], start: usize, n: usize) -> Arc<[usize]> {
 /// An append sent to `home` was taken by another node: `home` is down, or no longer one of
 /// the stream's nodes (the ack names the nodes that hold the batch, and the node that took
 /// it is always one). The producer asks again where the stream is.
-fn moved(home: (usize, u32), answered: usize, holders: u32) -> bool {
-    // (a node of no known id is in no ack's list: only who answered tells)
-    let left = 1u32
-        .checked_shl(home.1)
-        .is_some_and(|bit| holders & bit == 0);
+fn moved(home: (usize, u32), answered: usize, holders: &[u32]) -> bool {
+    // (a node of no known id, `u32::MAX`, is in no ack's list: only who answered tells)
+    let left = home.1 != u32::MAX && !holders.contains(&home.1);
     answered != home.0 || left
 }
 
@@ -1112,7 +1110,7 @@ fn refused_with(status: proto::AckStatus) -> anyhow::Result<()> {
     Err(mesh::Refused(proto::Ack {
         status,
         copies: 0,
-        nodes: 0,
+        nodes: vec![],
         crc: 0,
     })
     .into())
@@ -1604,7 +1602,7 @@ impl<T: Transform> Producer<T> {
                 false => anyhow::Error::new(mesh::Refused(proto::Ack {
                     status: proto::AckStatus::Rejected,
                     copies: 0,
-                    nodes: 0,
+                    nodes: vec![],
                     crc: 0,
                 }))
                 .context("past a refused batch of its epoch"),
@@ -1886,7 +1884,7 @@ impl<T: Transform> Producer<T> {
                     return a(b).await;
                 }
                 mc.append_started(&order, &b, copies, first).await.map(|r| {
-                    if moved(to, r.node, r.ack.nodes) {
+                    if moved(to, r.node, &r.ack.nodes) {
                         gone.store(true, std::sync::atomic::Ordering::Release);
                     }
                 })
@@ -3464,8 +3462,8 @@ mod props {
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
-        // (the nodes each ack says hold the batch: node 0, this one, at first)
-        let (holders, asked) = (Arc::new(AtomicU32::new(1)), Arc::new(AtomicU32::new(0)));
+        // (the nodes each ack says hold the batch: node 40, this one, at first)
+        let (holders, asked) = (Arc::new(AtomicU32::new(40)), Arc::new(AtomicU32::new(0)));
         let (h, a) = (holders.clone(), asked.clone());
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
@@ -3482,7 +3480,7 @@ mod props {
                             Kind::Control => {
                                 a.fetch_add(1, Ordering::SeqCst);
                                 let m = Member {
-                                    id: 0,
+                                    id: 40,
                                     domain: String::new(),
                                     addr: String::new(),
                                 };
@@ -3498,7 +3496,7 @@ mod props {
                                 let ack = Ack {
                                     status: AckStatus::Ok,
                                     copies: 1,
-                                    nodes: h.load(Ordering::SeqCst),
+                                    nodes: vec![h.load(Ordering::SeqCst)],
                                     crc: proto::ack_crc(proto::batch_ident(&batch)),
                                 };
                                 Frame::new(Kind::Ack, f.req_id, ack.encode())
@@ -3525,7 +3523,7 @@ mod props {
             1,
             "asked once while the acks name it"
         );
-        holders.store(2, Ordering::SeqCst);
+        holders.store(41, Ordering::SeqCst);
         for i in 3..5 {
             p.send(i, b"", b"x");
             p.sync().await.unwrap();
@@ -4236,8 +4234,8 @@ mod props {
         /// must be written to as before.
         #[test]
         fn a_producer_s_home_is_its_writer_s_node_of_the_stream_until_another_takes_its_appends(
-            its in prop::collection::vec((0usize..8, 0u32..32), 0..4), hashed in 0usize..8,
-            answered in 0usize..8, holders: u32, says: bool, dedup: bool, writer in "[a-z0-9-]{1,8}",
+            its in prop::collection::vec((0usize..8, 0u32..64), 0..4), hashed in 0usize..8,
+            answered in 0usize..8, holders in prop::collection::btree_set(0u32..64, 0..64), says: bool, dedup: bool, writer in "[a-z0-9-]{1,8}",
         ) {
             let says_its = if says { Ok(its.clone()) } else { Err(anyhow::anyhow!("old")) };
             let to = home(says_its, hashed, (!dedup).then_some(("md.quotes", writer.as_str())));
@@ -4251,8 +4249,9 @@ mod props {
                 None => prop_assert_eq!(to, (hashed, u32::MAX)),
             }
             let elsewhere = answered != to.0;
-            let not_a_holder = to.1 < 32 && holders >> to.1 & 1 == 0;
-            prop_assert_eq!(moved(to, answered, holders), elsewhere || not_a_holder);
+            let not_a_holder = to.1 != u32::MAX && !holders.contains(&to.1);
+            let holders: Vec<u32> = holders.into_iter().collect();
+            prop_assert_eq!(moved(to, answered, &holders), elsewhere || not_a_holder);
         }
 
         /// Why: the Go and Rust SDKs spread a stream's writers over its nodes by one hash, so
@@ -6308,7 +6307,7 @@ mod model_send_order {
                                     acks.push(Ack {
                                         status: AckStatus::Ok,
                                         copies: 1,
-                                        nodes: 1,
+                                        nodes: vec![0],
                                         crc: proto::ack_crc(proto::batch_ident(&batch)),
                                     });
                                 }

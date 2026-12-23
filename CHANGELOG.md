@@ -6,8 +6,12 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- The Rust client waits for good when it is given `Duration::MAX` (`connect_with_timeout`,
-  `set_append_deadline`). Before, its first request or append panicked.
+- **Breaking, on the wire:** an acknowledgement names the nodes that hold a batch by id, not as a
+  32-bit mask (peer protocol 12), so it can name node 32 and over. In the Rust SDK `Ack::nodes` is a
+  `Vec<u32>`; `leader0-node demo` prints `nodes [0, 1]`, not `nodes 0b11`. Upgrade nodes and
+  clients in any order: a node or a gateway answers a client of the release before in the old layout
+  (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
+  reads both.
 
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
@@ -21,6 +25,9 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.
+
+- The Rust client waits for good when it is given `Duration::MAX` (`connect_with_timeout`,
+  `set_append_deadline`). Before, its first request or append panicked.
 
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
