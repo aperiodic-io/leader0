@@ -780,6 +780,12 @@ engine emits `FenceNode` and ignores all later events.
 - **Same look for pin, kept in write order.** The checkpoint pin is taken in the same locked
   look as the record decision and write; `Keep` is executed under the write lock after the
   durable write (or the no-write look), in the order the writes happen.
+- **Batches before a gone point.** For an `Own` with a gone point and no batch the host syncs the
+  log (`Wal::sync`) before it reads the delete floor and drives the engine: under write caching
+  the batches stored before the request are on disk before the record counts them as held. A
+  failed sync fences the node and answers nothing (`sync_before_gone`). Not modelled: a batch of
+  another request stored while this one's record is written, and the failed sync, which
+  `a_handed_copy_whose_batches_do_not_sync_is_not_taken` covers.
 - **Persistence before reply.** `Persist` is written to `streams.redb` and passed through
   `Db::durable` before `Persisted` advances the engine to `Reply`. The engine answers a
   no-write request with the staged copy (including a mark that grew without a write when
@@ -797,7 +803,8 @@ engine emits `FenceNode` and ignores all later events.
 
 `crates/models/src/owned_replica.rs` (`OwnedReplica`) models one replica and its host through
 `Receive`, `Decide`, `PersistStart`, `PersistDone`, `PersistFail`, `Reply`, `Crash`, `Recover`,
-`StaleCompletion`, `Sync` and `Cancel` (the engine action names in the host's table above). It checks:
+`StaleCompletion`, `Sync` and `Cancel` (the engine action names in the host's table
+above, and `Sync`, the log's, §9.2). It checks:
 
 - `ReplyAfterPersist`: no reply before its required persistence completes.
 - `RecoveredFence`: after recovery the effective fence is never below any fence a reply

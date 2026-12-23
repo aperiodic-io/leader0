@@ -342,6 +342,10 @@ async fn a_power_cut_leaves_a_node_saying_it_holds_only_what_it_does() {
         std::fs::create_dir(to).unwrap();
         for f in std::fs::read_dir(from).unwrap() {
             let f = f.unwrap();
+            // (a segment made ready ahead holds no record, and is renamed as it is)
+            if f.file_name().to_string_lossy().starts_with("spare-") {
+                continue;
+            }
             std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
         }
     };
