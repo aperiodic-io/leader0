@@ -1185,9 +1185,9 @@ async fn an_owned_append_answered_is_read_at_once_from_any_connection() {
     drop(node);
 }
 
-/// A way to the node at `node` that loses the answer of the first append it carries: the node
-/// has stored it when the connection ends. Where it listens, and the appends it carried.
-async fn loses_an_ack(node: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+/// A way to the node at `node` that loses the answer of the first append it carries, or gives
+/// it `late`: the node has stored it by then. Where it listens, and the appends it carried.
+async fn loses_an_ack(node: SocketAddr, late: Option<Duration>) -> (SocketAddr, Arc<AtomicUsize>) {
     use leader0_wire::proto::Kind;
     use leader0_wire::rpc::read_frame;
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1208,7 +1208,8 @@ async fn loses_an_ack(node: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
                     on.write_all(&out).await.unwrap();
                     let a = read_frame(&mut back, &mut said).await.unwrap().unwrap();
                     if append && seen.fetch_add(1, Ordering::Relaxed) == 0 {
-                        return;
+                        let Some(late) = late else { return };
+                        tokio::time::sleep(late).await;
                     }
                     out.clear();
                     a.encode_into(&mut out);
@@ -1226,7 +1227,7 @@ async fn loses_an_ack(node: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_whose_ack_the_node_s_link_lost_is_answered_and_metered_once() {
     let (_at, node, _dir) = door(|_| {}).await;
-    let (link, appends) = loses_an_ack(node.cfg.listen_tcp.unwrap()).await;
+    let (link, appends) = loses_an_ack(node.cfg.listen_tcp.unwrap(), None).await;
     let (_door, at, counted) = door_counted(link, |_| {}).await;
     let events = "/v1/streams/acme/lost/events";
     let (status, said) = ask(at, "POST", events, "acme", b"hi").await;
@@ -1235,6 +1236,173 @@ async fn an_event_whose_ack_the_node_s_link_lost_is_answered_and_metered_once() 
     let (_, read) = ask(at, "GET", events, "acme", b"").await;
     assert_eq!(read["events"].as_array().map(Vec::len), Some(1), "{read}");
     assert_eq!(counted.used("acme/", Use::AppendedEvents), 1);
+}
+
+/// Why: a client that hears nothing in time hangs up and sends its event again with its key.
+/// The first append goes on, and the second finds it stored: metered by neither, the event
+/// would be free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_event_whose_client_hung_up_and_sent_it_again_is_metered_once() {
+    let (_at, node, _dir) = door(|_| {}).await;
+    let late = Some(Duration::from_millis(500));
+    let (link, appends) = loses_an_ack(node.cfg.listen_tcp.unwrap(), late).await;
+    let (_door, at, counted) = door_counted(link, |_| {}).await;
+    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let body = enc.encode(0, b"hi").unwrap();
+    let (path, key) = ("/v1/streams/acme/s/events", "idempotency-key: w:1:0\r\n");
+    let head = format!("content-type: {EXTENTS}\r\n{key}");
+    let first = tokio::spawn({
+        let (head, body) = (head.clone(), body.clone());
+        async move { ask_with(at, "POST", path, "acme", &head, &body).await }
+    });
+    while appends.load(Ordering::Relaxed) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    first.abort(); // (its connection closed: the node has the event, and its answer is on the way)
+    assert!(first.await.unwrap_err().is_cancelled());
+    let (status, said) = ask_with(at, "POST", path, "acme", &head, &body).await;
+    assert_eq!(status, 200, "{said}");
+    tokio::time::sleep(Duration::from_secs(1)).await; // (past the first's answer)
+    assert_eq!(counted.used("acme/", Use::AppendedEvents), 1);
+}
+
+/// A node that answers the append of sequence `seq` with `status(seq)` after `late`, and says
+/// nothing of where a stream is.
+async fn says(
+    status: impl Fn(u64) -> leader0_wire::proto::AckStatus + Copy + Send + 'static,
+    late: Duration,
+) -> SocketAddr {
+    use leader0_wire::proto::*;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    let ack = move |part| {
+        let batch = decode_append(part).unwrap().1;
+        let (copies, nodes, crc) = (2, vec![0, 1], ack_crc(batch_ident(&batch)));
+        let status = status(Batch::parse(batch).unwrap().id.first_seq);
+        Ack {
+            status,
+            copies,
+            nodes,
+            crc,
+        }
+    };
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = c.split();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut r, &mut buf).await {
+                    let (kind, body) = match f.kind {
+                        Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                        Kind::Append | Kind::AppendMany => {
+                            tokio::time::sleep(late).await;
+                            let body = match f.kind {
+                                Kind::Append => ack(f.body).encode(),
+                                _ => {
+                                    let parts = decode_append_many(f.body).unwrap();
+                                    encode_acks(&parts.into_iter().map(ack).collect::<Vec<_>>())
+                                }
+                            };
+                            (Kind::Ack, body)
+                        }
+                        _ => (Kind::ControlResp, "null".into()),
+                    };
+                    let mut out = bytes::BytesMut::new();
+                    Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                    if w.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    at
+}
+
+/// A door over the scripted `nodes`, `acme` its tenant.
+async fn door_over(nodes: &[SocketAddr]) -> (Arc<Http>, SocketAddr, Arc<Counted>) {
+    let cfg = serde_json::json!({
+        "append_deadline_ms": 1500, "rpc_timeout_ms": 5000,
+        "nodes": nodes.iter().map(|n| format!("tcp://{n}")).collect::<Vec<_>>(), "node_token": "tok",
+        "tokens": [{"token": "acme", "prefixes": ["acme/"]}]});
+    let (http, counted) = open_counted(&serde_json::from_value(cfg).unwrap()).unwrap();
+    let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+    (http, at.unwrap(), counted)
+}
+
+/// Why: a long event goes in several batches. A request that fails with only some of them
+/// stored did not append the event: were it metered, the retry that stores the rest would be
+/// the second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_event_of_several_batches_is_metered_by_the_request_that_completes_it() {
+    use leader0_wire::proto::AckStatus::{Duplicate, Ok as Stored, Rejected};
+    let mut event = vec![0; 3 << 20];
+    rand::fill(&mut event[..]);
+    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let body = enc.encode(0, &event).unwrap();
+    let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
+    let fails: fn(u64) -> _ = |seq| if seq == 0 { Stored } else { Rejected };
+    let completes: fn(u64) -> _ = |seq| if seq == 0 { Duplicate } else { Stored };
+    for (node, status, metered) in [(fails, 409, 0), (completes, 200, 1)] {
+        let (_http, at, counted) = door_over(&[says(node, Duration::ZERO).await]).await;
+        let path = "/v1/streams/acme/s/events";
+        let (got, said) = ask_with(at, "POST", path, "acme", &head, &body).await;
+        assert_eq!(got, status, "{said}");
+        assert_eq!(counted.used("acme/", Use::AppendedEvents), metered);
+    }
+}
+
+/// Why: a request given up on (503) may have stored its event, and then its retry only finds it
+/// there. The node's late `Ok` is what meters it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_event_stored_after_its_request_gave_up_is_metered() {
+    use leader0_wire::proto::AckStatus::Ok as Stored;
+    // (past the door's append deadline, 1.5 s in `door_over`, and before the batch the SDK then
+    // sends again reaches its own)
+    let node = says(|_| Stored, Duration::from_millis(2200)).await;
+    let (_http, at, counted) = door_over(&[node]).await;
+    let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+    let body = enc.encode(5, b"hi").unwrap();
+    let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:5\r\n");
+    let path = "/v1/streams/acme/s/events";
+    let (status, said) = ask_with(at, "POST", path, "acme", &head, &body).await;
+    assert_eq!(status, 503, "{said}");
+    assert_eq!(counted.used("acme/", Use::AppendedEvents), 0);
+    tokio::time::sleep(Duration::from_secs(2)).await; // (past the node's answer)
+    assert_eq!(counted.used("acme/", Use::AppendedEvents), 1);
+}
+
+/// Why: an event sent to a second node while the first is slow may be answered `Duplicate` by
+/// the second before the first, which stored it, says `Ok`. Its client is answered at once, and
+/// the event is metered all the same, once; one that both held is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_event_whose_second_node_answers_duplicate_first_is_metered_once() {
+    use leader0_wire::proto::AckStatus::{Duplicate, Ok as Stored};
+    let late = Duration::from_millis(800);
+    for (first, metered) in [(Stored, 1), (Duplicate, 0)] {
+        let quick = says(|_| Duplicate, Duration::ZERO).await;
+        let nodes = [says(move |_| first, late).await, quick];
+        let (_http, at, counted) = door_over(&nodes).await;
+        let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
+        let body = enc.encode(0, b"hi").unwrap();
+        let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
+        let mut streams = (0..).map(|i| format!("acme/{i}"));
+        let s = streams
+            .find(|s| crate::frames::preferred(s, 2) == 0)
+            .unwrap();
+        let path = format!("/v1/streams/{s}/events");
+        let begun = crate::clock::now();
+        let (status, said) = ask_with(at, "POST", &path, "acme", &head, &body).await;
+        assert_eq!(status, 200, "{said}");
+        assert!(
+            crate::clock::elapsed(begun) < late,
+            "answered by the second node"
+        );
+        let events = || counted.used("acme/", Use::AppendedEvents);
+        assert_eq!(events(), 0, "the first node has not answered");
+        tokio::time::sleep(2 * late).await;
+        assert_eq!(events(), metered, "{first:?}");
+    }
 }
 
 /// Why: who comes with a key is its tenancy's to say (`Admit::key`): a key it takes is its
@@ -1291,7 +1459,7 @@ async fn an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry() {
     node.listen_tcp = Some(node_at);
     let node = Node::open_as(node).await.unwrap();
     node.spawn_listeners().await.unwrap();
-    let (_door, at) = door_to(node_at, |_| {}).await;
+    let (_door, at, counted) = door_counted(node_at, |_| {}).await;
     let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
     let encoded = enc.encode(0, &[b'x'; 300]).unwrap();
     let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
@@ -1299,6 +1467,11 @@ async fn an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry() {
         let path = "/v1/streams/acme/s/events";
         let (status, r) = ask_with(at, "POST", path, "acme", &head, &encoded).await;
         assert_eq!(status, 200, "{r}");
+        // metered by the first; the retry stored nothing, and is metered as nothing
+        let used = |what| counted.used("acme/", what);
+        assert_eq!(used(Use::AppendedEvents), 1);
+        assert_eq!(used(Use::AppendedBytes), 300);
+        assert_eq!(used(Use::AppendedWireBytes), encoded.len() as u64);
     }
     let client = Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
     let mut tail = client.tail("acme/s", &Cursor::default()).await.unwrap();
