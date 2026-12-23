@@ -46,6 +46,18 @@ pub fn tenant_of(door: &Http, i: usize) -> Arc<Tenant> {
     door.tenants[i].clone()
 }
 
+/// The door's `i`th tenant, held to `held` instead (`Counted::quota`).
+pub fn tenant_held(door: &Http, i: usize, held: Arc<dyn admit::Held>) -> Tenant {
+    let t = &door.tenants[i];
+    Tenant {
+        cfg: t.cfg.clone(),
+        held,
+        key: None,
+        expires_s: None,
+        tails: t.tails.clone(),
+    }
+}
+
 /// The door's `i`th tenant with a key no node takes (these nodes keep no control plane):
 /// a revoked key's, from its next question on.
 pub fn revoked(door: &Http, i: usize) -> Arc<Tenant> {
