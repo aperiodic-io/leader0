@@ -85,6 +85,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
   Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
   still what it says as it connects with the peers' token.)
+- A restarted node keeps every dedup id within `dedup_window_ms`. After a delete's or a retention
+  pass's copy of old batches had filled a segment of its own, a restart forgot the ids of newer
+  batches logged before it, and an event sent again with one was stored twice.
+
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its
