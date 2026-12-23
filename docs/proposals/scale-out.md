@@ -123,7 +123,7 @@ more" rule holds a group at a time, as does the rule that a stream's domains mus
 scheme 1 everyone shares with everyone, and nothing changes. A node that takes a stream has its
 delete floor from the nodes it takes it from.
 
-## 9. Moving data under a budget
+## 9. Moving data under a budget (built)
 
 A hand-off moves several streams at once, within a budget of bytes a second for the node, and
 reports what is left. It stops while the write gate is shut. A stream is given up only when each of

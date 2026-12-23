@@ -6,4 +6,5 @@
 mod archive;
 mod followed;
 mod groups;
+mod rebalance;
 mod settled;

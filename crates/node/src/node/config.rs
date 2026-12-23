@@ -221,6 +221,12 @@ pub struct NodeConfig {
     /// does it with `leader0-node voters`). Needs `control`; `replace_after_ms` is apart from it.
     #[serde(default)]
     pub replace_voters_after_ms: Option<u64>,
+    /// The bytes a second this node may copy to bring streams to the nodes they belong on: the
+    /// batches it hands to a stream's new nodes, and those its repair fetches, together. For
+    /// room left to clients while a cluster is rebalanced; a node replaced empty fills no faster
+    /// either. 0: no budget.
+    #[serde(default)]
+    pub repair_bytes_per_sec: u64,
     /// The control plane's voters at the cluster's first start: 3 (the default, or every node
     /// of a cluster of fewer) or 5, spread across the failure domains; every other node is a
     /// learner. The same on every node. Once the cluster has a log the log says who votes:
@@ -510,6 +516,7 @@ impl NodeConfig {
             audit: false,
             replace_after_ms: None,
             replace_voters_after_ms: None,
+            repair_bytes_per_sec: 0,
             control_voters: None,
             control_heartbeat_ms: control_heartbeat_ms(),
             control_election_ms: control_election_ms(),

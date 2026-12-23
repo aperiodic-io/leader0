@@ -1740,6 +1740,17 @@ the nodes the list adds, and off the nodes it leaves out.
   holds it. With every one of them holding all of it, the node gives the stream up
   (`Store::release`): only if it still holds exactly what it handed off, and no write of it
   is in flight.
+- **Streams move in the background** (the Rebalance model, crates/models/src/rebalance.rs): a node
+  hands off 8 at once, with 64 batches on the way at most. A peer that does not answer is asked
+  about no other stream in that pass, so it holds the others up for one timeout at most, and
+  the node says that it waits for that peer alone. No repair runs meanwhile, so a pass hands off for 10 seconds and the
+  next goes on where it stopped: a stream it began takes up with the batches its nodes lack.
+  `repair_bytes_per_sec` (0, the default: no budget) bounds the bytes a second a node hands off and
+  its repair fetches, together (`Pace`), so that clients keep the rest. It bounds the repair of a
+  node replaced empty too. A node handed a batch pays for none, so one that takes streams from
+  several takes the budget of each. A pass hands one batch of each of its first 8 streams whatever
+  the budget, so at a budget of less than a few batches a second it lasts longer than 10 seconds;
+  and the repair of an empty node, which has no such end, keeps its hand-offs waiting.
 - **An owned stream's copy goes with its batches**: after them, the node tells each of
   the stream's nodes the log it took and how far it holds it (`LocalNode::handed_copy`, a
   `Control::Own` at that log's epoch), so a node that got the stream by hand-off alone says it
@@ -1940,7 +1951,7 @@ the nodes the list adds, and off the nodes it leaves out.
   each one before it that a node that answers has not settled past: a leaving node may hold
   writers the new nodes do not yet (`deletes/Counted`, rules EachList and Named).
 - **Operators see** `leader0_placement_version`, `leader0_streams_leaving` (streams a node is
-  handing off), `leader0_streams_released_total` and `leader0_settled_without{node}` (a node
+  handing off), `leader0_streams_released_total`, `leader0_handed_off_bytes_total` and `leader0_settled_without{node}` (a node
   left out while it was down: docs/runbooks/replace-a-node.md, step 5).
 
 Limits.

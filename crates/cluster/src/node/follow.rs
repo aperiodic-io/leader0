@@ -49,7 +49,7 @@ impl<T: Tenancy> NodeOf<T> {
 
 /// Several follows at once against scripted and real peers, as the ParallelRepair model's steps.
 #[cfg(test)]
-mod model_follow {
+pub(super) mod model_follow {
     use super::*;
     use crate::rpc::read_frame;
     use bytes::BytesMut;
@@ -75,7 +75,7 @@ mod model_follow {
 
     /// A peer that hands each request it is sent to the test, and answers what it is given.
     type Asked = (u32, Control, oneshot::Sender<ControlResp>);
-    async fn scripted(id: u32, tx: mpsc::Sender<Asked>) -> PeerConfig {
+    pub(in crate::node) async fn scripted(id: u32, tx: mpsc::Sender<Asked>) -> PeerConfig {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = l.local_addr().unwrap();
         tokio::spawn(async move {
@@ -160,7 +160,7 @@ mod model_follow {
         );
     }
 
-    fn log(l: usize) -> LogId {
+    pub(in crate::node) fn log(l: usize) -> LogId {
         LogId {
             stream: format!("s{l}"),
             writer: "w".into(),
@@ -232,14 +232,14 @@ mod model_follow {
     /// Peers 1 to `held.len()`, each with the batches `held` gives it of each log, and node 0
     /// with none of them.
     async fn mesh(dir: &std::path::Path, held: &[Vec<u64>]) -> (Arc<Node>, Vec<Arc<Node>>) {
-        mesh_waiting(dir, held, 60_000).await
+        mesh_of(dir, held, |_| ()).await
     }
 
-    /// `mesh`, where node 0 gives a peer `rpc_timeout_ms`.
-    async fn mesh_waiting(
+    /// `mesh`, where node 0's config is as `f` leaves it.
+    pub(in crate::node) async fn mesh_of(
         dir: &std::path::Path,
         held: &[Vec<u64>],
-        rpc_timeout_ms: u64,
+        f: impl FnOnce(&mut NodeConfig),
     ) -> (Arc<Node>, Vec<Arc<Node>>) {
         let ls: Vec<_> = (held.iter())
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -264,8 +264,9 @@ mod model_follow {
             up.push(n);
         }
         let mut c = cfg(0, &dir.join("n0"));
-        (c.peers, c.rpc_timeout_ms) = (peers, rpc_timeout_ms);
+        c.peers = peers;
         c.target_copies = held.len() as u8 + 1;
+        f(&mut c);
         (Node::open(c).await.unwrap(), up)
     }
 
@@ -305,7 +306,7 @@ mod model_follow {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_log_held_by_a_follow_that_hangs_is_fetched_from_the_peer_that_answers() {
         let d = tempfile::tempdir().unwrap();
-        let (node, up) = mesh_waiting(d.path(), &[vec![3; 4]], 4_000).await;
+        let (node, up) = mesh_of(d.path(), &[vec![3; 4]], |c| c.rpc_timeout_ms = 4_000).await;
         let _hangs = node.fetching_of(&log(0)).try_lock().unwrap();
         // (a part of what a peer that hangs is given, not more than it)
         assert!(node.patience() < Duration::from_millis(4_000));

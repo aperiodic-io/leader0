@@ -30,6 +30,9 @@ mod fences;
 mod follow;
 mod list_streams;
 mod lists;
+#[cfg(test)]
+mod model_hand_off;
+mod pace;
 mod peer;
 
 mod placed;
@@ -260,8 +263,40 @@ fn silent_of(asked: impl Iterator<Item = (u32, bool)>) -> Vec<u32> {
 /// Batches a node asks about at once when it hands a stream off (`Control::Lacks`).
 const HAND_OFF_PAGE: usize = 4096;
 
-/// Batches a node hands over at once (it holds that many in memory, of up to a megabyte each).
+/// Batches a node hands over at once, of all the streams it hands off (it holds that many in
+/// memory, of up to a megabyte each).
 const HAND_OFF_AT_ONCE: usize = 64;
+
+/// Streams a node hands off at once: others go on while a peer lets some wait.
+const HAND_OFFS: usize = 8;
+
+/// How long a pass hands off for, as no repair runs meanwhile (`repair_lock`): the next goes on
+/// where it stopped.
+const HAND_OFF_FOR: Duration = Duration::from_secs(10);
+
+/// What the hand-offs of one pass share (`Node::hand_off`).
+struct HandOffs {
+    /// The list they are under.
+    under: Arc<Members>,
+    /// `HAND_OFF_AT_ONCE`.
+    room: tokio::sync::Semaphore,
+    /// When the pass is over: a stream begun hands one batch at least, and no more after it.
+    end: tokio::time::Instant,
+    /// The peers that did not answer: no other stream of theirs is begun in this pass, so one
+    /// that hangs takes the time of one timeout from it.
+    silent: parking_lot::Mutex<Ids>,
+}
+
+impl HandOffs {
+    fn new(under: &Arc<Members>, long: Duration) -> HandOffs {
+        HandOffs {
+            under: under.clone(),
+            room: tokio::sync::Semaphore::new(HAND_OFF_AT_ONCE),
+            end: crate::clock::tokio_now() + long,
+            silent: Default::default(),
+        }
+    }
+}
 
 /// What the controller's probes heard of a peer (`Node::probe`).
 #[derive(Clone, Debug)]
@@ -800,6 +835,9 @@ pub struct NodeOf<T: Tenancy> {
     /// (`hand_off`). `look`: the list changed, or the node started before it had handed all of
     /// them off, and its streams are looked through for them.
     leaving: parking_lot::Mutex<BTreeSet<String>>,
+    /// The stream of `leaving` a pass began last: the next begins with those after it, so that
+    /// ones that wait for a peer keep no other from its turn.
+    begun: parking_lot::Mutex<String>,
     look: std::sync::atomic::AtomicBool,
     /// The placement says every stream the list took from the node is handed off.
     handed_off: std::sync::atomic::AtomicBool,
@@ -862,6 +900,10 @@ pub struct NodeOf<T: Tenancy> {
     hand_off_waits: parking_lot::Mutex<Ids>,
     /// Streams the node gave up after handing them off.
     released: AtomicU64,
+    /// Bytes of the batches its streams' new nodes took from it.
+    handed: AtomicU64,
+    /// The budget of what it hands off and what its repair fetches.
+    pace: pace::Pace,
     /// What the controller's probes heard of each peer (`Node::probe`).
     heard: parking_lot::Mutex<HashMap<u32, Heard>>,
     /// Nodes this node, as the control plane's leader, replaced.
@@ -1067,6 +1109,7 @@ impl<T: Tenancy> NodeOf<T> {
         // Its mark stays: started again with peers in its config, it asks them)
         let unfenced = local.store.db().unfenced()? && !fresh;
         let (members, handed_off, since, forgot) = members_of(&local)?;
+        let pace = pace::Pace::new(local.cfg.repair_bytes_per_sec);
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
         // at everything first
         let deletes = match archive.is_some() {
@@ -1092,6 +1135,7 @@ impl<T: Tenancy> NodeOf<T> {
             asked_by: Default::default(),
             adopting: Default::default(),
             leaving: Default::default(),
+            begun: Default::default(),
             look: std::sync::atomic::AtomicBool::new(!handed_off),
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
@@ -1113,6 +1157,8 @@ impl<T: Tenancy> NodeOf<T> {
             repair_waits: parking_lot::Mutex::new(Ids::from([local.cfg.id])),
             hand_off_waits: parking_lot::Mutex::new(Ids::from([local.cfg.id])),
             released: AtomicU64::new(0),
+            handed: AtomicU64::new(0),
+            pace,
             heard: Default::default(),
             replaced: AtomicU64::new(0),
             repair_pass_time: Histogram::new(SECONDS),
@@ -3235,10 +3281,15 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Hands off the streams this node holds and is no longer a node of, and gives up those
-    /// their nodes now hold whole (the Placement model in crates/models/src/mesh_b.rs, VouchFor and Release). Returns how
-    /// many it gave up, and what stood in the way of the others: they are tried again by the
-    /// next pass.
+    /// their nodes now hold whole (the Placement model in crates/models/src/mesh_b.rs, VouchFor and Release),
+    /// `HAND_OFFS` at once and for `HAND_OFF_FOR` (the Rebalance model,
+    /// crates/models/src/rebalance.rs). Returns how many it gave up, and what stood in the way of
+    /// the others: they are tried again by the next pass.
     pub async fn hand_off(&self) -> (u64, Vec<String>) {
+        self.hand_off_for(HAND_OFF_FOR).await
+    }
+
+    async fn hand_off_for(&self, long: Duration) -> (u64, Vec<String>) {
         let _g = self.repair_lock.lock().await;
         // (a fenced node releases nothing, nor checkpoints or writes the placement: it waits
         // for its restart; checked under the lock, so a fence set during a repair pass holds)
@@ -3266,20 +3317,46 @@ impl<T: Tenancy> NodeOf<T> {
             let held: BTreeSet<String> = held.filter(|s| !self.holds(s)).collect();
             self.leaving.lock().extend(held);
         }
-        let leaving: Vec<String> = self.leaving.lock().iter().cloned().collect();
+        let mut leaving: Vec<String> = self.leaving.lock().iter().cloned().collect();
+        let begun = self.begun.lock().clone();
+        let after = leaving.partition_point(|s| *s <= begun);
+        leaving.rotate_left(after);
+        let pass = &HandOffs::new(&under, long);
+        let moves = leaving
+            .into_iter()
+            .enumerate()
+            .map(|(i, stream)| async move {
+                // (a node may have a million: skipped at once, they would hold up its thread)
+                tokio::task::consume_budget().await;
+                let silent = |p: &Arc<Peer>| pass.silent.lock().contains(&p.cfg.id);
+                // (a newer list may have made the stream this node's again)
+                let done = if self.holds(&stream) {
+                    Ok(true)
+                } else if self.holders(&stream).iter().any(silent) {
+                    return None; // (it waits for that peer, as the one before it says)
+                } else if i >= HAND_OFFS && crate::clock::tokio_now() >= pass.end {
+                    Ok(false)
+                } else {
+                    self.begun.lock().clone_from(&stream);
+                    self.hand_off_stream(&stream, pass).await
+                };
+                Some((stream, done))
+            });
+        // (Rebalance rules `budgeted`, `returns`: one done, or failed, makes room for the next)
+        let mut moves = futures::stream::iter(moves).buffer_unordered(HAND_OFFS);
         let (mut gave, mut errors, mut waits) = (0, vec![], Ids::new());
-        for stream in leaving {
-            // (a newer list may have made the stream this node's again)
-            let done = match self.holds(&stream) {
-                true => Ok(true),
-                false => self.hand_off_stream(&stream, &under).await,
+        while let Some(moved) = moves.next().await {
+            let Some((stream, done)) = moved else {
+                continue;
             };
             // (not done: a write of it is in flight, or it changed meanwhile; the next pass)
             waits.extend(hand_off_waits(&done, self.local.cfg.id));
             match done {
                 Ok(done) => {
                     if done {
-                        gave += !self.holds(&stream) as u64;
+                        let given = !self.holds(&stream) as u64;
+                        gave += given;
+                        self.released.fetch_add(given, Ordering::Relaxed);
                         self.leaving.lock().remove(&stream);
                     }
                 }
@@ -3287,7 +3364,6 @@ impl<T: Tenancy> NodeOf<T> {
             }
         }
         self.waited(&under, &self.hand_off_waits, waits);
-        self.released.fetch_add(gave, Ordering::Relaxed);
         // all handed off and every peer followed under this list: a restart need not look or
         // follow again. Written once, after a checkpoint: what the store gave up and where
         // it stands in its peers' logs is on disk before the file says so
@@ -3486,16 +3562,32 @@ impl<T: Tenancy> NodeOf<T> {
         let _ = self.adopt_list(version, nodes, m.rules.clone()).await; // (one it cannot go by: logged there)
     }
 
+    /// A hand-off's request to a peer: one that does not answer is `silent` for the pass, and
+    /// either way what fails names it (`hand_off_waits`).
+    async fn handing(&self, p: &Peer, kind: Kind, body: Bytes, pass: &HandOffs) -> Result<Frame> {
+        let answer = self.peer_raw(p, kind, body).await.inspect_err(|_| {
+            pass.silent.lock().insert(p.cfg.id);
+        });
+        (answer.and_then(RpcClient::answer)).context(PeerFailed(p.cfg.id))
+    }
+
+    async fn hand_to(&self, p: &Peer, c: &Control, pass: &HandOffs) -> Result<ControlResp> {
+        let body = Bytes::from(serde_json::to_vec(c)?);
+        let answer = self.handing(p, Kind::Control, body, pass).await?;
+        Ok(serde_json::from_slice(&answer.body)?)
+    }
+
     /// Hands one stream off to its nodes: each is asked which of the batches this node holds
     /// it lacks, and is handed those; then the stream is given up, if it is still what was
-    /// handed off (`Store::release`). False: not yet (a write of it is in flight, or it
-    /// changed meanwhile).
-    async fn hand_off_stream(&self, stream: &str, under: &Arc<Members>) -> Result<bool> {
+    /// handed off (`Store::release`). False: not yet (a write of it is in flight, it changed
+    /// meanwhile, or the pass is over: its nodes keep what they took).
+    async fn hand_off_stream(&self, stream: &str, pass: &HandOffs) -> Result<bool> {
         let Some(found) = self.local.store.held(stream) else {
             return Ok(false);
         };
         let peers = self.holders(stream);
         anyhow::ensure!(!peers.is_empty() || found.0 == 0, "it has no node");
+        let begun = std::sync::atomic::AtomicBool::new(false);
         for f in self.local.store.frontiers(Some(stream)) {
             let mut from = 0;
             loop {
@@ -3508,9 +3600,7 @@ impl<T: Tenancy> NodeOf<T> {
                     batches: page.iter().map(|b| (b.0, b.2)).collect(),
                 };
                 for p in &peers {
-                    let answer = self.peer_control(p, &ask).await;
-                    let answer = answer.context(PeerFailed(p.cfg.id))?;
-                    let answer: ControlResp = serde_json::from_slice(&answer.body)?;
+                    let answer = self.hand_to(p, &ask, pass).await?;
                     let seqs = answer.lacks().context("not an answer to what it lacks")?;
                     // several at a time: the node's log commits them together, where one
                     // after another each waited for an fsync of its own
@@ -3519,27 +3609,38 @@ impl<T: Tenancy> NodeOf<T> {
                             log: f.log.clone(),
                             first_seq,
                         };
+                        let begun = &begun;
                         async move {
+                            let by = begun.swap(true, Ordering::AcqRel).then_some(pass.end);
+                            let _room = pass.room.acquire().await?;
                             let b = self
                                 .local
                                 .store
                                 .get(&id)
                                 .context("a batch it held is gone")?;
+                            if !self.pace.take(b.bytes.len(), by).await {
+                                return Ok(false);
+                            }
                             // (unfenced, as repair: the node may hold a newer epoch of its
                             // writer, and this one may be acknowledged)
                             let (kind, body) =
                                 replicate::replicate_one(self.local.cfg.id | HANDOFF, &b);
-                            let ack = self.peer_call(p, kind, body).await;
-                            let ack = Ack::decode(ack.context(PeerFailed(p.cfg.id))?.body)?;
+                            let ack = self.handing(p, kind, body, pass).await?;
+                            let ack = Ack::decode(ack.body)?;
                             let took = ack.confirms(b.ident(), p.cfg.id);
                             anyhow::ensure!(took, "node {} did not take {id:?}: {ack:?}", p.cfg.id);
-                            Ok(())
+                            (self.handed).fetch_add(b.bytes.len() as u64, Ordering::Relaxed);
+                            Ok(true)
                         }
                     };
                     let mut handed = futures::stream::iter(seqs.into_iter().map(hand))
                         .buffer_unordered(HAND_OFF_AT_ONCE);
+                    let mut all = true;
                     while let Some(took) = handed.next().await {
-                        took?;
+                        all &= took?;
+                    }
+                    if !all {
+                        return Ok(false);
                     }
                 }
             }
@@ -3548,9 +3649,7 @@ impl<T: Tenancy> NodeOf<T> {
         // (`LocalNode::handed_copy`). One fenced at a newer owner keeps its own.
         if let Some(own) = self.local.handed_copy(stream)? {
             for p in &peers {
-                let answer = self.peer_control(p, &own).await;
-                let answer = answer.context(PeerFailed(p.cfg.id))?;
-                let answer: ControlResp = serde_json::from_slice(&answer.body)?;
+                let answer = self.hand_to(p, &own, pass).await?;
                 let keeps = |r: &Refused| matches!(r, Refused::Fenced(_) | Refused::Deleted(_));
                 let took = matches!(&answer, ControlResp::Copy { refused, .. } if refused.as_ref().is_none_or(keeps));
                 let id = p.cfg.id;
@@ -3566,7 +3665,7 @@ impl<T: Tenancy> NodeOf<T> {
         let gave = {
             let _g = self.adopting.lock().await;
             // (nor fenced while it waited on its peers: nothing more changes on its disk)
-            let gives = Arc::ptr_eq(&self.members(), under)
+            let gives = Arc::ptr_eq(&self.members(), &pass.under)
                 && !self.holds(stream)
                 && !self.local.is_fatal();
             // (and an owned stream's copy, before a list can give it back: OwnedLists. First:
@@ -3994,12 +4093,15 @@ impl<T: Tenancy> NodeOf<T> {
             if self.local.store.frontier(&t.log).contiguous >= t.high {
                 continue; // (nothing to fetch, so none to wait for)
             }
+            // (before the log is held: another follow would wait for this one's budget)
+            self.pace.take(0, None).await;
             match self.fetching_of(&t.log).try_lock() {
                 Ok(held) => done(self.fetch_log(p, t, Some(held)).await)?,
                 Err(_) => later.push(t),
             }
         }
         while !later.is_empty() {
+            self.pace.take(0, None).await;
             let any = later.iter().map(|t| self.fetching_of(&t.log).lock());
             let any = futures::future::select_all(any.map(Box::pin));
             let (i, held) = match tokio::time::timeout(self.patience(), any).await {
@@ -4025,6 +4127,7 @@ impl<T: Tenancy> NodeOf<T> {
         let next = |from| self.local.store.frontier(&t.log).contiguous.max(from);
         loop {
             if !std::mem::take(&mut first) && next(from) < t.high {
+                self.pace.take(0, None).await;
                 let lock = self.fetching_of(&t.log).lock();
                 held = tokio::time::timeout(self.patience(), lock).await.ok();
             }
@@ -4066,6 +4169,7 @@ impl<T: Tenancy> NodeOf<T> {
                     page.push(b);
                 }
             }
+            self.pace.charge(all.len());
             // (the write gate's floor, crates/models/src/gate.rs `repair_floor`: the page,
             // counted whole as it is written, must leave what retention needs to free any)
             let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
@@ -4465,10 +4569,12 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         // the list of nodes the node goes by, and the streams it is handing off under it
         let (version, leaving) = (self.members().version, self.leaving.lock().len());
         let released = self.released.load(Ordering::Relaxed);
+        let handed = self.handed.load(Ordering::Relaxed);
         out.push_str(&format!(
             "# TYPE leader0_placement_version gauge\nleader0_placement_version {version}\n\
              # TYPE leader0_streams_leaving gauge\nleader0_streams_leaving {leaving}\n\
-             # TYPE leader0_streams_released_total counter\nleader0_streams_released_total {released}\n"
+             # TYPE leader0_streams_released_total counter\nleader0_streams_released_total {released}\n\
+             # TYPE leader0_handed_off_bytes_total counter\nleader0_handed_off_bytes_total {handed}\n"
         ));
         let replaced = self.replaced.load(Ordering::Relaxed);
         out.push_str(&format!(

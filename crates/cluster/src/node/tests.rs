@@ -8858,9 +8858,10 @@ mod model_acked {
             let [_, last] = rules.clone();
             assert!(of.adopt_list(1, list.clone(), last).await.unwrap());
         }
-        assert!(!n.hand_off_stream("s", &first).await.unwrap());
+        let pass = |under| HandOffs::new(under, HAND_OFF_FOR);
+        assert!(!n.hand_off_stream("s", &pass(&first)).await.unwrap());
         assert!(n.local.store.held("s").is_some());
-        assert!(n.hand_off_stream("s", &n.members()).await.unwrap());
+        assert!(n.hand_off_stream("s", &pass(&n.members())).await.unwrap());
     }
 
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node

@@ -1,7 +1,6 @@
 //! Streams that move several at once, within a budget (`Rebalance`), and a node replaced empty
 //! that fetches disjoint parts of its streams from its peers at once (`Rebuild`). Modelled before
-//! the code: as built, `Node::hand_off` moves one stream at a time and `Node::follow_peers`
-//! follows one peer after another, a log a request.
+//! the code: `Node::hand_off` moves streams as `Rebalance` does, and `Rebuild` is not built.
 
 use crate::checker::{Case, FairModel, Model, check_liveness, check_safety};
 
@@ -28,7 +27,7 @@ const FAILS: u8 = 2;
 ///
 /// `Start(s)` is `hand_off_stream`'s look at what the giver holds; `Hand(s)` its `Lacks`, the
 /// batches and the taker's vouch; `Release(s)` its end under the lock no list is adopted under;
-/// `Fail(s)` a peer that did not answer; `Checkpoint` and `Settle` are `Node::hand_off`'s
+/// `Fail(s)` a peer that did not answer, or the end of its pass (`HandOffs::end`); `Checkpoint` and `Settle` are `Node::hand_off`'s
 /// checkpoint and `Node::record_handed_off` after it; `Crash` drops what is in flight, and what
 /// was given up since the checkpoint is back.
 ///
@@ -45,7 +44,8 @@ const FAILS: u8 = 2;
 ///   (`StreamKept`: a list gave the stream back meanwhile, and the giver and the taker each give
 ///   it up for the other's copy).
 /// - `as_found`: and only if the giver holds what it held as the hand-off began (`StreamKept`).
-/// - `budgeted`: a hand-off starts only while fewer than the budget run (`WithinBudget`).
+/// - `budgeted`: a hand-off starts only while fewer than the budget run, `HAND_OFFS`
+///   (`WithinBudget`).
 /// - `returns`: one that fails, or whose stream the list gave back, returns its room. Off: the room leaks and the move
 ///   stops (`Moves`).
 /// - `all_gone`: the giver settles once it holds nothing that is not its own. Off: whatever it

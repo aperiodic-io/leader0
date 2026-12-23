@@ -106,6 +106,7 @@ How to read the last column:
 | A forwarded append (`forward`) | appends for streams held elsewhere | the connection's requests in flight; it does not pass `inflight` | by admission (`inflight_bytes` covers it: the body is admitted before it is forwarded) |
 | The streams being handed off (`Node::leaving`) | streams the new list places elsewhere | nothing | **unbounded** in streams (names only) |
 | The scan after a list changes (`hand_off`): `frontiers(None)` | every writer log on the node | nothing | **unbounded**, as `Status` is |
+| The batches being handed off (`HAND_OFF_AT_ONCE`), those that wait for the budget included | 64 batches | the constant, of up to a megabyte each | the next ones |
 | The hand-off's pages (`HAND_OFF_PAGE`) | 4,096 batch ids a page | the constant | a next page |
 | `Control::Lacks { batches }` | the ids in one request | the frame (about a million) | by the frame |
 | The peers' fences a node that started empty takes (`take_fences`) | the owned streams of each peer, once a start until each answered | nothing (a page is 4,096) | **unbounded** in owned streams (a name and two numbers each) |
