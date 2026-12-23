@@ -204,6 +204,7 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_ckpt_replace_all` | A → BC, X a checkpoint | none | holds, 7,500 |
 | `MC_owned_settle_gained_only` | ABCDE → ABC | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_gained_only_single` | ABC → A | `pull_every` (the code as it was) | `NoLostAck` |
+| `MC_owned_settle_unheld` | ABC → A | `asks_unheld` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull` | ABC → A | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_raise` | ABC → ABCDE | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_one_new` | ABC → D | `fresh_pull` (the code as it was) | `NoLostAck` |

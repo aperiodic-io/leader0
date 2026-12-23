@@ -63,6 +63,9 @@
 //! - `keeps_ckpt`: a copy handed off or pulled brings its checkpoint, and takes none from a node
 //!   that holds it (`owned::decide::gone_of`). Off, how far the copy is held drops the
 //!   checkpoint below it, as an owner's word of what retention took does.
+//! - `asks_unheld`: a node that holds none of the stream's batches asks for its copies as one that
+//!   does (`Node::pull_copies` walks its promises too, not its logs alone). Off, it settles
+//!   without a word of the stream's earlier nodes.
 //! - `sources_go_by`: a copy is taken only of a node heard to go by the list: one still on the
 //!   old list may take the owner's next write after.
 
@@ -100,6 +103,7 @@ struct Rules {
     same_list: bool,
     old_counts: bool,
     keeps_ckpt: bool,
+    asks_unheld: bool,
 }
 
 const ALL: Rules = Rules {
@@ -113,6 +117,7 @@ const ALL: Rules = Rules {
     same_list: true,
     old_counts: true,
     keeps_ckpt: true,
+    asks_unheld: true,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -242,6 +247,9 @@ impl OwnedSettle {
     /// `Node::forgot_none_of` keeps claims off, which is not here (OwnedConfig `forget_refuses`).
     fn heard_enough(&self, s: &State, n: usize, from: u8, of: u8) -> bool {
         let bit = 1u8 << n;
+        if !self.r.asks_unheld && !self.gained(n) && !s.nodes[n].batch {
+            return true;
+        }
         if self.r.old_counts && self.gained(n) {
             let has_log = |m: &usize| {
                 let c = &s.nodes[*m];
@@ -601,6 +609,9 @@ pub fn cases() -> Vec<Case> {
             Some("CkptKept"),
             || ckpts(off(|r| r.keeps_ckpt = false), ABC, A),
         ),
+        lost("owned_settle/MC_owned_settle_unheld", || {
+            run(off(|r| r.asks_unheld = false), ABC, A)
+        }),
     ]
 }
 
@@ -722,7 +733,8 @@ mod tests {
 
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 17] = [
+    const FAST: [(&str, usize); 18] = [
+        ("owned_settle/MC_owned_settle_unheld", 16390),
         ("owned_settle/MC_owned_settle_raise_single", 1676),
         ("owned_settle/MC_owned_settle_replace_pair", 33664),
         ("owned_settle/MC_owned_settle_replace_all", 3444),

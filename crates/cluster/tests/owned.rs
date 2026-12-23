@@ -2620,6 +2620,62 @@ mod model_owner_shrunk {
         assert_eq!(o.unwrap().len(), 3, "the new owner numbers over an event");
     }
 
+    /// Why (OwnedSettle rule `asks_unheld`): the two nodes that stay promised the stream's owner
+    /// and hold none of its events. They ask for its copies as they settle, as for a stream they
+    /// hold some of: with too few of its earlier nodes up they wait, and with enough they have
+    /// its event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_holds_no_event_of_a_stream_asks_for_its_copies_as_it_settles() {
+        for (up, settled) in [(2, false), (3, true)] {
+            let c = cluster_of(5, 5).await;
+            let stream = "shrunk/unheld";
+            let on = c.mc.nodes_of(stream, 0).await.unwrap();
+            let on: Vec<usize> = on.iter().map(|n| n.1 as usize).collect();
+            place(&c, 1, 5).await;
+            settle(&c, &on).await;
+            for &i in &on {
+                promise(&c, i, stream, 1).await;
+            }
+            write(&c, &on[2..], stream, 1, &[(1, 0)], 0).await;
+            for &i in &on[up..] {
+                c.nodes[i].shutdown().await;
+            }
+            let stay = on[..2].iter().map(|&i| Member {
+                id: i as u32,
+                domain: c.cfgs[i].domain.clone(),
+                addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+            });
+            let stay: Vec<Member> = stay.collect();
+            let rules = Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 2,
+                copies: Default::default(),
+                owned: Default::default(),
+            };
+            for &i in &on[..up] {
+                let took = c.nodes[i].adopt_list(2, stay.clone(), rules.clone()).await;
+                assert!(took.unwrap());
+            }
+            for &i in on[..2].iter().chain(&on[..2]) {
+                c.nodes[i].repair_pass().await;
+                c.nodes[i].hand_off().await;
+            }
+            for &i in &on[..2] {
+                let ask = Control::Placement { have: None };
+                match c.mc.control(i, &ask).await.unwrap() {
+                    ControlResp::Placement { settled: is, .. } => {
+                        assert_eq!(is, settled, "node {i}, {up} of 5 nodes up")
+                    }
+                    r => panic!("{r:?}"),
+                }
+            }
+            if settled {
+                let o = Owner::takeover_on(c.mc.clone(), on[0], stream, 9).await;
+                assert_eq!(o.unwrap().len(), 1);
+            }
+        }
+    }
+
     /// Why (OwnedSettle rule `under_fence`): the newest owner's log on the nodes that leave
     /// alone, which hand it off and give the stream up before the two that stay settle. Those
     /// are fenced by a claim that failed. If they refused the copy handed to them, the giver

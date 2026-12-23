@@ -2110,8 +2110,8 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// As the node settles under its list (`hand_off`: every peer goes by it and was followed):
-    /// of each owned stream it holds some of and whose nodes changed (`moved`), the best copy of
-    /// enough of the stream's nodes by each list it went by since it last settled to meet every
+    /// of each owned stream it promised or holds some of and whose nodes changed (`moved`), the best
+    /// copy of enough of the stream's nodes by each list it went by since it last settled to meet every
     /// majority of them, to be taken (`take_copies`) as a hand-off's (`LocalNode::handed_copy`'s
     /// word: the log, how far it is held as gone, the mark, the checkpoint). Else it says 0 of the
     /// batches repair brought it, or counts them by an older owner's log, and a takeover from it numbers over what they acknowledged
@@ -2136,6 +2136,8 @@ impl<T: Tenancy> NodeOf<T> {
             .filter(|f| f.log.writer == OWNER)
             .map(|f| f.log.stream)
             .collect();
+        // (and those it promised an owner and holds no event of: OwnedSettle rule `asks_unheld`)
+        streams.extend(self.local.owned.fences()?.into_iter().map(|f| f.0));
         streams.sort();
         streams.dedup();
         // Limitation: one stream at a time; several at once if a list that moves many owned
