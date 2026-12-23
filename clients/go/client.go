@@ -2371,7 +2371,6 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 		}
 		return cursorFromWire(*r.Cursor), true
 	}
-	node := -1
 	for _, n := range nodes {
 		e, ok := at(n, ^uint64(0))
 		if !ok {
@@ -2384,14 +2383,17 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 				whole = false
 			}
 		}
-		if whole {
-			node = n
-			break
+		// (one whose end is that far may miss a batch before it, till repair: the next)
+		if whole && c.readBackFrom(ctx, n, at, maxBytes) {
+			return true
 		}
 	}
-	if node < 0 {
-		return false
-	}
+	return false
+}
+
+// readBackFrom is readBack from node, whose cursor at a time at gives: false if it does not hold
+// every batch of the window.
+func (c *Consumer) readBackFrom(ctx context.Context, node int, at func(int, uint64) (Cursor, bool), maxBytes uint32) bool {
 	// (from the window before where it stands, in the node's time: when the node took the first
 	// batch past its cursor; none past it, or a node that says no time, now by the consumer's
 	// clock, an earlier change's review)
