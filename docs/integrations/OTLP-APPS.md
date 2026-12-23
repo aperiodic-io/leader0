@@ -13,10 +13,9 @@ The `[otel]` section of `~/.codex/config.toml`: log events to `/v1/logs`, spans 
 into the file. If your `config.toml` already has an `[otel]` table (as after running these
 lines once), edit it instead: TOML refuses a second one, and Codex then reads none of the file.
 
-Records are filed by trace: Codex names its conversation `conversation.id`, which the gateway
-does not file by. The log events Codex sends outside a span carry no trace id, so they are in
-its service's stream, `<prefix>/services/codex_exec` for `codex exec`: `codex.sse_event` (with
-the token counts) and `codex.turn_ttft`. The model's reply is not in what arrives.
+Records that carry Codex's `conversation.id` are filed in its conversation's stream,
+`<prefix>/<conversation.id>`: the log events, `codex.sse_event` (with the token counts) among
+them. A span without it is filed by its trace. The model's reply is not in what arrives.
 
 ```console
 npm install -g @openai/codex@0.179.0
