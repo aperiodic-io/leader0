@@ -821,6 +821,10 @@ impl MeshClient {
                     busy.push(i);
                     break;
                 }
+                // (a round asks the nodes it passed over too, once they are up)
+                if once_each && hedge.is_none() && busy.len() < order.len() {
+                    hedge = Some(now + Duration::from_millis(50));
+                }
             }
             if flying.is_empty() {
                 if crate::clock::now() - start > deadline {
@@ -2076,6 +2080,26 @@ mod props {
                 Err(said) => assert!(r.expect_err(&case).to_string().contains(said), "{case}"),
             }
         }
+    }
+
+    /// Why: a node that failed a moment ago (restarted, one dial refused) is passed over for
+    /// `DOWN` only. While the node sent the batch is silent, a round goes back to the one it
+    /// passed over once that is up, or a healthy node is never asked and the wait is lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_goes_back_to_a_node_it_passed_over() {
+        let mut nodes = vec![];
+        for h in [Answer::Silent, Answer::Acks] {
+            nodes.push(answering(h, Duration::ZERO).await);
+        }
+        let client = MeshClient::new(nodes, String::new()).unwrap();
+        for i in 0..2 {
+            client.link(i).await.unwrap();
+        }
+        let up = crate::clock::now() + DOWN;
+        *client.links.read()[1].down_until.lock() = Some(up);
+        let r = client.append_round(0, &batch(0, 0, 1).bytes, 1).await;
+        assert_eq!(r.unwrap().node, 1);
+        assert!(crate::clock::now() >= up, "asked while it was down");
     }
 
     /// Why: an append that was refused while a hedged attempt is still in flight waits for

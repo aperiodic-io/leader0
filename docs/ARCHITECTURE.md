@@ -1264,8 +1264,8 @@ Limits.
   feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
   commit of a reader's position and a delete are on one node at a time: the first one after a
   node freezes with its connection open can time out at the tenant. A node asked for the list of
-  streams asks its peers one after another, so the list can time out while one of them does not
-  answer.
+  streams, or given a delete, asks its peers one after another, so either can time out while one
+  of them does not answer (a delete's outcome is then unknown).
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,
