@@ -3601,7 +3601,7 @@ mod props {
                     // a kind that took its number would be misread there)
                     (16, k) => prop_assert!(k.unwrap_err().to_string().contains("frame kind 16 is reserved")),
                     (_, Ok(k)) => prop_assert_eq!(k as u8, v),
-                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17 | 18), "{}", e),
+                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17..=20), "{}", e),
                 }
             }
             prop_assert!(OLDEST_PEER_PROTOCOL < PEER_PROTOCOL);
