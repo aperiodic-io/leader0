@@ -1808,7 +1808,7 @@ impl<T: Tenancy> NodeOf<T> {
                 let (nodes, earlier) = self.named(&stream, asks).await?;
                 ControlResp::Nodes {
                     nodes,
-                    dedup: self.local.dedup_window(),
+                    dedup: self.local.dedup_window(&stream),
                     earlier,
                 }
             }

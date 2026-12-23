@@ -4,9 +4,13 @@ use super::*;
 use crate::addon::Addon;
 
 impl<A: Addon> LocalNode<A> {
-    /// What `ControlResp::Nodes` says of the node's dedup window: its length and its cap.
-    pub fn dedup_window(&self) -> Option<(u64, u64)> {
-        (self.cfg.dedup_window_ms).map(|w| (w, self.cfg.dedup_max_entries as u64))
+    /// What `ControlResp::Nodes` says of `stream`'s dedup window: its length and its cap. A
+    /// compacted stream has none (`begin_local`): each put of a key is an event of its own, and
+    /// a consumer with a window would skip a key's newer value as a copy.
+    pub fn dedup_window(&self, stream: &str) -> Option<(u64, u64)> {
+        (self.cfg.dedup_window_ms)
+            .filter(|_| !self.compact.lock().contains_key(stream))
+            .map(|w| (w, self.cfg.dedup_max_entries as u64))
     }
 
     pub async fn spawn_listeners(self: &Arc<Self>) -> Result<()> {

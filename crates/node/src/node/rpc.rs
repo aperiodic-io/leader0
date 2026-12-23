@@ -859,13 +859,13 @@ impl<A: Addon> LocalNode<A> {
             }
             // (one node: it keeps no control plane, so it takes no key, and holds every stream)
             Control::Scope { .. } | Control::ScopeOf { .. } => ControlResp::Scope { scope: None },
-            Control::Nodes { .. } => ControlResp::Nodes {
+            Control::Nodes { stream } => ControlResp::Nodes {
                 nodes: vec![Member {
                     id: self.cfg.id,
                     domain: self.cfg.domain.clone(),
                     addr: String::new(),
                 }],
-                dedup: self.dedup_window(),
+                dedup: self.dedup_window(&stream),
                 earlier: 0,
             },
             Control::Stored { prefix } => {
