@@ -10072,6 +10072,39 @@ mod props_counted {
         assert_eq!(acked.load(Ordering::SeqCst), 1);
     }
 
+    /// Why: a node the stream is leaving, one the cluster's list names no more, serves its
+    /// readers until it settles. It is asked, so that a delete goes on with one of its list down,
+    /// and has applied the delete when it returns. One of the nodes now that does not store it
+    /// is not made up for by one that leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_reaches_a_node_its_stream_is_leaving() {
+        for stores in [true, false] {
+            let ack = Duration::from_secs(if stores { 0 } else { 30 });
+            let (now, _) = peer(1, Says { ack, ..both() }).await;
+            let (leaves, applied) = peer(6, both()).await;
+            let (_d, n) = node_of([&now, DOWN]).await;
+            let m = n.members();
+            let mut before: Vec<Member> = m.nodes.iter().filter(|x| x.id != 1).cloned().collect();
+            before.push(Member {
+                id: 6,
+                domain: "d6".into(),
+                addr: leaves,
+            });
+            *n.since.lock() = vec![Listed {
+                version: 1,
+                nodes: before,
+                rules: m.rules.clone(),
+            }];
+            let r = n.delete_stream("s").await;
+            assert_eq!(r.is_ok(), stores, "{r:?}");
+            assert_eq!(
+                applied.load(Ordering::SeqCst),
+                1,
+                "node 6 has not applied it"
+            );
+        }
+    }
+
     /// Why (rule BothAnswers): an owner is promised by a majority. A node that told a delete
     /// its writers and not the owner it promised is not one that said there is none: with the
     /// other down, an owner no node named could be there, and an older one's delete would go
@@ -10086,11 +10119,12 @@ mod props_counted {
             let (at, acked) = peer(1, says).await;
             let (_d, n) = node_of([&at, DOWN]).await;
             n.since.lock().clear();
-            let e = n.delete_as("s", Some(3)).await.unwrap_err().to_string();
-            assert!(
-                e.contains("2 nodes for its writers: 1 answered") || e.contains("7"),
-                "{answers:?}: {e}"
-            );
+            // (with an owner named, the promise it told refuses the delete already)
+            let owned = n.delete_as("s", Some(3)).await.unwrap_err().to_string();
+            let e = n.delete_stream("s").await.unwrap_err().to_string();
+            let short = "2 nodes for its writers: 1 answered";
+            assert!(e.contains(short), "{answers:?}: {e}");
+            assert!(answers[1] || owned.contains(short), "{owned}");
             assert_eq!(acked.load(Ordering::SeqCst), 0, "{answers:?}");
         }
     }

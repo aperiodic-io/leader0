@@ -1305,8 +1305,8 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   before); a delete's record reaches every node, so a node that takes a stream later (a
   changed list) already knows what was deleted.
 - **A delete asks the stream's nodes** for its writers and its owner, and returns once each of
-  them that answered, and is still up, has applied it; one that did not answer has it a moment
-  later, or from repair. A conflict under one identity is settled by a majority of the stream's
+  them that answered has applied it, those the stream is leaving too. One that did not answer, or
+  takes longer than a timeout to store it, has it a moment later, or from repair. A conflict under one identity is settled by a majority of the stream's
   nodes.
 
 Limits.
@@ -1334,6 +1334,9 @@ Limits.
   node freezes with its connection open can time out at the tenant. A node asked for the list of
   streams, or given a delete, asks all its peers at once (`Node::ask_peers`): about one timeout
   for those that do not answer, and once their links are let go, the third of one a dial is given.
+  Where the frozen node is the first the gateway asks, that comes on top of the gateway's own wait
+  for it, and the first list or delete can time out at the tenant (the delete's outcome is then
+  unknown); the ones after it do not.
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,

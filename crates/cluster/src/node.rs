@@ -1224,7 +1224,8 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// `LocalNode::delete_stream` on the cluster: every node is asked for the stream's
     /// writers, and the delete is durable on two of its nodes (one, if it has one) and on
-    /// every one of them that answered, and is still up, before this returns.
+    /// every one that answered, of those it is leaving too, before this returns: but for one
+    /// that takes longer than a timeout to store it.
     pub async fn delete_stream(self: &Arc<Self>, stream: &str) -> Result<u64> {
         Self::delete_as(self, stream, None).await
     }
@@ -1292,20 +1293,26 @@ impl<T: Tenancy> NodeOf<T> {
         let Some((epoch, at, b)) = self.local.delete_record(stream, &epochs)? else {
             return Ok(0);
         };
-        // each of the stream's nodes that answered has applied the delete when this returns (a
-        // reader is served by any of them, and one a moment behind would still serve the
-        // stream), and one that did not is sent it and not waited for: a tenant waits about
-        // one timeout for all of this. Repair brings it to every other (the record is the
-        // nodes' own: on every node)
-        let ids = std::iter::once(self.local.cfg.id).chain(peers.iter().map(|p| p.cfg.id));
-        let all: Vec<u32> = ids.filter(|id| heard.contains(id)).collect();
+        // each node that answered, of those the stream is on or is leaving (it serves readers till
+        // it settles), has applied the delete when this returns, unless it takes longer than a
+        // timeout to store it. One that did not answer is sent it and not waited for: a tenant
+        // waits about one timeout for all of this. Repair brings it to every other (the record
+        // is the nodes' own: on every node)
+        let me = self.local.cfg.id;
+        let now: Vec<u32> = (peers.iter().map(|p| p.cfg.id)).chain([me]).collect();
+        let leaving = all.into_iter().filter(|p| {
+            let on = |ids: &Vec<u32>| ids.contains(&p.cfg.id);
+            !on(&now) && on(&heard) && lists.iter().any(on)
+        });
+        let to: Vec<Arc<Peer>> = peers.into_iter().chain(leaving).collect();
+        let ids = (to.iter().map(|p| p.cfg.id)).chain([me]);
+        let waits = ids.filter(|id| heard.contains(id)).collect();
         let t = crate::clock::now();
-        let ack = self.append_waiting(n.min(2) as u8, all, b, peers).await;
+        let ack = self.append_waiting(n.min(2) as u8, waits, b, to).await;
         self.local.appended(&ack, t);
-        anyhow::ensure!(
-            ack.copies as usize >= n.min(2),
-            "delete not acknowledged: {ack:?}"
-        );
+        // (durable on two of its nodes now: one that leaves is no copy for long)
+        let on = ack.nodes.iter().filter(|id| now.contains(id)).count();
+        anyhow::ensure!(on >= n.min(2), "delete not acknowledged: {ack:?}");
         self.local.deleted(stream, epoch, at);
         Ok(epoch)
     }
