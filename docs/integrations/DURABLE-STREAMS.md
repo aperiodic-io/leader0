@@ -233,7 +233,7 @@ npm install --legacy-peer-deps @durable-streams/server-conformance-tests@0.3.7 v
 ```sh
 node proxy.mjs > port &
 while [ ! -s port ]; do sleep 0.1; done
-PROXY="http://127.0.0.1:$(cat port)" npx vitest run --reporter=json --outputFile=report.json || true
+PROXY="http://127.0.0.1:$(cat port)" npx vitest run --testTimeout=30000 --reporter=json --outputFile=report.json || true
 kill $!
 ```
 

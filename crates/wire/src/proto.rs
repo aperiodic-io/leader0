@@ -1347,7 +1347,8 @@ pub fn decode_replicate(mut body: Bytes) -> Result<(u32, Bytes)> {
 pub enum AckStatus {
     /// Stored durably by `copies` distinct failure domains.
     Ok = 0,
-    /// Identical batch already present (idempotent retry). Same guarantees as Ok.
+    /// Identical batch already present (idempotent retry). Same guarantees as Ok. A client's
+    /// append is answered so if a node that confirmed it held it before.
     Duplicate = 1,
     /// The batch identity is already used with different content.
     Conflict = 2,
@@ -1763,6 +1764,11 @@ pub enum Control {
         /// before it ignores the field and answers its list, so it needs no `PEER_PROTOCOL`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         have: Option<(u64, u64)>,
+        /// The last list the asker went by, or skipped, before that one, as `Node::list_key` keys
+        /// it, while it has not settled: "the same" then brings the list before, if that is
+        /// another. None: it asks for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last: Option<(u64, u64)>,
     },
     /// The control plane's voters and learners, as this node's copy of its log has them, after
     /// `change` if one is given (made by the leader, one voter at a time: `leader0-node
@@ -1779,6 +1785,9 @@ pub enum Control {
         nodes: Vec<Member>,
         #[serde(flatten)]
         rules: Rules,
+        /// The list before it (`ListBefore`), if whoever gives it knows one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<ListBefore>>,
     },
     /// A node that hands a stream off asks one of the stream's nodes which of these batches
     /// of a writer log, (first sequence, identity) each, it lacks. A node that does not hold
@@ -2187,6 +2196,12 @@ pub enum ControlResp {
         /// nothing, and its consumers keep none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dedup: Option<(u64, u64)>,
+        /// How many of `nodes`, the last ones, the stream is on only by lists before the
+        /// node's, by which it was on more (ListChange rule `fewer_names`): a reader waits for
+        /// them all, an owner's majority is of the others (`ControlResp::nodes_now`). A node of
+        /// a version without it names none.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        earlier: u64,
     },
     Placement {
         version: u64,
@@ -2205,6 +2220,9 @@ pub enum ControlResp {
         /// version without it, which counts as waiting for itself.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
+        /// The list before it (`ListBefore`), if the node knows one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<ListBefore>>,
     },
     /// To a `Control::Placement` that named the asker's list: this node goes by that very list.
     /// `settled` and `waits` are `Placement`'s.
@@ -2212,6 +2230,9 @@ pub enum ControlResp {
         settled: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
+        /// `Placement`'s, for an asker whose `last` is another (ListPull rule `before`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<ListBefore>>,
     },
     /// Whether the node took the list it was sent (it did not if its own is as new).
     Placed {
@@ -2333,6 +2354,20 @@ pub struct Rules {
     pub owned: std::collections::BTreeMap<String, bool>,
 }
 
+/// The list of nodes before the one it is sent with (`Control::Place`, `ControlResp::Placement`):
+/// a node that was down for it goes from an older list straight to the newer, and does not settle
+/// without this one's nodes, which may hold what it was given since (OwnedConfig rule
+/// `skip_learns`: crates/models/src/owned_config.rs). A node of a version without it ignores it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListBefore {
+    /// 0: a node's config's, which an operator's list never was (no list is sent with one).
+    #[serde(default)]
+    pub version: u64,
+    pub nodes: Vec<Member>,
+    #[serde(flatten)]
+    pub rules: Rules,
+}
+
 /// An operator's change of the control plane's voters, one voter at a time (`Control::Voters`;
 /// the Voters model's `one_at_a_time`, crates/models/src/voters.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2377,6 +2412,17 @@ impl ControlResp {
     pub fn deleted(&self) -> Option<u64> {
         match self {
             ControlResp::Deleted { epoch } => Some(*epoch),
+            _ => None,
+        }
+    }
+
+    /// How many nodes the stream is on by the list of the node that answered `Control::Nodes`:
+    /// an owner reads its count here, and the nodes' lists before from its copies' answers.
+    pub fn nodes_now(&self) -> Option<usize> {
+        match self {
+            ControlResp::Nodes { nodes, earlier, .. } => {
+                Some(nodes.len().saturating_sub(*earlier as usize))
+            }
             _ => None,
         }
     }
@@ -2835,6 +2881,33 @@ mod props {
     use super::*;
     use proptest::prelude::*;
 
+    /// Why: an owner's majority is of the nodes its stream is on now. Counting those only
+    /// earlier lists name asks too many (a claim refused, an append failed with one node down);
+    /// a node of a version before the field names none, and a damaged count is no panic.
+    #[test]
+    fn the_nodes_a_stream_is_on_now_leave_out_those_of_earlier_lists() {
+        let member = |id| Member {
+            id,
+            domain: String::new(),
+            addr: String::new(),
+        };
+        let said = |n, earlier| ControlResp::Nodes {
+            nodes: (0..n).map(member).collect(),
+            dedup: None,
+            earlier,
+        };
+        assert_eq!(said(5, 2).nodes_now(), Some(3));
+        assert_eq!(said(2, 3).nodes_now(), Some(0));
+        assert_eq!(ControlResp::Scope { scope: None }.nodes_now(), None);
+        let old = r#"{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}]}"#;
+        let old: ControlResp = serde_json::from_str(old).unwrap();
+        assert_eq!(old.nodes_now(), Some(1));
+        assert_eq!(serde_json::to_value(&old).unwrap().get("earlier"), None);
+        let new = serde_json::to_vec(&said(3, 1)).unwrap();
+        let new: ControlResp = serde_json::from_slice(&new).unwrap();
+        assert_eq!(new.nodes_now(), Some(2));
+    }
+
     /// Why: a reader takes a frame of at most `MAX_FRAME_BYTES` (`rpc::frame_len_ok`), and the
     /// length field is a u32: a frame past that encoded by `Frame::encode_into` (the gateway's
     /// writes and the tests' fakes, beside `rpc::encode_header`'s checked one) went out with a
@@ -2850,6 +2923,96 @@ mod props {
         assert_eq!(at(MAX_FRAME_BYTES - 9), 4 + MAX_FRAME_BYTES);
         let past = std::panic::catch_unwind(|| at(MAX_FRAME_BYTES - 8));
         assert!(past.is_err(), "a frame past MAX_FRAME_BYTES was written");
+    }
+
+    /// The list and its answer as a version before `before` reads and writes them.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum NoBefore {
+        Place {
+            version: u64,
+            nodes: Vec<Member>,
+            #[serde(flatten)]
+            rules: Rules,
+        },
+        Placement {
+            version: u64,
+            nodes: Vec<Member>,
+            #[serde(flatten)]
+            rules: Rules,
+            settled: bool,
+            #[serde(default)]
+            waits: Vec<u32>,
+        },
+    }
+
+    fn a_list() -> impl Strategy<Value = ListBefore> {
+        let ids = proptest::collection::vec(any::<u32>(), 0..5);
+        let copies = proptest::collection::btree_map("[a-z]{1,4}", any::<u8>(), 0..3);
+        (any::<u64>(), ids, any::<u8>(), copies).prop_map(
+            |(version, ids, target_copies, copies)| {
+                let member = |id: u32| Member {
+                    id,
+                    domain: format!("d{id}"),
+                    addr: format!("tcp://h{id}:1"),
+                };
+                ListBefore {
+                    version,
+                    nodes: ids.into_iter().map(member).collect(),
+                    rules: Rules {
+                        scheme: PLACEMENT_SCHEME,
+                        target_copies,
+                        copies,
+                        owned: Default::default(),
+                    },
+                }
+            },
+        )
+    }
+
+    proptest! {
+        /// Why: a list that lost the one before it on the way has a node that skipped that one
+        /// settle without its nodes (OwnedConfig rule `skip_learns`). The two lists' fields have
+        /// one set of names: neither may read as the other's. And while a cluster is upgraded, a
+        /// node of the version before must read this one's list and answer, and be read.
+        #[test]
+        fn a_list_carries_the_one_before_it_and_the_version_before_reads_it(
+            list in a_list(),
+            before in proptest::option::of(a_list().prop_map(Box::new)),
+            (settled, waits) in (any::<bool>(), proptest::collection::vec(any::<u32>(), 0..3)),
+        ) {
+            let ListBefore { version, nodes, rules } = list;
+            let place = Control::Place {
+                version, nodes: nodes.clone(), rules: rules.clone(), before: before.clone(),
+            };
+            let bytes = serde_json::to_vec(&place).unwrap();
+            let read = match serde_json::from_slice(&bytes).unwrap() {
+                Control::Place { version: v, nodes: n, rules: r, before: b } => (v, n, r, b),
+                r => panic!("{r:?}"),
+            };
+            prop_assert_eq!(read, (version, nodes.clone(), rules.clone(), before.clone()));
+            let old = NoBefore::Place { version, nodes: nodes.clone(), rules: rules.clone() };
+            prop_assert_eq!(&serde_json::from_slice::<NoBefore>(&bytes).unwrap(), &old);
+            let read = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+            let none = matches!(read, Control::Place { before: None, version: v, .. } if v == version);
+            prop_assert!(none, "a list with none before it read as another");
+
+            let said = ControlResp::Placement {
+                version, nodes: nodes.clone(), rules: rules.clone(), settled,
+                waits: waits.clone(), before: before.clone(),
+            };
+            let bytes = serde_json::to_vec(&said).unwrap();
+            let read = match serde_json::from_slice(&bytes).unwrap() {
+                ControlResp::Placement { version: v, nodes: n, rules: r, before: b, .. } => (v, n, r, b),
+                r => panic!("{r:?}"),
+            };
+            prop_assert_eq!(read, (version, nodes.clone(), rules.clone(), before));
+            let old = NoBefore::Placement { version, nodes, rules, settled, waits };
+            prop_assert_eq!(&serde_json::from_slice::<NoBefore>(&bytes).unwrap(), &old);
+            let read = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+            let none = matches!(read, ControlResp::Placement { before: None, .. });
+            prop_assert!(none, "an answer with none before it read as another");
+        }
     }
 
     proptest! {
@@ -3862,7 +4025,7 @@ mod props {
         enum Before {
             Placement,
         }
-        let ask = |have| serde_json::to_string(&Control::Placement { have }).unwrap();
+        let ask = |have| serde_json::to_string(&Control::Placement { have, last: None }).unwrap();
         assert_eq!(ask(None), r#"{"op":"placement"}"#);
         for have in [None, Some((7, u64::MAX))] {
             let sent = ask(have);
@@ -3871,7 +4034,51 @@ mod props {
                 Before::Placement
             );
             let read: Control = serde_json::from_str(&sent).unwrap();
-            assert!(matches!(read, Control::Placement { have: h } if h == have));
+            assert!(matches!(read, Control::Placement { have: h, last: None } if h == have));
+        }
+    }
+
+    /// Why: a settled node's ask, and the answer to it, are as short as they were, and a list
+    /// before that is sent is read whole: the asker settles by its nodes.
+    #[test]
+    fn the_list_before_is_asked_for_and_said_only_where_there_is_one() {
+        let ask = |last| serde_json::to_string(&Control::Placement { have: None, last }).unwrap();
+        assert_eq!(ask(None), r#"{"op":"placement"}"#);
+        let read = serde_json::from_str(&ask(Some((7, u64::MAX)))).unwrap();
+        assert!(matches!(
+            read,
+            Control::Placement {
+                last: Some((7, u64::MAX)),
+                ..
+            }
+        ));
+        let rules = Rules {
+            scheme: 1,
+            target_copies: 2,
+            copies: Default::default(),
+            owned: Default::default(),
+        };
+        let nodes = vec![Member {
+            id: 3,
+            domain: "d".into(),
+            addr: "tcp://a:1".into(),
+        }];
+        let list = ListBefore {
+            version: 7,
+            nodes,
+            rules,
+        };
+        for before in [None, Some(Box::new(list))] {
+            let (settled, waits) = (true, vec![]);
+            let sent = ControlResp::PlacementSame {
+                settled,
+                waits,
+                before: before.clone(),
+            };
+            let sent = serde_json::to_string(&sent).unwrap();
+            assert_eq!(sent.contains("before"), before.is_some(), "{sent}");
+            let read = serde_json::from_str(&sent).unwrap();
+            assert!(matches!(read, ControlResp::PlacementSame { before: b, .. } if b == before));
         }
     }
 

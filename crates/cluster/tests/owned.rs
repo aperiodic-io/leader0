@@ -2046,7 +2046,13 @@ mod model_owner_copies {
             assert!(!errors.is_empty(), "a down peer gave no repair error");
             match c
                 .mc
-                .control(0, &Control::Placement { have: None })
+                .control(
+                    0,
+                    &Control::Placement {
+                        have: None,
+                        last: None,
+                    },
+                )
                 .await
                 .unwrap()
             {
@@ -2196,7 +2202,13 @@ mod model_owner_dropped {
     async fn settled(c: &Cluster, i: usize) -> bool {
         match c
             .mc
-            .control(i, &Control::Placement { have: None })
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
             .await
             .unwrap()
         {
@@ -2513,6 +2525,40 @@ mod model_owner_dropped {
             "node {d}'s batch: {e:?}"
         );
     }
+
+    /// Why (OwnedConfig rule `settle_hears`, `MC_owned_config_skip_settled_unheard`): a stream
+    /// goes from `a` and `b` to `b` and `d` and back, and `a` goes from the first list straight to
+    /// the third. It knows nothing of the one between, so its acknowledgement asks for none of
+    /// that list's nodes. Were `b` and `d` to settle by that list, a claim they alone promise
+    /// would own the stream beside a plain write `a` acknowledged. As they settle they hear `a`,
+    /// and go by its list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_node_settles_by_a_list_another_node_skipped() {
+        let c = cluster_of(3, 2).await;
+        let (a, b, d) = (0, 1, 2);
+        for i in [a, b, d] {
+            adopt(&c, i, 1, &[a, b]).await;
+        }
+        settle(&c, &[a, b, d]).await;
+        for i in [b, d] {
+            adopt(&c, i, 2, &[b, d]).await;
+        }
+        c.nodes[b].repair_pass().await; // (`a` is on no newer list yet)
+        adopt(&c, a, 3, &[a, b]).await;
+        for i in [b, d] {
+            c.nodes[i].hand_off().await;
+            let by = c.nodes[i].placement().0;
+            assert!(
+                by == 3 || !settled(&c, i).await,
+                "node {i} settled by list {by}"
+            );
+        }
+        settle(&c, &[b, d]).await;
+        let stream = "dropped/skipped";
+        assert_eq!(claim(&c, b, stream, 1).await, Ok(()));
+        let ack = c.nodes[a].append(1, plain(stream)).await;
+        assert_ne!(ack.status, AckStatus::Ok, "acknowledged beside an owner");
+    }
 }
 
 /// An owned stream's copies shrink, and the nodes that stay name an older owner's log than the
@@ -2612,7 +2658,13 @@ mod model_owner_shrunk {
             assert!(errors.is_empty(), "node {i}: {errors:?}");
             match c
                 .mc
-                .control(i, &Control::Placement { have: None })
+                .control(
+                    i,
+                    &Control::Placement {
+                        have: None,
+                        last: None,
+                    },
+                )
                 .await
                 .unwrap()
             {
@@ -2793,7 +2845,17 @@ mod model_owner_shrunk {
     }
 
     async fn settles(c: &Cluster, i: usize) -> bool {
-        match c.mc.control(i, &Control::Placement { have: None }).await {
+        match c
+            .mc
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+        {
             Ok(ControlResp::Placement { settled, .. }) => settled,
             r => panic!("{r:?}"),
         }
@@ -2839,6 +2901,219 @@ mod model_owner_shrunk {
             assert!(copy.log.is_empty(), "node {i} still holds {copy:?}");
         }
         takes_both(&c, on[0], stream).await;
+    }
+
+    /// Why (OwnedSettle rule `older_marks`, `MC_owned_settle_dies_older_refused_ckpt`): an owner
+    /// that died in its takeover left its log, with no event, on the one node that stays, which
+    /// the owner before it never told of its checkpoint. That log ranks newest, and the copies
+    /// the node asks for name the older: refused whole, the next owner is handed no checkpoint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_an_owner_died_at_takes_the_checkpoint_of_the_owner_before() {
+        let stream = "shrunk/died";
+        let (c, on) = five(stream).await;
+        let own = |epoch, log: &[(u64, u64)], acked, ckpt| Control::Own {
+            stream: stream.into(),
+            epoch,
+            log: log.to_vec(),
+            batch: None,
+            gone: 0,
+            acked,
+            ckpt,
+            handed: false,
+        };
+        for &i in &on[1..] {
+            assert_eq!(ask(&c, i, own(1, &[(1, 0)], 1, Some(0))).await.3, None);
+        }
+        promise(&c, on[0], stream, 2).await;
+        let died = own(2, &[(1, 0), (2, 1)], 0, None);
+        assert_eq!(ask(&c, on[0], died).await.3, None);
+        place(&c, 2, 1).await;
+        settle(&c, &on[..1]).await;
+        let copy = c.nodes[on[0]].local.owned.get(stream).unwrap();
+        assert_eq!((copy.acked, copy.ckpt), (1, Some(0)));
+    }
+
+    /// A stream on `a` and `b`, then on `d`, whose owner's second event is acknowledged there with
+    /// `a` down; then on `a` alone. `a` is back with `d` and `b` stopped, and has none of the last
+    /// two lists yet.
+    async fn skipped(stream: &str) -> Cluster {
+        let mut c = cluster_of(3, 2).await;
+        let (a, b, d) = (0, 1, 2);
+        for i in 0..3 {
+            on_nodes(&c, i, 1, &[a, b], 2).await;
+        }
+        settle(&c, &[a, b, d]).await;
+        for i in [a, b] {
+            promise(&c, i, stream, 1).await;
+        }
+        write(&c, &[a, b], stream, 1, &[(1, 0)], 0).await;
+        c.nodes[a].shutdown().await;
+        for i in [b, d] {
+            on_nodes(&c, i, 2, &[d], 2).await;
+        }
+        for i in [d, b, d, b] {
+            c.nodes[i].repair_pass().await;
+            c.nodes[i].hand_off().await;
+        }
+        promise(&c, d, stream, 2).await;
+        write(&c, &[d], stream, 2, &[(1, 0), (2, 1)], 1).await;
+        c.nodes[d].shutdown().await;
+        c.nodes[b].shutdown().await;
+        reopen(&mut c, a).await;
+        c
+    }
+
+    async fn reopen(c: &mut Cluster, i: usize) {
+        c.nodes[i] = Node::open(c.cfgs[i].clone()).await.unwrap();
+        c.nodes[i].spawn_listeners().await.unwrap();
+    }
+
+    /// `a` settles only once `d`, which holds the last owner's log, hands it over.
+    async fn waits_for_d(mut c: Cluster, stream: &str) {
+        let (a, d) = (0, 2);
+        for _ in 0..3 {
+            c.nodes[a].repair_pass().await;
+            c.nodes[a].hand_off().await;
+        }
+        let said =
+            c.mc.control(
+                a,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap();
+        let settled = matches!(said, ControlResp::Placement { settled: true, .. });
+        assert!(!settled, "settled without the nodes of the list it skipped");
+        // (on disk: a restart waits for them too)
+        c.nodes[a].shutdown().await;
+        reopen(&mut c, a).await;
+        c.nodes[a].repair_pass().await;
+        c.nodes[a].hand_off().await;
+        reopen(&mut c, d).await;
+        on_nodes(&c, d, 3, &[a], 1).await;
+        for i in [a, d, a, d, a] {
+            c.nodes[i].repair_pass().await;
+            c.nodes[i].hand_off().await;
+        }
+        takes_both(&c, a, stream).await;
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`, `MC_owned_config_skip_unlearned`): `a` asks the nodes
+    /// of the lists it knows, and `b` let the stream go. If it settles without `d`, the next owner
+    /// numbers over an acknowledged event. The list it is given names the one before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_waits_for_the_nodes_of_a_list_it_skipped() {
+        let stream = "shrunk/skipped";
+        let c = skipped(stream).await;
+        let (list, before) = (listed(&c, 3, &[0], 1), listed(&c, 2, &[2], 2));
+        let place = Control::Place {
+            version: list.version,
+            nodes: list.nodes,
+            rules: list.rules,
+            before: Some(Box::new(before)),
+        };
+        let took = c.mc.control(0, &place).await.unwrap();
+        assert!(matches!(took, ControlResp::Placed { adopted: true }));
+        waits_for_d(c, stream).await;
+    }
+
+    /// Why (the same): given the list by one that knows of none before it, `a` hears of the one it
+    /// skipped from a peer that went by it, as it follows that peer's log to settle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_learns_from_a_peer_of_a_list_it_skipped() {
+        let stream = "shrunk/heard";
+        let mut c = skipped(stream).await;
+        on_nodes(&c, 0, 3, &[0], 1).await;
+        reopen(&mut c, 1).await;
+        on_nodes(&c, 1, 3, &[0], 1).await;
+        waits_for_d(c, stream).await;
+    }
+
+    /// Why (the review of `skip_learns`): a node started on an empty disk goes from its config's
+    /// list to the cluster's, as one does that was down for every list between. Every node settled
+    /// since the list before, and its nodes are gone for good: waiting for them, it would never
+    /// settle, and refuse every claim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_emptied_after_a_move_waits_for_no_node_of_the_list_before() {
+        let stream = "shrunk/emptied";
+        let mut c = cluster_of(4, 2).await;
+        let (old, new) = ([0, 1], [2, 3]);
+        for i in 0..4 {
+            on_nodes(&c, i, 1, &old, 2).await;
+        }
+        settle(&c, &[0, 1, 2, 3]).await;
+        for i in old {
+            promise(&c, i, stream, 1).await;
+        }
+        write(&c, &old, stream, 1, &[(1, 0)], 0).await;
+        for i in 0..4 {
+            on_nodes(&c, i, 2, &new, 2).await;
+        }
+        for _ in 0..3 {
+            settle(&c, &[2, 3, 0, 1]).await;
+        }
+        for i in old {
+            c.nodes[i].shutdown().await;
+        }
+        // (its disk replaced, its config the nodes there are: docs/runbooks/replace-a-node.md, 4)
+        c.nodes[2].shutdown().await;
+        let dir = c.cfgs[2].data_dir.with_extension("new");
+        c.cfgs[2].data_dir = dir;
+        c.cfgs[2].peers.retain(|p| p.id == 3);
+        reopen(&mut c, 2).await;
+        for _ in 0..4 {
+            c.nodes[2].repair_pass().await;
+            c.nodes[2].hand_off().await;
+        }
+        let said =
+            c.mc.control(
+                2,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap();
+        let settled = matches!(
+            said,
+            ControlResp::Placement {
+                version: 2,
+                settled: true,
+                ..
+            }
+        );
+        assert!(settled, "waits for a node gone for good: {said:?}");
+        let m = c.nodes[2].local.metrics();
+        assert!(!m.contains("leader0_settled_without{"), "{m}");
+    }
+
+    fn listed(c: &Cluster, version: u64, on: &[usize], copies: u8) -> ListBefore {
+        let member = |&i: &usize| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+        };
+        ListBefore {
+            version,
+            nodes: on.iter().map(member).collect(),
+            rules: Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: copies,
+                copies: Default::default(),
+                owned: Default::default(),
+            },
+        }
+    }
+
+    /// Node `i` goes by list `version`, of the nodes `on`, which places a stream on `copies`.
+    async fn on_nodes(c: &Cluster, i: usize, version: u64, on: &[usize], copies: u8) {
+        let l = listed(c, version, on, copies);
+        let took = c.nodes[i].adopt_list(l.version, l.nodes, l.rules).await;
+        assert!(took.unwrap());
     }
 }
 

@@ -582,6 +582,7 @@ impl Gateway {
                     let nodes = ControlResp::Nodes {
                         nodes: vec![here],
                         dedup,
+                        earlier: 0,
                     };
                     let body = Bytes::from(serde_json::to_vec(&nodes)?);
                     return Ok((Frame::new(Kind::ControlResp, id, body), None));
@@ -751,16 +752,29 @@ impl Gateway {
         // that cannot say the batch is stored (`Unknown`), or does not answer: the next, within
         // the wait the tenant's SDK gives this door
         let first = preferred(stream, self.mc.node_count());
-        match self.mc.append_round(first, &batch, copies).await {
+        let (r, stored) = self.mc.append_round(first, &batch, copies).await;
+        if t.held.meters() {
+            // (what this append stored: a `Duplicate` was stored by one before it, metered then,
+            // unless this one's `Ok` is still to come from a slower node: `Use::AppendedEvents`)
+            let (t, batch) = (t.clone(), batch.clone());
+            let meter = async move {
+                if stored.await {
+                    let wire = batch.len() as u64;
+                    let (events, bytes) = logical(batch);
+                    t.meter(Use::AppendedEvents, events);
+                    t.meter(Use::AppendedBytes, bytes);
+                    t.meter(Use::AppendedWireBytes, wire);
+                }
+            };
+            match &r {
+                Ok(r) if r.ack.status == AckStatus::Ok => meter.await, // (before its answer)
+                _ => drop(tokio::spawn(meter)),
+            }
+        }
+        match r {
             Ok(r) => {
                 t.counts.appends.fetch_add(1, Ordering::Relaxed);
                 (t.counts.append_bytes).fetch_add(batch.len() as u64, Ordering::Relaxed);
-                if t.held.meters() {
-                    let (events, bytes) = logical(batch.clone());
-                    t.meter(Use::AppendedEvents, events);
-                    t.meter(Use::AppendedBytes, bytes);
-                    t.meter(Use::AppendedWireBytes, batch.len() as u64);
-                }
                 r.ack.encode()
             }
             Err(e) => match e.downcast::<leader0_wire::client::Refused>() {
@@ -1391,6 +1405,7 @@ mod model_latest {
                                     let said = ControlResp::Nodes {
                                         nodes: nodes.collect(),
                                         dedup: None,
+                                        earlier: 0,
                                     };
                                     let said = serde_json::to_vec(&said).unwrap();
                                     Frame::new(Kind::ControlResp, f.req_id, said.into())
@@ -1663,7 +1678,7 @@ mod model_append_many {
         let node = Node::open_as(node).await.unwrap();
         node.spawn_listeners().await.unwrap();
         let (c, _) = open_door(&format!("tcp://{at}")).await;
-        let ControlResp::Nodes { nodes, dedup } = nodes_said(&c).await else {
+        let ControlResp::Nodes { nodes, dedup, .. } = nodes_said(&c).await else {
             panic!("not where the stream is");
         };
         assert_eq!((nodes.len(), dedup), (1, Some((60_000, 7))));
@@ -1676,7 +1691,7 @@ mod model_append_many {
         // and one that does not answer at all
         for nodes in [addr.to_string(), "tcp://127.0.0.1:1".into()] {
             let (c, _) = open_door(&nodes).await;
-            let ControlResp::Nodes { nodes, dedup } = nodes_said(&c).await else {
+            let ControlResp::Nodes { nodes, dedup, .. } = nodes_said(&c).await else {
                 panic!("not where the stream is");
             };
             assert_eq!((nodes.len(), dedup), (1, None));
@@ -1971,31 +1986,148 @@ mod model_admit {
         Batch::encode(&log, 0, &[(0, payload)]).unwrap()
     }
 
+    /// A door over one node, its tenancy one that counts: `acme` a token for `acme/`. The
+    /// directory and the port are the node's, held as long as the door is used.
+    async fn door() -> (Arc<Gateway>, Arc<Counted>, Addr, impl Sized) {
+        door_by(async |node| vec![node]).await
+    }
+
+    /// `door`, its nodes the ways to that one node that `ways` gives.
+    async fn door_by(
+        ways: impl AsyncFnOnce(SocketAddr) -> Vec<SocketAddr>,
+    ) -> (Arc<Gateway>, Arc<Counted>, Addr, impl Sized) {
+        let dir = tempfile::tempdir().unwrap();
+        let (held, node_at) = leader0_node::test_util::reserve();
+        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
+        (node.segment_size, node.listen_tcp) = (1 << 20, Some(node_at));
+        let node = Node::open_as(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let ways = ways(node_at).await;
+        let nodes: Vec<_> = ways.iter().map(|at| format!("tcp://{at}")).collect();
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "nodes": nodes, "node_token": "tok",
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
+        }))
+        .unwrap();
+        let counted = Counted::new();
+        let admit = counted.clone();
+        let shared = Shared::open(&cfg, move |_| admit as Arc<dyn Admit>).unwrap();
+        let gw = Gateway::open_with(cfg, shared);
+        let at = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+        let addr: Addr = format!("tcp://{}", at.unwrap()).parse().unwrap();
+        (gw, counted, addr, (dir, held, node))
+    }
+
+    /// Why: a client whose ack was lost or late sends its batch again, and the node, which
+    /// holds it, stores nothing: the tenant is charged for the batch once, however often it is
+    /// sent, alone or in a frame of several, and for each request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_sent_again_is_metered_once() {
+        let (_gw, counted, addr, _node) = door().await;
+        let acme = MeshClient::new(vec![addr], "acme".into()).unwrap();
+        let used = |u| counted.used("acme/", u);
+        let (one, two) = (batch("acme/s", b"hello"), batch("acme/t", b"hi"));
+        let stored = (2, 7, (one.len() + two.len()) as u64);
+        let first = acme.append(0, &one, 1).await.unwrap();
+        assert_eq!(first.ack.status, AckStatus::Ok);
+        let again = acme.append(0, &one, 1).await.unwrap();
+        assert_eq!(again.ack.status, AckStatus::Duplicate);
+        // (a frame of both: one is stored already, the other is not)
+        for _ in 0..2 {
+            let parts = [encode_append(1, &one), encode_append(1, &two)];
+            let body = encode_append_many(&parts);
+            let got = acme.call(0, Kind::AppendMany, body).await.unwrap();
+            let acks = decode_acks(got.body, 2).unwrap();
+            assert!(acks.iter().all(|a| a.is_success()));
+        }
+        let got = (
+            used(Use::AppendedEvents),
+            used(Use::AppendedBytes),
+            used(Use::AppendedWireBytes),
+        );
+        assert_eq!(got, stored);
+        assert_eq!(used(Use::Requests), 6, "each time it is sent is a request");
+    }
+
+    /// Why: what a tenant is told is stored is in what it used by then: a gateway that stops
+    /// once it answered lost no count, and a tenant that reads its usage finds its append there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_append_is_metered_before_it_is_answered() {
+        let (_gw, counted, addr, _node) = door().await;
+        let acme = MeshClient::new(vec![addr], "acme".into()).unwrap();
+        counted.slow();
+        let b = batch("acme/s", b"hello");
+        let ack = acme.append(0, &b, 1).await.unwrap().ack;
+        assert_eq!(ack.status, AckStatus::Ok);
+        // (the last of what an append counts)
+        assert_eq!(
+            counted.used("acme/", Use::AppendedWireBytes),
+            b.len() as u64
+        );
+    }
+
+    /// A way to `node` whose every answer comes `late`.
+    async fn slowly(node: SocketAddr, late: Duration) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let n = tokio::net::TcpStream::connect(node).await.unwrap();
+                let ((mut from, mut to), (mut back, mut on)) = (c.into_split(), n.into_split());
+                tokio::spawn(async move { tokio::io::copy(&mut from, &mut on).await });
+                tokio::spawn(async move {
+                    let mut said = vec![0; 1 << 16];
+                    while let Ok(n @ 1..) = back.read(&mut said).await {
+                        tokio::time::sleep(late).await;
+                        if to.write_all(&said[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        at
+    }
+
+    /// Why: an append sent to a second node while the first is slow may be answered
+    /// `Duplicate` by the second before the first says `Ok`. The tenant is answered at once, and
+    /// the append, which stored the batch, is metered once all the same: when the `Ok` comes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_whose_second_node_answers_duplicate_first_is_metered_once() {
+        let late = Duration::from_millis(800);
+        let ways = async |node| vec![slowly(node, late).await, node];
+        let (_gw, counted, addr, _node) = door_by(ways).await;
+        let acme = MeshClient::new(vec![addr], "acme".into()).unwrap();
+        // (both asked of the slow way first)
+        let mut streams = (0..).map(|i| format!("acme/{i}"));
+        let mut slow_first = || streams.find(|s| preferred(s, 2) == 0).unwrap();
+        // the door's connection to the slow way opens, and its answers are in
+        let warm = batch(&slow_first(), b"warm");
+        assert!(acme.append(0, &warm, 1).await.unwrap().ack.is_success());
+        tokio::time::sleep(3 * late).await;
+        let events = || counted.used("acme/", Use::AppendedEvents);
+        assert_eq!(events(), 1);
+        let b = batch(&slow_first(), b"hello");
+        let ack = acme.append(0, &b, 1).await.unwrap().ack;
+        assert_eq!((ack.status, events()), (AckStatus::Duplicate, 1));
+        tokio::time::sleep(2 * late).await;
+        assert_eq!(events(), 2);
+        // sent again, it is held at both: metered no more
+        acme.append(0, &b, 1).await.unwrap();
+        tokio::time::sleep(2 * late).await;
+        assert_eq!(events(), 2);
+    }
+
     /// Why: a tenant through the frames door is admitted and metered by its tenancy whatever
     /// it asks: an append's events, a read's and a feed's events as the reader rebuilds them,
     /// and a feed as a request. A key's tenant is whoever the tenancy says (`Admit::key`): it
     /// writes under its own prefix and is held to its quota (refused, and counted refused).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_request_through_the_door_is_admitted_and_metered_by_its_tenancy() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(node_at));
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        let config = format!(
-            r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
-                "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
-        );
-        let cfg: Config = serde_json::from_str(&config).unwrap();
-        let counted = Counted::new();
+        let (gw, counted, addr, node) = door().await;
         counted.grant("pk_kilo_k1_s3cret", "kilo/", Room::None);
         counted.grant("pk_lima_k1_s3cret", "lima/", Room::Full);
-        let admit = counted.clone();
-        let shared = Shared::open(&cfg, move |_| admit as Arc<dyn Admit>).unwrap();
-        let gw = Gateway::open_with(cfg, shared);
-        let at = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
-        let addr: Addr = format!("tcp://{}", at.unwrap()).parse().unwrap();
         let through = |token: &str| MeshClient::new(vec![addr.clone()], token.into()).unwrap();
         let (acme, used) = (through("acme"), |p: &str, u| counted.used(p, u));
         // an append, metered as its events

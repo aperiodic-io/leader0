@@ -53,6 +53,19 @@ func TestAnUnknownOutcomeIsSentAgainInItsPlaceAndNoAckAfterItIsTold(t *testing.T
 	}
 }
 
+// Why: a node answers `Duplicate` for a batch it held already (one sent again after its answer was
+// lost): it is stored, as durably as `Ok` says. Taken for anything else, the batch would be sent
+// for ever, or told refused.
+func TestADuplicateIsAStoredBatch(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		tr := &tries{attempt: 2, unknown: before}
+		done, err := tr.settle(frame{kind: kindAck, body: []byte{1, 2, 3, 0, 0, 0, 0, 0, 0, 0}}, nil)
+		if !done || err != nil {
+			t.Fatalf("settled %v, %v (an attempt before unknown: %v); want stored", done, err, before)
+		}
+	}
+}
+
 // Why (unsure): a refusal after an attempt whose outcome was unknown is no refusal of the batch:
 // that attempt may be stored, and told refused, the batch's events sent again were a second copy
 // (MC_pipeline_refused_after_unknown).
