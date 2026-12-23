@@ -1385,6 +1385,8 @@ mod model_suspend {
                 .await
                 .unwrap();
             quiet(&c, &of, 2).await.unwrap();
+            let early = tokio::time::timeout(soon, quiet(&c, &of, 4)).await;
+            assert!(early.is_err(), "an earlier run's is no answer: {early:?}");
             let e = suspend(&c, &of, None, 1, false).await.unwrap_err();
             assert!(e.to_string().contains("a later run"), "{e}");
             let e = quiet(&c, &of, 1).await.unwrap_err();
@@ -1392,8 +1394,10 @@ mod model_suspend {
             suspend(&c, &of, None, 3, false).await.unwrap();
             let e = quiet(&c, &of, 3).await.unwrap_err();
             assert!(e.to_string().contains("is not suspended"), "{e}");
+            let early = tokio::time::timeout(soon, quiet(&c, &of, 4)).await;
+            assert!(early.is_err(), "nor is what that one lifted: {early:?}");
         };
-        let within = std::time::Duration::from_secs(60);
+        let within = std::time::Duration::from_secs(30);
         tokio::time::timeout(within, steps).await.unwrap();
         node.shutdown().await;
     }
