@@ -770,6 +770,8 @@ mod dormant {
         dbfloor: [u8; MAX_STREAMS],
         cp: Cp,
         pend: Pend,
+        /// One begun before `pend` and still in flight (`one_at_a_time` off).
+        older: Pend,
     }
 
     impl State {
@@ -812,6 +814,9 @@ mod dormant {
         /// as changed again, as a failed write does (`checkpoint::Begun`'s drop). Off: they
         /// stay counted as written, and the next checkpoint covers their records without them.
         pub(super) abandon_restores: bool,
+        /// A checkpoint begins once the one before it ended (`Store::begin`). Off: two are in
+        /// flight, and the one begun first, written last, undoes the other.
+        pub(super) one_at_a_time: bool,
     }
 
     impl Model for Dormant {
@@ -835,6 +840,7 @@ mod dormant {
                 dbfloor: [0; MAX_STREAMS],
                 cp: Cp::NONE,
                 pend: Pend::NONE,
+                older: Pend::NONE,
             }]
         }
 
@@ -857,7 +863,7 @@ mod dormant {
                 }
 
                 // Evict(st)
-                if (!s.pend.active || !self.evict_in_flight_guard)
+                if (!(s.pend.active || s.older.active) || !self.evict_in_flight_guard)
                     && is_hot
                     && (s.dirty & sbit) == 0
                     && (s.of(st) & gt_abs) == 0
@@ -936,7 +942,7 @@ mod dormant {
             }
 
             // Collect
-            if !s.pend.active {
+            if !s.pend.active || (!self.one_at_a_time && !s.older.active) {
                 let ch = s.hot & s.dirty;
                 let mut sums = [0u8; MAX_STREAMS];
                 let mut floors = [0u8; MAX_STREAMS];
@@ -947,6 +953,9 @@ mod dormant {
                     }
                 }
                 let mut ns = *s;
+                if s.pend.active {
+                    ns.older = s.pend;
+                }
                 ns.pend = Pend {
                     active: true,
                     streams: ch,
@@ -962,6 +971,20 @@ mod dormant {
                 if self.clear_at_collect {
                     ns.dirty &= !ch;
                 }
+                out.push(ns);
+            }
+
+            // Commit, of an older one
+            if s.older.active {
+                let mut ns = *s;
+                for st in 0..self.num_streams {
+                    if (s.older.streams & (1u8 << st)) != 0 {
+                        ns.db[st] = s.older.sums[st];
+                        ns.dbfloor[st] = s.older.floors[st];
+                    }
+                }
+                ns.cp = s.older.cp;
+                ns.older = Pend::NONE;
                 out.push(ns);
             }
 
@@ -1025,7 +1048,7 @@ mod dormant {
                 ns.hot = all_streams;
                 ns.floor = s.dbfloor;
                 ns.dirty = all_streams;
-                ns.pend = Pend::NONE;
+                (ns.pend, ns.older) = (Pend::NONE, Pend::NONE);
                 out.push(ns);
             }
         }
@@ -1716,16 +1739,17 @@ fn run_dormant(
             evict_in_flight_guard,
             forget_below_floor,
             true,
+            true,
         ],
     )
 }
 
-/// `run_dormant`'s rules, `abandon_restores` last.
+/// `run_dormant`'s rules, `abandon_restores` and `one_at_a_time` last.
 fn run_dormant_with(
     num_streams: usize,
     max_len: u8,
     max_crashes: u8,
-    rules: [bool; 5],
+    rules: [bool; 6],
 ) -> CheckResult {
     let [
         clear_at_collect,
@@ -1733,6 +1757,7 @@ fn run_dormant_with(
         evict_in_flight_guard,
         forget_below_floor,
         abandon_restores,
+        one_at_a_time,
     ] = rules;
     check_safety(&dormant::Dormant {
         num_streams,
@@ -1743,6 +1768,7 @@ fn run_dormant_with(
         evict_in_flight_guard,
         forget_below_floor,
         abandon_restores,
+        one_at_a_time,
     })
 }
 
@@ -2212,7 +2238,16 @@ pub fn cases() -> Vec<Case> {
             source_file: file!(),
             expect: Some("Exact"),
             nightly: false,
-            run: || run_dormant_with(1, 2, 1, [true, true, true, true, false]),
+            run: || run_dormant_with(1, 2, 1, [true, true, true, true, false, true]),
+        },
+        // two checkpoints in flight, the one begun first written last, then a crash
+        Case {
+            name: "store/MC_dormant_two_at_once",
+            spec: "Dormant",
+            source_file: file!(),
+            expect: Some("Exact"),
+            nightly: false,
+            run: || run_dormant_with(1, 2, 1, [true, true, true, true, true, false]),
         },
         Case {
             name: "store/MC_dormant_replay_forgotten",

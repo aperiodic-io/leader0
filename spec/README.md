@@ -829,6 +829,7 @@ forgot after the last checkpoint is back after a crash; the next pass forgets it
 | `MC_dormant_replay_forgotten` (expect) | 1 | 3 | 1 | the restart replays a record forgotten past `contiguous`: `Exact` fails |
 | `MC_dormant_mark_below_floor` (expect) | 1 | 2 | 0 | a record marked durable below its stream's floor is served until absorbed: `Exact` fails |
 | `MC_dormant_abandon_unrestored` (expect) | 1 | 2 | 1 | a checkpoint dropped unwritten leaves its streams counted as written: `Exact` fails |
+| `MC_dormant_two_at_once` (expect) | 1 | 2 | 1 | a checkpoint begun before another ended is written after it: `Exact` fails |
 
 **Found.** An eviction between a checkpoint's collection and its write: the stream counts as
 clean, leaves RAM, and wakes from its older summary (`MC_dormant_evict_in_flight`). Fixed: no
@@ -842,6 +843,14 @@ was absorbed or the node restarted, still counted in the stream's bytes
 (`MC_dormant_mark_below_floor`: Write, Write, Mark 2, Trim 2, Mark 1, Absorb). Fixed: a batch
 that becomes durable below its stream's floor is forgotten then (`Inner::settle`), as one of a
 deleted log is.
+
+**Found** (a test under load that restarted a node, then modelled: a second checkpoint in flight,
+the switch `one_at_a_time`): `Node::pass` kept a retention pass's checkpoint and `relieve`'s apart,
+and not the one a cluster's node takes before it says that it goes by a new list. Begun first and
+written last, the pass's put a stream's older summary back, no later checkpoint wrote the newer one
+as nothing changed since, and a restart had forgotten what the node had said was on its disk
+(`MC_dormant_two_at_once`). Fixed: `Store::begin` waits for the one before it to end. Test:
+`a_checkpoint_begun_before_another_ended_undoes_nothing_of_it` (failed first).
 
 **Found** (CI's `restart_memory`, then modelled: `Abandon`, the switch `abandon_restores`):
 a checkpoint whose caller was cancelled after `begin_checkpoint` (a test's aborted task: no task
