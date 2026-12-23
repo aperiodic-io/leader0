@@ -1416,6 +1416,11 @@ impl<T: Tenancy> NodeOf<T> {
             }
         });
         let node = Arc::downgrade(self);
+        let grace = self
+            .local
+            .cfg
+            .replace_voters_after_ms
+            .map(Duration::from_millis);
         tokio::spawn(async move {
             // (said when it changes, not every quarter of a lease: `/metrics` has how long)
             let mut answered = true;
@@ -1444,6 +1449,12 @@ impl<T: Tenancy> NodeOf<T> {
                         let nodes = m.nodes.iter().map(|m| m.id as u64).collect();
                         // (version 0 is this node's own config: an operator's list may be newer)
                         let _ = c.reconcile(&nodes, m.version > 0).await;
+                        let Some(grace) = grace else { return };
+                        let list = (m.nodes.iter())
+                            .map(|m| (m.id as u64, m.domain.clone()))
+                            .collect();
+                        let swap = c.replace_voter(&list, m.version > 0, grace).await;
+                        let _ = swap.inspect_err(|e| tracing::warn!("no voter is replaced: {e:#}"));
                     }));
                 }
                 tokio::time::sleep(Duration::from_millis(crate::control::CONFIRM_MS)).await;
@@ -2542,6 +2553,8 @@ impl<T: Tenancy> NodeOf<T> {
             self.followed.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
+        // (before the list, which an answer reads first: Replace rule `clears_first`)
+        self.handed_off.store(false, Ordering::Release);
         *self.members.write() = Arc::new(new);
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
@@ -2553,7 +2566,6 @@ impl<T: Tenancy> NodeOf<T> {
             });
             !m.is_empty()
         });
-        self.handed_off.store(false, Ordering::Release);
         *self.settle_waits.lock() = None;
         self.look.store(true, Ordering::Release);
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks
@@ -2861,8 +2873,9 @@ impl<T: Tenancy> NodeOf<T> {
     async fn record_handed_off(&self, under: &Arc<Members>, silent: &[u32]) -> Result<()> {
         let _g = self.adopting.lock().await;
         let m = self.members();
-        // (the very list: two may have one version, `adopt_list`)
-        if Arc::ptr_eq(&m, under) {
+        // (the very list: two may have one version, `adopt_list`; and what the node holds looked at
+        // since it took the list, the Replace model's Settled: else the next pass settles)
+        if Arc::ptr_eq(&m, under) && !self.look.load(Ordering::Acquire) {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             let mut forgot = self.forgot.lock().clone();
             forgot.add(silent, &self.since.lock());
