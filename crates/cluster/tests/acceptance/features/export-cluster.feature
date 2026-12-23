@@ -21,3 +21,14 @@ Feature: A cluster's export: each stream's archiver exports it, and another take
     And the node that exports stream "raw.trades.binance" is killed once the export table holds a file of it
     And the writer appends 60 more batches within 30 seconds
     Then within 60 seconds the export table holds the writer's 120 events of stream "raw.trades.binance", each once
+
+  @cluster
+  Scenario: The node exporting a stream loses its disk, and no copy of a dedup id is exported again
+    Given a 3-node cluster with 1 MiB segments, archived every second to a directory
+    And every node exports class "raw" to the export table every 200 ms, with a dedup window of 300 seconds
+    When writers "a" and "b" each append an event with dedup key "t1" to stream "raw"
+    Then within 60 seconds the export table holds 1 event of stream "raw", with dedup key "t1"
+    When the node that exports stream "raw" is replaced by an empty one
+    And writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
+    And writers "e" and "f" each append an event with dedup key "t2" to stream "raw"
+    And within 60 seconds the export table holds 2 events of stream "raw"

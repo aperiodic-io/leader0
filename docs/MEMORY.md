@@ -81,6 +81,7 @@ How to read the last column:
 | A log's records in one segment (`Reader::by_key`) | batches of one writer log in a segment (40 B each, plus the key) | the segment | **weak** |
 | The open: each sealed index file read whole, one at a time; a 32 MiB window over the active segment | records per segment | the segment | **weak** |
 | The dedup window's rebuild at the open (`LocalNode::open_with`), only with `dedup_window_ms` set, on the one-node binary: each record within it wakes its stream (`Store::retains`), and a stream with ids gets an index | streams logged within the window | `hot_streams_bytes`, an eighth over, as a pass (`relieve_in_pass`), the current record's stream kept; an index only for ids, as `begin_local` | **evicted**. Before: every stream of the window stayed in RAM, each with an index: 1,000,000 streams ran in 262 MiB and the restart needed 2,868. Before an earlier change: a stream over the budget on its own was woken and evicted again by each of its records, and a restart of one stream of 300,000 writer logs did not finish in an hour |
+| The export's dedup window (`export::ids`), only with `export` and a dedup window: an entry an id exported within it, and at a start or a takeover the ids' keys once more while they are read | ids exported within the window | the window: no cap of its own | none: a shorter window holds fewer |
 | A checkpoint's write (`Db::commit`) | changed streams, all in one transaction | nothing | **weak** |
 
 ### Decoders

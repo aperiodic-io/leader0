@@ -62,6 +62,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`
   (in the images, under `/usr/share/doc/leader0/`).
+- The export's dedup window is rebuilt after a restart from the node's own disk, and no longer by
+  reading the table's Parquet files back: the ids exported are listed in `streams.redb`, and read
+  from the node's log where the list is short of the table (a disk lost, an export that moved to
+  another node, the first start of this release). A node says at its start which exported streams
+  keep their log for less than the window: a copy of an event may be in their tables twice then.
 - The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
   Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
   still what it says as it connects with the peers' token.)
