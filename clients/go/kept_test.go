@@ -134,15 +134,16 @@ func TestANodeTheClientWasNotGivenCountsInTheQuorum(t *testing.T) {
 		addrs = append(addrs, addr)
 		mu.Unlock()
 	}
+	const given = "the stream has 3 nodes, and this client was given the addresses of 2"
 	cl, err := Connect(addrs[:2], "tok")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	if evs, err := cl.ConsumerAt("s", Cursor{}).Poll(context.Background(), 1<<20); err == nil {
-		t.Fatalf("caught up by one of three nodes: %+v", evs)
+	if evs, err := cl.ConsumerAt("s", Cursor{}).Poll(context.Background(), 1<<20); err == nil || !strings.Contains(err.Error(), given) {
+		t.Fatalf("caught up by one of three nodes: %+v, %v", evs, err)
 	}
-	if es, err := cl.Latest(context.Background(), "s"); err == nil {
-		t.Fatalf("the newest values of one of three nodes: %+v", es)
+	if es, err := cl.Latest(context.Background(), "s"); err == nil || !strings.Contains(err.Error(), given) {
+		t.Fatalf("the newest values of one of three nodes: %+v, %v", es, err)
 	}
 }

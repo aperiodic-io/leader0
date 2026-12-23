@@ -837,10 +837,11 @@ def test_a_node_the_client_was_not_given_counts_in_the_quorum() -> None:
 
         for n in ns:
             n.handler = answer
+        given = r" \(the stream has 3 nodes, and this client was given the addresses of 2\)"
         async with client(ns[:2]) as c:
-            with pytest.raises(errors.TransportError, match="needs 2 nodes, 1 answered"):
+            with pytest.raises(errors.TransportError, match="needs 2 nodes, 1 answered" + given):
                 await c.consumer_at("s", None).poll()
-            with pytest.raises(errors.TransportError, match="1 of the 2 nodes"):
+            with pytest.raises(errors.TransportError, match="1 of the 2 nodes.*" + given):
                 await c.latest("s")
 
     run(go)

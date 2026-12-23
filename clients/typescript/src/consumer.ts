@@ -35,7 +35,7 @@ export class Consumer {
   #cursor: Cursor;
   #node: number;
   #gen: bigint | undefined;
-  #nodes: { its: number[]; need: number } | undefined;
+  #nodes: { its: number[]; need: number; short: string } | undefined;
   #nodesUntil = 0;
 
   /** @internal use Client.consumer or Client.consumerAt */
@@ -137,7 +137,7 @@ export class Consumer {
     // an acknowledged batch, ListChange rule asks_again in crates/models/src/lists.rs)
     this.#nodes = undefined;
     if (answered >= need) return { events: [], batches: asked ? 0 : 1 };
-    const why = `leader0: a read of ${this.stream} needs ${need} nodes, ${answered} answered: ${(last as Error)?.message}`;
+    const why = `leader0: a read of ${this.stream} needs ${need} nodes, ${answered} answered${kept.short}: ${(last as Error)?.message}`;
     if (last instanceof Leader0Error) {
       last.message = why;
       throw last;

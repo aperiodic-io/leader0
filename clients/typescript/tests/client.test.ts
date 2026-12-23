@@ -661,8 +661,8 @@ describe("reads", () => {
       };
     });
     const c = client(ns.slice(0, 2));
-    await assert.rejects(c.consumerAt("s").poll(1024), /needs 2 nodes, 1 answered/);
-    await assert.rejects(c.latest("s"), /1 of the 2 nodes/);
+    await assert.rejects(c.consumerAt("s").poll(1024), /needs 2 nodes, 1 answered \(the stream has 3 nodes, and this client was given the addresses of 2\)/);
+    await assert.rejects(c.latest("s"), /1 of the 2 nodes.*\(the stream has 3 nodes, and this client was given the addresses of 2\)/);
   });
 
   test("a read that enough nodes do not answer fails, and does not say caught up", async () => {

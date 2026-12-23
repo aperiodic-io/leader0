@@ -814,8 +814,9 @@ static void consumers(void) {
     l0_entries es = {0};
     fs[0]->state = 9;
     REQUIRE(l0_consumer_at(two, "s", NULL, &r) == L0_OK);
-    CHECK(l0_consumer_poll(r, 1 << 20, &ev) != L0_OK);
-    CHECK(l0_latest(two, "s", &es) != L0_OK);
+    const char *given = "(the stream has 3 nodes, and this client was given the addresses of 2)";
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) != L0_OK && strstr(l0_errmsg(two), given));
+    CHECK(l0_latest(two, "s", &es) != L0_OK && strstr(l0_errmsg(two), given));
     fs[0]->state = 0;
     CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
     CHECK(l0_latest(two, "s", &es) == L0_OK && es.n == 0);

@@ -320,14 +320,17 @@ class Mesh:
             its[0], its[k] = its[k], its[0]
         return its, total, dedup, True
 
-    def _quorum(self, its: list[int], total: int) -> tuple[list[int], int]:
+    def _quorum(self, its: list[int], total: int) -> tuple[list[int], int, str]:
         """The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
         stream's ``total`` nodes, all but one. ``its`` first; the client's others too, if the stream
         has more nodes than those (one this client was not given, or knows by another name): one that
-        does not hold the stream passes a read on, and says no "nothing more" of its own."""
+        does not hold the stream passes a read on, and says no "nothing more" of its own. Then an error says so too
+        (the last)."""
+        short = ""
         if len(its) < total:
+            short = f" (the stream has {total} nodes, and this client was given the addresses of {len(its)})"
             its = its + [i for i in range(len(self._addrs)) if i not in its]
-        return its, need_of(total)
+        return its, need_of(total), short
 
     async def _newest(self, stream: str, writer: str) -> int:
         """The newest epoch of ``writer`` the stream's nodes that answer ``Control::Ends`` name:

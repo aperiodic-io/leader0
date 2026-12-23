@@ -449,11 +449,12 @@ export class Client {
    * The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
    * stream's nodes, all but one. Those this client knows first; its others too, if the stream has
    * more nodes than those (one this client was not given, or knows by another name): one that does
-   * not hold the stream passes a read on, and says no "nothing more" of its own.
+   * not hold the stream passes a read on, and says no "nothing more" of its own. Then an error says so too (`short`).
    */
-  quorum({ its, total }: Readers): { its: number[]; need: number } {
+  quorum({ its, total }: Readers): { its: number[]; need: number; short: string } {
     const others = its.length < total ? this.#addrs.map((_, i) => i).filter((i) => !its.includes(i)) : [];
-    return { its: [...its, ...others], need: needOf(total) };
+    const short = its.length < total ? ` (the stream has ${total} nodes, and this client was given the addresses of ${its.length})` : "";
+    return { its: [...its, ...others], need: needOf(total), short };
   }
 
   /**
@@ -607,7 +608,7 @@ export class Client {
 
   /** A compacted stream's newest value of every key, by key, merged from enough of its nodes. */
   async latest(stream: string): Promise<Entry[]> {
-    const { its, need } = this.quorum(await this.readers(stream, this.preferred(stream)));
+    const { its, need, short } = this.quorum(await this.readers(stream, this.preferred(stream)));
     const answers: JsonValue[] = [];
     const req = ctlStream("latest", stream);
     let last: unknown;
@@ -623,7 +624,7 @@ export class Client {
       }
     }
     if (answers.length < need) {
-      throw new TransportError(`leader0: ${answers.length} of the ${need} nodes needed answered for latest of ${stream}: ${(last as Error)?.message}`, { cause: last });
+      throw new TransportError(`leader0: ${answers.length} of the ${need} nodes needed answered for latest of ${stream}${short}: ${(last as Error)?.message}`, { cause: last });
     }
     return mergeLatest(answers);
   }

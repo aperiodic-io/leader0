@@ -1069,6 +1069,14 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
 /* need: as many of n nodes as meet every two a batch is acknowledged on (n - min(n, 2) + 1) */
 static size_t need_of(size_t n) { return n - (n < 2 ? n : 2) + 1; }
 
+/* What an error says of a stream's nodes this client was not given, into s; nothing if it has all. */
+static const char *not_given(char s[128], size_t known, size_t total) {
+    s[0] = 0;
+    if (known < total)
+        snprintf(s, 128, " (the stream has %zu nodes, and this client was given the addresses of %zu)", total, known);
+    return s;
+}
+
 /* The nodes to ask for what every acknowledged batch is in, and how many must answer (the return):
  * of the stream's `total` nodes, all but one. its[] first; the client's others too, if the stream
  * has more nodes than those (one this client was not given, or knows by another name): one that does
@@ -1198,7 +1206,7 @@ struct l0_consumer {
     size_t node;
     uint64_t gen;
     bool has_gen;
-    size_t *nodes, nn, total, need; /* the nodes asked (quorum), and how many must answer */
+    size_t *nodes, nn, known, total, need; /* the nodes asked (quorum), those of the stream it was given, how many must answer */
     uint64_t nodes_until;
 };
 
@@ -1288,6 +1296,7 @@ static l0_status poll_once(l0_consumer *r, uint32_t max_bytes, l0_events *out, s
     bool asked = r->nn == 0 || now_ms() >= r->nodes_until;
     if (asked) {
         readers(c, r->stream, r->node, r->nodes, &r->nn, &r->total, NULL);
+        r->known = r->nn;
         r->need = quorum(c, r->nodes, &r->nn, r->total);
         r->nodes_until = now_ms() + NODES_AGE_MS;
     }
@@ -1322,9 +1331,10 @@ static l0_status poll_once(l0_consumer *r, uint32_t max_bytes, l0_events *out, s
         l0_events_free(out);
         *batches = !asked;
     } else {
-        char why[sizeof c->err];
+        char why[sizeof c->err], few[128];
         memcpy(why, c->err, sizeof why);
-        seterr(c, "leader0: a read of %s needs %zu nodes, %zu answered: %s", r->stream, need, answered, why);
+        seterr(c, "leader0: a read of %s needs %zu nodes, %zu answered%s: %s", r->stream, need, answered,
+               not_given(few, r->known, r->total), why);
         st = last ? last : L0_IO;
     }
 done:
@@ -1634,7 +1644,7 @@ l0_status l0_latest(l0_client *c, const char *stream, l0_entries *out) {
     if (!nodes) return L0_NOMEM;
     size_t start = l0_preferred(c, stream);
     readers(c, stream, start, nodes, &nn, &total, NULL);
-    size_t need = quorum(c, nodes, &nn, total), answered = 0;
+    size_t known = nn, need = quorum(c, nodes, &nn, total), answered = 0;
     buf req = {0}, resp = {0};
     ctl_stream(&req, "latest", stream);
     jdoc docs[64];
@@ -1653,7 +1663,9 @@ l0_status l0_latest(l0_client *c, const char *stream, l0_entries *out) {
     buf_free(&req);
     buf_free(&resp);
     if (answered < need) {
-        seterr(c, "leader0: %zu of the %zu nodes needed answered for latest of %s", answered, need, stream);
+        char few[128];
+        seterr(c, "leader0: %zu of the %zu nodes needed answered for latest of %s%s", answered, need, stream,
+               not_given(few, known, total));
         for (size_t a = 0; a < answered; a++) json_free(&docs[a]);
         return L0_IO;
     }
