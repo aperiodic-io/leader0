@@ -240,6 +240,9 @@ func TestARebuildReadsBackPastANodeThatMissesABatch(t *testing.T) {
 				return kindControlResp, []byte(`{"op":"cursor","cursor":[["a",1,0]]}`), true
 			case "read_cursor":
 				if len(c.Cursor) == 1 && c.Cursor[0][2].(float64) > 0 {
+					if !holds { // (no time said: nothing goes by that node, nothing is counted)
+						return kindBatches, nil, true
+					}
 					return kindTimedBatches, none, true
 				}
 				*reads++
@@ -268,6 +271,9 @@ func TestARebuildReadsBackPastANodeThatMissesABatch(t *testing.T) {
 	}
 	if gapReads != 1 || wholeReads != 1 {
 		t.Fatalf("read back %d times from the node with the gap, %d from the whole one", gapReads, wholeReads)
+	}
+	if c.DedupUntimed() != 0 {
+		t.Fatalf("%d untimed", c.DedupUntimed())
 	}
 	// (the window has the id it read back)
 	if c.seen.admit([]byte("x"), 1_000) {

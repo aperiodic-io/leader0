@@ -2371,6 +2371,7 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 		}
 		return cursorFromWire(*r.Cursor), true
 	}
+	untimed := c.seen.untimed
 	for _, n := range nodes {
 		e, ok := at(n, ^uint64(0))
 		if !ok {
@@ -2384,7 +2385,11 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 			}
 		}
 		// (one whose end is that far may miss a batch before it, till repair: the next)
-		if whole && c.readBackFrom(ctx, n, at, maxBytes) {
+		if !whole {
+			continue
+		}
+		c.seen.untimed = untimed // (the node passed over before counts nothing)
+		if c.readBackFrom(ctx, n, at, maxBytes) {
 			return true
 		}
 	}

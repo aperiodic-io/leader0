@@ -2262,6 +2262,7 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
+        let untimed = self.seen.as_ref().map_or(0, |s| s.untimed);
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2271,13 +2272,14 @@ impl<R: Rebuild> Consumer<R> {
             };
             let ends = cursor_from_wire(w, &self.stream);
             // (a folded entry is a writer's older epochs read to their end: not read back)
-            let named = self.cursor.iter().filter(|&(_, &to)| to != FOLDED);
-            if named
-                .into_iter()
-                .all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to))
-                // (one whose end is that far may miss a batch before it, till repair: the next)
-                && self.read_back_from(n, window, max_bytes).await
-            {
+            let mut named = self.cursor.iter().filter(|&(_, &to)| to != FOLDED);
+            if !named.all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to)) {
+                continue;
+            }
+            // (one whose end is that far may miss a batch before it, till repair: the next, and
+            // the node passed over counts nothing)
+            self.seen.as_mut().unwrap().untimed = untimed;
+            if self.read_back_from(n, window, max_bytes).await {
                 return true;
             }
         }
@@ -4836,6 +4838,18 @@ mod model_rebuild {
         let mut r = opened_at(&node(100, Read::TimedTorn, true).await, 1);
         assert!(r.poll(1 << 20).await.is_err(), "it waits");
         assert_eq!(r.dedup_untimed(), 1);
+    }
+
+    /// Why (a review of the change that has a rebuild try the next node): the probe of a node it
+    /// passed over said no time, and the window was read back from the next, which did: nothing
+    /// went by the consumer's clock, and nothing is counted.
+    #[tokio::test]
+    async fn a_node_a_rebuild_passes_over_counts_nothing_untimed() {
+        let good = node(100, Read::Timed, true).await;
+        let torn = node_also(100, Read::TimedTorn, true, Some(good)).await;
+        let (evs, r) = resumed(&torn).await;
+        let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
+        assert_eq!((from, r.dedup_untimed()), (vec!["c"], 0));
     }
 
     /// Why (an earlier change's review): a node's answer with times has none for a batch it read from a pack
