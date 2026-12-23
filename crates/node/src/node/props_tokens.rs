@@ -140,6 +140,7 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
                 after: String::new(),
                 limit: 1,
                 local: false,
+                have: None,
             },
             // (a list: every name the prefix can give, at a boundary)
             Need::List("acme/1"),

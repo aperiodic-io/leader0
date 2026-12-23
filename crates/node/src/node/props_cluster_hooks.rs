@@ -243,7 +243,7 @@ async fn a_list_is_every_node_s_unless_it_asks_for_this_one_s() {
         AckStatus::Ok
     );
     let _x = Fake {
-        elsewhere: vec!["acme/2".into()],
+        elsewhere: vec!["acme/1".into(), "acme/2".into()],
         ..Default::default()
     }
     .attach(&node);
@@ -251,6 +251,32 @@ async fn a_list_is_every_node_s_unless_it_asks_for_this_one_s() {
     assert_eq!(all, (vec!["acme/1".to_string(), "acme/2".into()], false));
     let here = node.streams("acme/", "", 10, true).await.unwrap();
     assert_eq!(here, (vec!["acme/1".to_string()], false));
+}
+
+/// Why: a peer that lists the streams is told the lists of nodes too, by the cluster
+/// (`Ext::control`). A client that asks as a peer does gets the names alone, and so does a peer
+/// of a node with no cluster, which has no lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_peer_s_page_of_streams_is_the_cluster_s_to_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let ask = Control::Streams {
+        prefix: String::new(),
+        after: String::new(),
+        limit: 10,
+        local: true,
+        have: Some(Heard {
+            key: (1, 2),
+            changing: false,
+        }),
+    };
+    let peer = Ident::Peer(1, 7);
+    assert!(control(&node, peer, &ask).await.is_ok(), "no cluster");
+    let _x = Fake::default().attach(&node);
+    assert!(control(&node, Ident::Client, &ask).await.is_ok());
+    // (what the stand-in for a cluster answers everything with)
+    let e = control(&node, peer, &ask).await.unwrap_err();
+    assert!(e.to_string().contains("no control plane"), "{e:#}");
 }
 
 fn change(add: &[&str]) -> Frame {

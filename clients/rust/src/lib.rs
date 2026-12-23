@@ -932,9 +932,10 @@ impl Client {
             after: after.into(),
             limit,
             local: false,
+            have: None,
         };
         match self.control(0, &q).await?.1 {
-            ControlResp::Streams { names, more } => Ok((names, more)),
+            ControlResp::Streams { names, more, .. } => Ok((names, more)),
             r => bail!("unexpected {r:?}"),
         }
     }
