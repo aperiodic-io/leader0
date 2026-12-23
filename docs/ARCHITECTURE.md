@@ -1207,9 +1207,15 @@ node).
 - **Its position is at an event's start.** `cursor` and `commit` give no later than the first
   chunk of an event not yet yielded, so a consumer that resumes reads that event from its
   start, and none twice.
-- **Dedup.** The event's dedup id goes on its first chunk only; the others have none, so the
-  broker does not take them for copies of the first. An event sent twice loses its second first
-  chunk at the broker, and the consumer passes over the rest.
+- **Dedup.** To the nodes' dedup an event of several chunks is one event, stored whole or a
+  duplicate, and one that spans batches (one over 1 MiB always does) is read whole once it is
+  acknowledged (`ChunkedDedup`, `crates/models/src/chunked_dedup.rs`); one within a batch is as
+  any event of the batch. Its last chunk alone carries a key, `chunked_key`: the
+  event's id and a suffix. The batch that ends an event begun in an earlier batch is sent once
+  every batch before it is acknowledged. An append refused inside an event drops the rest of the
+  event from the producer's buffer; the caller, told of it, sends the event again. A duplicate
+  loses its last chunk at the broker, and the consumer passes over the rest (a reader of parts,
+  `set_deltas`, gets them and an `ABORT`).
 - **Bounds.** A consumer holds one event per writer log in memory while it is being put
   together, at most 256 MiB (`MAX_EVENT_BYTES`); a larger one is passed over and reported as an
   error by the next `poll`, as is an event without a tag (the stream is not chunked).
@@ -1222,15 +1228,25 @@ Limits.
   reader sees it only when its last chunk is durable. Retention by bytes counts chunks.
 - **Not for compacted streams** (a `put` is tagged and never cut: the newest value of a key
   is one event), and not in the Go client.
+- **An event with a dedup id that spans batches costs a round trip more**: its end is not in
+  flight beside any batch before it, so such events go one after another. Events without an id,
+  and those within a batch, wait for nothing.
+- **The SDKs of 0.9.0 and before key such events otherwise**: beside a newer one within the dedup
+  window, an event of several chunks that both send is stored twice. So is one id used for two
+  payloads, one of a single chunk and one of several. An id that ends in `\0chunked` may be
+  another event's key: do not end ids so.
+- **A chunked consumer has no dedup window of its own**: two copies the nodes both stored (a
+  failover) are both delivered.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
 Tests: `leader0-client`'s `props` (any events round-trip in chunks of any size; a reader from
 anywhere yields whole events and resumes at an event's start; whatever chunks are missing, it
-yields only events that were sent; the bound), `model` (a 3-node cluster with a node down or
+yields only events that were sent; the bound), `model_chunked_dedup` (two producers of the same
+events, one stopped or refused anywhere: each event read whole, once), `model` (a 3-node cluster with a node down or
 not: events of up to 3.5 MiB whole, once and in order, a duplicate dropped, a reader that
 commits and resumes, a reader that is not chunked) and `features/large.feature` (real node
-processes: a 64 MiB event through a node's restart).
+processes: a 64 MiB event through a node's restart; an event sent again under its dedup id).
 
 ## A stream's nodes: more nodes than copies
 
