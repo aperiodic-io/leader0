@@ -2202,7 +2202,11 @@ mod model_fewer {
                     assert_eq!(n.unsettled(stream), new || was.len() > on.len());
                 }
             }
-            // settled, it goes by its list alone; and the nodes' own streams are on every node
+            // the nodes' own streams are on every node, so on no fewer than before
+            if let Ok((_, earlier)) = n.named("__a", false).await {
+                assert_eq!(earlier, 0, "{now:?}");
+            }
+            // settled, it goes by its list alone
             n.since.lock().clear();
             assert!(!n.unsettled("a"));
             if let Ok(named) = n.named("__a", false).await {

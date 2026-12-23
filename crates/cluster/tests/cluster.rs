@@ -4782,6 +4782,53 @@ mod props_move {
         its.into_iter().map(|n| n.1).collect()
     }
 
+    /// Why: `place` is the one door an operator changes the list by, and what it refuses is what
+    /// keeps an acknowledged batch readable (ListChange rule `one_out`): a node that is down goes
+    /// out alone. One it refused though every node taken out answers, or alone, would leave a
+    /// dead machine on the list for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn place_takes_out_a_node_that_is_down_only_alone() {
+        let c = cluster(4, &DOMAINS);
+        let mut nodes = vec![];
+        for i in 0..4 {
+            nodes.push(start(&c, i).await);
+        }
+        settle(&nodes).await;
+        nodes.pop().unwrap().shutdown().await; // node 3, which the cluster file does not name
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cluster.json");
+        let addrs: Vec<String> = c.addrs[..3].iter().map(|a| a.to_string()).collect();
+        let named = serde_json::json!({"token": "secret-token", "nodes": addrs});
+        std::fs::write(&file, named.to_string()).unwrap();
+        let place = async |ids: &[u32]| {
+            let to = dir.path().join("nodes.json");
+            std::fs::write(&to, serde_json::to_vec(&list(&c, ids)).unwrap()).unwrap();
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_leader0-node"))
+                .args(["place", "--cluster"])
+                .arg(&file)
+                .arg("--nodes")
+                .arg(&to)
+                .output()
+                .await
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.success(), said)
+        };
+        let mc = client(&c).await;
+        let version = async || match mc.control(0, &Control::Placement).await.unwrap() {
+            ControlResp::Placement { version, .. } => version,
+            r => panic!("{r:?}"),
+        };
+
+        let (given, said) = place(&[0, 1]).await;
+        assert!(!given && said.contains("node 3 does not answer"), "{said}");
+        assert_eq!(version().await, 0, "a refused list is given to no node");
+        let (given, said) = place(&[0, 1, 2]).await;
+        assert!(given, "{said}");
+        assert_eq!(version().await, 1);
+    }
+
     /// Why: how many nodes a stream is on came from each node's own config, and nothing
     /// checked the configs against each other: nodes that differed stored a stream in
     /// different places, and appends through them were not acknowledged. The list says it
