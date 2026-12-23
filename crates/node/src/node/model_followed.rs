@@ -736,6 +736,18 @@ async fn a_cap_s_pass_whose_copies_the_log_has_no_room_for_makes_none() {
 /// and only the delete's segments wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rewrite_that_waits_for_room_lets_the_cap_drop_with_its_copies() {
+    // (no room on the volume; room in the log for the cap's copies and not for the rewrite's
+    // too; room for both)
+    for (free, segments, waits) in [
+        (Some(0), None, true),
+        (None, Some(4), true),
+        (None, None, false),
+    ] {
+        waits_or_not(free, segments, waits).await;
+    }
+}
+
+async fn waits_or_not(free: Option<u64>, segments: Option<u64>, waits: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut c = config(dir.path());
     c.tail_cache_bytes = 0;
@@ -758,12 +770,18 @@ async fn a_rewrite_that_waits_for_room_lets_the_cap_drop_with_its_copies() {
     node.wal.seal_when_ready().await.unwrap();
     node.store.absorb();
     let first = node.wal.reader.first_lsn();
-    node.free_seen.store(0, Ordering::Relaxed);
+    node.free_seen
+        .store(free.unwrap_or(u64::MAX), Ordering::Relaxed);
+    if let Some(n) = segments {
+        let room = node.wal.stats.room.load(Ordering::Relaxed);
+        node.wal.stats.room_less.store(room - n, Ordering::Relaxed);
+    }
     node.apply_retention_at(T0 + WITHIN).await.unwrap();
     let waiting = node.metrics();
-    assert!(
+    assert_eq!(
         !waiting.contains("leader0_deleted_rewrite_waiting_bytes 0\n"),
-        "the rewrite waits"
+        waits,
+        "the rewrite waits: {free:?} {segments:?}"
     );
     assert!(node.wal.reader.first_lsn() > first, "the cap dropped");
     assert!(read(&node, STREAMS[2]) == held, "with its copies");

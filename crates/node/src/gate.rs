@@ -90,7 +90,10 @@ impl Gate {
     }
 
     fn log_room(&self) -> u64 {
-        self.log.room.load(Ordering::Relaxed)
+        let room = self.log.room.load(Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-util"))]
+        let room = room.saturating_sub(self.log.room_less.load(Ordering::Relaxed));
+        room
     }
 
     /// Whether the log would have room for fewer segments than its reserve once `pending` bytes
@@ -290,6 +293,8 @@ mod props {
         prop_oneof![
             (1..64u64).prop_map(Step::Admit),
             (1..64u64).prop_map(Step::Repair),
+            // (a page of many segments' worth)
+            (512..2048u64).prop_map(Step::Repair),
             any::<usize>().prop_map(Step::Done),
             (0..256u64).prop_map(Step::Free),
             (0..256u64).prop_map(Step::Memory),

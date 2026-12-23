@@ -890,7 +890,8 @@ enum Succ {
     Absent,
     /// A spare renamed there, its header not written.
     Bare,
-    /// Its header names the LSN the log ended at when it was written.
+    /// Its header names the LSN the log ended at when it was written (`recs1`: only a listed
+    /// successor holds any).
     Headed(u8),
 }
 
@@ -902,7 +903,7 @@ struct FullState {
     up: bool,
     /// The log refuses every write until a restart (`Log::failed`).
     fenced: bool,
-    /// Segments the manifest has room for (the older ones it lists only take room).
+    /// Segments the manifest has room for, 1 at most (the older ones it lists only take room).
     room: u8,
     /// The successor's name in the page cache and on disk.
     mem: Succ,
@@ -945,10 +946,6 @@ impl FullRoll {
         sync_removal: true,
     };
 
-    fn end(s: &FullState) -> u8 {
-        s.recs1 + s.recs2
-    }
-
     /// `Log::open`, as a crash left the disk.
     fn open(&self, s: &FullState) -> FullState {
         let mut ns = *s;
@@ -960,8 +957,8 @@ impl FullRoll {
             Succ::Absent => {}
             // a roll that crashed before its header: back to the pool, durably
             Succ::Bare => (ns.mem, ns.disk) = (Succ::Absent, Succ::Absent),
-            Succ::Headed(base) if base != Self::end(s) => ns.refused = true,
-            Succ::Headed(_) if s.room > 0 => (ns.listed, ns.room) = (true, s.room - 1),
+            Succ::Headed(base) if base != s.recs1 => ns.refused = true,
+            Succ::Headed(_) if s.room > 0 => (ns.listed, ns.room) = (true, 0),
             Succ::Headed(_) if !self.shed => ns.refused = true,
             Succ::Headed(_) if !self.remove => {}
             Succ::Headed(_) => {
@@ -992,7 +989,6 @@ impl Model for FullRoll {
         };
         let stuck = FullState {
             up: false,
-            mem: Succ::Headed(1),
             disk: Succ::Headed(1),
             ..up
         };
@@ -1033,10 +1029,10 @@ impl Model for FullRoll {
                 }
                 1 => step(&|n| (n.pc, n.disk) = (2, n.mem)),
                 2 => step(&|n| {
-                    n.mem = Succ::Headed(Self::end(n));
+                    n.mem = Succ::Headed(n.recs1);
                     (n.pc, n.disk) = (3, n.mem);
                 }),
-                3 if s.room > 0 => step(&|n| (n.pc, n.listed, n.room) = (0, true, n.room - 1)),
+                3 if s.room > 0 => step(&|n| (n.pc, n.listed, n.room) = (0, true, 0)),
                 3 => step(&|n| n.fenced = true),
                 _ => step(&|n| (n.pc, n.disk) = (0, n.mem)),
             }

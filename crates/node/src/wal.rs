@@ -144,6 +144,9 @@ pub struct WalStats {
     /// The segments its manifest has room for beside them (`leader0_storage::Stats::room`): what
     /// the write gate guards of the log.
     pub room: AtomicU64,
+    /// Test hook: how much less of it the write gate sees (the log publishes `room` itself).
+    #[cfg(any(test, feature = "test-util"))]
+    pub room_less: AtomicU64,
     /// Spare segments written with zeros, not reserved by `fallocate`
     /// (`leader0_spares_zeroed_total`).
     pub spares_zeroed: AtomicU64,
