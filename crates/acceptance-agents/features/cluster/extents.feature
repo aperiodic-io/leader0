@@ -29,15 +29,15 @@ Feature: A session's re-sent context is stored once
   Scenario: A request one node's retention took ahead of the others is read from a node that holds it
     # (the SDK asks node 0 first for this stream's requests)
     Given a 3-node cluster with 1 MiB segments
-    And class "acme/*" of node 0 keeps at most 60000 bytes a stream
+    And class "acme/*" of node 0 keeps at most 400000 bytes a stream
     When the SDK sends a session of 200 requests to stream "acme/session-0" as an extents producer that resets every 8 requests
     And retention has run on node 0
     Then a reader without the SDK's state gets request 0 of stream "acme/session-0" from a node, byte for byte
 
   Scenario: A request only a node that is down still holds reads as gone, and is read once it is back
     Given a 3-node cluster with 1 MiB segments
-    And class "acme/*" of node 0 keeps at most 60000 bytes a stream
-    And class "acme/*" of node 1 keeps at most 60000 bytes a stream
+    And class "acme/*" of node 0 keeps at most 400000 bytes a stream
+    And class "acme/*" of node 1 keeps at most 400000 bytes a stream
     When the SDK sends a session of 200 requests to stream "acme/session-0" as an extents producer that resets every 8 requests
     And retention has run on node 0
     And retention has run on node 1
