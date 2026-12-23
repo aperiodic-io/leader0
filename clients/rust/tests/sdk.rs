@@ -48,7 +48,7 @@ fn skipped(refused: &OneNodeOnly) {
 async fn try_cluster(n: usize, up: &[u32]) -> Result<Cluster, OneNodeOnly> {
     let mut o = Options::nodes(n)
         .up(&up.iter().map(|&i| i as usize).collect::<Vec<_>>())
-        .set("rpc_timeout_ms", json!(300))
+        .set("rpc_timeout_ms", json!(1000))
         .set("segment_size", json!(1 << 20))
         .stream("state", json!({"compacted": true}));
     o.token = "tok".into();

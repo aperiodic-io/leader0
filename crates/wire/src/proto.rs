@@ -1666,6 +1666,8 @@ pub enum Control {
         prefixes: Vec<String>,
         level: Option<crate::control::Level>,
         token: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        take: bool,
     },
     /// Whether this node goes by the suspension of `prefix` that the run of `token` made, and
     /// has answered each request it admitted before (the Suspend model, Say:

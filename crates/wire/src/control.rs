@@ -70,11 +70,22 @@ pub enum Command {
     /// with None lifts it, for all of them or none. `token`: the operator's run's, one for each
     /// prefix; refused below one the state has seen for a prefix, so that a command of a run
     /// that died changes nothing when it arrives late (the Suspend model, `token`:
-    /// crates/models/src/suspend.rs). Every node of the cluster runs a version that knows it.
+    /// crates/models/src/suspend.rs). `take`: a prefix that is not suspended as this is applied
+    /// stays so, its token raised all the same: a run that goes on from one that died finds what
+    /// that one left, and nothing of it changes that after (the model, `as_it_is`). Every node of
+    /// the cluster runs a version that knows it.
     Suspend {
         prefixes: Vec<String>,
         level: Option<Level>,
         token: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        take: bool,
+    },
+    /// The tenant's audit stream goes to `seq` already (it was brought from another cluster): the
+    /// next record of it is numbered from there, or from where it is if that is further.
+    Audited {
+        tenant: String,
+        seq: u64,
     },
     /// `command` about a tenant whose prefix `<tenant>/` the run `token` has suspended: applied
     /// under that run's suspension only (the Frozen model, `under` and `by_token`:
@@ -94,16 +105,13 @@ pub enum Command {
 
 impl Command {
     /// Whether a client may send this (an operator's command): not one of the audit log's own,
-    /// which a node sends (`Logged`, `Drained`, `StreamDeleted`). A run that brings a tenant's
-    /// audit stream says with a `Drained` of its own how far that goes.
+    /// which a node sends (`Logged`, `Drained`, `StreamDeleted`).
     pub fn from_clients(&self) -> bool {
         match self {
             Command::Logged { .. } | Command::Drained { .. } | Command::StreamDeleted { .. } => {
                 false
             }
-            Command::Under { command, .. } => {
-                matches!(**command, Command::Drained { .. }) || command.from_clients()
-            }
+            Command::Under { command, .. } => command.from_clients(),
             _ => true,
         }
     }
@@ -115,6 +123,7 @@ impl Command {
             Command::IssueKey { tenant, .. }
             | Command::RevokeKey { tenant, .. }
             | Command::SetClass { tenant, .. }
+            | Command::Audited { tenant, .. }
             | Command::SetArchive { tenant, .. } => Some(tenant),
             Command::StreamDeleted { stream } => stream.split_once('/').map(|s| s.0),
             // (the deleted ids' is no tenant's)

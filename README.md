@@ -276,7 +276,8 @@ see [what it serves and refuses](docs/KAFKA-COMPATIBILITY.md). The detailed
 Start with the [documentation home](https://leader0.com/docs/), then choose a path:
 
 - **Run agent sessions:** [quickstart of the HTTP door](docs/QUICKSTART.md),
-  [sessions on one node](docs/SESSION-LOG.md), [owned streams and forks](docs/FORKS.md), the
+  [sessions on one node](docs/SESSION-LOG.md), [owned streams and forks](docs/FORKS.md),
+  [Durable Streams](docs/DURABLE-STREAMS.md), the
   [model providers' proxy](docs/PROXY.md), [session digests](docs/DIGEST.md),
   [querying traces](docs/QUERY-TRACES.md), the [trace router](docs/TRACE-ROUTER.md) and a
   [Claude Agent SDK session store](docs/CLAUDE-AGENT-SDK.md).

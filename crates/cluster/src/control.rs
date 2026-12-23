@@ -355,7 +355,8 @@ impl<T: Tenancy> StateOf<T> {
                 prefixes,
                 level,
                 token,
-            } => return self.suspend(prefixes, *level, *token),
+                take,
+            } => return self.suspend(prefixes, *level, *token, *take),
             _ => {
                 let c = self.thawed(c)?;
                 let base = self.list_bytes() + self.suspended_bytes();
@@ -387,29 +388,38 @@ impl<T: Tenancy> StateOf<T> {
 
     /// The tenant's command in `c`, if the tenant's suspension lets it through: a tenant whose
     /// streams are suspended stands still, but for the run that suspended them (the Frozen model:
-    /// `frozen`, `applied`, `under`, `by_token`). (A record that is stored is drained all the same.)
+    /// `frozen`, `applied`, `under`, `by_token`). One about several (`Restore`) goes if it may
+    /// for each. (A record that is stored is drained all the same.)
     fn thawed<'a>(&self, c: &'a Command) -> Result<&'a Command, &'static str> {
         let (token, c) = match c {
             Command::Under { token, command } => (Some(*token), &**command),
             _ => (None, c),
         };
-        let tenant = match (token, c) {
-            (Some(_), Command::Drained { tenant, .. }) => Some(&tenant[..]),
-            (None, Command::Logged { command, .. }) => command.tenant(),
-            _ => c.tenant(),
+        let what = match (token, c) {
+            (None, Command::Logged { command, .. }) => &**command,
+            _ => c,
         };
-        let prefix = tenant.map(|t| format!("{t}/"));
-        let of = |(p, s): (&String, &Suspension)| {
-            let on = s.level.is_some() && prefix.as_ref()?.starts_with(p);
-            on.then_some(s.token)
+        let about: Vec<&str> = match what {
+            Command::Restore { commands } => commands.iter().filter_map(Command::tenant).collect(),
+            _ => what.tenant().into_iter().collect(),
         };
-        let mut runs = self.suspended.iter().filter_map(of).peekable();
-        match (token, runs.peek().copied()) {
-            (None, None) => Ok(c),
-            (None, Some(_)) => Err(FROZEN),
+        let runs = |tenant: &str| -> Vec<u64> {
+            let prefix = format!("{tenant}/");
+            let on = (self.suspended.iter())
+                .filter(|(p, s)| s.level.is_some() && prefix.starts_with(p.as_str()));
+            on.map(|(_, s)| s.token).collect()
+        };
+        match token {
+            None if about.iter().all(|t| runs(t).is_empty()) => Ok(c),
+            None => Err(FROZEN),
             // (another run's too: the tenant is that one's to find still)
-            (Some(t), Some(_)) if runs.all(|r| r == t) => Ok(c),
-            (Some(_), _) => Err(NOT_UNDER),
+            Some(token) => {
+                let ours = |r: Vec<u64>| !r.is_empty() && r.iter().all(|t| *t == token);
+                match !about.is_empty() && about.iter().all(|t| ours(runs(t))) {
+                    true => Ok(c),
+                    false => Err(NOT_UNDER),
+                }
+            }
         }
     }
 
@@ -419,6 +429,7 @@ impl<T: Tenancy> StateOf<T> {
         prefixes: &[String],
         level: Option<Level>,
         token: u64,
+        take: bool,
     ) -> Result<(), &'static str> {
         // (`__` is the nodes' own streams: every reader's positions, every delete)
         let named = |p: &String| {
@@ -430,18 +441,27 @@ impl<T: Tenancy> StateOf<T> {
         if prefixes.is_empty() || !prefixes.iter().all(named) {
             return Err("no prefix, or one that is empty, too long or the nodes' own");
         }
+        // (taken over, one that is not suspended stays so: the model, `as_it_is`)
+        let on = |p: &String| (self.suspended.get(p)).is_some_and(|s| s.level.is_some());
+        let of = |p: &String| level.filter(|_| !take || on(p));
         // (within a run only onward, writes, reads, lifted: a command that arrives twice, its
         // second time late, puts back nothing, and a node's word for the run stays good:
         // `leader0_node`'s `suspend::Admissions::drained`)
-        let onward = |s: &Suspension| s.level.is_some() && (level.is_none() || s.level <= level);
-        let gone = |s: &Suspension| s.token > token;
-        let again = |s: &Suspension| s.token == token && s.level != level && !onward(s);
-        let seen = |p: &String| (self.suspended.get(p)).is_some_and(|s| gone(s) || again(s));
+        let seen = |p: &String| {
+            let level = of(p);
+            let onward =
+                |s: &Suspension| s.level.is_some() && (level.is_none() || s.level <= level);
+            let again = |s: &Suspension| s.token == token && s.level != level && !onward(s);
+            (self.suspended.get(p)).is_some_and(|s| s.token > token || again(s))
+        };
         if prefixes.iter().any(seen) {
             return Err("a later run, or this one since, has suspended or lifted it");
         }
         let mut suspended = self.suspended.clone();
-        suspended.extend((prefixes.iter()).map(|p| (p.clone(), Suspension { token, level })));
+        suspended.extend((prefixes.iter()).map(|p| {
+            let level = of(p);
+            (p.clone(), Suspension { token, level })
+        }));
         let grows = suspended.len() > self.suspended.len();
         let was = std::mem::replace(&mut self.suspended, suspended);
         if grows && (self.suspended.len() > PREFIXES || self.bytes() > MAX_STATE_BYTES) {
@@ -1012,6 +1032,7 @@ mod props_core {
             prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             level,
             token,
+            take: false,
         }
     }
 
@@ -1019,25 +1040,36 @@ mod props_core {
         /// Why: whoever copies a prefix's streams while its writes are suspended loses what is
         /// written if a command of a run that died lifts it late. Each prefix goes by the
         /// highest token it has seen, and by how far that run got (writes, reads, lifted) and
-        /// never back; a command is taken whole or not at all; and a snapshot holds it all, in a format that a node which would drop it refuses.
+        /// never back; one that a run takes over is suspended if it was, and its earlier run changes
+        /// it no more; a command is taken whole or not at all; and a snapshot holds it all, in a
+        /// format that a node which would drop it refuses.
         #[test]
         fn a_prefix_goes_by_the_latest_run_s_last_command(
-            cs in proptest::collection::vec((1u8..8, 0u8..3, 0u64..4), 0..20),
+            cs in proptest::collection::vec((1u8..8, 0u8..3, 0u64..4, proptest::bool::weighted(0.3)), 0..20),
         ) {
             let names = ["a/", "a/b/", "\"\u{1}/"];
             let (mut state, mut want) = (Core::default(), BTreeMap::new());
-            for (which, level, token) in cs {
+            for (which, level, token, take) in cs {
                 let of = (0..3).filter(|i| which & (1 << i) != 0).map(|i| names[i]);
                 let of: Vec<&str> = of.collect();
                 let level = [None, Some(Level::Writes), Some(Level::Reads)][level as usize];
                 let step = |l: Option<Level>| [Some(Level::Writes), Some(Level::Reads), None]
                     .iter().position(|x| *x == l);
+                let to = |p: &&str, want: &BTreeMap<&str, (u64, Option<Level>)>| match take {
+                    true => want.get(p).and_then(|w| w.1).and(level),
+                    false => level,
+                };
                 let taken = of.iter().all(|p| want.get(p).is_none_or(|w: &(u64, _)| {
-                    (w.0, step(w.1)) <= (token, step(level))
+                    (w.0, step(w.1)) <= (token, step(to(p, &want)))
                 }));
-                proptest::prop_assert_eq!(state.apply(&suspend(&of, level, token)).is_ok(), taken);
+                let mut c = suspend(&of, level, token);
+                if let Command::Suspend { take: t, .. } = &mut c {
+                    *t = take;
+                }
+                proptest::prop_assert_eq!(state.apply(&c).is_ok(), taken);
                 if taken {
-                    want.extend(of.iter().map(|p| (*p, (token, level))));
+                    let of: Vec<_> = of.iter().map(|p| (*p, (token, to(p, &want)))).collect();
+                    want.extend(of);
                 }
                 for p in names {
                     let is = state.suspension(p).map(|s| (s.token, s.level));
@@ -1120,18 +1152,21 @@ mod props_core {
                     proptest::prop_assert_eq!(&state.ext, &want);
                 }
                 // (a record that is stored is drained whatever is suspended)
-                let drained = Command::Drained { tenant, seq: 0 };
+                let drained = Command::Drained { tenant: tenant.clone(), seq: 0 };
                 proptest::prop_assert_ne!(state.apply(&drained), Err(FROZEN));
-                let command = Box::new(drained);
+                // (and one about two tenants goes if it may for both: the deleted ids' part)
+                let commands = [tenant, "c".to_string()].map(|id| Command::CreateTenant { id });
+                let both = Command::Restore { commands: commands.to_vec() };
+                proptest::prop_assert_eq!(state.apply(&both) == Err(FROZEN), !on.is_empty());
+                let command = Box::new(both);
                 let said = state.apply(&Command::Under { token, command });
-                let ours = !on.is_empty() && on.iter().all(|t| *t == token);
-                proptest::prop_assert_eq!(said == Err(NOT_UNDER), !ours);
+                proptest::prop_assert_eq!(said, Err(NOT_UNDER));
             }
         }
     }
 
-    /// Why: a client that could send the audit log's own commands would write a tenant's history,
-    /// and a run that brings a tenant says how far its history goes. And a Core node stops at a
+    /// Why: a client that could send the audit log's own commands would write a tenant's history, or
+    /// drop a record of it that waits; a run's command is no way around that. And a Core node stops at a
     /// tenant's command under a run as at the command itself.
     #[test]
     fn a_run_s_command_is_let_through_and_served_as_what_it_holds() {
@@ -1149,7 +1184,13 @@ mod props_core {
             at_ms: 1,
             command: Box::new(create()),
         };
-        assert!(under(create()).from_clients() && under(drained()).from_clients());
+        assert!(under(create()).from_clients() && !under(drained()).from_clients());
+        let audited = Command::Audited {
+            tenant: id(),
+            seq: 7,
+        };
+        assert_eq!(audited.tenant(), Some("a"));
+        assert!(under(audited).from_clients());
         assert!(!drained().from_clients() && !logged.from_clients());
         assert!(!under(logged).from_clients());
         assert!(
