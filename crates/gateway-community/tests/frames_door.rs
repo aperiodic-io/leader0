@@ -390,7 +390,10 @@ mod props_gateway {
             // what is not about one stream, and what a node says to a node
             forbidden(mc.call(0, Kind::Control, ctl(Control::Status)).await);
             forbidden(mc.call(0, Kind::Control, ctl(Control::Repair)).await);
-            forbidden(mc.call(0, Kind::Control, ctl(Control::Placement)).await);
+            forbidden(
+                mc.call(0, Kind::Control, ctl(Control::Placement { have: None }))
+                    .await,
+            );
             forbidden(
                 mc.call(
                     0,

@@ -89,6 +89,8 @@ class Leader0Error(Exception):
         super().__init__(message)
         self.status = status
         self.code = code
+        # the answer's headers (none: made here)
+        self.headers = http.client.HTTPMessage()
 
 
 class Unauthorized(Leader0Error):
@@ -442,6 +444,7 @@ class Leader0:
         except (ValueError, KeyError, TypeError, AttributeError):
             body, said, code = {}, f"HTTP {res.status}", None
         e: Leader0Error = _CODED.get(code, _TYPED.get(res.status, Leader0Error))(res.status, said, code)
+        e.headers = res.headers
         for field in ("epoch", "next_seq", "deleted_below", "len"):
             if field in body:
                 setattr(e, field, body[field])
