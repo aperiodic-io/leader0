@@ -6,6 +6,13 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
+- The gateway's OTLP door fills `conversationId`, `operationName`, `requestModel`,
+  `inputTokens` and `outputTokens` (the `otel_traces` table's columns) from LangSmith's,
+  OpenInference's and Traceloop's attributes too, and files a record by their session ids
+  ([docs/OTLP.md](docs/OTLP.md)). A span or log record of Claude Code's `session.id` now has a
+  `conversationId`. A log record of no conversation and no trace, refused before, is stored in
+  `<prefix>/services/<service.name>`.
+
 - A cluster has up to 128 nodes, of any ids below 2^31; it had 32, of ids 0 to 31. The
   tests run one of 40. `leader0-node init --nodes N` writes the configs, and a node refuses more by
   name. Upgrade every node to this release before you give the cluster a list of more than 32 nodes

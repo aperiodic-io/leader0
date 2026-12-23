@@ -3,6 +3,7 @@
 A node writes the spans and log records that the [HTTP door](QUICKSTART.md) takes at
 `POST /v1/traces` and `POST /v1/logs` (OTLP/HTTP) as two Delta tables on an object store or a
 directory, read in place by any engine that reads Delta. No leader0 process serves a query.
+[OTLP](OTLP.md) says which attributes of which convention fill which column.
 
 ## Turn it on
 

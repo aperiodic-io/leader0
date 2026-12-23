@@ -132,9 +132,9 @@ The test's gateway speaks `http`; an `https` one also needs a `backendTLS` polic
 <!-- tool: agent-router nightly -->
 
 `aigw run` takes the standard OTLP variables. Its logs and metrics exporters are turned off:
-it logs over gRPC only, and the gateway takes no metrics. Its spans follow OpenInference, so the
-prompt and reply are attributes (`llm.input_messages.*`, `llm.output_messages.*`), not message
-fields. Tested with the `aigw` 1.3.0 release, which downloads its Envoy on the first run
+it logs over gRPC only, and the gateway takes no metrics. Its spans follow OpenInference: the
+model and the token counts arrive as fields, the prompt and reply as attributes
+(`llm.input_messages.*`, `llm.output_messages.*`), not message fields. Tested with the `aigw` 1.3.0 release, which downloads its Envoy on the first run
 (so CI runs it by hand, not on each pull request).
 
 ```sh
