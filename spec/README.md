@@ -5522,7 +5522,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | Model | Protocol | Model's file | Code, and its test against the model's rules |
 |---|---|---|---|
 | `Door` | a client that encodes its own events and retries them over HTTP with an idempotency key | `crates/models/src/client_agents.rs` | `http::append` in `crates/gateway`; `http::model::an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry` |
-| `DoorRoom` | the door's room for requests in flight, against clients that send a head and no body | `crates/models/src/door_room.rs` | `http::body`; `http::model::a_head_with_no_body_holds_no_room_a_ready_append_needs`, `two_bodies_that_fit_one_at_a_time_are_both_served`; `crates/agents`: `a2a::model::a_message_holds_its_room_until_its_task_is_stored`, `tasks::model::a_task_holds_its_request_s_room_until_it_is_stored_and_no_longer`, `tests/follow_memory.rs` (`let_go`: what requests that wait hold, measured) |
+| `DoorRoom` | the door's room for requests in flight, against clients that send a head and no body; more room for what a body decodes to is taken without waiting (`extra_try`; waited for: `MC_door_room_extra_after`; not counted: `MC_door_room_extra_uncounted`) | `crates/models/src/door_room.rs` | `http::body`; `http::model::a_head_with_no_body_holds_no_room_a_ready_append_needs`, `two_bodies_that_fit_one_at_a_time_are_both_served`; `crates/otlp`: `props::a_request_takes_room_for_what_it_decodes_to`, `model::a_protobuf_request_holds_what_it_decodes_to_until_it_is_stored`; `crates/agents`: `a2a::model::a_message_holds_its_room_until_its_task_is_stored`, `tasks::model::a_task_holds_its_request_s_room_until_it_is_stored_and_no_longer`, `tests/follow_memory.rs` (`let_go`: what requests that wait hold, measured) |
 | `mailbox` | request and reply by correlation id | `crates/models/src/mailbox.rs` | the SDKs' |
 | `Journal` | a journal of tool calls over an owned stream | `crates/models/src/journal.rs` | the SDKs' |
 | `session` | an agent framework's session over an owned stream | `crates/models/src/session.rs` | the SDKs' |
@@ -5535,6 +5535,7 @@ owned streams. Their protocols are modelled, and each model names the function i
 | `Tasks` | MCP tasks in owned streams | `crates/models/src/tasks.rs` | `tasks` in `crates/agents`: `tasks::props`, `tasks::model` |
 | `OtlpRetry` | an exporter's retries of a span | `crates/models/src/otlp.rs` | `crates/otlp`: `props_route`, `model` |
 | `TraceRouter` | a span teed to a route stream and delivered to each destination by a leased worker: at least once, dead-lettered before it is passed; workers that find a lease free together do not both take it (`claim_once`, off: `MC_router_unconditional_claim`) | `crates/models/src/router.rs` | `crates/router`: `props`, `model` |
+| `RouterLease` | the router's lease on a stream that was deleted once: a look at who holds it passes the delete's epoch and no owner's, so it fences no holder (`probe_deleted_only`, off: `MC_router_lease_probe_past_fence`) and waits one lease time, not two (`look_past_delete`, off: `MC_router_lease_delete_for_fence`) | `crates/models/src/router_lease.rs` | `crates/router`: `model::a_lease_whose_stream_was_deleted_is_taken_after_one_ttl` |
 
 What the code is checked for beyond them:
 

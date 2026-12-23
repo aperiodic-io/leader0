@@ -13,6 +13,17 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
   reads both.
 
+- The OTLP door counts what a protobuf request decodes to in the door's room (`inflight_bytes`): a
+  request that finds no room for it is told to come back (503), and one that decodes to more than
+  the whole room is refused (413). When one stream of a batch refuses its spans for good (it has an
+  owner, or the tenant is at its quota), the batch's other spans are stored and the answer is a
+  partial success; before, it was 503 or the quota's refusal for the whole batch.
+
+- The trace router sends a batch 20 times by default (`max_attempts`), over 5 to 11 minutes,
+  before it dead-letters it; before, 8 times over about 13 seconds. An event that does not decode
+  is dead-lettered alone, not with its batch, and a lease on a stream that was deleted once is
+  taken over after one lease time, not two.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
