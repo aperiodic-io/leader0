@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The C and C++ SDKs' gate, as CI's c-client job runs it (in this repository and in the public
+# The C and C++ SDKs' gate, as CI's clients job runs it (in this repository and in the public
 # one): from the repository's root, with $LEADER0_NODE the node the acceptance scenarios run.
 #   clients/c/ci.sh [build dir]
 # Each step builds its own tree under the build dir (default: a temporary one):
