@@ -2590,6 +2590,22 @@ pub async fn sdk_too_few_answered(w: &mut Mesh, stream: String, i: usize) {
     }
 }
 
+/// An SDK reader of a cluster whose one node up heard no peer since it started: it waits, and is
+/// not told it read everything (the list of nodes may have changed while that node was down).
+#[then(
+    regex = r#"^an SDK reader of stream "([\w/-]+)" that asks node (\d+) first is told no node says where the stream is$"#
+)]
+pub async fn sdk_no_node_says(w: &mut Mesh, stream: String, i: usize) {
+    let mut nodes: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
+    nodes.rotate_left(i);
+    let client = leader0_client::Client::connect(&nodes, &w.token).unwrap();
+    let mut c = client.consumer_at(&stream, Default::default());
+    match c.poll(1 << 20).await {
+        Err(e) => assert!(format!("{e:#}").contains("waits for a node"), "{e:#}"),
+        Ok(evs) => panic!("{} events read, or caught up", evs.len()),
+    }
+}
+
 /// A second leader0-node on node `i`'s data directory: node `i`'s config with ports of its own.
 /// It exits, not successfully and within `secs`, with `msg` in its log (and node `i` is not
 /// touched: the steps after say so).
@@ -3947,7 +3963,13 @@ pub async fn voters_of_the_list(w: &mut Mesh, secs: u64, count: usize) {
         for i in (0..w.n).filter(|&i| w.is_up(i)) {
             let r = w
                 .client()
-                .control(i, &Control::Placement { have: None })
+                .control(
+                    i,
+                    &Control::Placement {
+                        have: None,
+                        last: None,
+                    },
+                )
                 .await;
             if let Ok(ControlResp::Placement { version, nodes, .. }) = r
                 && version > newest
@@ -8210,12 +8232,53 @@ pub async fn place_forced_says(w: &mut Mesh) {
     );
 }
 
+#[then(
+    regex = r"^the operator giving the list of nodes ([\d, and]+) is refused, as node (\d+) is down and node (\d+) is taken out with it$"
+)]
+pub async fn place_out_with_down(w: &mut Mesh, list: String, down: usize, other: usize) {
+    let (ok, said, err) = try_place(w, members(w, ids(&list).into_iter()), false);
+    assert!(!ok, "{said}");
+    // which is down, what the list takes out, what it can lose, and what to do instead
+    assert!(
+        err.contains(&format!("node {down} does not answer")),
+        "{err}"
+    );
+    let out = format!("{:?}", [other.min(down), other.max(down)]);
+    assert!(err.contains(&format!("takes out nodes {out}")), "{err}");
+    assert!(err.contains("lose acknowledged events"), "{err}");
+    assert!(err.contains("--force"), "{err}");
+}
+
+#[when(regex = r"^the operator forces the list of nodes ([\d, and]+)$")]
+pub async fn place_nodes_forced(w: &mut Mesh, list: String) {
+    let (ok, said, err) = try_place(w, members(w, ids(&list).into_iter()), true);
+    assert!(ok, "{said}{err}");
+    w.placed = said;
+}
+
+#[then(regex = r"^the command says acknowledged events may be lost, as node (\d+) is down$")]
+pub async fn place_nodes_forced_says(w: &mut Mesh, down: usize) {
+    let said = &w.placed;
+    assert!(
+        said.contains(&format!("node {down} does not answer")),
+        "{said}"
+    );
+    assert!(said.contains("--force"), "{said}");
+    assert!(said.contains("may lose acknowledged events"), "{said}");
+}
+
 #[then(regex = r"^every node up goes by list (\d+)$")]
 pub async fn up_goes_by(w: &mut Mesh, version: u64) {
     for i in (0..w.n).filter(|&i| w.is_up(i)) {
         match w
             .client()
-            .control(i, &Control::Placement { have: None })
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
             .await
             .unwrap()
         {
@@ -9646,7 +9709,13 @@ pub async fn history_checks_out(w: &mut Mesh) {
 pub async fn list_of(w: &Mesh, i: usize) -> (u64, Vec<u32>) {
     match w
         .client()
-        .control(i, &Control::Placement { have: None })
+        .control(
+            i,
+            &Control::Placement {
+                have: None,
+                last: None,
+            },
+        )
         .await
     {
         Ok(ControlResp::Placement { version, nodes, .. }) => {

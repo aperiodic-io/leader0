@@ -23,6 +23,12 @@ enterprise = []
 # the simulated host's disk (`leader0-storage`'s).
 sim = ["leader0-wire/sim", "leader0-storage/sim"]
 
+# The export's compactor, a process of its own beside the nodes (`export::compactor`)
+[[bin]]
+name = "leader0-export-compactor"
+path = "src/bin/leader0-export-compactor.rs"
+required-features = ["export"]
+
 [dependencies]
 leader0-storage = { path = "../storage" }
 leader0-wire = { path = "../wire", default-features = false }
@@ -75,3 +81,8 @@ workspace = true
 [[test]]
 name = "addon"
 required-features = ["test-util"]
+
+# (the export's compactor, its binary)
+[[test]]
+name = "compactor"
+required-features = ["export"]

@@ -21,6 +21,7 @@ mod deletes;
 mod editions;
 mod emptiest;
 mod export;
+mod export_compactor;
 mod export_iceberg;
 mod gate;
 mod groups;
@@ -29,6 +30,7 @@ mod identity;
 mod kafka;
 mod latest;
 mod list_pull;
+mod lists;
 mod livefeed;
 mod manifest_chain;
 mod mesh_a;
@@ -52,6 +54,7 @@ mod replicate_many;
 mod restore;
 mod scrub;
 mod seed;
+mod skips;
 mod storage;
 mod store;
 mod sync;
@@ -98,6 +101,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(kafka::cases());
     out.extend(seed::cases());
     out.extend(chunked_dedup::cases());
+    out.extend(skips::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
     out.extend(control::cases());
@@ -112,9 +116,11 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::takeover_cases());
     out.extend(export::shared_cases());
     out.extend(export::compact_cases());
+    out.extend(export_compactor::cases());
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
     out.extend(groups::cases());
+    out.extend(lists::cases());
     out.extend(list_pull::cases());
     out.extend(parallel_repair::cases());
     out.extend(livefeed::cases());
@@ -202,13 +208,15 @@ mod tests {
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 6),
                 ("export compact", export::compact_cases().len(), 11),
+                ("export compactor", export_compactor::cases().len(), 10),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("groups", groups::cases().len(), 32),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
-                ("list_pull", list_pull::cases().len(), 6),
+                ("lists", lists::cases().len(), 14),
+                ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
@@ -220,12 +228,12 @@ mod tests {
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),
-                ("owned_config", owned_config::cases().len(), 42),
+                ("owned_config", owned_config::cases().len(), 51),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 9),
-                ("owned_settle", owned_settle::cases().len(), 29),
+                ("owned_settle", owned_settle::cases().len(), 37),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
@@ -236,6 +244,7 @@ mod tests {
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
+                ("skips", skips::cases().len(), 7),
                 ("storage", storage::cases().len(), 23),
                 ("store", store::cases().len(), 39),
                 ("sync", sync::cases().len(), 12),

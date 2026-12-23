@@ -801,16 +801,19 @@ file edited and no node restarted.
   metered to that prefix's ledger (`GET /v1/usage` answers for it), and held to its class's
   `append_bytes_per_s` across the cluster (Fair shares).
 - **A batch sent again is metered once.** A node that held the batch answers `Duplicate` (as
-  durable as `Ok`), and the frames door meters `Ok` alone: once an append, if any node it was
-  sent to says so, after the tenant was answered too. A batch may be answered `Duplicate` every
-  time, and is then never metered, the tenant's favour, if it was first stored by an attempt that
-  ended `Unknown` (too few copies in time, or its answer to the gateway lost), if two nodes were
-  sent it at once (by its tenant, or by the gateway when the first was slow) and each held it when
-  the other's copy came, if a repair pass brought it to a peer before its own replicate did, or if
-  the gateway stopped before a slower node's `Ok`. A node of a release before this one says `Ok`
-  each time: until every node is upgraded, a batch sent again is metered again. One acknowledged on fewer copies than a majority of the stream's nodes and sent
-  again to a node that has none of them is new to it, `Ok`, and metered again. An event sent again
-  at the HTTP door with its `Idempotency-Key` is still metered each time.
+  durable as `Ok`), and an append of the frames door, or of the HTTP door with an
+  `Idempotency-Key`, is metered if any node it was sent to says `Ok`: once, after the tenant was
+  answered too. A batch may be answered `Duplicate` every time, and is then never metered, the
+  tenant's favour, if it was first stored by an attempt that ended `Unknown` (too few copies in
+  time, or its answer to the gateway lost), if two nodes were sent it at once (by its tenant, or by
+  the gateway when the first was slow) and each held it when the other's copy came, if a repair
+  pass brought it to a peer before its own replicate did, or if the gateway stopped before a slower
+  node's `Ok`. One acknowledged on fewer copies than a majority of the stream's nodes and sent
+  again to a node that has none of them is new to it, `Ok`, and metered again. An event the HTTP
+  door sends in several batches (over 1 MiB encoded) is metered by the request that is answered for
+  it and stored any of them (`Producer::stored`): twice if two at once stored some each, never if
+  one that failed stored all. That door's other appends, which have no identity of the client's,
+  are metered each time, one with a `Leader0-Dedup-Id` too.
 - **A tenant's quota** is its class's `stored_bytes` (`leader0-node class --stored-bytes`):
   the bytes its streams hold on the nodes' disks, every copy counted (a tenant on three
   copies stores three times its events, and is billed so). A gateway sums what each node
@@ -1509,7 +1512,8 @@ the nodes the list adds, and off the nodes it leaves out.
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. The ask names the list the asker goes by, by its
   version and a hash of all of it (of a config's list, all but the addresses), and a peer that
-  goes by that one says so in place of sending it (`NodeOf::ask_list`; ListPull,
+  goes by that one says so in place of sending it, with the list before for a node that has not
+  settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
   one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
   earlier list the node has not settled from names an id past 31;
@@ -1643,6 +1647,29 @@ the nodes the list adds, and off the nodes it leaves out.
   crates/models/src/owned.rs). The count alone, read from one node, let the copies change
   under it: raised from three to five, two of five took an append and it was acknowledged. An
   append a node answers fenced is not acknowledged: the owner steps down.
+- **A reader waits while a stream's copies are lowered.** A batch acknowledged on two of three
+  nodes may be missing from the third, and a reader of a stream on two nodes is caught up at one
+  "nothing more". So a node that has not settled since a list by which the stream was on more nodes
+  says nothing more of none, and names the nodes of that list too (`Node::fewer`, `Node::named`;
+  ListChange, crates/models/src/lists.rs): consumers get their events and are told they are caught
+  up only once the nodes settle. A node down through the change holds the settle up, and with it the
+  readers' end. An owner's majority is of the stream's nodes now (`ControlResp::nodes_now`) and of
+  each list its nodes name (below). A producer asks for two copies of a stream named on two nodes
+  or more: one opened before the nodes settle under a list that lowers its stream to one copy is
+  refused by the nodes on that list, as is one opened before the list. Open it again once they have
+  settled.
+- **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
+  knows no other address: by its own list the stream may be on fewer nodes than it is now.
+- **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is
+  an error, and the client asks its next address): the list may have changed while it was down.
+  While every other node is down, a new consumer therefore gets no event from a node that
+  restarted, not only no end, and a client given that node's address alone reads a compacted
+  stream's newest values from it alone: give clients several nodes' addresses.
+- **A node that does not answer is taken out alone**: `leader0-node place` refuses a list that takes
+  out a node that does not answer together with another. The other may have the only copy left of
+  what both acknowledged, and if it stops before it handed that off, the nodes left settle without
+  it and tell readers they are caught up (ListChange rule `one_out`). `--force` gives the list
+  anyway, says so, and can lose acknowledged events.
 - **One list at a time**: `leader0-node place` refuses a new list while more than one
   node has not settled under the one the cluster goes by, as the controller replaces a node
   only while every other has (`--force` gives it anyway, and says what it can lose). Lists
