@@ -743,7 +743,7 @@ impl Gateway {
     // Limitation: an empty read asks every node of the stream; keep the nodes for a while, as the
     // SDKs do, if tailing tenants' empty reads cost too much
     async fn poll(&self, stream: &str, first: usize, body: Bytes, id: u64) -> Result<Frame> {
-        let by = tokio::time::Instant::now() + self.mc.rpc_timeout * 5 / 6;
+        let (began, within) = (crate::clock::now(), self.mc.rpc_timeout * 5 / 6);
         let one = self
             .mc
             .ask_in_turn(first, Kind::Control, body.clone(), true, Ok);
@@ -760,7 +760,9 @@ impl Gateway {
             asking.spawn(async move { mc.raw(node, Kind::Control, body).await });
         }
         let (mut answered, mut refused) = (0, None);
-        while let Ok(Some(r)) = tokio::time::timeout_at(by, asking.join_next()).await {
+        while let Ok(Some(r)) =
+            tokio::time::timeout_at((began + within).into(), asking.join_next()).await
+        {
             let Ok(mut f) = r.context("a read")? else {
                 continue;
             };
@@ -1777,6 +1779,53 @@ mod model_latest {
         let mut c = sdk.consumer_at("acme/s", Default::default());
         let got = c.poll(1 << 20).await;
         assert!(got.as_ref().is_ok_and(|e| e.is_empty()), "{got:?}");
+    }
+
+    /// Why: one node has nothing more, one has not settled and one is frozen: too few can say, and
+    /// the door waited for the frozen one as long as the tenant's SDK waits for the door. The
+    /// tenant is told what the node that has not settled says, not that the door timed out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_too_few_nodes_answer_says_why_before_the_tenant_gives_up() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+        let mut nodes = vec![];
+        for settled in [true, false] {
+            let its = its.clone();
+            let node = node_of_frames(move |c| match c {
+                Control::Nodes { .. } => {
+                    let nodes = its.get()?.clone();
+                    let (dedup, earlier) = (None, 0);
+                    let r = ControlResp::Nodes {
+                        nodes,
+                        dedup,
+                        earlier,
+                    };
+                    Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
+                }
+                Control::ReadCursor { .. } if settled => Some((Kind::Batches, Bytes::new())),
+                _ => None,
+            });
+            nodes.push(node.await);
+        }
+        nodes.push(format!("tcp://{}", l.local_addr().unwrap()));
+        let member = |(addr, id): (&String, u32)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.clone(),
+        };
+        its.set(nodes.iter().zip(0..).map(member).collect())
+            .unwrap();
+        nodes.rotate_right(preferred("acme/s", 3));
+        let sdk = sdk_of(&nodes).await;
+        let read = Control::ReadCursor {
+            stream: "acme/s".into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let body = Bytes::from(serde_json::to_vec(&read).unwrap());
+        let e = sdk.mesh().call(0, Kind::Control, body).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "remote error: no");
     }
 
     /// Why: a commit names only writer logs its stream has, and the door asked one node which
