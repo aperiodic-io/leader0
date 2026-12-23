@@ -99,7 +99,8 @@ func TestAProducerRefusedGoesPastTheNewestEpochItsWriterHas(t *testing.T) {
 
 // Why: a producer's epoch after a refusal is above its own and above the newest a node named,
 // or the node refuses it again; and at least the clock, so a later producer of the writer still
-// fences it; and no further than it must go (the CursorBound model, NewestPlusOne, Fence).
+// fences it; and no further than it must go (the CursorBound model, NewestPlusOne, Fence). An
+// owner's claim past a fence is held to the same (OwnedClockAhead, past_fence).
 // Values at the ends of the range: an epoch at MaxUint64 saturates, never wraps to 0.
 func TestPropsAnEpochAfterARefusalIsPastItsOwnAndTheNewest(t *testing.T) {
 	r := rand.New(rand.NewPCG(18, 21))

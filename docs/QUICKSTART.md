@@ -372,7 +372,7 @@ Any gateway may serve a stream of the Durable Streams door (`/v1/stream/{name}`)
 is still best to route each stream's requests to one gateway. The gateway a stream's request goes
 to takes the stream over from the one that had it, and:
 
-- a takeover reads the stream's whole log again;
+- a takeover reads the stream from its last checkpoint ([what it costs](DURABLE-STREAMS.md#what-it-costs));
 - a read does this too, whatever its token, once a second at most for each gateway;
 - a writer can get a 503 if another gateway takes the stream again while the writer's own gateway
   reloads it: likelier with more gateways and longer logs. Send it again, as a producer
