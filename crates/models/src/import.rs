@@ -385,3 +385,21 @@ pub fn cases() -> Vec<Case> {
         }),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The design pinned to the states it reaches too: a step the model stops taking breaks no
+    /// invariant.
+    #[test]
+    fn the_design_holds_and_each_rule_is_needed() {
+        for c in cases() {
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{}", c.name);
+            if c.expect.is_none() {
+                assert_eq!(r.distinct, 3_616, "{}", c.name);
+            }
+        }
+    }
+}
