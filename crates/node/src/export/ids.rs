@@ -1017,6 +1017,8 @@ mod model_ids {
         let node = node.await.unwrap();
         for &seq in held {
             append_at(&node, "a", seq, keys[seq as usize]).await;
+            // (a millisecond each: of two of the same one, retention takes the lower first)
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         (dirs, node)
     }
