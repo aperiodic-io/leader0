@@ -23,6 +23,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+leader0-client = { path = "../../clients/rust", default-features = false }
 leader0-gateway = { path = "../gateway", features = ["testkit"] }
 leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
 proptest = "1"

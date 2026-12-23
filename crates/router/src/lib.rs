@@ -16,7 +16,10 @@
 //!   held, until `retry.max_attempts`; then it is dead-lettered.
 //! - `dead_letter_first`: a batch a destination refused (any other 4xx, or past its attempts)
 //!   is appended to `_route/<prefix>/dead/<destination>` with the answer, and only then
-//!   committed past.
+//!   committed past. So is an event that does not decode, alone: the others of its batch are
+//!   sent.
+//! - `look_past_delete` and `probe_deleted_only` (`RouterLease`, crates/models/src/
+//!   router_lease.rs): a lease whose stream was deleted once is looked at past the delete.
 //! - `generation` and `count_expired`: Core's (a commit of an older generation is ignored; a
 //!   read from a position retention cut resumes at the stream's start). The router
 //!   has no rewind and does not count what expired (docs/TRACE-ROUTER.md).
@@ -137,8 +140,10 @@ impl Default for Retry {
     }
 }
 
+/// 20 sends: with `max_backoff_ms` its default, at least five minutes of waits, about ten at
+/// most (a destination that is deployed again is down for minutes).
 fn max_attempts() -> u32 {
-    8
+    20
 }
 
 fn max_backoff_ms() -> u64 {
@@ -434,20 +439,15 @@ impl Lease {
     async fn take(client: &Client, stream: &str, t: &Timing) -> Result<Lease> {
         let mut fence = 0;
         loop {
-            // (a claim at 1 is refused and says the fence; of a stream never claimed it is
-            // taken, and fences no one)
-            match claim(client, stream, 1).await? {
-                Ok(_) => fence = fence.max(1),
-                Err(at) => fence = fence.max(at),
-            }
+            fence = fence.max(look(client, stream).await?);
             let before = client.end(stream).await?;
             tokio::time::sleep(t.lease_ttl).await;
             if client.end(stream).await? != before {
                 continue;
             }
             let mut owner = match claim(client, stream, fence + 1).await? {
-                Ok(owner) => owner,
-                Err(at) => {
+                Claimed::Owner(owner) => *owner,
+                Claimed::Fenced(at) | Claimed::Deleted(at) => {
                     fence = fence.max(at);
                     // (claims that split the nodes' promises refuse every claimer: apart
                     // next time, not in step)
@@ -485,17 +485,40 @@ impl Lease {
     }
 }
 
-/// A claim of `stream` at `epoch`: the owner, or (`Err`) the epoch it is refused for, at or
-/// above `epoch`: a newer owner's, or a delete's.
-async fn claim(
-    client: &Client,
-    stream: &str,
-    epoch: u64,
-) -> Result<std::result::Result<leader0_client::owned::Owner, u64>> {
+/// What a claim came to.
+enum Claimed {
+    Owner(Box<leader0_client::owned::Owner>),
+    /// Refused: an owner of this epoch, at or above the claim's, took over.
+    Fenced(u64),
+    /// Refused: the stream is deleted below this epoch, above the claim's.
+    Deleted(u64),
+}
+
+/// The epoch `stream` is fenced at, fencing no one who holds it: a claim at 1 is refused and
+/// says it; of a stream never claimed it is taken, and there is no one to fence. Of a stream
+/// deleted once it says the delete's epoch alone, below which any claim is refused, and not
+/// whether another claimed since: it is asked again at that epoch, under which no owner is
+/// left to fence (`look_past_delete`: the fence unsaid, the claim after a whole `lease_ttl` was
+/// refused, and another `lease_ttl` watched). Never past a fence (`probe_deleted_only`):
+/// that claim would take the lease from its holder.
+async fn look(client: &Client, stream: &str) -> Result<u64> {
+    let mut at = 1;
+    loop {
+        match claim(client, stream, at).await? {
+            Claimed::Owner(_) => return Ok(at),
+            Claimed::Fenced(fence) => return Ok(fence),
+            Claimed::Deleted(floor) => at = floor,
+        }
+    }
+}
+
+/// A claim of `stream` at `epoch`: an error if no node said.
+async fn claim(client: &Client, stream: &str, epoch: u64) -> Result<Claimed> {
     match leader0_client::owned::Owner::takeover(client.mesh().clone(), stream, epoch).await {
-        Ok(owner) => Ok(Ok(owner)),
+        Ok(owner) => Ok(Claimed::Owner(Box::new(owner))),
         Err(e) => match e.refused() {
-            Some(Refused::Fenced(at) | Refused::Deleted(at)) => Ok(Err(*at)),
+            Some(Refused::Fenced(at)) => Ok(Claimed::Fenced(*at)),
+            Some(Refused::Deleted(at)) => Ok(Claimed::Deleted(*at)),
             _ => Err(e.into()),
         },
     }
@@ -572,22 +595,33 @@ impl Worker {
                 continue;
             };
             // (the oldest span not yet delivered: its batch's first, as it waits now)
-            let now_us = leader0_client::now_ms() * 1000;
-            held.lag(now_us.saturating_sub(first.event_time_us) / 1000);
-            let key = idempotency_key(&self.prefix, &group, self.shard, &events);
+            let oldest = first.event_time_us;
+            held.behind(oldest);
+            let key = |events: &[_]| idempotency_key(&self.prefix, &group, self.shard, events);
             let all = events.len() as u64;
-            let (body, sent, why) = match self.body(&events)? {
-                // (none of the batch is this destination's: passed, as a send that was taken)
-                Ok((body, 0)) => (body, 0, None),
-                Ok((body, sent)) => {
-                    let why = self.send(&lease, &key, &body).await?;
-                    (body, sent, why)
+            let Batched { body, sent, bad } = self.body(&events)?;
+            // what is to be dead-lettered: its key, why, and the request
+            let mut letters: Vec<_> = (bad.iter())
+                .map(|(i, why)| {
+                    let e = &events[*i..=*i];
+                    (key(e), why.clone(), &e[0].payload[..])
+                })
+                .collect();
+            // (none of the batch is this destination's, or none decodes: passed, as a send that
+            // was taken)
+            let refused = match sent {
+                0 => None,
+                _ => {
+                    let key = key(&events);
+                    let why = self
+                        .send(&lease, &key, &body, || held.behind(oldest))
+                        .await?;
+                    why.map(|why| (key, why, &body[..]))
                 }
-                Err((raw, why)) => (raw, all, Some(why)),
             };
-            self.metrics
-                .count(&self.prefix, &self.dest, "filtered", all - sent);
-            if let Some(why) = &why {
+            let taken = refused.is_none();
+            letters.extend(refused);
+            for (key, why, request) in &letters {
                 // (`dead_letter_first`)
                 let stream = dead_stream(&self.prefix, &self.dest);
                 let writer = format!("router-{}-{}", self.dest, self.shard);
@@ -596,7 +630,7 @@ impl Worker {
                     let p = self.client.producer(&stream, &writer);
                     p.with_hook(ExtentsWriter::new(Some(Default::default())))
                 });
-                p.send(0, &[], &dead_letter(&self.dest, &key, why, &body));
+                p.send(0, &[], &dead_letter(&self.dest, key, why, request));
                 // (an error drops the producer with the worker's state: a new one next time)
                 p.sync().await.context("a dead letter")?;
             }
@@ -604,23 +638,30 @@ impl Worker {
             c.commit().await?;
             // (counted once committed past: a batch sent again after a crash before its commit
             // is counted again, as it was delivered again)
-            match why {
-                None if sent > 0 => {
-                    self.metrics
-                        .count(&self.prefix, &self.dest, "delivered", sent);
+            let bad = bad.len() as u64;
+            let count = |outcome, n| self.metrics.count(&self.prefix, &self.dest, outcome, n);
+            count("filtered", all.saturating_sub(bad + sent));
+            match taken {
+                true if sent > 0 => {
+                    count("delivered", sent);
                     (self.delivered)(&self.prefix, sent, body.len() as u64);
+                    count("dead_lettered", bad);
                 }
-                None => {}
-                Some(_) => self
-                    .metrics
-                    .count(&self.prefix, &self.dest, "dead_lettered", sent),
+                true => count("dead_lettered", bad),
+                false => count("dead_lettered", bad + sent),
             }
         }
     }
 
     /// Sends `body` until a step says commit (None) or dead-letter (why), checking the lease
-    /// before each send (`lease`).
-    async fn send(&self, lease: &Lease, key: &str, body: &[u8]) -> Result<Option<String>> {
+    /// before each send (`lease`), and `again` after each that failed.
+    async fn send(
+        &self,
+        lease: &Lease,
+        key: &str,
+        body: &[u8],
+        again: impl Fn(),
+    ) -> Result<Option<String>> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -633,7 +674,16 @@ impl Worker {
             match step(answer, attempt, &self.cfg.retry, rand::random()) {
                 Step::Commit => return Ok(None),
                 Step::DeadLetter(why) => return Ok(Some(why)),
-                Step::Retry(wait) => tokio::time::sleep(wait).await,
+                Step::Retry(wait) => {
+                    // (a wait is up to a minute: the lag goes on through it)
+                    let mut left = wait;
+                    while !left.is_zero() {
+                        again();
+                        let some = left.min(self.timing.renew);
+                        tokio::time::sleep(some).await;
+                        left -= some;
+                    }
+                }
             }
         }
     }
@@ -674,9 +724,15 @@ impl Worker {
     }
 }
 
-/// A batch's body for a destination, or (`Err`) the batch as it is and why it is a dead letter.
-/// Its spans, each one event's (the door writes a span an event).
-type Body = std::result::Result<(Vec<u8>, u64), (Vec<u8>, String)>;
+/// A batch as a destination is sent it: the body, the spans in it (each one event's: the door
+/// writes a span an event), and the events that do not decode, by their place in the batch,
+/// with why.
+#[derive(Default)]
+struct Batched {
+    body: Vec<u8>,
+    sent: u64,
+    bad: Vec<(usize, String)>,
+}
 
 impl Worker {
     /// The secrets file's object (none: null).
@@ -689,31 +745,28 @@ impl Worker {
 
     /// What this destination is sent of `events` (the route stream's, each a request of a
     /// span: `leader0_otlp::encode_spans`): with no routes, them joined as they are; else each
-    /// span its routes send here, redacted as they say (`transform`), empty if none. An error
-    /// (a hash's key missing from the secrets file) holds the batch; an event that does not
-    /// decode is the inner error: the batch as it is, for its dead letter.
-    fn body(&self, events: &[leader0_client::Event]) -> Result<Body> {
-        let raw = || {
-            events
-                .iter()
-                .flat_map(|e| e.payload.iter().copied())
-                .collect::<Vec<u8>>()
-        };
-        if self.routes.is_empty() {
-            return Ok(Ok((raw(), events.len() as u64)));
-        }
+    /// span its routes send here, redacted as they say (`transform`), empty if none. An event
+    /// that does not decode is in neither (`Batched::bad`): it is a dead letter, and joined to
+    /// the others it would have the destination refuse them all. An error (a hash's key
+    /// missing from the secrets file) holds the batch.
+    fn body(&self, events: &[leader0_client::Event]) -> Result<Batched> {
         let mut secrets: Option<serde_json::Value> = None;
-        let (mut out, mut sent) = (vec![], 0);
-        for e in events {
+        let mut out = Batched::default();
+        for (i, e) in events.iter().enumerate() {
             let spans = match leader0_otlp::decode_protobuf::<leader0_otlp::Span>(&e.payload) {
-                Ok(d) => d.records,
-                Err(why) => {
-                    return Ok(Err((
-                        raw(),
-                        format!("an event that does not decode: {why}"),
-                    )));
+                Ok(d) if d.bad_ids == 0 => d.records,
+                bad => {
+                    let why = bad.err().unwrap_or(leader0_otlp::BAD_ID);
+                    let why = format!("an event that does not decode: {why}");
+                    out.bad.push((i, why));
+                    continue;
                 }
             };
+            if self.routes.is_empty() {
+                out.body.extend_from_slice(&e.payload);
+                out.sent += 1;
+                continue;
+            }
             for span in spans {
                 let Some(plan) = transform::plan(&self.routes, &self.dest, &span) else {
                     continue;
@@ -732,11 +785,11 @@ impl Worker {
                     }
                 };
                 let span = transform::apply(&plan, key.map(str::as_bytes), span);
-                out.extend(leader0_otlp::encode_spans(std::slice::from_ref(&span)));
-                sent += 1;
+                (out.body).extend(leader0_otlp::encode_spans(std::slice::from_ref(&span)));
+                out.sent += 1;
             }
         }
-        Ok(Ok((out, sent)))
+        Ok(out)
     }
 }
 
@@ -864,6 +917,12 @@ impl<'a> Held<'a> {
         };
         held.lag(0);
         held
+    }
+
+    /// The lag of a worker whose oldest span not delivered is of the time `oldest_us`.
+    fn behind(&self, oldest_us: u64) {
+        let now_us = leader0_client::now_ms() * 1000;
+        self.lag(now_us.saturating_sub(oldest_us) / 1000);
     }
 
     fn lag(&self, ms: u64) {
@@ -1015,7 +1074,7 @@ mod props {
     }
 
     /// Why: what an operator leaves out of a destination is what the doc says
-    /// (`max_bytes` 1 MiB, 8 attempts, a minute's longest wait, 10 s for an answer); the
+    /// (`max_bytes` 1 MiB, 20 attempts, a minute's longest wait, 10 s for an answer); the
     /// streams are named as the door writes them and an operator reads them; a header's
     /// secrets are named in order; the backoff doubles from 50 to 100 ms, capped.
     #[test]
@@ -1032,7 +1091,7 @@ mod props {
                 d.retry.max_backoff_ms,
                 d.retry.timeout_ms
             ),
-            (8, 60_000, 10_000)
+            (20, 60_000, 10_000)
         );
         assert_eq!(d.retry, Retry::default());
         assert_eq!(d.batch, Batch::default());
@@ -1099,6 +1158,25 @@ mod props {
         ] {
             assert!(addr_allowed(ip.parse().unwrap(), false), "{ip}");
         }
+    }
+
+    /// Why: a destination that restarts, or is deployed again, answers nothing for minutes, not
+    /// seconds: with what a destination's `retry` is by default, a batch is sent for at least
+    /// five minutes (each wait its shortest, no send taking any time) before it is
+    /// dead-lettered, and for no more than half an hour of waits.
+    #[test]
+    fn a_batch_is_retried_for_minutes_by_default() {
+        let retry = Retry::default();
+        let waits = |jitter: f64| -> Duration {
+            (1..)
+                .map_while(|n| match step(Some(503), n, &retry, jitter) {
+                    Step::Retry(wait) => Some(wait),
+                    _ => None,
+                })
+                .sum()
+        };
+        assert!(waits(0.0) >= Duration::from_secs(300), "{:?}", waits(0.0));
+        assert!(waits(1.0) <= Duration::from_secs(1800), "{:?}", waits(1.0));
     }
 
     /// A reference of the address ranges a destination may not be at, by prefix.
@@ -1731,6 +1809,37 @@ mod model {
         until("no lease", || gauge("leader0_router_leases") == 0.0).await;
     }
 
+    /// Why: a batch is retried for minutes, and the lag stood still at what it was before its
+    /// first send: a destination down for ten minutes showed as fresh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lag_grows_while_a_batch_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, client) = node(dir.path()).await;
+        let (_d, url) = destination(&[500; 1000]).await;
+        let retry = Retry {
+            max_attempts: 1000,
+            max_backoff_ms: 50,
+            ..Retry::default()
+        };
+        let w = worker(&client, "d", &url, retry);
+        let metrics = w.metrics.clone();
+        let t = tokio::spawn(w.run());
+        let p = client.producer(&route_stream("acme", 0), "door");
+        let mut p = p.with_hook(ExtentsWriter::new(Some(Default::default())));
+        let now_us = leader0_client::now_ms() * 1000;
+        p.send(now_us, &[], &leader0_otlp::encode_spans(&[span(1)]));
+        p.sync().await.unwrap();
+        let lag = |least: u64| {
+            let mut lag = 0;
+            metrics.row("acme", "d", |r| {
+                lag = r.lag_ms.get(&0).copied().unwrap_or(0)
+            });
+            lag >= least
+        };
+        until("two seconds behind", || lag(2000)).await;
+        t.abort();
+    }
+
     /// Why (SSRF): a destination's name is checked where it is resolved, at each
     /// connection: one that resolves to a private address only is not reached (an `https` URL
     /// of a public-looking name can point anywhere), and reached when the operator allows it.
@@ -1828,6 +1937,52 @@ mod model {
         );
         assert_eq!(dead[0].1, b"\x0a\x05ab");
         t.abort();
+    }
+
+    /// Why (`dead_letter_first`): what does not decode is one event's fault, and the spans read
+    /// beside it are good: each event that does not decode is a dead letter of its own, with its
+    /// own key, and the others of its batch are delivered, in order; each is counted once. With
+    /// routes and with none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_event_that_does_not_decode_is_dead_lettered_of_its_batch() {
+        for routes in [serde_json::json!([]), serde_json::json!([{"to": ["d"]}])] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_node, client) = node(dir.path()).await;
+            let (d, url) = destination(&[]).await;
+            // (one batch: all of it stored before the worker first reads)
+            let good = |i: u8| leader0_otlp::encode_spans(std::slice::from_ref(&span(i)));
+            // (cut short; and a span of ids of the wrong length)
+            let bad: [&[u8]; 2] = [b"\x0a\x05ab", b"\x0a\x07\x12\x05\x12\x03\x0a\x01x"];
+            let p = client.producer(&route_stream("acme", 0), "other");
+            let mut p = p.with_hook(ExtentsWriter::new(Some(Default::default())));
+            for e in [&good(1), bad[0], &good(2), bad[1], &good(3)] {
+                p.send(0, &[], e);
+            }
+            p.sync().await.unwrap();
+            let mut w = worker(&client, "d", &url, Retry::default());
+            w.routes = Arc::new(serde_json::from_value(routes.clone()).unwrap());
+            let metrics = w.metrics.clone();
+            let t = tokio::spawn(w.run());
+            let count = |outcome: &str, n: u64| {
+                let line = format!(
+                    r#"leader0_router_spans_total{{prefix="acme",destination="d",outcome="{outcome}"}} {n}"#
+                );
+                metrics.render().lines().any(|l| l == line)
+            };
+            until("the batch passed", || count("dead_lettered", 2)).await;
+            until("its good spans", || count("delivered", 3)).await;
+            assert_eq!(d.spans(), ids(1..=3), "{routes}");
+            assert_eq!(d.requests.load(Ordering::SeqCst), 1, "{routes}");
+            let dead = dead_raw(&client, "d").await;
+            let requests: Vec<&[u8]> = dead.iter().map(|(_, r)| &r[..]).collect();
+            assert_eq!(requests, bad, "{routes}");
+            for (why, _) in &dead {
+                assert!(why.starts_with("an event that does not decode"), "{why}");
+            }
+            assert!(count("filtered", 0), "{}", metrics.render());
+            assert_eq!(committed_past(&client, "d").await, 5, "{routes}");
+            t.abort();
+        }
     }
 
     /// The dead letters of `dest`: why, and the request's bytes.
@@ -2062,6 +2217,39 @@ mod model {
         }
     }
 
+    /// Why (`look_past_delete` of `RouterLease`): a lease stream deleted once (a destination
+    /// removed and named again) says only its delete to a look at epoch 1, not the fence above
+    /// it: a worker that then watched a whole `lease_ttl` had its claim refused, and watched
+    /// another. It looks again at the delete's epoch, and takes the lease after one; whoever
+    /// holds it since the delete, looked at so, is not fenced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lease_whose_stream_was_deleted_is_taken_after_one_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, client) = node(dir.path()).await;
+        // (long, against a loaded machine: one is told from two by a whole ttl)
+        const SLOW: Timing = Timing {
+            lease_ttl: Duration::from_secs(4),
+            ..FAST
+        };
+        let stream = lease_stream("acme", "d", 0);
+        let mut old = client.own(&stream).await.unwrap();
+        old.append(&[(1, b"")]).await.unwrap();
+        client.delete_owned(&stream, old.epoch()).await.unwrap();
+        // free since the delete; then lapsed under a holder above it
+        for case in ["deleted", "held since"] {
+            let start = leader0_gateway::clock::now();
+            let lease = Lease::take(&client, &stream, &SLOW).await.unwrap();
+            let took = leader0_gateway::clock::now() - start;
+            assert!(took >= SLOW.lease_ttl, "{case}: {took:?}");
+            assert!(took < SLOW.lease_ttl * 2, "{case}: {took:?}");
+            lease.held().await.unwrap();
+            // (another's look, while it is held, does not take it)
+            let other = Lease::take(&client, &stream, &SLOW);
+            assert!(tokio::time::timeout(SLOW.renew * 5, other).await.is_err());
+            lease.held().await.unwrap();
+        }
+    }
+
     /// Why (`claim_once`): a claim no node answers says no fence, so it is the take's error
     /// (the worker starts again) and never an epoch to claim above.
     #[tokio::test]
@@ -2070,6 +2258,7 @@ mod model {
         let client = Client::connect(&[format!("tcp://{at}")], "tok").unwrap();
         let claimed = claim(&client, &lease_stream("acme", "d", 0), 1).await;
         assert!(claimed.is_err());
+        assert!(look(&client, &lease_stream("acme", "d", 0)).await.is_err());
     }
 
     /// Why (`dead_letter_first`): a batch the destination refuses for its data (400) is
