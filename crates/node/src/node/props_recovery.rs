@@ -58,6 +58,7 @@ fn a_start_logs_each_phase_of_its_recovery_and_how_many_steps_it_took() {
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
     c.dedup_window_ms = Some(300_000); // (off unless configured: the window is a phase)
+    c.alone = true; // (the one-node binary: the one that rebuilds it, `NodeConfig::alone`)
     let log = |stream: &str| LogId {
         stream: stream.into(),
         writer: "w".into(),

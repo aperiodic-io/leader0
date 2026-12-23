@@ -791,12 +791,6 @@ impl<A: Addon> LocalNode<A> {
 /// How often the node checks what its streams in RAM cost (`Node::relieve`), in ms.
 const RELIEF_MS: u64 = 100;
 
-/// How many recorded dedup ids one step of `LocalNode::index_dedup` indexes under the lock.
-const DEDUP_SLICE: usize = 4096;
-
-/// The slices one tick of `LocalNode::index_dedup` takes at most.
-const TICK_SLICES: usize = 64;
-
 /// `f` on a blocking thread (`spawn_blocking`): a slow disk holds that, not a worker that
 /// answers requests. In the simulation's build (`sim`, crates/cluster/tests/sim.rs) on the
 /// calling thread, in no virtual time: else when its answer lands among the simulation's
@@ -1963,8 +1957,6 @@ mod props_gate;
 /// under its dedup id (the producer told it refused); writer `q`, a second feed of `y`.
 #[cfg(test)]
 mod model_dedup_gap;
-#[cfg(test)]
-mod model_dedup_index;
 
 /// Appends whose caller stops waiting for them (`to_end`): what the node acknowledged before
 /// and after is read, whatever was dropped and when.

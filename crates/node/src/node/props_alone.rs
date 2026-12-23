@@ -99,11 +99,10 @@ async fn a_retry_waiting_on_a_write_that_fails_is_not_a_duplicate() {
 /// Why: a node that replaces its batch with other bytes under its identity (`replace_with`:
 /// the majority's, or a restore's) no longer holds the events the loser kept. Its claims of
 /// their dedup ids stayed in the window, confirmed, and a later event with one of them was
-/// dropped against an event the node no longer held. The loser's ids leave the window, and
-/// the winner's are recorded (a replica's record: unconfirmed, it drops nothing, rule
-/// `drop_acked_only`).
+/// dropped against an event the node no longer held. The loser's ids leave the window; the
+/// winner's, a peer's copy's, are not in it (they could drop nothing, rule `drop_acked_only`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded() {
+async fn a_replaced_batch_s_ids_leave_the_window() {
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
     c.dedup_window_ms = Some(60_000);
@@ -129,17 +128,14 @@ async fn a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded()
     assert!(node.append(1, keyed("y", b"lost")).await.is_success());
     assert_eq!(kept("y"), 1, "the loser's id left the window");
     let entries = node.dedup.lock().as_ref().map(|d| d.len());
-    assert!(
-        entries.is_some_and(|n| n >= 2),
-        "the winner's id recorded: {entries:?}"
-    );
+    assert_eq!(entries, Some(1), "y's claim alone");
 }
 
 /// Why: a restart rebuilds the dedup window from the log. The one-node binary acknowledged
 /// every batch there at its one copy, so its window counts as acknowledged and a duplicate
 /// across its restart is dropped (`NodeConfig::alone`). Any other node cannot know which
 /// batches were acknowledged (a cluster's node learns its peers after it opens, from its
-/// placement, not its config): its rebuilt ids drop nothing (`drop_acked_only`).
+/// placement, not its config): its ids could drop nothing (`drop_acked_only`), so it rebuilds none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_node_alone_for_good_rebuilds_its_window_acknowledged() {
     let d = tempfile::tempdir().unwrap();
@@ -165,12 +161,10 @@ async fn only_a_node_alone_for_good_rebuilds_its_window_acknowledged() {
     assert!(node.append(1, keyed("a")).await.is_success());
     drop(node);
     let node = open(false).await.unwrap();
+    let held = node.dedup.lock().as_ref().map(Streams::streams);
+    assert_eq!(held, Some(0), "a node that may have peers rebuilds none");
     assert!(node.append(1, keyed("b")).await.is_success());
-    assert_eq!(
-        kept(&node, "b"),
-        1,
-        "rebuilt by a node that may have peers: kept"
-    );
+    assert_eq!(kept(&node, "b"), 1, "kept");
     drop(node);
     let node = open(true).await.unwrap();
     assert!(node.append(1, keyed("c")).await.is_success());

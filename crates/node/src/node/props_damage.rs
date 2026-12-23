@@ -199,6 +199,7 @@ async fn a_feed_without_a_stream_and_a_cursor_is_refused() {
 async fn sealed(d: &tempfile::TempDir) -> NodeConfig {
     let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
     c.dedup_window_ms = Some(300_000); // (off unless configured: its window is rebuilt)
+    c.alone = true; // (the one-node binary: the one that rebuilds it, `NodeConfig::alone`)
     (c.target_copies, c.tail_cache_bytes, c.segment_size) = (1, 0, 1 << 20);
     let node = Node::open(c.clone()).await.unwrap();
     for seq in 0..2 {

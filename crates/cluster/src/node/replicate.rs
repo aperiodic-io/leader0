@@ -82,16 +82,12 @@ impl<T: Tenancy> NodeOf<T> {
             false => vec![],
         };
         let stored = self.local.store_local(&batch, fenced).await;
-        // the origin decided; record the ids it kept, so this node dedups too after a failover,
-        // once this node holds them: ids of a batch it refused would drop a later batch's events
-        // as duplicates of events it never stored (the Replication model in crates/models/src/mesh_a.rs, `Refuse`)
+        // as the origin released the ids its writer's older epochs left past their gaps. The batch's
+        // own are not claimed: its ack is the origin's to see (`drop_acked_only`)
         if let (Ok(Local::Stored | Local::Duplicate), Some(d)) =
             (&stored, self.local.dedup.lock().as_mut())
         {
-            // as the origin released the ids its writer's older epochs left past their gaps
             self.local.release_stranded(d, &batch.id.log.stream, gaps);
-            let ds: Vec<u64> = digests(&batch).into_iter().map(|(_, h)| h).collect();
-            d.record(&batch.id.log.stream, &ds, dedup_now_s());
         }
         match stored {
             Ok(Local::Stored) => {

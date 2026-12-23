@@ -585,33 +585,20 @@ fn sized<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(x)
 }
 
-fn put_long(out: &mut Vec<u8>, v: i64) {
-    let mut v = ((v << 1) ^ (v >> 63)) as u64;
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn put_sized(out: &mut Vec<u8>, b: &[u8]) {
-    put_long(out, b.len() as i64);
-    out.extend_from_slice(b);
-}
-
-/// An Avro file as `avro_plain` leaves it: its bytes, and each block's value count and place.
+/// An Avro file as `avro_plain` leaves it: its header's schema, and each block's value count and
+/// bytes, inflated.
 #[derive(Debug)]
-pub(super) struct Plain {
-    pub(super) bytes: Vec<u8>,
-    pub(super) blocks: Vec<(u64, std::ops::Range<usize>)>,
+pub(super) struct Plain<'a> {
+    pub(super) schema: Option<&'a [u8]>,
+    pub(super) blocks: Vec<(u64, std::borrow::Cow<'a, [u8]>)>,
 }
 
-/// The Avro file `file` with its blocks stored, deflated ones inflated to `cap` bytes in all:
-/// what `apache-avro` is handed. It takes a length at its word (it allocates a block, or a
+/// The Avro file `file` taken apart, its deflated blocks inflated to `cap` bytes in all.
+/// `apache-avro`'s own reader of files takes a length at its word (it allocates a block, or a
 /// header's value, to 512 MiB before it reads it) and inflates each block to as much again, so
 /// every length is held here against the file, and every block against the cap. A block holds
 /// no more values than bytes.
-pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Plain> {
+pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Plain<'_>> {
     const CUT: &str = "an Avro file cut short, or one that declares more bytes than it has";
     let mut b = file
         .strip_prefix(b"Obj\x01")
@@ -645,17 +632,8 @@ pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Plain> {
         _ => bail!("an Avro codec this node does not read: null or deflate, named once"),
     };
     let (sync, mut b) = b.split_first_chunk::<16>().context(CUT)?;
-    let mut out = b"Obj\x01".to_vec();
-    meta.retain(|(k, _)| *k != b"avro.codec");
-    if !meta.is_empty() {
-        put_long(&mut out, meta.len() as i64);
-        for (k, v) in meta {
-            put_sized(&mut out, k);
-            put_sized(&mut out, v);
-        }
-    }
-    put_long(&mut out, 0);
-    out.extend_from_slice(sync);
+    // (of a key named twice the last, as `apache-avro` reads a map)
+    let schema = (meta.iter().rfind(|(k, _)| *k == b"avro.schema")).map(|(_, v)| *v);
     let mut inflated = 0;
     let mut blocks = vec![];
     while !b.is_empty() {
@@ -682,19 +660,26 @@ pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Plain> {
             "an Avro block of {} bytes that says it holds {values} values",
             stored.len()
         );
-        put_long(&mut out, values);
-        put_sized(&mut out, &stored);
-        blocks.push((values as u64, out.len() - stored.len()..out.len()));
-        out.extend_from_slice(sync);
+        blocks.push((values as u64, stored));
     }
-    Ok(Plain { bytes: out, blocks })
+    Ok(Plain { schema, blocks })
 }
 
 /// Holds a block of `values` values of `schema` to its bytes, before `apache-avro` reads it:
 /// that crate allocates a `fixed`'s size and a count's items before the bytes are there, and
 /// reads a union or a boolean past the end as null. So every value is read here, strictly, and
-/// the block holds them and nothing more. (`schema` holds no reference, and no field or item
-/// of no bytes: `avro_reader`. The recursion is the schema's depth.)
+/// the block holds them and nothing more.
+///
+/// A value that refers to a named type is refused: a schema that names a type and refers to it
+/// again (a record holding itself) nests a value as deep as its bytes go, and `apache-avro`'s
+/// recursion overflowed the stack, which aborts the process (code review of an earlier change:
+/// `a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded`). Neither this
+/// node's manifests nor Iceberg's refer to one. Without a reference a value nests no deeper than
+/// its schema, whose JSON `serde_json` reads to 128 levels at most, and so does this walk.
+///
+/// An item of no bytes is refused too (`avro_items`): a few bytes would make as many items as a
+/// count says (a 126-byte manifest list took 1.8 GB). A record's field of no bytes is charged to
+/// the budget as any value is.
 pub(super) fn avro_block(
     schema: &Schema,
     values: u64,
@@ -1255,6 +1240,22 @@ mod props {
         node.export_pass_at(crate::store::now_ms()).await.unwrap();
     }
 
+    fn put_long(out: &mut Vec<u8>, v: i64) {
+        let mut v = ((v << 1) ^ (v >> 63)) as u64;
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn put_sized(out: &mut Vec<u8>, b: &[u8]) {
+        put_long(out, b.len() as i64);
+        out.extend_from_slice(b);
+    }
+    fn raw(p: Plain) -> Vec<Vec<u8>> {
+        p.blocks.into_iter().map(|b| b.1.into_owned()).collect()
+    }
+
     // ---- Avro ----
 
     /// An Avro file of the metadata `meta` and the blocks (their value counts and bytes).
@@ -1290,10 +1291,7 @@ mod props {
         let codec: &[(&str, &[u8])] = &[("avro.codec", b"deflate")];
         let block = deflated(&[1; 60]);
         let good = avro(codec, &[(1, &block)]);
-        assert_eq!(
-            avro_plain(&good, 100).unwrap().bytes,
-            avro(&[], &[(1, &[1; 60])])
-        );
+        assert_eq!(raw(avro_plain(&good, 100).unwrap()), vec![vec![1; 60]]);
         // (two blocks, each within the bound, past it together)
         not(&avro(codec, &[(1, &block), (1, &block)]), "past the 100");
         not(&avro(codec, &[(1, b"\xff\xff")]), "damaged deflated");
@@ -1327,7 +1325,17 @@ mod props {
         put_sized(&mut sized_map, b"null");
         put_long(&mut sized_map, 0);
         sized_map.extend([9; 16]);
-        assert_eq!(avro_plain(&sized_map, 100).unwrap().bytes, avro(&[], &[]));
+        assert!(avro_plain(&sized_map, 100).unwrap().blocks.is_empty());
+        // (the schema is the header's, the last of two as `apache-avro` reads them, or none)
+        let twice: &[(&str, &[u8])] = &[("avro.schema", b"a"), ("k", b"v"), ("avro.schema", b"b")];
+        let schema = |meta| {
+            avro_plain(&avro(meta, &[]), 0)
+                .unwrap()
+                .schema
+                .map(<[u8]>::to_vec)
+        };
+        assert_eq!(schema(twice), Some(b"b".to_vec()));
+        assert_eq!(schema(&twice[1..2]), None);
     }
 
     proptest! {
@@ -1342,18 +1350,18 @@ mod props {
             let user: (&str, &[u8]) = ("k", b"v");
             let stored: Vec<(i64, &[u8])> = blocks.iter().map(|b| (1, &b[..])).collect();
             let plain = avro(&[user], &stored);
-            prop_assert_eq!(&avro_plain(&plain, 0).unwrap().bytes, &plain);
+            prop_assert_eq!(&raw(avro_plain(&plain, 0).unwrap()), &blocks);
             let packed: Vec<Vec<u8>> = (blocks.iter())
                 .map(|b| miniz_oxide::deflate::compress_to_vec(b, 6))
                 .collect();
             let packed: Vec<(i64, &[u8])> = packed.iter().map(|b| (1, &b[..])).collect();
             let file = avro(&[user, ("avro.codec", b"deflate")], &packed);
-            prop_assert_eq!(&avro_plain(&file, 1000).unwrap().bytes, &plain);
+            prop_assert_eq!(&raw(avro_plain(&file, 1000).unwrap()), &blocks);
             let _ = avro_plain(&file[..at.index(file.len())], 1000);
             let mut bad = file.clone();
             bad[at.index(file.len())] ^= 1 << bit;
             if let Ok(got) = avro_plain(&bad, 1000) {
-                prop_assert!(got.bytes.len() <= bad.len() + 1000 + 64);
+                prop_assert!(raw(got).concat().len() <= bad.len() + 1000 + 64);
             }
         }
 
@@ -1541,7 +1549,7 @@ mod props {
         refused(listed(&unions, 1, &claim), "cut short");
         let nulls = r#"{"type":"record","name":"o","fields":
             [{"name":"a","type":"long"},{"name":"b","type":"null"}]}"#;
-        refused(listed(nulls, 1, b"x"), "no bytes encode");
+        refused(listed(nulls, 1, b"x"), "missing field");
     }
 
     /// Why: the other shapes a writer's header takes are read: a v2 data page, statistics, a

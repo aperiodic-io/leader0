@@ -633,30 +633,7 @@ pub async fn dedup_ids(w: &mut Mesh, n: usize, prefix: String, events: usize, wi
 #[then(regex = r"^node (\d+)'s metrics count at most (\d+) dedup ids$")]
 pub async fn dedup_ids_at_most(w: &mut Mesh, i: usize, most: u64) {
     let indexed = super::metric(w, i, "leader0_dedup_entries{state=\"indexed\"}").await;
-    let pending = super::metric(w, i, "leader0_dedup_entries{state=\"pending\"}").await;
-    assert!(
-        indexed + pending <= most,
-        "{indexed} indexed, {pending} pending"
-    );
-}
-
-#[then(
-    regex = r"^within (\d+) seconds node (\d+)'s metrics say it indexed (\d+) dedup ids and holds none pending$"
-)]
-pub async fn dedup_indexed(w: &mut Mesh, secs: u64, i: usize, want: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        let indexed = super::metric(w, i, "leader0_dedup_entries{state=\"indexed\"}").await;
-        let pending = super::metric(w, i, "leader0_dedup_entries{state=\"pending\"}").await;
-        if indexed == want && pending == 0 {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{indexed} indexed, {pending} pending, of {want}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(indexed <= most, "{indexed} indexed");
 }
 
 #[then(

@@ -392,15 +392,12 @@ impl<A: Addon> LocalNode<A> {
             "# TYPE leader0_logs_held_at_gap gauge\nleader0_logs_held_at_gap {held}"
         );
         // memory
-        let ((indexed, pending), memory, (window, second)) = (self.dedup.lock().as_ref())
-            .map_or(((0, 0), 0, (0, 0)), |d| {
-                (d.entries(), d.memory_bytes(), d.capped)
-            });
+        let (indexed, memory, (window, second)) = (self.dedup.lock().as_ref())
+            .map_or((0, 0, (0, 0)), |d| (d.len(), d.memory_bytes(), d.capped));
         let _ = writeln!(
             out,
             "# TYPE leader0_dedup_entries gauge\n\
              leader0_dedup_entries{{state=\"indexed\"}} {indexed}\n\
-             leader0_dedup_entries{{state=\"pending\"}} {pending}\n\
              # TYPE leader0_dedup_memory_bytes gauge\nleader0_dedup_memory_bytes {memory}\n\
              # TYPE leader0_dedup_capped_ids_total counter\n\
              leader0_dedup_capped_ids_total{{dropped=\"window\"}} {window}\n\

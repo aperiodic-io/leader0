@@ -423,9 +423,11 @@ impl<A: Addon> LocalNode<A> {
                 rec.at(replayed);
             }
         }
-        // the dedup window's batches rebuild its index: the segments logged within it
+        // the dedup window's batches rebuild its index: the segments logged within it. A node
+        // alone's: it acknowledged each at its one copy. One with peers cannot know which were,
+        // and ids of the others drop nothing (`drop_acked_only`)
         let mut rebuild_unread = 0;
-        if let (Some(d), Some(since)) = (dedup.as_mut(), since) {
+        if let (Some(d), Some(since)) = (dedup.as_mut().filter(|_| alone), since) {
             // append times never go back: a segment's newest is no older than any before it
             let at = window_start(&wal.retirable(None, None).0, wal.reader.first_lsn(), since);
             rec.phase(
@@ -488,13 +490,7 @@ impl<A: Addon> LocalNode<A> {
                         if b.id.log.epoch < floor || store.stranded(&b.id) {
                             continue;
                         }
-                        // (a node alone acknowledged each at its one copy: confirmed; with peers
-                        // it cannot know, and its claims drop nothing, `drop_acked_only`)
-                        let at = dedup_now_s();
-                        match alone {
-                            true => d.record_acked(&b.id.log.stream, &ds, at),
-                            false => d.record(&b.id.log.stream, &ds, at),
-                        }
+                        d.record_acked(&b.id.log.stream, &ds, dedup_now_s());
                     }
                 }
             }

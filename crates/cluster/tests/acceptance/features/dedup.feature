@@ -1,7 +1,8 @@
 @dedup
 Feature: Key-based dedup is the operator's choice
   A node drops an event whose dedup key a batch it accepted and saw acknowledged carried within
-  `dedup_window_ms`, from any writer, and rebuilds that window from its log when it restarts. A config without `dedup_window_ms` (as
+  `dedup_window_ms`, from any writer, and the one-node binary rebuilds that window from its log
+  when it restarts. A config without `dedup_window_ms` (as
   `leader0-node init` writes it) leaves dedup off: every event is stored, the node holds no ids,
   and a restart rebuilds no window. An operator who wants dedup sets the window.
 
@@ -168,19 +169,6 @@ Feature: Key-based dedup is the operator's choice
     And node 0's metrics say the cap dropped dedup ids of a stream's window
     And node 0's log says "dedup: md past dedup_max_entries"
 
-  # A replica records the ids of the batches it stores, and indexes them in slices between
-  # appends, not when a stream is first checked: an operator reads the ids as indexed, none
-  # pending, on a node no client ever appended to.
-  @cluster
-  Scenario: A replica indexes the dedup ids it recorded on its own, with no client appending to it
-    Given a 2-node cluster with 4 MiB segments
-    When the operator sets "dedup_window_ms" to 300000 in node 0's config
-    And the operator sets "dedup_window_ms" to 300000 in node 1's config
-    And node 0 is killed and restarted
-    And node 1 is killed and restarted
-    And stream "md" gets 2 batches of 500 events with dedup ids of their own, a second apart
-    Then within 10 seconds node 1's metrics say it indexed 1000 dedup ids and holds none pending
-
   # Batch identity, not dedup: an append that cannot reach its second copy has an unknown
   # outcome, and the producer sends the same bytes again once the peer is back. A byte-identical
   # retry is a duplicate: each node holds each event once. (Kept from the A/B standby's scenario
@@ -207,9 +195,9 @@ Feature: Key-based dedup is the operator's choice
     And the old standby collector's next append of stream "ab" is stored on node 0
 
   # Rule `drop_acked_only` (crates/models/src/mesh_a.rs, `Claim::Acked`): a node drops an event
-  # only against a batch it accepted and saw acknowledged. A replica's copy, and the window a
-  # restart of a node with peers rebuilds, cannot know their batches were acknowledged (one held
-  # on one node alone may still be lost with it), so they drop nothing: a duplicate through a
+  # only against a batch it accepted and saw acknowledged. Of a replica's copy, and after a
+  # restart of a node with peers, it cannot know that (one held on one node alone may still be
+  # lost with it), so it holds no ids of them: a duplicate through a
   # failover, or after a restart, is stored again, never lost, and each consumer delivers the id
   # once. A batch the node accepted and acknowledged drops a later copy, by the node's own secret
   # (crates/models/src/seed.rs).
