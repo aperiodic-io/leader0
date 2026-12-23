@@ -1448,11 +1448,18 @@ the nodes the list adds, and off the nodes it leaves out.
   A leader that stops meanwhile costs an election: the node asks again for up to 15 s.
   - **It needs a majority of the voters.** Without one no node takes the list, forced or not. So
     does a cluster whose control plane never started (its first start takes every node of the
-    config). Without `control` the command hands the list to each node, as above.
+    config). A cluster that lost its majority for good is given one with `control` off
+    (docs/runbooks/replace-a-node.md, step 3). Without `control` the command hands the list to each node, as above.
   - **During a rolling upgrade** the command hands it only to nodes that say they commit it (the
     `logged` of a `Placement` answer); those of the release before take it from their peers. While
-    no node says so, each is handed it as before. The release before's command works against this
+    no node that answers says so, each is handed it as before: with the only nodes upgraded so far
+    down, a list one of them committed and passed on to nobody is not known, and another of its version
+    may be given (one of the two is then dropped, by rank). Give no list while an upgraded node is
+    down, until all are upgraded. The release before's command works against this
     one's nodes, but waits 1.5 s for each: run this release's.
+  - **A list some nodes cannot go by** (they hold plain writes of a class it makes owned) stays the log's
+    last: they say so in their log and stay on their own. The next list is given above it (the
+    `logged` of an answer is the version the log gave last), and the leader replaces no node till then.
   - A list is at most 16 KiB in the log (`control::LIST_BYTES`).
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no

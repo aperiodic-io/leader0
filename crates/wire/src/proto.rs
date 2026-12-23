@@ -2087,8 +2087,10 @@ pub enum ControlResp {
         /// through its log. Whoever gives a list hands it to no node that says nothing while
         /// one says so: that one is of a version that takes a list the log refused (ListLog
         /// rule `asks_logged`), or keeps no control plane, and learns the list from its peers.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        logged: bool,
+        /// It is the version of the last list the log gave (0: none), which may be newer than any
+        /// a node goes by, if none can go by it: the next is given a version above it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logged: Option<u64>,
     },
     /// Whether the node took the list it was sent (it did not if its own is as new).
     Placed {
@@ -2722,7 +2724,7 @@ mod props {
             version in any::<u64>(),
             ids in proptest::collection::vec(any::<u32>(), 0..5),
             target_copies in any::<u8>(),
-            (settled, logged) in any::<(bool, bool)>(),
+            (settled, logged) in any::<(bool, Option<u64>)>(),
             waits in proptest::collection::vec(any::<u32>(), 0..3),
         ) {
             let nodes: Vec<Member> = ids
@@ -2752,7 +2754,7 @@ mod props {
             prop_assert_eq!(&serde_json::from_slice::<Before>(&bytes).unwrap(), &before);
             let old = serde_json::to_vec(&before).unwrap();
             let read: ControlResp = serde_json::from_slice(&old).unwrap();
-            let unsaid = matches!(read, ControlResp::Placement { logged: false, .. });
+            let unsaid = matches!(read, ControlResp::Placement { logged: None, .. });
             prop_assert!(unsaid, "a node that says nothing was read as logged");
         }
     }

@@ -3711,6 +3711,29 @@ pub async fn place_ids_up(w: &mut Mesh, which: String) {
     );
 }
 
+#[when(regex = r"^the operator forces the list of nodes ([\d, and]+) on the nodes that are up$")]
+pub async fn place_ids_up_forced(w: &mut Mesh, which: String) {
+    let (ok, said, err) = try_place(w, members(w, ids(&which).into_iter()), true);
+    let up = (0..w.n).filter(|&i| w.is_up(i)).count();
+    assert!(
+        ok && said.contains(&format!("with {up} of {} nodes", w.n)),
+        "{said}{err}"
+    );
+}
+
+/// As docs/runbooks/replace-a-node.md has it, for a cluster that lost most of its voters.
+#[when(regex = r"^each node that is up is restarted without the control plane$")]
+pub async fn restart_without_control(w: &mut Mesh) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
+        let (p, mut v) = node_config(w, i);
+        v["control"] = false.into();
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.kill(i);
+        w.start(i);
+        w.wait_ready(i).await;
+    }
+}
+
 #[when(regex = r"^nodes ([\d, and]+) are killed$")]
 pub async fn kill_nodes(w: &mut Mesh, which: String) {
     for i in ids(&which) {

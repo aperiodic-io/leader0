@@ -1763,7 +1763,8 @@ impl<T: Tenancy> NodeOf<T> {
                     rules: m.rules.clone(),
                     settled: self.handed_off.load(Ordering::Acquire),
                     waits: ids(self.waits()),
-                    logged: self.consensus.get().is_some(),
+                    logged: (self.consensus.get())
+                        .map(|c| c.state().list().map_or(0, |l| l.version)),
                 }
             }
             Control::Voters { change } => {
@@ -2388,9 +2389,7 @@ impl<T: Tenancy> NodeOf<T> {
     ) -> Result<bool> {
         anyhow::ensure!(version > 0, "version 0 is each node's own config");
         // (looked at before the log has it: a list committed is every node's)
-        let old = self.members();
-        let new = self.members_of(&old, version, nodes.clone(), rules.clone())?;
-        self.owned_classes_clean(&owned_since(&old), &new.rules)?;
+        self.members_of(&self.members(), version, nodes.clone(), rules.clone())?;
         let until = crate::clock::tokio_now() + GIVE;
         let given = loop {
             match self.give(c, version, &nodes, &rules).await {
@@ -2412,7 +2411,7 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// One attempt at `place_logged`'s commit. Ok(Ok(true)): the list is the log's last.
-    /// Ok(Ok(false)): the log holds another as new. Ok(Err(why)): the state refuses it. Err: not
+    /// Ok(Ok(false)): the log holds another as new, or the node goes by one. Ok(Err(why)): the state refuses it. Err: not
     /// known.
     async fn give(
         &self,
@@ -2433,6 +2432,17 @@ impl<T: Tenancy> NodeOf<T> {
         };
         if let Some(is) = last().await? {
             return Ok(Ok(is));
+        }
+        // (the log's list first: the node may have just started on an older one, which this one
+        // may follow where it cannot follow the log's)
+        self.go_by_log().await;
+        let own = self.members();
+        // (one it was handed with no log, in a rollout: another of its version is refused)
+        if own.version >= version && rank(own.version, &own.nodes, &own.rules) != mine {
+            return Ok(Ok(false));
+        }
+        if let Err(why) = self.owned_classes_clean(&owned_since(&own), rules) {
+            return Ok(Err(format!("{why:#}")));
         }
         let command = crate::control::Command::Replace {
             from: version - 1,

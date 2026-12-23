@@ -45,6 +45,19 @@ Feature: The list of nodes an operator gives is agreed once, through the control
     And the operator gives every node the list of all 3 nodes
     Then every node up goes by list 2
 
+  # The way out in docs/runbooks/replace-a-node.md: the control plane has no majority again, and
+  # the streams must not wait for one.
+  @cluster
+  Scenario: A cluster that lost most of its voters for good is given a list once it runs without the control plane
+    Given a 5-node cluster with 1 MiB segments, where the nodes keep the control plane
+    When the operator gives every node the list of all 5 nodes
+    And a writer appends 30 batches of 1000 bytes to stream "session-1" with 3 copies
+    And the cluster has settled
+    And nodes 1 and 2 are killed
+    And each node that is up is restarted without the control plane
+    And the operator forces the list of nodes 0, 3 and 4 on the nodes that are up
+    Then every node up goes by list 2
+
   # The commit this release comes from, whose nodes take a list handed to them and do not say
   # that they commit one (the build of that commit is why it is nightly).
   @nightly

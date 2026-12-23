@@ -34,6 +34,10 @@
 //! given has it in the log (`GivenKept`). Liveness (`Converge`): every node that is up ends on
 //! the log's last list.
 //!
+//! And one the rules do not hold in (`MC_list_log_two_old`): while the nodes of this release are
+//! all down, none says that it commits lists, and those of the release before are handed one: the
+//! first step of a rollout, with the node upgraded gone just after it gave a list (`OneList`).
+//!
 //! Bounds: three nodes that all vote, one down at a time and two stops in all; two givers, each
 //! of one list and at most one answer lost. The nodes start on a list of version 1 given before
 //! the log had any, as an upgraded cluster's.
@@ -304,7 +308,7 @@ impl FairModel for ListLog {
 
 type Row = (&'static str, Option<&'static str>, ListLog);
 
-const CASES: [Row; 7] = [
+const CASES: [Row; 8] = [
     ("list_log/MC_list_log", None, RULES),
     ("list_log/MC_list_log_mixed", None, MIXED),
     (
@@ -329,6 +333,14 @@ const CASES: [Row; 7] = [
         ListLog {
             asks_logged: false,
             ..MIXED
+        },
+    ),
+    (
+        "list_log/MC_list_log_two_old",
+        Some("OneList"),
+        ListLog {
+            old: 0b110,
+            ..RULES
         },
     ),
     (
@@ -358,8 +370,8 @@ fn run<const K: usize>() -> CheckResult {
     }
 }
 
-const RUNS: [fn() -> CheckResult; 7] = [
-    run::<0>, run::<1>, run::<2>, run::<3>, run::<4>, run::<5>, run::<6>,
+const RUNS: [fn() -> CheckResult; CASES.len()] = [
+    run::<0>, run::<1>, run::<2>, run::<3>, run::<4>, run::<5>, run::<6>, run::<7>,
 ];
 
 pub fn cases() -> Vec<Case> {
@@ -390,6 +402,6 @@ mod tests {
                 r.distinct
             })
             .collect();
-        assert_eq!(got, [165_366, 118_728, 414, 442, 431, 364, 40_140]);
+        assert_eq!(got, [165_366, 118_728, 414, 442, 431, 719, 364, 40_140]);
     }
 }

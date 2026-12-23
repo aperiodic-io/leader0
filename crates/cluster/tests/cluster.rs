@@ -8978,7 +8978,7 @@ mod model_place_logged {
                 logged,
                 ..
             } => {
-                assert!(logged, "node {i} keeps the control plane");
+                assert!(logged.is_some(), "node {i} keeps the control plane");
                 (version, rules.copies.get("x/*").copied().unwrap_or(0))
             }
             r => panic!("{r:?}"),
@@ -9065,6 +9065,101 @@ mod model_place_logged {
         nodes[0].shutdown().await; // (the node that was asked)
         let _n2 = start(&c, 2).await;
         all_go_by(&mc, &[2], (2, 2)).await;
+    }
+
+    /// `place`, of a list that makes "o/*" owned.
+    fn owning(c: &Cluster, version: u64) -> Control {
+        let Control::Place {
+            nodes, mut rules, ..
+        } = place(c, version, 2)
+        else {
+            unreachable!()
+        };
+        rules.scheme = leader0_cluster::proto::PLACEMENT_SCHEME_OWNED;
+        rules.owned = [("o/*".to_string(), true)].into();
+        Control::Place {
+            version,
+            nodes,
+            rules,
+        }
+    }
+
+    /// The version of the last list the log gave, as node `i` says it.
+    async fn given(mc: &MeshClient, i: usize) -> Option<u64> {
+        match mc.control(i, &Control::Placement).await.unwrap() {
+            ControlResp::Placement { logged, .. } => logged,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Why (review): the node asked looked at the list against the one it held when it was
+    /// asked. One just back, on a list that owned no class, committed one that dropped a class
+    /// the cluster's list owns, which the other nodes can never go by, and took plain writes
+    /// of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        nodes[2].shutdown().await;
+        mc.control(0, &owning(&c, 2)).await.unwrap();
+        let _n2 = start(&c, 2).await;
+        let r = mc.control(2, &place(&c, 3, 2)).await;
+        let e = format!("{:#}", r.map(|r| format!("{r:?}")).unwrap_err());
+        assert!(e.contains("drops the owned class"), "{e}");
+        assert_eq!((list(&mc, 2).await.0, given(&mc, 0).await), (2, Some(2)));
+    }
+
+    /// Why (review): a node of a rollout may go by a list it was handed with no log. Asked for
+    /// another of its version, it committed that one, and the cluster had two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_gives_no_other_list_of_the_version_it_goes_by() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: n, rules, ..
+        } = place(&c, 1, 1)
+        else {
+            unreachable!()
+        };
+        assert!(nodes[0].adopt_list(1, n, rules).await.unwrap());
+        for copies in [2, 3] {
+            let r = mc.control(0, &place(&c, 1, copies)).await.unwrap();
+            assert!(matches!(r, ControlResp::Placed { adopted: false }), "{r:?}");
+        }
+        assert_eq!((list(&mc, 0).await, given(&mc, 0).await), ((1, 1), Some(0)));
+        // (its own is given to the others)
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+    }
+
+    /// Why (review): a list the log gave that nodes cannot go by (they hold plain writes of a
+    /// class it makes owned) left every later one refused, as each was asked for at its version
+    /// again. The nodes say what the log gave last, and one above it is given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_nodes_cannot_go_by_holds_up_no_later_one() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        nodes[0].shutdown().await;
+        let mut w = Writer::new(mc.clone(), "o/1", "w", 1, 1, 2);
+        w.append(&[(0, b"plain")]).await.unwrap();
+        let _n0 = start(&c, 0).await;
+        // (node 0 lacks the batch, and gives a list the two others refuse)
+        mc.control(0, &owning(&c, 2)).await.unwrap();
+        let t = std::time::Instant::now();
+        while given(&mc, 1).await != Some(2) {
+            assert!(t.elapsed() < PATIENCE, "node 1 never says the log's list");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(list(&mc, 1).await.0, 1, "it goes by a list it cannot");
+        mc.control(1, &place(&c, 3, 2)).await.unwrap();
+        all_go_by(&mc, &[1, 2], (3, 2)).await;
     }
 
     /// Why: a list no node could go by, once in the log, would hold every later one up at that

@@ -343,7 +343,7 @@ async fn give_logged(
     cluster: &std::path::Path,
     c: &MeshClient,
     place: &Control,
-    logged: &[bool],
+    logged: &[Option<u64>],
     said: &[Option<(u64, bool)>],
 ) -> Result<Vec<Result<(), NotTaken>>> {
     // (a node waits out an election before it answers: `node::GIVE`)
@@ -359,7 +359,7 @@ async fn give_logged(
         }
     };
     let first = (0..said.len()).map(|i| async move {
-        match logged[i] {
+        match logged[i].is_some() {
             true => tokio::select! {
                 took = hand(slow, i, place) => took,
                 has = learns(i) => has,
@@ -395,6 +395,15 @@ fn unsettled(said: &[Option<(u64, bool)>]) -> Vec<usize> {
     (0..said.len())
         .filter(|&i| said[i].is_none_or(|(v, settled)| Some(v) < newest || !settled))
         .collect()
+}
+
+/// The version the next list is made from: the newest a node goes by, or that the control plane's log
+/// gave (`logged`), if none of them can go by that one: asked for again at its version, any other
+/// list is refused.
+fn newest(lists: &[(u64, crate::proto::Rules)], logged: &[Option<u64>]) -> u64 {
+    let gone_by = lists.iter().map(|l| l.0);
+    let given = logged.iter().flatten().copied();
+    gone_by.chain(given).max().unwrap_or(0)
 }
 
 /// A file that does not say how many nodes a stream is on keeps what the newest list says;
@@ -871,7 +880,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             // one above the newest list any node goes by, placing streams as that list does
             // unless the file says how
             let (mut lists, mut said) = (vec![], vec![]);
-            let mut logged = vec![false; c.node_count()];
+            let mut logged = vec![None; c.node_count()];
             for (i, logged) in logged.iter_mut().enumerate() {
                 let answer = c.control(i, &Control::Placement).await;
                 said.push(match answer {
@@ -905,7 +914,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 );
             }
             let (nodes, rules) = place_rules(file, &lists)?;
-            let version = lists.iter().map(|l| l.0).max().unwrap_or(0);
+            let version = newest(&lists, &logged);
             let place = Control::Place {
                 version: version + 1,
                 nodes,
@@ -914,7 +923,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             // a node that did not take the list goes by it already (a peer was quicker), or
             // by another as new: of two lists given one version the cluster ends on one, and
             // the operator whose list lost must be told
-            let took = match logged.contains(&true) {
+            let took = match logged.iter().any(Option::is_some) {
                 true => give_logged(&cluster, &c, &place, &logged, &said).await?,
                 false => {
                     let mut took = vec![];
@@ -1327,13 +1336,18 @@ mod tests {
             rules: rules(target),
             settled: true,
             waits: vec![],
-            logged: false,
+            logged: None,
         };
         let same = vec![member(1, "b"), member(0, "a")];
         assert!(goes_by(&has(4, same.clone(), 3), &place), "in any order");
         assert!(!goes_by(&has(5, same.clone(), 3), &place), "a newer list");
         assert!(!goes_by(&has(3, same.clone(), 3), &place), "an older list");
         assert!(!goes_by(&has(4, same.clone(), 2), &place), "other copies");
+        // (the next list is above both what a node goes by and what the log gave)
+        let by = [(4, rules(3)), (3, rules(2))];
+        assert_eq!(newest(&by, &[Some(0), None]), 4);
+        assert_eq!(newest(&by, &[None, Some(6)]), 6);
+        assert_eq!(newest(&[], &[]), 0);
         let other = vec![member(1, "c"), member(0, "a")];
         assert!(
             !goes_by(&has(4, other, 3), &place),
@@ -1602,7 +1616,7 @@ mod model_place {
         }
     }
 
-    const LOGGED: [bool; 4] = [true, true, true, false];
+    const LOGGED: [Option<u64>; 4] = [Some(0), Some(0), Some(0), None];
 
     /// Why: the node that commits no list would take one that the log refused, and go by a
     /// second list of the version for good (ListLog rule `asks_logged`,

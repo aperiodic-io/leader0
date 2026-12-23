@@ -8317,7 +8317,7 @@ mod props_reask {
             rules: m.rules.clone(),
             settled: false,
             waits: vec![],
-            logged: false,
+            logged: None,
         };
         let said = Bytes::from(serde_json::to_vec(&said).unwrap());
         let asked = Arc::new(AtomicUsize::new(0));
@@ -8533,7 +8533,7 @@ mod model_settle_follow {
             rules,
             settled: false,
             waits: vec![],
-            logged: false,
+            logged: None,
         };
         let said = Bytes::from(serde_json::to_vec(&said).unwrap());
         tokio::spawn(async move {
@@ -8805,7 +8805,7 @@ mod model_owned_class {
                 rules: rules(owned),
                 settled: true,
                 waits: vec![],
-                logged: false,
+                logged: None,
             };
             Bytes::from(serde_json::to_vec(&r).unwrap())
         };
@@ -8909,7 +8909,7 @@ mod model_owned_class {
             },
             settled: true,
             waits: vec![],
-            logged: false,
+            logged: None,
         };
         let said = Bytes::from(serde_json::to_vec(&r).unwrap());
         tokio::spawn(async move {
@@ -8992,7 +8992,7 @@ pub(crate) fn list_answer() -> Bytes {
         },
         settled: true,
         waits: vec![],
-        logged: false,
+        logged: None,
     };
     Bytes::from(serde_json::to_vec(&r).unwrap())
 }

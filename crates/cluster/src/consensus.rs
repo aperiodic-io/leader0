@@ -981,7 +981,8 @@ type Probed = (VoteOf<Types>, Option<u64>, bool, Vec<u64>);
 /// good and another wiped wait for the one gone: two are left of four, a majority of neither the
 /// voters nor what may have elected a leader, and no change of the voters commits. A node gone for
 /// good that is no voter ends the wait once it is out of the operator's list
-/// (`leader0-node place`) and of the wiped node's own config; a voter that comes back must be in the
+/// (`leader0-node place`; with no leader, on nodes with `control` off:
+/// docs/runbooks/replace-a-node.md) and of the wiped node's own config; a voter that comes back must be in the
 /// list again too, or no node dials it. `settle` logs whom it waits for. And a
 /// voter replaced long since, up again with its old log, holds it back while too few of the
 /// voters it names are up: stop that one, or wipe it.

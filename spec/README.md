@@ -3530,6 +3530,12 @@ answer's codec and the release before's reading of it
 `features/place-log.feature`.
 
 **Not verified, and why.**
+- Two nodes of the release before and one of this, the first step of a rollout: `MC_list_log_two_old`
+  fails `OneList`. The node upgraded commits a list and stops, none that answers says it commits lists, and
+  another is handed to the two. ARCHITECTURE tells the operator to give none while an upgraded node is down.
+- What a class owned rules out (`adopt_clean`) is not in the model: that a node gives no list its log's
+  last one rules out is `a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out`, and that a list
+  nodes cannot go by holds up no later one `a_list_that_nodes_cannot_go_by_holds_up_no_later_one`.
 - Of a rollout, a node of this release that alone took a list and then never comes back: the nodes of the
   release before do not read lists from the log, and have it once they are upgraded.
 - The release before's command (`place` of an old binary) hands a list to old nodes with no log, as it
