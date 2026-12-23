@@ -919,6 +919,36 @@ mod model_arenas {
         assert!(trim::<crate::Agents>(&s, "acme/session", &plain_class, u64::MAX) > 0);
     }
 
+    /// Why: what a trim cuts by is what the store lists. Where a stream's summary does not read,
+    /// a list cut short would take an arena for one with nothing to keep: nothing goes, and it
+    /// goes once the stream reads.
+    #[test]
+    fn a_stream_that_does_not_read_is_not_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = leader0_storage::Config::new(dir.path().join("log"));
+        c.spares = 0;
+        let mut log = leader0_storage::Log::open(c).unwrap();
+        let s = Store::open(log.reader(), Db::memory()).unwrap();
+        let id = log_id("agent");
+        for seq in 0..4 {
+            append(&mut log, &s, &id, seq, seq, 100 + seq);
+        }
+        assert!(log.seal_active().unwrap());
+        log.wait_index().unwrap();
+        s.absorb();
+        s.checkpoint().unwrap();
+        let idle = Dormancy {
+            idle_ms: 0,
+            budget: 0,
+        };
+        s.evict(idle, 0);
+        s.set_failpoint(Some("summary:read"));
+        assert_eq!(trim_arenas(&s, "acme/session", 0, 104), 0);
+        s.set_failpoint(None);
+        assert_eq!(held(&s, &id), [0, 1, 2, 3]);
+        assert_eq!(trim_arenas(&s, "acme/session", 0, 104), 4);
+    }
+
     /// Why: the margin before its age limit at which a log is closed must be more than two
     /// nodes can differ by (a pass each and their clocks), and can never be the whole limit,
     /// or a class with a short limit would take no second event at all.

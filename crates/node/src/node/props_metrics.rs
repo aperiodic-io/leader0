@@ -673,3 +673,22 @@ async fn a_start_that_truncates_its_log_counts_what_it_cut() {
     let cut = value(&m, "leader0_recovery_truncated_bytes").unwrap();
     assert!(cut >= record::HEADER as f64, "{m}");
 }
+
+/// Why: a stream whose summary does not read has no lag to tell. One of 0 says its readers are
+/// at its end, and an alert on lag goes quiet as the node loses the stream; the others' stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lag_in_a_stream_that_does_not_read_is_left_out_not_0() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    for stream in ["bad", "good"] {
+        write(&node, stream, 4).await;
+        commit(&node, "g", stream, 1).await;
+    }
+    let lag = |s: &str| {
+        let of = series(&node.metrics(), "leader0_group_lag_events");
+        of.get(&format!("group=\"g\",stream=\"{s}\"")).copied()
+    };
+    assert_eq!((lag("bad"), lag("good")), (Some(3), Some(3)));
+    crate::test_util::unreadable(&node, "bad").await;
+    assert_eq!((lag("bad"), lag("good")), (None, Some(3)));
+}

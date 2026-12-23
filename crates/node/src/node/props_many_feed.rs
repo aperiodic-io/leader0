@@ -607,3 +607,34 @@ async fn a_feed_ends_past_its_held_batches_and_sends_none_out_of_order() {
     drop(rx);
     let _ = again.await;
 }
+
+/// Why: a live feed starts at the end of its stream. Where that does not read, a feed from 0,
+/// or none at all, is taken for one with nothing to say: the stream is refused by name, and the
+/// feed's other streams go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_that_does_not_read_is_refused_by_name_and_the_others_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::single(0, "a", dir.path().into(), "t".into());
+    c.target_copies = 1;
+    let node = Node::open(c).await.unwrap();
+    for stream in ["bad", "good"] {
+        crate::test_util::put(&node, stream, 0).await;
+    }
+    crate::test_util::unreadable(&node, "bad").await;
+    let (tx, mut rx) = mpsc::channel(64);
+    let (changes, changes_rx) = mpsc::channel(16);
+    let open = change(&["bad", "good"], &[]);
+    let feed = tokio::spawn(
+        node.clone()
+            .many_feed(open, Ident::Client, tx.into(), changes_rx),
+    );
+    let said = answer(next(&mut rx).await);
+    assert_eq!(said.added, ["good"], "{said:?}");
+    assert_eq!(said.refused.len(), 1, "{said:?}");
+    assert_eq!(said.refused[0].0, "bad");
+    crate::test_util::put(&node, "good", 1).await;
+    let b = Batch::parse(next(&mut rx).await.body).unwrap();
+    assert_eq!((&*b.id.log.stream, b.id.first_seq), ("good", 1));
+    drop(changes);
+    feed.await.unwrap();
+}

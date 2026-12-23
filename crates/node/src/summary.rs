@@ -1302,6 +1302,7 @@ impl Db {
         let tx = write(&self.s().db).unwrap();
         tx.open_table(STREAMS).unwrap().insert(stream, b).unwrap();
         tx.commit().unwrap();
+        *lock(&self.s().table) = None; // (reads go by the table as it was opened)
     }
 
     /// Writes the summaries (encoded), the retired writer logs (key, encoded) and the
