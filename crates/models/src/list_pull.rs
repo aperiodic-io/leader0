@@ -190,3 +190,40 @@ pub fn cases() -> Vec<Case> {
         }),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The design holds and each rule is needed, each over as many states as its steps make: a
+    /// step or an invariant that changes changes a count.
+    #[test]
+    fn every_case_ends_as_it_should_over_so_many_states() {
+        let of = |c: &Case| {
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{}", c.name);
+            r.distinct
+        };
+        let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
+        assert_eq!(distinct, [48_697, 48_697, 9_989, 465, 773, 1_670]);
+    }
+
+    /// A peer of the release before sends its list to an ask that names the very one it has.
+    #[test]
+    fn an_old_peer_never_says_the_same() {
+        for (old, p, same) in [(0b010, 0, false), (0b100, 1, false), (0, 1, true)] {
+            let m = ListPull {
+                version: true,
+                addrs: true,
+                asked: true,
+                old,
+            };
+            let mut s = m.init()[0];
+            s.ask[p] = Ask::Sent(Some(0));
+            let (mut want, mut next) = (s, vec![]);
+            want.ask[p] = Ask::Said(Some(0), 0, same);
+            m.next(&s, &mut next);
+            assert!(next.contains(&want), "old {old:#b}, peer {p}");
+        }
+    }
+}
