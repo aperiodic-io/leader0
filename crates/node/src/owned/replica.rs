@@ -65,8 +65,10 @@ pub enum Event {
         /// A copy handed off or pulled, no owner's write (`Control::Own`'s `handed`).
         handed: bool,
     },
+    /// `whole`: answered the whole log, not the runs held alone (`LocalNode::owned_asked`).
     Owned {
         id: Id,
+        whole: bool,
     },
     Release {
         id: Id,
@@ -352,7 +354,10 @@ impl Replica {
                 ckpt: p.ckpt_in,
                 handed: p.handed_in,
             }),
-            Kind::Owned => Some(Event::Owned { id: p.id }),
+            Kind::Owned => Some(Event::Owned {
+                id: p.id,
+                whole: p.own,
+            }),
             Kind::Release => Some(Event::Release { id: p.id }),
         }
     }
@@ -390,12 +395,12 @@ impl Replica {
                 self.pending = Some(p);
                 vec![Action::Observe(Observe::Floor { id })]
             }
-            Event::Owned { id } => {
+            Event::Owned { id, whole } => {
                 if self.pending.is_some() {
                     return Vec::new();
                 }
                 let mut p = Pending::new(id, Kind::Owned);
-                p.own = false;
+                p.own = whole;
                 p.phase = Phase::WaitHeld;
                 p.refused = None;
                 self.pending = Some(p);

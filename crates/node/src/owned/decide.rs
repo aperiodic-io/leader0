@@ -35,7 +35,7 @@ pub(crate) fn rank(log: &[(u64, u64)]) -> u64 {
 
 /// The runs a promise or a read of the copy hands over: those that start at or below `held`
 /// (model rule `rank_held`).
-pub(crate) fn runs_held(log: &[(u64, u64)], held: u64) -> Vec<(u64, u64)> {
+pub fn runs_held(log: &[(u64, u64)], held: u64) -> Vec<(u64, u64)> {
     log.iter().copied().filter(|r| r.1 <= held).collect()
 }
 
@@ -386,7 +386,7 @@ pub(crate) fn told_gone(no_batch: bool, gone: u64) -> u64 {
     }
 }
 
-/// A copy a peer answered a look with, as a node settles (`ControlResp::Copy`).
+/// A copy a peer answered a look with, as a node settles (`ControlResp::Copy`), `log` whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Looked {
     pub log: Vec<(u64, u64)>,
@@ -396,15 +396,19 @@ pub struct Looked {
 }
 
 /// The copy a settling node takes of those its peers answered, in a hand-off's words (`handoff`),
-/// `held` its gone point: the best as an owner ranks it, by the last of its runs and then by how
-/// far it is held; with the mark and the checkpoint any of them was told, where that copy's log
-/// agrees with it below (`carry`: the best may be of a node that was down as they were told,
-/// OwnedSettle rule `keeps_ckpt`). None: none took a log.
+/// `held` its gone point: the best as an owner ranks it, by the last of the runs it holds and then
+/// by how far it is held, those runs its log; with the mark and the checkpoint any of them was
+/// told, where that copy's log agrees with it below (`carry`: the best may be of a node that was
+/// down as they were told, OwnedSettle rule `keeps_ckpt`, and one told more than it holds may name
+/// a run it does not hold). None: none took a log.
 pub fn pulled(copies: &[Looked]) -> Option<Looked> {
     let logs = copies.iter().filter(|c| !c.log.is_empty());
-    let best = logs.max_by_key(|c| (rank(&c.log), c.held))?;
-    let mut to = best.clone();
-    let of = |c: &Looked, mark| carry(&c.log, mark, &best.log, 0);
+    let held = logs.map(|c| Looked {
+        log: runs_held(&c.log, c.held),
+        ..c.clone()
+    });
+    let mut to = held.max_by_key(|c| (rank(&c.log), c.held))?;
+    let of = |c: &Looked, mark| carry(&c.log, mark, &to.log, 0);
     let past = copies.iter().map(|c| of(c, c.ckpt.map_or(0, |k| k + 1)));
     let ckpt = past.max().unwrap_or(0);
     let acked = copies.iter().map(|c| of(c, c.acked)).max();

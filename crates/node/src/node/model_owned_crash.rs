@@ -404,3 +404,66 @@ async fn an_owners_request_with_nothing_gone_syncs_nothing() {
     }
     assert!(!node.is_fatal() && fails.load(Ordering::Acquire));
 }
+
+/// Why (OwnedSettle rule `keeps_ckpt`): a node may be told a mark and a checkpoint before it holds
+/// the log to them. What it says of its copy names whose log they are of: a settling node keeps
+/// them on that log, and puts them on no older owner's, whose events there were never acknowledged.
+#[tokio::test]
+async fn a_node_told_more_than_it_holds_says_whose_log_that_is() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let log = vec![(1, 0), (2, 5)];
+    // (events 0 to 2 of owner 1's and 6 of owner 2's: 3 to 5 are not here yet)
+    for (epoch, seq) in [(1, 0), (1, 1), (1, 2), (2, 6)] {
+        let id = LogId {
+            stream: "s".into(),
+            writer: OWNER.into(),
+            epoch,
+        };
+        let batch = Batch::encode(&id, seq, &[(seq, b"x")]).unwrap().to_vec();
+        let own = |batch, acked, ckpt| Control::Own {
+            stream: "s".into(),
+            epoch: 2,
+            log: log.clone(),
+            batch,
+            gone: 0,
+            acked,
+            ckpt,
+            handed: false,
+        };
+        node.owned_control(own(Some(batch), 0, None)).await.unwrap();
+        if seq == 6 {
+            node.owned_control(own(None, 8, Some(6))).await.unwrap();
+        }
+    }
+    let look = Control::Owned { stream: "s".into() };
+    let told = match node.owned_asked(look, true).await.unwrap() {
+        ControlResp::Copy {
+            log,
+            held: 3,
+            acked,
+            ckpt,
+            ..
+        } => crate::owned::decide::Looked {
+            log,
+            held: 3,
+            acked,
+            ckpt,
+        },
+        r => panic!("{r:?}"),
+    };
+    let holds = crate::owned::decide::Looked {
+        log: log.clone(),
+        held: 8,
+        acked: 0,
+        ckpt: None,
+    };
+    let alone = crate::owned::decide::pulled(std::slice::from_ref(&told)).unwrap();
+    assert_eq!(
+        (alone.log, alone.acked, alone.ckpt),
+        (vec![(1, 0)], 0, None)
+    );
+    let both = crate::owned::decide::pulled(&[told, holds]).unwrap();
+    assert_eq!((both.log, both.acked, both.ckpt), (log, 8, Some(6)));
+    node.shutdown().await;
+}

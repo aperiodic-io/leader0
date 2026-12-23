@@ -21,6 +21,7 @@ use crate::node::NodeOf;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use coordinator::{Action, Acts, Answer, Coordinator, Done, Event, Reply, Request, missing};
+use leader0_node::owned::decide::runs_held;
 use leader0_node::owner::{Copy, Copying, ForkHost, answer_of, batches};
 use leader0_wire::proto::{
     Batch, Control, ControlResp, Frame, Kind, LogId, OWNER, OwnerCode, OwnerReq, OwnerResp,
@@ -49,7 +50,8 @@ impl<T: Tenancy> ForkHost for Forks<T> {
             let (log, held, _, ckpt, _) = c?;
             Some(Copy {
                 node,
-                log,
+                // (a peer's look is answered the whole log: a fork reads what is held of it)
+                log: runs_held(Vec::as_slice(&log), held),
                 held,
                 ckpt,
             })
