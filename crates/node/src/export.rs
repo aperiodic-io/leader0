@@ -5376,6 +5376,39 @@ mod model_export {
         }
     }
 
+    /// Why (the ExportShared model's `rebase`): the look before a commit does not hold the
+    /// version. Another writer that takes it in between refuses the commit, which goes at the
+    /// next; a store's failure is an error, never a commit said to be there or refused.
+    #[tokio::test]
+    async fn a_version_taken_after_the_look_refuses_the_commit() {
+        use iceberg::model_iceberg::{Fault, ScriptStore};
+        let cfg = config("/d".as_ref(), "/t".as_ref()).export.unwrap();
+        let (mut x, store) = (Exporter::open(&cfg).unwrap(), ScriptStore::new());
+        x.store = Arc::new(store.clone());
+        let at = Path::from("t");
+        let mut t = (x.replay(&at, cfg.schema_string(), cfg.layout()))
+            .await
+            .unwrap();
+        assert_eq!(t.next, 1);
+        let bytes = encode(&[Action {
+            txn: Some(Txn {
+                app_id: "a".into(),
+                version: 1,
+                last_updated: None,
+            }),
+            ..Default::default()
+        }]);
+        store.put_fault("_delta_log", Fault::Fail);
+        assert!(x.land(&at, &t, &bytes).await.is_err());
+        assert_eq!(x.read_log_table(&at).await.unwrap().next, 1);
+        store.put_fault("_delta_log", Fault::Taken);
+        assert!(!x.land(&at, &t, &bytes).await.unwrap());
+        x.missed(&at, &mut t, true).await.unwrap();
+        assert_eq!(t.next, 2);
+        assert!(x.land(&at, &t, &bytes).await.unwrap());
+        assert_eq!(x.read_log_table(&at).await.unwrap().next, 3);
+    }
+
     /// Why: a merge is a commit too, and the files it removes are deleted after.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_merge_after_the_log_was_cleaned_up_is_in_the_table() {
