@@ -373,6 +373,7 @@ mod model_copy {
             prefixes,
             level,
             token,
+            take: false,
         };
         // (until its control plane leads)
         for _ in 0..400 {
