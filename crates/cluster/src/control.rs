@@ -978,6 +978,15 @@ mod props_core {
         };
         assert_eq!(give(&mut s, 32), Ok(()));
         assert_eq!(s.bytes(), room + LIST_BYTES);
+        // (a key of a tenant there is, which this edition does not count as it issues it)
+        let key = |k: usize| Command::IssueKey {
+            tenant: "0".into(),
+            key: k.to_string(),
+            digest: [0; 32],
+            read: true,
+            write: true,
+            expires_ms: None,
+        };
         // (nor into what the suspended prefixes take)
         let mut held = s.clone();
         held.apply(&suspend(&["a/"], Some(Level::Writes), 1))
@@ -986,6 +995,15 @@ mod props_core {
         assert!(full > MAX_STATE_BYTES && full < MAX_STATE_BYTES + LIST_BYTES);
         assert_eq!(held.apply(&replace(1, 96)), Err(FULL));
         assert_eq!(held.apply(&replace(1, 64)), Ok(()));
+        // (six bytes for one of its name, and its number and level; past the most, no prefix more)
+        assert_eq!(held.bytes(), room + 2 * LIST_BYTES + 6 * 2 + 64);
+        for i in (0..).take_while(|i| i * 80 <= LIST_BYTES) {
+            held.apply(&key(i)).unwrap();
+        }
+        assert!(held.bytes() > MAX_STATE_BYTES);
+        let more = held.apply(&suspend(&["b/"], Some(Level::Writes), 1));
+        assert_eq!(more, Err("too many prefixes were suspended"));
+        assert_eq!(held.apply(&suspend(&["a/"], None, 1)), Ok(()), "lifted");
         assert_eq!(give(&mut s, 97), Err(FULL), "a frame more than there is");
         assert_eq!(give(&mut s, 96), Ok(()));
         assert_eq!(s.bytes(), MAX_STATE_BYTES);
@@ -994,16 +1012,7 @@ mod props_core {
             Err(FULL),
             "the list's room is taken"
         );
-        // (a key of a tenant there is, which this edition does not count as it issues it)
-        let key = Command::IssueKey {
-            tenant: "0".into(),
-            key: "k".into(),
-            digest: [0; 32],
-            read: true,
-            write: true,
-            expires_ms: None,
-        };
-        s.apply(&key).unwrap();
+        s.apply(&key(0)).unwrap();
         assert!(s.bytes() > MAX_STATE_BYTES);
         assert_eq!(give(&mut s, 65), Ok(()), "a node replaced in a full state");
         assert_eq!(give(&mut s, 3), Ok(()));
