@@ -191,6 +191,21 @@ pub(crate) fn accept(
     }))
 }
 
+/// What a copy handed off or pulled, `told` its gone point, mark and checkpoint, says of this one,
+/// whose log is a newer owner's: the marks below which the two logs agree (`carry`). That owner may
+/// have died before it brought this node what its log goes on from (OwnedSettle rule `older_marks`:
+/// crates/models/src/owned_settle.rs, `MC_owned_settle_dies_older_refused`). None: nothing.
+pub(crate) fn older_marks(
+    copy: &Replica,
+    log: &[(u64, u64)],
+    told: (u64, u64, Option<u64>),
+) -> Option<(u64, u64, Option<u64>)> {
+    let of = |mark| carry(log, mark, &copy.log, 0);
+    let (gone, acked) = (of(told.0), of(told.1));
+    let ckpt = of(told.2.map_or(0, |k| k + 1)).checked_sub(1);
+    ((gone, acked) != (0, 0) || ckpt.is_some()).then_some((gone, acked, ckpt))
+}
+
 /// A catch-up's gone point for this copy (model `skip_trimmed`, `gone_durable`): refused past
 /// what the owner inherited at its takeover (below its own run) or knows acknowledged, or at
 /// `u64::MAX`; else whether it grew and the new gone point.

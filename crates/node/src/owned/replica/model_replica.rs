@@ -598,7 +598,27 @@ impl OldHost {
     ) -> Option<Answer> {
         let old = self.disk.clone();
         let before_ckpt = Some(old.ckpt);
-        let accepted = old_accept(&old, epoch, &log, floor, handed);
+        let mut accepted = old_accept(&old, epoch, &log, floor, handed);
+        // (an older owner's copy, handed: its marks where every run below one is in both logs)
+        let (mut gone, mut acked, mut ckpt) = (gone, acked, ckpt);
+        if handed && matches!(accepted, Err(Refused::Fenced(_))) {
+            let agree = |mark: u64| {
+                let runs = |log: &[(u64, u64)]| log.iter().filter(|r| r.1 < mark).count();
+                runs(&old.log) == runs(&log)
+                    && old
+                        .log
+                        .iter()
+                        .zip(&log)
+                        .take(runs(&log))
+                        .all(|(a, b)| a == b)
+            };
+            gone = if agree(gone) { gone } else { 0 };
+            acked = if agree(acked) { acked } else { 0 };
+            ckpt = ckpt.filter(|k| agree(k + 1));
+            if gone > 0 || acked > 0 || ckpt.is_some() {
+                accepted = Ok(None);
+            }
+        }
         let mut staged = old.clone();
         let mut accepted_flag = false;
         let mut changed = false;

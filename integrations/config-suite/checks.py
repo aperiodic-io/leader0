@@ -68,9 +68,10 @@ def codex(gw):
     a = prompt[0]["attributes"]
     assert a["prompt"] == PROMPT and a["conversation.id"], a
     assert any(r.get("name") == "run_turn" for r in got), "no span of the turn"
-    # (the events sent outside a span, of no id the door reads: the service's stream)
-    alone = [r for s, r in spans(gw) if s == "dev/services/codex_exec"]
-    assert any(r["attributes"].get("event.name") == "codex.sse_event" for r in alone), gw.streams()
+    # (the conversation's stream holds its events, sent outside a span too)
+    stream = f"dev/{a['conversation.id']}"
+    held = {r.get("attributes", {}).get("event.name") for s, r in spans(gw) if s == stream}
+    assert {"codex.user_prompt", "codex.sse_event"} <= held, (stream, held, gw.streams())
 
 
 def otelcol(gw):
