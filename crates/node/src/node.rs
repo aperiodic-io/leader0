@@ -325,7 +325,8 @@ pub mod ext {
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
         fn passes_on(&self, ident: Ident, stream: &str) -> bool;
         /// Whether the node is new to the stream since it last settled (Placement rule
-        /// `gained_unheard`): its read answer with nothing past the cursor says nothing.
+        /// `gained_unheard`), or the stream was on more nodes then (ListChange rule
+        /// `fewer_silent`): its read answer with nothing past the cursor says nothing.
         fn unsettled(&self, _stream: &str) -> bool {
             false
         }

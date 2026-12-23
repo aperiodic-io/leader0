@@ -29,6 +29,7 @@ mod identity;
 mod kafka;
 mod latest;
 mod list_pull;
+mod lists;
 mod livefeed;
 mod manifest_chain;
 mod mesh_a;
@@ -115,6 +116,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
     out.extend(groups::cases());
+    out.extend(lists::cases());
     out.extend(list_pull::cases());
     out.extend(parallel_repair::cases());
     out.extend(livefeed::cases());
@@ -208,13 +210,14 @@ mod tests {
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
+                ("lists", lists::cases().len(), 14),
                 ("list_pull", list_pull::cases().len(), 6),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("mesh_a", mesh_a::cases().len(), 59),
-                ("mesh_b", mesh_b::cases().len(), 49),
+                ("mesh_b", mesh_b::cases().len(), 51),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("latest", latest::cases().len(), 4),

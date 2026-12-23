@@ -755,7 +755,9 @@ impl<A: Addon> LocalNode<A> {
             .await??;
             // a node new to the stream may lack what its earlier nodes acknowledged: its
             // "nothing more" counts toward no reader's end (Placement rule `gained_unheard`:
-            // crates/models/src/mesh_b.rs, MC_move_end_heard)
+            // crates/models/src/mesh_b.rs, MC_move_end_heard), and so does one that has not settled
+            // since a list by which the stream was on more nodes (ListChange rule `fewer_silent`:
+            // crates/models/src/lists.rs)
             // (and one that started looks first, `restart_looks`)
             if n == 0
                 && let Some(x) = self.ext()
@@ -765,8 +767,9 @@ impl<A: Addon> LocalNode<A> {
             ensure!(
                 n > 0 || !self.ext().is_some_and(|x| x.unsettled(stream)),
                 "this node says nothing more of stream {stream:?}: it is new to it since it last \
-                 settled, has heard no peer since it started, or goes by its config's list of \
-                 nodes and has not heard a majority of that list go by it"
+                 settled, or the stream was on more nodes then; or it has heard no peer since it \
+                 started, or goes by its config's list of nodes and has not heard a majority of \
+                 that list go by it"
             );
             self.count(stream, |c| c.read_bytes += read as u64);
             return Ok(Frame::new(kind, id, body));
@@ -883,6 +886,7 @@ impl<A: Addon> LocalNode<A> {
                     addr: String::new(),
                 }],
                 dedup: self.dedup_window(),
+                earlier: 0,
             },
             Control::Stored { prefix } => {
                 let age = |n: &str| self.class(n)?.1.retention_ms;

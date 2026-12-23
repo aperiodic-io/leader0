@@ -2139,6 +2139,157 @@ mod model_forgot {
     }
 }
 
+/// Which nodes a node tells a client a stream is on while it has not settled (ListChange rules
+/// `fewer_names`, `fewer_silent`, `look_names`, `out_names`: crates/models/src/lists.rs), against
+/// the placement itself: every list of four nodes, at one to three copies, after every other.
+#[cfg(test)]
+mod model_fewer {
+    use super::*;
+    use crate::node::ext::Ext;
+    use leader0_node::test_util::{reserve, single};
+    use tokio::io::AsyncWriteExt;
+
+    /// Why: a node that names too few nodes, or says "nothing more" by the list that has fewer,
+    /// ends a reader that lacks an acknowledged batch; one that does so when the stream was on
+    /// no more nodes before keeps every reader waiting through each change of the list.
+    #[tokio::test]
+    async fn a_node_names_the_nodes_of_every_list_that_had_the_stream_on_more() {
+        let d = tempfile::tempdir().unwrap();
+        let (_held, gone) = reserve();
+        let member = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 1 + id),
+        };
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: format!("tcp://{gone}"),
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        // (`look_names`: its one peer does not answer)
+        assert!(n.named("s", true).await.is_err(), "it heard no peer");
+        n.looked.store(true, Ordering::Release);
+        let lists: Vec<(Vec<Member>, Rules)> = (1u32..16)
+            .flat_map(|bits| (1u8..4).map(move |copies| (bits, copies)))
+            .map(|(bits, copies)| {
+                let rules = Rules {
+                    target_copies: copies,
+                    ..cfg.rules()
+                };
+                let ids = (0..4).filter(|i| bits >> i & 1 == 1);
+                (ids.map(member).collect(), rules)
+            })
+            .collect();
+        let by = |(nodes, rules): &(Vec<Member>, Rules), stream: &str| -> Vec<u32> {
+            let list: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, n.domain.as_str())).collect();
+            crate::placement::nodes_of(stream, &list, rules.target_copies as usize)
+        };
+        for now in &lists {
+            let m = Members::new(&cfg, 2, now.0.clone(), now.1.clone(), &[]).unwrap();
+            *n.members.write() = Arc::new(m);
+            for before in &lists {
+                *n.since.lock() = vec![Listed {
+                    version: 1,
+                    nodes: before.0.clone(),
+                    rules: before.1.clone(),
+                }];
+                for stream in ["a", "b"] {
+                    let (on, was) = (by(now, stream), by(before, stream));
+                    let named = n.named(stream, false).await;
+                    if now.0.iter().all(|m| m.id != 0) {
+                        assert!(named.is_err(), "the list leaves it out: {now:?}");
+                        continue;
+                    }
+                    let mut want = on.clone();
+                    if was.len() > on.len() {
+                        want.extend(was.iter().filter(|id| !on.contains(id)));
+                        assert!(n.unsettled(stream), "{before:?} -> {now:?}");
+                    }
+                    let (named, earlier) = named.unwrap();
+                    let got: Vec<u32> = named.iter().map(|m| m.id).collect();
+                    assert_eq!(got, want, "{stream}: {before:?} -> {now:?}");
+                    assert_eq!(earlier as usize, want.len() - on.len());
+                    let new = on.contains(&0) && !was.contains(&0);
+                    assert_eq!(n.unsettled(stream), new || was.len() > on.len());
+                }
+            }
+            // the nodes' own streams are on every node, so on no fewer than before
+            if let Ok((_, earlier)) = n.named("__a", false).await {
+                assert_eq!(earlier, 0, "{now:?}");
+            }
+            // settled, it goes by its list alone
+            n.since.lock().clear();
+            assert!(!n.unsettled("a"));
+            if let Ok(named) = n.named("__a", false).await {
+                assert_eq!(named, (now.0.clone(), 0));
+            }
+        }
+    }
+
+    /// Why: a node its list leaves out sends a client on to where a node of the list says the
+    /// stream is. One on its config's list names itself with no address: passed on so, the
+    /// client could not reach it. Any other answer names no node, and a client told none of the
+    /// stream's nodes would take the stream for caught up.
+    #[tokio::test]
+    async fn a_node_left_out_names_the_nodes_a_peer_names_with_the_peer_s_own_address() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let member = |id: u32, addr: &str| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: addr.into(),
+        };
+        let other = member(2, "tcp://127.0.0.1:2");
+        let says = Arc::new(parking_lot::Mutex::new(ControlResp::Nodes {
+            nodes: vec![member(1, ""), other.clone()],
+            dedup: None,
+            earlier: 1,
+        }));
+        let said = says.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let said = said.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
+                            _ => {
+                                let body = serde_json::to_vec(&*said.lock()).unwrap();
+                                (Kind::ControlResp, body)
+                            }
+                        };
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                        if c.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: at.clone(),
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        n.looked.store(true, Ordering::Release);
+        let m = Members::new(&cfg, 2, vec![member(1, &at)], cfg.rules(), &[]).unwrap();
+        *n.members.write() = Arc::new(m);
+        let named = n.named("s", true).await.unwrap();
+        assert_eq!(named, (vec![member(1, &at), other], 1));
+        // (asked by a peer, it asks no further)
+        assert!(n.named("s", false).await.is_err());
+        *says.lock() = ControlResp::Committed;
+        assert!(n.named("s", true).await.is_err(), "it named no node");
+    }
+}
+
 /// The order a settle takes things in (OwnedSettle: crates/models/src/owned_settle.rs), with a
 /// peer whose owner writes as the settle goes on.
 #[cfg(test)]
@@ -2316,6 +2467,8 @@ mod model_settle_order {
         peer.gone.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         // (the peer is still gone: asked, it would fail the pull)
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
@@ -2692,6 +2845,8 @@ mod model_settle_order {
             (*gone, *handed) = (1, true);
         }
         n.take_copies(&other, vec![newer]).await.unwrap();
+        // (looked at what it holds, as a pass does before it settles)
+        n.look.store(false, Ordering::Release);
         n.record_handed_off(&other, &[]).await.unwrap();
         let copy = n.local.owned_control(Control::Owned {
             stream: STREAM.into(),
@@ -7964,6 +8119,69 @@ mod model_acked {
         node.resend_unconfirmed(&peer).await;
         let want: Vec<String> = (0..64).map(|i| format!("s{i:02}")).collect();
         assert_eq!(*sent.lock(), want, "each refused and skipped, in order");
+    }
+
+    /// Why (the Replace model's Settled): a node settles under a list once it holds nothing that list
+    /// takes from it, so not before it looked at what it holds. The look is its next pass's.
+    #[tokio::test]
+    async fn a_node_settles_only_once_it_looked_at_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let nodes = n.members().nodes.clone();
+        assert!(n.adopt(1, nodes).await.unwrap());
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(!n.handed_off.load(Ordering::Acquire), "settled unlooked");
+        // (what a pass does first)
+        n.look.store(false, Ordering::Release);
+        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
+    /// that takes a new list says it has not settled, from the moment it names that list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_takes_a_list_says_with_it_that_it_has_not_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        n.handed_off.store(true, Ordering::Release);
+        let nodes = n.members().nodes.clone();
+        let ask = async || match n
+            .control_cluster(Control::Placement { have: None }, Ident::Client)
+            .await
+        {
+            Ok(ControlResp::Placement {
+                version, settled, ..
+            }) => (version, settled),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(ask().await, (0, true));
+        // (held, it stops the node just after it goes by the list)
+        let (go, held) = (
+            std::sync::mpsc::channel::<()>(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let holder = std::thread::spawn({
+            let (n, held, wait) = (n.clone(), held.clone(), go.1);
+            move || {
+                let _under = n.under.lock();
+                held.notify_one();
+                let _ = wait.recv();
+            }
+        });
+        held.notified().await;
+        let adopts = tokio::spawn({
+            let n = n.clone();
+            async move { n.adopt(1, nodes).await }
+        });
+        let t = crate::clock::now();
+        while n.members().version == 0 && crate::clock::now() - t < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let said = ask().await;
+        drop(go.0);
+        holder.join().unwrap();
+        assert!(adopts.await.unwrap().unwrap(), "not adopted");
+        assert_eq!(said, (1, false));
     }
 
     /// Why: a controller replaces a dead node only when it is all another node waits for
