@@ -1153,7 +1153,33 @@ mod model_ids {
         copies(&node, 0).await;
         let (ids, marks) = node.store.db().export_ids("_").unwrap();
         assert_eq!(ids.iter().map(|i| &i.log).collect::<Vec<_>>(), [&again]);
+        assert_eq!(marks, [(again.clone(), 1)].into());
+        // (the next look for deleted logs, after a delete or a start, leaves it there)
+        let x = node.exporter.as_ref().unwrap();
+        x.purge.store(true, Relaxed);
+        copies(&node, 0).await;
+        assert!(!x.purge.load(Relaxed));
+        let (ids, marks) = node.store.db().export_ids("_").unwrap();
+        assert_eq!(ids.len(), 1);
         assert_eq!(marks, [(again, 1)].into());
+    }
+
+    /// Why: a restart takes the ids from the node's list: with its disk whole, a log that
+    /// retention took within the window costs no copy.
+    #[tokio::test]
+    async fn a_restart_holds_the_ids_of_a_log_that_is_gone() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let c = cfg(data.path(), table.path(), "delta");
+        let node = LocalNode::open(c.clone()).await.unwrap();
+        append(&node, "a", b"k").await;
+        copies(&node, 0).await;
+        node.shutdown().await;
+        drop(node);
+        let node = LocalNode::open(c).await.unwrap();
+        let now = crate::store::now_ms();
+        assert_eq!(node.store.trim_stream("s", Some(0), None, now), 1);
+        append(&node, "b", b"k").await;
+        copies(&node, 1).await;
     }
 
     /// Why: the list holds a window, no more: an id a window before a sweep goes with the next
