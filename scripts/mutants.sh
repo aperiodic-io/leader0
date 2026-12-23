@@ -64,8 +64,11 @@ case "$*" in
         || echo "drops CARGO_BIN_EXE_x-y: $w" >> "$STUB_ARGS"
     done
     mkdir -p "$LEADER0_COV/t" && echo "x t" > "$LEADER0_COV/t/name"
-    # (STUB_BLIND: the test leaves no profile)
-    [ -n "${STUB_BLIND:-}" ] || touch "$LEADER0_COV/t/1.profraw"
+    # (STUB_BLIND: the test leaves no profile; STUB_BLIND=rest, in the rest's run alone, which
+    # builds without `export`)
+    case "${STUB_BLIND:-}:$*" in
+      :* | rest:*export*) touch "$LEADER0_COV/t/1.profraw" ;;
+    esac
     echo "        PASS [ 100.000s] (1/1) x t" >&2 # (nextest's status lines are on stderr)
     exit 0 ;;
 esac
@@ -164,6 +167,14 @@ EOF
     LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) 2> "$t/err" || c=$?
   [ "$c" != 0 ] && grep -q "no test's coverage holds any of src/x.rs" "$t/err" \
     || fail "a blind coverage run exited $c: $(tail -3 "$t/err")"
+  # ... and in the second run alone, the first run's results are still copied out, and the run
+  # says it failed
+  rm -rf "${t:?}/out/mutants.out"
+  c=0
+  (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" STUB_BLIND=rest \
+    LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) 2> "$t/err" || c=$?
+  [ "$c" = 4 ] || fail "a blind second run exited $c, not 4"
+  [ -s "$t/out/mutants.out/node/missed.txt" ] || fail "a blind second run dropped the first's results"
   # a mutant the tests that ran it miss is run against every test, and is missed only if they
   # all miss it (scripts/mutants-select.py confirm)
   cat > "$t/select" <<EOF
@@ -433,7 +444,11 @@ for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
 print("\n".join(s["binary-path"] for s in json.load(sys.stdin)["rust-suites"].values()))'
     # (the binaries its tests start, whose profiles they hold too)
     find "$target/debug" -maxdepth 1 -type f -executable 2>/dev/null || true; } > "$d/cov/objects"
-  (cd "$run/tree" && "$select" "$d/list.json" "$d/cov" "$d/tests.txt" "$d/groups")
+  # (one that fails, on blind coverage, ends this run alone: the other's results are kept)
+  if ! (cd "$run/tree" && "$select" "$d/list.json" "$d/cov" "$d/tests.txt" "$d/groups"); then
+    [ 4 -le "$c" ] || c=4
+    return
+  fi
   rm -rf "$d/cov"
   # the narrowed groups; then each package's mutants no test ran, and those the narrowed groups
   # missed (but nightly.yml's: mutants-select.py confirm), against every test. (Missed and

@@ -96,16 +96,18 @@ def grouped(mutants, files, ran):
                   key=lambda g: (len(g[0]), g[1]))
 
 
-def unmapped(mutants, files, ran):
+def unmapped(mutants, ran):
     """Why the coverage says nothing of `mutants`, or None. No test for a mutant is right for a
     line none runs, which the coverage holds at no count: what is wrong is coverage that names no
-    test, or none of the files of the diff's mutants (their `const`s have no code of their own)."""
+    test, or none of the files of the diff's mutants (their `const`s have no code of their own):
+    no profiles, paths that do not match, or files built only with a feature the run lacks."""
     if mutants and not ran:
         return "the coverage run named no test (cargo-nextest 0.9.116 or newer sets NEXTEST_TEST_NAME)"
     read = {f for r in ran.values() for f in r}
     changed = sorted({m["file"] for m in mutants if m["function"] is not None})
     if changed and not read & set(changed):
-        return "no test's coverage holds any of " + ", ".join(changed)
+        return ("no test's coverage holds any of %s (no profiles, or built only with a feature"
+                " this run lacks?)" % ", ".join(changed))
     return None
 
 
@@ -187,7 +189,7 @@ def main(list_json, cov, tests_txt, out):
     with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
         lines = list(pool.map(lambda d: covered(d, objects, sources), dirs))
     ran = {tuple((d / "name").read_text().split()): r for d, r in zip(dirs, lines)}
-    why = unmapped(mutants, files, ran)
+    why = unmapped(mutants, ran)
     if why:
         sys.exit("mutants-select: " + why)
 
@@ -277,14 +279,14 @@ def test():
     # a coverage run that says nothing of the mutated files is broken, not a diff no test runs:
     # every mutant would run against every test, under a timeout made of no times
     one = [mutant("f", 3)]
-    assert unmapped(one, files, {}), "no test named"
-    assert unmapped(one, files, {("a", "t"): {}}), "no profile"
-    assert unmapped(one, files, {("a", "t"): {"b/src/lib.rs": set()}}), "other files alone"
+    assert unmapped(one, {}), "no test named"
+    assert unmapped(one, {("a", "t"): {}}), "no profile"
+    assert unmapped(one, {("a", "t"): {"b/src/lib.rs": set()}}), "other files alone"
     # a line no test runs is in the coverage, at no count: every test, and no error
-    assert unmapped(one, files, {("a", "t"): {"a/src/lib.rs": set()}}) is None
+    assert unmapped(one, {("a", "t"): {"a/src/lib.rs": set()}}) is None
     # a const's lines are no code of their own
-    assert unmapped([mutant("K", 1, function=False)], files, {("a", "t"): {}}) is None
-    assert unmapped([], files, {}) is None
+    assert unmapped([mutant("K", 1, function=False)], {("a", "t"): {}}) is None
+    assert unmapped([], {}) is None
     with __import__("tempfile").TemporaryDirectory() as d:
         Path(d, "list.json").write_text(json.dumps([{"name": "a.rs:1:1: f", "package": "a"},
                                                     {"name": "n.rs:1:1: f", "package": "leader0-node"}]))
