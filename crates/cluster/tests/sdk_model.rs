@@ -595,6 +595,36 @@ mod model {
         assert!(got[0].payload[..] == event[..], "not the event sent");
     }
 
+    /// Why: a node that was down when an event was stored does not know its dedup id, and stores
+    /// the copy a retry sends it: every node then holds the event twice, and a reader delivers it
+    /// once, in one chunk or several.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chunked_event_two_nodes_stored_is_read_once() {
+        for size in [1_000, 3 << 20] {
+            let dir = tempdir();
+            // (node 2: the one a client asks first for this stream)
+            let mut c = Cluster::new(dir.path(), Some(2)).await;
+            let event = large_payload(0, size);
+            let addrs = c.addrs.clone();
+            let send = async |writer| {
+                let mut p = client(&addrs).producer("big", writer);
+                p.set_chunked(true);
+                p.send(0, b"id0", &event);
+                p.sync().await.unwrap();
+            };
+            send("a").await;
+            let back = c.start(2).await;
+            send("b").await;
+            assert_eq!(back.repair_pass().await.1, Vec::<String>::new());
+            let client = client(&c.addrs);
+            let mut r = client.consumer("big", "g", Start::Beginning).await.unwrap();
+            r.set_chunked(true);
+            let got = drain(&mut r).await;
+            assert_eq!((got.len(), r.duplicates_skipped()), (1, 1), "{size} bytes");
+            assert!(got[0].payload[..] == event[..], "not the event sent");
+        }
+    }
+
     /// Why: a node keeps the copy of a dedup id that reaches it first, and batches in flight
     /// reach it in any order, so a retry sent beside its first copy could be the one kept and
     /// the event read out of order (the Retry model in crates/models/src/client.rs). A batch that repeats an id of one

@@ -2251,6 +2251,41 @@ impl Seen {
         new
     }
 
+    /// Indexes the ids of `b`'s events before `to`, a batch a rebuild reads back. A chunked
+    /// consumer's (`logs`: what it holds of each log it reads back) are those of the events it
+    /// reads back whole: a last chunk whose first it does not have may be of an event it passed
+    /// over, and would hide a whole copy (rule `rebuild_complete`,
+    /// crates/models/src/chunked_read.rs). An owner's log holds its events raw (`take`).
+    fn index_back(
+        &mut self,
+        b: &Batch,
+        to: u64,
+        now: u64,
+        logs: Option<&mut std::collections::HashMap<LogId, Assembly>>,
+    ) -> anyhow::Result<()> {
+        // (the ends of the events whose chunks before it were read back; none of their bytes held)
+        let mut whole = std::collections::HashSet::new();
+        let logs = logs.filter(|_| b.id.log.writer != crate::proto::OWNER);
+        let raw = logs.is_none();
+        if let Some(logs) = logs {
+            let a = (logs.entry(b.id.log.clone())).or_insert_with(Assembly::deltas);
+            for e in b.try_events()? {
+                let seq = e.seq;
+                if let Ok(Some(e)) = a.push(e)
+                    && [WHOLE, LAST].contains(&e.payload[0])
+                {
+                    whole.insert(seq);
+                }
+            }
+        }
+        for (seq, key) in (b.id.first_seq..to).zip(b.keys()) {
+            if let Some(k) = key.filter(|_| raw || whole.contains(&seq)) {
+                self.index(k, now);
+            }
+        }
+        Ok(())
+    }
+
     /// `admit` that counts no copy: a rebuild's, which indexes what it reads back.
     /// Rule `window gap` (crates/models/src/dedup_read.rs): a copy is one within the window of
     /// the one held, whichever came first (a node's batches past the cursor may be older than
@@ -2461,6 +2496,7 @@ impl<R: Rebuild> Consumer<R> {
             }
         }
         let mut past = 0usize;
+        let mut logs = self.chunked.as_ref().map(|_| Default::default());
         while !back_to.is_empty() {
             let read = Control::ReadCursor {
                 stream: self.stream.clone(),
@@ -2499,10 +2535,8 @@ impl<R: Rebuild> Consumer<R> {
                     None => past += b.count as usize,
                     Some(&to) => {
                         let now = seen.at(times.as_deref(), nth);
-                        for (i, key) in b.keys().enumerate() {
-                            if let Some(k) = key.filter(|_| b.id.first_seq + (i as u64) < to) {
-                                seen.index(k, now);
-                            }
+                        if seen.index_back(&b, to, now, logs.as_mut()).is_err() {
+                            return Back::Not;
                         }
                         if b.end_seq() >= to {
                             back_to.remove(&b.id.log);
@@ -2806,13 +2840,32 @@ impl<R: Rebuild> Consumer<R> {
                     Default::default()
                 }
             });
+            let keys: Vec<Option<&[u8]>> = b.keys().collect();
+            let now = self.seen.as_mut().map_or(0, |s| s.at(times, nth));
             for e in events {
                 // (a chunk before this one was a duplicate: the parts reader is told of the end)
                 out.extend(a.read_to(e.seq));
-                match a.push(e) {
-                    Ok(whole) => out.extend(whole),
-                    Err(e) => self.refused = self.refused.take().or(Some(e)),
+                let key = keys[(e.seq - b.id.first_seq) as usize];
+                let mut whole = match a.push(e) {
+                    Ok(whole) => whole,
+                    Err(e) => {
+                        self.refused = self.refused.take().or(Some(e));
+                        None
+                    }
+                };
+                // (the event's last chunk, and it has the ones before: only then its id is one
+                // delivered. The ChunkedRead model in crates/models/src/chunked_read.rs,
+                // `window` and `complete`)
+                if let (Some(e), Some(k), Some(seen)) = (&mut whole, key, self.seen.as_mut())
+                    && !seen.admit(k, now)
+                {
+                    // (a parts reader was shown the chunks before it: told that they ended)
+                    match deltas && e.payload[0] == LAST {
+                        true => e.payload = vec![crate::chunks::ABORT].into(),
+                        false => whole = None,
+                    }
                 }
+                out.extend(whole);
             }
             out.extend(a.read_to(b.end_seq()));
             let at = a.boundary().unwrap_or(b.end_seq());
@@ -4548,6 +4601,9 @@ mod model_rebuild {
         Gap(u64),
         /// a read answered by a kind that is no read's
         Unexpected,
+        /// as `Batches`, of a chunked producer: "a"'s copy of x a chunk of this tag, the others
+        /// whole events
+        Chunk(u8),
     }
 
     /// When the timed node took "a"'s copy (ms), "b"'s a second later, "c"'s y a second after.
@@ -4571,6 +4627,12 @@ mod model_rebuild {
             epoch: 1,
         };
         Batch::encode_keyed(&log, 0, &[(1, key, b"p")]).unwrap()
+    }
+
+    /// `keyed`, a chunk of `tag`.
+    fn tagged(writer: &str, key: &[u8], tag: u8) -> Bytes {
+        let log = Batch::parse(keyed(writer, key)).unwrap().id.log;
+        Batch::encode_keyed(&log, 0, &[(1, key, &[tag, b'p'][..])]).unwrap()
     }
 
     /// "a"'s batch at 1: x, then z.
@@ -4765,6 +4827,13 @@ mod model_rebuild {
                                             vec![5, 0, 0, 0].into(),
                                         ),
                                         _ if past("a") && past("b") => batches(&[]),
+                                        Read::Chunk(tag) => {
+                                            let a = (!past("a")).then(|| tagged("a", b"x", tag));
+                                            let b = tagged("b", b"x", crate::chunks::WHOLE);
+                                            let c = tagged("c", b"y", crate::chunks::WHOLE);
+                                            let all: Vec<_> = a.into_iter().chain([b, c]).collect();
+                                            batches(&all)
+                                        }
                                         Read::Batches | Read::Lacks | Read::Old if past("a") => {
                                             batches(&[keyed("b", b"x"), keyed("c", b"y")])
                                         }
@@ -5164,6 +5233,21 @@ mod model_rebuild {
         let mut r = opened_with(&node(100, Read::Batches, true).await, &[("a", 1), ("b", 1)]);
         r.poll(1 << 20).await.unwrap();
         assert_eq!(r.duplicates_skipped(), 0);
+    }
+
+    /// Why (rule `rebuild_complete`, crates/models/src/chunked_read.rs): a chunked consumer
+    /// resumed past the last chunk of an event whose first it cannot read back may never have
+    /// had the event: "b"'s whole copy is delivered. Past a copy read back whole, it is skipped.
+    #[tokio::test]
+    async fn a_chunked_rebuild_indexes_only_events_it_reads_back_whole() {
+        use crate::chunks::{LAST, WHOLE};
+        for (tag, want) in [(WHOLE, &["c"][..]), (LAST, &["b", "c"])] {
+            let mut r = opened_at(&node(100, Read::Chunk(tag), true).await, 1);
+            r.set_chunked(true);
+            let evs = r.poll(1 << 20).await.unwrap();
+            let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
+            assert_eq!(from, want, "past a chunk of tag {tag}");
+        }
     }
 
     /// Why (an earlier change's review): a consumer's window holds no more ids than its own cap (1M by
@@ -7010,5 +7094,182 @@ mod model_chunked_dedup {
             assert!(!waits(&mut p).await);
             p.sync().await.unwrap();
         });
+    }
+}
+
+/// A reader of chunked events over logs that hold an event twice, against the promise the
+/// ChunkedRead model checks (crates/models/src/chunked_read.rs, `Once` and `Read`): an event it
+/// can put back together is delivered, once.
+#[cfg(test)]
+mod model_chunked_read {
+    use super::*;
+    use crate::chunks::ABORT;
+    use proptest::prelude::*;
+
+    /// The batch at `first` of `writer`'s log: tagged chunks under their keys, as a producer
+    /// sends them.
+    fn batch(writer: &str, first: usize, chunks: &[(Vec<u8>, Vec<u8>)]) -> Bytes {
+        let log = LogId {
+            stream: "s".into(),
+            writer: writer.into(),
+            epoch: 1,
+        };
+        let evs: Vec<_> = chunks.iter().map(|(k, c)| (0, &k[..], &c[..])).collect();
+        Batch::encode_keyed(&log, first as u64, &evs).unwrap()
+    }
+
+    /// The chunks of `payload` under `id`, 4 bytes each, keyed as `Producer::send` keys them.
+    fn cut(id: &str, payload: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let key = |tag| match tag {
+            WHOLE => dedup_key(id.as_bytes()),
+            LAST => chunked_key(id.as_bytes()),
+            _ => vec![],
+        };
+        chunks(payload, 4).map(|c| (key(c[0]), c)).collect()
+    }
+
+    fn answer(batches: &[Bytes]) -> Bytes {
+        let one = |b: &Bytes| [&(b.len() as u32).to_le_bytes()[..], b].concat();
+        batches.iter().flat_map(one).collect::<Vec<u8>>().into()
+    }
+
+    fn reader(parts: bool) -> Consumer {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut c = client.consumer_at("s", Default::default());
+        c.set_chunked(true);
+        c.set_parts(parts);
+        c.seen = Some(Seen::new(60_000, 1_000));
+        c
+    }
+
+    /// Why: the nodes' dedup is best effort, so a stream may hold an event twice, in one chunk or
+    /// several: a reader delivers it once within the dedup window, as it does an event of a
+    /// producer that is not chunked, and again past it.
+    #[test]
+    fn an_event_the_nodes_stored_twice_is_read_once() {
+        for payload in [&b"abc"[..], b"several chunks"] {
+            let copies = ["a", "b"].map(|w| batch(w, 0, &cut("id", payload)));
+            for (apart, want) in [(59_999, 1), (60_000, 2)] {
+                let mut c = reader(false);
+                let got = c.take(answer(&copies), Some(&[1, 1 + apart])).unwrap();
+                let got = got.unwrap();
+                assert_eq!(got.len(), want, "{apart} ms apart");
+                assert!(got.iter().all(|e| e.payload[..] == *payload));
+                assert_eq!(c.duplicates_skipped(), 2 - want as u64);
+                assert!(c.cursor() == c.read_position(), "past both");
+            }
+        }
+    }
+
+    /// Why: a reader of parts shows an event as it comes, so it learns only at its last chunk
+    /// that it had it: it is told so, as of a copy the nodes dropped. A copy of one chunk it is
+    /// not shown at all.
+    #[test]
+    fn a_reader_of_parts_is_told_that_a_second_copy_ended() {
+        let mut c = reader(true);
+        let copies = ["a", "b"].map(|w| batch(w, 0, &cut("id", b"several")));
+        let got = c.take(answer(&copies), None).unwrap().unwrap();
+        let tags: Vec<u8> = got.iter().map(|e| e.payload[0]).collect();
+        assert_eq!(tags, [1, LAST, 1, ABORT]);
+        assert_eq!(got[3].payload[..], [ABORT]);
+        let copies = ["c", "d"].map(|w| batch(w, 0, &cut("one", b"x")));
+        let got = c.take(answer(&copies), None).unwrap().unwrap();
+        assert_eq!(got.len(), 1);
+    }
+
+    /// Why: an owner's log holds its events raw, in a stream read as chunked too: one read back
+    /// claims its id as it did when it was delivered.
+    #[test]
+    fn an_owner_s_raw_event_read_back_claims_its_id() {
+        let raw = [(b"id".to_vec(), b"raw".to_vec())];
+        let b = Batch::parse(batch(crate::proto::OWNER, 0, &raw)).unwrap();
+        let mut seen = Seen::new(60_000, 10);
+        (seen.index_back(&b, 1, 1, Some(&mut Default::default()))).unwrap();
+        assert!(!seen.admit(b"id", 1));
+    }
+
+    proptest! {
+        /// Why: whatever copies of its events a stream holds, wherever retention cut a log (inside
+        /// an event too) and however the logs are read beside each other, a reader delivers every
+        /// event it can read whole from some copy, once, one that goes on from another's position
+        /// too. A copy it cannot read whole claims nothing, or the event would be lost with a
+        /// whole copy there to read.
+        #[test]
+        fn an_event_whole_in_some_copy_is_delivered_once(
+            sizes in prop::collection::vec(0usize..14, 1..5),
+            sent in prop::collection::vec(prop::collection::vec(any::<prop::sample::Index>(), 0..6), 2..4),
+            cuts in prop::collection::vec(any::<prop::sample::Index>(), 3),
+            per_batch in 1usize..4,
+            turns in prop::collection::vec(any::<prop::sample::Index>(), 60),
+            polls in 1usize..5,
+            restarts in prop::option::of(0usize..12),
+        ) {
+            let payload = |i: usize| vec![i as u8; sizes[i]];
+            let mut whole = vec![false; sizes.len()];
+            let mut logs = vec![];
+            for (w, events) in sent.iter().enumerate() {
+                let events: Vec<usize> = events.iter().map(|e| e.index(sizes.len())).collect();
+                let mut log = vec![];
+                let mut begins = vec![];
+                for &i in &events {
+                    begins.push((log.len(), i));
+                    log.extend(cut(&format!("id{i}"), &payload(i)));
+                }
+                // (retention takes whole batches from the log's start)
+                let cut_at = cuts[w].index(log.len() / per_batch + 1) * per_batch;
+                for &(_, i) in begins.iter().filter(|b| b.0 >= cut_at) {
+                    whole[i] = true;
+                }
+                let batches: std::collections::VecDeque<Bytes> = (log.chunks(per_batch).enumerate())
+                    .map(|(n, c)| batch(&format!("w{w}"), n * per_batch, c))
+                    .skip(cut_at / per_batch)
+                    .collect();
+                logs.push(batches);
+            }
+            let mut read = vec![];
+            for t in &turns {
+                if let Some(b) = { let n = logs.len(); logs[t.index(n)].pop_front() } {
+                    read.push(b);
+                }
+            }
+            read.extend(logs.into_iter().flatten());
+            let stored = read.clone();
+            let mut c = reader(false);
+            let mut got = vec![0; sizes.len()];
+            let mut nth = 0..;
+            while !read.is_empty() {
+                // another process goes on from its position, what that is past read back
+                if nth.next() == restarts {
+                    let at = c.cursor().clone();
+                    c = reader(false);
+                    let mut logs = Some(Default::default());
+                    read = stored.clone();
+                    read.retain(|b| {
+                        let b = Batch::parse(b.clone()).unwrap();
+                        let to = at.get(&b.id.log).copied().unwrap_or(0);
+                        if b.id.first_seq < to {
+                            let seen = c.seen.as_mut().unwrap();
+                            seen.index_back(&b, to, wall_ms(), logs.as_mut()).unwrap();
+                        }
+                        b.end_seq() > to
+                    });
+                    (c.cursor, c.resume) = (at.clone(), at);
+                    continue;
+                }
+                let bs: Vec<Bytes> = read.drain(..polls.min(read.len())).collect();
+                for e in c.take(answer(&bs), None).unwrap().unwrap() {
+                    let i = (0..sizes.len()).find(|&i| e.payload[..] == payload(i)[..]);
+                    prop_assert!(i.is_some(), "never sent");
+                    // (two events of no bytes are told apart by none)
+                    if !e.payload.is_empty() {
+                        got[i.unwrap()] += 1;
+                    }
+                }
+            }
+            prop_assert!(c.refused().is_none());
+            for (i, &n) in got.iter().enumerate().filter(|(i, _)| sizes[*i] > 0) {
+                prop_assert_eq!(n, whole[i] as usize, "event {}", i);
+            }
+        }
     }
 }
