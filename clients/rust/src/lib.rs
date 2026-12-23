@@ -2141,6 +2141,7 @@ impl Seen {
             Some(t) => {
                 if self.last.is_none() {
                     self.order.iter_mut().for_each(|e| e.1 = t);
+                    self.ids.values_mut().for_each(|at| *at = t);
                 }
                 self.last = Some(self.last.map_or(t, |l| l.max(t)));
                 t
@@ -2262,7 +2263,6 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
-        let untimed = self.seen.as_ref().map_or(0, |s| s.untimed);
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2276,9 +2276,11 @@ impl<R: Rebuild> Consumer<R> {
             if !named.all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to)) {
                 continue;
             }
-            // (one whose end is that far may miss a batch before it, till repair: the next, and
-            // the node passed over counts nothing)
-            self.seen.as_mut().unwrap().untimed = untimed;
+            // (nothing is delivered yet: what a node passed over left in the window, by times it
+            // may not have said, and in its counts goes)
+            let seen = self.seen.as_mut().unwrap();
+            *seen = Seen::new(window.as_millis() as u64, seen.cap as u64);
+            // (one whose end is that far may miss a batch before it, till repair: the next)
             if self.read_back_from(n, window, max_bytes).await {
                 return true;
             }
@@ -2286,7 +2288,10 @@ impl<R: Rebuild> Consumer<R> {
         false
     }
 
-    /// `read_back` from `node`: false if it does not hold every batch of the window.
+    /// `read_back` from `node`: false if it does not hold every batch from where it says the
+    /// window starts.
+    /// Limitation: it says the first batch it holds in the window; one it misses before that is
+    /// not noticed, and a later copy of its id is delivered
     async fn read_back_from(
         &mut self,
         node: usize,
@@ -4838,6 +4843,20 @@ mod model_rebuild {
         let mut r = opened_at(&node(100, Read::TimedTorn, true).await, 1);
         assert!(r.poll(1 << 20).await.is_err(), "it waits");
         assert_eq!(r.dedup_untimed(), 1);
+    }
+
+    /// Why (a review of the change that has a rebuild try the next node): an id held by the
+    /// consumer's clock takes the first node time that comes, where it is looked up too. Only
+    /// the order it is let go in took it: an event with that id a window and more after its
+    /// copy, by node time, was skipped.
+    #[test]
+    fn an_id_held_by_the_consumer_s_clock_takes_the_first_node_time() {
+        let mut s = Seen::new(60_000, 100);
+        let took = wall_ms() - 30_000;
+        let at = s.at(None, 0);
+        assert!(s.index(b"x", at));
+        s.at(Some(&[took]), 0);
+        assert!(s.admit(b"x", took + 65_000), "a window and more after");
     }
 
     /// Why (a review of the change that has a rebuild try the next node): the probe of a node it

@@ -156,6 +156,19 @@ func TestABatchWithNoTimeGoesByTheNodesTimeNotTheConsumers(t *testing.T) {
 	}
 }
 
+// Why (a review of the change that has a rebuild try the next node): an id held by the consumer's
+// clock takes the first node time that comes, where it is looked up too. Only the order it is let
+// go in took it: an event with that id a window and more after its copy, by node time, was skipped.
+func TestAnIDHeldByTheConsumersClockTakesTheFirstNodeTime(t *testing.T) {
+	s := newSeen(60_000, 100)
+	took := uint64(time.Now().UnixMilli()) - 30_000
+	s.index([]byte("x"), s.at(nil, 0))
+	s.at([]uint64{took}, 0)
+	if !s.admit([]byte("x"), took+65_000) {
+		t.Fatal("an event a window and more after, by node time, skipped")
+	}
+}
+
 // timedNode is a node of stream "s" (a window of 60 s) whose list of its nodes has `also` after
 // it, which answers a cursor_at with `cursor` and a read with `read`.
 func timedNode(t *testing.T, also, cursor string, read []byte, kind byte) string {

@@ -7,7 +7,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 ## [Unreleased]
 
 - A Rust or Go reader with a dedup window that starts past events no longer waits for repair behind a
-  node that misses a batch in the middle: it reads its window back from the next node that has it all.
+  node that misses a batch in the middle: it reads its window back from the next node.
+
+- A Rust or Go reader no longer skips an event whose dedup id it had read back, more than a window
+  before, from a batch whose node said no time of it: the id was held by the reader's own clock
+  after a node's time came.
 
 - A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
   tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for
