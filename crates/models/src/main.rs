@@ -23,6 +23,7 @@ mod export;
 mod export_compactor;
 mod export_iceberg;
 mod gate;
+mod groups;
 mod holders;
 mod identity;
 mod kafka;
@@ -109,6 +110,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export_compactor::cases());
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
+    out.extend(groups::cases());
     out.extend(list_pull::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
@@ -195,6 +197,7 @@ mod tests {
                 ("export compactor", export_compactor::cases().len(), 10),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
+                ("groups", groups::cases().len(), 32),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
