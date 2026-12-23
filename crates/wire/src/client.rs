@@ -513,6 +513,36 @@ impl MeshClient {
         repeat: bool,
         take: impl Fn(Frame) -> Result<T>,
     ) -> Result<(usize, T)> {
+        let t = crate::rpc::deadline(self.rpc_timeout, body.len());
+        let third = self.rpc_timeout / 3;
+        let hedge = repeat.then(|| crate::rpc::deadline(third, body.len()));
+        let ask = |link: Arc<Link>, once: bool, more: bool| {
+            let reach = if repeat || !more {
+                Duration::MAX
+            } else {
+                third
+            };
+            let (token, dial, body) = (self.token.clone(), self.rpc_timeout, body.clone());
+            async move {
+                let c = tokio::time::timeout(reach, link.conn(&token, dial, once)).await;
+                let c = c.with_context(|| format!("{} is slow to dial", link.addr))??;
+                link.ask(&c, kind, body, t).await
+            }
+        };
+        self.in_turn(start, hedge, ask, take).await
+    }
+
+    /// `ask`, given each node in turn from `start`, those just found down last, until `take`
+    /// takes what one gave: that, with its node. The next is asked once the one before failed,
+    /// or `hedge` after it was asked, beside it. `ask` is told whether to take a dial that just
+    /// failed for its own (`Link::conn`'s `once`) and whether another node is left.
+    async fn in_turn<F: Future<Output = Result<R>> + Send + 'static, R: Send + 'static, T>(
+        &self,
+        start: usize,
+        hedge: Option<Duration>,
+        ask: impl Fn(Arc<Link>, bool, bool) -> F,
+        take: impl Fn(R) -> Result<T>,
+    ) -> Result<(usize, T)> {
         let n = self.node_count();
         let link = |i: usize| (i, self.links.read()[i].clone());
         let asked = (0..n).map(|i| link(turn(start, i, n)));
@@ -520,27 +550,15 @@ impl MeshClient {
         // (a node found down is dialled all the same: no other may be left)
         let up = up.into_iter().map(|l| (l, true));
         let mut next = up.chain(down.into_iter().map(|l| (l, false))).peekable();
-        let t = crate::rpc::deadline(self.rpc_timeout, body.len());
-        let third = self.rpc_timeout / 3;
-        let hedge = crate::rpc::deadline(third, body.len());
         let (mut flying, mut last) = (futures::stream::FuturesUnordered::new(), None);
         loop {
             if let Some(((i, link), once)) = next.next() {
-                let reach = match repeat || next.peek().is_none() {
-                    true => Duration::MAX,
-                    false => third,
-                };
-                let (token, dial, body) = (self.token.clone(), self.rpc_timeout, body.clone());
                 // (in a task: it runs to its end once another node answered, and marks a node
                 // that does not answer down, `Link::after`)
-                let asked = tokio::spawn(async move {
-                    let c = tokio::time::timeout(reach, link.conn(&token, dial, once)).await;
-                    let c = c.with_context(|| format!("{} is slow to dial", link.addr))??;
-                    link.ask(&c, kind, body, t).await
-                });
+                let asked = tokio::spawn(ask(link, once, next.peek().is_some()));
                 flying.push(async move { (i, asked.await) });
             }
-            let hedged = repeat && next.peek().is_some();
+            let hedged = next.peek().and(hedge);
             tokio::select! {
                 r = flying.next() => {
                     let Some((i, r)) = r else {
@@ -552,9 +570,31 @@ impl MeshClient {
                         Err(e) => last = Some(e),
                     }
                 }
-                _ = tokio::time::sleep(hedge), if hedged => {}
+                _ = tokio::time::sleep(hedged.unwrap_or_default()), if hedged.is_some() => {}
             }
         }
+    }
+
+    /// Opens a feed on the first node from `start` that takes a connection of the feed's own,
+    /// the next dialled too after a third of `rpc_timeout` (`in_turn`; a dial asks nothing of
+    /// a node), `sub` a `Subscribe` or `SubscribeMany` as `kind` says: the connection, the
+    /// feed's id on it and the node's frames, `buffer` read ahead. The feed ends on the node
+    /// with the connection.
+    pub async fn feed_in_turn(
+        &self,
+        start: usize,
+        kind: Kind,
+        sub: Bytes,
+        buffer: usize,
+    ) -> Result<(Arc<RpcClient>, u64, tokio::sync::mpsc::Receiver<Frame>)> {
+        let open = |link: Arc<Link>, _, _| {
+            let (token, t) = (self.token.clone(), self.rpc_timeout);
+            async move { dial(&link.addr, &token, t).await }
+        };
+        let hedge = Some(self.rpc_timeout / 3);
+        let (_, c) = self.in_turn(start, hedge, open, Ok).await?;
+        let (id, rx) = c.feed(kind, sub, buffer).await?;
+        Ok((c, id, rx))
     }
 
     /// A new connection to node `i`, past its hello.
@@ -572,29 +612,23 @@ impl MeshClient {
     /// A request that must be applied at most once (a delete: each application forgets the
     /// writers there are then, so one sent again after it was applied also forgets a writer
     /// that started in between: an earlier change), to the first node from `start` that takes the
-    /// dial, and that node's answer with its index. A node that cannot be dialled was sent
+    /// dial (the next is dialled too after a third of `rpc_timeout`: a dial asks nothing), and that node's answer with its index. A node that cannot be dialled was sent
     /// nothing, and the next one is tried; one that was sent the request and did not answer
     /// may have applied it, and no other is asked: the outcome is unknown (leader0-models
     /// `deletes/Asked`, rule Once).
     pub async fn once(&self, start: usize, kind: Kind, body: Bytes) -> Result<(usize, Frame)> {
-        let n = self.node_count();
-        let mut last = None;
-        for i in 0..n {
-            let node = turn(start, i, n);
-            if let Err(e) = self.link(node).await {
-                last = Some(e);
-                continue;
-            }
-            let r = self.raw(node, kind, body).await;
-            return r.map(|f| (node, f)).with_context(|| {
-                format!("outcome unknown: node {node} was sent the request and did not answer")
-            });
-        }
-        // (sent nothing: `NotSent`, as `raw`'s dial failure is, its message the dial's)
-        let e = last
-            .expect("at least one node")
-            .context("no node took the dial");
-        Err(anyhow::Error::new(NotSent(e)))
+        let reach = |link: Arc<Link>, once, _| {
+            let (token, t) = (self.token.clone(), self.rpc_timeout);
+            async move { link.conn(&token, t, once).await }
+        };
+        let hedge = Some(self.rpc_timeout / 3);
+        let (node, _) = (self.in_turn(start, hedge, reach, Ok).await)
+            // (sent nothing: `NotSent`, as `raw`'s dial failure is, its message the dial's)
+            .map_err(|e| anyhow::Error::new(NotSent(e.context("no node took the dial"))))?;
+        let r = self.raw(node, kind, body).await;
+        r.map(|f| (node, f)).with_context(|| {
+            format!("outcome unknown: node {node} was sent the request and did not answer")
+        })
     }
 
     /// Opens a feed on node `node` over a connection of its own (`sub`: an encoded
@@ -694,13 +728,13 @@ impl MeshClient {
         first: Option<Started>,
     ) -> Result<Receipt> {
         let deadline = self.append_deadline;
-        self.append_within(nodes, batch, copies, first, deadline, u32::MAX)
+        self.append_within(nodes, batch, copies, first, deadline, false)
             .await
     }
 
     /// One round of `append` for a caller that waits no longer for this client than this client
     /// for a node, and sends the batch again itself (the gateway, for a tenant's SDK): every
-    /// node asked once from `start`, hedged, and the outcome unknown once none is left or an
+    /// node sent it once from `start`, hedged after a third of `rpc_timeout` at most, and the outcome unknown once none is left or an
     /// `rpc_timeout` has passed. Asked one after another, a node that takes the request and
     /// answers nothing (frozen) used up the caller's wait before the next was asked.
     pub async fn append_round(&self, start: usize, batch: &Bytes, copies: u8) -> Result<Receipt> {
@@ -709,11 +743,11 @@ impl MeshClient {
         // (queued before anything waits: a writer's batches leave in the order they came)
         let first = self.try_start_append(&order, batch, copies);
         let deadline = crate::rpc::deadline(self.rpc_timeout, batch.len());
-        self.append_within(&order, batch, copies, first, deadline, 1)
+        self.append_within(&order, batch, copies, first, deadline, true)
             .await
     }
 
-    /// `append_started`, for `deadline` and `rounds` rounds over the nodes at most.
+    /// `append_started`, for `deadline`; with `once_each`, over once each node was sent the batch.
     async fn append_within(
         &self,
         nodes: &[usize],
@@ -721,12 +755,17 @@ impl MeshClient {
         copies: u8,
         first: Option<Started>,
         deadline: Duration,
-        rounds: u32,
+        once_each: bool,
     ) -> Result<Receipt> {
         let n = self.node_count();
         let rest = (0..n).filter(|i| !nodes.contains(i));
         let order: Vec<usize> = nodes.iter().copied().chain(rest).collect();
         let body = encode_append(copies, batch);
+        // (in a round the next node is asked before the caller's wait ends, however slow this
+        // one is known to be)
+        let third = crate::rpc::deadline(self.rpc_timeout / 3, body.len());
+        let most = if once_each { third } else { Duration::MAX };
+        let hedge_of = |link: &Link| link.hedge(self.hedge_after, body.len()).min(most);
         let start = crate::clock::now();
         let mut next = 0;
         let mut attempts = 0;
@@ -739,13 +778,14 @@ impl MeshClient {
         // a node of a peer protocol no release kept speaks: it was sent nothing, and is the
         // answer only once nothing else may have stored the batch
         let mut old: Option<anyhow::Error> = None;
-        // the attempts in flight, each at its node, and when the newest one is hedged
+        // the attempts in flight, each at its node (`busy`; with `once_each`, every node sent
+        // the batch), and when the newest one is hedged
         let (mut flying, mut busy) = (futures::stream::FuturesUnordered::new(), vec![]);
         let mut hedge = None;
         // (sent already: in flight at its node, hedged as any first attempt)
         if let Some(Started { node, answer }) = first {
             let link = self.links.read()[node].clone();
-            hedge = Some(crate::clock::now() + link.hedge(self.hedge_after, body.len()));
+            hedge = Some(crate::clock::now() + hedge_of(&link));
             (attempts, next) = (1, 1);
             flying.push(fly(node, answer));
             busy.push(node);
@@ -774,7 +814,7 @@ impl MeshClient {
                         last_err = format!("node {i} marked down");
                         continue;
                     }
-                    hedge = Some(now + link.hedge(self.hedge_after, body.len()));
+                    hedge = Some(now + hedge_of(&link));
                     let (token, t, w) = (self.token.clone(), self.rpc_timeout, self.append_window);
                     let a = attempt(link, token, t, body.clone(), w);
                     flying.push(fly(i, tokio::spawn(a)));
@@ -802,11 +842,11 @@ impl MeshClient {
                 }
             }
             .expect("an attempt in flight");
-            busy.retain(|&b| b != i);
+            busy.retain(|&b| once_each || b != i);
             let r = r.unwrap_or_else(|e| Ok(Err(e.into())));
             match r {
-                // a deployment to fix, not a node to fail over from
-                Err(e) if e.root_cause().is::<OldProtocol>() => old = Some(e),
+                // a deployment to fix, not a node to fail over from (a tenant cannot fix it)
+                Err(e) if !once_each && e.root_cause().is::<OldProtocol>() => old = Some(e),
                 // (a node that cannot be reached was not sent the batch)
                 Err(e) => (last_err, failed) = (e.to_string(), failed + 1),
                 Ok(Ok(ack)) if ack.is_success() => {
@@ -841,7 +881,8 @@ impl MeshClient {
                 }
                 return Err(Refused(ack).into());
             }
-            if crate::clock::now() - start > deadline {
+            let round_done = once_each && busy.len() == order.len();
+            if round_done || crate::clock::now() - start > deadline {
                 bail!("append outcome unknown after {attempts} attempts: {last_err}");
             }
             // (a round over every node answered nothing it settles on: the next waits longer,
@@ -849,9 +890,6 @@ impl MeshClient {
             let nodes = order.len() as u32;
             if let Some((round, end)) = round_over(failed, round_end, nodes) {
                 round_end = end;
-                if round >= rounds {
-                    bail!("append outcome unknown after {attempts} attempts: {last_err}");
-                }
                 let left = deadline.saturating_sub(crate::clock::now() - start);
                 let salt = crate::proto::batch_ident(batch);
                 tokio::time::sleep(backoff(round, salt).min(left)).await;
@@ -1963,22 +2001,41 @@ mod props {
         });
     }
 
-    /// Why: a round asks each node once. With nodes that all fail at once it is over at once,
-    /// its outcome unknown, for the caller to send the batch again, and does not go round
-    /// them until its deadline, a tenant's whole wait, as an append of this client's own does.
+    /// Why: a round asks each node once, whatever the others do, for the caller to send the
+    /// batch again. With nodes that all fail at once it is over at once; while one is silent,
+    /// those that said `Unknown` (full ones) are not sent the batch over and over until the
+    /// deadline. A silent node known to be slow (its round trips so far) is hedged in time all
+    /// the same, and a node of an old peer protocol, sent nothing, is passed over.
     #[tokio::test(start_paused = true)]
-    async fn a_round_no_node_settles_asks_each_once_and_ends() {
-        let mut nodes = vec![];
-        for _ in 0..3 {
-            nodes.push(answering(Answer::Unknown, Duration::ZERO).await);
+    async fn a_round_asks_each_node_once_and_a_slow_or_old_one_does_not_hold_it() {
+        use Answer::*;
+        for (how, slow, want) in [
+            ([Unknown, Unknown, Unknown], false, Err("after 3 attempts")),
+            ([Silent, Unknown, Unknown], false, Err("after 3 attempts")),
+            ([Silent, Acks, Unknown], true, Ok(2)),
+            ([Old, Acks, Unknown], false, Ok(2)),
+        ] {
+            let mut nodes = vec![];
+            for h in how {
+                nodes.push(answering(h, Duration::ZERO).await);
+            }
+            let mut client = MeshClient::new(nodes, String::new()).unwrap();
+            Arc::get_mut(&mut client).unwrap().hedge_after = Duration::from_millis(400);
+            for i in 0..3 {
+                let _ = client.link(i).await; // (an old one is refused, and marked down)
+            }
+            tokio::time::sleep(2 * DOWN).await;
+            if slow {
+                let link = client.links.read()[0].clone();
+                link.answered_in(client.rpc_timeout / 2);
+            }
+            let r = client.append_round(0, &batch(0, 0, 1).bytes, 1).await;
+            let case = format!("{how:?}: {r:?}");
+            match want {
+                Ok(attempts) => assert_eq!(r.expect(&case).attempts, attempts, "{case}"),
+                Err(said) => assert!(r.expect_err(&case).to_string().contains(said), "{case}"),
+            }
         }
-        let client = MeshClient::new(nodes, String::new()).unwrap();
-        for i in 0..3 {
-            client.link(i).await.unwrap();
-        }
-        let r = client.append_round(1, &batch(0, 0, 1).bytes, 1).await;
-        let e = r.unwrap_err().to_string();
-        assert!(e.contains("outcome unknown after 3 attempts"), "{e}");
     }
 
     /// Why: an append that was refused while a hedged attempt is still in flight waits for

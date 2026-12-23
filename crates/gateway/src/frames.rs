@@ -796,33 +796,22 @@ impl Gateway {
         let stream = sub.stream.as_str();
         // (as this version writes it, which a node of the protocol before takes too)
         let body = Bytes::from(serde_json::to_vec(&sub)?);
-        let n = self.mc.node_count();
-        let first = preferred(stream, n);
-        let mut last = anyhow::anyhow!("no nodes");
-        for i in 0..n {
-            let opened = self.mc.feed((first + i) % n, body.clone()).await;
-            let (_conn, mut rx) = match opened {
-                Ok(x) => x,
-                Err(e) => {
-                    last = e;
-                    continue;
+        let first = preferred(stream, self.mc.node_count());
+        let opened = self.mc.feed_in_turn(first, Kind::Subscribe, body, 4);
+        let (_conn, _, mut rx) = opened.await.context("no node took the feed")?;
+        loop {
+            tokio::select! {
+                got = rx.recv() => {
+                    // (the node ended it: the tenant is told, and opens it again)
+                    let Some(mut push) = got else { bail!("the feed's node ended it") };
+                    push.req_id = f.req_id;
+                    t.meter_with(Use::ReadBytes, || logical(push.body.clone()).1);
+                    anyhow::ensure!(tx.send(push, &mut None).await, "the tenant went");
                 }
-            };
-            loop {
-                tokio::select! {
-                    got = rx.recv() => {
-                        // (the node ended it: the tenant is told, and opens it again)
-                        let Some(mut push) = got else { bail!("the feed's node ended it") };
-                        push.req_id = f.req_id;
-                        t.meter_with(Use::ReadBytes, || logical(push.body.clone()).1);
-                        anyhow::ensure!(tx.send(push, &mut None).await, "the tenant went");
-                    }
-                    () = tx.closed() => return Ok(()),
-                    _ = again.tick() => drop(self.taken(who).await?),
-                }
+                () = tx.closed() => return Ok(()),
+                _ = again.tick() => drop(self.taken(who).await?),
             }
         }
-        Err(last.context("no node took the feed"))
     }
 }
 
@@ -871,39 +860,30 @@ impl Gateway {
         let c = kept(&first).await?;
         let n = self.mc.node_count();
         let at = c.add.first().map_or(0, |s| preferred(s, n));
-        let mut last = anyhow::anyhow!("no nodes");
-        for i in 0..n {
-            let opened = self.mc.subscribe_many_raw((at + i) % n, &c).await;
-            let (conn, id, mut rx) = match opened {
-                Ok(x) => x,
-                Err(e) => {
-                    last = e;
-                    continue;
-                }
-            };
-            loop {
-                tokio::select! {
-                    got = rx.recv() => {
-                        // (the node ended it: the tenant is told, and opens it again)
-                        let Some(mut f) = got else { bail!("the feed's node ended it") };
-                        f.req_id = first.req_id;
-                        if f.kind == Kind::Push {
-                            t.meter_with(Use::ReadBytes, || logical(f.body.clone()).1);
-                        }
-                        anyhow::ensure!(tx.send(f, &mut None).await, "the tenant went");
+        let body = Bytes::from(serde_json::to_vec(&c)?);
+        let opened = (self.mc).feed_in_turn(at, Kind::SubscribeMany, body, 1024);
+        let (conn, id, mut rx) = opened.await.context("no node took the feed")?;
+        loop {
+            tokio::select! {
+                got = rx.recv() => {
+                    // (the node ended it: the tenant is told, and opens it again)
+                    let Some(mut f) = got else { bail!("the feed's node ended it") };
+                    f.req_id = first.req_id;
+                    if f.kind == Kind::Push {
+                        t.meter_with(Use::ReadBytes, || logical(f.body.clone()).1);
                     }
-                    f = changes.recv() => {
-                        // (its connection ended)
-                        let Some(f) = f else { return Ok(()) };
-                        let c = serde_json::to_vec(&kept(&f).await?).expect("json");
-                        conn.again(Frame::new(Kind::SubscribeMany, id, c.into())).await?;
-                    }
-                    () = tx.closed() => return Ok(()),
-                    _ = again.tick() => drop(self.taken(who).await?),
+                    anyhow::ensure!(tx.send(f, &mut None).await, "the tenant went");
                 }
+                f = changes.recv() => {
+                    // (its connection ended)
+                    let Some(f) = f else { return Ok(()) };
+                    let c = serde_json::to_vec(&kept(&f).await?).expect("json");
+                    conn.again(Frame::new(Kind::SubscribeMany, id, c.into())).await?;
+                }
+                () = tx.closed() => return Ok(()),
+                _ = again.tick() => drop(self.taken(who).await?),
             }
         }
-        Err(last.context("no node took the feed"))
     }
 }
 
@@ -1671,7 +1651,8 @@ mod model_append_many {
     /// with the node the door asks first frozen (it takes a dial and answers nothing), no append
     /// or read of the streams it is first for was ever answered, for as long as it stayed
     /// frozen, though the other nodes serve them. Each is answered within the SDK's timeout, the
-    /// first one too.
+    /// first one too, and so are a delete (sent to no node but the one that took the dial) and
+    /// the opening of a feed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_is_answered_within_its_timeout_while_the_node_asked_first_is_frozen() {
         let dir = tempfile::tempdir().unwrap();
@@ -1684,7 +1665,7 @@ mod model_append_many {
         let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let nodes = format!("tcp://{}\", \"tcp://{at}", frozen.local_addr().unwrap());
         let t = Duration::from_millis(1500); // (the SDK's own)
-        for ask in ["append", "read", "commit"] {
+        for ask in ["append", "read", "commit", "delete", "feed", "feeds"] {
             // (a door that has not met the frozen node)
             let (c, _) = open_door(&nodes).await;
             let mut streams = (0..).map(|i| format!("acme/{ask}-{i}"));
@@ -1695,7 +1676,7 @@ mod model_append_many {
                 epoch: 1,
             };
             let batch = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
-            if ask == "commit" {
+            if ask != "append" {
                 let held = node.clone().append(1, batch.clone()).await;
                 assert!(held.is_success(), "{held:?}");
             }
@@ -1705,8 +1686,29 @@ mod model_append_many {
                     let a = Ack::decode(a.expect("the append").body).unwrap();
                     assert!(a.is_success(), "{a:?}");
                 }
+                "feed" | "feeds" => {
+                    let (kind, sub) = match ask {
+                        "feed" => {
+                            let cursor = vec![];
+                            let sub = serde_json::to_vec(&Subscribe { stream, cursor });
+                            (Kind::Subscribe, sub)
+                        }
+                        _ => {
+                            let (add, remove) = (vec![stream], vec![]);
+                            let sub = serde_json::to_vec(&SubscribeMany { add, remove });
+                            (Kind::SubscribeMany, sub)
+                        }
+                    };
+                    let mut rx = c.subscribe(kind, sub.unwrap().into(), 4).await.unwrap();
+                    let said = tokio::time::timeout(t, rx.recv()).await.expect(ask);
+                    assert!(
+                        said.as_ref().is_some_and(|f| f.kind != Kind::Error),
+                        "{said:?}"
+                    );
+                }
                 _ => {
                     let q = match ask {
+                        "delete" => Control::Delete { stream },
                         "read" => Control::CursorAt {
                             stream,
                             time_ms: u64::MAX,

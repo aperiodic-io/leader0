@@ -7,11 +7,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 ## [Unreleased]
 
 - A node that does not answer (frozen, or cut off with its connections open) no longer stalls a
-  tenant's appends and reads through the gateway's frames door. The gateway waited for that node
-  as long as the tenant's SDK waits for the gateway, on every retry, so no append to a stream
-  whose first node it was ever succeeded. It now asks the next node within that wait. A commit of
-  a reader's position still goes to one node at a time: the first after a node freezes may time
-  out, the ones after it do not.
+  tenant's appends, reads and live feeds through the gateway's frames door. The gateway waited for
+  that node as long as the tenant's SDK waits for the gateway, on every retry, so no append to a
+  stream whose first node it was ever succeeded. It now asks the next node within that wait. A
+  commit of a reader's position, and a delete, still go to one node at a time: the first after a
+  node freezes may time out (a delete's outcome is then unknown), the ones after it do not.
 
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
