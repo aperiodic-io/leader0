@@ -9,7 +9,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// `accept`: when its origin accepted it, which it is logged with (None: a peer of a
     /// version before it, accepted now, here).
     pub(super) async fn replicate(
-        &self,
+        self: &Arc<Self>,
         bytes: Bytes,
         fenced: bool,
         from: (u32, u64),
@@ -30,22 +30,18 @@ impl<T: Tenancy> NodeOf<T> {
         };
         batch.accept_ms = accept;
         // (the Placement model in crates/models/src/mesh_b.rs, Confine: the peer's list of nodes is not this node's)
-        // (and rule `joint_fanout`: by a list since this node settled, `Node::takes`)
-        if !self.takes(&batch.id.log.stream) {
+        // (and rule `joint_fanout`: by a list since this node settled, `Node::takes`; one it
+        // takes by an earlier list alone is one it hands off again, though it handed the stream
+        // off before: `Arriving`)
+        let Some(arriving) = self.let_in(&batch.id.log.stream, true) else {
             ack.status = AckStatus::Unknown;
             return ack;
-        }
+        };
         // (nor one an owner may have fenced before this node lost its disk: `take_fences`)
         let plain = fenced && batch.id.log.writer != OWNER;
         if plain && !self.knows_fence(&batch.id.log.stream).await {
             ack.status = AckStatus::Unknown;
             return ack;
-        }
-        // (one it takes by an earlier list alone is one it hands off again, though it handed the
-        // stream off before: `hand_off` goes by `leaving`, and the model's Release by what the
-        // node holds, whenever)
-        if !self.holds(&batch.id.log.stream) {
-            self.leaving.lock().insert(batch.id.log.stream.to_string());
         }
         ack.crc = ack_crc(batch.ident()); // the origin compares identities, not the rewritten bytes' CRC
         if self.local.orphan(&batch) {
@@ -87,7 +83,14 @@ impl<T: Tenancy> NodeOf<T> {
             true => self.local.store.stranded_by(&batch.id.log),
             false => vec![],
         };
-        let stored = self.local.store_local(&batch, fenced).await;
+        // (run to its end, and arriving till then, whether or not the peer waits for it)
+        let b = batch.clone();
+        let stored = (self.local)
+            .to_end(|node| async move {
+                let _arriving = arriving;
+                node.store_local(&b, fenced).await
+            })
+            .await;
         // the origin decided; record the ids it kept, so this node dedups too after a failover,
         // once this node holds them: ids of a batch it refused would drop a later batch's events
         // as duplicates of events it never stored (the Replication model in crates/models/src/mesh_a.rs, `Refuse`)
@@ -234,13 +237,14 @@ impl<T: Tenancy> NodeOf<T> {
         // (the Placement model in crates/models/src/mesh_b.rs, Confine: a client's append reaches here through `serve`,
         // which passes it to one of the stream's nodes; this is a peer whose list of nodes
         // differs, or a caller in this process)
-        if !self.holds(&batch.id.log.stream) {
+        let Some(arriving) = self.let_in(&batch.id.log.stream, false) else {
             let unknown = Ack {
                 status: AckStatus::Unknown,
                 ..reject.clone()
             };
             return unknown;
-        }
+        };
+        let mut arriving = Some(arriving);
         if copies == 0
             || copies as usize > targets.len() + 1
             || self.local.too_large(&batch)
@@ -359,6 +363,7 @@ impl<T: Tenancy> NodeOf<T> {
                     r = &mut local_fut, if !local_done => {
                         local_done = true;
                         gate.take();
+                        arriving.take(); // (stored, or never will be)
                         if let Err(e) = &r {
                             self.local_failed(fanned_out, e);
                         }

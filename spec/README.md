@@ -1478,7 +1478,7 @@ peer after another, one log a request (`Node::follow_peers`, `Node::fetch_missin
 
 **`Rebalance`**: a list takes three streams from a node, each to another node, at most two at a
 time; a newer list gives one back; each node learns a list in its own time; a client writes
-meanwhile, two hand-offs fail, and the node crashes once, what it gave up since its checkpoint back
+meanwhile (a batch is let in, then stored, whatever list the node goes by then), two hand-offs fail, and the node crashes once, what it gave up since its checkpoint back
 on it. **`Rebuild`**: an empty node and two peers with the same two logs of up to two batches, each
 peer holding them as far as it does; one request a peer under way, a batch an answer, in any
 order; a peer dies for good, a peer restarts without its unsynced tail (write caching), the node
@@ -1486,7 +1486,7 @@ crashes, each once (one that loses its positions as well adds no state).
 
 | Config | Checks |
 |---|---|
-| `MC_rebalance` | `StreamKept` (a batch the node took is on it or on the node that takes the stream), `WithinBudget`, `SettledHandedOff` (a node that settled holds nothing of a stream not its own), `Moves` (`<>[]` settled under the newest list): 1,472,338 distinct states |
+| `MC_rebalance` | `StreamKept` (a batch the node took is on it or on the node that takes the stream), `WithinBudget`, `SettledHandedOff` (a node that settled holds nothing of a stream not its own), `Moves` (`<>[]` settled under the newest list): 5,816,644 distinct states |
 | `MC_rebalance_any_list` | `under_list` off: a stream is given up under a newer list than its hand-off began under. Expects `StreamKept` to fail: the list gave the stream back, and each node gives it up for the other's copy |
 | `MC_rebalance_not_as_found` | `as_found` off. Expects `StreamKept` to fail: a batch taken during the hand-off was vouched for by no one |
 | `MC_rebalance_vouches_early` | `own_list` off: a node vouches for a stream its own list does not give it yet. Expects `StreamKept` to fail: it gives the stream up by that list, and the other node does for its vouch |
@@ -1494,6 +1494,9 @@ crashes, each once (one that loses its positions as well adds no state).
 | `MC_rebalance_room_kept` | `returns` off: a hand-off that fails keeps its room. Expects `Moves` to fail: two failures use the budget up |
 | `MC_rebalance_settles_early` | `all_gone` off: the node settles without a look at what it still holds. Expects `SettledHandedOff` to fail |
 | `MC_rebalance_uncheckpointed` | `checkpointed` off: the node settles before a checkpoint covers what it gave up. Expects `SettledHandedOff` to fail: a crash brings the streams back on a node that no longer looks for them |
+| `MC_rebalance_undrained` | `drained` off: the node settles while a batch it let in is not stored yet (`Admit`, then `Store`; `Node::let_in`, `Arriving`). Expects `SettledHandedOff` to fail |
+| `MC_rebalance_writes_on` | the clients of one stream write on: once the giver gave it up, another batch comes. The invariants of `MC_rebalance`, and `Moves`: 8,539,334 distinct states |
+| `MC_rebalance_open` | the same with `closes` off: the node takes batches by a list before its own till it settles (`Node::close`). Expects `Moves` to fail: each puts the stream back in hand before the settle |
 | `MC_rebuild` | `FollowedHeld` (every batch a peer named to a node that followed it is on that node's disk), `Rebuilt` (`<>[]` every peer that is up is followed): 799,243 distinct states |
 | `MC_rebuild_by_answer` | `by_held` off: a peer is followed once a part of each log it named was answered. Expects `FollowedHeld` to fail: the part was not the whole |
 | `MC_rebuild_hole` | `no_hole` off: once the last batch of each log is held. Expects `FollowedHeld` to fail: the last part came first |
@@ -1508,6 +1511,8 @@ it show.
 
 Not in the models: the budget's bytes a second (a room of so many streams stands for it); the
 hand-off's vouches one peer at a time, and a settle that waits for the other nodes (`Placement`);
+a scrub's restore that is stored as its stream is handed off (`LocalNode::restore_with` is not
+counted in `Arriving`: it writes again a batch that a peer holds, so what may stay is a spare copy);
 owned streams' copies (`OwnedLists`); a list adopted while a peer's logs are fetched
 (`save_cursor` refuses the position: `RepairSkip` has it for one peer, and the code keeps it for each);
 and a batch that a peer named and no longer has for good (retention, a conflict settled another way):

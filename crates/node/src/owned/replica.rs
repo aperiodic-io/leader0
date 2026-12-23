@@ -49,11 +49,7 @@ pub enum Event {
     /// `written`: the node holds a writer's log of the stream (`Store::ends`), looked at by
     /// the host under the stream's plain-write gate (`plain_fence_gate`), so no plain batch
     /// lands between the look and the promise (OwnedWriter rule `look_after`).
-    Promise {
-        id: Id,
-        epoch: u64,
-        written: bool,
-    },
+    Promise { id: Id, epoch: u64, written: bool },
     Own {
         id: Id,
         epoch: u64,
@@ -66,30 +62,20 @@ pub enum Event {
         handed: bool,
     },
     /// `whole`: answered the whole log, not the runs held alone (`LocalNode::owned_asked`).
-    Owned {
-        id: Id,
-        whole: bool,
-    },
+    Owned { id: Id, whole: bool },
+    /// `log`: only if the copy's log is still this one, else `Answer::Kept` (what was handed off
+    /// is given up, and no owner's log stored since).
     Release {
         id: Id,
+        log: Option<Vec<(u64, u64)>>,
     },
     /// The delete floor read from the store (`LocalNode::owned_control`).
-    Floor {
-        id: Id,
-        floor: u64,
-    },
+    Floor { id: Id, floor: u64 },
     /// The answer to `Observe::Pin`: `Store::pin` held the checkpoint (`keeps`).
-    Pin {
-        id: Id,
-        kept: bool,
-    },
+    Pin { id: Id, kept: bool },
     /// The answer to `Observe::Held`: the held prefix (`held_copy`) and the RAM mark
     /// (`acked_of`) of the copy observed.
-    Held {
-        id: Id,
-        held: u64,
-        acked: u64,
-    },
+    Held { id: Id, held: u64, acked: u64 },
     /// The outcome of `Action::StoreBatch` (`own_batch`): None stored, Some(Refused) refused,
     /// with the action's `copy` returned so the reply uses no second allocation.
     Stored {
@@ -98,13 +84,9 @@ pub enum Event {
         copy: Copy,
     },
     /// The record is durable (`Db::durable`).
-    Persisted {
-        id: Id,
-    },
+    Persisted { id: Id },
     /// The record's write or fsync failed (`Db::write`/`Db::durable`).
-    PersistFailed {
-        id: Id,
-    },
+    PersistFailed { id: Id },
 }
 
 /// A storage observation the host performs for the engine.
@@ -141,6 +123,8 @@ pub enum Answer {
         gone: u64,
     },
     Released,
+    /// Not given up: the copy has another log.
+    Kept,
 }
 
 /// The fields of a `ControlResp::Copy` (`Answer::copy_fields`).
@@ -155,7 +139,7 @@ pub(crate) type CopyAnswer = (
 );
 
 impl Answer {
-    /// The copy-answer fields, or None for `Released`.
+    /// The copy-answer fields, or None for a `Release`'s.
     pub(crate) fn copy_fields(self) -> Option<CopyAnswer> {
         match self {
             Answer::Copy {
@@ -167,7 +151,7 @@ impl Answer {
                 ckpt,
                 gone,
             } => Some((fence, log, held, acked, refused, ckpt, gone)),
-            Answer::Released => None,
+            Answer::Released | Answer::Kept => None,
         }
     }
 }
@@ -218,7 +202,7 @@ enum Kind {
     Promise { epoch: u64, written: bool },
     Own,
     Owned,
-    Release,
+    Release { log: Option<Vec<(u64, u64)>> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,7 +342,7 @@ impl Replica {
                 id: p.id,
                 whole: p.own,
             }),
-            Kind::Release => Some(Event::Release { id: p.id }),
+            Kind::Release { log } => Some(Event::Release { id: p.id, log }),
         }
     }
 
@@ -406,9 +390,15 @@ impl Replica {
                 self.pending = Some(p);
                 vec![Action::Observe(Observe::Held { id })]
             }
-            Event::Release { id } => {
+            Event::Release { id, log } => {
                 if self.pending.is_some() {
                     return Vec::new();
+                }
+                if log.as_ref().is_some_and(|l| *l != self.copy.log) {
+                    return vec![Action::Reply {
+                        id,
+                        answer: Answer::Kept,
+                    }];
                 }
                 let next = decide::forgotten(&self.copy);
                 if next == self.copy {
@@ -417,7 +407,7 @@ impl Replica {
                         answer: Answer::Released,
                     }];
                 }
-                let mut p = Pending::new(id, Kind::Release);
+                let mut p = Pending::new(id, Kind::Release { log });
                 p.phase = Phase::WaitPersist;
                 p.staged = next.clone();
                 self.pending = Some(p);
@@ -472,7 +462,7 @@ impl Replica {
                 }
                 let mut p = self.pending.take().expect("the matching pending request");
                 match p.kind {
-                    Kind::Release => {
+                    Kind::Release { .. } => {
                         self.copy = std::mem::take(&mut p.staged);
                         vec![Action::Reply {
                             id,

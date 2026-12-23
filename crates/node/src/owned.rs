@@ -733,7 +733,8 @@ impl Copies {
     pub fn forget(&self, stream: &str, wait: bool) -> Result<Option<()>> {
         let id = self.next_id();
         let inc = self.incarnation;
-        let mut start = Some(move |old: Copy| (Replica::new(inc, old), Event::Release { id }));
+        let mut start =
+            Some(move |old: Copy| (Replica::new(inc, old), Event::Release { id, log: None }));
         let Some(drive) = self.drive(stream, wait, 0, None, &mut start, |_, _| false, |_| ())?
         else {
             return Ok(None);

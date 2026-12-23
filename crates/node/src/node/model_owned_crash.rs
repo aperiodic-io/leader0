@@ -108,8 +108,14 @@ async fn a_released_stream_keeps_its_fence_and_clears_its_caches() {
     node.owned_control(own("s", vec![(1, 0)], Some(b.to_vec()), 1, None))
         .await
         .unwrap();
+    // what was handed off is another log (an owner's next one was stored since): it is kept
+    for other in [vec![], vec![(1, 0), (2, 1)]] {
+        assert!(!node.released("s", other).await.unwrap());
+        assert_eq!(node.owned.get("s").unwrap().log, [(1, 0)]);
+        assert!(node.handed_copy("s").unwrap().is_some());
+    }
     // the stream has a log: release writes the fence-only copy through the blocking path
-    node.released("s").await.unwrap();
+    assert!(node.released("s", vec![(1, 0)]).await.unwrap());
     assert_eq!(
         node.owned.get("s").unwrap(),
         crate::owned::Copy {
@@ -120,7 +126,7 @@ async fn a_released_stream_keeps_its_fence_and_clears_its_caches() {
     assert!(node.committed.lock().get("s").is_none());
     assert_eq!(node.store.kept("s"), None);
     // already fence-only: the quick path answers without a write
-    node.released("s").await.unwrap();
+    assert!(node.released("s", vec![]).await.unwrap());
     // release while another write holds the copies lock: probe is busy, then waits
     let (owned, (tx, rx)) = (node.owned.clone(), std::sync::mpsc::channel());
     let slow = std::thread::spawn(move || {
@@ -129,7 +135,7 @@ async fn a_released_stream_keeps_its_fence_and_clears_its_caches() {
         std::thread::sleep(Duration::from_millis(150));
     });
     rx.recv().unwrap();
-    node.released("s").await.unwrap();
+    assert!(node.released("s", vec![]).await.unwrap());
     slow.join().unwrap();
     node.shutdown().await;
 }

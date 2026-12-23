@@ -202,8 +202,9 @@ impl<T: Tenancy> NodeOf<T> {
         };
         let taken: Vec<Control> = (names.into_iter())
             // (of each stream it takes a batch of, an earlier list's too: `Node::takes`. One of a
-            // class no owner may write is claimed by none, and refuses a promise)
-            .filter(|s| self.takes(s) && !self.local.no_owner(s))
+            // class no owner may write is claimed by none, and refuses a promise. Not `let_in`: a
+            // fence is nothing to hand off, so no settle waits for one)
+            .filter(|s| self.takes(s, &self.since.lock()) && !self.local.no_owner(s))
             .map(|s| (s, fence(s)))
             .filter(|(_, f)| *f > 0)
             .map(|(s, epoch)| Control::Promise {

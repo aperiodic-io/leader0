@@ -267,6 +267,9 @@ impl ext::Ext for ToggleExt {
     fn holds(&self, _: &str) -> bool {
         self.held.load(Ordering::Acquire)
     }
+    fn let_in(self: Arc<Self>, stream: &str) -> Option<Box<dyn Send + Sync>> {
+        self.holds(stream).then(|| Box::new(()) as _)
+    }
     fn majority(&self) -> u8 {
         1
     }

@@ -3409,6 +3409,7 @@ mod model_settle_order {
             keys: m.keys.clone(),
             placed: Default::default(),
             ask_key: m.ask_key,
+            arriving: Default::default(),
         });
         let mut newer = own(None, 1);
         if let Control::Own { gone, handed, .. } = &mut newer {
@@ -8893,6 +8894,430 @@ mod model_acked {
         // (what a pass does first)
         n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
+        assert!(n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why (Rebalance rule `drained`, crates/models/src/rebalance.rs): a node settles once what
+    /// it let in is stored: a write of a stream its list takes from it, let in by a list before,
+    /// is one it hands off first, whichever path let it in: a client's append, a peer's replicate
+    /// as the node still had the stream (`Copy`) and after (`Late`), an owner's promise.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_settles_once_what_it_let_in_is_stored() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum By {
+            Append,
+            Copy,
+            Late,
+            Promise,
+            /// An owner's log, with no batch.
+            Log,
+            /// A copy from another cluster (`Kind::Import`).
+            Import,
+        }
+        use By::*;
+        for by in [Append, Copy, Late, Promise, Log, Import] {
+            let batches = !matches!(by, By::Promise | By::Log) as u64;
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = linked_pair(dir.path()).await;
+            for n in &nodes {
+                n.repair_pass().await;
+            }
+            // node 1 left out of the list
+            let member = Member {
+                group: None,
+                id: 0,
+                domain: "a".into(),
+                addr: nodes[1].local.cfg.peers[0].addr.to_string(),
+            };
+            let leave = async || {
+                for n in &nodes {
+                    assert!(n.adopt(1, vec![member.clone()]).await.unwrap());
+                }
+            };
+            if by == By::Late {
+                leave().await;
+            }
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+            // (let in, it waits for its stream's gate)
+            let gates = nodes[1].local.hold_plain_writes().await;
+            let n = nodes[1].clone();
+            let write = tokio::spawn(async move {
+                let took = |s| s == AckStatus::Ok;
+                match by {
+                    By::Append => took(n.append(1, b).await.status),
+                    By::Copy | By::Late => took(n.replicate(b, true, (0, 0), None).await.status),
+                    By::Log => {
+                        let c = Control::Own {
+                            stream: "s".into(),
+                            epoch: 1,
+                            log: vec![(1, 0)],
+                            batch: None,
+                            gone: 0,
+                            acked: 0,
+                            ckpt: None,
+                            handed: false,
+                        };
+                        n.owned_control(c, Ident::Peer(0, 0)).await.is_ok()
+                    }
+                    By::Import => {
+                        let (token, keep) = (None, None);
+                        let mut body = (b.len() as u32).to_le_bytes().to_vec();
+                        body.extend_from_slice(&b);
+                        let tail = crate::proto::encode_timed_batches(&[7], &body);
+                        let req = leader0_wire::import::Import::Take { token, keep };
+                        let body = crate::proto::encode_owner(&req, &tail);
+                        let f = Frame::new(Kind::Import, 1, body);
+                        n.handle(f, Ident::Client).await.is_ok()
+                    }
+                    By::Promise => {
+                        let (stream, epoch) = ("s".into(), 1);
+                        let c = Control::Promise { stream, epoch };
+                        n.owned_control(c, Ident::Peer(0, 0)).await.is_ok()
+                    }
+                }
+            });
+            let arriving = |n: &Arc<Node>| match by {
+                By::Late => n.late.load(Ordering::Acquire),
+                _ => n.members().arriving.load(Ordering::Acquire),
+            };
+            let deadline = crate::clock::now() + Duration::from_secs(20);
+            while arriving(&nodes[1]) == 0 {
+                assert!(crate::clock::now() < deadline, "{by:?}: never let in");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if by != By::Late {
+                leave().await;
+            }
+            for _ in 0..2 {
+                nodes[1].repair_pass().await;
+                nodes[1].hand_off().await;
+            }
+            let settled = || nodes[1].handed_off.load(Ordering::Acquire);
+            assert!(!settled(), "{by:?}: settled early");
+            // (each time it closed to late writes for longer, and opened again)
+            assert_eq!(nodes[1].closed.load(Ordering::Acquire), 2, "{by:?}");
+            assert!(!nodes[1].settling.load(Ordering::Acquire), "{by:?}");
+            assert!(
+                nodes[1].waits().contains(&1),
+                "{by:?}: {:?}",
+                nodes[1].waits()
+            );
+            drop(gates);
+            assert!(write.await.unwrap(), "{by:?}");
+            let held = |n: usize| nodes[n].local.store.held("s").map_or(0, |h| h.0);
+            assert_eq!(held(1), batches, "{by:?}");
+            for _ in 0..2 {
+                nodes[1].repair_pass().await;
+                nodes[1].hand_off().await;
+            }
+            assert!(settled(), "{by:?}: never settled");
+            assert_eq!(nodes[1].closed.load(Ordering::Acquire), 0, "{by:?}");
+            assert_eq!(held(1), 0, "{by:?}");
+            assert_eq!(held(0), batches, "{by:?}");
+            // (settled, it takes no more of the stream, and its list's writes go on)
+            assert!(nodes[1].let_in("s", true).is_none(), "{by:?}");
+            assert!(nodes[0].let_in("s", false).is_some(), "{by:?}");
+        }
+    }
+
+    /// Why (Rebalance rule `drained`): a write stored as its stream was handed off, after the node
+    /// gave the stream up and before it took it off its list of those, is still to hand off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_stored_as_its_stream_leaves_keeps_the_stream_leaving() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(1);
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+        let ack = n.replicate(b, true, (0, 0), None).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+        let leaving = || n.leaving.lock().contains("s");
+        n.leaving.lock().insert("s".into());
+        // (the node's own: done with)
+        n.left("s");
+        assert!(!leaving());
+        let member = Member {
+            group: None,
+            id: 0,
+            domain: "a".into(),
+            addr: n.local.cfg.peers[0].addr.to_string(),
+        };
+        assert!(n.adopt(1, vec![member]).await.unwrap());
+        n.left("s");
+        assert!(leaving(), "a batch of it is still here");
+        let found = n.local.store.held("s").unwrap();
+        assert!(n.local.store.release("s", found));
+        n.left("s");
+        assert!(!leaving());
+    }
+
+    /// Why (Rebalance rule `closes`): the peers of a list of late writes send them till this node
+    /// settles, and may themselves wait for it: it settles while they keep coming.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_settles_while_late_writes_keep_coming() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        for n in &nodes {
+            n.repair_pass().await;
+        }
+        let member = Member {
+            group: None,
+            id: 0,
+            domain: "a".into(),
+            addr: nodes[1].local.cfg.peers[0].addr.to_string(),
+        };
+        for n in &nodes {
+            assert!(n.adopt(1, vec![member.clone()]).await.unwrap());
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write = |w: usize| {
+            let (n, stop) = (nodes[1].clone(), stop.clone());
+            tokio::spawn(async move {
+                let log = LogId {
+                    stream: format!("s{w}"),
+                    writer: "w".into(),
+                    epoch: 1,
+                };
+                let mut seq = 0;
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return seq;
+                    }
+                    let b = Batch::encode(&log, seq, &[(1, &b"x"[..])]).unwrap();
+                    let ack = n.replicate(b, true, (0, 0), None).await;
+                    // (closed to it, for good once it settled: sent again)
+                    match ack.status {
+                        AckStatus::Ok => seq += 1,
+                        s => {
+                            assert_eq!(s, AckStatus::Unknown);
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                }
+            })
+        };
+        let writers: Vec<_> = (0..4).map(write).collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let settled = || nodes[1].handed_off.load(Ordering::Acquire);
+        for _ in 0..5 {
+            nodes[1].repair_pass().await;
+            nodes[1].hand_off().await;
+        }
+        let in_time = settled();
+        stop.store(true, Ordering::Release);
+        for (w, writer) in writers.into_iter().enumerate() {
+            let took = writer.await.unwrap();
+            let held = |n: usize| nodes[n].local.store.held(&format!("s{w}"));
+            if in_time {
+                assert_eq!(held(1), Some((0, 0)));
+                assert_eq!(held(0).unwrap().0, took, "s{w}: each it took is handed off");
+            }
+        }
+        assert!(in_time, "not settled in five passes");
+    }
+
+    /// Why (Rebalance rule `closes`): the clients of the streams it leaves get no answer meanwhile:
+    /// so for a while only, longer each time, and not on past a peer that does not take one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_takes_no_late_writes_for_a_while_only() {
+        use super::super::closed_for;
+        let ms = Duration::from_millis;
+        assert_eq!(closed_for(ms(10), 0), ms(10));
+        assert_eq!(closed_for(ms(10), 3), ms(80));
+        assert_eq!(closed_for(ms(10), 6), ms(640));
+        assert_eq!(closed_for(ms(10), 99), ms(640));
+
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        let n = &nodes[1];
+        for s in ["a", "b"] {
+            let log = LogId {
+                stream: s.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+            let ack = n.replicate(b, true, (0, 0), None).await;
+            assert_eq!(ack.status, AckStatus::Ok);
+        }
+        let member = Member {
+            group: None,
+            id: 0,
+            domain: "a".into(),
+            addr: n.local.cfg.peers[0].addr.to_string(),
+        };
+        assert!(n.adopt(1, vec![member.clone()]).await.unwrap());
+        n.leaving.lock().extend(["a".to_string(), "b".into()]);
+        let left = || n.leaving.lock().len();
+        // (its time is up)
+        let now = crate::clock::now();
+        let (gave, errors) = n.hand_off_leaving(&n.members(), Some(now)).await;
+        assert_eq!((gave, errors.len(), left()), (0, 0, 2));
+        assert_eq!(*n.hand_off_waits.lock(), Ids::from([1]));
+        // (node 0 is on the list before, by which both streams are its own: it takes them)
+        let until = now + Duration::from_secs(60);
+        nodes[0].local.wal.fatal.store(true, Ordering::Release);
+        let (gave, errors) = n.hand_off_leaving(&n.members(), Some(until)).await;
+        assert_eq!((gave, errors.len(), left()), (0, 1, 2), "{errors:?}");
+        let (gave, errors) = n.hand_off_leaving(&n.members(), None).await;
+        assert_eq!((gave, errors.len(), left()), (0, 2, 2), "{errors:?}");
+        nodes[0].local.wal.fatal.store(false, Ordering::Release);
+        let (gave, errors) = n.hand_off_leaving(&n.members(), Some(until)).await;
+        assert_eq!((gave, errors.len(), left()), (2, 0, 0), "{errors:?}");
+    }
+
+    /// Why (Rebalance rule `closes`): a node that closed to late writes waits for those it let in,
+    /// no longer than it may, and takes them again after: else its clients get no answer for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_closed_to_late_writes_waits_for_those_let_in_and_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(1);
+        let member = Member {
+            group: None,
+            id: 0,
+            domain: "a".into(),
+            addr: n.local.cfg.peers[0].addr.to_string(),
+        };
+        assert!(n.adopt(1, vec![member]).await.unwrap());
+        let late = n.let_in("s", true).unwrap();
+        let (now, ms) = (crate::clock::now, Duration::from_millis);
+        let until = now() + ms(100);
+        let closed = n.close(until).await;
+        assert!(now() >= until, "one it let in is not stored");
+        assert!(n.let_in("s", true).is_none());
+        drop(closed);
+        assert!(n.let_in("s", true).is_some());
+        let stored = tokio::spawn(async move {
+            tokio::time::sleep(ms(50)).await;
+            drop(late);
+        });
+        let until = now() + Duration::from_secs(60);
+        let _closed = n.close(until).await;
+        assert!(now() < until && !n.arriving());
+        stored.await.unwrap();
+    }
+
+    /// Why (`Node::hand_off_most`): clients wait while the node is closed to late writes, so many
+    /// streams are handed off before; one that cannot go yet does not keep the node at it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_hands_off_most_of_what_late_writes_left_before_it_closes() {
+        use super::super::FEW_LEAVING;
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(1);
+        let member = Member {
+            group: None,
+            id: 0,
+            domain: "a".into(),
+            addr: n.local.cfg.peers[0].addr.to_string(),
+        };
+        assert!(n.adopt(1, vec![member]).await.unwrap());
+        let leave = |of: std::ops::Range<usize>| {
+            n.leaving.lock().extend(of.map(|i| format!("s{i}")));
+        };
+        let most = async || {
+            let under = n.members();
+            let done = n.hand_off_most(&under);
+            let done = tokio::time::timeout(Duration::from_secs(60), done).await;
+            let (_, errors) = done.expect("it ends");
+            assert!(errors.is_empty(), "{errors:?}");
+            n.leaving.lock().len()
+        };
+        leave(0..FEW_LEAVING);
+        assert_eq!(most().await, FEW_LEAVING, "few are left to the close");
+        leave(0..FEW_LEAVING + 1);
+        assert_eq!(most().await, 0);
+        // (a write of each in flight)
+        leave(0..FEW_LEAVING + 1);
+        for i in 0..FEW_LEAVING + 1 {
+            let log = LogId {
+                stream: format!("s{i}"),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+            n.local.store.reserve(&Batch::parse(b).unwrap());
+        }
+        assert_eq!(most().await, FEW_LEAVING + 1);
+    }
+
+    /// Why: a stream whose batches are all gone may still say how far its writers' logs went. The
+    /// node that hands it off forgets that too: else, back on it, it takes what it lacks for held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_with_no_batch_left_is_forgotten_as_it_is_handed_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(1);
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        n.local.store.gone_between(&log, 0, 5);
+        assert_eq!(n.local.store.held("s"), Some((0, 0)));
+        assert_eq!(n.local.store.frontier(&log).contiguous, 5);
+        let member = Member {
+            group: None,
+            id: 0,
+            domain: "a".into(),
+            addr: n.local.cfg.peers[0].addr.to_string(),
+        };
+        assert!(n.adopt(1, vec![member]).await.unwrap());
+        assert!(n.hand_off_stream("s", &n.members()).await.unwrap());
+        assert_eq!(n.local.store.frontier(&log).contiguous, 0);
+    }
+
+    /// Why (Replace rule `waits`): a node whose settle waited for itself, and whose next pass has
+    /// a peer to wait for alone, names that peer alone: else the peer, dead, is never replaced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_that_cannot_settle_drops_whom_the_settle_before_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let list = n.members().nodes.clone();
+        assert!(n.adopt(1, list).await.unwrap());
+        n.looked.store(true, Ordering::Release);
+        *n.settle_waits.lock() = Some(0);
+        // (its repair pass did not hear node 1)
+        n.followed.store(false, Ordering::Release);
+        *n.repair_waits.lock() = Ids::from([1]);
+        n.hand_off().await;
+        assert!(!n.handed_off.load(Ordering::Acquire));
+        assert_eq!(n.waits(), Ids::from([1]));
+    }
+
+    /// Why (Rebalance rule `drained`): a write the node refused leaves nothing to hand off, and a
+    /// write under the list the node goes by holds no settle up: else traffic would, for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_write_and_one_of_the_node_s_own_list_hold_no_settle_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        // (one list, as an operator gives it: each node's config names itself with no address)
+        let mut list = nodes[0].members().nodes.clone();
+        let me = nodes[1].local.cfg.peers[0].addr.to_string();
+        list.iter_mut().find(|m| m.id == 0).unwrap().addr = me;
+        for n in &nodes {
+            assert!(n.adopt(1, list.clone()).await.unwrap());
+        }
+        let n = &nodes[0];
+        // (its list again, with the one before it that it skipped, `learn_before`: counted anew)
+        n.go_by(Members::clone(&n.members()), || {});
+        let _own = n.let_in("s", false).unwrap();
+        // (one let in by an earlier list, and then refused)
+        n.late.fetch_add(1, Ordering::AcqRel);
+        drop(Arriving {
+            node: n.clone(),
+            at: n.late.clone(),
+            stream: "never".into(),
+        });
+        assert!(n.leaving.lock().is_empty());
+        n.repair_pass().await;
+        n.hand_off().await;
         assert!(n.handed_off.load(Ordering::Acquire));
     }
 

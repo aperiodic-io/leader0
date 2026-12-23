@@ -61,6 +61,9 @@ impl ext::Ext for Fake {
     fn holds(&self, _: &str) -> bool {
         true
     }
+    fn let_in(self: Arc<Self>, _: &str) -> Option<Box<dyn Send + Sync>> {
+        Some(Box::new(()))
+    }
     fn owner(self: Arc<Self>, _: &OwnerReq, _: &Bytes) -> Option<BoxFuture<'static, Bytes>> {
         let answer = self.owner.clone()?;
         Some(Box::pin(async move { answer }))

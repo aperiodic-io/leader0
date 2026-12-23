@@ -307,7 +307,10 @@ enum Req {
         handed: bool,
     },
     Owned,
-    Release,
+    /// `handed`: it names the log handed off, the copy's own (true) or another.
+    Release {
+        handed: Option<bool>,
+    },
 }
 
 impl Req {
@@ -316,7 +319,7 @@ impl Req {
             // (a writer's stream's promise raises nothing in RAM: the host looks first)
             Req::Promise { written: true, .. } => None,
             Req::Promise { epoch, .. } | Req::Own { epoch, .. } => Some(*epoch),
-            Req::Owned | Req::Release => None,
+            Req::Owned | Req::Release { .. } => None,
         }
     }
     fn pin_ok(&self) -> bool {
@@ -402,7 +405,7 @@ fn op() -> impl Strategy<Value = (Req, Fault)> {
                 }
             ),
         Just(Req::Owned),
-        Just(Req::Release),
+        any::<Option<bool>>().prop_map(|handed| Req::Release { handed }),
     ];
     let fault = prop_oneof![
         6 => Just(Fault::None),
@@ -514,9 +517,10 @@ impl OldHost {
                 let held = self.store.held_of(&copy);
                 Some(self.answer(&copy, held, false, None))
             }
-            Req::Release => {
+            Req::Release { handed } => {
+                let kept = handed == Some(false);
                 let next = old_forgotten(&self.disk);
-                let writes = next != self.disk;
+                let writes = !kept && next != self.disk;
                 if writes {
                     if matches!(fault, Fault::CancelDecision | Fault::CrashDecision) {
                         if fault.crash() {
@@ -537,6 +541,9 @@ impl OldHost {
                         self.recover();
                     }
                     return None;
+                }
+                if kept {
+                    return Some(Answer::Kept);
                 }
                 self.store.release_cleanup();
                 Some(Answer::Released)
@@ -830,7 +837,13 @@ impl NewHost {
                 handed: *handed,
             },
             Req::Owned => Event::Owned { id, whole: false },
-            Req::Release => Event::Release { id },
+            Req::Release { handed } => {
+                let log = handed.map(|its| {
+                    let other = (!its).then_some((9, 9));
+                    self.disk.log.iter().copied().chain(other).collect()
+                });
+                Event::Release { id, log }
+            }
         };
         let floor = match &req {
             Req::Promise { floor, .. } | Req::Own { floor, .. } => *floor,
@@ -998,6 +1011,7 @@ fn awaiting_phase_and_answer_shapes_are_covered() {
     assert!(r2.step(Event::Floor { id: id2, floor: 0 }).is_empty());
     // Answer shapes
     assert!(Answer::Released.copy_fields().is_none());
+    assert!(Answer::Kept.copy_fields().is_none());
     assert!(
         Answer::Copy {
             fence: 1,
@@ -1069,7 +1083,7 @@ fn stale_events_fence_and_restart_cover_every_shape() {
             handed: false,
         },
         Event::Owned { id, whole: false },
-        Event::Release { id },
+        Event::Release { id, log: None },
     ] {
         let mut r = Replica::new(2, copy.clone());
         assert!(!r.step(event).is_empty());
@@ -1109,7 +1123,13 @@ fn stale_events_fence_and_restart_cover_every_shape() {
         })
         .is_empty()
     );
-    assert!(r.step(Event::Release { id: other }).is_empty());
+    assert!(
+        r.step(Event::Release {
+            id: other,
+            log: None
+        })
+        .is_empty()
+    );
     assert!(
         r.step(Event::Floor {
             id: other,

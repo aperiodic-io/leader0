@@ -75,6 +75,7 @@ fn a_stream_is_given_up_only_as_it_was_found_and_with_no_write_of_it_in_flight()
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, false);
     assert_eq!(s.held("s"), None, "nothing is known of it");
+    assert!(!s.knows("s"));
     assert!(!s.release("s", (0, 0)));
     for seq in 0..2 {
         assert!(matches!(s.reserve(&batch("s", 1, seq)), Reserve::New));
@@ -86,6 +87,7 @@ fn a_stream_is_given_up_only_as_it_was_found_and_with_no_write_of_it_in_flight()
     // a batch taken since
     assert!(matches!(s.reserve(&batch("s", 1, 2)), Reserve::New));
     assert_eq!(s.held("s"), None, "a write in flight");
+    assert!(s.knows("s"));
     assert!(!s.release("s", found), "with a write in flight");
     log_it(&mut log, &s, &batch("s", 1, 2));
     assert!(!s.release("s", found), "not what was found");
@@ -136,7 +138,10 @@ fn a_stream_whose_summary_does_not_read_is_not_given_up() {
     );
     s.db.set_failpoint(Some("summary:read"));
     assert!(!s.release("s", found));
+    // (nor is it one of which nothing is known, given up with no look at the store)
+    assert!(s.knows("s"));
     s.db.set_failpoint(None);
+    assert!(!s.knows("other"));
     assert_eq!(s.held("s"), Some(found));
     assert!(s.release("s", found));
     assert_eq!(s.tail(0, Some("s"), 1 << 20).unwrap().0.len(), 0);

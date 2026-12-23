@@ -24,7 +24,7 @@ where
     }
 }
 
-pub(crate) struct ToEnd<F: Future<Output: Send> + Send + 'static> {
+pub struct ToEnd<F: Future<Output: Send> + Send + 'static> {
     rt: Handle,
     /// None: ended, or being polled (so a panic there drops it).
     work: Option<Pin<Box<F>>>,

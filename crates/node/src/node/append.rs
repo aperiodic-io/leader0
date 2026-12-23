@@ -9,7 +9,7 @@ impl<A: Addon> LocalNode<A> {
     /// stream's gate. Every path that logs a batch goes through it (`append`, `store_local`,
     /// `store_unexpired`, `replace_with`, `restore_with`, `copy_forward`); a batch queued by an
     /// append and never counted would stop every reader of the node at its record.
-    pub(super) fn to_end<F>(&self, work: impl FnOnce(Arc<Self>) -> F) -> crate::to_end::ToEnd<F>
+    pub fn to_end<F>(&self, work: impl FnOnce(Arc<Self>) -> F) -> crate::to_end::ToEnd<F>
     where
         F: Future<Output: Send> + Send + 'static,
     {

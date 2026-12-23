@@ -310,15 +310,16 @@ impl<A: Addon> LocalNode<A> {
     /// owner. Its copy keeps its fence alone (a superseded owner stays fenced), and the held
     /// cache, the mark and the checkpoint's pin go (crates/models/src/owned.rs, OwnedLists
     /// rule `release_forgets`: else, back on a list, it says it holds the log, and an owner
-    /// takes it as the best copy and as a source).
-    pub async fn released(&self, stream: &str) -> Result<()> {
+    /// takes it as the best copy and as a source). `log`: the copy's as it was handed off, none
+    /// if empty. False, and nothing given up: an owner's other log was stored since.
+    pub async fn released(&self, stream: &str, log: Vec<(u64, u64)>) -> Result<bool> {
         let id = self.owned.next_id();
         let inc = self.owned.incarnation();
         let (owned, s0) = (self.owned.clone(), stream.to_string());
         let mut start = Some(move |old: crate::owned::Copy| {
             (
                 crate::owned::replica::Replica::new(inc, old),
-                crate::owned::replica::Event::Release { id },
+                crate::owned::replica::Event::Release { id, log: Some(log) },
             )
         });
         let probe = owned.drive(&s0, false, 0, None, &mut start, |_, _| false, |_| ())?;
@@ -346,11 +347,14 @@ impl<A: Addon> LocalNode<A> {
                 driven??
             }
         };
-        let _released = self.execute_replica(stream, engine, actions, false).await?;
+        let answer = self.execute_replica(stream, engine, actions, false).await?;
+        if matches!(answer, crate::owned::replica::Answer::Kept) {
+            return Ok(false);
+        }
         self.held.lock().remove(stream);
         self.committed.lock().remove(stream);
         self.store.keep(stream, None);
-        Ok(())
+        Ok(true)
     }
 
     /// The copy a hand-off hands over after the stream's batches (`Node::hand_off_stream`;

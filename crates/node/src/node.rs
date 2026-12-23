@@ -307,6 +307,9 @@ pub mod ext {
         fn domain(&self) -> String;
         /// Whether this node is one of the stream's nodes.
         fn holds(&self, stream: &str) -> bool;
+        /// Lets in a write of the stream, if this node is one of its nodes: it goes with the write
+        /// stored (`Node::let_in`; Rebalance rule `drained`).
+        fn let_in(self: Arc<Self>, stream: &str) -> Option<Box<dyn Send + Sync>>;
         /// The copies the node's own records (reader positions, deletes) are acknowledged at.
         fn majority(&self) -> u8;
         /// An append: this node's copy, and the stream's other nodes' (`Node::append`).

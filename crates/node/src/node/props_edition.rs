@@ -400,6 +400,80 @@ async fn a_hand_off_hands_the_checkpoint_and_drops_none() {
     assert_eq!(has, [at(1), at(2), at(1)]);
 }
 
+/// Why: a claim goes on from the best of the copies it is handed. A node whose index or summary
+/// does not read does not know how far it holds the log: it answers with an error, never with
+/// the part it could read, and says all it holds once it reads again.
+#[tokio::test]
+async fn a_node_that_cannot_read_how_far_it_holds_the_log_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let s = || "session".to_string();
+    let promise = |epoch| Control::Promise { stream: s(), epoch };
+    let look = || Control::Owned { stream: s() };
+    let held = |r| match r {
+        ControlResp::Copy {
+            held,
+            refused: None,
+            ..
+        } => held,
+        r => panic!("{r:?}"),
+    };
+    // (the second run starts past 0: how far it is held is read from the index)
+    for (epoch, runs) in [(1, vec![(1, 0)]), (2, vec![(1, 0), (2, 1)])] {
+        node.owned_control(promise(epoch)).await.unwrap();
+        let log = LogId {
+            stream: s(),
+            writer: OWNER.into(),
+            epoch,
+        };
+        let batch = Batch::encode(&log, epoch - 1, &[(1, &b"a"[..])]).unwrap();
+        let own = Control::Own {
+            stream: s(),
+            epoch,
+            log: runs,
+            batch: Some(batch.to_vec()),
+            acked: 0,
+            gone: 0,
+            ckpt: None,
+            handed: false,
+        };
+        assert_eq!(held(node.owned_control(own).await.unwrap()), epoch);
+    }
+    node.wal.seal_when_ready().await.unwrap();
+    node.absorb().await.unwrap();
+    let forget = || node.held.lock().clear(); // (as a restart does)
+    let indexes: Vec<_> = (std::fs::read_dir(d.path().join("n/log")).unwrap())
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "idx"))
+        .map(|p| (std::fs::read(&p).unwrap(), p))
+        .collect();
+    assert!(!indexes.is_empty());
+    for (_, p) in &indexes {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_len(0).unwrap();
+    }
+    forget();
+    let r = node.owned_control(promise(3)).await;
+    assert!(r.is_err(), "an index that does not read: {r:?}");
+    for (b, p) in &indexes {
+        std::fs::write(p, b).unwrap();
+    }
+    assert_eq!(held(node.owned_control(promise(4)).await.unwrap()), 2);
+    // its summary, once the stream has left RAM
+    node.checkpoint().await.unwrap();
+    let all = crate::store::Dormancy {
+        idle_ms: 0,
+        budget: 0,
+    };
+    assert_eq!(node.store.evict(all, u64::MAX), 1);
+    forget();
+    node.store.set_failpoint(Some("summary:read"));
+    let r = node.owned_control(look()).await;
+    assert!(r.is_err(), "a summary that does not read: {r:?}");
+    node.store.set_failpoint(None);
+    assert_eq!(held(node.owned_control(look()).await.unwrap()), 2);
+}
+
 #[tokio::test]
 async fn a_promise_hands_the_runs_the_node_holds_to() {
     // Why (model rule `rank_held`): a node that took owner 2's runs and holds less than

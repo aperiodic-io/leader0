@@ -55,6 +55,13 @@ const FAILS: u8 = 2;
 ///   it, and gives it up by the list it still goes by (`StreamKept`).
 /// - `checkpointed`: the giver settles once a checkpoint covers what it gave up. Off: a crash
 ///   after brings a stream back on a node that will not look for it (`SettledHandedOff`).
+/// - `drained`: and once each batch it let in of a stream not its own is stored (`Admit`, then `Store`: `replicate` and an
+///   append look whether the stream is the node's, and then write). Off: a batch let in by a list
+///   before is stored on a node that settled (`SettledHandedOff`).
+/// - `closes`: and once it took no more of them (`Close`: `Node::close`), till it settles, or a
+///   hand-off fails or a list comes and it takes them again. Off: with writes that keep coming
+///   (`repeats`: a batch of a stream given up is followed by another), each puts a stream back in
+///   hand before the settle, for good (`Moves`).
 struct Rebalance {
     budget: u8,
     under_list: bool,
@@ -64,6 +71,10 @@ struct Rebalance {
     all_gone: bool,
     own_list: bool,
     checkpointed: bool,
+    drained: bool,
+    closes: bool,
+    /// The clients of stream 1 write on: once the giver gave it up, another batch comes.
+    repeats: bool,
 }
 
 /// The bit of the weakly fair action `kind` of stream, or peer, `i`: three of each at most.
@@ -86,10 +97,14 @@ struct RebalanceState {
     list: u8,
     told: [u8; STREAMS],
     settled: bool,
+    /// The giver takes no batch by a list before its own (`Node::settling`).
+    closed: bool,
     /// The batches of each stream on the giver, on its taker, and taken by the giver at all.
     giver: [u8; STREAMS],
     taker: [u8; STREAMS],
     took: [u8; STREAMS],
+    /// The streams the giver let a client's batch in of, and has not stored it yet (a bit each).
+    arriving: u8,
     /// What the giver gave up of each stream since its last checkpoint.
     since: [u8; STREAMS],
     moving: [Option<Move>; STREAMS],
@@ -113,7 +128,7 @@ impl Rebalance {
         if s.list < NEWEST {
             let mut ns = *s;
             ns.list += 1;
-            ns.settled = false;
+            (ns.settled, ns.closed) = (false, false);
             push(ns, fair(0, 0));
         }
         // Crash
@@ -123,6 +138,8 @@ impl Rebalance {
                     giver: std::array::from_fn(|i| s.giver[i] | s.since[i]),
                     since: [0; STREAMS],
                     moving: [None; STREAMS],
+                    arriving: 0,
+                    closed: false,
                     room: 0,
                     crashes: 1,
                     ..*s
@@ -147,13 +164,23 @@ impl Rebalance {
                 ns.moving[i] = None;
                 ns.room -= back as u8;
             };
-            // Write: a client's batch, while the giver is one of the stream's nodes by its list,
+            // Admit: a client's batch, while the giver is one of the stream's nodes by its list,
             // or by one since it settled (`Node::takes`)
-            if (!s.settled || mine(s.list, i)) && !has(s.took[i], 1) {
+            if (!s.settled && !s.closed || mine(s.list, i))
+                && !has(s.took[i], 1)
+                && !has(s.arriving, i)
+            {
                 let mut ns = *s;
+                ns.arriving |= 1 << i;
+                push(ns, 0);
+            }
+            // Store: that batch, whatever list the giver goes by now
+            if has(s.arriving, i) {
+                let mut ns = *s;
+                ns.arriving &= !(1 << i);
                 ns.giver[i] |= 2;
                 ns.took[i] |= 2;
-                push(ns, 0);
+                push(ns, fair(7, i));
             }
             match s.moving[i] {
                 // Start
@@ -188,6 +215,9 @@ impl Rebalance {
                         if gives {
                             ns.since[i] |= s.giver[i];
                             ns.giver[i] = 0;
+                            if self.repeats && i == 1 {
+                                (ns.took[i], ns.taker[i]) = (1, ns.taker[i] & 1);
+                            }
                         }
                         end(&mut ns, true);
                     }
@@ -198,6 +228,7 @@ impl Rebalance {
                     if s.fails < FAILS {
                         let mut ns = *s;
                         end(&mut ns, self.returns);
+                        ns.closed = false;
                         ns.fails += 1;
                         push(ns, 0);
                     }
@@ -217,13 +248,25 @@ impl Rebalance {
             }
             push(ns, fair(5, 0));
         }
+        // Close
+        if self.closes && !s.settled && !s.closed {
+            push(RebalanceState { closed: true, ..*s }, fair(8, 0));
+        }
         // Settle
         let gone = !self.all_gone || (0..STREAMS).all(|i| mine(s.list, i) || s.giver[i] == 0);
         let covered = !self.checkpointed || s.since == [0; STREAMS];
-        if !s.settled && gone && covered && s.moving.iter().all(Option::is_none) {
+        let stored = !self.drained || (0..STREAMS).all(|i| mine(s.list, i) || !has(s.arriving, i));
+        if !s.settled
+            && gone
+            && covered
+            && stored
+            && (s.closed || !self.closes)
+            && s.moving.iter().all(Option::is_none)
+        {
             push(
                 RebalanceState {
                     settled: true,
+                    closed: false,
                     ..*s
                 },
                 fair(4, 0),
@@ -240,9 +283,11 @@ impl Model for Rebalance {
             list: 0,
             told: [0; STREAMS],
             settled: true,
+            closed: false,
             giver: [1; STREAMS],
             taker: [0; STREAMS],
             took: [1; STREAMS],
+            arriving: 0,
             since: [0; STREAMS],
             moving: [None; STREAMS],
             back: false,
@@ -279,7 +324,7 @@ impl FairModel for Rebalance {
     }
 
     fn num_fair_actions(&self) -> usize {
-        fair(7, 0).trailing_zeros() as usize
+        fair(9, 0).trailing_zeros() as usize
     }
 
     fn next_fair(&self, s: &RebalanceState, out: &mut Vec<(RebalanceState, u64)>) {
@@ -535,6 +580,9 @@ const BUDGETED: Rebalance = Rebalance {
     all_gone: true,
     own_list: true,
     checkpointed: true,
+    drained: true,
+    closes: true,
+    repeats: false,
 };
 
 const SPLIT: Rebuild = Rebuild {
@@ -626,6 +674,29 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         ),
+        bal(
+            "rebalance/MC_rebalance_undrained",
+            Some("SettledHandedOff"),
+            || {
+                check_safety(&Rebalance {
+                    drained: false,
+                    ..BUDGETED
+                })
+            },
+        ),
+        bal("rebalance/MC_rebalance_writes_on", None, || {
+            check_liveness(&Rebalance {
+                repeats: true,
+                ..BUDGETED
+            })
+        }),
+        bal("rebalance/MC_rebalance_open", Some("Moves"), || {
+            check_liveness(&Rebalance {
+                closes: false,
+                repeats: true,
+                ..BUDGETED
+            })
+        }),
         reb("rebalance/MC_rebuild", None, || check_liveness(&SPLIT)),
         reb(
             "rebalance/MC_rebuild_by_answer",
@@ -688,7 +759,8 @@ mod tests {
     #[test]
     fn the_configs_give_their_outcomes() {
         let states = [
-            ("rebalance/MC_rebalance", 1_472_338),
+            ("rebalance/MC_rebalance", 5_816_644),
+            ("rebalance/MC_rebalance_writes_on", 8_539_334),
             ("rebalance/MC_rebuild", 799_243),
         ];
         for c in cases() {
@@ -704,7 +776,7 @@ mod tests {
     /// shared a bit would count as one, and a run that starves one of them would not be seen.
     #[test]
     fn each_action_has_a_fairness_bit_of_its_own() {
-        let bits: Vec<u64> = (0..7)
+        let bits: Vec<u64> = (0..9)
             .flat_map(|kind| (0..STREAMS.max(PEERS)).map(move |i| fair(kind, i)))
             .collect();
         assert_eq!(bits.iter().fold(0, |m, b| m | b), (1 << bits.len()) - 1);
@@ -728,6 +800,12 @@ mod tests {
     /// other way too. What each does with its rule off is what the spec says it does.
     #[test]
     fn a_rule_switched_off_leaves_what_the_spec_says_it_leaves() {
+        // `closes`: only writes that keep coming hold the settle up (`MC_rebalance_open`)
+        let open = Rebalance {
+            closes: false,
+            ..BUDGETED
+        };
+        assert_eq!(check_liveness(&open).violated, None);
         // `no_hole`: the last batch of each log that has one
         let hole = Rebuild {
             no_hole: false,

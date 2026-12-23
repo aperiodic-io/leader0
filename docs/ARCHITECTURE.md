@@ -1799,6 +1799,11 @@ the nodes the list adds, and off the nodes it leaves out.
   holds it. With every one of them holding all of it, the node gives the stream up
   (`Store::release`): only if it still holds exactly what it handed off, and no write of it
   is in flight.
+- **A node settles once every write it let in is stored** (`Node::let_in`, `Arriving`; Rebalance rules
+  `drained`, `closes`): those an earlier list let in are counted till then, and what they stored of
+  a stream that is leaving is handed off first. For that last part it takes no more writes by an
+  earlier list (`Node::close`): they are answered unknown, and sent again by the client. It does so
+  for a while only, longer after each time it did not settle.
 - **An owned stream's copy goes with its batches**: after them, the node tells each of
   the stream's nodes the log it took and how far it holds it (`LocalNode::handed_copy`, a
   `Control::Own` at that log's epoch), so a node that got the stream by hand-off alone says it

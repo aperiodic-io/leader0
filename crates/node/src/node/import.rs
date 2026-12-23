@@ -84,13 +84,18 @@ impl<A: Addon> LocalNode<A> {
         Ok(Frame::new(Kind::ControlResp, f.req_id, body.into()))
     }
 
-    /// `admit_import`, for a stream this node holds: another keeps nothing it is handed of it.
-    fn admit_copy(&self, stream: &str, token: Option<u64>) -> Result<suspend::Admitted> {
-        ensure!(
-            !stream.starts_with("__") && self.holds(stream),
-            "stream {stream:?} is not this node's by its list of nodes"
-        );
-        self.admit_import(stream, token)
+    /// `admit_import`, for a stream this node holds: another keeps nothing it is handed of it. A
+    /// write let in as any, till what it returns goes (`Ext::let_in`).
+    fn admit_copy(&self, stream: &str, token: Option<u64>) -> Result<impl Send + Sync + use<A>> {
+        let let_in = match self.ext() {
+            _ if stream.starts_with("__") => None,
+            Some(x) => x.let_in(stream),
+            None => Some(Box::new(()) as Box<dyn Send + Sync>),
+        };
+        let let_in = let_in.with_context(|| {
+            format!("stream {stream:?} is not this node's by its list of nodes")
+        })?;
+        Ok((self.admit_import(stream, token)?, let_in))
     }
 
     /// A log the node's disk knows nothing of, and its object store does, too (a node replaced
@@ -545,6 +550,10 @@ mod model {
         let other = Batch::encode(&l, 0, &[(0, b"another")]).unwrap();
         let e = ask(&node, TAKE, &[other]).await.unwrap_err().to_string();
         assert!(e.contains("a copied batch is refused"), "{e}");
+        // (nor one of a stream of the node's own records)
+        let own = Batch::encode(&log("__a", "w"), 0, &[(0, b"x")]).unwrap();
+        let e = ask(&node, TAKE, &[own]).await.unwrap_err().to_string();
+        assert!(e.contains("is not this node's"), "{e}");
         let settle = Import::Settle {
             token: None,
             stream: "a/s".into(),

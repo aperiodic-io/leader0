@@ -1271,6 +1271,14 @@ impl Store {
         g.held(stream)
     }
 
+    /// Whether anything is known of the stream: no batch of one that is not was ever written here,
+    /// nor is one in flight (`held` says None of either). One whose summary does not read is known.
+    pub fn knows(&self, stream: &str) -> bool {
+        let mut g = self.inner.lock();
+        let woke = g.wake(&self.db, &self.reader, stream, false);
+        woke.is_err() || g.streams.contains_key(stream)
+    }
+
     /// Gives the stream up if it holds what `expect` says and no write of it is in flight
     /// (`Inner::release`).
     pub fn release(&self, stream: &str, expect: (u64, u64)) -> bool {
