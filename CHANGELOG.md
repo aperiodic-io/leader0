@@ -106,6 +106,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 - The control plane takes a vote, a leader's entries and a snapshot only from the node they name.
   Before, any peer could stand for election, or lead, in another's name. (Which node a peer is, is
   still what it says as it connects with the peers' token.)
+- A restarted `leader0-node-single` reads back the ids of every batch its log retains from within
+  `dedup_window_ms` (up to the caps, `dedup_max_entries` and `dedup_max_total_entries`), wherever
+  in the log a delete's or a retention pass's copies of older batches lie.
+
 - An owned stream whose copies are lowered from 5 to 3 (or 5 to 2, 3 to 1) keeps every event its last
   owner had acknowledged. Before, the nodes that stay could settle without that owner's log, when it
   was on the nodes the list left out and few of the others, and the next owner numbered over its
@@ -157,9 +161,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   keeps a stream from its last checkpoint on, and the door serves what is kept (410 for what is
   not); before, a stream that retention had trimmed was 404.
 
-- The Python SDK holds a LangGraph checkpointer (`leader0_client.langgraph.Leader0Saver`,
-  docs/LANGGRAPH.md): a thread's checkpoints in a stream of the gateway, resumed by any process, and,
-  if it is `exclusive`, one run of a thread at a time.
+- The Python and TypeScript SDKs hold a LangGraph checkpointer (`Leader0Saver` of
+  `leader0_client.langgraph` and of `@aperiodic-io/leader0-client/langgraph`, docs/LANGGRAPH.md): a
+  thread's checkpoints in a stream of the gateway, resumed by any process, and, if it is `exclusive`,
+  one run of a thread at a time.
 
 - The SDKs' packages carry the trace codec, for the encoders of their gateway clients: the npm
   package, and the Python wheel for Linux x86_64 with glibc 2.34 or newer. Elsewhere
@@ -209,6 +214,11 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   over whatever the clocks say, as any takeover does, and a second refusal is the answer. Two
   owners that claim at about the same moment can fence each other once each: an application that
   claims again on every fence takes turns, so it re-claims on `Reclaim` only.
+
+- A node's checkpoint no longer undoes a later one. Two could be under way at once in a cluster (a
+  retention pass's, and one as streams move between nodes), and the older one, written last, put
+  back what the other had saved: after a restart the node had forgotten what a stream's owner had
+  told it, or what retention dropped.
 
 ## [0.9.0] - 2026-12-15
 

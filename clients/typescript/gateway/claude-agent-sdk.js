@@ -6,6 +6,7 @@
 // index and `<prefix>/<project>/<session>[/<subpath>]` a transcript. Model:
 // crates/models/src/session_store.rs. Tested with @anthropic-ai/claude-agent-sdk 0.3.356.
 import { createHash } from 'node:crypto';
+import { DurableStream } from './durable.js';
 
 // The door takes about 3.75 MiB a request: an entry over `PART` characters goes in parts, each at
 // most three times that in bytes, and a request ends before `BODY` bytes or at `MESSAGES`.
@@ -118,31 +119,17 @@ export class Leader0SessionStore {
     return [this.#prefix, ...[projectKey, sessionId, subpath || undefined].filter((p) => p !== undefined).map(part)].join('/');
   }
 
-  /** A request to the Durable Streams door, each safe to send again: its page, of a read. */
-  #ask(method, stream, { query = '', body, headers, deadline } = {}) {
-    const at = `/v1/stream/${stream.split('/').map(encodeURIComponent).join('/')}${query}`;
-    deadline ??= AbortSignal.timeout(this.#appendMs);
-    return this.#leader0._ask(method, at, body, { 'content-type': 'application/json', ...headers }, deadline, async (res) => ({
-      messages: JSON.parse((await res.text()) || '[]'),
-      next: res.headers.get('stream-next-offset'),
-      end: res.headers.get('stream-up-to-date') === 'true',
-    }));
+  #at(stream) {
+    return new DurableStream(this.#leader0, stream, this.#appendMs);
   }
 
   /** The stream's messages (none: there is no such stream). */
   async #read(stream) {
-    const messages = [];
-    for (let offset = '-1'; ; ) {
-      let page;
-      try {
-        page = await this.#ask('GET', stream, { query: `?offset=${offset}` });
-      } catch (e) {
-        if (e.status === 404) return [];
-        throw e;
-      }
-      for (const m of page.messages) messages.push(m);
-      if (page.end) return messages;
-      offset = page.next;
+    try {
+      return (await this.#at(stream).readOn()).messages;
+    } catch (e) {
+      if (e.status === 404) return [];
+      throw e;
     }
   }
 
@@ -156,7 +143,7 @@ export class Leader0SessionStore {
       for (let created = false; ; created = true) {
         try {
           const headers = { 'producer-id': id, 'producer-epoch': '0', 'producer-seq': String(seq) };
-          await this.#ask('POST', stream, { body, headers, deadline });
+          await this.#at(stream).append(body, { headers, deadline });
           seq++;
           return;
         } catch (e) {
@@ -165,7 +152,7 @@ export class Leader0SessionStore {
           if (created || !(e.status === 404 || (e.status === 400 && e.message.includes(UNKNOWN)))) throw e;
         }
         renew();
-        await this.#ask('PUT', stream, { deadline });
+        await this.#at(stream).create(deadline);
       }
     };
     return { send, renew };
@@ -251,11 +238,7 @@ export class Leader0SessionStore {
       for (const name of this.#logs.keys()) {
         if (name === stream || (!sub && name.startsWith(`${this.#stream({ projectKey, sessionId })}/`))) this.#logs.delete(name);
       }
-      try {
-        await this.#ask('DELETE', stream);
-      } catch (e) {
-        if (e.status !== 404) throw e;
-      }
+      await this.#at(stream).delete();
     }
     // (last, model rule `gone_last`: a delete cut before this is asked again)
     if (known && (!sub || known.subs.has(sub))) {

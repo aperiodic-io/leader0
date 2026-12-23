@@ -113,7 +113,8 @@ impl<A: Addon> LocalNode<A> {
         // runtime goes on while it holds it, `a_checkpoint_waiting_for_the_store_s_lock_holds_no_worker`)
         // (cancel-safe: one dropped before its end counts its streams as changed again)
         let store = self.store.clone();
-        let p = blocking(move || store.begin()).await?;
+        let turn = store.turn().await;
+        let p = blocking(move || store.begin(turn)).await?;
         let synced = match p.unchanged() {
             true => Ok(()),
             false => self.wal.sync().await.map(|_| ()),
