@@ -552,7 +552,11 @@ async fn a_list_of_what_the_node_holds_that_does_not_read_is_an_error_not_a_shor
     assert!(ends.is_err(), "{ends:?}");
     assert!(backed.is_err() && !to.exists(), "{backed:?}");
     assert!(deletes.is_err(), "{deletes:?}");
-    assert!(status.is_err(), "{status:?}");
+    // (the node to be looked into is the one asked: with why its list is short)
+    let Ok(ControlResp::Status(status)) = status else {
+        panic!("{status:?}");
+    };
+    assert!(status.unread.is_some() && status.segments > 0, "{status:?}");
     // (the index of the sealed segment, cut short under the node)
     let idx = std::fs::read_dir(dir.path().join("log")).unwrap();
     let idx = (idx.flatten().map(|e| e.path())).find(|p| p.extension().is_some_and(|x| x == "idx"));
