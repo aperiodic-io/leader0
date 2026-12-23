@@ -307,10 +307,11 @@ before it is sent again, so the items are stored once.
 
 ## A Claude Agent SDK session store
 
-`Leader0SessionStore` (Python, `leader0_client.claude_agent_sdk`) is a
+`Leader0SessionStore` is a
 [session store](https://code.claude.com/docs/en/agent-sdk/session-storage) for the Claude Agent
-SDK: with `ClaudeAgentOptions(session_store=store)` the SDK mirrors each session's transcript to
-streams, and resumes it from them on another machine. What the SDK does with it:
+SDK: with `ClaudeAgentOptions(session_store=store)` in Python, and `sessionStore: store` in
+TypeScript's options, the SDK mirrors each session's transcript to streams, and resumes it from
+them on another machine. What the SDK does with it, in Python:
 
 ```python
 import asyncio
@@ -338,6 +339,23 @@ async def main():
 
 
 asyncio.run(main())
+```
+
+In TypeScript (either reads the other's sessions):
+
+```js
+import { Leader0SessionStore } from '@aperiodic-io/leader0-client/claude-agent-sdk';
+import { Leader0 } from '@aperiodic-io/leader0-client/gateway';
+
+const leader0 = new Leader0({ url: process.env.LEADER0_URL, key: process.env.LEADER0_KEY });
+const entry = (type, text) => ({ type, uuid: crypto.randomUUID(), message: { role: type, content: text } });
+const key = { projectKey: '-home-me-project', sessionId: crypto.randomUUID() };
+await new Leader0SessionStore(leader0).append(key, [entry('user', 'hello'), entry('assistant', 'hi')]);
+
+const store = new Leader0SessionStore(leader0); // another machine
+const [latest] = (await store.listSessions(key.projectKey)).sort((a, b) => b.mtime - a.mtime);
+console.log('the latest is this one:', latest.sessionId === key.sessionId);
+console.log((await store.load(key)).map((e) => e.message.content));
 ```
 
 With an agent, what it keeps and what it does not: [CLAUDE-AGENT-SDK.md](CLAUDE-AGENT-SDK.md).
