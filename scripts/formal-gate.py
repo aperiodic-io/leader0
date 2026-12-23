@@ -5,7 +5,7 @@ module named `props` or `model`, or `props_*` / `model_*`). Kani proofs and the 
 models (`crates/models`) do not report lines; the property and model tests beside them do.
 
 usage: scripts/formal-gate.py <lcov of the formal checks> <base ref> [--without <feature>]
-       scripts/formal-gate.py test   # its own check (the formal-coverage job runs it first)
+       scripts/formal-gate.py test   # its own check (the gates job runs it first)
 
 Top-level items gated by `test`, `all(test, ...)`, or `kani` are test code, and so is a module's
 file that its parent declares so (`#[cfg(test)] mod tests;`); the code after each item stays gated.
