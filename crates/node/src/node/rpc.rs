@@ -884,11 +884,21 @@ impl<A: Addon> LocalNode<A> {
             }
             Control::CursorAt { stream, time_ms } => {
                 self.expire(&stream, crate::store::now_ms());
+                // (rule `named` of crates/models/src/dedup_read.rs. Looked at first: a gap filled
+                // meanwhile is named, not one the position is past left out)
+                let mut gaps = match time_ms {
+                    u64::MAX => vec![],
+                    _ => self.store.frontiers(Some(&stream)),
+                };
                 let c = self.store.cursor_at(&stream, time_ms);
+                gaps.retain(|f| c.get(&f.log).is_some_and(|&at| at > f.contiguous));
                 ControlResp::Cursor {
                     order: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     generation: 0,
+                    gaps: (gaps.into_iter())
+                        .map(|f| (f.log.writer, f.log.epoch, f.contiguous))
+                        .collect(),
                 }
             }
             Control::Commit {
@@ -947,11 +957,13 @@ impl<A: Addon> LocalNode<A> {
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
                     generation,
+                    gaps: vec![],
                 },
                 None => ControlResp::Cursor {
                     cursor: None,
                     order: vec![],
                     generation: 0,
+                    gaps: vec![],
                 },
             },
             Control::Floor { stream } => ControlResp::Deleted {

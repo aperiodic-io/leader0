@@ -519,8 +519,11 @@ type hello struct {
 }
 
 type controlResp struct {
-	Op      string         `json:"op"`
-	Cursor  *wireCursor    `json:"cursor"`
+	Op     string      `json:"op"`
+	Cursor *wireCursor `json:"cursor"`
+	// the logs a node lacks a batch of before the cursor it answers a time with, each with where
+	// (absent if there is none, and from a node before it)
+	Gaps    wireCursor     `json:"gaps"`
 	Entries [][2]wireBytes `json:"entries"` // Vec<(Vec<u8>, Vec<u8>)>: arrays of numbers
 	// each entry's order, the node keeps its newest by (absent from a node before it)
 	Order []latestOrder `json:"order"`

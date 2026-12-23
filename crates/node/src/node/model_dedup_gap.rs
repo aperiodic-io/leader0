@@ -61,6 +61,48 @@ async fn an_event_stranded_past_a_gap_is_read_once_its_writer_resends_it_in_a_ne
     );
 }
 
+/// Where a client that asks for `time_ms` starts in `s`: the writers' positions, and the gaps
+/// named before them.
+async fn starts(node: &Arc<Node>, time_ms: u64) -> (WireCursor, WireCursor) {
+    let stream = "s".into();
+    let at = Control::CursorAt { stream, time_ms };
+    match node.control(at, Ident::Client).await.unwrap() {
+        ControlResp::Cursor { cursor, gaps, .. } => (cursor.unwrap(), gaps),
+        r => panic!("{r:?}"),
+    }
+}
+
+/// Why (rule `named` of crates/models/src/dedup_read.rs): a node back from being down lacks the
+/// first batch of a window and holds the next, and answers a time with the position of the one it
+/// holds. It names the gap before it, by which a reader that rebuilds its dedup window takes
+/// another node; not one past the position, nor once the batch came. The position is as it was:
+/// a log whose start retention took everywhere is read from what the node holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_names_the_gap_before_the_position_it_answers_a_time_with() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let at = |w: &str, seq| (w.to_string(), 1, seq);
+    append(&node, keyed("p", 1, 0, b"old")).await;
+    append(&node, keyed("q", 1, 0, b"older")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let from = crate::store::now_ms();
+    append(&node, keyed("p", 1, 2, b"z")).await;
+    append(&node, keyed("q", 1, 1, b"w")).await;
+    append(&node, keyed("r", 1, 50, b"v")).await;
+    let (pos, gaps) = starts(&node, from).await;
+    assert_eq!(pos, [at("p", 2), at("q", 1), at("r", 50)]);
+    assert_eq!(gaps, [at("p", 1), at("r", 0)]);
+    let (pos, gaps) = starts(&node, 0).await;
+    assert_eq!(pos, [at("p", 0), at("q", 0), at("r", 50)]);
+    assert_eq!(gaps, [at("r", 0)], "p's gap is past its position");
+    let (pos, gaps) = starts(&node, u64::MAX).await;
+    assert_eq!(pos, [at("p", 3), at("q", 2), at("r", 51)]);
+    assert_eq!(gaps, [], "the end is polled often: not looked at");
+    append(&node, keyed("p", 1, 1, b"y")).await;
+    let (pos, gaps) = starts(&node, from).await;
+    assert_eq!((pos[0].clone(), gaps), (at("p", 1), vec![at("r", 0)]));
+}
+
 /// Why: the writer's newest epoch here counts only durable batches, so each batch of the
 /// newer epoch arriving before the first is durable released again, taking the id its own
 /// readable resend had just claimed: a third copy then got in (an earlier change's review). Once per

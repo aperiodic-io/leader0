@@ -2120,6 +2120,13 @@ pub enum ControlResp {
         /// read as 0 from a node before it.
         #[serde(default, skip_serializing_if = "is_zero")]
         generation: u64,
+        /// To `CursorAt` of a time, the logs the node lacks a batch of before the position it
+        /// answers, each with where: a reader that rebuilds its dedup window from there takes
+        /// another node first (rule `named` of crates/models/src/dedup_read.rs). A node that
+        /// never held a log's start, which retention took, names it for good: it is no refusal.
+        /// Left out if there is none, and by a node before it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gaps: WireCursor,
     },
     /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
     /// retention took it to, one past the highest sequence it holds or has reserved); per
@@ -3689,17 +3696,20 @@ mod props {
         #[test]
         fn a_position_says_its_order_and_an_answer_without_one_reads_with_none(
             order in prop::option::of((any::<u64>(), "[a-z\u{2028}]{0,4}", any::<u64>(), any::<u64>())),
+            gaps in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
         ) {
             let order: Vec<_> = order.into_iter().collect();
-            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0 };
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone() };
             let j = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(j.contains("order"), !order.is_empty());
+            // (as the gaps a node names before a time's position)
+            prop_assert_eq!(j.contains("gaps"), !gaps.is_empty());
             match serde_json::from_str::<ControlResp>(&j).unwrap() {
-                ControlResp::Cursor { order: back, .. } => prop_assert_eq!(back, order),
+                ControlResp::Cursor { order: back, gaps: g, .. } => prop_assert_eq!((back, g), (order, gaps.clone())),
                 r => prop_assert!(false, "{r:?}"),
             }
             let old: ControlResp = serde_json::from_str(r#"{"op":"cursor","cursor":[["w",1,2]]}"#).unwrap();
-            let none = matches!(old, ControlResp::Cursor { order, .. } if order.is_empty());
+            let none = matches!(old, ControlResp::Cursor { order, gaps, .. } if order.is_empty() && gaps.is_empty());
             prop_assert!(none, "an answer without one reads with no order");
             let bad = r#"{"op":"cursor","cursor":null,"order":[[1,"w",2]]}"#;
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
@@ -3913,6 +3923,7 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
+                gaps: vec![]
             }
             .ends(),
             None
@@ -3959,6 +3970,7 @@ mod props {
             order: vec![],
             cursor: Some(c.clone()),
             generation: 0,
+            gaps: vec![],
         };
         assert_eq!(answer.cursor(), Some(c));
         assert_eq!(
@@ -3966,6 +3978,7 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
+                gaps: vec![]
             }
             .cursor(),
             None

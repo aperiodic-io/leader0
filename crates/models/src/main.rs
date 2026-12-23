@@ -175,7 +175,7 @@ mod tests {
                 ("archive", archive::cases().len(), 21),
                 ("archive_pack", archive_pack::cases().len(), 21),
                 ("dedup_gap", dedup_gap::cases().len(), 9),
-                ("dedup_read", dedup_read::cases().len(), 14),
+                ("dedup_read", dedup_read::cases().len(), 16),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),

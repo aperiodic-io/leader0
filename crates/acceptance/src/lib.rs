@@ -1681,11 +1681,12 @@ pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
 
 /// An append sent to that node alone, as a producer's that failed over there is.
 #[when(
-    regex = r#"^writer "(\w+)" appends an event with dedup key "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+))$"#
+    regex = r#"^writer "(\w+)" appends (an|its second) event with dedup key "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+))$"#
 )]
 pub async fn keyed_through(
     w: &mut Mesh,
     writer: String,
+    which: String,
     key: String,
     stream: String,
     k: String,
@@ -1702,7 +1703,8 @@ pub async fn keyed_through(
         writer: writer.clone(),
         epoch: 1,
     };
-    let batch = Batch::encode_keyed(&log, 0, &[(0, key.as_bytes(), writer.as_bytes())]).unwrap();
+    let seq = (which == "its second") as u64;
+    let batch = Batch::encode_keyed(&log, seq, &[(0, key.as_bytes(), writer.as_bytes())]).unwrap();
     let f = w
         .client()
         .call(i, Kind::Append, encode_append(1, &batch))
@@ -1741,6 +1743,27 @@ pub async fn two_consumers_deliver(w: &mut Mesh, stream: String, n: usize) {
     for c in 0..2 {
         let (got, _) = consume(w, &stream, Default::default(), 1 << 20).await;
         assert_eq!(got, n, "consumer {c}");
+    }
+}
+
+/// A consumer opened at a cursor past the first two events of `writer`, which another process
+/// delivered: one a node, each from a client given the nodes in another order, which reads
+/// another of them first.
+#[then(
+    regex = r#"^a consumer of stream "([\w/-]+)" that resumes past both of writer "(\w+)"'s events delivers (\d+) events?, whichever node it reads first$"#
+)]
+pub async fn resumed_past_a_writer(w: &mut Mesh, stream: String, writer: String, n: usize) {
+    let log = LogId {
+        stream: stream.clone(),
+        writer,
+        epoch: 1,
+    };
+    let mut addrs: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
+    for _ in 0..addrs.len() {
+        addrs.rotate_left(1);
+        let sdk = leader0_client::Client::connect(&addrs, &w.token).unwrap();
+        let mut r = sdk.consumer_at(&stream, [(log.clone(), 2)].into());
+        assert_eq!(r.poll(1 << 20).await.unwrap().len(), n, "{addrs:?}");
     }
 }
 

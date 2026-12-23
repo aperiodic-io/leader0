@@ -644,6 +644,7 @@ impl Gateway {
                             cursor,
                             order,
                             generation,
+                            gaps: vec![],
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
@@ -1469,6 +1470,7 @@ mod model_latest {
             cursor: None,
             order: vec![],
             generation: 0,
+            gaps: vec![],
         };
         let stream = "acme/s".to_string();
         let asks = [
@@ -1522,6 +1524,7 @@ mod model_latest {
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: vec![(time, "w".into(), 1, 0)],
             generation: 0,
+            gaps: vec![],
         };
         let behind = node(at(15, 1)).await;
         let (a, b) = (node(at(18, 2)).await, node(at(18, 2)).await);
