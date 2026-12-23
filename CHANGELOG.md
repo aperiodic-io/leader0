@@ -117,9 +117,10 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   refuses a config with a `router` section. A stream's digest is of version 1, which its separators
   name (`leader0-chain-v1`, `leader0-digest-v1`): one made with others is refused.
 
-- The Python SDK holds a session store for the Claude Agent SDK
-  (`leader0_client.claude_agent_sdk.Leader0SessionStore`, docs/CLAUDE-AGENT-SDK.md): a session begun
-  on one machine is resumed on another, from streams of the gateway.
+- The Python and TypeScript SDKs hold a session store for the Claude Agent SDK
+  (`Leader0SessionStore` of `leader0_client.claude_agent_sdk` and of
+  `@aperiodic-io/leader0-client/claude-agent-sdk`, docs/CLAUDE-AGENT-SDK.md): a session begun on one
+  machine is resumed on another, by either, from streams of the gateway.
 - The gateway's Durable Streams door answers a program that keeps its state in a stream
   (docs/DURABLE-STREAMS.md): `Stream-Expected-Offset` on an append stores it only if the stream still
   ends there (409 with `Stream-Next-Offset` if not), `?message=` and `?last=` read by message number,
