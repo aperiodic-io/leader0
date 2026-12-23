@@ -4455,7 +4455,8 @@ mod model_rebuild {
         /// as `Timed`, but each batch's time 0: none known (a pack's)
         TimedZero,
         /// Timed, "a"\'s copy missing, a later batch of "a" held: it names the gap.
-        Gap,
+        /// (where it starts)
+        Gap(u64),
         /// a read answered by a kind that is no read's
         Unexpected,
     }
@@ -4580,7 +4581,7 @@ mod model_rebuild {
                                                 gaps: vec![],
                                             })
                                         }
-                                        (false, true) if matches!(read, Read::Gap) => {
+                                        (false, true) if let Read::Gap(from) = read => {
                                             json(ControlResp::Cursor {
                                                 order: vec![],
                                                 cursor: Some(vec![
@@ -4589,7 +4590,7 @@ mod model_rebuild {
                                                     at("c", 0),
                                                 ]),
                                                 generation: 0,
-                                                gaps: vec![at("a", 0)],
+                                                gaps: vec![at("a", from)],
                                             })
                                         }
                                         // (a window from the epoch: a time of 0 gone by)
@@ -4652,16 +4653,18 @@ mod model_rebuild {
                                             keyed("b", b"x"),
                                             keyed("c", b"y"),
                                         ]),
-                                        Read::Timed | Read::TimedZero | Read::Gap
+                                        Read::Timed | Read::TimedZero | Read::Gap(_)
                                             if past("a") && past("b") =>
                                         {
                                             timed(&[])
                                         }
                                         Read::Timed if !times => panic!("a read without times"),
-                                        Read::Timed | Read::TimedZero | Read::Gap if past("a") => {
+                                        Read::Timed | Read::TimedZero | Read::Gap(_)
+                                            if past("a") =>
+                                        {
                                             timed(&[keyed("b", b"x"), keyed("c", b"y")])
                                         }
-                                        Read::Timed | Read::TimedZero | Read::Gap => timed(&[
+                                        Read::Timed | Read::TimedZero | Read::Gap(_) => timed(&[
                                             keyed("a", b"x"),
                                             keyed("b", b"x"),
                                             keyed("c", b"y"),
@@ -4921,14 +4924,18 @@ mod model_rebuild {
     async fn a_rebuild_takes_a_node_that_names_a_gap_only_after_the_others() {
         let from = |evs: &[Event]| evs.iter().map(|e| e.writer.clone()).collect::<Vec<_>>();
         let good = node(100, Read::Timed, true).await;
-        let (evs, r) = resumed(&node_also(100, Read::Gap, true, Some(good)).await).await;
+        let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, Some(good)).await).await;
         assert_eq!((from(&evs), r.duplicates_skipped()), (vec!["c".into()], 1));
         let torn = node(100, Read::TimedTorn, true).await;
         for also in [None, Some(torn)] {
-            let (evs, r) = resumed(&node_also(100, Read::Gap, true, also).await).await;
+            let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, also).await).await;
             assert_eq!(from(&evs), ["b", "c"]);
             assert_eq!(r.dedup_untimed(), 0, "the torn node's");
         }
+        // (a gap from where the consumer stands is of nothing it delivered: no reason to go on)
+        let good = node(100, Read::Timed, true).await;
+        let (evs, _) = resumed(&node_also(100, Read::Gap(1), true, Some(good)).await).await;
+        assert_eq!(from(&evs), ["b", "c"], "the first node was passed over");
     }
 
     /// Why (a review of the change that has a node name its gaps): a node that names one is read
@@ -4939,7 +4946,7 @@ mod model_rebuild {
         // (it takes connections and answers none)
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let frozen = format!("tcp://{}", l.local_addr().unwrap());
-        let mut r = opened_at(&node_also(100, Read::Gap, true, Some(frozen)).await, 1);
+        let mut r = opened_at(&node_also(100, Read::Gap(0), true, Some(frozen)).await, 1);
         let soon = std::time::Duration::from_millis(300);
         let first = tokio::time::timeout(soon, r.poll(1 << 20)).await;
         assert!(first.is_err(), "the frozen node was not asked: {first:?}");

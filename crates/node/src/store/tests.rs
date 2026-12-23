@@ -1810,6 +1810,9 @@ fn trimming_past_a_gap_moves_the_frontier_over_what_follows() {
     );
     let f = t.s.frontiers(Some("g"));
     assert_eq!((f[0].contiguous, f[0].high), (5, 10), "still a gap at 5");
+    // (what retention took is not lacked: a node would name it as a gap to every reader)
+    let lacked: Vec<u64> = (0..10).filter(|&s| t.s.lacks(&f[0].log, s)).collect();
+    assert_eq!(lacked, [5]);
     let five = on("g", "w", 5);
     assert!(
         matches!(t.s.reserve(&five), Reserve::New),
