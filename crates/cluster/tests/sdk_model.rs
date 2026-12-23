@@ -442,6 +442,31 @@ mod model {
         }
     }
 
+    /// Why (rule `named` of crates/models/src/dedup_read.rs): a node that joins misses the first
+    /// batch sent just after and takes the next. An event is sent again, and a consumer that
+    /// delivered the first copy resumes: it reads its window back from a node that holds that
+    /// copy, not from the one whose log starts past it, and skips the second.
+    #[test]
+    fn a_resumed_consumer_skips_a_copy_of_an_event_a_joining_node_misses() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        for down in 0..3 {
+            let send = || Op::Send(1, vec![6]);
+            let ops = vec![
+                Op::ReadAll,
+                Op::Join,
+                send(),
+                Op::End,
+                send(),
+                Op::Resume(65),
+            ];
+            rt.block_on(run(Some(down), ops)).unwrap();
+        }
+    }
+
     /// An event's bytes: its own, so that no mix of two events equals a third.
     fn large_payload(i: usize, n: usize) -> Vec<u8> {
         (0..n).map(|j| (i * 31 + j / 7) as u8).collect()

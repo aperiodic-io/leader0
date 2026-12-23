@@ -4918,7 +4918,8 @@ mod model_rebuild {
 
     /// Why (rule `named` of crates/models/src/dedup_read.rs): a node that lacks "a"'s copy of x
     /// and names the gap is passed over for one that names none, and "b"'s copy is skipped. With
-    /// no other that holds the window (none, or one that does not read), it is read all the same:
+    /// no other that holds the window (none, one that does not read, one that names a gap too), it is
+    /// read all the same:
     /// the gap may be one that retention left, which never fills.
     #[tokio::test]
     async fn a_rebuild_takes_a_node_that_names_a_gap_only_after_the_others() {
@@ -4927,7 +4928,9 @@ mod model_rebuild {
         let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, Some(good)).await).await;
         assert_eq!((from(&evs), r.duplicates_skipped()), (vec!["c".into()], 1));
         let torn = node(100, Read::TimedTorn, true).await;
-        for also in [None, Some(torn)] {
+        // (as retention leaves a log on every node: no reason to wait)
+        let gapped = node(100, Read::Gap(0), true).await;
+        for also in [None, Some(torn), Some(gapped)] {
             let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, also).await).await;
             assert_eq!(from(&evs), ["b", "c"]);
             assert_eq!(r.dedup_untimed(), 0, "the torn node's");
