@@ -343,6 +343,10 @@ impl Seg {
             Some(d) => {
                 drop(ents);
                 let n = (d.n as u64).saturating_sub(rel).min(limit as u64) as u32;
+                // (an LSN of a dropped segment after this one: gone, and no read)
+                if n == 0 {
+                    return Ok(vec![]);
+                }
                 let ents: Vec<IdxEntry> =
                     d.read(0, rel as u32, n)?.into_iter().map(|x| x.1).collect();
                 for e in &ents {
@@ -4622,6 +4626,26 @@ mod props_holes {
             let log = Log::open(cfg).unwrap();
             prop_assert!(id(segs[i].base).is_none(), "the open removed it");
             prop_assert_eq!(reads(&log), want(&segs, &[i], next));
+        }
+    }
+
+    /// Why: a record of a dropped segment is gone, which is an answer. Its LSN lies past the end
+    /// of the segment before the hole, and the read of that one's index is of nothing: not a
+    /// read past the file's end, which is damage.
+    #[test]
+    fn a_record_of_a_dropped_segment_between_two_is_gone_not_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = log_of(dir.path(), 12);
+        log.reader().wait_indexed();
+        // (a hole longer than the index of the segment before it: past its file's end too)
+        let gone = log.segments().0[1..11].to_vec();
+        let bases: Vec<Lsn> = gone.iter().map(|s| s.base).collect();
+        log.drop_segments(&bases, true).unwrap();
+        let r = log.reader();
+        for lsn in bases[0]..gone[9].end {
+            assert!(matches!(r.read_disk(lsn), Ok(None)), "{lsn}");
+            assert!(matches!(r.time_ms(lsn), Ok(None)), "{lsn}");
+            assert!(matches!(r.accept_ms(lsn), Ok(None)), "{lsn}");
         }
     }
 
