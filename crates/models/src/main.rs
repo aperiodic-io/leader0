@@ -27,6 +27,7 @@ mod identity;
 mod kafka;
 mod latest;
 mod list_log;
+mod list_pull;
 mod livefeed;
 mod manifest_chain;
 mod mesh_a;
@@ -70,6 +71,7 @@ mod journal;
 mod mailbox;
 mod otlp;
 mod router;
+mod router_lease;
 mod session;
 mod session_store;
 mod stream_state;
@@ -107,6 +109,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export_iceberg::cases());
     out.extend(gate::cases());
     out.extend(list_log::cases());
+    out.extend(list_pull::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
@@ -147,6 +150,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(mailbox::cases());
     out.extend(otlp::cases());
     out.extend(router::cases());
+    out.extend(router_lease::cases());
     out.extend(session::cases());
     out.extend(session_store::cases());
     out.extend(checkpoint_saver::cases());
@@ -194,6 +198,7 @@ mod tests {
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
                 ("list_log", list_log::cases().len(), 9),
+                ("list_pull", list_pull::cases().len(), 6),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
@@ -227,7 +232,7 @@ mod tests {
                 ("a2a", a2a::cases().len(), 6),
                 ("agui", agui::cases().len(), 6),
                 ("client_agents", client_agents::cases().len(), 7),
-                ("door_room", door_room::cases().len(), 10),
+                ("door_room", door_room::cases().len(), 12),
                 ("durable", durable::cases().len(), 15),
                 ("extents", extents::cases().len(), 9),
                 ("fork", fork::cases().len(), 7),
@@ -235,6 +240,7 @@ mod tests {
                 ("mailbox", mailbox::cases().len(), 5),
                 ("otlp", otlp::cases().len(), 7),
                 ("router", router::cases().len(), 13),
+                ("router_lease", router_lease::cases().len(), 3),
                 ("session", session::cases().len(), 8),
                 ("session_store", session_store::cases().len(), 10),
                 ("checkpoint_saver", checkpoint_saver::cases().len(), 10),

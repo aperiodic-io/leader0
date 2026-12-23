@@ -19,6 +19,17 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   (which leaves out a node of 32 and over, and still counts its copy), and every SDK of this release
   reads both.
 
+- The OTLP door counts what a protobuf request decodes to in the door's room (`inflight_bytes`): a
+  request that finds no room for it is told to come back (503), and one that decodes to more than
+  the whole room is refused (413). When one stream of a batch refuses its spans for good (it has an
+  owner, or the tenant is at its quota), the batch's other spans are stored and the answer is a
+  partial success; before, it was 503 or the quota's refusal for the whole batch.
+
+- The trace router sends a batch 20 times by default (`max_attempts`), over 5 to 11 minutes,
+  before it dead-letters it; before, 8 times over about 13 seconds. An event that does not decode
+  is dead-lettered alone, not with its batch, and a lease on a stream that was deleted once is
+  taken over after one lease time, not two.
+
 - A Durable Streams `PUT` counts against its tenant's rate as every other claim of a stream does
   (64 KiB beside its body's bytes, a fork's too, and one of a stream that is there). A request with
   no body and no `Content-Length` is no longer charged the most a body may be.
@@ -27,10 +38,17 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
   task it carries is stored, not until it is parsed, and its write takes no more beside it.
   An A2A send that waits, and a stream, no longer hold their message and task as parsed values
   while they last (8 waits of 420 KB held 1 GB of memory and 3 MB of room).
+- A node asks its peers which list of nodes they go by naming its own, and a peer that goes by the
+  same answers so in place of sending it (`leader0_lists_pulled_total` counts the lists sent). Before,
+  every node was sent every peer's whole list each repair pass. A node of the release before answers
+  its list, as before.
 
 - The model proxy records a call's path without the keys in its query (`?key=`): their values are
   `REDACTED` in the session's stream (docs/PROXY.md). A recording made before still holds them:
   delete the streams of sessions whose calls carried a key so, or replace the key.
+
+- The Rust client waits for good when it is given `Duration::MAX` (`connect_with_timeout`,
+  `set_append_deadline`). Before, its first request or append panicked.
 
 - The node's release tarballs and images hold `THIRD-PARTY.txt`, the licence and notice files of
   the crates built into `leader0-node` and `leader0-node-single`

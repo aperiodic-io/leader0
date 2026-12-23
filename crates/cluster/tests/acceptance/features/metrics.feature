@@ -33,3 +33,20 @@ Feature: A node's metrics and its readers' positions do not grow with the number
     When a writer appends 3 batches of 1000 bytes to stream "session-1" with 3 copies
     And repair has run on every node
     Then the repair metrics show peer requests and no discarded frontiers
+
+  # Every node asks every peer, each repair pass, which list of nodes it goes by
+  # (crates/models/src/list_pull.rs): a peer that goes by the asker's own says so in place of
+  # sending it, or the bytes a quiet cluster sends grow with the cube of its nodes.
+  @mesh-cost @cluster
+  Scenario: Peers send a list of nodes only to a node that goes by another, and a node killed through a change still learns it
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes
+    And the cluster has settled
+    Then 5 more repair passes of every node bring it no list of nodes
+    When node 2 is killed
+    And the operator gives the list of all 3 nodes while node 2 is down
+    And node 2 is started
+    And the cluster has settled
+    Then every node up goes by list 2
+    And node 2's metrics say a peer sent it a list of nodes
+    And 5 more repair passes of every node bring it no list of nodes

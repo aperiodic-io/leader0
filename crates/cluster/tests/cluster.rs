@@ -4824,7 +4824,10 @@ mod props_move {
             assert!(n.adopt_list(1, list(&c, &all), by.clone()).await.unwrap());
         }
         for asked in 0..5 {
-            let q = mc.control(asked, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(asked, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(
                 matches!(&q, ControlResp::Placement { version: 1, nodes, rules, .. } if *nodes == want && *rules == by),
@@ -5244,7 +5247,10 @@ mod props_move {
             );
             let again = mc.control(i, &place).await.unwrap();
             assert!(matches!(again, ControlResp::Placed { adopted: false }));
-            let q = mc.control(i, &Control::Placement).await.unwrap();
+            let q = mc
+                .control(i, &Control::Placement { have: None })
+                .await
+                .unwrap();
             let want = list(&c, &all);
             assert!(matches!(q, ControlResp::Placement { version: 1, nodes, .. } if nodes == want));
         }
@@ -8982,7 +8988,11 @@ mod model_place_logged {
 
     /// The list node `i` goes by: its version and its copies of "x/*" (0: its config's).
     async fn list(mc: &MeshClient, i: usize) -> (u64, u8) {
-        match mc.control(i, &Control::Placement).await.unwrap() {
+        match mc
+            .control(i, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement {
                 version,
                 rules,
@@ -9102,7 +9112,11 @@ mod model_place_logged {
 
     /// The version of the last list the log gave, as node `i` says it.
     async fn given(mc: &MeshClient, i: usize) -> Option<u64> {
-        match mc.control(i, &Control::Placement).await.unwrap() {
+        match mc
+            .control(i, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement { logged, .. } => logged,
             r => panic!("{r:?}"),
         }
@@ -9167,7 +9181,11 @@ mod model_place_logged {
         let mc = patient(&c).await;
         mc.control(0, &place(&c, 1, 1)).await.unwrap();
         all_go_by(&mc, &[0, 2], (1, 1)).await;
-        let version = async || match mc.control(1, &Control::Placement).await.unwrap() {
+        let version = async || match mc
+            .control(1, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement { version, .. } => version,
             r => panic!("{r:?}"),
         };

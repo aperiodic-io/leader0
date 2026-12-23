@@ -1937,7 +1937,12 @@ mod model_owner_copies {
             c.nodes[2].shutdown().await;
             let (_, errors) = c.nodes[0].repair_pass().await;
             assert!(!errors.is_empty(), "a down peer gave no repair error");
-            match c.mc.control(0, &Control::Placement).await.unwrap() {
+            match c
+                .mc
+                .control(0, &Control::Placement { have: None })
+                .await
+                .unwrap()
+            {
                 ControlResp::Placement { waits, .. } => {
                     assert!(
                         waits.contains(&2),
@@ -2082,7 +2087,12 @@ mod model_owner_dropped {
     }
 
     async fn settled(c: &Cluster, i: usize) -> bool {
-        match c.mc.control(i, &Control::Placement).await.unwrap() {
+        match c
+            .mc
+            .control(i, &Control::Placement { have: None })
+            .await
+            .unwrap()
+        {
             ControlResp::Placement { settled, .. } => settled,
             r => panic!("{r:?}"),
         }
@@ -2493,7 +2503,12 @@ mod model_owner_shrunk {
             assert!(errors.is_empty(), "node {i}: {errors:?}");
             let (_, errors) = c.nodes[i].hand_off().await;
             assert!(errors.is_empty(), "node {i}: {errors:?}");
-            match c.mc.control(i, &Control::Placement).await.unwrap() {
+            match c
+                .mc
+                .control(i, &Control::Placement { have: None })
+                .await
+                .unwrap()
+            {
                 ControlResp::Placement { settled: true, .. } => {}
                 r => panic!("node {i} has not settled: {r:?}"),
             }

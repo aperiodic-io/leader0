@@ -17,6 +17,7 @@ leader0-gateway = { path = "../gateway" }
 leader0-kafka = { path = "../kafka" }
 leader0-node = { path = "../node", default-features = false }
 leader0-otlp = { path = "../otlp" }
+leader0-router = { path = "../router" }
 leader0-wire = { path = "../wire", default-features = false }
 leader0-wire-agents = { path = "../wire-agents" }
 anyhow = "1"

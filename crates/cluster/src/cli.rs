@@ -302,7 +302,7 @@ struct NotTaken {
 /// Whether node `i` goes by the list `place` gives, as it says itself.
 async fn has_list(c: &MeshClient, i: usize, place: &Control) -> Result<(), NotTaken> {
     let not = |why| NotTaken { other: false, why };
-    match c.control(i, &Control::Placement).await {
+    match c.control(i, &Control::Placement { have: None }).await {
         Ok(has) if goes_by(&has, place) => Ok(()),
         Ok(ControlResp::Placement { version, .. }) => {
             let older = matches!(place, Control::Place { version: v, .. } if version < *v);
@@ -911,7 +911,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             let (mut lists, mut said) = (vec![], vec![]);
             let mut logged = vec![None; c.node_count()];
             for (i, logged) in logged.iter_mut().enumerate() {
-                let answer = c.control(i, &Control::Placement).await;
+                let answer = c.control(i, &Control::Placement { have: None }).await;
                 said.push(match answer {
                     Ok(ControlResp::Placement {
                         version,
