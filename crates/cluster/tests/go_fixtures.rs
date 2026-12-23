@@ -5,9 +5,9 @@
 
 use bytes::{Bytes, BytesMut};
 use leader0_cluster::proto::{
-    Ack, AckStatus, Batch, BatchCodec, Control, ControlResp, Frame, Hello, Kind, LogId,
-    PEER_PROTOCOL, encode_acks, encode_append, encode_append_many, encode_timed_batches,
-    hex_encode,
+    Ack, AckStatus, Batch, BatchCodec, Control, ControlResp, Frame, HOLDERS_PROTOCOL, Hello, Kind,
+    LogId, PEER_PROTOCOL, acks_for, encode_acks, encode_append, encode_append_many,
+    encode_timed_batches, hex_encode,
 };
 use serde_json::json;
 use xxhash_rust::xxh3::xxh3_64;
@@ -114,13 +114,15 @@ fn golden() -> serde_json::Value {
     let mut many = BytesMut::new();
     let appends = [encode_append(2, &pcb2), encode_append(1, &pcz2)];
     Frame::new(Kind::AppendMany, 8, encode_append_many(&appends)).encode_into(&mut many);
+    // (a node of an id past the 32 the ack before peer protocol 12 has a bit for)
     let ack = |status, copies, crc| Ack {
         status,
         copies,
-        nodes: 0b101,
+        nodes: vec![0, 2, 40],
         crc,
     };
     let acks = encode_acks(&[ack(AckStatus::Ok, 2, 7), ack(AckStatus::Unknown, 1, 9)]);
+    let acks_before = acks_for(Frame::new(Kind::Ack, 0, acks.clone()), HOLDERS_PROTOCOL - 1);
     // a read's answer with its batches' node times: two batches, the second with no time known
     let mut batches = vec![];
     for b in [&pcb2, &pcz2] {
@@ -180,6 +182,7 @@ fn golden() -> serde_json::Value {
         "append_frame": hex(&frame),
         "append_many_frame": hex(&many),
         "append_many_acks": hex(&acks),
+        "append_many_acks_11": hex(&acks_before.body),
         "timed_batches": hex(&timed),
         "hello": serde_json::to_string(&Hello { token: "tok".into(), node_id: None, incarnation: None, protocol: Some(PEER_PROTOCOL) }).unwrap(),
         "controls": controls,
