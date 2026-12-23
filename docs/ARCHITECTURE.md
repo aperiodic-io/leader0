@@ -1629,7 +1629,8 @@ the nodes the list adds, and off the nodes it leaves out.
   an error, and the client asks its next address): the list may have changed while it was down.
   While every other node is down, a new consumer therefore gets no event from a node that
   restarted, not only no end, and a client given that node's address alone reads a compacted
-  stream's newest values from it alone: give clients several nodes' addresses.
+  stream's newest values from it alone: give clients several nodes' addresses, each node once: an answer
+  names no node, so one given by two addresses counts as two.
 - **A node that does not answer is taken out alone**: `leader0-node place` refuses a list that takes
   out a node that does not answer together with another. The other may have the only copy left of
   what both acknowledged, and if it stops before it handed that off, the nodes left settle without

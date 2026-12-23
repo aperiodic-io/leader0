@@ -5,6 +5,7 @@
 
 - **Breaking** for a Go, Python, TypeScript or C client that was given only some of a stream's nodes:
   those it was not given now count in how many must answer before a poll is empty or `latest` answers.
-  Too few is an error, where the client was told it is caught up. Give a client every node's address.
+  Too few is an error, where the client was told it is caught up. Give a client every node's address, each node
+  once (one given by two addresses counts as two).
   So do nodes it has under other names only, and a node that does not hold a stream no longer answers
   `latest` for one that does.
