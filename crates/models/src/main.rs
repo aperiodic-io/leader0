@@ -49,6 +49,7 @@ mod scrub;
 mod seed;
 mod storage;
 mod store;
+mod suspend;
 mod sync;
 mod tiered;
 mod voters;
@@ -127,6 +128,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(storage::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
+    out.extend(suspend::cases());
     out.extend(sync::cases());
     out.extend(tiered::cases());
     out.extend(wal::cases());
