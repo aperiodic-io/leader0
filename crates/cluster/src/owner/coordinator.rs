@@ -350,6 +350,8 @@ enum TakeoverAt {
     /// Node `n`'s answer to `Control::Nodes`.
     Nodes(usize, Call),
     Promise(Round),
+    /// The same promise asked again, of a claim no node handed an owner's log (`stood`).
+    Again(Round),
     Sync(Sync),
 }
 
@@ -895,6 +897,7 @@ impl Coordinator {
     // --- takeover --------------------------------------------------------------------------
 
     fn step_takeover(&mut self, t: &mut Takeover, e: Event) -> Option<Acts> {
+        let again = matches!(t.at, TakeoverAt::Again(_));
         match &mut t.at {
             TakeoverAt::Nodes(n, call) => {
                 let n = *n;
@@ -906,11 +909,7 @@ impl Coordinator {
                 }
                 if let Ok(Answer::Resp(ControlResp::Nodes { nodes, .. })) = reply {
                     t.nodes = nodes.len();
-                    let promise = Control::Promise {
-                        stream: self.stream.clone(),
-                        epoch: self.epoch,
-                    };
-                    let (round, acts) = self.round(self.ids.len(), promise);
+                    let (round, acts) = self.round(self.ids.len(), self.promise_req());
                     t.at = TakeoverAt::Promise(round);
                     return Some(acts);
                 }
@@ -921,7 +920,7 @@ impl Coordinator {
                 t.at = TakeoverAt::Nodes(n + 1, c);
                 Some(smallvec![a])
             }
-            TakeoverAt::Promise(round) => {
+            TakeoverAt::Promise(round) | TakeoverAt::Again(round) => {
                 let Event::Answered { call, reply } = e else {
                     return None;
                 };
@@ -931,8 +930,11 @@ impl Coordinator {
                 if !round.complete() {
                     return Some(Acts::new());
                 }
-                let replies = round.replies();
-                Some(self.promised(t, replies))
+                let replies: Vec<Reply> = round.replies().collect();
+                Some(match again {
+                    true => self.stood(t, replies),
+                    false => self.promised(t, replies.into_iter()),
+                })
             }
             TakeoverAt::Sync(s) => match self.sync_step(s, e)? {
                 Step::Act(a) => Some(smallvec![a]),
@@ -1004,6 +1006,57 @@ impl Coordinator {
         (self.need, self.heard) = (need, heard);
         // (the best log above the highest floor named, from the first adopt: a node that
         // missed a delete hands the deleted generation's, rule `live_log`)
+        t.floor = t.floor.max(t.floor_heard);
+        self.floor_seen = t.floor_heard;
+        if !owned {
+            // (each node is asked for its promise again now that every one gave it: a node wiped
+            // between its promise and the last holds no fence, and none it asked had one yet to
+            // tell it, `Node::take_fences`; model rule `asks_twice`. Before any node takes the
+            // log: a copy of it lets the next claim do with a majority, rule `owned_log`)
+            let (round, acts) = self.round(self.ids.len(), self.promise_req());
+            t.at = TakeoverAt::Again(round);
+            return acts;
+        }
+        self.adopt(t)
+    }
+
+    fn promise_req(&self) -> Control {
+        Control::Promise {
+            stream: self.stream.clone(),
+            epoch: self.epoch,
+        }
+    }
+
+    /// The promises asked again answered: the first adoption, if each the claim needs stands.
+    fn stood(&mut self, t: &mut Takeover, replies: Vec<Reply>) -> Acts {
+        let (mut why, mut stand) = (vec![], vec![]);
+        for (n, r) in replies.into_iter().enumerate() {
+            let Ok(Answer::Resp(ControlResp::Copy {
+                log,
+                held,
+                refused,
+                ckpt,
+                lists,
+                floor,
+                ..
+            })) = r
+            else {
+                continue;
+            };
+            t.floor_heard = t.floor_heard.max(floor);
+            self.heard.extend(lists.iter().cloned());
+            let answer = Some((log, held, refused, ckpt));
+            match decide::stands(&answer, self.epoch) {
+                true => stand.push(n),
+                false => why.extend(answer.and_then(|a| a.2)),
+            }
+        }
+        if !decide::claimed(&self.ids, &stand, t.nodes, &self.heard, false) {
+            let claim = decide::claim_need(t.nodes, false);
+            let e = decide::not_promised(why, &self.ids, &self.heard, stand.len(), claim);
+            let e = e.context("a node's promise did not stand when asked again");
+            return smallvec![Action::Done(Done::Failed(e))];
+        }
         t.floor = t.floor.max(t.floor_heard);
         self.floor_seen = t.floor_heard;
         self.adopt(t)

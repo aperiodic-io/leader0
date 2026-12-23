@@ -4379,6 +4379,10 @@ mod props_placement {
         let up = not_here("session-y")
             .find(|s| placed(s, 3).contains(&left))
             .unwrap();
+        // (each heard the others before some go down: `Node::take_fences`)
+        for n in &nodes {
+            n.repair_pass().await;
+        }
         for n in placed(&down, 3) {
             nodes[n].shutdown().await;
         }
@@ -6896,13 +6900,16 @@ mod props_move {
         let stream = "session-1";
         let all = [0, 1, 2, 3, 4];
         let its = placed(stream, &all);
-        // one of the stream's nodes and the two that do not hold it are up
         let mut up = vec![];
-        for i in (0..5).filter(|i| *i == its[0] || !its.contains(i)) {
+        for i in 0..5 {
             up.push((i, start(&c, i).await));
         }
-        let holder = &up.iter().find(|(i, _)| *i == its[0]).unwrap().1;
+        let holder = &up[its[0]].1.clone();
         assert!(holder.append(1, batch(stream, 0)).await.is_success());
+        // one of the stream's nodes and the two that do not hold it stay up
+        for (_, n) in up.extract_if(.., |(i, _)| its[1..].contains(i)) {
+            n.shutdown().await;
+        }
         let e = holder.delete_stream(stream).await.unwrap_err().to_string();
         assert!(
             e.contains("asks 2 nodes for its writers: 1 answered"),

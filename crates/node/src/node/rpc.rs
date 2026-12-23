@@ -836,6 +836,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Place { .. }
             | Control::Voters { .. }
             | Control::Lacks { .. }
+            | Control::Fences { .. }
             | Control::Inventory { .. }) => {
                 let x = self
                     .ext()

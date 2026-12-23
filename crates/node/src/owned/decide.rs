@@ -131,6 +131,14 @@ pub(crate) fn promise(copy: &Replica, epoch: u64, floor: u64) -> Result<Replica,
     Ok(next)
 }
 
+/// Whether a promise asked again (`epoch` the copy's fence, which this very claim raised) is of a
+/// stream the node holds a writer's log of by now, and no owner's: refused as a writer's, where
+/// the fence alone would say the promise stands (OwnedWriter rule `asks_twice`: a repair brought
+/// the batch since, `Repaired`, which no fence refuses).
+pub(crate) fn written_since(copy: &Replica, epoch: u64, floor: u64, written: bool) -> bool {
+    written && epoch == copy.fence && epoch >= floor && live(copy, floor).log.is_empty()
+}
+
 /// A promise's handed copy, unless the node holds a writer's log of the stream (`written`)
 /// and no owner's log: a writer's stream, refused (OwnedWriter rules `refuse_written`,
 /// `by_log`: by the absence of an owner's log, not by the fence, which a refused promise
