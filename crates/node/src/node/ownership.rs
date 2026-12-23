@@ -75,6 +75,12 @@ impl<A: Addon> LocalNode<A> {
                 handed,
                 ..
             } => {
+                // (the batches below a gone point count as held from its record on, which is on
+                // disk before the answer: under write caching they are too, model rule
+                // `sync_before_gone`; one with a batch says no gone point, `decide::told_gone`)
+                if crate::owned::decide::told_gone(batch.is_none(), gone) > 0 {
+                    self.wal.sync().await?;
+                }
                 // (only an `Own` that can raise the fence takes the write gate: once the
                 // stream has a live fence, plain writes are refused before the gate)
                 let mut gate = self.plain_fence_gate(&stream).await;
