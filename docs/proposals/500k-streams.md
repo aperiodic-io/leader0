@@ -64,10 +64,10 @@ holds 500,000 streams, does all of this at once, and keeps every invariant of AG
 | `/metrics` | series, and time to answer | 243, under 0.1 s; **0.8 to 1.6 s with the positions** | no series a stream, 0.1 s |
 | File descriptors | | 19 to 25, and one a connection | |
 
-**All of it at once**, which the rows above measure apart: `bench/scale/run.py`, on the same kind of
-machine at `f78f6aa`'s node, gives an ack of 4.0 / 225 ms and 3,611 MiB on one node, 75 / 1,193 ms
-and 1,995 MiB on three, a scrape of 1.8 s, a start after a kill in 5 to 6 s, and a replaced node
-whole in 203 s.
+**All of it at once**, which the rows above measure apart: `bench/scale/run.py`, two runs on the same
+kind of machine at `a870f3f`'s node, gives an ack of 4 / 168 to 225 ms and 3.5 GiB on one node, 41
+to 75 / 749 to 1,193 ms and 2.0 to 2.1 GiB on three, a scrape of 1.1 to 1.8 s, a start after a kill
+in 5 to 6 s, and a replaced node whole in 122 to 203 s.
 
 **Why this mix.** A platform with this many streams has one per agent session, device or
 conversation, and most of those are over or idle. One in ten active is on the busy side of that. The
