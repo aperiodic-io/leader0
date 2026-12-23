@@ -1090,10 +1090,12 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// `HOLDERS_PROTOCOL`), not by a bit each of 32; a connection whose hello says less is answered
 /// the ack of before (`acks_for`), and an ack of 9 to 11 is still read (`Ack::decode`), so at 12
 /// a hello answer of 9 to 11 is still taken.
+/// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
+/// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 12;
+pub const PEER_PROTOCOL: u32 = 13;
 
 /// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
 /// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
@@ -1110,7 +1112,7 @@ pub const HOLDERS_PROTOCOL: u32 = 12;
 /// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
 /// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
 /// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
-/// a status of every log without its total, read as 0; so a cluster rolls from 9, 10 or 11 to 12 a
+/// a status of every log without its total, read as 0; so a cluster rolls from 9 or later to 13 a
 /// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
 pub const OLDEST_PEER_PROTOCOL: u32 = 9;
 

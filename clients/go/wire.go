@@ -55,7 +55,7 @@ const (
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
 	// (ackLen)
-	peerProtocol = 12
+	peerProtocol = 13
 	// the oldest it takes, the release before's: a node of 9 speaks every kind this client
 	// sends, as leader0's OLDEST_PEER_PROTOCOL; one of 8 or below is refused (ErrOldProtocol)
 	oldestPeerProtocol = 9
