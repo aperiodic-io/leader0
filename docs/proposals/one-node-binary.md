@@ -179,36 +179,41 @@ request.
 
 **Every gate of AGENTS.md stays whole for `apps/`**, which is the owner's rule. What the tools need
 is below. PR 8 brings the mechanisms and their own tests, before anything moves; the new paths and
-what reads `apps.yml` come with PR 9, since the tools fail on a path that is not there.
+what reads the new workflows come with PR 9, since the tools fail on a path that is not there.
 
 | Tool | Change |
 |---|---|
 | `scripts/formal-gate.py` | `apps/*/src/` joins `GATED`, and `apps/testkit` and `apps/acceptance` the exclusions. One diff of the whole repository, with renames found, is split by workspace afterwards: a diff made for `apps/` alone shows PR 9's moved files as new. Each part is judged by the lcov of its own workspace's run. The exempt mains of the gateway, the CLI and the listener get their new paths. A changed file that belongs to neither run fails, so a path cannot fall between them. |
 | `scripts/coverage-gate.sh` | takes the workspace as an argument and applies that one's gates, by the new paths. A gate with no lines fails, as today. What the adapters' tests cover of `leader0-wire` and `leader0-client` is no longer counted for them; PR 9 measures both and adds the tests that are missing. |
 | `scripts/mutants.sh` | takes the same one diff, runs once for each workspace that it touches, with that part's paths made relative to it, and adds the results up |
-| `scripts/ci-paths.py` | checks that each file starts at least one of the workflows, `apps.yml` included, and that `apps.yml` runs for every Core crate an adapter depends on, read from the manifests (`apps/acceptance` aside, whose Core crates are the table's second row). Its `needs`, which names the workflows a large pull request must run, gets `apps`. |
-| `scripts/release.sh`, `cut-release.yml` | the version and the second lockfile are two more places to set, and a release is cut only from a commit whose `apps.yml` is green, as for `ci`, `models` and `pr`. A release ships only the node's binaries, so what it builds does not change. |
+| `scripts/ci-paths.py` | checks that each file starts at least one of the workflows, the two new ones included, that `apps.yml` runs for every Core crate an adapter depends on, and that `apps-acceptance.yml` runs for those and for every one `apps/acceptance` depends on, read from the manifests. Its `needs`, which names the workflows a large pull request must run, gets both. |
+| `scripts/release.sh`, `cut-release.yml` | the version and the second lockfile are two more places to set, and a release is cut only from a commit whose `apps.yml` and `apps-acceptance.yml` are green, as for `ci`, `models` and `pr`. A release ships only the node's binaries, so what it builds does not change. |
 | `cargo deny`, `fmt`, `clippy`, Kani | run in both. `leader0-kafka`'s and `leader0-otlp`'s Kani proofs move to `apps.yml` |
 
-**CI** is `ci.yml` for Core and a new `apps.yml`, each with every gate:
+**CI** is `ci.yml` for Core and, for `apps/`, `apps.yml` (lint, unit tests, the formal, coverage and
+dependency gates, Kani, fuzz) and `apps-acceptance.yml` (the scenarios and the config suite). They are
+two files because GitHub filters paths for a whole workflow, not for a job:
 
-| A pull request changes | `ci.yml` | `apps.yml` |
-|---|---|---|
-| `apps/**`, `integrations/**`, `docs/integrations/**` | no | yes |
-| `crates/node`, `crates/cluster`, `crates/storage` | yes | no |
-| `crates/wire`, `clients/**` | yes | yes |
-| `crates/acceptance`, `crates/cluster/tests/acceptance/mesh`, the toolchain, shared scripts | yes | yes |
+| A pull request changes | `ci.yml` | `apps.yml` | `apps-acceptance.yml` |
+|---|---|---|---|
+| `apps/**` | no | yes | yes |
+| `integrations/**`, `docs/integrations/**` | no | no | yes |
+| `crates/node`, `crates/cluster`, `crates/storage` | yes | no | yes |
+| `crates/wire`, `clients/rust`, `clients/codec`, `crates/table` | yes | yes | yes |
+| `clients/python`, `clients/typescript`, `crates/acceptance` | yes | no | yes |
+| the toolchain, shared scripts | yes | yes | yes |
 
+- **A change of the node runs the apps' scenarios.** The apps meet the node only as a running binary, so
+  that is where such a change shows: in its routes, its answers, or its config file, whose code is in
+  those crates. The apps' unit and formal jobs do not run for it. That pull request builds the gateway
+  once, for the scenarios.
 - An apps pull request runs none of Core's tests, but it builds the node binary for the testkit,
   `dev` and the scenarios. The binary is cached by the hash of Core's sources.
 - **`release.yml` has no path filter** and tests and builds Core on each pull request. Its `check`
   job skips the rest for a diff that is all in `apps/`, as it does for documents alone.
-- **The config suite** runs the gateway, so its job goes to `apps.yml`. `clients/**` starts
-  `apps.yml` because the scenarios run the Python and TypeScript SDKs from source.
-- **A change of the node can break an adapter with no red check on its pull request.** That is the
-  price of the third column's "no". Both workflows run on every push to `main`, so it shows there
-  within one run, and the author of the change fixes or reverts it. `crates/node-agents`, while it
-  exists, starts both, because its scenarios are in `apps/acceptance`. Nothing else merges between
+- **The config suite** runs the gateway, so its job goes to `apps-acceptance.yml`. The Python and
+  TypeScript SDKs start that workflow because the scenarios run them from source.
+- **`crates/node-agents`**, while it exists, counts as a crate of the node. Nothing else merges between
   PRs 12 and 13.
 
 ### Where the shared types go
@@ -544,7 +549,7 @@ snapshot that holds an extents class, and stops its plane at one a leader sends 
 | `leader0-client` | adds modules. `Producer<T>` and `Consumer<R>` keep their hooks `Transform` and `Rebuild`, because the agent features plug into them; whether they stay public is for a later change. `publish = false` crates disappear with no user. |
 | npm, PyPI, Go | no change of name or API: each has its forks and extents already, or does not offer them. Their docs drop "a node of the agents' build". |
 | `StreamConfig::extents`, `Fork`, `ReadEvent` | the same spelling, now served by the released binary |
-| Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/cluster/tests/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps.yml` runs the rest. |
+| Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/cluster/tests/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps-acceptance.yml` runs the rest. |
 | `no-agents.feature` | "the build without agents" becomes the previous release (`scripts/previous-node.sh`): it refuses the class by name, and a cluster stopped whole goes to it and back. `upgrade.feature` runs nodes of two releases side by side; the cleanup turns it into stops of the whole cluster. |
 | Coverage gates | the moved files keep their 98%, by path, where the crates around them have 83%. `scripts/coverage-gate.sh` fails on a path with no lines, so each of PRs 11 to 18 edits it as it empties a crate. `crates/table` starts at the node's gate, `apps/traces` at 98%. |
 | Formal gate | it passes a line moved unchanged to a new file, not one that lost its `<A>` or changed a `use`; those need a property or model test that runs them, which the moved tests mostly are |
@@ -607,7 +612,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |
 | 7 | `test(acceptance): take the Kafka steps out of Core's World` | S | 800 | 3-5 | |
 | 8 | `ci: teach the gates a second workspace` | M | | 6-10 | |
-| 9 | `build: give the adapters a workspace of their own`, with its check and `apps.yml` | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |
+| 9 | `build: give the adapters a workspace of their own`, with its check and its two workflows | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |
 | | **Move 1** | | | | |
 | 10 | `build(release): publish the trace codec's crate` | S | | 3-5 | the cleanup |
 | 11 | `refactor(wire,client): move extents, forks and the agent features into the published crates` | M | 1,900 | 6-10 | 9, 10 |
@@ -624,8 +629,8 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 wait for a person or a runner.
 
 - **Move 1 comes after the split**, so a pull request that touches only the node, as 14 does, runs
-  only Core's jobs. PRs 11, 12, 13, 16, 17 and 18 run both, since each changes `dev`, a test's node
-  or a crate the adapters use. The other way round, PR 9 would move files that move 1 had just
+  Core's jobs and the apps' scenarios. PRs 11, 12, 13, 16, 17 and 18 run everything, since each
+  changes `dev`, a test's node or a crate the adapters use. The other way round, PR 9 would move files that move 1 had just
   changed.
 - **PR 9 is one commit of renames** and the lines that have to change with them, merged while no
   other pull request on the adapters is open. Git follows a rename, but an open branch that adds a
@@ -690,8 +695,6 @@ here first, and then its pin moves.
 
 ## Risks
 
-- **A change of the node breaks an adapter and is seen only on `main`.** The two workflows' paths
-  make it so. If it happens often, `apps.yml`'s acceptance job can run for `crates/node` as well.
 - **Two of everything drifts**: lockfiles, lints, profiles, workflows. `scripts/workspaces.py` holds
   the first three together; the workflows are held only by review.
 
@@ -727,6 +730,14 @@ The owner's, 2026-12-23:
 4. **No rolling upgrades and no backward compatibility before v1.0.** The whole cluster is stopped,
    upgraded and started. Formats stay versioned, and what cannot be served is refused by name.
 
+Settled since, in review:
+
+5. **The apps' scenarios run for a change of the node too** (`crates/{node,cluster,storage}`); their
+   unit and formal jobs do not.
+6. **`apps/traces`, and no other crate there, may depend on `leader0-table`.** The table's writer links
+   neither the node nor its storage, and the node's own export needs it, so the other way would be a
+   second copy.
+
 ## Questions for the owner
 
 The plan assumes the answer given.
@@ -746,6 +757,3 @@ The plan assumes the answer given.
 7. **Should nodes refuse each other when their configs have different extents classes?** Assumed:
    no, the runbook says that they must agree. A field in the hello could carry a digest of them, and
    a node could refuse, or only log, a peer whose digest differs.
-8. **May `apps/traces` depend on `leader0-table`, a third crate of Core?** Assumed: yes, it alone.
-   The table's writer links neither the node nor its storage, and the node's own export needs it
-   too, so the other way is a second copy.
