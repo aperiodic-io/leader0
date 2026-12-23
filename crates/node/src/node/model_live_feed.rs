@@ -460,6 +460,8 @@ async fn an_idle_feed_of_several_streams_ends_once_its_key_is_refused() {
     let feed = tokio::spawn(node.clone().many_feed(first, key, tx.into(), changes));
     let opened = rx.recv().await.unwrap();
     assert_eq!(opened.kind, Kind::ControlResp, "{opened:?}");
+    // (it waits: a feed with something to push asks as it pushes)
+    parked(&node, 0).await;
     ext.allowed.store(false, Ordering::Release);
     let end = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
     assert_eq!(end.expect("it ends").unwrap().kind, Kind::Error);

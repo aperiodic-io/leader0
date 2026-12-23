@@ -4361,6 +4361,9 @@ mod model_suspend {
         let c = node.consensus.get().unwrap();
         assert_eq!(c.suspended_unconfirmed("a/s"), Some(Level::Reads));
         assert_eq!(c.suspended_unconfirmed("b/s"), None);
+        // (as it is before the control plane has answered it once)
+        node.plane.forget();
+        assert_eq!(ext::Ext::suspended(&*node, "a/s"), Some(Level::Reads));
         // (and once it is confirmed, what the copy says)
         assert_eq!(suspend(&node, None, 2).await, None);
         c.confirm().await.unwrap();
