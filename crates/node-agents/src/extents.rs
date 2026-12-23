@@ -60,10 +60,11 @@ pub fn trim_arenas(store: &Store, stream: &str, age: u64, now: u64) -> usize {
     };
     // the stream's logs: all of one with nothing to keep goes; one that appears meanwhile
     // (not in this list) is not touched
-    let mut below: BTreeMap<LogId, u64> = (logs.into_iter()).map(|f| (f.log, u64::MAX)).collect();
+    let high: BTreeMap<LogId, u64> = logs.into_iter().map(|f| (f.log, f.high)).collect();
+    let mut below: BTreeMap<LogId, u64> = high.keys().map(|l| (l.clone(), u64::MAX)).collect();
     for (log, first) in kept {
         // (a log with nothing at or after that time stands at its end)
-        if first >= store.frontier(&log).high {
+        if high.get(&log).is_none_or(|&h| first >= h) {
             continue;
         }
         let id = BatchId {

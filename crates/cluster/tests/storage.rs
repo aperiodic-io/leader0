@@ -246,7 +246,7 @@ async fn status_reports_recovery_and_segments() {
         append_n(&node, "w", 120, 1500).await;
     }
     let node = Node::open(config(d.path())).await.unwrap();
-    let s = node.local.status().unwrap();
+    let s = node.local.status();
     assert_eq!(s.batches, 120);
     assert!(s.segments >= 3, "{s:?}");
     assert!(
@@ -333,12 +333,12 @@ async fn write_caching_acks_before_the_fsync_and_flushes_an_idle_node_within_the
     let t = std::time::Instant::now();
     append_n(&node, "w", 50, 100).await;
     assert_eq!(
-        node.local.status().unwrap().fsyncs,
+        node.local.status().fsyncs,
         0,
         "50 batches acknowledged without an fsync"
     );
     let deadline = t + std::time::Duration::from_secs(15);
-    while node.local.status().unwrap().fsyncs == 0 {
+    while node.local.status().fsyncs == 0 {
         assert!(
             std::time::Instant::now() < deadline,
             "an idle node never flushed"
@@ -383,7 +383,7 @@ async fn under_write_caching_past_flush_bytes_the_fsync_runs_without_waiting_out
     let node = Node::open(c).await.unwrap();
     append_n(&node, "w", 1, 5000).await; // the first and only append crosses it
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while node.local.status().unwrap().fsyncs == 0 {
+    while node.local.status().fsyncs == 0 {
         assert!(
             std::time::Instant::now() < deadline,
             "no fsync past flush_bytes"
@@ -727,7 +727,7 @@ async fn a_crash_anywhere_between_copy_and_delete_keeps_every_retained_batch_onc
                     "{when} {pass}: {seq}"
                 );
             }
-            let s = node.local.status().unwrap();
+            let s = node.local.status();
             let f = s.logs.iter().find(|f| f.log.stream == "low").unwrap();
             assert_eq!((f.contiguous, f.high), (40, 40), "{when} {pass}");
         }

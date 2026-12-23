@@ -5,20 +5,22 @@ use crate::addon::Addon;
 
 impl<A: Addon> LocalNode<A> {
     /// The node's status, with the first `STATUS_LOGS` logs' frontiers (a read of every
-    /// dormant stream's summary) and how many logs there are.
-    pub fn status(&self) -> Result<Status> {
+    /// dormant stream's summary) and how many logs there are. With a summary that does not
+    /// read, the rest and why (`unread`): the node to be looked into is the one that is asked.
+    pub fn status(&self) -> Status {
         self.status_capped(STATUS_LOGS)
     }
 
-    fn status_capped(&self, cap: usize) -> Result<Status> {
-        let mut logs = self.store.frontiers(None)?;
+    fn status_capped(&self, cap: usize) -> Status {
+        let (mut logs, unread) = self.store.frontiers_read(None);
         let logs_total = logs.len() as u64;
         logs.truncate(cap);
-        Ok(Status {
+        Status {
             logs,
             logs_total,
+            unread: unread.map(|e| e.to_string()),
             ..self.counters()
-        })
+        }
     }
 
     /// `status` without the frontiers.
@@ -48,6 +50,7 @@ impl<A: Addon> LocalNode<A> {
             dedup_window_s,
             logs: vec![],
             logs_total: 0,
+            unread: None,
             streams_hot: h.hot,
             streams_dormant: h.dormant,
         }
@@ -180,9 +183,9 @@ mod props {
             assert!(node.append(1, b).await.is_success());
         }
         let all = node.store.frontiers(None).unwrap();
-        let cut = node.status_capped(2).unwrap();
+        let cut = node.status_capped(2);
         assert_eq!((cut.logs.as_slice(), cut.logs_total), (&all[..2], 3));
-        let whole = node.status().unwrap();
+        let whole = node.status();
         assert_eq!((whole.logs, whole.logs_total), (all, 3));
     }
 }

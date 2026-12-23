@@ -720,6 +720,8 @@ pub struct NodeOf<T: Tenancy> {
     /// them off, and its streams are looked through for them.
     leaving: parking_lot::Mutex<BTreeSet<String>>,
     look: std::sync::atomic::AtomicBool,
+    /// The last such look, if it did not read every stream.
+    unread: parking_lot::Mutex<crate::store::Unread>,
     /// The placement says every stream the list took from the node is handed off.
     handed_off: std::sync::atomic::AtomicBool,
     /// A repair pass has followed every peer's log under this list with no error: what the
@@ -989,6 +991,7 @@ impl<T: Tenancy> NodeOf<T> {
             adopting: Default::default(),
             leaving: Default::default(),
             look: std::sync::atomic::AtomicBool::new(!handed_off),
+            unread: Default::default(),
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             filled: Default::default(),
@@ -2942,24 +2945,24 @@ impl<T: Tenancy> NodeOf<T> {
         // which they are: every stream is looked at once after the list changed (a read of
         // every dormant stream's summary), not by every pass
         let version = self.members().version;
-        if self.look.swap(false, Ordering::AcqRel) {
-            // (one that does not read says nothing of what is leaving: the next pass looks
-            // again, and nothing is settled till one did: the Placement model, `whole_look`)
-            let held = match self.local.store.frontiers(None) {
-                Ok(held) => held.into_iter().map(|f| f.log.stream),
-                Err(e) => {
-                    self.look.store(true, Ordering::Release);
-                    *self.hand_off_waits.lock() = Ids::from([self.local.cfg.id]);
-                    let e = format!("looking for the streams to hand off: {e}");
-                    tracing::warn!("{e}");
-                    return (0, vec![e]);
-                }
-            };
+        let mut errors = vec![];
+        if !self.unread.lock().waits() && self.look.swap(false, Ordering::AcqRel) {
+            // (a stream that does not read says nothing of whether it is leaving: those that do
+            // go, a later pass looks again, and nothing is settled till a look read them all:
+            // the Placement model, `whole_look`)
+            let (held, unread) = self.unread.lock().look(&self.local.store);
+            let held = held.into_iter().map(|f| f.log.stream);
             let held: BTreeSet<String> = held.filter(|s| !self.holds(s)).collect();
             self.leaving.lock().extend(held);
+            if let Some(e) = unread {
+                self.look.store(true, Ordering::Release);
+                let e = format!("looking for the streams to hand off: {e}");
+                tracing::warn!("{e}");
+                errors.push(e);
+            }
         }
         let leaving: Vec<String> = self.leaving.lock().iter().cloned().collect();
-        let (mut gave, mut errors, mut waits) = (0, vec![], Ids::new());
+        let (mut gave, mut waits) = (0, Ids::new());
         for stream in leaving {
             // (a newer list may have made the stream this node's again)
             let done = match self.holds(&stream) {
@@ -2977,6 +2980,9 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 Err(e) => errors.push(format!("handing off stream {stream:?}: {e:#}")),
             }
+        }
+        if self.look.load(Ordering::Acquire) {
+            waits.insert(self.local.cfg.id);
         }
         *self.hand_off_waits.lock() = waits;
         self.released.fetch_add(gave, Ordering::Relaxed);

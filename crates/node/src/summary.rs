@@ -1296,6 +1296,14 @@ impl Db {
         tx.commit().unwrap();
     }
 
+    /// A stream's summary as `b`, whatever it is: a row that never reads again.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn put_raw(&self, stream: &str, b: &[u8]) {
+        let tx = write(&self.s().db).unwrap();
+        tx.open_table(STREAMS).unwrap().insert(stream, b).unwrap();
+        tx.commit().unwrap();
+    }
+
     /// Writes the summaries (encoded), the retired writer logs (key, encoded) and the
     /// checkpoint in one durable transaction.
     pub fn commit(

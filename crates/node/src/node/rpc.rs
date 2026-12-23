@@ -783,7 +783,7 @@ impl<A: Addon> LocalNode<A> {
                     crate::panics::fault("status");
                     node.status()
                 };
-                ControlResp::Status(blocking(status).await??)
+                ControlResp::Status(blocking(status).await?)
             }
             Control::Read {
                 stream,

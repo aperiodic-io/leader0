@@ -127,7 +127,7 @@ async fn write<A: Addon>(
     };
     for f in node.store.frontiers(None)? {
         let log = f.log;
-        let (floor, deleted_below) = node.store.begins(&log);
+        let (floor, deleted_below) = node.store.begins(&log)?;
         if log.epoch < deleted_below {
             continue;
         }

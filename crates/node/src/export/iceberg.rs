@@ -1736,6 +1736,7 @@ impl<X: Ext> Exporter<X> {
             st.loaded = true;
         }
         logs.extend(st.read.keys().cloned());
+        self.readable(node, logs, st);
         st.waits.clear();
         self.fill(node, now, logs, st).await?;
         for log in logs.clone() {

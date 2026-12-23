@@ -635,7 +635,10 @@ release kept since writes, is refused naming its format (`summary::OLDEST`). A n
 summary only when its stream changes, so a data directory from before an earlier change can still hold
 dormant streams' summaries of 2 or 3: each is refused when its stream is read, and a walk of
 every summary (repair's inventory, retention's cut) visits the rest and logs each it passed
-over (`Db::each`). Remove `streams.redb` before upgrading such a node: the start rebuilds
+over (`Db::each`). What each stream gets on its own (its upload, archive, export and hand-off)
+goes on for the streams that read; the pass's error names those that do not, and the node looks
+again (`store::Unread`), never settling under a list till it has read them all. What needs every
+stream at once (a backup, the owned copies a settle pulls) is refused. Remove `streams.redb` before upgrading such a node: the start rebuilds
 every summary from the log in the current format. (From format 11 on, `streams.redb` also holds
 the owned streams' fences and a cluster's adopted list, which no log rebuilds: a node with
 either is replaced empty instead, and a rebuild that finds owner logs is refused.)
