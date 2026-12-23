@@ -1098,7 +1098,8 @@ impl<T: Transform> Producer<T> {
 
 /// A producer's epoch after a refusal: above its own (`old`), and above `newest`, the newest
 /// epoch of its writer a node fences below (0: none known), whatever the clock (`now`) reads
-/// (the CursorBound model, NewestPlusOne).
+/// (the CursorBound model, NewestPlusOne). An owner's claim after a refusal is one of no `old`,
+/// past the fence named (`Client::own`; the OwnedClockAhead model, past_fence).
 fn next_epoch(now: u64, old: u64, newest: u64) -> u64 {
     now.max(old.saturating_add(1)).max(newest.saturating_add(1))
 }
@@ -3219,7 +3220,8 @@ mod props {
     proptest! {
         /// Why: a producer's epoch after a refusal is above its own and above the newest a node
         /// named, or the node refuses it again; and at least the clock, so a later producer of
-        /// the writer still fences it (CursorBound, NewestPlusOne, Fence).
+        /// the writer still fences it (CursorBound, NewestPlusOne, Fence). An owner's claim past
+        /// a fence is held to the same (OwnedClockAhead, past_fence).
         #[test]
         fn an_epoch_after_a_refusal_is_past_its_own_and_the_newest(
             now in any::<u64>(), old in any::<u64>(), newest in any::<u64>(),

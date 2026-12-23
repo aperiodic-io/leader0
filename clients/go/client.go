@@ -1375,7 +1375,8 @@ func (cl *Client) newest(ctx context.Context, stream, writer string) uint64 {
 // nextEpoch is a producer's epoch after a refusal: above its own (`old`), and above `newest`,
 // the newest epoch of its writer a node fences below (0: none known), whatever the clock (`now`)
 // reads, saturating at MaxUint64 (the CursorBound model in crates/models/src/cursor.rs,
-// NewestPlusOne; Rust's next_epoch).
+// NewestPlusOne; Rust's next_epoch). An owner's claim after a refusal is one of no `old`, past the
+// fence named (Own; the OwnedClockAhead model, past_fence).
 func nextEpoch(now, old, newest uint64) uint64 {
 	up := func(e uint64) uint64 { return e + min(1, ^uint64(0)-e) }
 	return max(now, up(old), up(newest))
