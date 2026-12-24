@@ -7438,8 +7438,10 @@ mod props_move {
                         (version, newest) = (version + 1, LISTS[l]);
                         for (i, n) in nodes.iter().enumerate() {
                             if to & (1 << i) != 0 {
-                                let took = n.adopt(version, list(&c, newest));
-                                prop_assert!(took.await.unwrap(), "node {} at {}", i, version);
+                                // (or it has heard the list from a node given it before)
+                                let took = n.adopt(version, list(&c, newest)).await.unwrap();
+                                let goes_by = n.placement() == (version, list(&c, newest));
+                                prop_assert!(took || goes_by, "node {} at {}", i, version);
                             }
                         }
                     }
@@ -7466,7 +7468,20 @@ mod props_move {
             for n in &nodes {
                 let _ = n.adopt(version, list(&c, newest)).await.unwrap();
             }
-            settle(&nodes).await;
+            // (a batch whose append gave up may be stored after a round that moved nothing: the
+            // next rounds hand it off, or bring it to the stream's other nodes)
+            let settled = |stream: &&str| {
+                let its = placed(stream, newest);
+                let held: Vec<usize> = nodes.iter().map(|n| held(n, stream)).collect();
+                (0..5).all(|i| held[i] == if its.contains(&i) { held[its[0]] } else { 0 })
+            };
+            for _ in 0..40 {
+                settle(&nodes).await;
+                if streams.iter().all(settled) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             for (s, stream) in streams.iter().enumerate() {
                 let its = placed(stream, newest);
                 for (i, n) in nodes.iter().enumerate() {
