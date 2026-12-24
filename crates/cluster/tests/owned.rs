@@ -2418,6 +2418,101 @@ mod model_owner_dropped {
         assert_eq!(claim(&c, 0, "o/new", 3).await, Ok(()));
     }
 
+    /// Why (OwnedSettle rule `asks_owned`): one of a stream's three nodes is replaced, and of
+    /// those that stay one was down for the stream's owner and the other holds its log, but no
+    /// event: retention took them. The first, and the new node, follow no event of the stream. They
+    /// hear of it as they settle, so a claim they alone promise goes on past the events, and is
+    /// handed the checkpoint, which retention keeps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_settles_hears_of_a_stream_whose_events_retention_took() {
+        for ckpt in [false, true] {
+            let mut c = cluster_of(4, 3).await;
+            let stream = "o/trimmed";
+            for i in 0..4 {
+                adopt_owning(&c, i, 1, &[0, 1, 2]).await;
+            }
+            settle(&c, &[0, 1, 2, 3]).await;
+            c.nodes[0].shutdown().await;
+            let o = Owner::takeover_on(c.mc.clone(), 1, stream, 1).await;
+            let mut o = o.unwrap();
+            for _ in 0..3 {
+                o.append(&[(0, b"x")]).await.unwrap();
+            }
+            let state = serde_json::json!({ "step": 3 });
+            if ckpt {
+                assert_eq!(o.checkpoint(3, state.clone()).await.unwrap(), 3);
+            }
+            o.told().await;
+            drop(o);
+            // (the owner's node starts again: it brings no node up to date any more)
+            for i in [1, 2] {
+                c.nodes[i].shutdown().await;
+            }
+            reopen(&mut c, 1).await;
+            let store = &c.nodes[1].local.store;
+            assert!(store.trim_stream(stream, Some(0), None, 0) > 0);
+            reopen(&mut c, 0).await;
+            for i in [0, 1, 3] {
+                adopt_owning(&c, i, 2, &[0, 1, 3]).await;
+            }
+            settle(&c, &[0, 1, 3]).await;
+            c.nodes[1].shutdown().await;
+            let o = Owner::takeover_on(c.mc.clone(), 0, stream, 2).await;
+            let o = o.unwrap();
+            assert_eq!(
+                o.len(),
+                3 + ckpt as u64,
+                "numbered over events, ckpt {ckpt}"
+            );
+            let kept = o.read_checkpoint().await.unwrap();
+            assert_eq!(kept, ckpt.then_some((3, state)));
+        }
+    }
+
+    /// Why (OwnedSettle rule `asks_owned`): a claim that failed leaves its promise on a node, and
+    /// no owner's log. A node that joins and took that for an owned stream would wait for half of
+    /// the nodes its config places it on, lost ones among them, and never settle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_promise_no_owner_followed_up_keeps_no_joining_node_from_settling() {
+        let mut c = cluster_of(5, 3).await;
+        // (its nodes by node 4's config, a list of all five, are the three gone or new to it)
+        let all: Vec<(u32, &str)> = (c.cfgs.iter()).map(|c| (c.id, c.domain.as_str())).collect();
+        let lost = |s: &String| {
+            let on = leader0_cluster::placement::nodes_of(s, &all, 3);
+            on.contains(&1) && on.contains(&2)
+        };
+        let stray = (0..).map(|i| format!("o/stray{i}")).find(lost).unwrap();
+        // (it hears its peers have no fence for it to take, before there is one)
+        c.nodes[4].repair_pass().await;
+        c.nodes[4].shutdown().await;
+        for i in 0..4 {
+            adopt_owning(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &[0, 1, 2, 3]).await;
+        let promise = Control::Promise {
+            stream: stray,
+            epoch: 1,
+        };
+        let f = Frame::new(
+            Kind::Control,
+            1,
+            serde_json::to_vec(&promise).unwrap().into(),
+        );
+        let peer = leader0_cluster::node::Ident::Peer(1, 0);
+        c.nodes[0].local.handle(f, peer).await.unwrap();
+        for i in 0..4 {
+            adopt_owning(&c, i, 2, &[0, 1, 3]).await;
+        }
+        settle(&c, &[0, 1, 2, 3]).await;
+        c.nodes[1].shutdown().await;
+        c.nodes[2].shutdown().await;
+        reopen(&mut c, 4).await;
+        for i in [0, 3, 4] {
+            adopt_owning(&c, i, 3, &[0, 3, 4]).await;
+        }
+        settle(&c, &[0, 3, 4]).await;
+    }
+
     /// Why (OwnedConfig rule `forget_refuses`): a node struck off in memory alone would be
     /// forgotten again by a restart. One whose placement does not write strikes none: it says
     /// so, still names it, and after its restart meets the node that is back and writes it.
@@ -3313,11 +3408,12 @@ mod model_owner_shrunk {
         ids.iter().map(|b| b.0).collect()
     }
 
-    /// Why (no acknowledged event's number is used again): two nodes new to a stream settled with
-    /// nothing of it, and the one that has its event is down. They are no word for how far the
-    /// log goes: a claim of theirs is refused till that node is back, and then numbers on.
+    /// Why (no acknowledged event's number is used again): two nodes new to a stream settle while the
+    /// one that has its event is down, and the node they hear has the owner's log alone, as
+    /// retention took the event there. They know from it how far the log goes (OwnedSettle rule
+    /// `asks_owned`): a claim of theirs numbers on, with the node that has the event down too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn nodes_with_nothing_of_a_stream_claim_it_only_with_the_node_that_has_it() {
+    async fn nodes_new_to_a_stream_number_on_without_the_node_that_has_its_event() {
         let stream = "moved/down";
         let (mut c, on) = three_of_five(stream).await;
         let (a, b, x, d, e) = (on[0], on[1], on[2], on[3], on[4]);
@@ -3331,24 +3427,11 @@ mod model_owner_shrunk {
         c.nodes[b].spawn_listeners().await.unwrap();
         settle(&c, &[a]).await;
         assert_eq!(held(&c, a, stream), [0]);
+        assert!(held(&c, d, stream).is_empty() && held(&c, e, stream).is_empty());
         c.nodes[a].shutdown().await;
-        let o = Owner::takeover_on(c.mc.clone(), d, stream, 9).await;
-        let said = format!("{:#}", o.map(|o| o.len()).unwrap_err());
-        assert!(said.contains("a claim needs all 3"), "{said}");
-        c.nodes[a] = Node::open(c.cfgs[a].clone()).await.unwrap();
-        c.nodes[a].spawn_listeners().await.unwrap();
-        // (the peers' links to a node that is back are made again: a claim may end unknown)
-        let end = std::time::Instant::now() + PATIENCE;
-        let mut epoch = 10;
-        let o = loop {
-            match Owner::takeover_on(c.mc.clone(), d, stream, epoch).await {
-                Ok(o) => break o,
-                Err(e) => assert!(std::time::Instant::now() < end, "{e:#}"),
-            }
-            epoch += 1;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let mut o = (Owner::takeover_on(c.mc.clone(), d, stream, 9).await).unwrap();
         assert_eq!(o.len(), 1, "the new owner numbers over an event");
+        assert_eq!(o.append(&[(0, b"next")]).await.unwrap(), 1);
     }
 
     /// Why (a checkpoint's events are kept): the node that stays was not told of the checkpoint, and

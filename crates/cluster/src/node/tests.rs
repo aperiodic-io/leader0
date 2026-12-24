@@ -2628,6 +2628,8 @@ mod model_settle_order {
     struct Peer1 {
         node: Arc<Node>,
         gone: Arc<AtomicBool>,
+        /// Node 1 drops the connection it is asked for its copy on, and answers all else.
+        mute: Arc<AtomicBool>,
         /// Node 1 is gone once it answered what it is next asked for its copy.
         last: Arc<AtomicBool>,
         /// What node 0 adopts as node 1 is next asked for its copy: a list, and its copies.
@@ -2671,6 +2673,8 @@ mod model_settle_order {
         let serves = front.clone();
         let gone = Arc::new(AtomicBool::new(false));
         let down = gone.clone();
+        let mute = Arc::new(AtomicBool::new(false));
+        let silent = mute.clone();
         let newer = Arc::new(parking_lot::Mutex::new(None));
         let (asker, adopts) = (n.clone(), newer.clone());
         let last = Arc::new(AtomicBool::new(false));
@@ -2680,6 +2684,7 @@ mod model_settle_order {
                 let (mut s, _) = l.accept().await.unwrap();
                 let (node, down) = (serves.clone(), down.clone());
                 let (asker, adopts) = (asker.clone(), adopts.clone());
+                let silent = silent.clone();
                 let goes = goes.clone();
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
@@ -2689,6 +2694,9 @@ mod model_settle_order {
                         }
                         let asks = serde_json::from_slice::<Control>(&f.body);
                         if f.kind == Kind::Control && matches!(asks, Ok(Control::Owned { .. })) {
+                            if silent.load(Ordering::Acquire) {
+                                return;
+                            }
                             node.local.owned_control(own(Some(1), 0)).await.unwrap();
                             node.local.owned_control(own(None, 2)).await.unwrap();
                             // (this answer is sent, and none after)
@@ -2723,6 +2731,7 @@ mod model_settle_order {
         let peer = Peer1 {
             node,
             gone,
+            mute,
             last,
             newer,
         };
@@ -2767,9 +2776,13 @@ mod model_settle_order {
         let d = tempfile::tempdir().unwrap();
         let (n, peer) = two(d.path()).await;
         let sources = n.members().peers.clone();
-        peer.gone.store(true, Ordering::Release);
+        peer.mute.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (nor as it is asked which streams it knows: OwnedSettle rule `asks_owned`)
+        peer.gone.store(true, Ordering::Release);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(e.contains("peer 1's owned streams"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
@@ -2816,15 +2829,15 @@ mod model_settle_order {
         assert!(!n.handed_off.load(Ordering::Acquire));
     }
 
-    /// Why: a node that settles asks only of a stream whose nodes changed, and only those a list
-    /// names for it: any other, slow or down, would hold up its settle for nothing. Its config's
+    /// Why: a node that settles asks for copies only of a stream whose nodes changed, and only
+    /// those a list names for it: any other, slow or down, would hold up its settle for nothing. Its config's
     /// list may place a stream where it never was: by it, every node is asked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settle_asks_only_the_nodes_the_lists_name_of_a_stream_that_moved() {
         let d = tempfile::tempdir().unwrap();
         let (n, peer) = two(d.path()).await;
         let sources = n.members().peers.clone();
-        peer.gone.store(true, Ordering::Release);
+        peer.mute.store(true, Ordering::Release);
         let (nodes, rules) = (n.members().nodes.clone(), n.members().rules.clone());
         let listed = |version, nodes: Vec<Member>| {
             let rules = rules.clone();

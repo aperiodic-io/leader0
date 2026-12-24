@@ -445,6 +445,32 @@ Feature: An owned stream has one owner, who numbers its events densely
     When owner "second" takes stream "session/3" over through node 0
     Then owner "second" reads every acknowledged event of stream "session/3" at its number, 2 of them
 
+  # (crates/models/src/owned_settle.rs, MC_owned_settle_away_trimmed_unasked)
+  @cluster
+  Scenario: A node that settles knows of a stream whose every event retention took, and the next owner numbers on
+    A node was down while a stream had its owner, and retention has taken every event since. The
+    operator replaces another of its nodes. The first node and the new one read no event of the
+    stream from the node that is left. It tells them of it, so with that node down too the next
+    owner numbers on from the events acknowledged, and gives no number twice.
+    Given a 4-node cluster with 1 MiB segments, where stream "session/9" keeps 2 seconds
+    When the operator gives the list of nodes 0, 1 and 2, where the streams "session/*" are owned
+    And the cluster has settled
+    And node 0 is stopped
+    And node 3 is stopped
+    And owner "first" takes stream "session/9" over
+    And owner "first" appends 10 events to stream "session/9"
+    Then within 30 seconds retention has taken the first 10 events of stream "session/9" from every node up
+    When node 2 is stopped
+    And node 1 is killed and restarted
+    And node 0 is started
+    And node 3 is started
+    And the operator forces the list of nodes 0, 1 and 3, where the streams "session/*" are owned
+    And the cluster has settled
+    And node 1 is stopped
+    And owner "second" takes stream "session/9" over through node 0
+    And owner "second" appends 3 events to stream "session/9"
+    Then owner "first"'s next append to stream "session/9" is refused, as another owner took over
+
   @cluster
   Scenario: A node wiped and started on a config that lacks an owned class refuses a plain writer of it, once it has heard a peer
     A node whose config names peers asks them for their list before it acknowledges anything,

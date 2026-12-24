@@ -2548,7 +2548,7 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// As the node settles under its list (`hand_off`: every peer goes by it and was followed):
-    /// of each owned stream it promised or holds some of and whose nodes changed (`moved`), the best
+    /// of each owned stream it promised, holds some of or hears of and whose nodes changed (`moved`), the best
     /// copy of enough of the stream's nodes by each list it went by since it last settled to meet every
     /// majority of them, to be taken (`take_copies`) as a hand-off's (`LocalNode::handed_copy`'s
     /// word: the log, how far it is held as gone, the mark, the checkpoint). Else it says 0 of the
@@ -2578,10 +2578,20 @@ impl<T: Tenancy> NodeOf<T> {
         let fences = self.local.owned.fences()?.into_iter();
         let promised: HashSet<String> = fences.map(|f| f.0).collect();
         streams.extend(promised.iter().cloned());
+        // (and those whose owner's log a peer has: one retention left no event of is followed
+        // from none, and a node that was down for its owner has no word of it; OwnedSettle rule
+        // `asks_owned`. A promise alone brings no copy, and none would answer with one)
+        for p in sources {
+            let known = self.peer_fences(p, self.members().key).await;
+            let known = known.with_context(|| format!("peer {}'s owned streams", p.cfg.id))?;
+            let logged = known.0.into_iter().filter(|(_, f)| f.owner > 0);
+            streams.extend(logged.map(|(s, _)| s));
+        }
         streams.sort();
         streams.dedup();
-        // Limitation: one stream at a time; several at once if a list that moves many owned
-        // streams is slow to settle
+        // Limitation: one stream at a time, of every one a node ever owned that the list moved
+        // (~7 ms each, looked at and taken, in a build without optimisation): several at once if
+        // a list that moves many owned streams is slow to settle
         // (one of a class no owner may write is claimed by none, and takes no copy)
         let moved = |s: &&String| self.moved(s) && !self.local.no_owner(s);
         // (its config's list may place a stream where it never was: then every source is asked)

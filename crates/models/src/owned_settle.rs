@@ -29,7 +29,7 @@
 //!   stays, and no log comes with it.
 //! - `Dead(n)` (only with `dies`): that claim won first, and its log reached node `n`; it died
 //!   before it brought `n` any batch or mark. `Trim(n)`: retention takes X at `n`, once
-//!   acknowledged (not with `ckpts`: retention keeps a checkpoint).
+//!   acknowledged (with `dies` or `trims`, not with `ckpts`: retention keeps a checkpoint).
 //! - `Promise(n)`, `Own`: the next claim, by `decide::claimed`: a majority of the new list and
 //!   of each list named. A node new to the stream promises only once settled (`gained_refuses`).
 //! - `GiveUp(n)` (`Node::hand_off_stream`): a node the list leaves out hands X's batch, then its
@@ -74,6 +74,10 @@
 //!   its list leaves out that do not answer, and promises no claim while they are more than half
 //!   of the stream's earlier ones (`Node::forgot_none_of`), till enough of them are back and
 //!   handed off what they held. Off, it promises, and the claim misses what they acknowledged.
+//! - `asks_owned` (only with `away`): a node that settles asks each node it hears which owned
+//!   streams it has an owner's log of, and takes copies of those as of the ones it knows itself. Off, as the code
+//!   was, it learns of a stream by following its batches alone: of one whose every batch retention
+//!   took it takes no copy, and promises a claim that numbers over them (with `trims`).
 //! - `older_marks` (only with `dies`): a node whose copy names a newer log, one that goes on from
 //!   the log it is handed or pulls, keeps its own and takes the other's marks: how far it is held,
 //!   and its checkpoint. Off, as the code was, it refuses the older log and its marks with it: one
@@ -119,6 +123,7 @@ struct Rules {
     asks_unheld: bool,
     older_marks: bool,
     forgot_most: bool,
+    asks_owned: bool,
 }
 
 const ALL: Rules = Rules {
@@ -135,6 +140,7 @@ const ALL: Rules = Rules {
     asks_unheld: true,
     older_marks: true,
     forgot_most: true,
+    asks_owned: true,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -215,6 +221,8 @@ struct OwnedSettle {
     new: u8,
     /// The nodes of `old` that hold no older owner's log and promised nothing.
     away: u8,
+    /// Retention may take X, no claim dying in its takeover.
+    trims: bool,
 }
 
 impl OwnedSettle {
@@ -263,7 +271,7 @@ impl OwnedSettle {
     /// (`dead`), and that X is held where it is from (`held`), so gone if `to` lacks it. One
     /// that names the dead claim's log itself takes that of an older only with `older_marks`.
     fn take_marks(&self, to: &mut Node, was: &Node, newest: bool, dead: bool, held: bool) {
-        if self.dies && newest && (dead || !was.dead || self.r.older_marks) {
+        if (self.dies || self.trims) && newest && (dead || !was.dead || self.r.older_marks) {
             to.dead |= dead;
             to.went |= held && !to.batch;
         }
@@ -281,6 +289,15 @@ impl OwnedSettle {
         let c = &s.nodes[n];
         let older = (self.old & !self.away) & 1 << n != 0 && !c.released;
         older || c.batch || c.log || c.fenced()
+    }
+
+    /// Whether node `n` takes copies of the stream as it settles, having heard `from`: it knows it,
+    /// follows a batch of it, or hears of it (`asks_owned`).
+    fn learns(&self, s: &State, n: usize, from: u8) -> bool {
+        let older = |m: usize| self.old & !self.away & 1 << m != 0 && !s.nodes[m].released;
+        let logged = |m: usize| older(m) || s.nodes[m].log;
+        let hears = |m: usize| s.nodes[m].batch || self.r.asks_owned && logged(m);
+        self.away == 0 || self.knows(s, n) || nodes(from).any(hears)
     }
 
     /// Node `n` settled without more than half of the stream's earlier nodes, and they are not
@@ -306,7 +323,7 @@ impl OwnedSettle {
     fn heard_enough(&self, s: &State, n: usize, from: u8, of: u8) -> bool {
         let bit = 1u8 << n;
         // (it asks no one for a stream it does not know: every node of its list goes by it)
-        if self.away != 0 && !self.knows(s, n) {
+        if !self.learns(s, n, from) {
             return self.new & !bit & !from == 0;
         }
         if !self.r.asks_unheld && !self.gained(n) && !s.nodes[n].batch {
@@ -418,7 +435,13 @@ impl Model for OwnedSettle {
                 out.push(t);
             }
             // Trim(n): retention takes X, acknowledged
-            if self.dies && !self.ckpts && s.acked && c.batch && c.log && !c.released {
+            if (self.dies || self.trims)
+                && !self.ckpts
+                && s.acked
+                && c.batch
+                && c.log
+                && !c.released
+            {
                 let mut t = *s;
                 (t.nodes[n].batch, t.nodes[n].went, t.trimmed) = (false, true, true);
                 out.push(t);
@@ -522,7 +545,8 @@ impl Model for OwnedSettle {
                 {
                     continue;
                 }
-                let has = |f: fn(&Node) -> bool| nodes(from).any(|m| f(&s.nodes[m]));
+                let learns = self.learns(s, n, from);
+                let has = |f: fn(&Node) -> bool| learns && nodes(from).any(|m| f(&s.nodes[m]));
                 let mut t = *s;
                 // (one that joins knows none of the earlier lists)
                 if self.away != 0 && !self.gained(n) {
@@ -538,7 +562,7 @@ impl Model for OwnedSettle {
                     d.saw_dead = has(|m| m.dead && m.holds_x());
                 } else if !c.looked {
                     t.nodes[n].looked = true;
-                    t.nodes[n].batch |= from_new || has(|m| m.batch);
+                    t.nodes[n].batch |= from_new || nodes(from).any(|m| s.nodes[m].batch);
                 } else {
                     self.pull(s, &mut t, n, from);
                     let d = &mut t.nodes[n];
@@ -597,6 +621,7 @@ fn run(r: Rules, old: u8, new: u8) -> CheckResult {
         old,
         new,
         away: 0,
+        trims: false,
     })
 }
 
@@ -610,6 +635,7 @@ fn ckpts(r: Rules, old: u8, new: u8) -> CheckResult {
         old,
         new,
         away: 0,
+        trims: false,
     })
 }
 
@@ -623,6 +649,7 @@ fn dies(r: Rules, ckpts: bool, old: u8, new: u8) -> CheckResult {
         old,
         new,
         away: 0,
+        trims: false,
     })
 }
 
@@ -636,6 +663,21 @@ fn away(r: Rules, old: u8, new: u8, away: u8) -> CheckResult {
         old,
         new,
         away,
+        trims: false,
+    })
+}
+
+/// `away`, where retention may take X.
+fn trims(r: Rules, old: u8, new: u8, away: u8) -> CheckResult {
+    let (ckpts, dies, trims) = (false, false, true);
+    check_safety(&OwnedSettle {
+        r,
+        ckpts,
+        dies,
+        old,
+        new,
+        away,
+        trims,
     })
 }
 
@@ -806,6 +848,17 @@ pub fn cases() -> Vec<Case> {
         lost("owned_settle/MC_owned_settle_away_forgot", || {
             away(off(|r| r.forgot_most = false), ABC, A, A)
         }),
+        // (and retention took every batch of the owner's log on the node that stays: A hears of the
+        // stream from no batch)
+        holds("owned_settle/MC_owned_settle_away_trimmed", || {
+            trims(ALL, ABC, A, A)
+        }),
+        holds("owned_settle/MC_owned_settle_away_trimmed_replace", || {
+            trims(ALL, ABC, 0b01001, A)
+        }),
+        lost("owned_settle/MC_owned_settle_away_trimmed_unasked", || {
+            trims(off(|r| r.asks_owned = false), ABC, A, A)
+        }),
         // (one that joins knows of no node the others settled without, and claims without it: not
         // covered, spec/OWNED-CONFIG.md §4)
         lost("owned_settle/MC_owned_settle_away_joiner", || {
@@ -826,6 +879,7 @@ mod tests {
             old: ABCDE,
             new: ABC,
             away: 0,
+            trims: false,
         }
     }
 
@@ -883,6 +937,7 @@ mod tests {
             old,
             new,
             away: 0,
+            trims: false,
         };
         let m = to(ALL, ABC, 0b11001);
         assert_eq!(
@@ -894,6 +949,35 @@ mod tests {
         let config = to(off(|r| r.old_counts = false), ABC, 0b11001);
         assert_eq!(config.asks(3), (0b01110, 0b01110));
         assert_eq!(config.asks(0), (ABC, 0b11111));
+    }
+
+    /// Why (`asks_owned`): a node that was away hears of the stream from one with an owner's log
+    /// of it, the older or the newest, and from one with its batch; not from one that was away
+    /// too, nor one that gave the stream up. Off, from the batch alone.
+    #[test]
+    fn a_node_that_was_away_hears_of_the_stream_from_one_with_a_log_of_it() {
+        let learns = |r, change: fn(&mut State), from| {
+            let m = OwnedSettle {
+                r,
+                ckpts: false,
+                dies: false,
+                old: ABC,
+                new: 0b11001,
+                away: 0b00011,
+                trims: true,
+            };
+            let mut s = State::default();
+            change(&mut s);
+            m.learns(&s, 0, from)
+        };
+        let off = off(|r| r.asks_owned = false);
+        let log = |s: &mut State| s.nodes[1].log = true;
+        let batch = |s: &mut State| s.nodes[1].batch = true;
+        assert!(learns(ALL, |_| {}, 0b00100) && !learns(off, |_| {}, 0b00100));
+        assert!(!learns(ALL, |_| {}, 0b11010));
+        assert!(!learns(ALL, |s| s.nodes[2].released = true, 0b11110));
+        assert!(learns(ALL, log, 0b00010) && !learns(off, log, 0b00010));
+        assert!(learns(ALL, batch, 0b00010) && learns(off, batch, 0b00010));
     }
 
     /// Why (`keeps_ckpt`): a copy brings its checkpoint, and one without drops none; off, it is
@@ -952,6 +1036,7 @@ mod tests {
             old: ABC,
             new: 0b11100,
             away: 0,
+            trims: false,
         };
         let on = |n: usize| {
             let mut s = State::default();
@@ -964,10 +1049,11 @@ mod tests {
 
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 25] = [
+    const FAST: [(&str, usize); 26] = [
+        ("owned_settle/MC_owned_settle_away_trimmed_unasked", 61806),
         ("owned_settle/MC_owned_settle_away_single", 73106),
         ("owned_settle/MC_owned_settle_away_forgot", 21149),
-        ("owned_settle/MC_owned_settle_away_joiner", 33033),
+        ("owned_settle/MC_owned_settle_away_joiner", 31271),
         ("owned_settle/MC_owned_settle_unheld", 16390),
         ("owned_settle/MC_owned_settle_dies_replace_all", 19934),
         ("owned_settle/MC_owned_settle_dies_replace_all_ckpt", 21802),
@@ -1000,9 +1086,11 @@ mod tests {
 
     /// The others (CI's models job runs them, built with optimisation:
     /// `cargo test --release -p leader0-models -- --include-ignored`).
-    const BIG: [(&str, usize); 18] = [
+    const BIG: [(&str, usize); 20] = [
+        ("owned_settle/MC_owned_settle_away_trimmed", 191098),
+        ("owned_settle/MC_owned_settle_away_trimmed_replace", 2590984),
         ("owned_settle/MC_owned_settle_away_even", 845188),
-        ("owned_settle/MC_owned_settle_away_replace", 785000),
+        ("owned_settle/MC_owned_settle_away_replace", 748602),
         ("owned_settle/MC_owned_settle_dies_trimmed", 373127),
         ("owned_settle/MC_owned_settle_dies_ckpt", 440913),
         ("owned_settle/MC_owned_settle_dies_older_refused", 222492),

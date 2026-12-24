@@ -1815,7 +1815,8 @@ pub enum Control {
     /// The fences this node holds of owned streams, by name past `after`, `max` of them looked at:
     /// `ControlResp::Fences`. A peer's that started with an empty data directory, and takes no
     /// plain write of a stream before it knows whether an owner fenced it (OwnedWriter rule
-    /// `empty_asks`). A node before it answers an error, which tells the asker nothing.
+    /// `empty_asks`); and one's that settles under a list, for the streams whose owner's log the
+    /// peer has (OwnedSettle rule `asks_owned`): it does not settle on an error.
     Fences {
         after: String,
         max: u32,

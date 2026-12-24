@@ -2,7 +2,8 @@
 //! no more of its plain writers' batches (`Copy::fence`), lost its disk and came back forgot the
 //! promise, and acknowledged such a batch beside the owner (crates/models/src/owned_writer.rs,
 //! `MC_owned_writer_wiped_promised_unasked`). It asks its peers for theirs first (rule
-//! `empty_asks`): a claim was promised by every one of the stream's nodes.
+//! `empty_asks`): a claim was promised by every one of the stream's nodes. A node that settles asks
+//! the same of its peers, for the streams it has no word of (`Node::pull_copies`).
 
 use super::*;
 
@@ -239,7 +240,7 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Every fence of the peer's, by stream, and the nodes of its lists since it settled, and
     /// whether it went by the list `by` (its `Members::key`) or a newer one with every page.
-    async fn peer_fences(
+    pub(super) async fn peer_fences(
         &self,
         p: &Peer,
         by: (u64, u64),
