@@ -2,7 +2,8 @@
 """The workflows' `paths` (ci.yml, models.yml) leave no file of the repository unchecked: ci.yml
 runs for every file that scripts/docs-only.sh does not call documentation, but the models' own
 sources, which models.yml runs for, and the scripts that pr.yml alone runs; perf-gate.yml runs for every crate its binaries are built
-from; and release.yml's dry run is left out only for what no release ships.
+from; release.yml's dry run is left out only for what no release ships; and a draft pull request
+runs none of them but ci.yml's lint.
 
 usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py test            # and its own check: a pattern that leaves a file out is caught
@@ -130,6 +131,21 @@ def packages(files):
     return sorted(n for n in names if any(f.startswith(d) for d in closure([n], dev=[n]) for f in files))
 
 
+def undrafted(text, light=()):
+    """What a workflow runs for a draft that it should not: its jobs that neither ask whether the
+    pull request is one nor need a job that does (but the `light` ones); and what it lacks to run
+    whole once the draft is ready."""
+    jobs = dict(re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n|  +#.*\n)*)", text[text.index("\njobs:\n") :] + "\n", re.M))
+    asks = {j for j, body in jobs.items() if re.search(r"^    if: .*!github\.event\.pull_request\.draft", body, re.M)}
+    left = [j for j in jobs if j not in asks and j not in light]
+    left = [j for j in left if not asks & set(re.findall(r"[\w-]+", (re.search(r"^    needs: (.*)", jobs[j], re.M) or ["", ""])[1]))]
+    if "types: [opened, synchronize, reopened, ready_for_review]" not in text:
+        left.append("types: ready_for_review")
+    if "run-name: \"${{ github.event.pull_request.draft && 'draft: " not in text:
+        left.append("run-name")
+    return left
+
+
 def unmeasured(perf):
     return [d for d in measured() if not runs(perf, d + "src/lib.rs")]
 
@@ -149,6 +165,8 @@ def main():
     files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
     left = unchecked(ci, models, files)
     slow = unmeasured(perf)
+    text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release")}
+    drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"]}.get(w, ()))]
     idle = [f for f in files if is_docs(f) and runs(ci, f)]
     if sys.argv[1:] == ["test"]:
         # a filter that leaves the storage crate out, and one with no exception for the pages the
@@ -171,6 +189,11 @@ def main():
         # which no default feature builds into them, nor for a crate's own tests
         assert all(runs(perf, f) for f in ("crates/cluster/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
         assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cluster/tests/cluster.rs", "clients/codec/src/lib.rs"))
+        # a job that does not ask whether the pull request is a draft is found, one that needs a
+        # job that asks is not
+        assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]
+        assert undrafted(text["models"].replace("if: ${{ !github.event.pull_request.draft }}", "", 1)) == ["tests"]
+        assert undrafted(text["perf-gate"].replace(", ready_for_review", "")) == ["types: ready_for_review"]
         # release.yml's dry run builds for what a release ships, not for the gateway's products
         assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/c/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
         assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md")))
@@ -180,7 +203,9 @@ def main():
         print(f"::error file={f}::a change to {f} runs neither ci.yml nor models.yml, and it is no documentation, nor a script whose own check pr.yml runs")
     for f in idle:
         print(f"::error file={f}::{f} is documentation (scripts/docs-only.sh), and ci.yml runs for it")
-    if left or idle or slow:
+    for w, j in drafts:
+        print(f"::error::{w}.yml: `{j}`: a draft pull request runs ci.yml's lint alone, and everything once it is ready")
+    if left or idle or slow or drafts:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 

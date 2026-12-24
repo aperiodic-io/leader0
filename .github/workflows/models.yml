@@ -2,9 +2,11 @@
 # main, and on the pull requests that change them or what decides their result. A workflow of its
 # own, for its `paths` (ci.yml says why); cut-release.yml asks for it green, as for ci.yml.
 name: models
+run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
     paths: ["crates/models/**", "crates/storage/src/clock.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/models.yml"]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -20,6 +22,7 @@ jobs:
   # The runner's own check, the models' tests, and what ci.yml's lint checks of the workspace, for
   # the pull request that changes models alone, which ci.yml leaves out
   tests:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -38,6 +41,7 @@ jobs:
   # (Cargo.toml) and this file's flags. Only main's passes are kept, a cache a shard; each shard
   # reads all three, for a config added moves the ones after it to other shards.
   pr:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
