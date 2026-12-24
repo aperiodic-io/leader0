@@ -4606,6 +4606,9 @@ mod model_rebuild {
         /// as `Batches`, of a chunked producer: "a"'s copy of x a chunk of this tag, the others
         /// whole events
         Chunk(u8),
+        /// as `Chunk`, "a"'s batch a compressed block that does not decompress, under a checksum
+        /// that holds: no node takes one
+        ChunkDamaged,
     }
 
     /// When the timed node took "a"'s copy (ms), "b"'s a second later, "c"'s y a second after.
@@ -4635,6 +4638,20 @@ mod model_rebuild {
     fn tagged(writer: &str, key: &[u8], tag: u8) -> Bytes {
         let log = Batch::parse(keyed(writer, key)).unwrap().id.log;
         Batch::encode_keyed(&log, 0, &[(1, key, &[tag, b'p'][..])]).unwrap()
+    }
+
+    /// `tagged`'s whole event, compressed, its block's end overwritten.
+    fn damaged(writer: &str, key: &[u8]) -> Bytes {
+        let log = Batch::parse(keyed(writer, key)).unwrap().id.log;
+        let part = [&[crate::chunks::WHOLE][..], &[b'p'; 64]].concat();
+        let mut v = (Batch::encode_compressed(&log, 0, &[(1, key, &part)]).unwrap()).to_vec();
+        v.truncate(v.len() - 4);
+        let n = v.len();
+        v[n - 8..].fill(0xff);
+        v.extend(crc32c::crc32c(&v).to_le_bytes());
+        let b = Batch::parse(v.into()).unwrap();
+        assert!(b.try_events().is_err());
+        b.bytes
     }
 
     /// "a"'s batch at 1: x, then z.
@@ -4829,6 +4846,7 @@ mod model_rebuild {
                                             vec![5, 0, 0, 0].into(),
                                         ),
                                         _ if past("a") && past("b") => batches(&[]),
+                                        Read::ChunkDamaged => batches(&[damaged("a", b"x")]),
                                         Read::Chunk(tag) => {
                                             let a = (!past("a")).then(|| tagged("a", b"x", tag));
                                             let b = tagged("b", b"x", crate::chunks::WHOLE);
@@ -5250,6 +5268,17 @@ mod model_rebuild {
             let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
             assert_eq!(from, want, "past a chunk of tag {tag}");
         }
+    }
+
+    /// Why (rule `whole`): a chunked consumer reads the events of what it reads back, not their
+    /// keys only. A batch it cannot read is no window: it waits, as for bytes that are no batch,
+    /// rather than let the later copy through.
+    #[tokio::test]
+    async fn a_chunked_rebuild_that_cannot_read_a_batch_delivers_nothing() {
+        let mut r = opened_at(&node(100, Read::ChunkDamaged, true).await, 1);
+        r.set_chunked(true);
+        let e = r.poll(1 << 20).await.unwrap_err();
+        assert!(format!("{e:#}").contains("waits"), "{e:#}");
     }
 
     /// Why (an earlier change's review): a consumer's window holds no more ids than its own cap (1M by

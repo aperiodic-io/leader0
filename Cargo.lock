@@ -1751,6 +1751,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "crc32c",
  "leader0-wire",
  "parking_lot",
  "proptest",
