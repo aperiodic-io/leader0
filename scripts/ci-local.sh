@@ -42,6 +42,7 @@ names() {
 
 lint() {
   cargo fmt --all --check &&
+    scripts/locks.sh &&
     cargo clippy --locked --workspace --all-targets -- -D warnings &&
     cargo clippy --locked -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings &&
     scripts/shipped-features.sh &&
@@ -171,7 +172,7 @@ while [ $# -gt 0 ]; do [ "$1" = --output-path ] && echo SF: > "$2"; shift; done
 exit 0
 STUB
   cp "$t/bin/cargo" "$t/bin/cargo-nextest"; cp "$t/bin/cargo" "$t/bin/cargo-llvm-cov"; cp "$t/bin/cargo" "$t/bin/cargo-deny"
-  for s in ci-paths.py acceptance.py formal-gate.py coverage-gate.sh shipped-features.sh; do
+  for s in ci-paths.py acceptance.py formal-gate.py coverage-gate.sh shipped-features.sh locks.sh; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "$STUB/ran"\ncat "$STUB/%s.$1" 2> /dev/null || true\n' "$s" "$s" > "$t/w/scripts/$s"
   done
   cp "$self" "$(dirname "$self")/mutants-nosync.c" "$t/w/scripts/"
