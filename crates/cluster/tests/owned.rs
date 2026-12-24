@@ -120,6 +120,20 @@ fn batch(stream: &str, epoch: u64, seq: u64) -> Bytes {
 /// Node `n`'s answer to an owner's request `c`, asked as a peer (a coordinator) asks it: a
 /// client's is refused since the owner runs on a node (`OWNER_MOVED`).
 async fn ask(cl: &Cluster, n: usize, c: Control) -> (u64, Vec<(u64, u64)>, u64, Option<Refused>) {
+    match ask_copy(cl, n, &c).await {
+        ControlResp::Copy {
+            fence,
+            log,
+            held,
+            refused,
+            ..
+        } => (fence, log, held, refused),
+        r => panic!("{c:?}: {r:?}"),
+    }
+}
+
+/// `ask`, all of the answer.
+async fn ask_copy(cl: &Cluster, n: usize, c: &Control) -> ControlResp {
     let addr: leader0_cluster::transport::Addr =
         format!("tcp://{}", cl.cfgs[n].listen_tcp.unwrap())
             .parse()
@@ -135,18 +149,9 @@ async fn ask(cl: &Cluster, n: usize, c: Control) -> (u64, Vec<(u64, u64)>, u64, 
     };
     let hello = Bytes::from(serde_json::to_vec(&hello).unwrap());
     conn.call(Kind::Hello, hello, PATIENCE).await.unwrap();
-    let body = Bytes::from(serde_json::to_vec(&c).unwrap());
+    let body = Bytes::from(serde_json::to_vec(c).unwrap());
     let f = conn.call(Kind::Control, body, PATIENCE).await.unwrap();
-    match serde_json::from_slice(&f.body).unwrap() {
-        ControlResp::Copy {
-            fence,
-            log,
-            held,
-            refused,
-            ..
-        } => (fence, log, held, refused),
-        r => panic!("{c:?}: {r:?}"),
-    }
+    serde_json::from_slice(&f.body).unwrap()
 }
 
 /// A client's owner requests, since the owner runs on a node.
@@ -3404,6 +3409,37 @@ mod model_owner_shrunk {
         assert!(!holds(4), "node 4 took a plain batch on node 3's word");
         settle(&c, &[4]).await;
         assert_eq!(plain(&c, 4, stream).await, AckStatus::Rejected);
+    }
+
+    /// Why (OwnedConfig rule `new_unsaid`): a node new to a stream that holds a fence of it did
+    /// promise that claim, and says so. Taken for one that says nothing, a node that settles by
+    /// its word alone took no fence. With none, it says nothing till it settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_new_to_a_stream_that_promised_a_claim_says_so() {
+        let c = cluster_of(4, 3).await;
+        let every = [0, 1, 2, 3];
+        for i in every {
+            adopt_of(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &every).await;
+        promise(&c, 2, "back/claimed", 1).await;
+        for (version, on) in [(2, [0, 1, 3]), (3, [0, 1, 2])] {
+            for i in every {
+                adopt_of(&c, i, version, &on).await;
+            }
+            if version == 2 {
+                settle(&c, &every).await;
+            }
+        }
+        for (stream, promised) in [("back/claimed", 1), ("back/plain", 0)] {
+            let stream = stream.to_string();
+            match ask_copy(&c, 2, &Control::Owned { stream }).await {
+                ControlResp::Copy { fence, under, .. } => {
+                    assert_eq!((fence, under.is_some()), (promised, promised > 0));
+                }
+                r => panic!("{r:?}"),
+            }
+        }
     }
 
     /// Why: an earlier node that takes connections and answers nothing keeps the new one from

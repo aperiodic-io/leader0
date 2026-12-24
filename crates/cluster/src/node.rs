@@ -831,7 +831,7 @@ pub struct NodeOf<T: Tenancy> {
     fences_from: parking_lot::Mutex<(Weak<Members>, fences::Heard)>,
     /// The streams it is new to by the list it goes by that no owner had claimed
     /// (`Node::hears_unclaimed`).
-    unclaimed: parking_lot::Mutex<(Weak<Members>, HashSet<String>)>,
+    unclaimed: parking_lot::Mutex<fences::Unclaimed<Members>>,
     /// Held while the node takes its peers' fences: one at a time.
     fencing: tokio::sync::Mutex<()>,
     /// The times it asked for them.
@@ -2222,7 +2222,7 @@ impl<T: Tenancy> NodeOf<T> {
         {
             // (new to the stream itself, with no fence it says nothing of the claims promised
             // before it came: OwnedConfig rule `new_unsaid`)
-            let fenced = *fence > 0 && *fence >= *floor;
+            let fenced = fences::since_delete(*fence, *floor) > 0;
             *under = now.filter(|_| fenced || !new);
             // (named after the durable step: if the node adopted a newer list while an old
             // owner's request was being stored, the reply names it, so that owner's
@@ -2525,7 +2525,7 @@ impl<T: Tenancy> NodeOf<T> {
                         let floor = floor.max(self.local.store.floor(stream));
                         // (one that may have lost its fence did not say what it promised)
                         if under.is_some() {
-                            fences.insert(p.cfg.id, if fence < floor { 0 } else { fence });
+                            fences.insert(p.cfg.id, fences::since_delete(fence, floor));
                         }
                         // (one that stays goes by its own lists: a peer back from a list of lost
                         // nodes does not have it wait for them; one that skipped a list that

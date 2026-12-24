@@ -43,17 +43,39 @@ fn goes_by(list: (u64, u64), by: (u64, u64)) -> bool {
 
 /// The newest claim that may own a stream no owner's log is held of, by a list of its nodes `on`,
 /// from the fences of those that answered (`heard`, a node with none as 0): each of them promised
-/// it, and one that did not answer may have (OwnedConfig `could_own`). 0 for none, None if none
+/// it, and one that did not answer may have (OwnedConfig `could_own`). None if none may, or none
 /// of them answered.
 fn newest_claim(on: &[u32], heard: &BTreeMap<u32, u64>) -> Option<u64> {
-    on.iter().filter_map(|id| heard.get(id).copied()).min()
+    let fence = on.iter().filter_map(|id| heard.get(id).copied()).min();
+    fence.filter(|&f| f > 0)
 }
 
-/// What a fence says of the stream there is now, which was deleted below `floor`: a log or a
-/// promise of a deleted generation is none, and a fence of none is left out.
+/// What an epoch promised or owned says of the stream there is now, which was deleted below
+/// `floor`: one of a deleted generation is none (0).
+pub(super) fn since_delete(epoch: u64, floor: u64) -> u64 {
+    if epoch < floor { 0 } else { epoch }
+}
+
+/// What a fence says of the stream there is now (`since_delete`): a fence of none is left out.
 fn live(mut f: Fence, floor: u64) -> Option<Fence> {
-    f.owner = if f.owner < floor { 0 } else { f.owner };
-    (f.fence > 0 && f.fence >= floor).then_some(f)
+    f.owner = since_delete(f.owner, floor);
+    f.fence = since_delete(f.fence, floor);
+    (f.fence > 0).then_some(f)
+}
+
+/// The streams a node heard are unclaimed (`hears_unclaimed`), and the list it asked by: another
+/// list's answers are its own.
+pub(super) type Unclaimed<M> = (Weak<M>, HashSet<String>);
+
+fn heard_by<M>(of: &Unclaimed<M>, list: &Arc<M>, stream: &str) -> bool {
+    std::ptr::eq(of.0.as_ptr(), Arc::as_ptr(list)) && of.1.contains(stream)
+}
+
+fn hear_by<M>(of: &mut Unclaimed<M>, list: &Arc<M>, stream: &str) {
+    if !std::ptr::eq(of.0.as_ptr(), Arc::as_ptr(list)) {
+        *of = (Arc::downgrade(list), HashSet::new());
+    }
+    of.1.insert(stream.into());
 }
 
 /// The peers whose fences a node took, each with the nodes its lists since it settled name.
@@ -131,7 +153,7 @@ impl<T: Tenancy> NodeOf<T> {
     pub(super) fn fence_pulled(&self, stream: &str, heard: &BTreeMap<u32, u64>) -> Option<u64> {
         let by = self.new_by(stream).into_iter();
         let by = by.filter_map(|(_, on)| newest_claim(&on, heard));
-        by.max().filter(|&f| f > 0)
+        by.max()
     }
 
     /// What a plain writer's batch, a client's or a peer's, is answered before anything is stored,
@@ -181,10 +203,7 @@ impl<T: Tenancy> NodeOf<T> {
         if by.is_empty() {
             return true;
         }
-        let known = |of: &(Weak<Members>, HashSet<String>)| {
-            std::ptr::eq(of.0.as_ptr(), Arc::as_ptr(&m)) && of.1.contains(stream)
-        };
-        if known(&self.unclaimed.lock()) {
+        if heard_by(&self.unclaimed.lock(), &m, stream) {
             return true;
         }
         let mut peers = BTreeMap::new();
@@ -208,17 +227,13 @@ impl<T: Tenancy> NodeOf<T> {
                 under: Some(under),
                 ..
             }) = answer
-                && (fence == 0 || fence < floor.max(here))
+                && since_delete(fence, floor.max(here)) == 0
                 && goes_by(under, m.key)
             {
                 by.retain(|(_, on)| !on.contains(&id));
             }
             if by.is_empty() {
-                let mut of = self.unclaimed.lock();
-                if !std::ptr::eq(of.0.as_ptr(), Arc::as_ptr(&m)) {
-                    *of = (Arc::downgrade(&m), HashSet::new());
-                }
-                of.1.insert(stream.into());
+                hear_by(&mut self.unclaimed.lock(), &m, stream);
                 return Arc::ptr_eq(&m, &self.members());
             }
         }
@@ -404,6 +419,23 @@ mod props_fences {
         }
     }
 
+    /// Why: a node that a list gave many streams asks of each once, not at each plain batch; and
+    /// what it heard by one list says nothing by the next, which may add a list to ask of.
+    #[test]
+    fn a_stream_heard_unclaimed_is_known_so_by_that_list_alone() {
+        let (one, two) = (Arc::new(1), Arc::new(2));
+        let mut of = Unclaimed::default();
+        assert!(!heard_by(&of, &one, "a"));
+        hear_by(&mut of, &one, "a");
+        hear_by(&mut of, &one, "b");
+        let heard = |of: &Unclaimed<i32>, list| ["a", "b", "c"].map(|s| heard_by(of, list, s));
+        assert_eq!(heard(&of, &one), [true, true, false]);
+        assert_eq!(heard(&of, &two), [false; 3]);
+        hear_by(&mut of, &two, "c");
+        assert_eq!(heard(&of, &two), [false, false, true]);
+        assert_eq!(heard(&of, &one), [false; 3]);
+    }
+
     proptest! {
         /// Why (OwnedWriter `AskAll`, `Ask`): the fence taken is what stands between a plain
         /// writer's batch and an owner's log. The owner's whose log a node took always is, never
@@ -450,7 +482,7 @@ mod props_fences {
             let may = |e: u64| on.iter().all(|id| said.get(id).is_none_or(|&f| f >= e));
             let heard = |e: u64| on.iter().any(|id| said.get(id).is_some_and(|&f| f >= e));
             let newest = (1..6).rev().find(|&e| may(e) && heard(e));
-            prop_assert_eq!(newest_claim(&on, &said).filter(|&f| f > 0), newest);
+            prop_assert_eq!(newest_claim(&on, &said), newest);
         }
     }
 }
