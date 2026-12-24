@@ -255,7 +255,8 @@ taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}`
 calls, failures included, from any caller), `leader0_repair_fetch_fallbacks_total` (`FetchLogs`
 that a peer refused, after which each log was asked for alone: it grows while a peer is of a version
 before the request), `leader0_repair_fetched_again_total` (batches repair fetched that this node held
-already),
+already: some are no fault, as each peer sends its own of a stream whose first batches retention took,
+and a push may store a batch just before repair does),
 `leader0_lists_pulled_total` (answers to those `Placement` calls that brought a list of nodes: it
 stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped

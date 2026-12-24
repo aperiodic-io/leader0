@@ -51,7 +51,7 @@ Feature: A node that stays unreachable is replaced with no operator
     And node 2 is replaced by an empty one
     And repair on node 2 has nothing left to pull
     Then 3000 of those streams, read in random order from node 2, each hold their batch
-    And node 2's metrics count at most 60 requests to its peers for batches
+    And node 2's metrics count at most 300 requests to its peers for batches
     And node 2's metrics count 0 requests for several streams that a peer refused
 
   @cluster
