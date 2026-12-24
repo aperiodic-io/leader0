@@ -177,7 +177,8 @@ impl<A: Addon> LocalNode<A> {
         let copy = self.owned.get(stream)?;
         let mut engine = crate::owned::replica::Replica::new(self.owned.incarnation(), copy);
         let actions = engine.step(crate::owned::replica::Event::Owned { id, whole });
-        self.execute_replica(stream, engine, actions, whole).await
+        // (no owner's request, whole or not: no owner counts the answer, `answer_fenced`)
+        self.execute_replica(stream, engine, actions, false).await
     }
 
     /// Whether no owner may write `stream`, by its class (`StreamConfig::no_owner`).

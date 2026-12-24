@@ -287,6 +287,31 @@ async fn an_owner_superseded_before_its_answer_is_told_nothing_held() {
     node.shutdown().await;
 }
 
+/// Why: a node that settles asks its peers for their copies, the whole log, and settles by a
+/// majority's. No owner counts such an answer, so a claim promised as it is given is no reason to
+/// refuse it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_settling_node_s_look_is_answered_while_claims_are_promised() {
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let stream = || "s".to_string();
+    let n = node.clone();
+    let claims = tokio::spawn(async move {
+        for epoch in 1..=200 {
+            let stream = stream();
+            n.owned_control(Control::Promise { stream, epoch })
+                .await
+                .unwrap();
+        }
+    });
+    while !claims.is_finished() {
+        let look = Control::Owned { stream: stream() };
+        node.owned_asked(look, true).await.unwrap();
+    }
+    claims.await.unwrap();
+    node.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_refused_reply_reads_the_copy_as_it_is_now() {
     let d = tempfile::tempdir().unwrap();
