@@ -27,6 +27,9 @@ const CHECKPOINT: &str = "checkpoint";
 const ADOPTED: &str = "adopted";
 /// The list of nodes a cluster adopted (`Db::placement`; 11: was `placement.json`).
 const PLACEMENT: &str = "placement";
+/// Present from the database's creation (a new node's, or one's that lost its disk) until a
+/// cluster's node took its peers' fences (`Db::clear_unfenced`).
+const UNFENCED: &str = "unfenced";
 /// The faults a test injects into a carry (`Db::carry`): a crash before its commit, after it,
 /// and after the file's removal.
 pub(crate) const CARRY_STEPS: [&str; 3] = [
@@ -612,14 +615,15 @@ pub fn decode_checkpoint(b: &[u8]) -> Option<Checkpoint> {
     r.0.is_empty().then_some(c)
 }
 
-type Table = redb::ReadOnlyTable<&'static str, &'static [u8]>;
+/// The small writes whose freed pages are used again together (`Db::durable_in_runs`).
+const RUN: u32 = 8;
 
 /// What the handles of one database share.
 struct Shared {
+    /// The read that keeps the pages the last commits freed, and how many (`durable_in_runs`).
+    /// (Before `db`, so it ends before the database closes, which frees what it can.)
+    freed: Mutex<Option<(u32, redb::ReadTransaction)>>,
     db: redb::Database,
-    /// The streams table as of the last commit, kept open between reads (a read transaction
-    /// per wake costs more than the read); dropped at each commit, so old pages are freed.
-    table: Mutex<Option<Table>>,
     /// Test fault injection: "summary:before_commit" fails a commit before it writes anything,
     /// "summary:after_commit" right after it is durable, "summary:read" every read.
     fail_at: Mutex<Option<&'static str>>,
@@ -729,6 +733,12 @@ impl Db {
         // (with the allocator's state, as every commit: a kill before the start's checkpoint
         // must not cost the next start a walk of the whole file)
         let tx = write(&db).map_err(err)?;
+        // (in the write that makes the tables: a crash leaves neither or both)
+        let new = tx.list_tables().map_err(err)?.next().is_none();
+        if new {
+            let mut t = tx.open_table(META).map_err(err)?;
+            t.insert(UNFENCED, &[][..]).map_err(err)?;
+        }
         tx.open_table(STREAMS).map_err(err)?;
         tx.open_table(META).map_err(err)?;
         tx.open_table(RETIRED).map_err(err)?;
@@ -742,10 +752,10 @@ impl Db {
             tx.open_table(crate::export::ids::MARKS).map_err(err)?;
         }
         tx.commit().map_err(err)?;
-        let (table, fail_at, reads, fence) = Default::default();
+        let (freed, fail_at, reads, fence) = Default::default();
         Ok(Shared {
             db,
-            table,
+            freed,
             fail_at,
             reads,
             fence,
@@ -879,7 +889,33 @@ impl Db {
         &self,
         tx: redb::WriteTransaction,
     ) -> std::result::Result<(), redb::CommitError> {
-        self.fenced(tx.commit())
+        let r = self.fenced(tx.commit());
+        // (after it: a small write that committed before this one may begin its read only now)
+        *lock(&self.s().freed) = None;
+        r
+    }
+
+    /// `durable`, of a small write that comes again and again (an owned stream's copy): the
+    /// pages the last `RUN` of them freed are used again all at once. A page freed is the next
+    /// one written, one here and one there, each a write of the disk's own; many freed one
+    /// after the other are written side by side, in fewer. What it keeps is the pages of `RUN`
+    /// commits, each of up to a group of streams' records: any other write (`durable`) lets
+    /// them go.
+    pub(crate) fn durable_in_runs(
+        &self,
+        tx: redb::WriteTransaction,
+    ) -> std::result::Result<(), redb::CommitError> {
+        self.fenced(tx.commit())?;
+        let mut freed = lock(&self.s().freed);
+        match &mut *freed {
+            Some((n, _)) if *n < RUN => *n += 1,
+            f => {
+                // (the one before ends first: a read as old as it would keep its pages)
+                *f = None;
+                *f = self.redb().begin_read().ok().map(|r| (1, r));
+            }
+        }
+        Ok(())
     }
 
     /// The database itself (the owned streams' copies, `owned::Copies`, share it).
@@ -899,6 +935,19 @@ impl Db {
         self.fault("placement:write").map_err(anyhow::Error::msg)?;
         let tx = self.write()?;
         tx.open_table(META)?.insert(PLACEMENT, b)?;
+        Ok(self.durable(tx)?)
+    }
+
+    /// Whether the node started on an empty disk and has not yet taken its peers' fences.
+    pub fn unfenced(&self) -> anyhow::Result<bool> {
+        let tx = self.redb().begin_read()?;
+        Ok(tx.open_table(META)?.get(UNFENCED)?.is_some())
+    }
+
+    /// Records that it took them all, durably before it returns.
+    pub fn clear_unfenced(&self) -> anyhow::Result<()> {
+        let tx = self.write()?;
+        tx.open_table(META)?.remove(UNFENCED)?;
         Ok(self.durable(tx)?)
     }
 
@@ -966,22 +1015,14 @@ impl Db {
         self.s().reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The stream's summary, if it has one.
+    /// The stream's summary, if it has one. Its read of the database ends with it: one kept open
+    /// keeps every page freed since from being used again, and each write grows the file.
     pub fn stream(&self, stream: &str) -> Result<Option<StreamSum>> {
         self.fault("summary:read")?;
         (self.s().reads).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut t = lock(&self.s().table);
-        if t.is_none() {
-            *t = Some(
-                self.s()
-                    .db
-                    .begin_read()
-                    .map_err(err)?
-                    .open_table(STREAMS)
-                    .map_err(err)?,
-            );
-        }
-        let got = t.as_ref().expect("opened").get(stream).map_err(err)?;
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let t = tx.open_table(STREAMS).map_err(err)?;
+        let got = t.get(stream).map_err(err)?;
         let refused = |b: &[u8]| {
             err(format!(
                 "the summary of stream {stream:?} does not decode ({})",
@@ -1320,7 +1361,6 @@ impl Db {
                 .map_err(err)?;
         }
         self.durable(tx).map_err(err)?;
-        *lock(&self.s().table) = None;
         self.fault("summary:after_commit")
     }
 }
@@ -1344,6 +1384,81 @@ mod props {
             closing.join().unwrap();
             again.unwrap();
         }
+    }
+
+    /// Why: each write of an owned stream's copy puts its record on new pages and frees the old
+    /// ones, and a stream looked up before it kept a read open, so that none was used again until the
+    /// next checkpoint: the file, and the RAM that holds its pages, grew with every write.
+    /// Whatever is read before the writes, the file stays within a few times what it holds.
+    /// (Failed first: 200 writes of 4 KiB took a file of 143 KB to 18 MB.)
+    #[test]
+    fn writes_after_a_wake_use_the_pages_freed_before_them() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("streams.redb");
+        let db = Db::open(&p, 1 << 20).unwrap();
+        let len = || std::fs::metadata(&p).unwrap().len();
+        let write = |n: u32| {
+            let v = vec![n as u8; 4 << 10];
+            db.set_snapshots(&[("s".into(), v)]).unwrap();
+        };
+        (0..50).for_each(write);
+        let before = len();
+        assert!(db.stream("s").unwrap().is_none(), "a wake reads");
+        (0..200).for_each(write);
+        assert!(len() <= before * 2, "{} from {before} bytes", len());
+    }
+
+    /// Why: a volume is sold by its writes a second, and an owned append's commit on the pages
+    /// the one before it freed, scattered, took a quarter more of them than one at the file's
+    /// end. Commits in runs write fewer stretches of the file than as many alone, keep the file
+    /// bounded, and leave nothing kept past any other write.
+    #[test]
+    fn small_writes_in_runs_write_fewer_stretches_and_keep_the_file_bounded() {
+        let written = |runs: bool| {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("streams.redb");
+            let db = Db::open(&p, 1 << 20).unwrap();
+            let read = || std::fs::read(&p).unwrap();
+            let write = |n: u32| {
+                let tx = db.write().unwrap();
+                let v = [n as u8; 200];
+                (tx.open_table(STREAMS).unwrap())
+                    .insert(format!("s{}", n % 40).as_str(), &v[..])
+                    .unwrap();
+                match runs {
+                    true => db.durable_in_runs(tx).unwrap(),
+                    false => db.durable(tx).unwrap(),
+                }
+            };
+            (0..100).for_each(write);
+            let (mut before, start, mut stretches) = (read(), read().len(), 0);
+            for n in 100..300 {
+                write(n);
+                let after = read();
+                let page = |b: &[u8], i: usize| b.get(i * 4096..(i + 1) * 4096).map(<[u8]>::to_vec);
+                let changed = |i: &usize| page(&before, *i) != page(&after, *i);
+                let changed: Vec<usize> = (0..after.len() / 4096).filter(changed).collect();
+                stretches += 1 + changed.windows(2).filter(|w| w[1] != w[0] + 1).count();
+                before = after;
+            }
+            assert!(
+                before.len() <= start * 2,
+                "{} from {start} bytes",
+                before.len()
+            );
+            let size = before.len();
+            assert_eq!(lock(&db.s().freed).is_some(), runs);
+            db.set_snapshots(&[("s".into(), vec![1])]).unwrap();
+            assert!(lock(&db.s().freed).is_none(), "another write keeps none");
+            (stretches, size)
+        };
+        let ((alone, size), (runs, kept)) = (written(false), written(true));
+        // (561 KB, 143 alone; 18 MB with a read that never ends)
+        assert!(kept <= 1 << 20, "{kept} bytes in runs, {size} alone");
+        assert!(
+            runs * 10 <= alone * 9,
+            "{runs} stretches in runs, {alone} alone"
+        );
     }
 
     /// How many pages of the file at `path` the page cache holds, of how many (`mincore` over
@@ -1799,7 +1914,6 @@ mod props {
                 tx.open_table(META).unwrap().insert(CHECKPOINT, cp).unwrap();
             }
             tx.commit().unwrap();
-            *lock(&db.s().table) = None;
         };
         let old = "format 2: this node reads 4 to 12";
         // one in the middle of the table hides none after it from a walk of every stream (a
@@ -1850,7 +1964,6 @@ mod props {
             let tx = db.s().db.begin_write().unwrap();
             tx.open_table(STREAMS).unwrap().insert(key, v).unwrap();
             tx.commit().unwrap();
-            *lock(&db.s().table) = None;
         };
         let log = LogSum {
             writer: "w".into(),

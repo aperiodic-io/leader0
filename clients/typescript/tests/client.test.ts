@@ -610,6 +610,103 @@ describe("reads", () => {
     assert.ok(ns.reduce((k, n) => k + reads(n).length, 0) >= 3);
   });
 
+  // Why (ListChange rule asks_again, crates/models/src/lists.rs): copies raised while a consumer
+  // keeps where a stream is, one "nothing more" of the nodes it kept ended a read that lacked a
+  // batch the new nodes had acknowledged.
+  test("a read is not caught up by the nodes it kept", async () => {
+    const ns = await cluster(3);
+    let on = 1;
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.slice(0, on).map((m, id) => ({ id, domain: "", addr: m.addr })) });
+        const read = (r.json?.cursor as unknown[]).length;
+        if (i === 1) return { kind: K.Error, body: enc.encode("down") };
+        if (i === 0 && read === 0) return { kind: K.Batches, body: batches(encodeBatch("s", "a", 1n, 0n, [ev("a")])) };
+        if (i === 2 && read === 1) return { kind: K.Batches, body: batches(encodeBatch("s", "b", 1n, 0n, [ev("b")])) };
+        return { kind: K.Batches, body: batches() };
+      };
+    });
+    const r = client(ns).consumerAt("s");
+    const said = async () => (await r.poll(1 << 20)).map((e) => dec.decode(e.payload));
+    assert.deepEqual(await said(), ["a"]);
+    on = 3;
+    assert.deepEqual(await said(), ["b"]);
+    assert.deepEqual(await said(), []);
+  });
+
+  // Why: nodes that name each other as this client does not (inside a network, by a mapped port) say
+  // which is themselves and no address of the others: it asks every node it has.
+  test("nodes known by other names are asked", async () => {
+    const ns = await cluster(3, (r) => {
+      if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ["", "tcp://in:1", "tcp://in:2"].map((addr, id) => ({ id, domain: "", addr })) });
+      if (r.json?.op === "latest") return json({ op: "latest", entries: [], order: [], floor: 0 });
+      return { kind: K.Batches, body: batches() };
+    });
+    const c = client(ns);
+    assert.deepEqual(await c.consumerAt("s").poll(1024), []);
+    assert.deepEqual(await c.latest("s"), []);
+  });
+
+  // Why (R11): copies raised onto a node this client was not given, it counted its quorum of the
+  // nodes it knows: one "nothing more", or one node's newest values, was enough without a batch
+  // the other two hold.
+  test("a node the client was not given counts in the quorum", async () => {
+    const ns = await cluster(3);
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
+        if (i === 0) return { kind: K.Error, body: enc.encode("down") };
+        if (r.json?.op === "latest") return json({ op: "latest", entries: [], order: [], floor: 0 });
+        return { kind: K.Batches, body: batches() };
+      };
+    });
+    const c = client(ns.slice(0, 2));
+    await assert.rejects(c.consumerAt("s").poll(1024), /needs 2 nodes, 1 answered \(the stream has 3 nodes, and this client was given the addresses of 2\)/);
+    await assert.rejects(c.latest("s"), /1 of the 2 nodes.*\(the stream has 3 nodes, and this client was given the addresses of 2\)/);
+  });
+
+  // The first three of `ns` hold the stream, and all say it is on `named`; those `down` and the
+  // others answer no read. How many each is asked.
+  const streamOfThree = (ns: FakeNode[], named: string[], down: number[] = []): number[] => {
+    const asked = ns.map(() => 0);
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: named.map((addr, id) => ({ id, domain: "", addr })) });
+        asked[i]++;
+        if (i > 2 || down.includes(i)) return { kind: K.Error, body: enc.encode("not this one") };
+        if (r.json?.op === "latest") return json({ op: "latest", entries: [], order: [], floor: 0 });
+        return { kind: K.Batches, body: batches() };
+      };
+    });
+    return asked;
+  };
+
+  // Why (R11): a client that knew none of a stream's nodes by the name they give took the number of
+  // addresses it was given for theirs. Of fewer, one "nothing more" was enough; of more, it waited
+  // for nodes that do not hold the stream, and was never caught up.
+  test("a stream's nodes are as many as they say, under any name", async () => {
+    const named = ["tcp://in:0", "tcp://in:1", "tcp://in:2"];
+    const ns = await cluster(5);
+    streamOfThree(ns, named, [0]);
+    const few = client(ns.slice(0, 2));
+    await assert.rejects(few.consumerAt("s").poll(1024), /needs 2 nodes, 1 answered/);
+    await assert.rejects(few.latest("s"), /1 of the 2 nodes/);
+    const asked = streamOfThree(ns, named);
+    const all = client(ns);
+    assert.deepEqual(await all.consumerAt("s").poll(1024), []);
+    assert.equal(asked[0] + asked[1] + asked[2], 2); // (and no more of them than must answer)
+    assert.deepEqual(await all.latest("s"), []);
+  });
+
+  // Why: a client not given one of the stream's nodes asked every other node it had at each empty
+  // poll, one after another: of a node slow to say it does not hold the stream, its timeout each.
+  test("other nodes are asked only while too few answered", async () => {
+    const ns = await cluster(5);
+    const asked = streamOfThree(ns, [ns[0].addr, ns[1].addr, "tcp://in:2"]);
+    assert.deepEqual(await client(ns).consumerAt("s").poll(1024), []);
+    assert.deepEqual(asked, [1, 1, 0, 0, 0]);
+  });
+
   test("a read that enough nodes do not answer fails, and does not say caught up", async () => {
     const ns = await cluster(3, () => undefined);
     const r = client(ns).consumerAt("s");
@@ -671,6 +768,51 @@ describe("reads", () => {
     assert.equal((await c.position("s", "g"))?.get("w", 1n), 2n);
     await assert.rejects(c.consumerAt("s").commit(), /no group/);
     await assert.rejects(c.consumer("s", null, Start.committed(Start.beginning())), /group/);
+  });
+
+  // Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+  // stream, or not its last batches, answers a time with less than the others, and a reader that
+  // asked it alone read events logged before that time. Enough of the stream's nodes are asked and
+  // the furthest taken, wherever the node behind is, for the end too; with too few that answer,
+  // opening fails rather than starting anywhere.
+  test("a reader starts at a time past what a node behind missed", async () => {
+    const held = { cursor: [["a", 1, 7], ["b", 1, 3]] };
+    const none = { cursor: [] };
+    const open = async (answers: (object | null)[], given = 3, said = true) => {
+      const ns = await cluster(3);
+      ns.forEach((n, i) => {
+        n.handler = (r) => {
+          if (r.json?.op === "nodes" && said) return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
+          return answers[i] === null || r.json?.op === "nodes" ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
+        };
+      });
+      const c = client(ns.slice(0, given));
+      return [await c.consumer("s", null, Start.atTime(5n)), await c.consumer("s", null, Start.end())];
+    };
+    const past = [["a", 1, 9], ["b", 1, 3]];
+    // (the last two: one that lacks what others logged since, and one whose retention took it)
+    const odd = [none, { cursor: [["a", 1, 2]] }, null, { cursor: past, gaps: [["a", 1, 7]] }, { cursor: past, taken: [["a", 1, 9]] }];
+    for (const behind of odd) {
+      for (let i = 0; i < 3; i++) {
+        for (const r of await open([0, 1, 2].map((k) => (k === i ? behind : held)))) {
+          assert.deepEqual([r.cursor.get("a", 1n), r.cursor.get("b", 1n)], [7n, 3n], `node ${i} behind`);
+        }
+      }
+    }
+    // (no node says which are the stream's: it is on as many as the client's)
+    for (let i = 0; i < 3; i++) {
+      for (const r of await open([0, 1, 2].map((k) => (k === i ? none : held)), 3, false)) {
+        assert.equal(r.cursor.get("a", 1n), 7n, `node ${i} behind, no node said`);
+      }
+    }
+    // (a client given two of the stream's three nodes asks both)
+    for (const answers of [[none, held, held], [held, none, held]]) {
+      for (const r of await open(answers, 2)) assert.equal(r.cursor.get("a", 1n), 7n);
+    }
+    await assert.rejects(open([held, null, held], 2), RemoteError);
+    // (a refusal is told as one: a caller does not try again)
+    await assert.rejects(open([held, null, null]), RemoteError);
+    await assert.rejects(open([held, { cursor: 7 }, { cursor: 7 }]), ProtocolError);
   });
 
   test("a position merges nodes' answers: the higher generation's whole, else per log the furthest", async () => {
@@ -1123,6 +1265,22 @@ describe("edges (what mutation testing found the suites let live)", () => {
       homes.add(home);
     }
     assert.ok(homes.size > 1, "every writer on one node: no spread");
+    // three nodes, none by a name this client has: two copies, though it was given one address (a
+    // batch on one node alone is one a reader caught up by the two others never gets)
+    let asks = 0;
+    const one = await cluster(1, (r) => {
+      if (r.kind !== K.Control) return { kind: K.Ack, body: ack(0) };
+      if (++asks > 1) return { kind: K.Error, body: enc.encode("it has heard no peer") };
+      return json({ op: "nodes", nodes: [0, 1, 2].map((id) => ({ id, domain: "", addr: `tcp://in:${id}` })) });
+    });
+    const q = client(one).producer("s", "w", { codec: Codec.None });
+    // (and what a node said stands while none says)
+    for (let b = 0; b < 2; b++) {
+      q.send(1n, "", "x");
+      await q.flush();
+      await q.sync();
+    }
+    assert.deepEqual(one[0].of(K.Append).map((r) => r.body[0]), [2, 2]);
     // a stream of one node: one copy asked
     const two = await cluster(2, (r) => (r.kind === K.Control ? json({ op: "nodes", nodes: [{ id: 0, domain: "", addr: "" }] }) : { kind: K.Ack, body: ack(0) }));
     const p = client(two).producer("t", "w", { codec: Codec.None });

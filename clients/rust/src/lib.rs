@@ -19,6 +19,7 @@
 
 mod clock;
 pub mod owned;
+mod start;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
@@ -231,8 +232,9 @@ const _: () = assert!(
     "two chunks fill a batch"
 );
 
-/// A consumer asks again where its stream is this long after it last did: a list of nodes
-/// that changed meanwhile moved the stream, and its old nodes pass requests on by then.
+/// A consumer asks again where its stream is this long after it last did, or once it is caught
+/// up (ListChange rule `asks_again`, crates/models/src/lists.rs): a list of nodes that changed
+/// meanwhile moved the stream, and its old nodes pass requests on by then.
 const NODES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Where a producer sends: one of the stream's nodes as the cluster has it (index, id), so an
@@ -271,11 +273,11 @@ fn tries(its: &[(usize, u32)], start: usize, n: usize) -> Arc<[usize]> {
 
 /// An append sent to `home` was taken by another node: `home` is down, or no longer one of
 /// the stream's nodes (the ack names the nodes that hold the batch, and the node that took
-/// it is always one). The producer asks again where the stream is.
+/// it is always one). The producer asks again where the stream is. So it does once a node takes
+/// a batch and none had said where the stream is (`u32::MAX`): it may ask too few copies.
 fn moved(home: (usize, u32), answered: usize, holders: &[u32]) -> bool {
-    // (a node of no known id, `u32::MAX`, is in no ack's list: only who answered tells)
-    let left = home.1 != u32::MAX && !holders.contains(&home.1);
-    answered != home.0 || left
+    // (a node of no known id is in no ack's list)
+    answered != home.0 || !holders.contains(&home.1)
 }
 
 /// Nodes' answers of a compacted stream's newest values, merged: each key's newest by the
@@ -557,24 +559,15 @@ impl Client {
     }
 
     async fn resolve(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Cursor> {
-        let at = |time_ms| Control::CursorAt {
-            stream: stream.into(),
-            time_ms,
-        };
-        let c = match start {
-            Start::Beginning => return Ok(Cursor::new()),
-            Start::End => return self.end_(stream).await,
-            Start::Time(t) => at(t),
+        // (from nodes settled or not: a start before an acknowledged event delivers it)
+        match start {
+            Start::Beginning => Ok(Cursor::new()),
+            Start::End => self.cursor_at_(stream, u64::MAX, false).await,
+            Start::Time(t) => self.cursor_at_(stream, t, false).await,
             Start::Committed { or } => match self.position_(group, stream).await?.0 {
-                Some(w) => return Ok(cursor_from_wire(w, stream)),
-                None => return Box::pin(self.resolve(stream, group, *or)).await,
+                Some(w) => Ok(cursor_from_wire(w, stream)),
+                None => Box::pin(self.resolve(stream, group, *or)).await,
             },
-        };
-        match self.control(self.preferred(stream), &c).await?.1 {
-            ControlResp::Cursor {
-                cursor: Some(w), ..
-            } => Ok(cursor_from_wire(w, stream)),
-            r => bail!("unexpected {r:?}"),
         }
     }
 
@@ -708,11 +701,34 @@ impl Client {
     /// the ends of any nodes - copies + 1 nodes, merged per writer log, include one of its copies
     /// (2 of 3 nodes, 3 of 4). A node that lost its disk can make the end short until repair:
     /// a reader starting there then reads a few acked events again (crates/models/src/mesh_b.rs, EndCoversAcked).
+    /// While a list of nodes changes the stream's, an error until enough of them have settled.
     pub async fn end(&self, stream: &str) -> Result<Cursor> {
-        self.end_(stream).await.map_err(Error)
+        self.cursor_at(stream, u64::MAX, true).await
     }
 
-    async fn end_(&self, stream: &str) -> anyhow::Result<Cursor> {
+    /// `end`, from nodes that have settled or not: it may lack an acknowledged batch. For what
+    /// that does not harm: a door's check of the writer logs a commit names.
+    #[cfg(feature = "wire")]
+    pub async fn end_unsettled(&self, stream: &str) -> Result<Cursor> {
+        self.cursor_at(stream, u64::MAX, false).await
+    }
+
+    /// Where a reader of `stream` that starts at `time_ms` starts (`Start::Time`; `u64::MAX`: the
+    /// end, as `end` if `settled`, else as `end_unsettled`): what a door that is one node to its
+    /// clients answers them (the gateway's frames door). From as many of the stream's nodes as
+    /// `end` asks: one node behind, or that holds nothing of the stream yet, answers a start
+    /// before events logged long before that time (the StartTime model in
+    /// crates/models/src/start_time.rs, rule `quorum`; `start_at`).
+    pub async fn cursor_at(&self, stream: &str, time_ms: u64, settled: bool) -> Result<Cursor> {
+        (self.cursor_at_(stream, time_ms, settled).await).map_err(Error)
+    }
+
+    async fn cursor_at_(
+        &self,
+        stream: &str,
+        time_ms: u64,
+        settled: bool,
+    ) -> anyhow::Result<Cursor> {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
         // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
@@ -720,31 +736,28 @@ impl Client {
         let its: Vec<usize> = its.into_iter().map(|n| n.0).collect();
         let n = its.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
-        let q = Control::CursorAt {
+        let c = Control::CursorAt {
             stream: stream.into(),
-            time_ms: u64::MAX,
+            time_ms,
+            settled,
         };
-        let (mut end, mut answered, mut last) = (Cursor::new(), 0, None);
-        for node in its {
-            match self.mc.control(node, &q).await {
-                Ok(ControlResp::Cursor {
-                    cursor: Some(w), ..
-                }) => {
-                    for (log, seq) in cursor_from_wire(w, stream) {
-                        let e = end.entry(log).or_insert(0);
-                        *e = (*e).max(seq);
-                    }
-                    answered += 1;
-                    if answered == need {
-                        return Ok(end);
-                    }
-                }
-                Ok(r) => last = Some(anyhow::anyhow!("unexpected {r:?}")),
-                Err(e) => last = Some(e),
+        let answers = (self.ask_quorum(its, (need, need), &c, |r| match r {
+            ControlResp::Cursor {
+                cursor: Some(w),
+                gaps,
+                taken,
+                ..
+            } => {
+                let read = |c| cursor_from_wire(c, stream);
+                Some((read(w), read(gaps), read(taken)))
             }
-        }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no nodes")))
-            .with_context(|| format!("the end of {stream} needs {need} nodes, {answered} answered"))
+            _ => None,
+        }))
+        .await
+        .with_context(|| format!("where a reader of {stream} starts"))?;
+        Ok(start::start_at(
+            answers.into_iter().map(|(_, a)| a).collect(),
+        ))
     }
 
     /// What a fold of a cursor of `stream` goes by (`Control::Ends`): the answer of each of the
@@ -1821,9 +1834,12 @@ impl<T: Transform> Producer<T> {
             return false; // (none is held below COALESCE_AT: the answer that drops below sends it)
         }
         // (one the encoder may refuse goes as a batch alone, after the one held: its error its
-        // own, and the batch held within the limits, its launch never refused)
+        // own, and the batch held within the limits, its launch never refused; and so one before
+        // which the producer asks again where its stream is, no node having said, however
+        // steadily it flushes)
         let events = &self.events[..n];
-        if n > MAX_BATCH_EVENTS
+        if (to.1 == u32::MAX && self.moved.load(std::sync::atomic::Ordering::Acquire))
+            || n > MAX_BATCH_EVENTS
             || raw > MAX_BATCH_BYTES
             || events.iter().any(|e| e.1.len() > proto::MAX_KEY)
         {
@@ -2251,6 +2267,39 @@ impl Seen {
         new
     }
 
+    /// Indexes the ids of `b`'s events before `to`, a batch a rebuild reads back. A chunked
+    /// consumer's (`logs`: what it holds of each log it reads back) are those of the events it
+    /// reads back whole: a last chunk whose first it does not have may be of an event it passed
+    /// over, and would hide a whole copy (rule `rebuild_complete`,
+    /// crates/models/src/chunked_read.rs). An owner's log holds its events raw (`take`).
+    fn index_back(
+        &mut self,
+        b: &Batch,
+        to: u64,
+        now: u64,
+        logs: Option<&mut std::collections::HashMap<LogId, Assembly>>,
+    ) -> anyhow::Result<()> {
+        let first = b.id.first_seq;
+        let Some(logs) = logs.filter(|_| b.id.log.writer != crate::proto::OWNER) else {
+            for k in (first..to).zip(b.keys()).filter_map(|(_, k)| k) {
+                self.index(k, now);
+            }
+            return Ok(());
+        };
+        let keys: Vec<Option<&[u8]>> = b.keys().collect();
+        let a = (logs.entry(b.id.log.clone())).or_insert_with(Assembly::deltas);
+        for e in b.try_events()?.into_iter().take_while(|e| e.seq < to) {
+            let key = keys[(e.seq - first) as usize];
+            if let Ok(Some(e)) = a.push(e)
+                && [WHOLE, LAST].contains(&e.payload[0])
+                && let Some(k) = key
+            {
+                self.index(k, now);
+            }
+        }
+        Ok(())
+    }
+
     /// `admit` that counts no copy: a rebuild's, which indexes what it reads back.
     /// Rule `window gap` (crates/models/src/dedup_read.rs): a copy is one within the window of
     /// the one held, whichever came first (a node's batches past the cursor may be older than
@@ -2353,6 +2402,7 @@ impl<R: Rebuild> Consumer<R> {
         let end = Control::CursorAt {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
+            settled: false,
         };
         // (one put aside at an earlier poll is taken as it is: the others were asked, and may have
         // used up that poll's time)
@@ -2428,6 +2478,7 @@ impl<R: Rebuild> Consumer<R> {
         let at = Control::CursorAt {
             stream: self.stream.clone(),
             time_ms: from,
+            settled: false,
         };
         let (back, named) = match self.client.mc.control(node, &at).await {
             Ok(ControlResp::Cursor {
@@ -2461,6 +2512,7 @@ impl<R: Rebuild> Consumer<R> {
             }
         }
         let mut past = 0usize;
+        let mut logs = self.chunked.as_ref().map(|_| Default::default());
         while !back_to.is_empty() {
             let read = Control::ReadCursor {
                 stream: self.stream.clone(),
@@ -2499,10 +2551,8 @@ impl<R: Rebuild> Consumer<R> {
                     None => past += b.count as usize,
                     Some(&to) => {
                         let now = seen.at(times.as_deref(), nth);
-                        for (i, key) in b.keys().enumerate() {
-                            if let Some(k) = key.filter(|_| b.id.first_seq + (i as u64) < to) {
-                                seen.index(k, now);
-                            }
+                        if seen.index_back(&b, to, now, logs.as_mut()).is_err() {
+                            return Back::Not;
                         }
                         if b.end_seq() >= to {
                             back_to.remove(&b.id.log);
@@ -2641,7 +2691,9 @@ impl<R: Rebuild> Consumer<R> {
         // (until when they are good for: no later than that)
         let now = crate::clock::now();
         let good = |n: &(Vec<usize>, std::time::Instant)| n.1.checked_duration_since(now).is_some();
-        let nodes = match self.nodes.take().filter(good) {
+        let kept = self.nodes.take().filter(good);
+        let asked = kept.is_none();
+        let nodes = match kept {
             Some(nodes) => nodes,
             None => {
                 let its = mc.nodes_and_dedup(&self.stream, self.node).await;
@@ -2721,10 +2773,11 @@ impl<R: Rebuild> Consumer<R> {
                 Err(e) => last = Some(e),
             }
         }
-        // (a node that did not answer may be one the stream has left: asked for again)
-        self.nodes = last.is_none().then_some(nodes);
+        // (`nodes` is let go: the next read asks where the stream is. Caught up by nodes it was told
+        // of before this read, it reads on (`poll_`): the stream may be on more by now, and one
+        // of these be enough without an acknowledged batch, ListChange rule `asks_again`)
         if answered >= need {
-            return Ok(None);
+            return Ok((!asked).then(Vec::new));
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("no nodes"))).with_context(|| {
             format!(
@@ -2806,13 +2859,36 @@ impl<R: Rebuild> Consumer<R> {
                     Default::default()
                 }
             });
+            let mut seen = (self.seen.as_mut()).map(|s| {
+                let now = s.at(times, nth);
+                (s, b.keys().collect::<Vec<_>>(), now)
+            });
             for e in events {
                 // (a chunk before this one was a duplicate: the parts reader is told of the end)
                 out.extend(a.read_to(e.seq));
-                match a.push(e) {
-                    Ok(whole) => out.extend(whole),
-                    Err(e) => self.refused = self.refused.take().or(Some(e)),
+                let i = (e.seq - b.id.first_seq) as usize;
+                let mut whole = match a.push(e) {
+                    Ok(whole) => whole,
+                    Err(e) => {
+                        self.refused = self.refused.take().or(Some(e));
+                        None
+                    }
+                };
+                // (the event's last chunk, and it has the ones before: only then its id is one
+                // delivered. The ChunkedRead model in crates/models/src/chunked_read.rs,
+                // `window` and `complete`)
+                if let (Some(e), Some((seen, keys, now))) = (&mut whole, &mut seen)
+                    && (!deltas || [WHOLE, LAST].contains(&e.payload[0]))
+                    && let Some(k) = keys[i]
+                    && !seen.admit(k, *now)
+                {
+                    // (a parts reader was shown the chunks before it: told that they ended)
+                    match deltas && e.payload[0] == LAST {
+                        true => e.payload = vec![crate::chunks::ABORT].into(),
+                        false => whole = None,
+                    }
                 }
+                out.extend(whole);
             }
             out.extend(a.read_to(b.end_seq()));
             let at = a.boundary().unwrap_or(b.end_seq());
@@ -2966,6 +3042,7 @@ mod props {
                                             id: 0,
                                             domain: "".into(),
                                             addr: "".into(),
+                                            group: None,
                                         }],
                                         dedup: None,
                                         earlier: 0,
@@ -2987,6 +3064,7 @@ mod props {
                                     Control::Position { .. } => {
                                         let kept = kept.lock().unwrap();
                                         ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: kept.as_ref().map(|k| k.1.clone()),
                                             generation: kept.as_ref().map_or(0, |k| k.0),
@@ -3028,6 +3106,60 @@ mod props {
         assert_eq!((p.0, p.2), (Some(vec![("w".into(), 1, 2)]), 1));
     }
 
+    /// Why: a node that answers `end` with a kind no end has, or none, is not counted among those
+    /// that said it: counted, the end would be one too few nodes gave, before an acknowledged batch.
+    #[tokio::test]
+    async fn an_end_answered_by_another_kind_is_no_end() {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let none = ControlResp::Cursor {
+            taken: vec![],
+            cursor: None,
+            order: vec![],
+            generation: 0,
+            gaps: vec![],
+        };
+        for said in [ControlResp::Committed, none] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let node = format!("tcp://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                    let nodes = ControlResp::Nodes {
+                        nodes: vec![Member {
+                            group: None,
+                            id: 0,
+                            domain: "".into(),
+                            addr: "".into(),
+                        }],
+                        dedup: None,
+                        earlier: 0,
+                    };
+                    let (kind, r) = match f.kind {
+                        Kind::Hello => (
+                            Kind::Hello,
+                            crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                        ),
+                        _ => {
+                            let r = match serde_json::from_slice(&f.body).unwrap() {
+                                Control::Nodes { .. } => &nodes,
+                                _ => &said,
+                            };
+                            (Kind::ControlResp, serde_json::to_vec(r).unwrap())
+                        }
+                    };
+                    let mut b = bytes::BytesMut::new();
+                    Frame::new(kind, f.req_id, r.into()).encode_into(&mut b);
+                    c.write_all(&b).await.unwrap();
+                }
+            });
+            let e = Client::connect(&[&node], "t").unwrap().end("s").await;
+            let e = format!("{:#}", anyhow::Error::from(e.unwrap_err()));
+            assert!(e.contains("unexpected answer"), "{e}");
+        }
+    }
+
     /// Why: a group resumes where it committed (`Client::commit`, `Start::Committed`), and one
     /// with nothing committed starts where it is told: the stream's end as its nodes say it
     /// (`Client::end`, `Start::End`). A scripted node of one copy, which keeps what it is
@@ -3053,11 +3185,13 @@ mod props {
                                     id: 0,
                                     domain: "".into(),
                                     addr: "".into(),
+                                    group: None,
                                 }],
                                 dedup: None,
                                 earlier: 0,
                             },
                             Control::CursorAt { .. } => ControlResp::Cursor {
+                                taken: vec![],
                                 order: vec![],
                                 cursor: Some(end.clone()),
                                 generation: 0,
@@ -3068,6 +3202,7 @@ mod props {
                                 ControlResp::Committed
                             }
                             Control::Position { .. } => ControlResp::Cursor {
+                                taken: vec![],
                                 order: vec![],
                                 cursor: kept.clone(),
                                 generation: 0,
@@ -3415,6 +3550,7 @@ mod props {
                                         id: 0,
                                         domain: String::new(),
                                         addr: String::new(),
+                                        group: None,
                                     }],
                                     dedup: None,
                                     earlier: 0,
@@ -3636,6 +3772,7 @@ mod props {
                                     id: 40,
                                     domain: String::new(),
                                     addr: String::new(),
+                                    group: None,
                                 };
                                 let r = ControlResp::Nodes {
                                     nodes: vec![m],
@@ -3691,18 +3828,22 @@ mod props {
 
     /// Why: an acked batch is on two of its stream's nodes (`Client::end` reads n - 2 + 1 of
     /// them). A producer of a client given one node of many asked for one copy, as for a
-    /// cluster of one: it asks for as many as the stream's nodes say, two at most.
+    /// cluster of one: it asks for as many as the stream's nodes say, two at most. A node that
+    /// says nothing yet (it just restarted) is asked again once it took a batch, not taken at
+    /// one copy for good.
     #[tokio::test]
     async fn a_producer_given_one_node_asks_two_copies_of_a_stream_on_two() {
-        use crate::proto::{Frame, Member};
+        use crate::proto::{Ack, AckStatus, Frame, Member};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         let asked = Arc::new(parking_lot::Mutex::new(vec![]));
         let a = asked.clone();
+        let says = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = says.clone();
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
-                let a = a.clone();
+                let (a, s) = (a.clone(), s.clone());
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
@@ -3712,17 +3853,27 @@ mod props {
                                 f.req_id,
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
-                            // (the copies asked are read; the append is never answered)
                             Kind::Append => {
-                                a.lock()
-                                    .push(crate::proto::decode_append(f.body).unwrap().0);
-                                continue;
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                let (copies, batch) = crate::proto::decode_append(f.body).unwrap();
+                                a.lock().push(copies);
+                                let ack = Ack {
+                                    status: AckStatus::Ok,
+                                    copies,
+                                    nodes: vec![0],
+                                    crc: crate::proto::ack_crc(crate::proto::batch_ident(&batch)),
+                                };
+                                Frame::new(Kind::Ack, f.req_id, ack.encode())
+                            }
+                            _ if !s.load(std::sync::atomic::Ordering::SeqCst) => {
+                                Frame::new(Kind::Error, f.req_id, "no peer yet".into())
                             }
                             _ => {
                                 let member = |id, addr: &str| Member {
                                     id,
                                     domain: String::new(),
                                     addr: addr.into(),
+                                    group: None,
                                 };
                                 let nodes = vec![member(0, ""), member(1, "tcp://127.0.0.1:1")];
                                 let body = serde_json::to_vec(&ControlResp::Nodes {
@@ -3742,18 +3893,27 @@ mod props {
                 });
             }
         });
-        let mut client = Client::connect(&[addr.as_str()], "tok").unwrap();
-        client
-            .set_append_deadline(std::time::Duration::from_millis(300))
-            .unwrap();
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
         let mut p = client.producer("s", "w");
         p.send(0, b"id", b"x");
-        assert!(p.sync().await.is_err());
+        p.sync().await.unwrap();
+        says.store(true, std::sync::atomic::Ordering::SeqCst);
+        p.send(0, b"id2", b"y");
+        p.sync().await.unwrap();
+        assert_eq!(*asked.lock(), [1, 2]);
+        // (one that flushes on, a batch always unanswered, asks again too)
+        says.store(false, std::sync::atomic::Ordering::SeqCst);
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        let mut p = client.producer("s", "w2");
+        for i in 0..40u8 {
+            p.send(0, &[i], b"z");
+            p.flush().await.unwrap();
+            says.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        p.sync().await.unwrap();
         let asked = asked.lock().clone();
-        assert!(
-            !asked.is_empty() && asked.iter().all(|&c| c == 2),
-            "{asked:?}"
-        );
+        assert!(asked[2] == 1 && asked.ends_with(&[2]), "{asked:?}");
     }
 
     /// A test's `Transform`: each event stored behind a `T`, and an event "bad" refused.
@@ -4063,6 +4223,7 @@ mod props {
                                         id: 0,
                                         domain: String::new(),
                                         addr: String::new(),
+                                        group: None,
                                     };
                                     json(ControlResp::Nodes {
                                         nodes: vec![m],
@@ -4388,8 +4549,8 @@ mod props {
         /// nodes by a hash of (stream, writer), the Go SDK's, so one node does not take every
         /// append (market-data benchmark #4: one node took them all). Either way the append
         /// costs no hop, it must notice when its home no longer takes its appends (the node
-        /// is down, or the stream moved off it), and nodes that do not say where a stream is
-        /// must be written to as before.
+        /// is down, or the stream moved off it), and while no node says where a stream is, one is
+        /// written to all the same, and its ack has the producer ask again.
         #[test]
         fn a_producer_s_home_is_its_writer_s_node_of_the_stream_until_another_takes_its_appends(
             its in prop::collection::vec((0usize..8, 0u32..64), 0..4), hashed in 0usize..8,
@@ -4407,7 +4568,7 @@ mod props {
                 None => prop_assert_eq!(to, (hashed, u32::MAX)),
             }
             let elsewhere = answered != to.0;
-            let not_a_holder = to.1 != u32::MAX && !holders.contains(&to.1);
+            let not_a_holder = !holders.contains(&to.1);
             let holders: Vec<u32> = holders.into_iter().collect();
             prop_assert_eq!(moved(to, answered, &holders), elsewhere || not_a_holder);
         }
@@ -4548,6 +4709,12 @@ mod model_rebuild {
         Gap(u64),
         /// a read answered by a kind that is no read's
         Unexpected,
+        /// as `Batches`, of a chunked producer: "a"'s copy of x a chunk of this tag, the others
+        /// whole events
+        Chunk(u8),
+        /// as `Chunk`, "a"'s batch a compressed block that does not decompress, under a checksum
+        /// that holds: no node takes one
+        ChunkDamaged,
     }
 
     /// When the timed node took "a"'s copy (ms), "b"'s a second later, "c"'s y a second after.
@@ -4571,6 +4738,26 @@ mod model_rebuild {
             epoch: 1,
         };
         Batch::encode_keyed(&log, 0, &[(1, key, b"p")]).unwrap()
+    }
+
+    /// `keyed`, a chunk of `tag`.
+    fn tagged(writer: &str, key: &[u8], tag: u8) -> Bytes {
+        let log = Batch::parse(keyed(writer, key)).unwrap().id.log;
+        Batch::encode_keyed(&log, 0, &[(1, key, &[tag, b'p'][..])]).unwrap()
+    }
+
+    /// `tagged`'s whole event, compressed, its block's end overwritten.
+    fn damaged(writer: &str, key: &[u8]) -> Bytes {
+        let log = Batch::parse(keyed(writer, key)).unwrap().id.log;
+        let part = [&[crate::chunks::WHOLE][..], &[b'p'; 64]].concat();
+        let mut v = (Batch::encode_compressed(&log, 0, &[(1, key, &part)]).unwrap()).to_vec();
+        v.truncate(v.len() - 4);
+        let n = v.len();
+        v[n - 8..].fill(0xff);
+        v.extend(crc32c::crc32c(&v).to_le_bytes());
+        let b = Batch::parse(v.into()).unwrap();
+        assert!(b.try_events().is_err());
+        b.bytes
     }
 
     /// "a"'s batch at 1: x, then z.
@@ -4624,6 +4811,7 @@ mod model_rebuild {
                                         id,
                                         domain: String::new(),
                                         addr: addr.into(),
+                                        group: None,
                                     };
                                     let others = also.iter().map(|a| m(1, a));
                                     json(ControlResp::Nodes {
@@ -4637,6 +4825,7 @@ mod model_rebuild {
                                     match (time_ms == u64::MAX, back) {
                                         (true, _) if matches!(read, Read::Lacks) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
                                                 generation: 0,
@@ -4645,6 +4834,7 @@ mod model_rebuild {
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 3),
@@ -4656,6 +4846,7 @@ mod model_rebuild {
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
                                             generation: 0,
@@ -4665,6 +4856,7 @@ mod model_rebuild {
                                             let by =
                                                 |w: &str| at(w, (timed_at(w) < time_ms) as u64);
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
                                                 generation: 0,
@@ -4673,6 +4865,7 @@ mod model_rebuild {
                                         }
                                         (false, true) if let Read::Gap(from) = read => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 1),
@@ -4687,6 +4880,7 @@ mod model_rebuild {
                                         (false, _) if time_ms == 0 => panic!("a window from 0"),
                                         (false, true) if matches!(read, Read::Old) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 1),
@@ -4698,12 +4892,14 @@ mod model_rebuild {
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
                                             generation: 0,
                                             gaps: vec![],
                                         }),
                                         (false, false) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
@@ -4765,6 +4961,14 @@ mod model_rebuild {
                                             vec![5, 0, 0, 0].into(),
                                         ),
                                         _ if past("a") && past("b") => batches(&[]),
+                                        Read::ChunkDamaged => batches(&[damaged("a", b"x")]),
+                                        Read::Chunk(tag) => {
+                                            let a = (!past("a")).then(|| tagged("a", b"x", tag));
+                                            let b = tagged("b", b"x", crate::chunks::WHOLE);
+                                            let c = tagged("c", b"y", crate::chunks::WHOLE);
+                                            let all: Vec<_> = a.into_iter().chain([b, c]).collect();
+                                            batches(&all)
+                                        }
                                         Read::Batches | Read::Lacks | Read::Old if past("a") => {
                                             batches(&[keyed("b", b"x"), keyed("c", b"y")])
                                         }
@@ -4785,6 +4989,7 @@ mod model_rebuild {
                                         }
                                         Read::Gone => return,
                                         Read::Unexpected => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
@@ -5166,6 +5371,32 @@ mod model_rebuild {
         assert_eq!(r.duplicates_skipped(), 0);
     }
 
+    /// Why (rule `rebuild_complete`, crates/models/src/chunked_read.rs): a chunked consumer
+    /// resumed past the last chunk of an event whose first it cannot read back may never have
+    /// had the event: "b"'s whole copy is delivered. Past a copy read back whole, it is skipped.
+    #[tokio::test]
+    async fn a_chunked_rebuild_indexes_only_events_it_reads_back_whole() {
+        use crate::chunks::{LAST, WHOLE};
+        for (tag, want) in [(WHOLE, &["c"][..]), (LAST, &["b", "c"])] {
+            let mut r = opened_at(&node(100, Read::Chunk(tag), true).await, 1);
+            r.set_chunked(true);
+            let evs = r.poll(1 << 20).await.unwrap();
+            let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
+            assert_eq!(from, want, "past a chunk of tag {tag}");
+        }
+    }
+
+    /// Why (rule `whole`): a chunked consumer reads the events of what it reads back, not their
+    /// keys only. A batch it cannot read is no window: it waits, as for bytes that are no batch,
+    /// rather than let the later copy through.
+    #[tokio::test]
+    async fn a_chunked_rebuild_that_cannot_read_a_batch_delivers_nothing() {
+        let mut r = opened_at(&node(100, Read::ChunkDamaged, true).await, 1);
+        r.set_chunked(true);
+        let e = r.poll(1 << 20).await.unwrap_err();
+        assert!(format!("{e:#}").contains("waits"), "{e:#}");
+    }
+
     /// Why (an earlier change's review): a consumer's window holds no more ids than its own cap (1M by
     /// default, about 45 MB) or a lower one it is set to, whatever its nodes keep.
     #[tokio::test]
@@ -5257,7 +5488,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest`, `Position` and `CursorAt`.
+    /// `answer` to `Latest` and `Position`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -5286,9 +5517,7 @@ mod props_latest {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice(&f.body).unwrap() {
-                                Control::Latest { .. }
-                                | Control::Position { .. }
-                                | Control::CursorAt { .. } => {
+                                Control::Latest { .. } | Control::Position { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
@@ -5494,29 +5723,12 @@ mod props_latest {
     /// when `time` is some.
     fn at(seq: u64, time: Option<u64>) -> ControlResp {
         ControlResp::Cursor {
+            taken: vec![],
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
             generation: 0,
             gaps: vec![],
         }
-    }
-
-    /// Why: a consumer opened at a time starts at the cursor its node answers for that time
-    /// (`CursorAt`), and an answer of no cursor fails rather than starting anywhere.
-    #[tokio::test]
-    async fn a_consumer_opened_at_a_time_starts_at_the_cursor_answered_for_it() {
-        let node = latest_node(at(7, None)).await;
-        let client = Client::connect(&[node], "tok").unwrap();
-        let c = client.consumer("s", "g", Start::Time(5)).await.unwrap();
-        assert_eq!(c.cursor().values().copied().collect::<Vec<_>>(), [7]);
-        let node = latest_node(ControlResp::Committed).await;
-        let client = Client::connect(&[node], "tok").unwrap();
-        let e = client
-            .consumer("s", "g", Start::Time(5))
-            .await
-            .err()
-            .unwrap();
-        assert!(format!("{e:#}").contains("unexpected"), "{e:#}");
     }
 
     /// Why: a commit is acknowledged on two of three nodes, and the third, just restarted and
@@ -5537,6 +5749,7 @@ mod props_latest {
             latest_node(at(18, Some(2))).await,
         );
         let nothing = latest_node(ControlResp::Cursor {
+            taken: vec![],
             cursor: None,
             order: vec![],
             generation: 0,
@@ -6598,6 +6811,7 @@ mod model_send_order {
                                     id: 0,
                                     domain: String::new(),
                                     addr: String::new(),
+                                    group: None,
                                 };
                                 let r = ControlResp::Nodes {
                                     nodes: vec![m],
@@ -7010,5 +7224,209 @@ mod model_chunked_dedup {
             assert!(!waits(&mut p).await);
             p.sync().await.unwrap();
         });
+    }
+}
+
+/// A reader of chunked events over logs that hold an event twice, against the promise the
+/// ChunkedRead model checks (crates/models/src/chunked_read.rs, `Once` and `Read`): an event it
+/// can put back together is delivered, once.
+#[cfg(test)]
+mod model_chunked_read {
+    use super::*;
+    use crate::chunks::ABORT;
+    use proptest::prelude::*;
+
+    /// The batch at `first` of `writer`'s log: tagged chunks under their keys, as a producer
+    /// sends them.
+    fn batch(writer: &str, first: usize, chunks: &[(Vec<u8>, Vec<u8>)]) -> Bytes {
+        let log = LogId {
+            stream: "s".into(),
+            writer: writer.into(),
+            epoch: 1,
+        };
+        let evs: Vec<_> = chunks.iter().map(|(k, c)| (0, &k[..], &c[..])).collect();
+        Batch::encode_keyed(&log, first as u64, &evs).unwrap()
+    }
+
+    /// The chunks of `payload` under `id`, 4 bytes each, keyed as `Producer::send` keys them.
+    fn cut(id: &str, payload: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let key = |tag| match tag {
+            WHOLE => dedup_key(id.as_bytes()),
+            LAST => chunked_key(id.as_bytes()),
+            _ => vec![],
+        };
+        chunks(payload, 4).map(|c| (key(c[0]), c)).collect()
+    }
+
+    fn answer(batches: &[Bytes]) -> Bytes {
+        let one = |b: &Bytes| [&(b.len() as u32).to_le_bytes()[..], b].concat();
+        batches.iter().flat_map(one).collect::<Vec<u8>>().into()
+    }
+
+    fn reader(parts: bool) -> Consumer {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut c = client.consumer_at("s", Default::default());
+        c.set_chunked(true);
+        c.set_parts(parts);
+        c.seen = Some(Seen::new(60_000, 1_000));
+        c
+    }
+
+    /// Why: the nodes' dedup is best effort, so a stream may hold an event twice, in one chunk or
+    /// several: a reader delivers it once within the dedup window, as it does an event of a
+    /// producer that is not chunked, and again past it.
+    #[test]
+    fn an_event_the_nodes_stored_twice_is_read_once() {
+        for payload in [&b"abc"[..], b"several chunks"] {
+            let copies = ["a", "b"].map(|w| batch(w, 0, &cut("id", payload)));
+            for (apart, want) in [(59_999, 1), (60_000, 2)] {
+                let mut c = reader(false);
+                let got = c.take(answer(&copies), Some(&[1, 1 + apart])).unwrap();
+                let got = got.unwrap();
+                assert_eq!(got.len(), want, "{apart} ms apart");
+                assert!(got.iter().all(|e| e.payload[..] == *payload));
+                assert_eq!(c.duplicates_skipped(), 2 - want as u64);
+                assert!(c.cursor() == c.read_position(), "past both");
+            }
+        }
+    }
+
+    /// Why: a reader of parts shows an event as it comes, so it learns only at its last chunk
+    /// that it had it: it is told so, as of a copy the nodes dropped. A copy of one chunk it is
+    /// not shown at all.
+    #[test]
+    fn a_reader_of_parts_is_told_that_a_second_copy_ended() {
+        let mut c = reader(true);
+        let copies = ["a", "b"].map(|w| batch(w, 0, &cut("id", b"several")));
+        let got = c.take(answer(&copies), None).unwrap().unwrap();
+        let tags: Vec<u8> = got.iter().map(|e| e.payload[0]).collect();
+        assert_eq!(tags, [1, LAST, 1, ABORT]);
+        assert_eq!(got[3].payload[..], [ABORT]);
+        let copies = ["c", "d"].map(|w| batch(w, 0, &cut("one", b"x")));
+        let got = c.take(answer(&copies), None).unwrap().unwrap();
+        assert_eq!(got.len(), 1);
+    }
+
+    /// Why: a position may be inside a batch. The events from it on are not delivered yet: one
+    /// that claimed its id at the start would be skipped when it is read, and lost.
+    #[test]
+    fn an_event_past_the_position_claims_nothing_at_a_start() {
+        let two = [cut("x", b"1"), cut("y", b"2")].concat();
+        let b = Batch::parse(batch("a", 0, &two)).unwrap();
+        let mut seen = Seen::new(60_000, 10);
+        (seen.index_back(&b, 1, 1, Some(&mut Default::default()))).unwrap();
+        assert!(!seen.admit(&dedup_key(b"x"), 1));
+        assert!(seen.admit(&dedup_key(b"y"), 1));
+    }
+
+    /// Why: an SDK of 0.9.0 and before puts the id on an event's first chunk. A reader looks an id
+    /// up at the event's end only: one that did at its first chunk would leave a reader of parts
+    /// with parts of an event it never saw begin.
+    #[test]
+    fn an_event_keyed_at_its_first_chunk_is_read_in_all_its_parts() {
+        let mut chunks = cut("id", b"several");
+        chunks[0].0 = dedup_key(b"id");
+        chunks[1].0 = vec![];
+        let copies = ["a", "b"].map(|w| batch(w, 0, &chunks));
+        let mut c = reader(true);
+        let got = c.take(answer(&copies), None).unwrap().unwrap();
+        let tags: Vec<u8> = got.iter().map(|e| e.payload[0]).collect();
+        assert_eq!(tags, [1, LAST, 1, LAST]);
+    }
+
+    /// Why: an owner's log holds its events raw, in a stream read as chunked too: one read back
+    /// claims its id as it did when it was delivered.
+    #[test]
+    fn an_owner_s_raw_event_read_back_claims_its_id() {
+        let raw = [(b"id".to_vec(), b"raw".to_vec())];
+        let b = Batch::parse(batch(crate::proto::OWNER, 0, &raw)).unwrap();
+        let mut seen = Seen::new(60_000, 10);
+        (seen.index_back(&b, 1, 1, Some(&mut Default::default()))).unwrap();
+        assert!(!seen.admit(b"id", 1));
+    }
+
+    proptest! {
+        /// Why: whatever copies of its events a stream holds, wherever retention cut a log (inside
+        /// an event too) and however the logs are read beside each other, a reader delivers every
+        /// event it can read whole from some copy, once, one that goes on from another's position
+        /// too. A copy it cannot read whole claims nothing, or the event would be lost with a
+        /// whole copy there to read.
+        #[test]
+        fn an_event_whole_in_some_copy_is_delivered_once(
+            sizes in prop::collection::vec(0usize..14, 1..5),
+            sent in prop::collection::vec(prop::collection::vec(any::<prop::sample::Index>(), 0..6), 2..4),
+            cuts in prop::collection::vec(any::<prop::sample::Index>(), 3),
+            per_batch in 1usize..4,
+            turns in prop::collection::vec(any::<prop::sample::Index>(), 60),
+            polls in 1usize..5,
+            restarts in prop::option::of(0usize..12),
+        ) {
+            let payload = |i: usize| vec![i as u8; sizes[i]];
+            let mut whole = vec![false; sizes.len()];
+            let mut logs = vec![];
+            for (w, events) in sent.iter().enumerate() {
+                let events: Vec<usize> = events.iter().map(|e| e.index(sizes.len())).collect();
+                let mut log = vec![];
+                let mut begins = vec![];
+                for &i in &events {
+                    begins.push((log.len(), i));
+                    log.extend(cut(&format!("id{i}"), &payload(i)));
+                }
+                // (retention takes whole batches from the log's start)
+                let cut_at = cuts[w].index(log.len() / per_batch + 1) * per_batch;
+                for &(_, i) in begins.iter().filter(|b| b.0 >= cut_at) {
+                    whole[i] = true;
+                }
+                let batches: std::collections::VecDeque<Bytes> = (log.chunks(per_batch).enumerate())
+                    .map(|(n, c)| batch(&format!("w{w}"), n * per_batch, c))
+                    .skip(cut_at / per_batch)
+                    .collect();
+                logs.push(batches);
+            }
+            let mut read = vec![];
+            for t in &turns {
+                if let Some(b) = { let n = logs.len(); logs[t.index(n)].pop_front() } {
+                    read.push(b);
+                }
+            }
+            read.extend(logs.into_iter().flatten());
+            let stored = read.clone();
+            let mut c = reader(false);
+            let mut got = vec![0; sizes.len()];
+            let mut nth = 0..;
+            while !read.is_empty() {
+                // another process goes on from its position, what that is past read back
+                if nth.next() == restarts {
+                    let at = c.cursor().clone();
+                    c = reader(false);
+                    let mut logs = Some(Default::default());
+                    read = stored.clone();
+                    read.retain(|b| {
+                        let b = Batch::parse(b.clone()).unwrap();
+                        let to = at.get(&b.id.log).copied().unwrap_or(0);
+                        if b.id.first_seq < to {
+                            let seen = c.seen.as_mut().unwrap();
+                            seen.index_back(&b, to, wall_ms(), logs.as_mut()).unwrap();
+                        }
+                        b.end_seq() > to
+                    });
+                    (c.cursor, c.resume) = (at.clone(), at);
+                    continue;
+                }
+                let bs: Vec<Bytes> = read.drain(..polls.min(read.len())).collect();
+                for e in c.take(answer(&bs), None).unwrap().unwrap() {
+                    let i = (0..sizes.len()).find(|&i| e.payload[..] == payload(i)[..]);
+                    prop_assert!(i.is_some(), "never sent");
+                    // (two events of no bytes are told apart by none)
+                    if !e.payload.is_empty() {
+                        got[i.unwrap()] += 1;
+                    }
+                }
+            }
+            prop_assert!(c.refused().is_none());
+            for (i, &n) in got.iter().enumerate().filter(|(i, _)| sizes[*i] > 0) {
+                prop_assert_eq!(n, whole[i] as usize, "event {}", i);
+            }
+        }
     }
 }

@@ -609,9 +609,13 @@ impl Store {
             out.push((x.lsn, l.id.clone(), x.first + x.e.count as u64));
             true
         });
-        let read = read.and(walk);
-        if let Err(e) = read {
-            tracing::error!("reading the index of stream {stream}: {e}");
+        // (as a batch that does not read: nothing read is an error, not the stream's end)
+        if let Err(e) = read.and(walk) {
+            let e = format!("reading the index of stream {stream}: {e}");
+            tracing::error!("{e}");
+            if out.is_empty() {
+                return Err(e);
+            }
         }
         #[cfg(test)]
         if let Some(f) = BEFORE_READ.with(|h| h.borrow_mut().take()) {
@@ -697,6 +701,37 @@ impl Store {
             c.entry(l.id).or_insert(l.high.max(l.trimmed));
         }
         c
+    }
+
+    /// What the node holds of each of the stream's writer logs, by (writer, epoch): where one is
+    /// whole to, the end of what is durable, and the ranges it forgot (for a copy of the stream,
+    /// `LocalNode::import`).
+    pub fn logs_held(
+        &self,
+        stream: &str,
+    ) -> Res<BTreeMap<(String, u64), leader0_wire::import::HeldLog>> {
+        let mut g = self.inner.lock();
+        g.wake(&self.db, &self.reader, stream, true)?;
+        let retired = self.retired_logs(&g, Some(stream), &HashMap::new());
+        let here = (g.streams.get(stream).into_iter()).flat_map(|s| &s.logs);
+        let logs = here.map(|&ix| &g.logs[ix as usize]).chain(&retired);
+        let held = logs.map(|l| {
+            let f = Self::frontier_of(l);
+            let gone = match l.gone.is_empty() {
+                true if l.trimmed > 0 => vec![(0, l.trimmed)],
+                _ => l.gone.clone(),
+            };
+            let (writer, epoch) = (l.id.writer.clone(), l.id.epoch);
+            let held = leader0_wire::import::HeldLog {
+                writer: writer.clone(),
+                epoch,
+                gone,
+                whole: f.contiguous,
+                end: f.high.max(l.trimmed),
+            };
+            ((writer, epoch), held)
+        });
+        Ok(held.collect())
     }
 
     /// What a reader's fold asks each node (the CursorBound model in crates/models/src/cursor.rs, Ask): per writer log of

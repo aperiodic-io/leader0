@@ -39,9 +39,15 @@ jobs:
               || { echo "::error::$(git log -1 --format='%h %s' "$c"): no Signed-off-by (git commit -s)"; bad=1; }
           done
           exit $bad
+      - name: The scripts that check several pull requests as one
+        if: ${{ !cancelled() }}
+        run: scripts/train-check.sh test && scripts/acceptance.py test
       - name: Every file is some workflow's
         if: ${{ !cancelled() }}
         run: scripts/ci-paths.py test
+      - name: The scripts that say which head was green
+        if: ${{ !cancelled() }}
+        run: scripts/green-since.sh test
       # GitHub reads `paths` against the first files of a large change alone (300, then 3,000 as its
       # documentation has it), so one past them may start no workflow. Such a pull request needs a
       # run of each workflow that its whole change calls for, by hand if need be, and then green

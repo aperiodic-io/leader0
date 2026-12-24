@@ -35,6 +35,12 @@ impl<T: Tenancy> NodeOf<T> {
             ack.status = AckStatus::Unknown;
             return ack;
         }
+        // (nor one an owner may have fenced before this node lost its disk: `take_fences`)
+        let plain = fenced && batch.id.log.writer != OWNER;
+        if plain && !self.knows_fence(&batch.id.log.stream).await {
+            ack.status = AckStatus::Unknown;
+            return ack;
+        }
         // (one it takes by an earlier list alone is one it hands off again, though it handed the
         // stream off before: `hand_off` goes by `leaving`, and the model's Release by what the
         // node holds, whenever)
@@ -76,7 +82,7 @@ impl<T: Tenancy> NodeOf<T> {
         // (before it is stored: then its epoch is its writer's newest here). Limitation: taken
         // once an epoch, so a copy this node then fails to store leaves them held, the window
         // long; release on a later copy too if replicas failing a store turn out common
-        let dedup = self.local.dedup.lock().is_some();
+        let dedup = self.local.dedup.is_some();
         let gaps = match dedup {
             true => self.local.store.stranded_by(&batch.id.log),
             false => vec![],
@@ -85,9 +91,8 @@ impl<T: Tenancy> NodeOf<T> {
         // the origin decided; record the ids it kept, so this node dedups too after a failover,
         // once this node holds them: ids of a batch it refused would drop a later batch's events
         // as duplicates of events it never stored (the Replication model in crates/models/src/mesh_a.rs, `Refuse`)
-        if let (Ok(Local::Stored | Local::Duplicate), Some(d)) =
-            (&stored, self.local.dedup.lock().as_mut())
-        {
+        if let (Ok(Local::Stored | Local::Duplicate), Some(d)) = (&stored, &self.local.dedup) {
+            let d = &mut *d.lock();
             // as the origin released the ids its writer's older epochs left past their gaps
             self.local.release_stranded(d, &batch.id.log.stream, gaps);
             let ds: Vec<u64> = digests(&batch).into_iter().map(|(_, h)| h).collect();
@@ -179,6 +184,21 @@ impl<T: Tenancy> NodeOf<T> {
         bytes: Bytes,
         targets: Vec<Arc<Peer>>,
     ) -> Ack {
+        self.append_waiting(copies, vec![], bytes, targets, vec![])
+            .await
+    }
+
+    /// `append_timed`, acknowledged once each node of `all` holds it, if it names any, in place of
+    /// as many by each list (`joint`). `leaving`: nodes it goes to as well, whose copies are none of
+    /// `copies`.
+    pub(super) async fn append_waiting(
+        self: &Arc<Self>,
+        copies: u8,
+        all: Vec<u32>,
+        bytes: Bytes,
+        targets: Vec<Arc<Peer>>,
+        leaving: Vec<Arc<Peer>>,
+    ) -> Ack {
         let crc = batch_ident(&bytes);
         let reject = Ack {
             status: AckStatus::Rejected,
@@ -196,6 +216,16 @@ impl<T: Tenancy> NodeOf<T> {
             let unknown = Ack {
                 status: AckStatus::Unknown,
                 ..reject.clone()
+            };
+            return unknown;
+        }
+        // (nor a plain batch of a stream an owner may have fenced before this node lost its
+        // disk: `take_fences`)
+        let plain = batch.id.log.writer != OWNER;
+        if plain && !self.knows_fence(&batch.id.log.stream).await {
+            let unknown = Ack {
+                status: AckStatus::Unknown,
+                ..reject
             };
             return unknown;
         }
@@ -281,7 +311,9 @@ impl<T: Tenancy> NodeOf<T> {
         // the stream's nodes by each list since this node settled too (rule `joint_fanout`):
         // their copies count toward `joint`, not toward `copies` by its list (`Confine`): no
         // domain bit
-        let also = self.fan_also(&batch.id.log.stream, &targets);
+        let mut also = self.fan_also(&batch.id.log.stream, &targets);
+        // (a delete's, whose record is of a stream of the nodes' own: none of `fan_also`'s)
+        also.extend(leaving);
         let mut domains = vec![self.members().domain.clone()];
         domains.extend(targets.iter().map(|p| p.cfg.domain.clone()));
         let mut bits = domain_bits(&domains);
@@ -310,7 +342,10 @@ impl<T: Tenancy> NodeOf<T> {
             .collect();
         let fanned_out = !peers.is_empty();
         let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
-        fan.joint = self.joint(&batch.id.log.stream, copies);
+        fan.joint = match all.len() {
+            0 => self.joint(&batch.id.log.stream, copies),
+            n => vec![(all, n)],
+        };
         let (mut reply, mut tail): (Option<Ack>, _) = (None, None);
         {
             let mut local_fut = std::pin::pin!(self.local_or(&batch, submitted, early));
@@ -1089,6 +1124,7 @@ mod props {
                         id: j,
                         domain: domains[j as usize].into(),
                         addr: format!("tcp://{}", addrs[j as usize]).parse().unwrap(),
+                        group: None,
                     })
                     .collect();
                 c.rpc_timeout_ms = 5000;
@@ -1155,13 +1191,10 @@ mod props {
                         while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                             // (a list, as a peer answers a node that looks before its first
                             // acknowledgement)
-                            let placement = || {
-                                serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
-                            };
-                            if f.kind == Kind::Control && placement() {
+                            if f.kind == Kind::Control
+                                && let Some(r) = crate::node::tests::empty_peer_answer(&f.body)
+                            {
                                 let mut out = BytesMut::new();
-                                let r = crate::node::tests::list_answer();
                                 Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
                                 s.write_all(&out).await.unwrap();
                                 continue;
@@ -1188,6 +1221,7 @@ mod props {
                         id: j,
                         domain: ["b", "c"][j as usize - 1].into(),
                         addr: format!("tcp://{}", silent().await).parse().unwrap(),
+                        group: None,
                     });
                 }
                 (c.rpc_timeout_ms, c.inflight_bytes) = (1000, room);
@@ -1305,6 +1339,10 @@ mod props {
                                     Control::Placement { .. } => {
                                         (Kind::ControlResp, crate::node::tests::list_answer())
                                     }
+                                    Control::Fences { .. } => (
+                                        Kind::ControlResp,
+                                        crate::node::tests::empty_peer_answer(&f.body).unwrap(),
+                                    ),
                                     c => {
                                         seen.lock().push(c);
                                         (Kind::ControlResp, Bytes::new())
@@ -1325,6 +1363,7 @@ mod props {
                 id: 1,
                 domain: "b".into(),
                 addr: format!("tcp://{at}").parse().unwrap(),
+                group: None,
             }];
             (c.target_copies, c.segment_size) = (2, 1 << 20);
             let node = Node::open(c).await.unwrap();
@@ -1461,13 +1500,10 @@ mod props {
                         while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                             // (a list, as a peer answers a node that looks before its first
                             // acknowledgement)
-                            let placement = || {
-                                serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
-                            };
-                            if f.kind == Kind::Control && placement() {
+                            if f.kind == Kind::Control
+                                && let Some(r) = crate::node::tests::empty_peer_answer(&f.body)
+                            {
                                 let mut out = BytesMut::new();
-                                let r = crate::node::tests::list_answer();
                                 Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
                                 s.write_all(&out).await.unwrap();
                                 continue;
@@ -1505,6 +1541,7 @@ mod props {
                 id,
                 domain: ["", "b", "c", "d"][id as usize].into(),
                 addr: format!("tcp://{at}").parse().unwrap(),
+                group: None,
             }
         }
     }

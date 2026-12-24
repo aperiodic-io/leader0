@@ -3629,12 +3629,15 @@ mod model {
                     id: 1,
                     domain: "d".into(),
                     addr: "tcp://n1:7000".into(),
+                    group: None,
                 }],
                 rules: crate::proto::Rules {
+                    zones: false,
                     scheme: 1,
                     target_copies: 3,
                     copies: Default::default(),
                     owned: Default::default(),
+                    groups: vec![],
                 },
             };
             // (formed: every node has confirmed its copy)

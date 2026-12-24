@@ -34,6 +34,7 @@ use crate::proto::{
 };
 use crate::smallmap::SmallMap;
 use crate::summary::{Checkpoint, Db, LogSum, StreamSum, encode_checkpoint};
+use crate::timed::Timed;
 use anyhow::Context;
 use leader0_storage::record::Meta;
 use leader0_storage::{Lsn, Reader};
@@ -1150,7 +1151,7 @@ pub type RawTailItem = (LogId, u64, u64, bytes::Bytes);
 type TailPick = (Lsn, LogId, u64, u64);
 
 pub struct Store {
-    inner: Mutex<Inner>,
+    inner: Timed<Inner>,
     /// Taken alone, or after `inner` (a checkpoint), never before it.
     peers: Mutex<PeerState>,
     /// Taken alone, or after `inner` (a wake-up), never before it.
@@ -1240,6 +1241,11 @@ impl Store {
         self.inner.lock().streams.contains_key(stream)
     }
 
+    /// What was waited for the store's lock, and who held it longest.
+    pub fn waits(&self) -> &Arc<crate::timed::Waits> {
+        &self.inner.waits
+    }
+
     pub fn streams_in_ram(&self) -> Vec<String> {
         self.inner.lock().streams.keys().cloned().collect()
     }
@@ -1278,11 +1284,11 @@ impl Store {
     }
 
     /// The log's durable batches from sequence `from`, at most `max`: (first sequence, events,
-    /// identity), in sequence order. An error: its index did not read, and what it holds is
+    /// identity), in sequence order. An error: its index or its stream's summary did not read, and what it holds is
     /// not known (a node that hands the stream off must not take a part for the whole).
     pub fn ids(&self, log: &LogId, from: u64, max: usize) -> Result<Vec<(u64, u32, u64)>, String> {
         let mut g = self.inner.lock();
-        self.wake_log(&mut g, log, false);
+        self.wake_or(&mut g, log)?;
         let mut out = vec![];
         let Some((ix, _)) = g.log(log) else {
             return Ok(out);
@@ -1682,7 +1688,7 @@ mod model_news;
 /// checkpoint only while its retention left it, and from then on retention keeps it. Whatever
 /// the schedule, a checkpoint the node took is one it holds.
 #[cfg(all(test, shuttle))]
-mod model_shuttle;
+pub(crate) mod model_shuttle;
 
 /// Why: `log_hash` is seeded per process, so no client can pick names whose hashes clash in
 /// `Inner::fast`: unseeded, a writer's hash was the same in every node and every run, and

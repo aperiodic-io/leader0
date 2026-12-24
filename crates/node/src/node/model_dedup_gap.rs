@@ -65,7 +65,11 @@ async fn an_event_stranded_past_a_gap_is_read_once_its_writer_resends_it_in_a_ne
 /// named before them.
 async fn starts(node: &Arc<Node>, time_ms: u64) -> (WireCursor, WireCursor) {
     let stream = "s".into();
-    let at = Control::CursorAt { stream, time_ms };
+    let at = Control::CursorAt {
+        stream,
+        time_ms,
+        settled: false,
+    };
     match node.control(at, Ident::Client).await.unwrap() {
         ControlResp::Cursor { cursor, gaps, .. } => (cursor.unwrap(), gaps),
         r => panic!("{r:?}"),
@@ -108,6 +112,43 @@ async fn a_node_names_the_gap_before_the_position_it_answers_a_time_with() {
     append(&node, keyed("r", 1, 51, b"u")).await;
     let (pos, gaps) = starts(&node, from).await;
     assert_eq!((pos[2].clone(), gaps), (at("r", 51), vec![]));
+}
+
+/// Why (rule `taken` of crates/models/src/start_time.rs): a node's position for a time tells a
+/// reader that what is before it was logged before then, and the reader starts there though
+/// another node answers less. Retention took p's first two batches here, whenever they were
+/// logged: another node may hold them still. The node says so of `p`, not of `q`; nor of the end,
+/// which is past every batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_names_the_logs_whose_batches_before_a_time_s_position_retention_took() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    append(&node, keyed("p", 1, 0, b"a")).await;
+    append(&node, keyed("p", 1, 1, b"b")).await;
+    let floor = node.store.durable_len();
+    append(&node, keyed("p", 1, 2, b"c")).await;
+    append(&node, keyed("q", 1, 0, b"d")).await;
+    let ask = async |time_ms| {
+        let stream = "s".into();
+        let at = Control::CursorAt {
+            stream,
+            time_ms,
+            settled: false,
+        };
+        match node.control(at, Ident::Client).await.unwrap() {
+            ControlResp::Cursor { cursor, taken, .. } => (cursor.unwrap(), taken),
+            r => panic!("{r:?}"),
+        }
+    };
+    let at = |w: &str, seq| (w.to_string(), 1, seq);
+    assert_eq!(ask(0).await, (vec![at("p", 0), at("q", 0)], vec![]));
+    node.store.trim(floor);
+    let start = vec![at("p", 2), at("q", 0)];
+    assert_eq!(ask(0).await, (start, vec![at("p", 2)]));
+    assert_eq!(ask(u64::MAX).await.1, []);
+    // (nor once retention took all of both logs: the end is where they end, whoever took what)
+    node.store.trim(node.store.durable_len());
+    assert_eq!(ask(u64::MAX).await, (vec![at("p", 3), at("q", 1)], vec![]));
 }
 
 /// Why: the writer's newest epoch here counts only durable batches, so each batch of the

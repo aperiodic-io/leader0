@@ -441,20 +441,19 @@ mod model_event {
     }
 
     /// Why: a node that takes a connection and answers nothing (frozen) says nothing of the
-    /// event. With another that says it is gone, the reader hears so within its timeout; with
-    /// the frozen node alone it is an error.
+    /// event. With another that says it is gone, the reader hears so once its timeout is over,
+    /// however many are frozen; with the frozen node alone it is an error.
     #[tokio::test]
     async fn a_frozen_node_does_not_keep_a_reader_from_hearing_an_event_is_gone() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let frozen = format!("tcp://{}", l.local_addr().unwrap());
         let t = std::time::Duration::from_secs(6);
-        let addrs = [frozen.clone(), node(Says::Gone).await];
-        let client = Client::connect_with_timeout(&addrs, "tok", t).unwrap();
-        let got = tokio::time::timeout(t, client.event("s", "w", 1, 0)).await;
-        assert_eq!(got.expect("within the timeout").unwrap(), None);
-        // two of them, asked first: what the third says ends the wait
         let addrs = [frozen.clone(), frozen.clone(), node(Says::Gone).await];
         let client = Client::connect_with_timeout(&addrs, "tok", t).unwrap();
+        // (past the timeout: a limit of the same length is a race of the two)
+        let got = tokio::time::timeout(t * 7 / 6, client.event("s", "w", 1, 0)).await;
+        assert_eq!(got.expect("once the timeout is over").unwrap(), None);
+        // asked first, by one that waits less: what the third says ends the wait
         let log = LogId {
             stream: "s".into(),
             writer: "w".into(),

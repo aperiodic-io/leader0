@@ -958,6 +958,10 @@ pub enum Kind {
     /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11 (`OWNER_PROTOCOL`): a node of
     /// a version before it refuses the frame (an unknown kind).
     Owner = 19,
+    /// What a copy of a prefix's streams into another cluster asks of a node of either
+    /// (`import::Import`), and its answer (`import::Imported`, or `TimedBatches`), each
+    /// `encode_owner`'s body. A node of a version before it refuses the frame (an unknown kind).
+    Import = 20,
 }
 
 /// What a node answers a client's `Control::Promise` or `Control::Own` (an owner run by an SDK
@@ -998,6 +1002,7 @@ impl Kind {
             17 => Kind::TimedBatches,
             18 => Kind::ReplicateTimed,
             19 => Kind::Owner,
+            20 => Kind::Import,
             _ => bail!("unknown frame kind {v}"),
         })
     }
@@ -1092,10 +1097,12 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// a hello answer of 9 to 11 is still taken.
 /// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
 /// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
+/// 16: it names the logs whose batch before that position retention took (`taken`), by which a
+/// reader that starts at a time goes by another node's answer; a node of 13 names none.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 13;
+pub const PEER_PROTOCOL: u32 = 16;
 
 /// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
 /// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
@@ -1643,10 +1650,15 @@ pub enum Control {
     Ends {
         stream: String,
     },
-    /// A cursor at the first batch logged at or after `time_ms` (`u64::MAX`: the end).
+    /// A cursor at the first batch logged at or after `time_ms` (`u64::MAX`: the end). `settled`:
+    /// only from a node whose "nothing more" of the stream would count toward a reader's end
+    /// (ListChange rule `fewer_silent`, crates/models/src/lists.rs); others refuse. A node of a
+    /// version before it answers as if it were not asked.
     CursorAt {
         stream: String,
         time_ms: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settled: bool,
     },
     /// Store a reader group's position. A node keeps the join of a group's commits of its
     /// highest `generation` (the Resume model's rule A, crates/models/src/consumers.rs; per writer
@@ -1891,6 +1903,14 @@ pub enum Control {
     Owned {
         stream: String,
     },
+    /// The fences this node holds of owned streams, by name past `after`, `max` of them looked at:
+    /// `ControlResp::Fences`. A peer's that started with an empty data directory, and takes no
+    /// plain write of a stream before it knows whether an owner fenced it (OwnedWriter rule
+    /// `empty_asks`). A node before it answers an error, which tells the asker nothing.
+    Fences {
+        after: String,
+        max: u32,
+    },
 }
 
 impl Control {
@@ -2121,9 +2141,36 @@ pub fn decode_owner<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<(T, Byt
 /// name are read to their end (`store::position`).
 pub type WireCursor = Vec<(String, u64, u64)>;
 
+/// A node's fence of an owned stream (`ControlResp::Fences`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fence {
+    pub stream: String,
+    /// The highest epoch the node promised, or took a log of.
+    pub fence: u64,
+    /// The epoch of the owner whose log the node took; 0: it took none.
+    #[serde(default)]
+    pub owner: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlResp {
+    /// `Control::Fences`: those of a page, a deleted stream's left out, and the name to ask past
+    /// for the next (None: the last page).
+    Fences {
+        fences: Vec<Fence>,
+        /// The nodes of the lists the node went by since it last settled: none, it settled. One
+        /// that has not may be new to a stream an owner holds, whose nodes these are: that it
+        /// names no fence of it says nothing till they were asked too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        since: Vec<u32>,
+        /// The version of the list the node goes by, and a digest of its nodes and rules. One on
+        /// another list than the asker's, and no newer one, may be new to a stream by the
+        /// asker's, and does not say so.
+        list: (u64, u64),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
     Status(Status),
     Read {
         events: Vec<Event>,
@@ -2158,11 +2205,18 @@ pub enum ControlResp {
         /// To `CursorAt` of a time, the logs the node lacks the batches of just before the position
         /// it answers, each with the first sequence it lacks: a reader that rebuilds its dedup
         /// window from there takes another node first (rule `named` of
-        /// crates/models/src/dedup_read.rs). It is no refusal: the gap may never fill, on a node
-        /// that never held a log's start, which retention took elsewhere. Left out if there is
-        /// none, and by a node before it.
+        /// crates/models/src/dedup_read.rs), and one that starts at the time goes by the node no
+        /// further than the first it lacks (rule `gaps` of crates/models/src/start_time.rs). It is
+        /// no refusal: the gap may never fill, on a node that never held a log's start, which
+        /// retention took elsewhere. Left out if there is none, and by a node before it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gaps: WireCursor,
+        /// To `CursorAt` of a time, the logs whose batch just below the position it answers, or
+        /// below the gap it names, the node's retention took, each with that place: it cannot say
+        /// that the batch was logged before the time, and a reader that starts there goes by the
+        /// others (rule `taken` of crates/models/src/start_time.rs). Sent from peer protocol 16.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        taken: WireCursor,
     },
     /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
     /// retention took it to, one past the highest sequence it holds or has reserved); per
@@ -2382,6 +2436,16 @@ pub const PLACEMENT_SCHEME: u8 = 1;
 /// a plain writer's batch of an owned class while going by such a list.
 pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
 
+/// Placement groups (`Rules::groups`), with or without owned classes: a stream is on nodes of one
+/// group, which its name chooses from the groups' ids and weights (`placement::group_of`), and in
+/// the group as in a cluster of scheme 1. A node of a release before refuses the list, as it
+/// would place its streams over every node.
+pub const PLACEMENT_SCHEME_GROUPS: u8 = 3;
+
+/// Placement groups whose streams are spread over zones too (`Rules::zones`). (4 is not used: a
+/// list of it is refused.)
+pub const PLACEMENT_SCHEME_ZONES: u8 = 5;
+
 /// How a list of nodes places streams: part of the list, so every node that goes by the list
 /// places a stream alike whatever its own config says, and a node that does not know the
 /// scheme refuses the list (`Node::adopt_list`) and does not place streams by another.
@@ -2401,6 +2465,59 @@ pub struct Rules {
     /// list that drops one (`adopt_clean`). Empty, and left out, in a list of scheme 1.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub owned: std::collections::BTreeMap<String, bool>,
+    /// The placement groups, by id, ascending (`placement::check`). Empty, and left out, in a
+    /// list of no groups. (A list and not a map: these rules are read flattened, where a map's
+    /// integer keys do not read.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    /// Each node's failure domain is `region/zone/rack`, and a stream's nodes in its group are
+    /// spread over the group's zones, one a rack (`placement::nodes_by_zone`). False, and left
+    /// out, where a domain is a name that says nothing of another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zones: bool,
+}
+
+/// A placement group: nodes that share streams with one another and with no other node
+/// (`Member::group`; crates/models/src/groups.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u32,
+    /// Its share of the streams, beside the other groups' weights: the nodes it was laid out
+    /// with, unless the operator says otherwise. A node that dies or is replaced leaves it as it
+    /// is, so that no stream changes groups for it.
+    pub weight: u32,
+}
+
+impl Rules {
+    /// The scheme these rules are of, by what they name: a list says it (`scheme`), so that a
+    /// release that does not know it refuses the list.
+    pub fn scheme_of(&self) -> u8 {
+        match (self.groups.is_empty(), self.owned.is_empty()) {
+            _ if self.zones => PLACEMENT_SCHEME_ZONES,
+            (false, _) => PLACEMENT_SCHEME_GROUPS,
+            (true, false) => PLACEMENT_SCHEME_OWNED,
+            (true, true) => PLACEMENT_SCHEME,
+        }
+    }
+
+    /// Refuses rules that are not of the scheme they say: a release to come names there what this
+    /// one would leave out. So a scheme is a version of every record that holds a list.
+    pub fn known(&self) -> Result<(), String> {
+        if self.scheme == self.scheme_of() {
+            return Ok(());
+        }
+        Err(format!(
+            "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, \
+             {PLACEMENT_SCHEME_OWNED} with owned classes, {PLACEMENT_SCHEME_GROUPS} with \
+             placement groups, and {PLACEMENT_SCHEME_ZONES} with groups and zones",
+            self.scheme
+        ))
+    }
+
+    /// The most nodes a stream of any class is on.
+    pub fn most_copies(&self) -> u8 {
+        (self.copies.values().copied()).fold(self.target_copies, u8::max)
+    }
 }
 
 /// A list of nodes: one a node names in its page of streams (`PageOf`), or the one before the list
@@ -2439,6 +2556,10 @@ pub struct Member {
     pub id: u32,
     pub domain: String,
     pub addr: String,
+    /// Its placement group, one of the list's (`Rules::groups`). None, and left out, in a list
+    /// of no groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
 }
 
 /// What a node that asks another for its page of streams knows of the lists of nodes.
@@ -2964,6 +3085,7 @@ mod props {
             id,
             domain: String::new(),
             addr: String::new(),
+            group: None,
         };
         let said = |n, earlier| ControlResp::Nodes {
             nodes: (0..n).map(member).collect(),
@@ -3026,6 +3148,7 @@ mod props {
         (any::<u64>(), ids, any::<u8>(), copies).prop_map(
             |(version, ids, target_copies, copies)| {
                 let member = |id: u32| Member {
+                    group: None,
                     id,
                     domain: format!("d{id}"),
                     addr: format!("tcp://h{id}:1"),
@@ -3034,6 +3157,8 @@ mod props {
                     version,
                     nodes: ids.into_iter().map(member).collect(),
                     rules: Rules {
+                        zones: false,
+                        groups: Default::default(),
                         scheme: PLACEMENT_SCHEME,
                         target_copies,
                         copies,
@@ -3467,7 +3592,7 @@ mod props {
         /// list of a release before reads with none.
         #[test]
         fn a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none(owned in prop::collection::btree_map("[a-z]{1,3}/\\*", any::<bool>(), 0..3)) {
-            let r = Rules { scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone() };
+            let r = Rules { zones: false, scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![] };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("owned"), !owned.is_empty());
             prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
@@ -3801,7 +3926,7 @@ mod props {
                     // a kind that took its number would be misread there)
                     (16, k) => prop_assert!(k.unwrap_err().to_string().contains("frame kind 16 is reserved")),
                     (_, Ok(k)) => prop_assert_eq!(k as u8, v),
-                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17 | 18), "{}", e),
+                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17..=20), "{}", e),
                 }
             }
             prop_assert!(OLDEST_PEER_PROTOCOL < PEER_PROTOCOL);
@@ -3927,19 +4052,21 @@ mod props {
         fn a_position_says_its_order_and_an_answer_without_one_reads_with_none(
             order in prop::option::of((any::<u64>(), "[a-z\u{2028}]{0,4}", any::<u64>(), any::<u64>())),
             gaps in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
+            taken in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
         ) {
             let order: Vec<_> = order.into_iter().collect();
-            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone() };
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone(), taken: taken.clone() };
             let j = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(j.contains("order"), !order.is_empty());
             // (as the gaps a node names before a time's position)
             prop_assert_eq!(j.contains("gaps"), !gaps.is_empty());
+            prop_assert_eq!(j.contains("taken"), !taken.is_empty());
             match serde_json::from_str::<ControlResp>(&j).unwrap() {
-                ControlResp::Cursor { order: back, gaps: g, .. } => prop_assert_eq!((back, g), (order, gaps.clone())),
+                ControlResp::Cursor { order: back, gaps: g, taken: t, .. } => prop_assert_eq!((back, g, t), (order, gaps, taken)),
                 r => prop_assert!(false, "{r:?}"),
             }
             let old: ControlResp = serde_json::from_str(r#"{"op":"cursor","cursor":[["w",1,2]]}"#).unwrap();
-            let none = matches!(old, ControlResp::Cursor { order, gaps, .. } if order.is_empty() && gaps.is_empty());
+            let none = matches!(old, ControlResp::Cursor { order, gaps, taken, .. } if order.is_empty() && gaps.is_empty() && taken.is_empty());
             prop_assert!(none, "an answer without one reads with no order");
             let bad = r#"{"op":"cursor","cursor":null,"order":[[1,"w",2]]}"#;
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
@@ -4130,12 +4257,15 @@ mod props {
             }
         ));
         let rules = Rules {
+            zones: false,
+            groups: Default::default(),
             scheme: 1,
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
         };
         let nodes = vec![Member {
+            group: None,
             id: 3,
             domain: "d".into(),
             addr: "tcp://a:1".into(),
@@ -4166,11 +4296,14 @@ mod props {
         let list = ListBefore {
             version: 3,
             nodes: vec![Member {
+                group: None,
                 id: 7,
                 domain: "a".into(),
                 addr: "tcp://h:1".into(),
             }],
             rules: Rules {
+                zones: false,
+                groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 2,
                 copies: Default::default(),
@@ -4237,6 +4370,7 @@ mod props {
         assert_eq!(ControlResp::Committed.ends(), None);
         assert_eq!(
             ControlResp::Cursor {
+                taken: vec![],
                 order: vec![],
                 cursor: None,
                 generation: 0,
@@ -4284,6 +4418,7 @@ mod props {
         // stream's nodes; any other answer names no writer, and the commit is refused.
         let c = vec![("w".to_string(), 1, 2)];
         let answer = ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: Some(c.clone()),
             generation: 0,
@@ -4292,6 +4427,7 @@ mod props {
         assert_eq!(answer.cursor(), Some(c));
         assert_eq!(
             ControlResp::Cursor {
+                taken: vec![],
                 order: vec![],
                 cursor: None,
                 generation: 0,

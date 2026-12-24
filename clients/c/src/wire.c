@@ -707,6 +707,45 @@ bool cursor_from_json(const jval *v, l0_cursor *out) {
     return true;
 }
 
+/* moves log (w, epoch) of `c` on to `seq`, if it is not past it */
+static l0_status cursor_raise(l0_cursor *c, const centry *log, uint64_t seq) {
+    centry *e = cursor_find(c, log->writer, strlen(log->writer), log->epoch);
+    if (e && e->seq >= seq) return L0_OK;
+    return l0_cursor_set(c, log->writer, log->epoch, seq);
+}
+
+void start_clear(start_said *s) {
+    cursor_clear(&s->at);
+    cursor_clear(&s->gaps);
+    cursor_clear(&s->taken);
+}
+
+/* The start from n nodes' answers to a time (Rust's `start_at`, the StartTime model in
+ * crates/models/src/start_time.rs). Per writer log the furthest a node vouches for: all up to its
+ * position was sent before that time, or up to the first of the gap that ends there (rules
+ * `furthest`, `gaps`); nothing, if retention took the batch before it, logged whenever (rule
+ * `taken`). But no less than the least position answered, which an acknowledged batch logged since is
+ * at or past, on the node asked that holds it (rule `held`: a gap retention made everywhere never
+ * fills). Into `out`, empty. */
+l0_status start_at(const start_said *said, size_t n, l0_cursor *out) {
+    l0_status st = L0_OK;
+    for (size_t a = 0; a < n; a++)
+        for (size_t i = 0; !st && i < said[a].at.n; i++) {
+            const centry *log = &said[a].at.e[i];
+            size_t wlen = strlen(log->writer);
+            uint64_t least = log->seq;
+            for (size_t b = 0; b < n; b++) {
+                const centry *o = cursor_find(&said[b].at, log->writer, wlen, log->epoch);
+                if (o && o->seq < least) least = o->seq;
+            }
+            const centry *gap = cursor_find(&said[a].gaps, log->writer, wlen, log->epoch);
+            uint64_t vouched = gap && gap->seq < log->seq ? gap->seq : log->seq;
+            if (cursor_find(&said[a].taken, log->writer, wlen, log->epoch)) vouched = 0;
+            st = cursor_raise(out, log, vouched > least ? vouched : least);
+        }
+    return st;
+}
+
 /* ---- control requests ---- */
 
 void ctl_op(buf *b, const char *name) {

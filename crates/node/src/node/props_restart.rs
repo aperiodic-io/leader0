@@ -35,7 +35,7 @@ fn a_config_without_a_dedup_window_stores_a_keyed_duplicate() {
             let b = Batch::encode_keyed(&log, 0, &[(0, &b"t1"[..], &b"x"[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
         }
-        assert!(node.dedup.lock().is_none());
+        assert!(node.dedup.is_none());
         assert_eq!(node.store.totals().1, 2, "both events stored");
     });
 }
@@ -349,7 +349,7 @@ proptest! {
             let hot = node.store.hot_bytes();
             prop_assert!(hot <= relief_due(budget, 0), "{} B of streams in RAM", hot);
             let ids = keyed.iter().filter(|&&k| k).count();
-            let indexed = node.dedup.lock().as_ref().map(Streams::streams);
+            let indexed = node.dedup.as_ref().map(|d| d.lock().streams());
             prop_assert_eq!(indexed, Some(ids));
             // the same id again, in a batch of its own: dropped
             for i in (0..keyed.len()).filter(|&i| keyed[i]) {
@@ -394,7 +394,7 @@ proptest! {
             // (a few for the node's own streams and the filler, whatever "big" holds)
             let loads = node.store.hot_stats().loads;
             prop_assert!(loads <= 4, "{} summaries loaded by the restart", loads);
-            prop_assert_eq!(node.dedup.lock().as_ref().map(Streams::streams), Some(1));
+            prop_assert_eq!(node.dedup.as_ref().map(|d| d.lock().streams()), Some(1));
             Ok(())
         })?;
     }
@@ -953,4 +953,39 @@ fn a_restart_after_a_delete_s_rewrite_holds_the_window_s_ids() {
         assert!(node.append(1, keyed("b")).await.is_success());
         assert_eq!(node.dedup_dropped.load(Ordering::Relaxed), 1);
     });
+}
+
+/// Why (OwnedWriter rule `empty_asks`): the mark says the node lost the promises its streams
+/// database held, and must be told from a node that holds nothing yet. It stands from the
+/// database's first write, over restarts and what the node takes since, till cleared; and again
+/// once the database is rebuilt from the log, which holds no promise.
+#[tokio::test]
+async fn a_new_disk_is_marked_until_the_mark_is_cleared_and_a_rebuild_marks_it_again() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("streams.redb");
+    // (stopped before its first checkpoint)
+    drop(crate::summary::Db::open(&path, 1 << 20).unwrap());
+    let id = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    for seq in 0..2 {
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert!(node.store.db().unfenced().unwrap(), "start {seq}");
+        let b = Batch::encode(&id, seq, &[(seq, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.shutdown().await;
+    }
+    let node = Node::open(config(d.path())).await.unwrap();
+    node.store.db().clear_unfenced().unwrap();
+    node.shutdown().await;
+    drop(node);
+    let node = Node::open(config(d.path())).await.unwrap();
+    assert!(!node.store.db().unfenced().unwrap(), "cleared for good");
+    node.shutdown().await;
+    drop(node);
+    std::fs::remove_file(&path).unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    assert!(node.store.db().unfenced().unwrap(), "rebuilt from its log");
 }

@@ -7,8 +7,9 @@
 //! others. A node goes by a newer list at its own time (Adopt), takes the stream if its list
 //! gives it (Copy: a hand-off's or repair's), gives it up once each node its list places it on
 //! holds it (Release, `hand_off_stream`), and settles, forgetting its lists before (Settle,
-//! `NodeOf::hand_off`). Beside them one node lists: it asks each node once a round, in any order,
-//! and any of them may not answer (the others' steps go on between two answers).
+//! `NodeOf::hand_off`). Beside them one node lists: it asks each node once a round, all it knows of
+//! at once (`Listing::to_ask`) and then those their answers named. They answer in any order, and any
+//! of them may not (the others' steps go on between two answers).
 //!
 //! Invariant `Whole`: a list that is no error names the stream, unless a node settled without the
 //! nodes that alone held it (`leader0_settled_without`), or two nodes were silent in a
@@ -25,11 +26,11 @@
 //! - `rounds`: the nodes are asked as many times as lists were heard of. Off: once. A node asked
 //!   before it takes the stream and another asked once it gave it up both hold nothing. A stream
 //!   moves at most once for each list after the first, and each move hides it from one round.
-//! - `before`: once more than one list was heard of, a node also names the list it last settled
-//!   from. Off: a list all but one node settled from is not known of, if that one passed over it
-//!   and the others are settled or silent; and it holds the stream on nodes it alone names. Those
-//!   are asked, but their silence is no error: they may have been switched off since, and would
-//!   end every list while the next node joins.
+//! - `before`: once more than one list was heard of, a node asked after that also names the list it
+//!   last settled from. Off: a list all but one node settled from is not known of, if that one
+//!   passed over it and the others are settled or silent; and it holds the stream on nodes it alone
+//!   names. Those are asked, but their silence is no error: they may have been switched off since,
+//!   and would end every list while the next node joins.
 //! - `each_list`: the silent nodes are counted against each list. Off: against the asked node's
 //!   alone, and both nodes of an earlier list go unheard.
 //!
@@ -160,6 +161,10 @@ struct State {
     forgot: bool,
     /// This round's nodes asked, whether each answered.
     asked: [Option<bool>; NODES],
+    /// The nodes asked at once whose answers are to come, and whether they were told that the list
+    /// changes (rule `before`).
+    out: [bool; NODES],
+    told: bool,
     /// The lists heard of, the rounds done.
     heard: [Heard; LISTS],
     rounds: u8,
@@ -186,7 +191,7 @@ impl ListStreams {
             .contains(&n)
     }
 
-    /// The next node to ask joins the round in any order: those left of the lists heard of.
+    /// The nodes to ask next, all at once: those left of the lists heard of.
     fn to_ask(&self, s: &State) -> Vec<usize> {
         let scene = &self.scenes[s.scene as usize];
         let of = |n: &usize| {
@@ -208,7 +213,7 @@ impl ListStreams {
             let Node {
                 by, since, before, ..
             } = s.nodes[n];
-            let changing = s.heard.iter().filter(|h| **h != Heard::Not).count() > 1;
+            let changing = s.told;
             s.heard[by as usize] = Heard::By;
             if self.before && changing && before != NONE {
                 let h = &mut s.heard[before as usize];
@@ -218,6 +223,14 @@ impl ListStreams {
                 s.heard[l] = Heard::By;
             }
         }
+    }
+
+    /// Those left are asked at once, told what was heard till now.
+    fn asks(&self, mut s: State) -> State {
+        let left = self.to_ask(&s);
+        s.out = std::array::from_fn(|n| left.contains(&n));
+        s.told = s.heard.iter().filter(|h| **h != Heard::Not).count() > 1;
+        s
     }
 
     /// Every node of the lists heard of was asked, and none named the stream: the state after,
@@ -251,7 +264,7 @@ impl ListStreams {
         s.rounds += 1;
         let lists = s.heard.iter().filter(|h| **h != Heard::Not).count();
         s.short = !self.rounds || s.rounds as usize >= lists;
-        Some(s)
+        Some(self.asks(s))
     }
 }
 
@@ -271,6 +284,8 @@ impl Model for ListStreams {
             nodes: std::array::from_fn(node),
             forgot: false,
             asked: [None; NODES],
+            out: std::array::from_fn(|n| n == self.scenes[scene as usize].asked),
+            told: false,
             heard: [Heard::Not; LISTS],
             rounds: 0,
             short: false,
@@ -350,9 +365,9 @@ impl Model for ListStreams {
                 }
             }
         }
-        // Ask, and hear or not; the round ends with its last node
-        let left = self.to_ask(s);
-        for n in left {
+        // Hear one of the nodes asked, or not; those left are asked once all were, and the round
+        // ends with none left
+        for n in (0..NODES).filter(|n| s.out[*n]) {
             // (one that holds the stream names it: the list is whole or an error, whatever is
             // heard after)
             let hear = (!s.nodes[n].holds).then(|| {
@@ -365,10 +380,12 @@ impl Model for ListStreams {
                 silent.asked[n] = Some(false);
                 silent
             });
-            for ns in [hear, silent].into_iter().flatten() {
-                match ns.asked[scene.asked].is_some() && self.to_ask(&ns).is_empty() {
-                    true => out.extend(self.round_ends(ns)),
-                    false => out.push(ns),
+            for mut ns in [hear, silent].into_iter().flatten() {
+                ns.out[n] = false;
+                match ns.out.contains(&true) {
+                    true => out.push(ns),
+                    false if self.to_ask(&ns).is_empty() => out.extend(self.round_ends(ns)),
+                    false => out.push(self.asks(ns)),
                 }
             }
         }
@@ -466,6 +483,6 @@ mod tests {
         };
         // (those of `BACK` and `PASSED` are millions of states: the checker's own runs')
         let distinct: Vec<usize> = cases().into_iter().take(5).map(of).collect();
-        assert_eq!(distinct, [105_191, 631, 4_281, 5_809, 2_134]);
+        assert_eq!(distinct, [122_271, 631, 4_281, 6_325, 2_188]);
     }
 }

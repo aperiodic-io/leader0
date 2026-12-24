@@ -146,7 +146,7 @@ fn golden() -> serde_json::Value {
                 times: true,
     }).unwrap(),
             "cursor_at": serde_json::to_string(&Control::CursorAt {
-                stream: "s".into(), time_ms: u64::MAX }).unwrap(),
+                stream: "s".into(), time_ms: u64::MAX, settled: false }).unwrap(),
             "commit": serde_json::to_string(&Control::Commit {
                 group: "g".into(), stream: "s".into(), cursor: cursor.clone(),
                 generation: 0, }).unwrap(),
@@ -155,10 +155,10 @@ fn golden() -> serde_json::Value {
             "latest": serde_json::to_string(&Control::Latest { stream: "s".into() }).unwrap(),
         });
     let resps = json!({
-        "cursor": serde_json::to_string(&ControlResp::Cursor {
+        "cursor": serde_json::to_string(&ControlResp::Cursor { taken: vec![],
             cursor: Some(cursor), order: vec![(9, "w".into(), 1, 2)],
             generation: 0, gaps: vec![] }).unwrap(),
-        "no_cursor": serde_json::to_string(&ControlResp::Cursor { order: vec![], cursor: None, generation: 0, gaps: vec![] }).unwrap(),
+        "no_cursor": serde_json::to_string(&ControlResp::Cursor { taken: vec![], order: vec![], cursor: None, generation: 0, gaps: vec![] }).unwrap(),
         "committed": serde_json::to_string(&ControlResp::Committed).unwrap(),
         "latest": serde_json::to_string(&ControlResp::Latest {
             entries: vec![(b"k1".to_vec(), b"v\xff".to_vec())],

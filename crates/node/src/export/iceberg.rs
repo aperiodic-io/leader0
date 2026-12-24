@@ -739,6 +739,8 @@ pub(crate) struct IceFile {
     pub rows: u64,
     pub max_accept_ms: u64,
     pub max_epoch: u64,
+    /// Its oldest row's epoch (`Exporter::mixed`).
+    pub min_epoch: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -767,11 +769,13 @@ pub(crate) struct IceTable {
     pub removed: BTreeMap<String, u64>,
 }
 
-fn file_name(r: u128, max_epoch: u64, max_accept_ms: u64, rows: u64) -> String {
-    format!("{r:032x}-{max_epoch}-{max_accept_ms}-{rows}.parquet")
+fn file_name(r: u128, epochs: (u64, u64), max_accept_ms: u64, rows: u64) -> String {
+    let (min, max) = epochs;
+    format!("{r:032x}-{min}-{max}-{max_accept_ms}-{rows}.parquet")
 }
 
-fn parse_file_name(rel: &str) -> Result<(u64, u64, u64)> {
+/// A data file's oldest and newest epochs, its newest accept time and its rows, by its name.
+fn parse_file_name(rel: &str) -> Result<((u64, u64), u64, u64)> {
     let name = rel
         .rsplit('/')
         .next()
@@ -780,8 +784,8 @@ fn parse_file_name(rel: &str) -> Result<(u64, u64, u64)> {
         .strip_suffix(".parquet")
         .with_context(|| format!("not a Parquet data file: {rel}"))?;
     let p: Vec<&str> = stem.split('-').collect();
-    ensure!(p.len() == 4, "a data file name in an unknown format: {rel}");
-    Ok((p[1].parse()?, p[2].parse()?, p[3].parse()?))
+    ensure!(p.len() == 5, "a data file name in an unknown format: {rel}");
+    Ok(((p[1].parse()?, p[2].parse()?), p[3].parse()?, p[4].parse()?))
 }
 
 fn part_from_values(cfg: &ExportConfig, values: &[Option<String>]) -> Result<Part> {
@@ -829,7 +833,7 @@ fn strip_location<'a>(uri: &'a str, location: &str) -> Result<&'a str> {
 
 fn ice_file(location: &str, cfg: &ExportConfig, raw: &RawEntry) -> Result<IceFile> {
     let rel = strip_location(&raw.uri, location)?.to_string();
-    let (max_epoch, max_accept_ms, rows) = parse_file_name(&rel)?;
+    let ((min_epoch, max_epoch), max_accept_ms, rows) = parse_file_name(&rel)?;
     ensure!(
         rows == raw.rows,
         "file name rows {rows} != manifest rows {}",
@@ -843,6 +847,7 @@ fn ice_file(location: &str, cfg: &ExportConfig, raw: &RawEntry) -> Result<IceFil
         rows: raw.rows,
         max_accept_ms,
         max_epoch,
+        min_epoch,
     })
 }
 
@@ -1126,7 +1131,9 @@ impl<X: Ext> Exporter<X> {
         let bytes = bytes?;
         let max_epoch = rows.iter().map(|r| r.epoch).max().unwrap_or(0);
         let max_accept_ms = rows.iter().map(|r| r.accept_ms).max().unwrap_or(0);
-        let name = file_name(rand::random(), max_epoch, max_accept_ms, rows.len() as u64);
+        let min_epoch = rows.iter().map(|r| r.epoch).min().unwrap_or(0);
+        let epochs = (min_epoch, max_epoch);
+        let name = file_name(rand::random(), epochs, max_accept_ms, rows.len() as u64);
         let rel = format!("data/{name}");
         let size = bytes.len() as u64;
         self.put_object(&Self::at(prefix, &rel)?, bytes.into(), PutMode::Create)
@@ -1141,6 +1148,7 @@ impl<X: Ext> Exporter<X> {
             rows: rows.len() as u64,
             max_accept_ms,
             max_epoch,
+            min_epoch,
         })
     }
 
@@ -1606,22 +1614,26 @@ impl<X: Ext> Exporter<X> {
         let live = |accept: u64| keep.is_none_or(|k| accept.saturating_add(k) >= now);
         let mut rows = vec![];
         let (mut bytes, mut taken) = (0, vec![]);
+        let least = picked.len().min(2);
         for p in picked {
             let f = table.files.get(&p).context("a picked file is not live")?;
             let at = Self::at(&st.prefix, &f.rel)?;
-            let (_, data) = (self.get_object(&at, f.size).await?)
-                .with_context(|| format!("{}: a data file not in the store", f.rel))?;
-            let file = rows_of_n(data, Some(self.cfg.columns.len()));
+            let data = (self.get_object(&at, f.size).await).and_then(|got| {
+                got.with_context(|| format!("{}: a data file not in the store", f.rel))
+            });
+            let read = data.and_then(|d| rows_of_n(d.1, Some(self.cfg.columns.len())));
             let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
-            let Some(file) = self.mergeable(&p, file, &mut bytes, charge) else {
-                continue;
+            let file = match least {
+                1 => Some(Some(self.read_alone(&p, read)?)),
+                _ => self.mergeable(&p, of_the_file(read)?, &mut bytes, charge),
             };
+            let Some(file) = file else { continue };
             let Some(file) = file else { break };
             rows.extend((file.into_iter()).filter(|r| r.epoch >= floor && live(r.accept_ms)));
             taken.push(p);
         }
         let picked = taken;
-        if picked.len() < 2 || self.overtaken()? || self.floor(node, &part.topic) != floor {
+        if picked.len() < least || self.overtaken()? || self.floor(node, &part.topic) != floor {
             return Ok(());
         }
         let mut adds = vec![];
@@ -1638,6 +1650,18 @@ impl<X: Ext> Exporter<X> {
             self.stats.compactions.fetch_add(1, Relaxed);
         }
         Ok(())
+    }
+
+    /// `mixed`, of an Iceberg table's files.
+    fn mixed_iceberg<A: Addon>(&self, node: &LocalNode<A>, table: &IceTable) -> Vec<String> {
+        let unread = self.unread.lock();
+        (table.files.values())
+            .filter(|f| {
+                let floor = self.own_floor(node, &f.part.topic);
+                two_sided(f.min_epoch, f.max_epoch, floor, &f.rel, &unread)
+            })
+            .map(|f| f.rel.clone())
+            .collect()
     }
 
     fn picks_iceberg(&self, table: &IceTable) -> Vec<Vec<String>> {
@@ -1683,10 +1707,13 @@ impl<X: Ext> Exporter<X> {
         st: &mut State<X>,
         now: u64,
     ) -> Result<()> {
-        let picks = {
-            let table = st.ice.as_ref().context("no Iceberg table")?;
-            self.picks_iceberg(table)
-        };
+        let table = st.ice.as_ref().context("no Iceberg table")?;
+        for one in self.mixed_iceberg(node, table) {
+            let r = self.merge_iceberg(node, st, vec![one.clone()], now).await;
+            self.or_left(&one, r)?;
+        }
+        let table = st.ice.as_ref().context("no Iceberg table")?;
+        let picks = self.picks_iceberg(table);
         for picked in picks {
             self.merge_iceberg(node, st, picked, now).await?;
         }
@@ -2996,13 +3023,14 @@ pub(super) mod model_iceberg {
             hr: Some(3),
         };
         let file = IceFile {
-            rel: "data/0123456789abcdef0123456789abcdef-1-2-3.parquet".into(),
-            uri: "file:///x/data/0123456789abcdef0123456789abcdef-1-2-3.parquet".into(),
+            rel: "data/0123456789abcdef0123456789abcdef-1-1-2-3.parquet".into(),
+            uri: "file:///x/data/0123456789abcdef0123456789abcdef-1-1-2-3.parquet".into(),
             part: part.clone(),
             size: 10,
             rows: 3,
             max_accept_ms: 2,
             max_epoch: 1,
+            min_epoch: 1,
         };
         let entry = entry_value(1, None, None, None, &file, &layout);
         let bytes = write_manifest_bytes(&avro_schema, &schema, &parts, &[entry])?;
@@ -3085,7 +3113,7 @@ pub(super) mod model_iceberg {
         assert!(read_manifest_entries(&list, &parts).is_err());
 
         // File name and path helpers and their refusals.
-        assert_eq!(parse_file_name(&file.rel)?, (1, 2, 3));
+        assert_eq!(parse_file_name(&file.rel)?, ((1, 1), 2, 3));
         assert!(parse_file_name("data/x.parquet").is_err());
         assert!(strip_location("s3://other/x", "file:///x").is_err());
         assert!(part_from_values(&cfg, &[None, None, None, None]).is_err());
@@ -3509,7 +3537,7 @@ pub(super) mod model_iceberg {
             dt: "2020-01-01".into(),
             hr: None,
         };
-        let rel = "data/00000000000000000000000000000001-1-2-1.parquet";
+        let rel = "data/00000000000000000000000000000001-1-1-2-1.parquet";
         let row = Row {
             stream: "s".into(),
             writer: "w".into(),
@@ -3537,6 +3565,7 @@ pub(super) mod model_iceberg {
             rows: 1,
             max_accept_ms: 2,
             max_epoch: 1,
+            min_epoch: 1,
         };
         let live = entry_value(1, Some(1), Some(1), Some(1), &file, &layout);
         let dead = entry_value(2, Some(1), Some(1), Some(1), &file, &layout);
@@ -3681,7 +3710,7 @@ pub(super) mod model_iceberg {
         ex.merge_iceberg(&node, &mut st, vec!["data/gone.parquet".into()], 1000)
             .await?;
         // Build a real live data file in the scripted store.
-        let rel = "data/00000000000000000000000000000001-1-100-1.parquet";
+        let rel = "data/00000000000000000000000000000001-1-1-100-1.parquet";
         let data = write_rows(&[row], &cfg.columns, 1)?;
         ex.put_object(
             &Exporter::<NoExt>::at(&ex.prefix, rel)?,
@@ -3697,6 +3726,7 @@ pub(super) mod model_iceberg {
             rows: 1,
             max_accept_ms: 100,
             max_epoch: 1,
+            min_epoch: 1,
         };
         let mut files = BTreeMap::new();
         files.insert(rel.to_string(), file.clone());
@@ -3987,8 +4017,8 @@ mod props_iceberg_numbers {
             };
             record.fields.iter_mut().find(|f| f.name == "status").unwrap().schema = AvroSchema::Long;
             let file = IceFile {
-                rel: "data/0123456789abcdef0123456789abcdef-1-2-3.parquet".into(),
-                uri: "file:///x/data/0123456789abcdef0123456789abcdef-1-2-3.parquet".into(),
+                rel: "data/0123456789abcdef0123456789abcdef-1-1-2-3.parquet".into(),
+                uri: "file:///x/data/0123456789abcdef0123456789abcdef-1-1-2-3.parquet".into(),
                 part: Part {
                     topic: "t".into(),
                     key: Some(("sym".into(), None)),
@@ -3999,6 +4029,7 @@ mod props_iceberg_numbers {
                 rows: 3,
                 max_accept_ms: 2,
                 max_epoch: 1,
+                min_epoch: 1,
             };
             let mut entry = entry_value(1, None, None, None, &file, &cfg.layout());
             *field_mut(&mut entry, "status") = Avro::Long(status);
@@ -4091,6 +4122,7 @@ mod model_iceberg_review {
             rows: 1,
             max_accept_ms: 0,
             max_epoch: 1,
+            min_epoch: 1,
         }
     }
 

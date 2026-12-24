@@ -655,15 +655,16 @@ impl NodeConfig {
             .filter(|(_, c)| c.owned)
             .map(|(k, _)| (k.clone(), true))
             .collect();
-        Rules {
-            scheme: match owned.is_empty() {
-                true => PLACEMENT_SCHEME,
-                false => PLACEMENT_SCHEME_OWNED,
-            },
+        let mut rules = Rules {
+            zones: false,
+            scheme: PLACEMENT_SCHEME,
             target_copies: self.target_copies,
             copies: self.streams.iter().filter_map(copies).collect(),
             owned,
-        }
+            groups: vec![],
+        };
+        rules.scheme = rules.scheme_of();
+        rules
     }
 
     /// The WAL's commit delay (`commit_delay_us`, `commit_siblings`).

@@ -49,6 +49,7 @@ async fn start(c: &mut Cluster, i: u32, repair_ms: u64) {
             id: j,
             domain: format!("d{j}"),
             addr: c.addrs[j as usize].clone(),
+            group: None,
         })
         .collect();
     cfg.rpc_timeout_ms = 300;
@@ -424,7 +425,21 @@ async fn the_end_of_a_stream_on_four_nodes_merges_enough_ends_to_meet_every_acke
     // Why: an acked batch is on `copies` nodes, so only the ends of nodes - copies + 1 nodes are
     // sure to include one of them. On four nodes with 2 copies, two ends can both miss it, and a
     // reader starting at the end would read acked events as new. Found by crates/models/src/mesh_b.rs (MC_end4).
-    let mut c = cluster_of(4, &[0, 1]).await;
+    let mut c = cluster_of(4, &[0, 1, 3]).await;
+    // (nodes 0 and 1 serve once they heard more than half of the four: node 3 is up for that
+    // alone, and down before the first batch)
+    let looked = |n: &Node| n.local.metrics().lines().any(|l| l == "leader0_looked 1");
+    for _ in 0..500 {
+        if c._nodes[..2].iter().all(|n| looked(n)) {
+            break;
+        }
+        for n in &c._nodes[..2] {
+            n.repair_pass().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(c._nodes[..2].iter().all(|n| looked(n)));
+    c._nodes.pop().unwrap().shutdown().await;
     let client = Client::connect(&c.addrs, "tok").unwrap();
     // clients of this stream ask node 2 first, then 3: the two nodes without the batches. The
     // stream is on three of the four nodes, 0 and 1 among them: its third, and the node that

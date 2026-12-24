@@ -1044,6 +1044,7 @@ impl MeshClient {
         let at = Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled: false,
         };
         Ok(self.control(node, &at).await?.cursor().unwrap_or_default())
     }
@@ -1415,8 +1416,9 @@ mod props {
                     let (kind, body) = match f.kind {
                         Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
                         _ => {
-                            let Control::CursorAt { stream, time_ms } =
-                                serde_json::from_slice(&f.body).unwrap()
+                            let Control::CursorAt {
+                                stream, time_ms, ..
+                            } = serde_json::from_slice(&f.body).unwrap()
                             else {
                                 panic!("not a seek")
                             };
@@ -1425,6 +1427,7 @@ mod props {
                             (
                                 Kind::ControlResp,
                                 ControlResp::Cursor {
+                                    taken: vec![],
                                     order: vec![],
                                     cursor,
                                     generation: 0,
@@ -3133,6 +3136,7 @@ mod model_nodes {
             id,
             domain: String::new(),
             addr: addr.into(),
+            group: None,
         }
     }
 
@@ -3151,6 +3155,7 @@ mod model_nodes {
         };
         let live = node(says).await;
         let wrong = node(ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: None,
             generation: 0,
@@ -3177,6 +3182,7 @@ mod model_nodes {
     async fn a_request_a_node_could_not_be_dialled_for_is_not_sent() {
         let dead: Addr = "tcp://127.0.0.1:1".parse().unwrap();
         let live = node(ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: None,
             generation: 0,

@@ -547,7 +547,11 @@ impl OldHost {
     fn promise(&mut self, epoch: u64, floor: u64, written: bool, fault: Fault) -> Option<Answer> {
         // (a writer's stream, OwnedWriter `refuse_written`/`by_log`: a node holding a writer's
         // log and no live owner's log refuses, storing nothing)
+        // (and of the promise it gave before, asked again: OwnedWriter `asks_twice`)
+        let live = self.disk.log.iter().all(|r| r.0 >= floor) && !self.disk.log.is_empty();
+        let again = epoch == self.disk.fence && epoch >= floor;
         let decision = match old_promise(&self.disk, epoch, floor) {
+            Err(Refused::Fenced(_)) if written && again && !live => Err(Refused::Written),
             Ok((_, handed)) if written && handed.log.is_empty() => Err(Refused::Written),
             d => d,
         };

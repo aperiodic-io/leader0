@@ -45,6 +45,7 @@ async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
         id: 3,
         domain: "z".into(),
         addr: String::new(),
+        group: None,
     };
     assert_eq!((nodes, dedup), (vec![me], Some((60_000, 7))));
     // (a compacted stream's keys are no dedup ids: a consumer skips none of their puts)
@@ -163,11 +164,40 @@ async fn a_replaced_batch_s_ids_leave_the_window_and_the_winner_s_are_recorded()
     node.replace_with(&winner).await.unwrap();
     assert!(node.append(1, keyed("y", b"lost")).await.is_success());
     assert_eq!(kept("y"), 1, "the loser's id left the window");
-    let entries = node.dedup.lock().as_ref().map(|d| d.len());
+    let entries = node.dedup.as_ref().map(|d| d.lock().len());
     assert!(
         entries.is_some_and(|n| n >= 2),
         "the winner's id recorded: {entries:?}"
     );
+}
+
+/// Why: whoever walks the readers' positions (a scrape, a snapshot) held up every append, for the
+/// answer to whether its stream is compacted, which the config gives. An append to a stream that
+/// is not waits for no compacted stream's lock, and without a dedup window for none of those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_waits_for_no_walk_of_the_positions() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (let_go, until) = std::sync::mpsc::channel::<()>();
+    let walk = std::thread::spawn({
+        let node = node.clone();
+        move || {
+            let _positions = node.compact[POSITIONS].lock();
+            held.send(()).unwrap();
+            let _ = until.recv_timeout(Duration::from_secs(20));
+        }
+    });
+    is_held.recv().unwrap();
+    let append = tokio::spawn({
+        let node = node.clone();
+        async move { node.append(1, batch(1, 0)).await }
+    });
+    let acked = tokio::time::timeout(Duration::from_secs(5), append).await;
+    drop(let_go);
+    walk.join().unwrap();
+    assert!(acked.expect("held up by the walk").unwrap().is_success());
+    assert!(node.dedup.is_none());
 }
 
 /// Why: a restart rebuilds the dedup window from the log. The one-node binary acknowledged

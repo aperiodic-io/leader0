@@ -92,6 +92,7 @@ mod model {
         (c.segment_size, c.target_copies) = (1 << 20, 2);
         c.peers = (1..3)
             .map(|id| PeerConfig {
+                group: None,
                 id,
                 domain: format!("d{id}"),
                 addr: format!("tcp://127.0.0.1:{id}").parse().unwrap(),

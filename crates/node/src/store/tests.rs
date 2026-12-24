@@ -291,6 +291,47 @@ fn trim_forgets_old_batches_but_keeps_frontiers_and_refuses_reingest() {
     assert_eq!(seqs, [3, 4, 5]);
 }
 
+/// Why (rule `taken` of crates/models/src/start_time.rs): a log's position for a time says that
+/// all before it was logged before then, unless retention took what was there: that may have been
+/// logged since. The logs it says nothing of are named, whether they hold a batch still, hold none
+/// and are out of RAM, or lack one after what was taken.
+#[test]
+fn a_position_past_what_retention_took_is_named() {
+    let mut t = store();
+    let put = |t: &mut T, w: &str, seqs: std::ops::Range<u64>| {
+        for i in seqs {
+            let x = b(w, 1, i, &[(i, b"x")]);
+            t.s.reserve(&x);
+            t.durable(&x);
+        }
+    };
+    put(&mut t, "bare", 0..2);
+    put(&mut t, "gap", 0..2);
+    put(&mut t, "kept", 0..2);
+    let floor = t.s.durable_len();
+    put(&mut t, "kept", 2..4);
+    put(&mut t, "gap", 3..4);
+    put(&mut t, "new", 0..1);
+    let log = |w: &str| b(w, 1, 0, &[(0, b"x")]).id.log;
+    let of = |xs: &[(&str, u64)]| -> Cursor { xs.iter().map(|&(w, n)| (log(w), n)).collect() };
+    let gaps = of(&[("gap", 2)]);
+    let at = t.s.cursor_at("s", 0);
+    assert_eq!(at, of(&[("bare", 0), ("gap", 0), ("kept", 0), ("new", 0)]));
+    assert_eq!(t.s.taken("s", &at, &Cursor::new()), Cursor::new());
+    let end = t.s.cursor_at("s", u64::MAX);
+    assert_eq!(t.s.taken("s", &end, &gaps), Cursor::new(), "all held");
+    t.s.trim(floor);
+    t.s.checkpoint().unwrap();
+    let at = t.s.cursor_at("s", 0);
+    assert_eq!(at, of(&[("bare", 2), ("gap", 3), ("kept", 2), ("new", 0)]));
+    let took = of(&[("bare", 2), ("gap", 2), ("kept", 2)]);
+    assert_eq!(t.s.taken("s", &at, &gaps), took);
+    assert_eq!(reopen(&t).taken("s", &at, &gaps), took);
+    // (past a batch it holds, a position says what one does)
+    let end = t.s.cursor_at("s", u64::MAX);
+    assert_eq!(t.s.taken("s", &end, &Cursor::new()), of(&[("bare", 2)]));
+}
+
 #[test]
 fn a_writer_log_that_holds_nothing_leaves_ram_and_keeps_its_frontier() {
     // Why: a producer that restarts begins a new writer log on every stream it writes; one
@@ -1258,6 +1299,25 @@ mod props_log_from {
 mod props_gone {
     use super::*;
 
+    /// Why: what a node lacks is known by what it holds. With an index that does not read, a
+    /// batch it holds would be taken for one that is gone, and be served no more.
+    #[test]
+    fn nothing_goes_by_an_index_that_does_not_read() {
+        let mut t = store_with(TINY);
+        let xs: Vec<Batch> = (3..9).map(|i| on("s", "w", i)).collect();
+        for x in &xs {
+            t.s.reserve(x);
+            t.durable(x);
+        }
+        t.s.absorb();
+        t.log.wait_index().unwrap();
+        no_index(&t);
+        let log = on("s", "w", 0).id.log;
+        let before = t.s.frontier(&log);
+        t.s.gone_between(&log, 0, 9);
+        assert_eq!(t.s.frontier(&log), before);
+    }
+
     proptest::proptest! {
         /// Why: an owner tells a node behind where retention left the log at its source
         /// (F1-2, `Control::Own`'s `gone`; model `skip_trimmed`): each range below it the
@@ -2020,6 +2080,21 @@ fn a_segment_retention_dropped_is_trimmed_before_the_store_hears_of_it() {
     assert_eq!(kinds(&t), want);
 }
 
+/// Every index file of the store's log is emptied: none reads.
+fn no_index(t: &T) {
+    for f in std::fs::read_dir(t._dir.path()).unwrap() {
+        let p = f.unwrap().path();
+        if p.extension().is_some_and(|e| e == "idx") {
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        }
+    }
+}
+
 #[test]
 fn an_unreadable_index_is_no_conflict() {
     // Why: a conflict is final (the producer drops the batch); an index that cannot be read
@@ -2032,17 +2107,7 @@ fn an_unreadable_index_is_no_conflict() {
     }
     t.s.absorb();
     t.log.wait_index().unwrap();
-    for f in std::fs::read_dir(t._dir.path()).unwrap() {
-        let p = f.unwrap().path();
-        if p.extension().is_some_and(|e| e == "idx") {
-            std::fs::File::options()
-                .write(true)
-                .open(&p)
-                .unwrap()
-                .set_len(0)
-                .unwrap();
-        }
-    }
+    no_index(&t);
     assert!(matches!(t.s.reserve(&xs[0]), Reserve::Error(_)));
 }
 
@@ -3773,6 +3838,7 @@ mod dormant {
         a_batch_exactly_its_streams_age_limit_old_is_kept,
         a_logs_batches_start_at_the_batch_holding_the_sequence,
         a_writer_log_that_holds_nothing_leaves_ram_and_keeps_its_frontier,
+        a_position_past_what_retention_took_is_named,
     );
 }
 
@@ -3818,6 +3884,7 @@ mod cold {
         a_batch_exactly_its_streams_age_limit_old_is_kept,
         a_logs_batches_start_at_the_batch_holding_the_sequence,
         a_writer_log_that_holds_nothing_leaves_ram_and_keeps_its_frontier,
+        a_position_past_what_retention_took_is_named,
     );
 }
 
