@@ -35,6 +35,8 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # (`test = false` keeps the acceptance suites out of `--all-targets`)
+      - run: cargo clippy -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings
       - run: scripts/shipped-features.sh
       - if: ${{ !cancelled() }}
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2

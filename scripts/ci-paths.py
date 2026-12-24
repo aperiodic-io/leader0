@@ -7,6 +7,7 @@ from; and release.yml's dry run is left out only for what no release ships.
 usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py test            # and its own check: a pattern that leaves a file out is caught
        scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
+       scripts/ci-paths.py packages <range>  # the packages whose build holds a change
        scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
 """
 import json
@@ -115,6 +116,20 @@ def changed(range):
     return subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", range], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
 
 
+def packages(files):
+    """The packages to test for a change: those whose build, their tests' too, compiles a changed
+    crate's directory; every one for what decides them all. (Not the models: models.yml's.)"""
+    names = {}
+    for f in subprocess.run(["git", "ls-files", "crates/*/Cargo.toml", "clients/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split():
+        if f.count("/") > 2:
+            continue  # (the S3 stand-in, a workspace of its own)
+        names[tomllib.load(open(f, "rb"))["package"]["name"]] = f.removesuffix("Cargo.toml")
+    names.pop("leader0-models", None)
+    if any(f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or f.startswith(".config/") for f in files):
+        return sorted(names)
+    return sorted(n for n in names if any(f.startswith(d) for d in closure([n], dev=[n]) for f in files))
+
+
 def unmeasured(perf):
     return [d for d in measured() if not runs(perf, d + "src/lib.rs")]
 
@@ -123,6 +138,9 @@ def main():
     if sys.argv[1:2] == ["needs"]:
         files = changed(sys.argv[2])
         print(*(w for w in ("ci", "models", "perf-gate") if any(runs(paths(w), f) for f in files)))
+        return
+    if sys.argv[1:2] == ["packages"]:
+        print(*packages(changed(sys.argv[2])), sep="\n")
         return
     if sys.argv[1:2] == ["released"]:
         print(str(any(map(released, changed(sys.argv[2])))).lower())
@@ -143,6 +161,10 @@ def main():
         assert not runs(ci, "scripts/train-check.sh") and "scripts/train-check.sh" not in unchecked(ci, models, files)
         assert unchecked(ci + ["!scripts/tmpdir.sh"], models, files) == ["scripts/tmpdir.sh"]
         assert runs(ci, "scripts/acceptance.py") and runs(ci, "scripts/formal-gate.py")
+        # a change is tested by its crate and what is built from it, not by what is not
+        assert {"leader0-storage", "leader0-node", "leader0-cluster"} <= set(packages(["crates/storage/src/log.rs"]))
+        assert "leader0-otlp" in packages(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in packages(["crates/otlp/src/lib.rs"])
+        assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
         # perf-gate.yml runs for what its binaries are built from, not for the agents' crates,
