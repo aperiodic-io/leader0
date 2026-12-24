@@ -94,10 +94,10 @@ impl Read {
         })
     }
 
-    /// The writer's logs of later epochs than the one at `i`: none, for the one it writes now.
+    /// The writer's log at `i` and those of its later epochs: none, for the one it writes now.
     fn later(&self, i: usize) -> impl Iterator<Item = &End> {
         let writer = &self.logs[i].writer;
-        self.logs[i + 1..]
+        self.logs[i..]
             .iter()
             .take_while(move |l| l.writer == *writer)
     }
@@ -196,7 +196,7 @@ impl Lags {
             }
         }
         let lag = r.lag(&group);
-        let i = r.groups.partition_point(|g| *g < group);
+        let i = r.groups.binary_search(&group).unwrap_or_else(|i| i);
         r.groups.reserve_exact(1);
         r.groups.insert(i, group);
         // (the logs only the position before named)

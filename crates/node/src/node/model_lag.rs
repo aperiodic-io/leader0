@@ -201,9 +201,14 @@ async fn a_log_retention_took_whole_counts_for_nothing_and_neither_does_a_stream
     // a retired log named again is back in RAM, and still nothing to a stream's first reader
     node.store.unread("g", "own");
     assert_eq!(node.store.frontier(&log("own", 3)).high, 2);
+    // but one that went on since is not retired, nor one that never held a batch here
+    node.store.gone_between(&log("own", 4), 2, 5);
+    node.store.gone_between(&log("own", 30), 0, 3);
     let more: Cursor = [(log("own", 1), 1), (log("own", 2), 1)].into();
     node.commit_position("g", "own", &more).await.unwrap();
-    assert_eq!(node.store.lag_counts(9, &[]), walk(&node));
+    let counts = node.store.lag_counts(9, &[]);
+    assert!(counts.1[0].2 >= 5 + 3, "{counts:?}");
+    assert_eq!(counts, walk(&node));
     let held = node.store.held("own").unwrap();
     assert!(node.store.release("own", held));
     let (_, named, _) = node.store.lag_counts(9, &[]);
@@ -240,6 +245,8 @@ async fn a_summary_that_does_not_read_counts_for_no_lag() {
     node.store.db().set_failpoint(None);
     node.store.unread("g", "own");
     all();
+    // (the walk read it: its position needs no read of its own)
+    node.store.db().set_failpoint(Some("summary:read"));
     read();
     assert_eq!(lag(), of(1));
 }

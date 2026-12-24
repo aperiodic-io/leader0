@@ -261,6 +261,9 @@ struct ToggleExt {
 }
 
 impl ext::Ext for ToggleExt {
+    fn tenants(&self) -> Vec<String> {
+        vec![]
+    }
     fn domain(&self) -> String {
         "a".into()
     }

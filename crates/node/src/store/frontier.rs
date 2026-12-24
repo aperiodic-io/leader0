@@ -311,9 +311,7 @@ impl Store {
         };
         let retired = |l: &Log| {
             let of = || self.db.retired(&encode_log_key(&l.id)).ok().flatten();
-            s.retired
-                && l.holds_nothing()
-                && of().is_some_and(|(r, at)| at == s.since && r == log_sum(l))
+            l.holds_nothing() && of().is_some_and(|(r, at)| at == s.since && r == log_sum(l))
         };
         let logs = s.logs.iter().filter_map(|ix| g.logs.get(ix));
         logs.filter(|l| !retired(l)).map(end).collect()

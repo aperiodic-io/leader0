@@ -51,6 +51,9 @@ fn ok() -> Ack {
 }
 
 impl ext::Ext for Fake {
+    fn tenants(&self) -> Vec<String> {
+        vec![]
+    }
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
         self.looks.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { true })

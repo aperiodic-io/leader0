@@ -329,9 +329,7 @@ pub mod ext {
         /// key `<tenant>/*`, which `LocalNode::class` makes: an append reads no key).
         fn class(&self, stream: &str) -> Option<StreamConfig>;
         /// The tenants that have one, each as the start of its streams' names (`<tenant>/`).
-        fn tenants(&self) -> Vec<String> {
-            vec![]
-        }
+        fn tenants(&self) -> Vec<String>;
         /// Whether the list the node goes by places the stream in an owned class
         /// (`Rules::owned`): it refuses a plain writer's batch of it.
         fn owned_class(&self, _stream: &str) -> bool {

@@ -774,7 +774,7 @@ impl Inner {
         self.advance_past_gone(r, ix);
         // (what is gone past the furthest batch: a copy's, an owner's word)
         let l = &self.logs[ix as usize];
-        if l.end() > was {
+        if l.end() != was {
             self.lags.landed(&l.id, l.end());
         }
         self.trim_below_held(r, ix);
