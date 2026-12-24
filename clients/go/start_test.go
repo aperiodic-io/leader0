@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -19,6 +20,7 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 	const held = `{"op":"cursor","cursor":[["a",1,7],["b",1,3]]}`
 	leave := 0 // (how many of the nodes the client is not given)
 	open := func(answers ...string) ([]Cursor, error) {
+		var mu sync.Mutex // (the nodes list one another, and answer as they start)
 		var addrs []string
 		for i, a := range answers {
 			addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
@@ -26,6 +28,8 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 				_ = json.Unmarshal(body, &c)
 				switch {
 				case c.Op == "nodes":
+					mu.Lock()
+					defer mu.Unlock()
 					var ms []string
 					for id, m := range addrs {
 						ms = append(ms, fmt.Sprintf(`{"id":%d,"domain":"d%d","addr":"%s"}`, id, id, m))
@@ -36,7 +40,9 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 				}
 				return kindError, fmt.Appendf(nil, "node %d: no", i), true
 			})
+			mu.Lock()
 			addrs = append(addrs, addr)
+			mu.Unlock()
 		}
 		cl, err := Connect(addrs[:len(addrs)-leave], "tok")
 		if err != nil {
