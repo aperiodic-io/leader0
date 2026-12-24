@@ -1259,6 +1259,10 @@ impl<T: Tenancy> NodeOf<T> {
     /// `/live` that the node is alive, everything else that it is not serving yet, both with
     /// how far the recovery is (docs/ARCHITECTURE.md, "Recovery").
     pub async fn start(cfg: NodeConfig) -> Result<Arc<Self>> {
+        let cfg = NodeConfig {
+            at_start: true,
+            ..cfg
+        };
         let rec = Arc::<Recovery>::default();
         let early = match cfg.listen_metrics {
             Some(addr) => Some(Recovering::listen(addr, rec.clone())?),
@@ -5211,5 +5215,34 @@ mod model_drain {
             tokio::net::TcpStream::connect(at).await.is_err(),
             "it listens on"
         );
+    }
+}
+
+/// A cluster's node checks its disk before it serves, as one node on its own does
+/// (`leader0_node::disk_check`, whose rules `props_disk_check` there holds).
+#[cfg(test)]
+mod props_disk_check {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_node_told_to_refuse_a_disk_that_does_not_flush_does_not_start() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let dev = std::fs::metadata(&data).unwrap().dev();
+        let (major, minor) = (libc::major(dev), libc::minor(dev));
+        let disk = d.path().join(format!("sys/dev/block/{major}:{minor}"));
+        std::fs::create_dir_all(disk.join("queue")).unwrap();
+        std::fs::create_dir_all(disk.join("mq")).unwrap();
+        std::fs::write(disk.join("queue/write_cache"), "write back\n").unwrap();
+        std::fs::write(disk.join("stat"), "0 ".repeat(17)).unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", data.clone(), "tok".into());
+        c.target_copies = 1;
+        c.disk_check = leader0_node::disk_check::DiskCheck::Refuse;
+        c.disk_check_root = Some(d.path().into());
+        let e = Node::start(c).await.err().expect("refused");
+        assert!(e.to_string().contains("disk check"), "{e}");
+        assert!(!data.join("log").exists(), "the node wrote its log first");
     }
 }

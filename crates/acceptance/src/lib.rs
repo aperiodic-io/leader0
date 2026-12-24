@@ -8037,18 +8037,82 @@ pub async fn kill_one_of(w: &mut Mesh, which: String, stream: String) {
 }
 
 #[when(
-    regex = r#"^the operator (sets|removes) "(\w+)"(?: to (\d+|false))? (?:in|from) node (\d+)'s config$"#
+    regex = r#"^the operator (sets|removes) "(\w+)"(?: to (\d+|false|"\w+"))? (?:in|from) node (\d+)'s config$"#
 )]
 pub async fn set_flag(w: &mut Mesh, how: String, field: String, to: String, i: usize) {
     let p = w.root().join(format!("node-{i}.json"));
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     match how.as_str() {
         "sets" if to == "false" => v[&field] = false.into(),
+        "sets" if to.starts_with('"') => v[&field] = to.trim_matches('"').into(),
         "sets" if !to.is_empty() => v[&field] = to.parse::<u64>().unwrap().into(),
         "sets" => v[&field] = true.into(),
         _ => drop(v.as_object_mut().unwrap().remove(&field)),
     }
     std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// A sysfs of the test's own for node `i`'s data directory's device (never the machine's):
+/// the node's config points its disk check there (`disk_check_root`). Its flush count is a
+/// file, which nothing moves.
+#[when(
+    regex = r"^node (\d+)'s disk reports (a volatile write cache whose flush count never moves|no volatile write cache)$"
+)]
+pub async fn fake_disk(w: &mut Mesh, i: usize, which: String) {
+    let data = w.root().join(format!("n{i}"));
+    let dev = std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(&data).unwrap());
+    let root = w.root().join(format!("sys{i}"));
+    let disk = root.join(format!(
+        "sys/dev/block/{}:{}",
+        libc::major(dev),
+        libc::minor(dev)
+    ));
+    std::fs::create_dir_all(disk.join("queue")).unwrap();
+    std::fs::create_dir_all(disk.join("mq")).unwrap();
+    let cache = match which.starts_with("no ") {
+        true => "write through",
+        false => "write back",
+    };
+    std::fs::write(disk.join("queue/write_cache"), format!("{cache}\n")).unwrap();
+    std::fs::write(disk.join("queue/iostats"), "1\n").unwrap();
+    std::fs::write(disk.join("stat"), "0 ".repeat(17) + "\n").unwrap();
+    let (p, mut v) = node_config(w, i);
+    v["disk_check_root"] = root.to_str().unwrap().into();
+    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+#[then(regex = r"^node (\d+)'s log warns that its data directory's flushes did not show$")]
+pub async fn warns_of_flushes(w: &mut Mesh, i: usize) {
+    let log = plain(&w.node_log(i));
+    let warned = (log.lines())
+        .any(|l| l.contains("WARN") && l.contains("disk check") && l.contains("did not move"));
+    assert!(warned, "node {i} warned of no flushes:\n{log}");
+}
+
+#[then(
+    regex = r#"^node (\d+)'s metrics say its data directory's disk flushes are "(\w+)", synced by "(\w+)"$"#
+)]
+pub async fn disk_metrics(w: &mut Mesh, i: usize, flushes: String, method: String) {
+    let m = scrape(w, i).await;
+    let series = series_of(&m);
+    let seen = format!(r#"leader0_disk_flushes{{dir="data",flushes="{flushes}"}} 1"#);
+    assert!(
+        series.iter().any(|l| **l == seen),
+        "node {i} has no {seen}:\n{m}"
+    );
+    let latency = format!(r#"leader0_disk_sync_seconds{{dir="data",method="{method}"}} "#);
+    let secs = series.iter().find_map(|l| l.strip_prefix(&latency));
+    let secs: f64 = secs
+        .unwrap_or_else(|| panic!("node {i} has no {latency}:\n{m}"))
+        .parse()
+        .unwrap();
+    assert!(secs > 0.0 && secs < 10.0, "synced writes of {secs} s");
+}
+
+#[then(regex = r"^node (\d+)'s metrics say nothing of its disk$")]
+pub async fn no_disk_metrics(w: &mut Mesh, i: usize) {
+    let m = scrape(w, i).await;
+    assert!(!m.contains("leader0_disk_"), "{m}");
 }
 
 /// One node at a time, each back with a leader before the next goes: a voter wiped or down with

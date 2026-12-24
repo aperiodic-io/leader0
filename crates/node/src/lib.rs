@@ -13,6 +13,7 @@ pub use leader0_storage::clock;
 pub use leader0_wire::chunks;
 pub use leader0_wire::client;
 pub mod dedup;
+pub mod disk_check;
 #[cfg(feature = "export")]
 pub mod export;
 pub mod gate;

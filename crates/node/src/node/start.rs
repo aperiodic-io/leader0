@@ -106,6 +106,10 @@ impl<A: Addon> LocalNode<A> {
     /// no cluster must still refuse what only a cluster keeps (`edition`).
     pub async fn start_as(cfg: NodeConfig) -> Result<Arc<LocalNode<A>>> {
         edition(&cfg, false)?;
+        let cfg = NodeConfig {
+            at_start: true,
+            ..cfg
+        };
         let rec = Arc::<Recovery>::default();
         let early = match cfg.listen_metrics {
             Some(addr) => Some(Recovering::listen(addr, rec.clone())?),
@@ -367,6 +371,15 @@ impl<A: Addon> LocalNode<A> {
             all.push(&t.token);
         }
         std::fs::create_dir_all(&cfg.data_dir)?;
+        // (before the log is opened: a node that refuses its disk writes nothing there)
+        let disks = match cfg.at_start {
+            true => {
+                let root = cfg.disk_check_root.as_deref();
+                let root = root.unwrap_or(std::path::Path::new("/"));
+                crate::disk_check::at_start(cfg.disk_check, root, &cfg.data_dir)?
+            }
+            false => vec![],
+        };
         let reporting = cfg.report(&rec);
         // (the log counts the segments it opens itself)
         rec.phase("log segments", "segments", 0);
@@ -678,6 +691,7 @@ impl<A: Addon> LocalNode<A> {
             pass: Default::default(),
             copied_bytes: AtomicU64::new(0),
             dedup_rebuild_unread: rebuild_unread,
+            disks,
             rewritten_bytes: AtomicU64::new(0),
             copy_credit: parking_lot::Mutex::new((0, 0, copy_credit)),
             copied_batches: AtomicU64::new(0),
