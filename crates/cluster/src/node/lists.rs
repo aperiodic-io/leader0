@@ -123,6 +123,7 @@ mod model_list_pull {
 
     fn rules() -> Rules {
         Rules {
+            groups: vec![],
             scheme: PLACEMENT_SCHEME,
             target_copies: 2,
             copies: Default::default(),
@@ -138,6 +139,7 @@ mod model_list_pull {
         let at = l.local_addr().unwrap();
         let mut c = leader0_node::test_util::single(0, "a", dir.join("n"), "tok".into());
         let peer = Member {
+            group: None,
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}"),
@@ -145,6 +147,7 @@ mod model_list_pull {
         c.peers = vec![peer.clone()];
         c.rpc_timeout_ms = 10_000;
         let me = Member {
+            group: None,
             id: 0,
             domain: "a".into(),
             addr: "tcp://127.0.0.1:1".into(),
@@ -534,6 +537,7 @@ mod model_list_pull {
             .collect();
         let mut nodes: Vec<Member> = (ls.iter().enumerate())
             .map(|(i, l)| Member {
+                group: None,
                 id: i as u32,
                 domain: format!("d{i}"),
                 addr: format!("tcp://{}", l.local_addr().unwrap()),
