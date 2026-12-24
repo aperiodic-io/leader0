@@ -8,11 +8,15 @@ rust-version.workspace = true
 description = "The object store of a Leader0 node, by the names the node's code calls it"
 
 [dependencies]
-# The object-store client, TLS and signing on rustls and ring as the rest of the node (`fs`: a
-# mounted filesystem as the store, `file:///dir`). Until this crate has its own in their place
-# (docs/proposals/dependency-rewrites.md, brief 3).
-object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring", "fs"] }
+bytes = "1"
+futures = "0.3"
+# (a file's close, checked, with no `unsafe` of ours)
+nix = { version = "0.31", default-features = false }
+# S3 alone, until this crate has its own (docs/proposals/dependency-rewrites.md, brief 3): the
+# client, TLS and signing on rustls and ring as the rest of the node.
+object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+tokio = { version = "1", features = ["rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]

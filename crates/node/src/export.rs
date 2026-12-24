@@ -5632,7 +5632,8 @@ mod model_export {
     #[test]
     fn a_store_s_failure_leaves_no_file() {
         let x = Exporter::open(&config("/d".as_ref(), "/t".as_ref()).export.unwrap()).unwrap();
-        let store = object_store::Error::NotSupported {
+        let store = object_store::Error::Generic {
+            store: "test",
             source: "down".into(),
         };
         let e = anyhow::Error::from(store).context("a read");

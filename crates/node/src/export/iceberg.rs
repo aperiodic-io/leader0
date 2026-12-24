@@ -2032,13 +2032,10 @@ pub mod fuzz {
 pub(super) mod model_iceberg {
     use super::*;
     use crate::node::{NodeConfig, StreamConfig};
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use futures::stream::BoxStream;
-    use futures::{StreamExt, stream};
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    };
+    use futures::{FutureExt, StreamExt, stream};
+    use object_store::{GetResult, ListResult, ObjectMeta, PutOptions, PutResult};
 
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum Fault {
@@ -2108,78 +2105,75 @@ pub(super) mod model_iceberg {
         }
     }
 
-    #[async_trait]
     impl object_store::ObjectStore for ScriptStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
+        fn put_opts<'a>(
+            &'a self,
+            location: &'a Path,
+            payload: Bytes,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
-            let fault = {
-                let mut s = self.script.lock();
-                if let Some(f) = s.always_put_fault {
-                    Some(f)
-                } else if s.put_faults.front().is_some_and(|(sub, _)| {
-                    sub.as_ref()
-                        .is_none_or(|sub| location.as_ref().contains(sub))
-                }) {
-                    s.put_faults.pop_front().map(|(_, f)| f)
-                } else {
-                    None
+        ) -> BoxFuture<'a, object_store::Result<PutResult>> {
+            async move {
+                let fault = {
+                    let mut s = self.script.lock();
+                    if let Some(f) = s.always_put_fault {
+                        Some(f)
+                    } else if s.put_faults.front().is_some_and(|(sub, _)| {
+                        sub.as_ref()
+                            .is_none_or(|sub| location.as_ref().contains(sub))
+                    }) {
+                        s.put_faults.pop_front().map(|(_, f)| f)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(Fault::Taken) = fault {
+                    (self.inner.put_opts(location, payload.clone(), opts.clone())).await?;
+                } else if let Some(f) = fault {
+                    return Err(f.err(location.as_ref()));
                 }
-            };
-            if let Some(Fault::Taken) = fault {
-                (self.inner.put_opts(location, payload.clone(), opts.clone())).await?;
-            } else if let Some(f) = fault {
-                return Err(f.err(location.as_ref()));
+                self.inner.put_opts(location, payload, opts).await
             }
-            self.inner.put_opts(location, payload, opts).await
+            .boxed()
         }
 
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
-            let strip = {
-                let mut s = self.script.lock();
-                if s.no_validator_gets > 0 {
-                    s.no_validator_gets -= 1;
-                    true
-                } else {
-                    false
+        fn get<'a>(&'a self, location: &'a Path) -> BoxFuture<'a, object_store::Result<GetResult>> {
+            async move {
+                let strip = {
+                    let mut s = self.script.lock();
+                    if s.no_validator_gets > 0 {
+                        s.no_validator_gets -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let mut got = self.inner.get(location).await?;
+                if strip {
+                    got.meta.e_tag = None;
+                    got.meta.version = None;
                 }
-            };
-            let mut got = self.inner.get_opts(location, options).await?;
-            if strip {
-                got.meta.e_tag = None;
-                got.meta.version = None;
+                Ok(got)
             }
-            Ok(got)
+            .boxed()
         }
 
-        async fn get_ranges(
-            &self,
-            location: &Path,
-            ranges: &[std::ops::Range<u64>],
-        ) -> object_store::Result<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
+        fn get_range<'a>(
+            &'a self,
+            location: &'a Path,
+            range: std::ops::Range<u64>,
+        ) -> BoxFuture<'a, object_store::Result<Bytes>> {
+            self.inner.get_range(location, range)
         }
 
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(locations)
+        fn delete<'a>(&'a self, location: &'a Path) -> BoxFuture<'a, object_store::Result<()>> {
+            self.inner.delete(location)
+        }
+
+        fn list_with_delimiter<'a>(
+            &'a self,
+            prefix: Option<&'a Path>,
+        ) -> BoxFuture<'a, object_store::Result<ListResult>> {
+            self.inner.list_with_delimiter(prefix)
         }
 
         fn list(
@@ -2208,31 +2202,6 @@ pub(super) mod model_iceberg {
             offset: &Path,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: RenameOptions,
-        ) -> object_store::Result<()> {
-            self.inner.rename_opts(from, to, options).await
         }
     }
 

@@ -9,7 +9,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
 use futures::{FutureExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{ObjectMeta, ObjectStore, PutMode, PutOptions};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -236,11 +236,7 @@ pub trait Bucket: Sync {
     /// A PUT now, past the upload limit: one whose turn came (`Packer::put_pack`), or one too
     /// small to wait behind a backlog (a heartbeat, the control plane's state).
     async fn put_now(&self, path: &Path, bytes: Bytes, mode: PutMode) -> object_store::Result<()> {
-        let opts = PutOptions {
-            mode,
-            ..Default::default()
-        };
-        let put = self.store().put_opts(path, bytes.into(), opts);
+        let put = self.store().put_opts(path, bytes, PutOptions { mode });
         self.call("PUT", put).await.map(|_| ())
     }
 
@@ -489,12 +485,13 @@ mod props {
     /// share a bucket by it), and a URL that names no store stops the node at its start.
     #[tokio::test]
     async fn a_store_is_opened_by_its_url_with_its_prefix() {
+        use object_store::ObjectStoreExt;
         let none = BTreeMap::new();
         let (store, prefix) = open_store("memory:///cluster-a/packs", &none).unwrap();
         assert_eq!(prefix.as_ref(), "cluster-a/packs");
         let name = prefix.clone().join("x");
         store
-            .put(&name, Bytes::from_static(b"object").into())
+            .put(&name, Bytes::from_static(b"object"))
             .await
             .unwrap();
         assert_eq!(
