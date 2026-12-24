@@ -35,6 +35,17 @@ struct PlacementState {
     /// rule `config_agree`): once a majority of that list went by it, the node is no joiner,
     /// and answers by it with its list's nodes down as it did before an earlier change. A restart forgets.
     agreed: u8,
+    /// With `in_flight`: each batch's append in flight, as `Placement::fan_of` packs it (its
+    /// node, and the lists it went by as the append began); 0: none.
+    fan: [u8; MAX_P_BATCHES],
+}
+
+/// How an append in flight is acknowledged, with `copies` of its nodes by the lists it began by.
+#[derive(Clone, Copy)]
+struct InFlight {
+    /// Rule `list_at_ack`: and by those its node goes by as it acknowledges
+    /// (`Node::by_lists_now`). Off: a reader by a list taken since misses the batch.
+    list_at_ack: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +96,10 @@ struct Placement {
     /// by each list since it last settled (`Node::append_timed`). Off: a write quorum by the
     /// new list misses a reader's quorum by the old one.
     joint_ack: bool,
+    /// An append is two steps: it begins by the lists its node goes by (`Node::append_waiting`:
+    /// its targets and `Fanout::joint`), and is acknowledged later, whatever list the node took
+    /// meanwhile. None: both at once.
+    in_flight: Option<InFlight>,
     /// Rule `settle_waits`: a node settles only once every node goes by its list or a newer
     /// one (`Node::record_handed_off`). Off: a node that settled acknowledges by its list alone
     /// while a reader goes by the old one.
@@ -313,6 +328,34 @@ impl Placement {
             && looked
     }
 
+    /// An append of node `n` begun now: `n` and the lists it goes by.
+    fn fan_of(s: &PlacementState, n: usize) -> u8 {
+        1 + n as u8 * 9 + s.ver[n] * 3 + s.base[n]
+    }
+
+    /// Whether the append of `b` in flight is acknowledged now.
+    fn acks_in_flight(&self, s: &PlacementState, b: usize, rule: InFlight) -> bool {
+        let Some(f) = s.fan[b].checked_sub(1) else {
+            return false;
+        };
+        let (n, ver, base) = ((f / 9) as usize, f / 3 % 3, f % 3);
+        let on = |v: u8| (s.conf[b] & self.placed_at(v)).count_ones() as u8 >= self.copies;
+        let by = |ver: u8, base: u8| on(ver) && (!self.joint_ack || (base..ver).all(on));
+        Self::is_up(s, n)
+            && s.conf[b] & (1 << n) != 0
+            && by(ver, base)
+            && (!rule.list_at_ack || by(s.ver[n], s.base[n]))
+    }
+
+    /// Node `n` stops: its appends in flight are answered to no one.
+    fn fans_end(s: &mut PlacementState, n: usize) {
+        for f in &mut s.fan {
+            if *f != 0 && (*f - 1) / 9 == n as u8 {
+                *f = 0;
+            }
+        }
+    }
+
     fn is_up(s: &PlacementState, n: usize) -> bool {
         (s.up & (1 << n)) != 0
     }
@@ -343,6 +386,7 @@ impl Placement {
             looked: Self::permute_mask(s.looked, perm, self.n_nodes),
             cut: Self::permute_mask(s.cut, perm, self.n_nodes),
             agreed: Self::permute_mask(s.agreed, perm, self.n_nodes),
+            fan: s.fan, // (no config has both `in_flight` and alike nodes)
         };
         for (i, &dst_u8) in perm.iter().enumerate().take(self.n_nodes) {
             let dst = dst_u8 as usize;
@@ -441,6 +485,7 @@ impl Model for Placement {
             cut: 0,
             // (the cluster's nodes ran before: they heard their list agree; a joiner has not)
             agreed: ((1u8 << self.n_nodes) - 1) & !self.joiners,
+            fan: [0; MAX_P_BATCHES],
         }]
     }
 
@@ -498,10 +543,28 @@ impl Model for Placement {
                     ns.conf[b] |= n_bit;
                     out.push(ns);
                 }
-                // Ack(n, b): `acks`, rules `joint_ack` and `restart_looks`
-                if (s.acked & b_bit) == 0 && self.acks(s, n, b) {
+                // Begin(n, b): node `n` accepts the batch from a client, by its lists now
+                if self.in_flight.is_some()
+                    && s.fan[b] == 0
+                    && s.acked & b_bit == 0
+                    && self.holds(s, n)
+                    && (s.has[n] | s.pend[n]) & b_bit != 0
+                    && (!self.restart_looks || s.looked & n_bit != 0)
+                {
+                    let mut ns = *s;
+                    ns.fan[b] = Self::fan_of(s, n);
+                    out.push(ns);
+                }
+                // Ack(n, b): `acks`, rules `joint_ack` and `restart_looks`; `acks_in_flight`,
+                // of the append's own node
+                let acks = match self.in_flight {
+                    None => self.acks(s, n, b),
+                    Some(rule) => self.acks_in_flight(s, b, rule),
+                };
+                if (s.acked & b_bit) == 0 && acks {
                     let mut ns = *s;
                     ns.acked |= b_bit;
+                    ns.fan[b] = 0;
                     out.push(ns);
                 }
             }
@@ -521,6 +584,7 @@ impl Model for Placement {
                         ns.pend[n] = 0;
                         ns.vouched[n] = 0;
                         ns.agreed &= !n_bit;
+                        Self::fans_end(&mut ns, n);
                         if self.invs.end_moved && self.restart_looks {
                             ns.looked &= !n_bit;
                         }
@@ -565,6 +629,7 @@ impl Model for Placement {
                 ns.up |= n_bit;
                 ns.ver[n] = 0;
                 ns.vouched[n] = 0;
+                Self::fans_end(&mut ns, n);
                 out.push(ns);
             }
         }
@@ -1587,6 +1652,7 @@ fn move_fanout(n_batches: usize) -> Placement {
         gained_unheard: true,
         own_end: true,
         joint_ack: true,
+        in_flight: None,
         joint_fanout: true,
         settle_waits: true,
         by_rank: true,
@@ -1609,6 +1675,23 @@ fn move_fanout(n_batches: usize) -> Placement {
             ..NO_P_INVS
         },
         sym_perms: Placement::alike_perms(4, [AB, CD, CD]),
+    }
+}
+
+/// {a, b, c} becomes {b, c, d}, the reader's end checked, an append begun and acknowledged apart.
+fn in_flight_move(list_at_ack: bool, forgets: bool) -> Placement {
+    Placement {
+        placed: [ABC, BCD, BCD],
+        joint_fanout: false,
+        forgets,
+        in_flight: Some(InFlight { list_at_ack }),
+        invs: PlacementInvs {
+            type_ok: true,
+            end_moved: true,
+            ..NO_P_INVS
+        },
+        sym_perms: Vec::new(),
+        ..move_fanout(1)
     }
 }
 
@@ -1649,6 +1732,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1695,6 +1779,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1739,6 +1824,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1785,6 +1871,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1830,6 +1917,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1875,6 +1963,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1919,6 +2008,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1963,6 +2053,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2007,6 +2098,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2051,6 +2143,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2096,6 +2189,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     joiners: 0,
@@ -2141,6 +2235,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     joiners: 0,
@@ -2187,6 +2282,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2237,6 +2333,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2287,6 +2384,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: false,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2333,6 +2431,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: false,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2400,6 +2499,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2448,6 +2548,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: true,
                     settle_waits: true,
                     by_rank: true,
@@ -2496,6 +2597,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: false,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2517,6 +2619,35 @@ pub fn cases() -> Vec<Case> {
                     sym_perms: Vec::new(),
                 })
             },
+        },
+        // an append in flight as its node takes the list: {a, b, c} becomes {b, c, d} with the
+        // writes at a and b on their way, and c and d settle holding nothing
+        Case {
+            name: "mesh/MC_move_in_flight",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || run_placement(in_flight_move(true, false)),
+        },
+        // ...and with a node down that the list drops forgotten (`forgets`)
+        Case {
+            name: "mesh/Nightly_move_in_flight",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: true,
+            run: || run_placement(in_flight_move(true, true)),
+        },
+        // without `list_at_ack`: a acknowledges on {a, b} by the list it began with alone, and c
+        // and d both tell a reader there is nothing more
+        Case {
+            name: "mesh/MC_move_in_flight_as_begun",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("EndCoversAckedMoved"),
+            nightly: false,
+            run: || run_placement(in_flight_move(false, false)),
         },
         // without `settle_waits`: d settles while a, b, c go by the old list, then acknowledges by
         // the new one alone
@@ -2542,6 +2673,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: false,
                     by_rank: true,
@@ -2587,6 +2719,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: false,
@@ -2631,6 +2764,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2679,6 +2813,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2727,6 +2862,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2773,6 +2909,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2822,6 +2959,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2871,6 +3009,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2920,6 +3059,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2970,6 +3110,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3018,6 +3159,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3067,6 +3209,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3116,6 +3259,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3165,6 +3309,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3213,6 +3358,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3258,6 +3404,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3303,6 +3450,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3349,6 +3497,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3394,6 +3543,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3979,6 +4129,22 @@ mod tests {
             let r = (c.run)();
             assert_eq!((r.violated, r.distinct), (c.expect, states), "{name}");
         }
+    }
+
+    /// Why (Placement rule `list_at_ack`): an append acknowledged by the lists its node goes by
+    /// at the ack holds, over the space spec/README states, and by those it began with alone
+    /// fails (the `pr` run checks the same; here a mutant of the append in flight fails a test too).
+    #[test]
+    fn the_in_flight_configs_give_their_outcomes() {
+        let run = |name: &str| {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            ((c.run)(), c.expect)
+        };
+        let (on, want) = run("mesh/MC_move_in_flight");
+        assert_eq!((on.violated, on.distinct, want), (None, 3_083_000, None));
+        let (off, want) = run("mesh/MC_move_in_flight_as_begun");
+        let fails = Some("EndCoversAckedMoved");
+        assert_eq!((off.violated, want), (fails, fails));
     }
 
     /// Why (Placement rule `config_agree`): a joiner on its config's list holds, over

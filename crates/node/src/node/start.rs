@@ -328,6 +328,19 @@ impl<A: Addon> LocalNode<A> {
             cfg.tokens.is_empty() || cfg.peer_token.is_some(),
             "scoped tokens need a peers' token (peer_token): the unscoped token would make a peer"
         );
+        if let Some(k) = &cfg.node_key {
+            crate::node_key::NodeKey::parse(k)?;
+        }
+        anyhow::ensure!(
+            !cfg.require_node_keys || cfg.node_key.is_some(),
+            "require_node_keys without a node_key: this node's peers would refuse it"
+        );
+        if cfg.node_key.is_some() && !cfg.require_node_keys {
+            tracing::warn!(
+                "node_key without require_node_keys: a node with no key in the list of nodes is \
+                 still taken by the peers' token, and none is revoked"
+            );
+        }
         // a scoped token that is also the unscoped or the peer token would not be confined
         let mut all = vec![&cfg.token];
         all.extend(&cfg.peer_token);
@@ -627,6 +640,7 @@ impl<A: Addon> LocalNode<A> {
             listeners: Default::default(),
             stopped: Default::default(),
             draining: Default::default(),
+            rekeyed: Default::default(),
             inflight: Semaphore::new(16_384),
             admin: Arc::new(Semaphore::new(ADMIN_READS)),
 

@@ -1682,6 +1682,11 @@ mod model_peers;
 #[cfg(test)]
 mod model_news;
 
+/// Model-based test of logs read as far as an end (`LocalNode::owner_ends`), their batches
+/// logged in any order, against a reference of what the node holds.
+#[cfg(test)]
+mod model_ends;
+
 /// Retention against an owner's checkpoint under shuttle (`--cfg shuttle`, ci.yml's `shuttle`
 /// job), on the real store: a retention pass (`trim_stream`, `cut`) on one thread, and on
 /// another what `LocalNode::owned_control` does with a checkpoint an owner tells it (`pin`, the

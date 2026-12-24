@@ -91,6 +91,7 @@ impl<A: Addon> LocalNode<A> {
             .collect()
     }
 
+    /// Who a hello's body says the connection is, if it may be.
     pub fn authenticate(&self, body: &[u8]) -> Result<Ident> {
         let h: Hello = serde_json::from_slice(body)?;
         let is = |t: &str| constant_time_eq(h.token.as_bytes(), t.as_bytes());
@@ -114,7 +115,24 @@ impl<A: Addon> LocalNode<A> {
                 // the node's list does not have yet, or no longer has, is a peer all the same
                 // (a node that joins asks before the others go by the list that has it; one
                 // that leaves hands its streams off after they do).
-                anyhow::ensure!(is(self.peer_token()), "bad token");
+                // One the list has a key of signs its hello with it, and the token makes no
+                // peer of that id (crates/models/src/node_keys.rs).
+                match self.ext().and_then(|x| x.peer_key(id)) {
+                    Some(key) => {
+                        let s: Signed = serde_json::from_slice(body)?;
+                        let ok = s
+                            .signed
+                            .is_some_and(|s| crate::node_key::signed_by(&key, id, self.cfg.id, &s));
+                        anyhow::ensure!(ok, "a hello of node {id} not signed with its key");
+                    }
+                    None => {
+                        anyhow::ensure!(
+                            !self.cfg.require_node_keys,
+                            "node {id} has no key in the list of nodes"
+                        );
+                        anyhow::ensure!(is(self.peer_token()), "bad token");
+                    }
+                }
                 anyhow::ensure!(id < HANDOFF && id != self.cfg.id, "bad peer id {id}");
                 Ok(Ident::Peer(id, h.incarnation.unwrap_or(0)))
             }
