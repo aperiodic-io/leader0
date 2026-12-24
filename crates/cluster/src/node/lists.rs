@@ -81,6 +81,12 @@ impl Said {
         }
     }
 
+    /// Whether it goes by the list `m` or one that ranks above it (Placement rule `by_rank`). A
+    /// config's list (version 0) is each node's own: any is as new.
+    pub(super) fn as_new_as(&self, m: &Members) -> bool {
+        m.version == 0 || self.rank() >= m.ask_key
+    }
+
     /// The list it sent: one this node may not go by yet.
     pub(super) fn sent(self) -> Option<Whole> {
         self.list
@@ -170,6 +176,40 @@ mod model_list_pull {
         (Node::open(c).await.unwrap(), vec![me, peer], rx)
     }
 
+    /// Why (Placement rule `by_rank`): a node settles once each peer goes by its very list or one
+    /// that ranks above it, which of two lists of one version is one of them alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_settles_by_peers_on_its_very_list_or_one_that_ranks_above() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, mut asked) = scripted(d.path()).await;
+        let mut other = nodes.clone();
+        other[0].addr = "tcp://127.0.0.1:2".into();
+        let mut lists = [nodes, other];
+        lists.sort_by_key(|n| rank(1, n, &rules()));
+        let [low, high] = lists;
+        assert!(node.adopt_list(1, low.clone(), rules()).await.unwrap());
+        // (told of the one above it goes by that one, and the next pass settles)
+        for (peer_s, goes) in [(&high, false), (&low, false), (&high, true)] {
+            let going = {
+                let node = node.clone();
+                tokio::spawn(async move { node.peers_go_by(&node.members()).await.is_some() })
+            };
+            let (_, answer) = asked.recv().await.unwrap();
+            let said = ControlResp::Placement {
+                before: None,
+                version: 1,
+                nodes: peer_s.clone(),
+                rules: rules(),
+                settled: true,
+                waits: vec![],
+            };
+            answer.send(said).unwrap_or_else(|_| panic!("no one waits"));
+            assert_eq!(going.await.unwrap(), goes);
+            assert_eq!(node.members().ask_key, rank(1, &high, &rules()));
+            assert_eq!(*node.settle_waits.lock(), (!goes).then_some(1));
+        }
+    }
+
     /// Why (rule `asked`): a peer's "the same" is of the list the ask named. This node took a
     /// newer one while the answer was on its way: read as that one, the peer would count as
     /// going by a list it never heard of, and the node would settle, and acknowledge by the
@@ -179,9 +219,10 @@ mod model_list_pull {
         let d = tempfile::tempdir().unwrap();
         let (node, nodes, mut asked) = scripted(d.path()).await;
         assert!(node.adopt_list(1, nodes.clone(), rules()).await.unwrap());
-        let going = {
+        let p = node.members().peers[0].clone();
+        let asks = {
             let node = node.clone();
-            tokio::spawn(async move { node.peers_go_by(2).await.is_some() })
+            tokio::spawn(async move { node.ask_list(&p).await })
         };
         let (ask, answer) = asked.recv().await.unwrap();
         let have = ask_key(1, &nodes, &rules());
@@ -196,8 +237,9 @@ mod model_list_pull {
             waits: vec![],
         };
         answer.send(same).unwrap_or_else(|_| panic!("no one waits"));
-        assert!(!going.await.unwrap(), "the peer goes by list 1");
-        assert_eq!(*node.settle_waits.lock(), Some(1));
+        let said = asks.await.unwrap().expect("an answer");
+        assert_eq!(said.version(), 1, "the peer goes by list 1");
+        assert!(!said.as_new_as(&node.members()));
     }
 
     /// Why: a peer of the release before answers its list to any ask, and one that answers
@@ -288,10 +330,10 @@ mod model_list_pull {
                     assert!(answer.send(same).is_ok());
                 }
             });
-            assert!(node.peers_go_by(5).await.is_none(), "went on");
+            assert!(node.peers_go_by(&node.members()).await.is_none(), "went on");
             assert_eq!(*node.settle_waits.lock(), Some(1));
             assert_eq!(node.since.lock().last(), Some(&skipped));
-            let heard = node.peers_go_by(5).await.expect("all heard");
+            let heard = node.peers_go_by(&node.members()).await.expect("all heard");
             assert_eq!(heard.len(), left_out as usize);
             assert!(heard.iter().all(|(_, answered)| *answered));
             peer.await.unwrap();
@@ -338,12 +380,14 @@ mod model_list_pull {
     async fn a_node_names_the_newest_list_before_its_own_it_knows_of() {
         let d = tempfile::tempdir().unwrap();
         let (node, nodes, _asked) = scripted(d.path()).await;
-        let of = |version| Listed {
-            version,
-            nodes: nodes.clone(),
-            rules: rules(),
-        };
         let named = || node.members().before.as_deref().map(|b| b.version);
+        // (two lists of version 7, in the order the node takes them: by a hash of them, which
+        // the peer's port is in)
+        let mut other = nodes.clone();
+        other[1].domain = "other".into();
+        let mut both = [nodes.clone(), other];
+        both.sort_by_key(|n| rank(7, n, &rules()));
+        let [nodes, newer] = both;
         for (version, before, want) in [
             // (from its config's list, which is before none)
             (1, None, None),
@@ -351,19 +395,17 @@ mod model_list_pull {
             (4, Some(2), Some(3)),
             (7, Some(6), Some(6)),
         ] {
+            let of = |version| Listed {
+                version,
+                nodes: nodes.clone(),
+                rules: rules(),
+            };
             let before = before.map(|v| Box::new(of(v)));
             let took = node.adopt_after(version, nodes.clone(), rules(), before);
             assert!(took.await.unwrap());
             assert_eq!(named(), want, "on list {version}");
         }
         // (another list of version 7 was not before this one: what was before that was)
-        let other = (0..99).map(|i| {
-            let mut other = nodes.clone();
-            other[1].domain = format!("b{i}");
-            other
-        });
-        let mut newer = other.filter(|o| rank(7, o, &rules()) > rank(7, &nodes, &rules()));
-        let newer = newer.next().unwrap();
         assert!(node.adopt_list(7, newer, rules()).await.unwrap());
         assert_eq!(named(), Some(6));
     }

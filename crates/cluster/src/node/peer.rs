@@ -12,6 +12,9 @@ pub(super) struct Peer {
     pub(super) addr: Addr,
     pub(super) link: parking_lot::Mutex<Option<Arc<RpcClient>>>,
     pub(super) connecting: tokio::sync::Mutex<()>,
+    /// When a request last took the link, and whether it was then closed for being idle.
+    pub(super) used: parking_lot::Mutex<Option<Instant>>,
+    pub(super) idle: std::sync::atomic::AtomicBool,
     pub(super) down_until: parking_lot::Mutex<Option<Instant>>,
     /// Replicates to it, from sending to its durable reply.
     pub(super) replicate: Histogram,
@@ -186,6 +189,7 @@ fn take_frame<T>(
 
 impl<T: Tenancy> NodeOf<T> {
     pub(super) async fn peer_client(&self, p: &Peer) -> Result<Arc<RpcClient>> {
+        *p.used.lock() = Some(crate::clock::tokio_now());
         if let Some(c) = p.link.lock().as_ref()
             && !c.is_closed()
         {
@@ -205,6 +209,7 @@ impl<T: Tenancy> NodeOf<T> {
         match self.dial(p).await.map(Arc::new) {
             Ok(c) => {
                 *p.link.lock() = Some(c.clone());
+                p.idle.store(false, Ordering::Relaxed); // (the link says it now)
                 *p.down_until.lock() = None;
                 Ok(c)
             }
@@ -212,10 +217,57 @@ impl<T: Tenancy> NodeOf<T> {
                 // (said where it happens: a caller that does not say its error left a peer
                 // marked down with no word of why)
                 tracing::debug!("peer {} unreachable, marked down: {e:#}", p.cfg.id);
+                p.idle.store(false, Ordering::Relaxed);
                 *p.down_until.lock() = Some(crate::clock::tokio_now() + Duration::from_millis(250));
                 Err(e)
             }
         }
+    }
+
+    /// Closes each peer's link that no request has taken for `idle` and none holds (the PeerLink
+    /// model, crates/models/src/peer_link.rs, rule `unheld`: a request takes its hold under the
+    /// link's lock). A cluster's node talks to few of its peers for long, and each link is a
+    /// socket and its tasks on both.
+    pub(super) fn close_idle(&self, idle: Duration) {
+        let now = crate::clock::tokio_now();
+        for p in &self.members().peers {
+            let mut link = p.link.lock();
+            let unheld = link
+                .as_ref()
+                .is_some_and(|c| Arc::strong_count(c) == 1 && !c.is_closed());
+            if unheld && p.used.lock().is_none_or(|t| now - t >= idle) {
+                *link = None;
+                p.idle.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether the peer answers, for all this node knows: its link is open, or was when it was
+    /// closed for being idle.
+    pub(super) fn is_up(p: &Peer) -> bool {
+        match p.link.lock().as_ref() {
+            Some(c) => !c.is_closed(),
+            None => p.idle.load(Ordering::Relaxed),
+        }
+    }
+
+    /// `close_idle` for as long as the node is held, if `peer_idle_ms` says so.
+    pub(super) fn spawn_close_idle(self: &Arc<Self>) {
+        let idle = Duration::from_millis(self.local.cfg.peer_idle_ms);
+        if idle.is_zero() {
+            return;
+        }
+        let node = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(n) = async {
+                tokio::time::sleep((idle / 4).max(Duration::from_millis(10))).await;
+                node.upgrade()
+            }
+            .await
+            {
+                n.close_idle(idle);
+            }
+        });
     }
 
     /// A connection to the peer, as this node; refused if its hello answer says a peer protocol
@@ -1272,5 +1324,170 @@ mod model_replicate_many {
                 Ok(())
             })?;
         }
+    }
+}
+
+/// A link closed for being idle, against a scripted peer, as the PeerLink model's steps.
+#[cfg(test)]
+mod model_idle {
+    use super::*;
+    use crate::rpc::read_frame;
+    use bytes::BytesMut;
+    use tokio::io::AsyncWriteExt;
+
+    /// Why: `peer_idle_ms` 0 keeps every link, as the config says; taken as a time it would close
+    /// each one no request holds, and dial for every request.
+    #[tokio::test]
+    async fn no_idle_time_keeps_every_link() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        (c.peer_idle_ms, c.segment_size) = (0, 1 << 20);
+        let node = Node::open(c).await.unwrap();
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = tasks();
+        node.spawn_close_idle();
+        assert_eq!(tasks(), before, "a task that closes links");
+    }
+
+    /// Why (rule `unheld`): a node of a large cluster talks to few of its peers for long, and
+    /// each link it keeps costs both a socket and its tasks. One is closed once no request took
+    /// it for a while and none holds it, however long its answer takes; the peer still counts as
+    /// up, as an operator's alert would fire for every idle one; the next request dials.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_link_is_closed_unless_a_request_holds_it_and_the_next_request_dials() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let (go, dials) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let (g, n) = (go.clone(), dials.clone());
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late = slow.clone();
+        let peer = tokio::spawn(async move {
+            let mut up = tokio::task::JoinSet::new();
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                n.fetch_add(1, Ordering::Relaxed);
+                let (g, late) = (g.clone(), late.clone());
+                up.spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let dialled = f.kind == Kind::Hello && late.load(Ordering::Relaxed);
+                        if dialled || &f.body[..] == b"wait" {
+                            g.notified().await;
+                        }
+                        let body = Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes());
+                        let mut out = BytesMut::new();
+                        Frame::new(Kind::ControlResp, f.req_id, body).encode_into(&mut out);
+                        s.write_all(&out).await.unwrap();
+                    }
+                });
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.peers = vec![PeerConfig {
+            group: None,
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        (c.rpc_timeout_ms, c.segment_size) = (10_000, 1 << 20);
+        let node = Node::open(c).await.unwrap();
+        let p = node.members().peers[0].clone();
+        let ask = |body: &'static [u8]| node.peer_raw(&p, Kind::Control, Bytes::from_static(body));
+        let seen = || {
+            let m = node.local.metrics();
+            let one = |k: &str| {
+                let v = m.lines().find_map(|l| l.strip_prefix(k)).unwrap();
+                v.trim().parse::<u64>().unwrap()
+            };
+            let up = one("leader0_peer_up{peer=\"1\"}");
+            (one("leader0_peer_links"), up, dials.load(Ordering::Relaxed))
+        };
+        let long = Duration::from_secs(3600);
+        node.close_idle(Duration::ZERO);
+        assert_eq!(seen(), (0, 0, 0), "never dialled: nothing says it answers");
+        ask(b"hi").await.unwrap();
+        node.close_idle(long);
+        assert_eq!(seen(), (1, 1, 1), "taken lately");
+        let (r, ()) = tokio::join!(ask(b"wait"), async {
+            node.close_idle(Duration::ZERO);
+            assert_eq!(seen(), (1, 1, 1), "a request holds it");
+            go.notify_one();
+        });
+        r.unwrap();
+        node.close_idle(Duration::ZERO);
+        assert_eq!(seen(), (0, 1, 1), "idle: closed, and up");
+        ask(b"hi").await.unwrap();
+        assert_eq!(seen(), (1, 1, 2), "dialled again");
+        node.close_idle(Duration::ZERO);
+        // (an alert on a peer that is down would fire at each dial of a slow one)
+        slow.store(true, Ordering::Relaxed);
+        let (r, ()) = tokio::join!(ask(b"hi"), async {
+            while dials.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(seen(), (0, 1, 3), "up while it is dialled");
+            go.notify_one();
+        });
+        r.unwrap();
+        slow.store(false, Ordering::Relaxed);
+        node.close_idle(Duration::ZERO);
+        peer.abort();
+        let _ = peer.await;
+        ask(b"hi").await.unwrap_err();
+        assert_eq!(seen(), (0, 0, 3), "it does not answer: not up");
+    }
+
+    /// Why: nothing but the node's own pass closes an idle link, and it must come round often:
+    /// a link goes a little after `peer_idle_ms`, not at some multiple of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_link_is_closed_soon_after_its_time() {
+        let d = tempfile::tempdir().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let peer = |id: u32, addr: String| PeerConfig {
+            group: None,
+            id,
+            domain: format!("d{id}"),
+            addr: addr.parse().unwrap(),
+        };
+        let cfg = |id: u32| {
+            let dir = d.path().join(format!("n{id}"));
+            let mut c = leader0_node::test_util::single(id, &format!("d{id}"), dir, "t".into());
+            c.segment_size = 1 << 20;
+            c
+        };
+        let mut b = cfg(1);
+        b.listen_tcp = Some(at);
+        b.peers = vec![peer(0, "tcp://127.0.0.1:1".into())];
+        drop(l);
+        let b = Node::open(b).await.unwrap();
+        b.spawn_listeners().await.unwrap();
+        let mut a = cfg(0);
+        (a.peer_idle_ms, a.peers) = (2_000, vec![peer(1, format!("tcp://{at}"))]);
+        let a = Node::open(a).await.unwrap();
+        let p = a.members().peers[0].clone();
+        let t = crate::clock::now();
+        a.peer_client(&p).await.unwrap();
+        a.spawn_close_idle();
+        while p.link.lock().is_some() {
+            assert!(
+                crate::clock::elapsed(t) < Duration::from_secs(6),
+                "still open"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            crate::clock::elapsed(t) >= Duration::from_millis(1_900),
+            "too soon"
+        );
+        b.shutdown().await;
     }
 }

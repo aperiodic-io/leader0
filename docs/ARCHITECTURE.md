@@ -232,6 +232,17 @@ then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch ea
 node's first pass after a start still hears every peer, or its timeout, before it follows any
 (`NodeOf::look`).
 
+**A connection to a peer that no request has used for `peer_idle_ms`** (60,000; 0: never) is
+closed, and the next request opens another (`NodeOf::close_idle`; PeerLink,
+crates/models/src/peer_link.rs). Repair asks every peer each pass, so this comes up only where passes
+are further apart. `leader0_peer_links` counts the open ones. `leader0_peer_up` is 1 while the
+connection is open and once it was closed for being idle, and 0 after a request that failed, or once
+the peer closed it (it restarted), until a request reaches it again: a peer
+that dies while its connection is closed reads as up until something is asked of it. The batches
+queued for peers are within one budget for all of them (`LocalNode::peer_answers`; PeerAnswers,
+crates/models/src/peer_answers.rs), of which one peer holds 64 MiB at most, over however many
+connections. Live feeds relayed to a peer are outside it, each within its connection's 64 MiB.
+
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
@@ -532,6 +543,20 @@ volume is about what streams retain beyond the newest segments per cap's worth w
 
 RAM: the copies of a pass stay in RAM as the active segment's batches do, until absorbed; the
 old records' LSNs are held until their segment is dropped (the same pass).
+
+**One event's read.** Nodes trim one by one, each by its own clock and bytes, so what one has let go
+another may still hold. `MeshClient::read_event` (`ClientExt::event`, and `Control::ReadEvent`
+through the gateway) asks the nodes in turn and gives the event if one answers with it in time. If
+none does, the answer is the one that says most: a refusal (the event is damaged or larger than a
+frame, or the node cannot say: an error the reader can retry), then "gone", then that a node lacks
+it. "Gone" means that a node's retention took it and no node that answered holds it.
+
+"In time" is the client's timeout, and through the gateway two thirds of it (the tenant's own client
+is waiting), from the start of the read. With nothing said by then, the first answer after it is
+taken. So a node that is down, slower than that, or not asked yet behind such nodes is not told
+apart from one that trimmed: if it alone still holds the event, the reader hears "gone" where
+another node trimmed it, an error where the others lack it, and gets the event once that node
+answers in time.
 
 ## Stream classes: retention for streams no config names
 
