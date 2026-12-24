@@ -12,7 +12,7 @@ your prefix).
 ## Where the records go
 
 A span or log record with a conversation or session id (`gen_ai.conversation.id`, `session.id`,
-LangSmith's or Traceloop's) is stored in that conversation's stream, `<prefix>/<id>`; any other
+LangSmith's or Traceloop's, or Codex's `conversation.id`) is stored in that conversation's stream, `<prefix>/<id>`; any other
 in its trace's, `<prefix>/traces/<trace id>`; a log record of neither in its service's,
 `<prefix>/services/<service.name>`. Each is one event of JSON with every attribute it was sent.
 The model, the token counts and the kind of call are also fields, whether the tool names them

@@ -28,9 +28,12 @@ use tokio::sync::oneshot;
 
 mod follow;
 
+mod list_streams;
 mod lists;
 
 mod peer;
+
+mod placed;
 
 mod replicate;
 
@@ -39,11 +42,14 @@ use peer::Peer;
 /// The cluster's nodes as this node goes by them (the Placement model in crates/models/src/mesh_b.rs): the list of its
 /// config (version 0), or the newest it adopted (`Node::adopt`), kept in streams.redb
 /// (`Db::placement`).
+#[derive(Clone)]
 struct Members {
     key: (u64, u64),
     /// What an ask for a peer's list names this one by (`lists::ask_key`).
     ask_key: (u64, u64),
     version: u64,
+    /// Streams' nodes by this list, as last worked out (`NodeOf::nodes_of`).
+    placed: placed::Placed,
     /// How the list places streams: its own word, or the config's for the config's list.
     rules: Rules,
     /// Every node of the list, this one included if it is in it.
@@ -55,6 +61,8 @@ struct Members {
     peers: Vec<Arc<Peer>>,
     /// True when every member holds every stream (distinct domains and every copy count >= len).
     all_hold: bool,
+    /// The newest operator's list before it the node knows of, which it passes on with it.
+    before: Option<Box<Listed>>,
 }
 
 /// The list a node adopted, and whether it has handed off every stream the list took from it
@@ -77,6 +85,10 @@ struct PlacementFile {
     /// Format 5 (`Forgot`).
     #[serde(default, skip_serializing_if = "Forgot::is_empty")]
     forgot: Forgot,
+    /// `Members::before`. Of no format of its own: a release before it reads the record without
+    /// it, and passes the list on without, as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<Box<Listed>>,
 }
 
 /// The nodes the node settled without hearing (`Node::peers_go_by`, Placement rule
@@ -127,17 +139,9 @@ impl Forgot {
     }
 }
 
-/// A list a node went by (`PlacementFile::since`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Listed {
-    /// 0: its config's, which an operator's list never was (a record of format 3 reads as
-    /// one): it places nothing (Placement rule `config_unsettled`).
-    #[serde(default)]
-    version: u64,
-    nodes: Vec<Member>,
-    #[serde(flatten)]
-    rules: Rules,
-}
+/// A list a node went by, or skipped (`PlacementFile::since`). Version 0: its config's (a record
+/// of format 3 reads as one): it places nothing (Placement rule `config_unsettled`).
+type Listed = crate::proto::ListBefore;
 
 /// The format a record of the list `nodes`, and what the node keeps beside it, is written in.
 fn placement_format(nodes: &[Member], since: &[Listed], forgot: &Forgot) -> u8 {
@@ -184,13 +188,21 @@ type LastList = ((u64, u64), Arc<Rules>);
 /// versions), and, of a node new to the stream (`Node::gained`), those the nodes with an owner's
 /// log name (`named`, `Node::owner_lists`): it went by none of the lists the stream was placed by
 /// before, though a hand-off may have given it a log. Its config's list (version 0) need never have
-/// placed the stream: with no log of its own (`took`) it does not count itself for it, and goes by
-/// it only if none is named (OwnedSettle rule `old_counts`, `MC_owned_settle_config_counts`).
-fn to_meet(own: &[(u64, Vec<u32>)], took: bool, named: &[Vec<u32>]) -> Vec<(Ids, bool)> {
+/// placed the stream: the node counts itself for it only with a log (`took`) or a promise
+/// (`promised`) of its own, and with no log goes by it only if none is named (OwnedSettle rule
+/// `old_counts`, `MC_owned_settle_config_counts`). A joiner may have promised a stream by its config
+/// alone, and so count itself wrongly: no claim goes by that, for with none named every node asked
+/// that did not answer is one the node settled without (`Node::forgot_none_of`).
+fn to_meet(
+    own: &[(u64, Vec<u32>)],
+    took: bool,
+    promised: bool,
+    named: &[Vec<u32>],
+) -> Vec<(Ids, bool)> {
     let ids = |l: &Vec<u32>| l.iter().copied().collect();
     let own = (own.iter())
         .filter(|l| l.0 > 0 || took || named.is_empty())
-        .map(|l| (ids(&l.1), l.0 > 0 || took));
+        .map(|l| (ids(&l.1), l.0 > 0 || took || promised));
     own.chain(named.iter().map(|l| (ids(l), true))).collect()
 }
 
@@ -348,6 +360,28 @@ fn owned_since(m: &Members) -> Rules {
 /// How long a node asked to give a list tries for the control plane's answer: an election, and
 /// an attempt before and after it (`consensus::PATIENCE` each). `leader0-node place` waits longer.
 pub(crate) const GIVE: Duration = Duration::from_secs(15);
+/// Whether the node holds no batch and no owner's promise or log.
+fn holds_nothing<A: Addon>(local: &LocalNode<A>) -> bool {
+    let copies = local.owned.all();
+    local.store.frontiers(None).is_empty() && copies.is_ok_and(|c| c.is_empty())
+}
+
+/// Whether a node that went by the lists `since`, oldest first, before the one of version `now`
+/// that `before` came just before skipped `before`: it is as new as the last of them of an older
+/// version than `now` (another of that version says nothing of what came before both), and none of
+/// them (by `list_key`: the addresses place no stream, and a node names itself with none). It is
+/// every list the node need know of: the others it skipped left it out as this one did
+/// (SkippedLists rule `gate`: crates/models/src/skips.rs).
+fn skipped(since: &[Listed], before: &Listed, now: u64) -> bool {
+    let last = since.iter().rev().find(|l| l.version < now);
+    let newer = last.is_some_and(|l| before.version >= l.version);
+    newer && since.iter().all(|l| key_of(l) != key_of(before))
+}
+
+/// `list_key` of a list.
+fn key_of(l: &Listed) -> (u64, u64) {
+    list_key(l.version, &l.nodes, &l.rules)
+}
 
 /// Which list a node goes by, as `config_agrees` compares two: its version, and its nodes' ids
 /// and failure domains and its rules. Not their addresses: a node's config list names itself
@@ -471,7 +505,8 @@ fn decode_placement(cfg: &NodeConfig, b: &[u8]) -> Result<Placed> {
         }
     );
     let f: PlacementFile = serde_json::from_slice(b)?;
-    let m = Members::new(cfg, f.version, f.nodes, f.rules, &[])?;
+    let mut m = Members::new(cfg, f.version, f.nodes, f.rules, &[])?;
+    m.before = f.before;
     Ok((m, f.handed_off, f.since, f.forgot))
 }
 
@@ -487,6 +522,13 @@ fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
         &nodes,
         copies.unwrap_or(rules.target_copies) as usize,
     )
+}
+
+/// `placed_by`, as the list's members.
+fn members_on(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<Member> {
+    (placed_by(stream, nodes, rules).into_iter())
+        .filter_map(|id| nodes.iter().find(|n| n.id == id).cloned())
+        .collect()
 }
 
 /// The list the node last adopted (in streams.redb, `Db::placement`), else its config's (itself
@@ -595,12 +637,14 @@ impl Members {
             key: list_key(version, &nodes, &rules),
             ask_key: lists::ask_key(version, &nodes, &rules),
             version,
+            placed: Default::default(),
             rules,
             domain: me.map_or(&cfg.domain, |n| &n.domain).clone(),
             member: me.is_some(),
             peers: peers_of(cfg, &nodes, have)?,
             nodes,
             all_hold,
+            before: None,
         })
     }
 }
@@ -744,6 +788,10 @@ pub struct NodeOf<T: Tenancy> {
     /// The lists the node went by since it last settled, before the one it goes by
     /// (`PlacementFile::since`).
     since: parking_lot::Mutex<Vec<Listed>>,
+    /// The newest it knew of before its own as it last settled, since this start, for a list of the
+    /// streams: its nodes may hold what a node that is yet to settle lacks (ListStreams rule `before`).
+    /// `Members::before` stands for it after a restart, but for a config's list, which it never is.
+    settled_from: parking_lot::Mutex<Option<Listed>>,
     /// The nodes it settled without (`PlacementFile::forgot`; `adopting` orders its writes).
     forgot: parking_lot::Mutex<Forgot>,
     /// The peers that asked this node for its log since it last forgot them or found them down
@@ -751,6 +799,8 @@ pub struct NodeOf<T: Tenancy> {
     asked_by: parking_lot::Mutex<Ids>,
     /// It asked its peers' lists since it started (`Node::look`).
     looked: std::sync::atomic::AtomicBool,
+    /// It started on its config's list, and held nothing (`Node::missed`).
+    began_empty: bool,
     /// The list each peer said it goes by at this node's last ask (`Node::repair_peer`), by
     /// `list_key`; a peer that did not answer is not here (`Node::config_agrees`).
     peer_lists: parking_lot::Mutex<HashMap<u32, (u64, u64)>>,
@@ -970,9 +1020,10 @@ impl<T: Tenancy> NodeOf<T> {
         // and one wiped and back would take a plain write of it by its config's list (OwnedWriter
         // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). No peer answering, it
         // acknowledges nothing yet.
-        let fresh = local.store.db().placement()?.is_none()
-            && local.store.frontiers(None).is_empty()
-            && local.cfg.peers.is_empty();
+        let unlisted = local.store.db().placement()?.is_none();
+        let began_empty = unlisted && holds_nothing(&local);
+        let fresh =
+            unlisted && local.store.frontiers(None).is_empty() && local.cfg.peers.is_empty();
         let (members, handed_off, since, forgot) = members_of(&local)?;
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
         // at everything first
@@ -994,6 +1045,7 @@ impl<T: Tenancy> NodeOf<T> {
             consensus: Default::default(),
             members: parking_lot::RwLock::new(Arc::new(members)),
             since: parking_lot::Mutex::new(since),
+            settled_from: Default::default(),
             forgot: parking_lot::Mutex::new(forgot),
             asked_by: Default::default(),
             adopting: Default::default(),
@@ -1003,6 +1055,7 @@ impl<T: Tenancy> NodeOf<T> {
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             filled: Default::default(),
             looked: std::sync::atomic::AtomicBool::new(fresh),
+            began_empty,
             peer_lists: Default::default(),
             peers_newest: Default::default(),
             old_peers: Default::default(),
@@ -1010,8 +1063,9 @@ impl<T: Tenancy> NodeOf<T> {
             agreed: Default::default(),
             reasked: Default::default(),
             settle_waits: parking_lot::Mutex::new(None),
-            repair_waits: Default::default(),
-            hand_off_waits: Default::default(),
+            // (itself, till its passes say whom else)
+            repair_waits: parking_lot::Mutex::new(Ids::from([local.cfg.id])),
+            hand_off_waits: parking_lot::Mutex::new(Ids::from([local.cfg.id])),
             released: AtomicU64::new(0),
             heard: Default::default(),
             replaced: AtomicU64::new(0),
@@ -1146,47 +1200,6 @@ impl<T: Tenancy> NodeOf<T> {
     /// The copies the node's own records (reader positions, deletes) are acknowledged at.
     fn majority(&self) -> u8 {
         self.copies().min(2)
-    }
-}
-
-impl<T: Tenancy> NodeOf<T> {
-    /// `LocalNode::streams` of every node: `here` is this node's page.
-    async fn streams_of_all(
-        self: &Arc<Self>,
-        (prefix, after, limit): (String, String, u32),
-        here: (Vec<String>, bool),
-    ) -> Result<(Vec<String>, bool)> {
-        let mut pages = vec![here];
-        let q = Control::Streams {
-            prefix: prefix.clone(),
-            after: after.clone(),
-            limit,
-            local: true,
-        };
-        let m = self.members();
-        let mut silent = 0;
-        for p in &m.peers {
-            let f = self.peer_control(p, &q).await;
-            match f.and_then(|f| Ok(serde_json::from_slice::<ControlResp>(&f.body)?)) {
-                Ok(ControlResp::Streams { names, more }) => pages.push((names, more)),
-                _ => silent += 1,
-            }
-        }
-        // a stream is placed on one node of as many failure domains as it has copies, and a
-        // batch is acknowledged on two of them (`delete_stream` counts the same): a stream a
-        // client was told is stored is on that many nodes, and no more are sure to hold it
-        let domains: std::collections::BTreeSet<&str> =
-            m.nodes.iter().map(|n| n.domain.as_str()).collect();
-        let copies = (m.rules.copies.values().copied())
-            .chain([m.rules.target_copies])
-            .min()
-            .expect("target_copies") as usize;
-        let on = copies.min(domains.len()).clamp(1, 2);
-        anyhow::ensure!(
-            silent < on,
-            "a list asks every node, and a stream is sure to be on {on}: {silent} did not answer"
-        );
-        Ok(merge_pages(pages, limit as usize))
     }
 }
 
@@ -1634,13 +1647,11 @@ impl<T: Tenancy> NodeOf<T> {
                     () = key_asked_again(ident) => None,
                 };
                 // (refused: this returns; the feed goes on at its node until the link ends)
-                if !self
-                    .local
-                    .feed_goes_on(ident, stream, req.req_id, &tx, &mut None)
-                    .await
-                {
+                let (node, mut room) = (&self.local, None);
+                let feed = node.feed_goes_on(ident, stream, req.req_id, &tx, &mut room);
+                let Some(_admitted) = feed.await else {
                     return;
-                }
+                };
                 let Some(f) = f else { continue };
                 let Some((f, mut room)) = f else { break };
                 if let Some(t) = traffic {
@@ -1772,14 +1783,14 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 Some(_) => None,
             };
-            if let Some(s) = ask
-                && !self
-                    .local
-                    .feed_goes_on(ident, &s, req_id, &tx, &mut None)
-                    .await
-            {
-                return None;
-            }
+            let _admitted = match ask {
+                Some(s) => {
+                    let mut room = None;
+                    let feed = (self.local).feed_goes_on(ident, &s, req_id, &tx, &mut room);
+                    Some(feed.await?)
+                }
+                None => None,
+            };
             let Some((p, f)) = got else { continue };
             // (the client is told, and asks again; dropping the pipes ends the rest. A node's
             // `Error` is passed on, and its pipe ends after it)
@@ -1822,24 +1833,42 @@ impl<T: Tenancy> NodeOf<T> {
             | Control::Scope { .. }
             | Control::ScopeOf { .. }) => T::request(self, c).await?,
             Control::Nodes { stream } => {
-                let m = self.members();
-                let member = |id| m.nodes.iter().find(|n| n.id == id).cloned();
+                let asks = !matches!(ident, Ident::Peer(..));
+                let (nodes, earlier) = self.named(&stream, asks).await?;
                 ControlResp::Nodes {
-                    nodes: self
-                        .nodes_of(&stream)
-                        .into_iter()
-                        .filter_map(member)
-                        .collect(),
-                    dedup: self.local.dedup_window(),
+                    nodes,
+                    dedup: self.local.dedup_window(&stream),
+                    earlier,
                 }
             }
-            Control::Placement { have } => {
+            // (a peer's page of this node's own: `LocalNode::control` passes on no other)
+            Control::Streams {
+                prefix,
+                after,
+                limit,
+                have,
+                ..
+            } => {
+                let changing = have.is_some_and(|h| h.changing);
+                let page = self.page_of((&prefix, &after, limit), changing).await?;
+                let ((names, more), mut of) = page;
+                if (of.lists.iter()).all(|l| have.is_some_and(|h| h.key == list_streams::key(l))) {
+                    of.lists.clear();
+                }
+                let of = Some(of);
+                ControlResp::Streams { names, more, of }
+            }
+            Control::Placement { have, last } => {
                 let m = self.members();
                 let settled = self.handed_off.load(Ordering::Acquire);
                 let waits = self.waits().into_iter().collect::<Vec<u32>>();
                 match have == Some(m.ask_key) {
                     // the asker's own list, not sent back to it (ListPull `Answer`)
-                    true => ControlResp::PlacementSame { settled, waits },
+                    true => ControlResp::PlacementSame {
+                        settled,
+                        waits,
+                        before: (m.before.clone()).filter(|b| last.is_some_and(|l| l != key_of(b))),
+                    },
                     false => ControlResp::Placement {
                         version: m.version,
                         nodes: m.nodes.clone(),
@@ -1848,7 +1877,44 @@ impl<T: Tenancy> NodeOf<T> {
                         waits,
                         logged: (self.lists_logged())
                             .map(|c| c.state().list().map_or(0, |l| l.version)),
+                        before: m.before.clone(),
                     },
+                }
+            }
+            Control::Suspend {
+                prefixes,
+                level,
+                token,
+                take,
+            } => {
+                let c = (self.consensus.get()).context("this node keeps no control plane")?;
+                let command = crate::control::Command::Suspend {
+                    prefixes,
+                    level,
+                    token,
+                    take,
+                };
+                let refused = c.propose(command).await?.err();
+                ControlResp::Suspended { refused }
+            }
+            Control::Suspension { prefix, token } => {
+                let c = (self.consensus.get()).context("this node keeps no control plane")?;
+                c.confirm().await?;
+                let now = self.plane.state().suspension(&prefix);
+                // (an open feed looks as it wakes, and ends if its stream's reads are suspended)
+                self.local.store.wake_watchers();
+                // (the Suspend model, `by_token`, then `drained`)
+                let quiet = match now.filter(|s| s.token == token && s.level.is_some()) {
+                    Some(s) => {
+                        let within = Duration::from_secs(1);
+                        self.local.drained(&prefix, s, within).await
+                    }
+                    None => false,
+                };
+                ControlResp::Suspension {
+                    node: self.local.cfg.id,
+                    now,
+                    quiet,
                 }
             }
             Control::Voters { change } => {
@@ -1872,10 +1938,11 @@ impl<T: Tenancy> NodeOf<T> {
                 version,
                 nodes,
                 rules,
+                before,
             } => ControlResp::Placed {
                 adopted: match self.lists_logged() {
-                    Some(c) => self.place_logged(c, version, nodes, rules).await?,
-                    None => self.adopt_list(version, nodes, rules).await?,
+                    Some(c) => self.place_logged(c, version, nodes, rules, before).await?,
+                    None => self.adopt_after(version, nodes, rules, before).await?,
                 },
             },
             Control::Lacks { log, batches } => {
@@ -2136,6 +2203,86 @@ impl<T: Tenancy> NodeOf<T> {
         self.holds(stream) && self.since.lock().iter().any(new)
     }
 
+    /// The lists since the node last settled by which `stream` was on more nodes than now: its
+    /// nodes by each (ListChange, crates/models/src/lists.rs). A batch acknowledged by one of
+    /// them may be missing from more of the stream's nodes than a reader by the list now allows
+    /// for: `named`, `unsettled`. None of a stream of the nodes' own, which every node keeps.
+    fn fewer(&self, stream: &str) -> Vec<Vec<Member>> {
+        let since = self.since.lock();
+        if since.is_empty() || stream.starts_with("__") {
+            return vec![];
+        }
+        let m = self.members();
+        let now = placed_by(stream, &m.nodes, &m.rules).len();
+        (since.iter())
+            .map(|l| members_on(stream, &l.nodes, &l.rules))
+            .filter(|on| on.len() > now)
+            .collect()
+    }
+
+    /// The nodes a client is told `stream` is on (`Control::Nodes`), and how many of them, the
+    /// last, only the lists `fewer` names have. A reader is caught up once all but one of them
+    /// say they hold nothing more, so it waits for as many as those lists need (ListChange rule
+    /// `fewer_names`). A node that heard no peer since it started names none (`look_names`), nor
+    /// does one its own list leaves out (`out_names`): the others may have settled without it
+    /// under a list by which the stream is on more nodes. The latter `asks` one its list has,
+    /// for a client that knows no other address; that one, asked by a peer, asks no further.
+    async fn named(&self, stream: &str, asks: bool) -> Result<(Vec<Member>, u64)> {
+        let looked = self.look(false).await;
+        anyhow::ensure!(
+            looked,
+            "this node does not say where stream {stream:?} is: it has heard no peer since it \
+             started, and the list of nodes may have changed"
+        );
+        let m = self.members();
+        if !m.member {
+            let peers = match asks {
+                true => self.holders(stream),
+                false => vec![],
+            };
+            for p in peers {
+                if let Some(named) = self.named_by(&p, stream).await {
+                    return Ok(named);
+                }
+            }
+            bail!(
+                "this node does not say where stream {stream:?} is: the list of nodes leaves it out"
+            );
+        }
+        let mut named = match stream.starts_with("__") {
+            true => m.nodes.clone(),
+            false => members_on(stream, &m.nodes, &m.rules),
+        };
+        let now = named.len();
+        for n in self.fewer(stream).into_iter().flatten() {
+            if !named.iter().any(|k| k.id == n.id) {
+                named.push(n);
+            }
+        }
+        let earlier = (named.len() - now) as u64;
+        Ok((named, earlier))
+    }
+
+    /// What peer `p` answers `named` with; None if it does not.
+    async fn named_by(&self, p: &Peer, stream: &str) -> Option<(Vec<Member>, u64)> {
+        let q = Control::Nodes {
+            stream: stream.into(),
+        };
+        let f = self.peer_control(p, &q).await.ok()?;
+        match serde_json::from_slice(&f.body).ok()? {
+            ControlResp::Nodes {
+                mut nodes, earlier, ..
+            } => {
+                // (a node on its config's list names itself with no address)
+                for n in nodes.iter_mut().filter(|n| n.addr.is_empty()) {
+                    n.addr = p.cfg.addr.clone();
+                }
+                Some((nodes, earlier))
+            }
+            _ => None,
+        }
+    }
+
     /// The node holds `stream`, and a list it went by since it last settled placed it on other
     /// nodes: the owner's log may be on nodes a majority of the new ones misses, whether this
     /// node is new to it (`gained`) or stays (OwnedSettle rule `pull_every`:
@@ -2151,8 +2298,8 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// As the node settles under its list (`hand_off`: every peer goes by it and was followed):
-    /// of each owned stream it holds some of and whose nodes changed (`moved`), the best copy of
-    /// enough of the stream's nodes by each list it went by since it last settled to meet every
+    /// of each owned stream it promised or holds some of and whose nodes changed (`moved`), the best
+    /// copy of enough of the stream's nodes by each list it went by since it last settled to meet every
     /// majority of them, to be taken (`take_copies`) as a hand-off's (`LocalNode::handed_copy`'s
     /// word: the log, how far it is held as gone, the mark, the checkpoint). Else it says 0 of the
     /// batches repair brought it, or counts them by an older owner's log, and a takeover from it numbers over what they acknowledged
@@ -2177,6 +2324,10 @@ impl<T: Tenancy> NodeOf<T> {
             .filter(|f| f.log.writer == OWNER)
             .map(|f| f.log.stream)
             .collect();
+        // (and those it promised an owner and holds no event of: OwnedSettle rule `asks_unheld`)
+        let fences = self.local.owned.fences()?.into_iter();
+        let promised: HashSet<String> = fences.map(|f| f.0).collect();
+        streams.extend(promised.iter().cloned());
         streams.sort();
         streams.dedup();
         // Limitation: one stream at a time; several at once if a list that moves many owned
@@ -2191,6 +2342,7 @@ impl<T: Tenancy> NodeOf<T> {
             };
             // (this node's copy is its own: counted, not asked)
             let mine = self.local.owned_control(look.clone()).await?;
+            let promised = promised.contains(stream);
             let took = matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
             let own: Vec<(u64, Vec<u32>)> = (since.iter())
                 .map(|l| (l.version, placed_by(stream, &l.nodes, &l.rules)))
@@ -2216,8 +2368,8 @@ impl<T: Tenancy> NodeOf<T> {
                         ..
                     }) => {
                         // (one that stays goes by its own lists: a peer back from a list of lost
-                        // nodes does not have it wait for them. Limitation: a list it skipped is
-                        // not among them, spec/OWNED-CONFIG.md, Known gaps)
+                        // nodes does not have it wait for them; one that skipped a list that
+                        // left it out is new here, as one that went by it)
                         if new && !log.is_empty() {
                             named.extend(lists);
                         }
@@ -2232,8 +2384,11 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 answered.insert(p.cfg.id);
             }
-            if let Some((n, of)) = unmet(&to_meet(&own, took, &named), &answered, self.local.cfg.id)
-            {
+            if let Some((n, of)) = unmet(
+                &to_meet(&own, took, promised, &named),
+                &answered,
+                self.local.cfg.id,
+            ) {
                 anyhow::bail!("{n} of {stream:?}'s {of} earlier nodes answered");
             }
             if let Some(c) = pulled(&copies) {
@@ -2263,8 +2418,8 @@ impl<T: Tenancy> NodeOf<T> {
             if !Arc::ptr_eq(&self.members(), under) {
                 return Ok(());
             }
-            // (refused as fenced: this node's own log is newer. Limitation: one of an owner that
-            // died in its takeover too, spec/OWNED-CONFIG.md, Known gaps)
+            // (refused as fenced: this node's own log is newer, and does not go on from it, else
+            // it takes its marks: OwnedSettle rule `older_marks`)
             let answer = self.local.owned_control(own).await?;
             let keeps = |r: &Refused| matches!(r, Refused::Fenced(_) | Refused::Deleted(_));
             let took = matches!(&answer, ControlResp::Copy { refused, .. } if refused.as_ref().is_none_or(keeps));
@@ -2301,7 +2456,8 @@ impl<T: Tenancy> NodeOf<T> {
             return std::iter::once(self.local.cfg.id).chain(peers).collect();
         }
         // (a node the list leaves out is in none of its nodes: a node of no stream)
-        placed_by(stream, &m.nodes, &m.rules)
+        m.placed
+            .of(stream, || placed_by(stream, &m.nodes, &m.rules))
     }
 
     /// This node takes a peer's batch of the stream: it is one of the stream's nodes by its
@@ -2438,16 +2594,38 @@ impl<T: Tenancy> NodeOf<T> {
     /// this node does not know is refused: the node stays on its list, and takes nothing its
     /// own list does not give it (the Placement model in crates/models/src/mesh_b.rs: a node that has not learned).
     pub async fn adopt_list(&self, version: u64, nodes: Vec<Member>, rules: Rules) -> Result<bool> {
+        self.adopt_after(version, nodes, rules, None).await
+    }
+
+    /// `adopt_list`, of a list that says the one before it (`before`). A node that skipped that one
+    /// counts it among the lists it went by since it last settled: it asks that list's nodes
+    /// before it settles, which may hold an owner's log none of the others does (OwnedConfig rule
+    /// `skip_learns`, `MC_owned_config_skip_unlearned`: crates/models/src/owned_config.rs). One
+    /// list is enough while no list is given with more than one node not settled (`leader0-node
+    /// place`): what the lists before it moved is on its nodes.
+    /// Limitation: a list given with `--force` may be the second a node skipped.
+    async fn adopt_after(
+        &self,
+        version: u64,
+        nodes: Vec<Member>,
+        rules: Rules,
+        before: Option<Box<Listed>>,
+    ) -> Result<bool> {
         let _g = self.adopting.lock().await;
         let old = self.members();
+        let before = before.filter(|b| b.version > 0 && b.version < version);
         // (version 0 is each node's own config: a peer's is not this node's, and it is never
         // adopted, whatever its place among lists of one version)
         let newer = rank(version, &nodes, &rules) > rank(old.version, &old.nodes, &old.rules);
         if version == 0 || !newer {
+            if rank(version, &nodes, &rules) == rank(old.version, &old.nodes, &old.rules) {
+                self.learn_before(&old, before)?;
+            }
             return Ok(false);
         }
         let new = self.members_of(&old, version, nodes, rules);
-        let new = new.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
+        let mut new =
+            new.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
         // (a list that makes a class owned: no plain batch admitted between the look at what
         // the node holds and the list going live, rule `adopt_clean`)
         let was = owned_since(&old);
@@ -2460,11 +2638,22 @@ impl<T: Tenancy> NodeOf<T> {
         clean.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
         // (the list it went by, kept till it settles under this one: OwnedLists `List`)
         let mut since = self.since.lock().clone();
-        since.push(Listed {
+        let left = Listed {
             version: old.version,
             nodes: old.nodes.clone(),
             rules: old.rules.clone(),
-        });
+        };
+        since.push(left.clone());
+        let missed = before
+            .as_deref()
+            .filter(|b| self.missed(&since, b, version))
+            .cloned();
+        since.extend(missed);
+        // (the newest it knows of: a peer that skipped the one this node leaves says an older,
+        // ListPull rule `newest`; and one of the same version as the new was not before it)
+        let known = old.before.clone().into_iter().chain([Box::new(left)]);
+        let known = known.filter(|l| l.version > 0 && l.version < version);
+        new.before = known.chain(before).max_by_key(|b| b.version);
         let forgot = self.forgot.lock().clone();
         self.save_placement(&new, false, &since, &forgot)?;
         *self.since.lock() = since;
@@ -2485,7 +2674,8 @@ impl<T: Tenancy> NodeOf<T> {
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
         // (before the list, which an answer reads first: Replace rule `clears_first`)
         self.handed_off.store(false, Ordering::Release);
-        *self.members.write() = Arc::new(new);
+        // (and it looks at what it holds under it: `hand_off` takes both as one)
+        self.go_by(new, || self.look.store(true, Ordering::Release));
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
         self.under.lock().retain(|log, m| {
@@ -2497,7 +2687,6 @@ impl<T: Tenancy> NodeOf<T> {
             !m.is_empty()
         });
         *self.settle_waits.lock() = None;
-        self.look.store(true, Ordering::Release);
         // a feed of a stream that is no longer this node's ends (`cursor_feed`): each looks
         self.local.store.wake_watchers();
         Ok(true)
@@ -2528,7 +2717,9 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Goes by the list the control plane's log gave last, if it is newer than the node's own
     /// (ListLog rule `applied`, crates/models/src/list_log.rs; the Replace model's Publish: the
-    /// node that gave it may stop before any peer had it to pass on).
+    /// node that gave it may stop before any peer had it to pass on). The log does not say which list
+    /// was before it: a node that skipped that one hears of it from the peers it settles by, all of
+    /// which went by it, as no list is given while a second node has not settled (`adopt_after`).
     async fn go_by_log(&self) {
         if let Some(l) = self.plane.state().list() {
             // (one it cannot go by: logged there)
@@ -2549,6 +2740,7 @@ impl<T: Tenancy> NodeOf<T> {
         version: u64,
         nodes: Vec<Member>,
         rules: Rules,
+        before: Option<Box<Listed>>,
     ) -> Result<bool> {
         anyhow::ensure!(version > 0, "version 0 is each node's own config");
         // (looked at before the log has it: a list committed is every node's)
@@ -2565,7 +2757,7 @@ impl<T: Tenancy> NodeOf<T> {
             }
         };
         match given {
-            true => self.adopt_list(version, nodes, rules).await,
+            true => self.adopt_after(version, nodes, rules, before).await,
             false => {
                 self.go_by_log().await;
                 Ok(false)
@@ -2626,6 +2818,51 @@ impl<T: Tenancy> NodeOf<T> {
             // (another list was given meanwhile, or this one, by another node asked for it)
             Err(why) => Ok(is_last().await?.ok_or(why)),
         }
+    }
+
+    /// Whether the node, on a list of version `now` after `since`, `skipped` the list `before` and
+    /// has to hear its nodes. Not one that knows its config's list alone and holds nothing: it was
+    /// emptied, or is new, and every node may have settled since that list long ago and its nodes
+    /// be gone for good. What a peer sent it before it first heard a list counts for nothing:
+    /// clients write as it starts. (An empty node counts as one that never held anything, as it
+    /// does everywhere: spec/OWNED-CONFIG.md §4, Not covered.)
+    fn missed(&self, since: &[Listed], before: &Listed, now: u64) -> bool {
+        let began = || self.began_empty && !self.looked.load(Ordering::Acquire);
+        let empty = || began() || holds_nothing(&self.local);
+        skipped(since, before, now) && (since.iter().any(|l| l.version > 0) || !empty())
+    }
+
+    /// A peer says which list was before the one this node goes by: a node that was given the
+    /// list without it, and has not settled, counts the one it skipped (`adopt_after`). A settle
+    /// under way records nothing then: it goes by `Members` it no longer has
+    /// (`record_handed_off`).
+    fn learn_before(&self, m: &Arc<Members>, before: Option<Box<Listed>>) -> Result<()> {
+        let mut since = self.since.lock().clone();
+        // (empty as it was given the list, it was told of the one before and did not miss it)
+        let told = m.before.is_some() && since.iter().all(|l| l.version == 0);
+        // (none since it settled: it asked whom it knew to ask)
+        let Some(before) = before.filter(|b| !told && self.missed(&since, b, m.version)) else {
+            return Ok(());
+        };
+        since.push((*before).clone());
+        let mut new = Members::clone(m);
+        new.before = Some(before);
+        let forgot = self.forgot.lock().clone();
+        self.save_placement(&new, false, &since, &forgot)?;
+        *self.since.lock() = since;
+        self.go_by(new, || {});
+        Ok(())
+    }
+
+    /// Goes by `new`, and does `with` as one with it. What the node waits for is of the lists it
+    /// knows: itself, till a pass under them (`waited`; Replace rule `waits_anew`).
+    fn go_by(&self, new: Members, with: impl FnOnce()) {
+        let mut held = [self.repair_waits.lock(), self.hand_off_waits.lock()];
+        for waits in &mut held {
+            **waits = Ids::from([self.local.cfg.id]);
+        }
+        *self.members.write() = Arc::new(new);
+        with();
     }
 
     /// Whether the node may go from a list placing streams by `old` to one by `new` (the
@@ -2700,7 +2937,7 @@ impl<T: Tenancy> NodeOf<T> {
         })
     }
 
-    /// Whether every peer that may serve a reader goes by the list of `version` or a newer
+    /// Whether every peer that may serve a reader goes by the list `m` or a newer
     /// one (Placement rule `settle_waits`): each node of its list answers so, and so does each
     /// node only a list since it last settled names, unless it does not answer at all. One the
     /// newest list drops that is down is forgotten (rule `forget_dropped`): one taken out for
@@ -2708,11 +2945,20 @@ impl<T: Tenancy> NodeOf<T> {
     /// (`restart_looks`). None: not every one; else those of an earlier list alone, at each
     /// address one gave it, and whether each answered there: the settle follows one that did,
     /// and forgets one that did at none (`silent_of`).
-    async fn peers_go_by(&self, version: u64) -> Option<Vec<(Arc<Peer>, bool)>> {
-        let m = self.members();
-        let goes_by = |said: Option<lists::Said>| said.map(|l| l.version() >= version);
+    async fn peers_go_by(&self, m: &Arc<Members>) -> Option<Vec<(Arc<Peer>, bool)>> {
+        // (what an answer brings is taken here: a peer that gave it may answer no more, and is
+        // then forgotten as silent. The settle goes by the lists the node knew: not this one)
+        let goes_by = async |p: &Peer| {
+            let said = self.ask_list(p).await?;
+            let goes = said.as_new_as(m);
+            if let Some((version, nodes, rules, before)) = said.sent() {
+                // (one it cannot go by: logged there)
+                let _ = self.adopt_after(version, nodes, rules, before).await;
+            }
+            Some(goes && Arc::ptr_eq(&self.members(), m))
+        };
         for p in m.peers.iter() {
-            if goes_by(self.ask_list(p).await) != Some(true) {
+            if goes_by(p).await != Some(true) {
                 *self.settle_waits.lock() = Some(p.cfg.id);
                 return None;
             }
@@ -2720,7 +2966,8 @@ impl<T: Tenancy> NodeOf<T> {
         let since = self.since.lock().clone();
         let mut dropped: Vec<(Arc<Peer>, bool)> = vec![];
         for l in &since {
-            // (a list the node went by is one it could go by: its nodes are peers)
+            // (a list the node went by is one it could go by, and one it skipped is one its peers
+            // did: its nodes are peers)
             let of = peers_of(&self.local.cfg, &l.nodes, &m.peers).unwrap_or_default();
             for p in of
                 .iter()
@@ -2729,7 +2976,7 @@ impl<T: Tenancy> NodeOf<T> {
                 if dropped.iter().any(|(q, _)| q.cfg == p.cfg) {
                     continue;
                 }
-                let goes = goes_by(self.ask_list(p).await);
+                let goes = goes_by(p).await;
                 if goes == Some(false) {
                     *self.settle_waits.lock() = Some(p.cfg.id);
                     return None;
@@ -2795,7 +3042,7 @@ impl<T: Tenancy> NodeOf<T> {
             self.asked_by.lock().remove(&n.id);
             return Ok(false);
         };
-        let settled = said.settled && said.version() >= m.version;
+        let settled = said.settled && said.as_new_as(m);
         if settled {
             self.repair_peer(p).await?;
         }
@@ -2814,6 +3061,15 @@ impl<T: Tenancy> NodeOf<T> {
             &self.hand_off_waits.lock(),
             *self.settle_waits.lock(),
         )
+    }
+
+    /// Records in `of` whom a pass under the list `m` waited for, if the node goes by it still
+    /// (Replace rule `waits_anew`): `go_by` holds `of` as it takes another.
+    fn waited(&self, m: &Arc<Members>, of: &parking_lot::Mutex<Ids>, waits: Ids) {
+        let mut of = of.lock();
+        if Arc::ptr_eq(&self.members(), m) {
+            *of = waits;
+        }
     }
 
     /// Whether the node, on its config's list (version 0), agrees with that list's nodes it
@@ -2906,8 +3162,8 @@ impl<T: Tenancy> NodeOf<T> {
             .filter(|l| l.version() != 0)
             .map(|l| l.rank())
             .max();
-        for (version, nodes, rules) in heard.into_iter().filter_map(|l| l.sent()) {
-            let _ = self.adopt_list(version, nodes, rules).await;
+        for (version, nodes, rules, before) in heard.into_iter().filter_map(|l| l.sent()) {
+            let _ = self.adopt_after(version, nodes, rules, before).await;
         }
         // (and it goes by the newest list it heard: one it could not take, a list over a plain
         // batch of a class it makes owned among them, leaves it on its own, by which it
@@ -2938,6 +3194,12 @@ impl<T: Tenancy> NodeOf<T> {
             // (before `since` goes: a promise names the one or refuses by the other)
             *self.forgot.lock() = forgot;
             self.asked_by.lock().retain(|id| !silent.contains(id));
+            // (named before `since` goes: a page reads them in the other order, `goes_by`)
+            if let Some(left) = self.since.lock().last() {
+                // (`before` is as new or newer: a node that held nothing counts none it missed)
+                let from = m.before.as_deref().unwrap_or(left).clone();
+                *self.settled_from.lock() = Some(from);
+            }
             self.since.lock().clear();
             if !silent.is_empty() {
                 tracing::warn!(
@@ -2974,6 +3236,7 @@ impl<T: Tenancy> NodeOf<T> {
             handed_off,
             since: since.to_vec(),
             forgot: forgot.clone(),
+            before: m.before.clone(),
         };
         let db = self.local.store.db();
         db.set_placement(&serde_json::to_vec_pretty(&f)?)
@@ -2996,8 +3259,12 @@ impl<T: Tenancy> NodeOf<T> {
         }
         // which they are: every stream is looked at once after the list changed (a read of
         // every dormant stream's summary), not by every pass
-        let version = self.members().version;
-        if self.look.swap(false, Ordering::AcqRel) {
+        let (under, looks) = {
+            let _list = self.hand_off_waits.lock();
+            (self.members(), self.look.swap(false, Ordering::AcqRel))
+        };
+        let version = under.version;
+        if looks {
             let held = self
                 .local
                 .store
@@ -3013,7 +3280,7 @@ impl<T: Tenancy> NodeOf<T> {
             // (a newer list may have made the stream this node's again)
             let done = match self.holds(&stream) {
                 true => Ok(true),
-                false => self.hand_off_stream(&stream, version).await,
+                false => self.hand_off_stream(&stream, &under).await,
             };
             // (not done: a write of it is in flight, or it changed meanwhile; the next pass)
             waits.extend(hand_off_waits(&done, self.local.cfg.id));
@@ -3027,7 +3294,7 @@ impl<T: Tenancy> NodeOf<T> {
                 Err(e) => errors.push(format!("handing off stream {stream:?}: {e:#}")),
             }
         }
-        *self.hand_off_waits.lock() = waits;
+        self.waited(&under, &self.hand_off_waits, waits);
         self.released.fetch_add(gave, Ordering::Relaxed);
         // all handed off and every peer followed under this list: a restart need not look or
         // follow again. Written once, after a checkpoint: what the store gave up and where
@@ -3042,7 +3309,7 @@ impl<T: Tenancy> NodeOf<T> {
         // acknowledged, Placement rule `settle_waits`, MC_move_end_settle_early)
         if done
             && !self.handed_off.load(Ordering::Acquire)
-            && let Some(dropped) = self.peers_go_by(version).await
+            && let Some(dropped) = self.peers_go_by(&m).await
         {
             // (follow every peer's log once more, now that every peer goes by this list or a
             // newer one: a peer can have accepted a batch of an older list after the repair
@@ -3155,8 +3422,8 @@ impl<T: Tenancy> NodeOf<T> {
                     }
                 }
             };
-            if let Some((version, nodes, rules)) = list {
-                let _ = self.adopt_list(version, nodes, rules).await;
+            if let Some((version, nodes, rules, before)) = list {
+                let _ = self.adopt_after(version, nodes, rules, before).await;
             }
         }
     }
@@ -3229,7 +3496,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// it lacks, and is handed those; then the stream is given up, if it is still what was
     /// handed off (`Store::release`). False: not yet (a write of it is in flight, or it
     /// changed meanwhile).
-    async fn hand_off_stream(&self, stream: &str, version: u64) -> Result<bool> {
+    async fn hand_off_stream(&self, stream: &str, under: &Arc<Members>) -> Result<bool> {
         let Some(found) = self.local.store.held(stream) else {
             return Ok(false);
         };
@@ -3305,8 +3572,9 @@ impl<T: Tenancy> NodeOf<T> {
         let gave = {
             let _g = self.adopting.lock().await;
             // (nor fenced while it waited on its peers: nothing more changes on its disk)
-            let gives =
-                self.members().version == version && !self.holds(stream) && !self.local.is_fatal();
+            let gives = Arc::ptr_eq(&self.members(), under)
+                && !self.holds(stream)
+                && !self.local.is_fatal();
             // (and an owned stream's copy, before a list can give it back: OwnedLists. First:
             // a copy that says it holds none outranks no one, whatever the node still holds;
             // one that failed to store, or a crash before it, leaves the batches it vouches for)
@@ -3594,7 +3862,7 @@ impl<T: Tenancy> NodeOf<T> {
         if let Err(e) = self.meet_forgotten().await {
             errors.push(format!("a node it settled without: {e:#}"));
         }
-        *self.repair_waits.lock() = waits;
+        self.waited(&m, &self.repair_waits, waits);
         self.repair_pass_time.observe_since(started);
         (fetched, errors)
     }
@@ -3622,8 +3890,9 @@ impl<T: Tenancy> NodeOf<T> {
         // (and which list it goes by, `config_agrees`: one that did not answer, none)
         let said = self.ask_list(p).await;
         self.heard_list(p.cfg.id, said.as_ref().map(|l| (l.key(), l.rules())));
-        if let Some((version, nodes, rules)) = said.and_then(|l| l.sent()) {
-            let _ = self.adopt_list(version, nodes, rules).await; // (one it cannot go by: logged there)
+        if let Some((version, nodes, rules, before)) = said.and_then(|l| l.sent()) {
+            // (one it cannot go by: logged there)
+            let _ = self.adopt_after(version, nodes, rules, before).await;
         }
         let id = p.cfg.id;
         let mut fetched = 0;
@@ -3732,7 +4001,7 @@ impl<T: Tenancy> NodeOf<T> {
             let req = Control::FetchLog {
                 log: t.log.clone(),
                 from_seq: from,
-                max_bytes: 4 << 20,
+                max_bytes: self.local.gate.repair_page(4 << 20),
                 times: true,
                 end: None,
             };
@@ -3763,7 +4032,9 @@ impl<T: Tenancy> NodeOf<T> {
             // counted whole as it is written, must leave what retention needs to free any)
             let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
             let Some(_taken) = self.local.gate.repair(bytes) else {
-                anyhow::bail!("the disk is under the write gate's floor: repair waits for room");
+                anyhow::bail!(
+                    "the disk or the log is under the write gate's floor: repair waits for room"
+                );
             };
             // the page's batches go to the log together: one group commit, not one each.
             // Every batch that was stored has its dedup ids recorded, whichever failed
@@ -3966,9 +4237,8 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
     fn streams(
         self: Arc<Self>,
         q: (String, String, u32),
-        here: (Vec<String>, bool),
     ) -> BoxFuture<'static, Result<(Vec<String>, bool)>> {
-        Box::pin(async move { self.streams_of_all(q, here).await })
+        Box::pin(async move { self.streams_of_all(q).await })
     }
 
     fn durable(&self, batch: &Batch) {
@@ -4013,6 +4283,17 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         Self::class_unknown(self, stream)
     }
 
+    fn suspended(&self, stream: &str) -> Option<crate::control::Level> {
+        if !self.local.cfg.control {
+            return None;
+        }
+        match self.plane.asked() {
+            Some(_) => self.plane.state().suspended(stream),
+            // (a node listens once its control plane is open: `open_control`)
+            None => (self.consensus.get()).and_then(|c| c.suspended_unconfirmed(stream)),
+        }
+    }
+
     fn owned_class(&self, stream: &str) -> bool {
         owned_by(&self.members().rules, stream)
     }
@@ -4022,7 +4303,11 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
     }
 
     fn unsettled(&self, stream: &str) -> bool {
-        !self.looked.load(Ordering::Acquire) || self.gained(stream) || !self.config_agrees()
+        !self.looked.load(Ordering::Acquire)
+            || self.gained(stream)
+            // (ListChange rule `fewer_silent`)
+            || !self.fewer(stream).is_empty()
+            || !self.config_agrees()
     }
 
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
@@ -4356,6 +4641,191 @@ mod model_voters {
         let alone = Node::open(c).await.unwrap();
         let e = ask(&alone, None).await.unwrap_err().to_string();
         assert!(e.contains("keeps no control plane"), "{e}");
+    }
+}
+
+/// A suspended prefix on a node (the Suspend model, crates/models/src/suspend.rs): through the
+/// requests an operator's command and a client send.
+#[cfg(test)]
+mod model_suspend {
+    use super::*;
+    use crate::control::Level;
+
+    async fn open(dir: &std::path::Path) -> Arc<Node> {
+        let mut c = leader0_node::test_util::single(0, "a", dir.into(), "t".into());
+        c.control = true;
+        let node = Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        node
+    }
+
+    async fn ask(node: &Arc<Node>, c: &Control, ident: Ident) -> Result<ControlResp> {
+        let body = Bytes::from(serde_json::to_vec(c).unwrap());
+        let f = Frame::new(Kind::Control, 1, body);
+        ControlResp::decode(&node.local.handle(f, ident).await?.body)
+    }
+
+    /// Asked again until the control plane leads.
+    async fn suspend(node: &Arc<Node>, level: Option<Level>, token: u64) -> Option<String> {
+        let c = Control::Suspend {
+            prefixes: vec!["a/".into()],
+            level,
+            token,
+            take: false,
+        };
+        for _ in 0..200 {
+            if let Ok(r) = ask(node, &c, Ident::Client).await {
+                let ControlResp::Suspended { refused } = r else {
+                    panic!("{r:?}")
+                };
+                // (a node that just started admits a tenant's stream once its copy is confirmed)
+                node.consensus.get().unwrap().confirm().await.unwrap();
+                return refused;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the control plane does not lead")
+    }
+
+    async fn quiet(node: &Arc<Node>, token: u64) -> bool {
+        let prefix = "a/".into();
+        let asked = Control::Suspension { prefix, token };
+        match ask(node, &asked, Ident::Client).await.unwrap() {
+            ControlResp::Suspension { quiet, .. } => quiet,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn append(node: &Arc<Node>, stream: &str, writer: &str) -> AckStatus {
+        let log = LogId {
+            stream: stream.into(),
+            writer: writer.into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+        let f = Frame::new(Kind::Append, 1, crate::proto::encode_append(1, &b));
+        let f = node.local.handle(f, Ident::Client).await.unwrap();
+        parse_frame_ack(&f).unwrap().status
+    }
+
+    /// What a client is told of each kind of request to `stream`: a write, a reader's position
+    /// (a write that a reader may make), a read.
+    async fn told(node: &Arc<Node>, stream: &str, writer: &str) -> [bool; 3] {
+        let commit = serde_json::json!({"op": "commit", "stream": stream, "group": "g",
+            "cursor": [], "generation": 1});
+        let read = serde_json::json!({"op": "read_cursor", "stream": stream, "cursor": [],
+            "max_bytes": 1000});
+        let mut said = [
+            append(node, stream, writer).await == AckStatus::Ok,
+            true,
+            true,
+        ];
+        for (i, c) in [(1, commit), (2, read)] {
+            let c: Control = serde_json::from_value(c).unwrap();
+            let f = Frame::new(Kind::Control, 1, serde_json::to_vec(&c).unwrap().into());
+            if let Err(e) = node.local.handle(f, Ident::Client).await {
+                let e = e.to_string();
+                assert!(e.contains("is suspended: ask again later"), "{e}");
+                said[i] = false;
+            }
+        }
+        said
+    }
+
+    /// Why: whoever suspended a prefix copies its log, and whatever it does not refuse is lost to
+    /// the copy. Every kind of write is refused, reads too once told so, no other stream is,
+    /// nor any after it is lifted; and a run that is over changes nothing (`token`,
+    /// `by_token`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_suspended_prefix_takes_no_write_until_it_is_lifted() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, None, 1).await, None);
+        assert_eq!(told(&node, "a/s", "w1").await, [true; 3]);
+        assert_eq!(suspend(&node, Some(Level::Writes), 2).await, None);
+        assert!(quiet(&node, 2).await && !quiet(&node, 1).await);
+        assert_eq!(told(&node, "a/s", "w2").await, [false, false, true]);
+        assert_eq!(told(&node, "ab/s", "w2").await, [true; 3]);
+        assert_eq!(suspend(&node, Some(Level::Reads), 3).await, None);
+        assert!(quiet(&node, 3).await);
+        assert_eq!(told(&node, "a/s", "w2").await, [false; 3]);
+        let why = suspend(&node, None, 2)
+            .await
+            .expect("a late run is refused");
+        assert!(why.contains("a later run"), "{why}");
+        assert_eq!(told(&node, "a/s", "w2").await, [false; 3]);
+        assert_eq!(suspend(&node, None, 4).await, None);
+        assert!(!quiet(&node, 4).await, "lifted is not quiet");
+        assert_eq!(told(&node, "a/s", "w2").await, [true; 3]);
+    }
+
+    /// Why: a node that starts again serves before its copy is confirmed, and it had said that
+    /// the prefix is quiet (`disk`): what its log ever suspended is refused until then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_started_again_refuses_what_its_disk_suspends() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, Some(Level::Writes), 1).await, None);
+        node.shutdown().await;
+        drop(node);
+        let node = open(d.path()).await;
+        assert_eq!(append(&node, "a/s", "w").await, AckStatus::Unknown);
+        let c = node.consensus.get().unwrap();
+        assert_eq!(c.suspended_unconfirmed("a/s"), Some(Level::Reads));
+        assert_eq!(c.suspended_unconfirmed("b/s"), None);
+        // (as it is before the control plane has answered it once)
+        node.plane.forget();
+        assert_eq!(ext::Ext::suspended(&*node, "a/s"), Some(Level::Reads));
+        // (and once it is confirmed, what the copy says)
+        assert_eq!(suspend(&node, None, 2).await, None);
+        c.confirm().await.unwrap();
+        assert_eq!(append(&node, "a/s", "w").await, AckStatus::Ok);
+    }
+
+    /// Why: a request admitted before the prefix was suspended writes after it (`drained`): the
+    /// node says so only once that one is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_is_quiet_once_what_it_admitted_is_answered() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, None, 1).await, None);
+        // (an append waits here once it is admitted)
+        let held = node.local.hold_plain_writes().await;
+        let n = node.clone();
+        let under_way = tokio::spawn(async move { append(&n, "a/s", "w").await });
+        while node.local.admissions_now() < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(suspend(&node, Some(Level::Writes), 2).await, None);
+        assert!(!quiet(&node, 2).await);
+        assert!(!quiet(&node, 2).await, "asked again, it waits for the same");
+        drop(held);
+        assert_eq!(under_way.await.unwrap(), AckStatus::Ok);
+        assert!(quiet(&node, 2).await);
+    }
+
+    /// Why: a feed open since before would go on giving what a suspended stream's readers are to
+    /// ask elsewhere. It ends, told so, though nothing is written; and one of an unscoped token
+    /// is asked as any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_feed_ends_once_its_stream_s_reads_are_suspended() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path()).await;
+        assert_eq!(suspend(&node, None, 1).await, None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Frame>(16);
+        let sub = serde_json::json!({"stream": "a/s", "cursor": []}).to_string();
+        let f = Frame::new(Kind::Subscribe, 7, Bytes::from(sub));
+        tokio::spawn(node.local.clone().push_loop(f, Ident::Client, tx));
+        assert_eq!(rx.recv().await.unwrap().kind, Kind::Push);
+        assert_eq!(suspend(&node, Some(Level::Writes), 2).await, None);
+        assert!(quiet(&node, 2).await);
+        assert_eq!(append(&node, "a/s", "w").await, AckStatus::Unknown);
+        assert_eq!(suspend(&node, Some(Level::Reads), 3).await, None);
+        assert!(quiet(&node, 3).await);
+        let end = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        let end = end.expect("the feed ends").unwrap();
+        assert_eq!(end.kind, Kind::Error);
+        assert!(String::from_utf8_lossy(&end.body).contains("suspended"));
     }
 }
 

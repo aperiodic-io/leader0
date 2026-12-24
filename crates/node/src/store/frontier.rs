@@ -127,6 +127,16 @@ impl Store {
         g.trimmed(&self.reader, log, seq)
     }
 
+    /// Whether sequence `seq` of the log is neither durable here nor gone (`went`); a log or an
+    /// index that does not read lacks it.
+    pub fn lacks(&self, log: &LogId, seq: u64) -> bool {
+        let mut g = self.inner.lock();
+        self.wake_log(&mut g, log, false);
+        let held = |ix| g.overlap(&self.reader, ix, seq, seq + 1);
+        let e = g.log(log).and_then(|(ix, _)| held(ix).ok().flatten());
+        !e.is_some_and(|(_, e)| e.durable()) && !g.went(&self.reader, log, seq, seq + 1)
+    }
+
     /// A log's durable batches from sequence `from` (one that starts before it included), up to
     /// about `max_bytes` (repair).
     /// `Err`: the first of them does not read (`read_batch`); one after the first that does

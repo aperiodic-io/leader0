@@ -1947,6 +1947,8 @@ type Consumer struct {
 	//: a later copy of one is skipped; rebuilt: it indexed what its cursor is past
 	seen    *seen
 	rebuilt bool
+	// the nodes a rebuild put aside, for a gap they name (readBack)
+	gapped []int
 	// dedupCap: the most ids its window holds, below its nodes' cap (SetDedupMaxEntries)
 	dedupCap uint64
 	// its group's generation by rule A, read from its nodes before its first Commit
@@ -1988,6 +1990,7 @@ func (s *seen) at(times []uint64, i int) uint64 {
 		if s.last == 0 {
 			for j := range s.order {
 				s.order[j].at = t
+				s.ids[s.order[j].id] = t
 			}
 		}
 		s.last = max(s.last, t)
@@ -2359,21 +2362,23 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 	if len(c.cursor) == 0 {
 		return true
 	}
-	at := func(node int, timeMs uint64) (Cursor, bool) {
+	at := func(node int, timeMs uint64) (cur, gaps Cursor, ok bool) {
 		body, err := json.Marshal(control{Op: "cursor_at", Stream: c.stream, TimeMs: &timeMs})
 		if err != nil {
-			return nil, false
+			return nil, nil, false
 		}
 		f, err := c.cl.call(ctx, node, kindControl, body)
 		var r controlResp
 		if err != nil || json.Unmarshal(f.body, &r) != nil || r.Op != "cursor" || r.Cursor == nil {
-			return nil, false
+			return nil, nil, false
 		}
-		return cursorFromWire(*r.Cursor), true
+		return cursorFromWire(*r.Cursor), cursorFromWire(r.Gaps), true
 	}
-	node := -1
+	// (one put aside at an earlier poll is taken as it is: the others were asked, and may have used
+	// up that poll's deadline)
+	before := c.gapped
 	for _, n := range nodes {
-		e, ok := at(n, ^uint64(0))
+		e, _, ok := at(n, ^uint64(0))
 		if !ok {
 			continue
 		}
@@ -2384,14 +2389,34 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 				whole = false
 			}
 		}
-		if whole {
-			node = n
-			break
+		// (one whose end is that far may miss a batch before it, till repair: the next)
+		if !whole {
+			continue
+		}
+		gap, ok := c.readBackFrom(ctx, n, at, maxBytes, slices.Contains(before, n))
+		if ok {
+			return true
+		}
+		if gap {
+			c.gapped = append(c.gapped, n)
 		}
 	}
-	if node < 0 {
-		return false
+	// (no other holds it all: one that names a gap, which may never fill)
+	for _, n := range c.gapped[len(before):] {
+		if _, ok := c.readBackFrom(ctx, n, at, maxBytes, true); ok {
+			return true
+		}
 	}
+	return false
+}
+
+// readBackFrom is readBack from node, whose cursor at a time (and the gaps it names before it) at
+// gives: ok if it read the window back. gap: it did not, for a gap the node names before the
+// window's start, unless gaps takes one (rule named of crates/models/src/dedup_read.rs).
+func (c *Consumer) readBackFrom(ctx context.Context, node int, at func(int, uint64) (Cursor, Cursor, bool), maxBytes uint32, gaps bool) (gap, ok bool) {
+	// (nothing is delivered yet: what a node passed over left in the window, by times it may not
+	// have said, and in its counts goes)
+	c.seen = newSeen(uint64(c.seen.window.Milliseconds()), uint64(c.seen.cap))
 	// (from the window before where it stands, in the node's time: when the node took the first
 	// batch past its cursor; none past it, or a node that says no time, now by the consumer's
 	// clock, an earlier change's review)
@@ -2418,9 +2443,16 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 		stands = uint64(time.Now().UnixMilli())
 	}
 	c.seen.hold = stands
-	back, ok := at(node, stands-min(stands, uint64(c.seen.window.Milliseconds())))
+	back, named, ok := at(node, stands-min(stands, uint64(c.seen.window.Milliseconds())))
 	if !ok {
-		return false
+		return false, false
+	}
+	for l, g := range named {
+		// (one at or past the cursor is of nothing it delivered, and a folded entry's log is not
+		// read back)
+		if to := c.cursor[l]; !gaps && to != folded && g < to {
+			return true, false
+		}
 	}
 	// (the consumer's own cursor, a valid one, with the logs it is past in the window set back:
 	// the rest it reads past its position, nothing it indexes, and it stops once the logs it
@@ -2436,34 +2468,34 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 	for len(backTo) > 0 {
 		body, err := json.Marshal(control{Op: "read_cursor", Stream: c.stream, Cursor: req.wire(), MaxBytes: &maxBytes, Times: true})
 		if err != nil {
-			return false
+			return false, false
 		}
 		f, err := c.cl.call(ctx, node, kindControl, body)
 		if err != nil || f.kind != kindBatches && f.kind != kindTimedBatches {
-			return false
+			return false, false
 		}
 		var times []uint64
 		rest := f.body
 		if f.kind == kindTimedBatches {
 			if times, rest, err = decodeTimedBatches(f.body); err != nil {
-				return false
+				return false, false
 			}
 		}
 		// (nothing before the logs it reads back reach the cursor: the node does not hold what
 		// it said, and the rebuild is not whole, as in the Rust SDK)
 		if len(rest) < 4 {
-			return false
+			return false, false
 		}
 		nth := 0
 		for len(rest) >= 4 {
 			nth++
 			n := int(binary.LittleEndian.Uint32(rest))
 			if len(rest)-4 < n {
-				return false
+				return false, false
 			}
 			b, err := parseBatch(rest[4 : 4+n])
 			if err != nil {
-				return false
+				return false, false
 			}
 			rest = rest[4+n:]
 			l := Log{b.log.Writer, b.log.Epoch}
@@ -2484,11 +2516,11 @@ func (c *Consumer) readBack(ctx context.Context, nodes []int, maxBytes uint32) b
 			// (after any batch: the read's bound; at the window's cap the oldest ids go)
 			if past >= c.seen.cap {
 				c.seen.stopped = true
-				return true
+				return false, true
 			}
 		}
 	}
-	return true
+	return false, true
 }
 
 // Cursor is where the consumer is: a position valid on every node (a copy).

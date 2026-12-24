@@ -84,6 +84,31 @@ Feature: Key-based dedup is the operator's choice
     When the cluster is lost, and its streams are restored into an empty one from the archive
     Then stream "raw" holds 1 event on node 0
 
+  @node
+  Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
+    Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window
+    When the SDK puts key 0 = 10 to stream "state"
+    And the SDK puts key 0 = 20 to stream "state"
+    Then two consumers of stream "state" each deliver 2 events
+    And the SDK reads the newest values of stream "state" as 0 = 20
+
+  @archive
+  @cluster
+  Scenario: The archive holds every put of a compacted stream's key, and a restore gives back the newest
+    Given a 3-node cluster with 4 MiB segments, where stream "state" is compacted, archived every second to a directory
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_window_ms" to 300000 in node 1's config
+    And the operator sets "dedup_window_ms" to 300000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And the SDK puts key 0 = 10 to stream "state"
+    And the SDK puts key 0 = 20 to stream "state"
+    And repair has run on every node
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    When the cluster is lost, and its streams are restored into an empty one from the archive
+    Then the SDK reads the newest values of stream "state" as 0 = 20
+
   # an earlier change's review: a consumer's dedup window goes by when the nodes took each batch, not its own
   # clock. One restarted from a cursor that lags by more than the window reads back the window
   # before its cursor in the nodes' time, and skips the later copy.
@@ -158,6 +183,32 @@ Feature: Key-based dedup is the operator's choice
     And node 2 is started
     And repair has run on every node
     Then a consumer of stream "raw" reading node 2 alone delivers 1 event, and skips 1
+
+  # Rule `named` (crates/models/src/dedup_read.rs): the second node missed writer "a"'s first event
+  # and took the next, and names the gap to a consumer that asks where its window starts. The
+  # consumer reads its window back from a node that has both, and skips the later copy.
+  @cluster
+  Scenario: A consumer resumed on a node that missed an event of its dedup window still skips the event's later copy
+    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_window_ms" to 300000 in node 1's config
+    And the operator sets "dedup_window_ms" to 300000 in node 2's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 0's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And node 0 says it has heard its peers since it started, within 10 seconds
+    And node 1 says it has heard its peers since it started, within 10 seconds
+    And node 2 says it has heard its peers since it started, within 10 seconds
+    And the second node of stream "raw" is stopped
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
+    And the second node of stream "raw" is started and has heard its peers
+    And writer "a" appends its second event with dedup key "t2" to stream "raw" through its second node
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
+    Then stream "raw" holds 2 events on its second node
+    And a consumer of stream "raw" that resumes past both of writer "a"'s events delivers 0 events, whichever node it reads first
 
   # And an id sent again after the window is new to the write path: a consumer that reads both
   # at once, as one catching up does, delivers both.

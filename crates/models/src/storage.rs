@@ -1,5 +1,6 @@
-//! `SegmentLog` and `SegmentRoll`:
-//! active-segment group commit / recovery scan and segment roll crash recovery.
+//! `SegmentLog`, `SegmentRoll` and `FullRoll`:
+//! active-segment group commit / recovery scan, segment roll crash recovery, and the roll of a
+//! log whose manifest is full.
 
 use crate::checker::{Case, Model, check_safety};
 
@@ -880,6 +881,189 @@ impl Model for SegmentRoll {
 }
 
 // ---------------------------------------------------------------------------
+// FullRoll
+// ---------------------------------------------------------------------------
+
+/// The file under the successor segment's name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Succ {
+    Absent,
+    /// A spare renamed there, its header not written.
+    Bare,
+    /// Its header names the LSN the log ended at when it was written (`recs1`: only a listed
+    /// successor holds any).
+    Headed(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct FullState {
+    /// 0 idle, a roll (`Log::roll`): 1 renamed, 2 dirsync'd, 3 headed; the open's removal of a
+    /// successor there is no room for: 4 unlinked, not synced.
+    pc: u8,
+    up: bool,
+    /// The log refuses every write until a restart (`Log::failed`).
+    fenced: bool,
+    /// Segments the manifest has room for, 1 at most (the older ones it lists only take room).
+    room: u8,
+    /// The successor's name in the page cache and on disk.
+    mem: Succ,
+    disk: Succ,
+    /// The manifest lists the successor: it is the active segment.
+    listed: bool,
+    /// Records of the active segment there was at first, each a group synced, and of the
+    /// successor: all acknowledged.
+    recs1: u8,
+    recs2: u8,
+    /// An open refused the log.
+    refused: bool,
+    crashes: u8,
+}
+
+/// A roll, and the open after it, of a log whose manifest has no room for one more segment
+/// (`MF_SLOT`): the log refuses the append and goes on, opens after any crash, and rolls once
+/// retention has dropped a segment. The active segment has room for smaller groups than the one
+/// refused. It starts as such a log, up, or down as the release before `check_room` left it:
+/// the successor durable and unlisted. `SegmentRoll` has the steps within a roll that fits.
+struct FullRoll {
+    /// `Log::roll` asks whether the manifest has room (`Manifest::fits`) before it renames the
+    /// spare. Off: it finds out as it writes the manifest, a failed roll, which fences the log.
+    check_room: bool,
+    /// `Log::open` takes away an empty successor the manifest has no room for. Off: it adopts
+    /// it, and fails as it writes the manifest.
+    shed: bool,
+    /// Taken away rather than left where it is: an append then moves the log's end off the
+    /// LSN its header names, and an open refuses a successor that does not continue the log.
+    remove: bool,
+    /// The removal is durable (the directory synced) before the log takes an append.
+    sync_removal: bool,
+}
+
+impl FullRoll {
+    const FIXED: FullRoll = FullRoll {
+        check_room: true,
+        shed: true,
+        remove: true,
+        sync_removal: true,
+    };
+
+    /// `Log::open`, as a crash left the disk.
+    fn open(&self, s: &FullState) -> FullState {
+        let mut ns = *s;
+        (ns.up, ns.fenced, ns.pc) = (true, false, 0);
+        if s.listed {
+            return ns;
+        }
+        match s.disk {
+            Succ::Absent => {}
+            // a roll that crashed before its header: back to the pool, durably
+            Succ::Bare => (ns.mem, ns.disk) = (Succ::Absent, Succ::Absent),
+            Succ::Headed(base) if base != s.recs1 => ns.refused = true,
+            Succ::Headed(_) if s.room > 0 => (ns.listed, ns.room) = (true, 0),
+            Succ::Headed(_) if !self.shed => ns.refused = true,
+            Succ::Headed(_) if !self.remove => {}
+            Succ::Headed(_) => {
+                ns.mem = Succ::Absent;
+                ns.pc = if self.sync_removal { 4 } else { 0 };
+            }
+        }
+        ns
+    }
+}
+
+impl Model for FullRoll {
+    type State = FullState;
+
+    fn init(&self) -> Vec<FullState> {
+        let up = FullState {
+            pc: 0,
+            up: true,
+            fenced: false,
+            room: 0,
+            mem: Succ::Absent,
+            disk: Succ::Absent,
+            listed: false,
+            recs1: 1,
+            recs2: 0,
+            refused: false,
+            crashes: 0,
+        };
+        let stuck = FullState {
+            up: false,
+            disk: Succ::Headed(1),
+            ..up
+        };
+        vec![up, stuck]
+    }
+
+    fn next(&self, s: &FullState, out: &mut Vec<FullState>) {
+        if s.refused {
+            return;
+        }
+        if !s.up {
+            out.push(self.open(s));
+            return;
+        }
+        let mut step = |f: &dyn Fn(&mut FullState)| {
+            let mut ns = *s;
+            f(&mut ns);
+            out.push(ns);
+        };
+        if !s.fenced {
+            match s.pc {
+                0 => {
+                    // Append, into the active segment
+                    if !s.listed && s.recs1 < 3 {
+                        step(&|n| n.recs1 += 1);
+                    }
+                    if s.listed && s.recs2 < 2 {
+                        step(&|n| n.recs2 += 1);
+                    }
+                    // Roll (one: the successor's own is the same steps again)
+                    if !s.listed && (s.room > 0 || !self.check_room) {
+                        step(&|n| (n.pc, n.mem) = (1, Succ::Bare));
+                    }
+                    // Retention drops the oldest segment (`Log::drop_until`)
+                    if s.room == 0 {
+                        step(&|n| n.room = 1);
+                    }
+                }
+                1 => step(&|n| (n.pc, n.disk) = (2, n.mem)),
+                2 => step(&|n| {
+                    n.mem = Succ::Headed(n.recs1);
+                    (n.pc, n.disk) = (3, n.mem);
+                }),
+                3 if s.room > 0 => step(&|n| (n.pc, n.listed, n.room) = (0, true, 0)),
+                3 => step(&|n| n.fenced = true),
+                _ => step(&|n| (n.pc, n.disk) = (0, n.mem)),
+            }
+        }
+        // Crash: the names not synced are on disk or not
+        if s.crashes < 3 {
+            for disk in [s.disk, s.mem] {
+                step(&|n| {
+                    (n.up, n.disk, n.mem) = (false, disk, disk);
+                    n.crashes += 1;
+                });
+            }
+        }
+    }
+
+    fn check_inv(&self, s: &FullState, _has_next: bool) -> Result<(), &'static str> {
+        if s.refused {
+            return Err("OpensAfterAnyCrash");
+        }
+        if s.fenced {
+            return Err("FullIsNotFenced");
+        }
+        // (a manifest never lists a segment that is not there)
+        if s.listed && !matches!(s.disk, Succ::Headed(_)) {
+            return Err("ListedIsDurable");
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Registered cases (one a config of the retired TLA+ specs)
 // ---------------------------------------------------------------------------
 
@@ -1071,6 +1255,66 @@ pub fn cases() -> Vec<Case> {
                 check_safety(&SegmentRoll {
                     drop_waits: false,
                     ..SegmentRoll::FIXED
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_full",
+            spec: "FullRoll",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || check_safety(&FullRoll::FIXED),
+        },
+        Case {
+            name: "storage/MC_full_nocheck",
+            spec: "FullRoll",
+            source_file: file!(),
+            expect: Some("FullIsNotFenced"),
+            nightly: false,
+            run: || {
+                check_safety(&FullRoll {
+                    check_room: false,
+                    ..FullRoll::FIXED
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_full_adopt",
+            spec: "FullRoll",
+            source_file: file!(),
+            expect: Some("OpensAfterAnyCrash"),
+            nightly: false,
+            run: || {
+                check_safety(&FullRoll {
+                    shed: false,
+                    ..FullRoll::FIXED
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_full_leave",
+            spec: "FullRoll",
+            source_file: file!(),
+            expect: Some("OpensAfterAnyCrash"),
+            nightly: false,
+            run: || {
+                check_safety(&FullRoll {
+                    remove: false,
+                    ..FullRoll::FIXED
+                })
+            },
+        },
+        Case {
+            name: "storage/MC_full_nosync",
+            spec: "FullRoll",
+            source_file: file!(),
+            expect: Some("OpensAfterAnyCrash"),
+            nightly: false,
+            run: || {
+                check_safety(&FullRoll {
+                    sync_removal: false,
+                    ..FullRoll::FIXED
                 })
             },
         },
@@ -1370,7 +1614,7 @@ mod tests {
     /// without the CLI: each case keeps its verdict and its state count.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        const DISTINCT: [(&str, usize); 21] = [
+        const DISTINCT: [(&str, usize); 26] = [
             ("storage/MC_caching", 1199742),
             ("storage/MC_caching_onebound", 35612),
             ("storage/MC_caching_unfixed", 19835),
@@ -1382,6 +1626,11 @@ mod tests {
             ("storage/MC_roll_unlocked", 153),
             ("storage/MC_roll_nofence", 59),
             ("storage/MC_roll_dropnowait", 281),
+            ("storage/MC_full", 251),
+            ("storage/MC_full_nocheck", 81),
+            ("storage/MC_full_adopt", 12),
+            ("storage/MC_full_leave", 76),
+            ("storage/MC_full_nosync", 76),
             ("storage/MC_sync", 425867),
             ("storage/MC_sync_retry", 2357),
             ("storage/MC_kill", 8683),

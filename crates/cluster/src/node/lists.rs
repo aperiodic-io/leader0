@@ -13,10 +13,13 @@ pub(super) fn ask_key(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u6
     }
 }
 
+/// A list, and the one before it.
+type Whole = (u64, Vec<Member>, Rules, Option<Box<Listed>>);
+
 /// What a peer said of the list it goes by (`Node::ask_list`).
 pub(super) struct Said {
-    /// Its list, if it sent it; None: the one the ask named.
-    list: Option<(u64, Vec<Member>, Rules)>,
+    /// Its list, if it sent it or the one before it; None: the one the ask named, and no more.
+    list: Option<Whole>,
     /// The list this node went by at the ask, which `PlacementSame` stands for: not the one it
     /// goes by as the answer comes (rule `asked`).
     asked: Arc<Members>,
@@ -34,9 +37,18 @@ impl Said {
                 rules,
                 settled,
                 waits,
+                before,
                 ..
-            } => (Some((version, nodes, rules)), settled, waits),
-            ControlResp::PlacementSame { settled, waits } => (None, settled, waits),
+            } => (Some((version, nodes, rules, before)), settled, waits),
+            ControlResp::PlacementSame {
+                settled,
+                waits,
+                before,
+            } => {
+                let m = &asked;
+                let list = before.map(|b| (m.version, m.nodes.clone(), m.rules.clone(), Some(b)));
+                (list, settled, waits)
+            }
             _ => return None,
         };
         Some(Said {
@@ -57,7 +69,7 @@ impl Said {
 
     /// Its list's `list_key`.
     pub(super) fn key(&self) -> (u64, u64) {
-        let of = |(v, n, r): &(u64, Vec<Member>, Rules)| list_key(*v, n, r);
+        let of = |(v, n, r, _): &Whole| list_key(*v, n, r);
         self.list.as_ref().map_or(self.asked.key, of)
     }
 
@@ -65,30 +77,39 @@ impl Said {
     pub(super) fn rank(&self) -> (u64, u64) {
         let m = &self.asked;
         match &self.list {
-            Some((v, n, r)) => rank(*v, n, r),
+            Some((v, n, r, _)) => rank(*v, n, r),
             None => rank(m.version, &m.nodes, &m.rules),
         }
     }
 
+    /// Whether it goes by the list `m` or one that ranks above it (Placement rule `by_rank`). A
+    /// config's list (version 0) is each node's own: any is as new.
+    pub(super) fn as_new_as(&self, m: &Members) -> bool {
+        m.version == 0 || self.rank() >= m.ask_key
+    }
+
     /// The list it sent: one this node may not go by yet.
-    pub(super) fn sent(self) -> Option<(u64, Vec<Member>, Rules)> {
+    pub(super) fn sent(self) -> Option<Whole> {
         self.list
     }
 }
 
 impl<T: Tenancy> NodeOf<T> {
     /// The list peer `p` goes by, asked with the one this node goes by, which a peer that goes
-    /// by the same does not send back. None: no answer, or not one to this.
+    /// by the same does not send back; and, while this node has not settled, with the last it went
+    /// by, for which that peer sends the list before if it is another (rule `before`: in the one
+    /// answer, as a peer asked again may be gone). None: no answer, or not one to this.
     pub(super) async fn ask_list(&self, p: &Peer) -> Option<Said> {
         let asked = self.members();
         let ask = Control::Placement {
             have: Some(asked.ask_key),
+            last: self.since.lock().last().map(key_of),
         };
         let f = self.peer_control(p, &ask).await.ok()?;
-        let said = Said::of(serde_json::from_slice(&f.body).ok()?, asked)?;
-        self.lists_pulled
-            .fetch_add(said.list.is_some() as u64, Ordering::Relaxed);
-        Some(said)
+        let r = serde_json::from_slice(&f.body).ok()?;
+        let whole = matches!(r, ControlResp::Placement { .. });
+        self.lists_pulled.fetch_add(whole as u64, Ordering::Relaxed);
+        Said::of(r, asked)
     }
 }
 
@@ -152,6 +173,41 @@ mod model_list_pull {
         (Node::open(c).await.unwrap(), vec![me, peer], rx)
     }
 
+    /// Why (Placement rule `by_rank`): a node settles once each peer goes by its very list or one
+    /// that ranks above it, which of two lists of one version is one of them alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_settles_by_peers_on_its_very_list_or_one_that_ranks_above() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, mut asked) = scripted(d.path()).await;
+        let mut other = nodes.clone();
+        other[0].addr = "tcp://127.0.0.1:2".into();
+        let mut lists = [nodes, other];
+        lists.sort_by_key(|n| rank(1, n, &rules()));
+        let [low, high] = lists;
+        assert!(node.adopt_list(1, low.clone(), rules()).await.unwrap());
+        // (told of the one above it goes by that one, and the next pass settles)
+        for (peer_s, goes) in [(&high, false), (&low, false), (&high, true)] {
+            let going = {
+                let node = node.clone();
+                tokio::spawn(async move { node.peers_go_by(&node.members()).await.is_some() })
+            };
+            let (_, answer) = asked.recv().await.unwrap();
+            let said = ControlResp::Placement {
+                before: None,
+                logged: None,
+                version: 1,
+                nodes: peer_s.clone(),
+                rules: rules(),
+                settled: true,
+                waits: vec![],
+            };
+            answer.send(said).unwrap_or_else(|_| panic!("no one waits"));
+            assert_eq!(going.await.unwrap(), goes);
+            assert_eq!(node.members().ask_key, rank(1, &high, &rules()));
+            assert_eq!(*node.settle_waits.lock(), (!goes).then_some(1));
+        }
+    }
+
     /// Why (rule `asked`): a peer's "the same" is of the list the ask named. This node took a
     /// newer one while the answer was on its way: read as that one, the peer would count as
     /// going by a list it never heard of, and the node would settle, and acknowledge by the
@@ -161,24 +217,27 @@ mod model_list_pull {
         let d = tempfile::tempdir().unwrap();
         let (node, nodes, mut asked) = scripted(d.path()).await;
         assert!(node.adopt_list(1, nodes.clone(), rules()).await.unwrap());
-        let going = {
+        let p = node.members().peers[0].clone();
+        let asks = {
             let node = node.clone();
-            tokio::spawn(async move { node.peers_go_by(2).await.is_some() })
+            tokio::spawn(async move { node.ask_list(&p).await })
         };
         let (ask, answer) = asked.recv().await.unwrap();
         let have = ask_key(1, &nodes, &rules());
         assert!(
-            matches!(ask, Control::Placement { have: Some(h) } if h == have),
+            matches!(ask, Control::Placement { have: Some(h), .. } if h == have),
             "{ask:?}"
         );
         assert!(node.adopt_list(2, nodes, rules()).await.unwrap());
         let same = ControlResp::PlacementSame {
+            before: None,
             settled: true,
             waits: vec![],
         };
         answer.send(same).unwrap_or_else(|_| panic!("no one waits"));
-        assert!(!going.await.unwrap(), "the peer goes by list 1");
-        assert_eq!(*node.settle_waits.lock(), Some(1));
+        let said = asks.await.unwrap().expect("an answer");
+        assert_eq!(said.version(), 1, "the peer goes by list 1");
+        assert!(!said.as_new_as(&node.members()));
     }
 
     /// Why: a peer of the release before answers its list to any ask, and one that answers
@@ -190,6 +249,7 @@ mod model_list_pull {
         let p = node.members().peers[0].clone();
         let answers = [
             ControlResp::Placement {
+                before: None,
                 version: 3,
                 nodes: nodes.clone(),
                 rules: rules(),
@@ -198,6 +258,7 @@ mod model_list_pull {
                 logged: None,
             },
             ControlResp::PlacementSame {
+                before: None,
                 settled: false,
                 waits: vec![0],
             },
@@ -216,7 +277,7 @@ mod model_list_pull {
         assert_eq!(said.key(), list_key(3, &nodes, &rules()));
         assert_eq!(said.rank(), rank(3, &nodes, &rules()));
         assert_eq!(said.rules(), &rules());
-        assert_eq!(said.sent(), Some((3, nodes, rules())));
+        assert_eq!(said.sent(), Some((3, nodes, rules(), None)));
         let m = node.members();
         let said = node.ask_list(&p).await.unwrap();
         assert_eq!(
@@ -230,6 +291,180 @@ mod model_list_pull {
         assert_eq!(node.lists_pulled.load(Ordering::Relaxed), 1);
     }
 
+    /// Why (rule `before`): a node given its list without the one before it, which it skipped,
+    /// settles without that one's nodes unless a peer on the same list says it. The settle's own
+    /// ask may be the only one that peer answers: its list left it out, and it is stopped. So what
+    /// it says is taken then, and the settle does not go on: that list's nodes are asked first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_waits_for_the_list_before_that_a_peer_on_the_same_says() {
+        for left_out in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let (node, nodes, mut asked) = scripted(d.path()).await;
+            let now = match left_out {
+                true => nodes[..1].to_vec(),
+                false => nodes.clone(),
+            };
+            for (version, nodes) in [(2, &nodes), (5, &now)] {
+                let took = node.adopt_list(version, nodes.clone(), rules()).await;
+                assert!(took.unwrap());
+            }
+            let skipped = Listed {
+                version: 4,
+                nodes: nodes[1..].to_vec(),
+                rules: rules(),
+            };
+            let (went, key) = (list_key(2, &nodes, &rules()), key_of(&skipped));
+            let have = ask_key(5, &now, &rules());
+            let before = Box::new(skipped.clone());
+            let peer = tokio::spawn(async move {
+                for (last, before) in [(went, Some(before)), (key, None)] {
+                    let (ask, answer) = asked.recv().await.unwrap();
+                    let want = matches!(ask, Control::Placement { have: Some(h), last: Some(l) } if (h, l) == (have, last));
+                    assert!(want, "{ask:?}");
+                    let same = ControlResp::PlacementSame {
+                        settled: false,
+                        waits: vec![],
+                        before,
+                    };
+                    assert!(answer.send(same).is_ok());
+                }
+            });
+            assert!(node.peers_go_by(&node.members()).await.is_none(), "went on");
+            assert_eq!(*node.settle_waits.lock(), Some(1));
+            assert_eq!(node.since.lock().last(), Some(&skipped));
+            let heard = node.peers_go_by(&node.members()).await.expect("all heard");
+            assert_eq!(heard.len(), left_out as usize);
+            assert!(heard.iter().all(|(_, answered)| *answered));
+            peer.await.unwrap();
+            assert_eq!(node.lists_pulled.load(Ordering::Relaxed), 0, "none whole");
+        }
+    }
+
+    /// Why: a node sends the list before only to one that may lack it: not to a settled one, whose
+    /// every pass would bring a list again, nor to one that has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_list_before_is_sent_to_a_node_that_went_by_another() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, _asked) = scripted(d.path()).await;
+        for version in [2, 5] {
+            let took = node.adopt_list(version, nodes.clone(), rules()).await;
+            assert!(took.unwrap());
+        }
+        let have = Some(ask_key(5, &nodes, &rules()));
+        let before = Listed {
+            version: 2,
+            nodes: nodes.clone(),
+            rules: rules(),
+        };
+        let its = key_of(&before);
+        for (last, want) in [
+            (None, None),
+            (Some(its), None),
+            (Some((1, 7)), Some(&before)),
+        ] {
+            let ask = Control::Placement { have, last };
+            match node.control_cluster(ask, Ident::Peer(0, 0)).await.unwrap() {
+                ControlResp::PlacementSame { before, .. } => {
+                    assert_eq!(before.as_deref(), want, "{last:?}")
+                }
+                r => panic!("{r:?}"),
+            }
+        }
+    }
+
+    /// Why (rule `newest`): a node says which list was before its own to one that skipped it. A
+    /// peer that skipped it too names an older one: a node that went by the newer says that one
+    /// all the same, or the asker never hears of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_names_the_newest_list_before_its_own_it_knows_of() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, _asked) = scripted(d.path()).await;
+        let of = |version| Listed {
+            version,
+            nodes: nodes.clone(),
+            rules: rules(),
+        };
+        let named = || node.members().before.as_deref().map(|b| b.version);
+        for (version, before, want) in [
+            // (from its config's list, which is before none)
+            (1, None, None),
+            (3, None, Some(1)),
+            (4, Some(2), Some(3)),
+            (7, Some(6), Some(6)),
+        ] {
+            let before = before.map(|v| Box::new(of(v)));
+            let took = node.adopt_after(version, nodes.clone(), rules(), before);
+            assert!(took.await.unwrap());
+            assert_eq!(named(), want, "on list {version}");
+        }
+        // (another list of version 7 was not before this one: what was before that was)
+        let other = (0..99).map(|i| {
+            let mut other = nodes.clone();
+            other[1].domain = format!("b{i}");
+            other
+        });
+        let mut newer = other.filter(|o| rank(7, o, &rules()) > rank(7, &nodes, &rules()));
+        let newer = newer.next().unwrap();
+        assert!(node.adopt_list(7, newer, rules()).await.unwrap());
+        assert_eq!(named(), Some(6));
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): two lists given one version at once, the controller's
+    /// without the one before and an operator's with it, reach a node that was down for that one.
+    /// The first is as new as the second, and says nothing of what the node skipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_skipped_counts_though_another_of_the_newest_version_came_first() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, _asked) = scripted(d.path()).await;
+        assert!(node.adopt_list(2, nodes.clone(), rules()).await.unwrap());
+        let renamed = (0..99).map(|i| {
+            let mut other = nodes.clone();
+            other[1].domain = format!("b{i}");
+            other
+        });
+        let mut both: Vec<_> = renamed.take(2).collect();
+        both.sort_by_key(|n| rank(5, n, &rules()));
+        assert!(node.adopt_list(5, both[0].clone(), rules()).await.unwrap());
+        let skipped = Listed {
+            version: 4,
+            nodes: nodes[1..].to_vec(),
+            rules: rules(),
+        };
+        let before = Some(Box::new(skipped.clone()));
+        let took = node.adopt_after(5, both[1].clone(), rules(), before.clone());
+        assert!(took.await.unwrap());
+        let since = || node.since.lock().clone();
+        assert_eq!(since().last(), Some(&skipped));
+        // (once)
+        let had = since();
+        let took = node.adopt_after(5, both[1].clone(), rules(), before);
+        assert!(!took.await.unwrap());
+        assert_eq!(since(), had);
+    }
+
+    /// Why: a list is the same whatever the order of its nodes (`rank`, `cli::goes_by`): a peer
+    /// given it in another order says "the same", and what it sends then is this node's list, of
+    /// which it learns the one before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_list_before_is_learnt_from_the_same_list_in_another_order() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, mut nodes, _asked) = scripted(d.path()).await;
+        for version in [2, 5] {
+            let took = node.adopt_list(version, nodes.clone(), rules()).await;
+            assert!(took.unwrap());
+        }
+        let skipped = Listed {
+            version: 4,
+            nodes: nodes[1..].to_vec(),
+            rules: rules(),
+        };
+        nodes.reverse();
+        let before = Some(Box::new(skipped.clone()));
+        let took = node.adopt_after(5, nodes, rules(), before).await;
+        assert!(!took.unwrap(), "the list it goes by");
+        assert_eq!(node.since.lock().last(), Some(&skipped));
+    }
+
     /// Why: the leader replaces a node by what its probes heard (`replacement`): each peer's list
     /// by its rank, whether it settled and what it waits for. A peer that answers "the same" goes
     /// by the list the probe named, one that sent another list has it adopted, and one that gave
@@ -240,6 +475,7 @@ mod model_list_pull {
         let (node, nodes, mut asked) = scripted(d.path()).await;
         let answers = [
             ControlResp::Placement {
+                before: None,
                 version: 3,
                 nodes: nodes.clone(),
                 rules: rules(),
@@ -248,6 +484,7 @@ mod model_list_pull {
                 logged: None,
             },
             ControlResp::PlacementSame {
+                before: None,
                 settled: true,
                 waits: vec![],
             },

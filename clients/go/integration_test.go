@@ -486,6 +486,38 @@ func TestLatestOnACompactedStream(t *testing.T) {
 	}
 }
 
+// Why: a compacted stream's keys are no dedup ids. A consumer that took a key's newer value for
+// a copy of the one before would never deliver it.
+func TestAConsumerOfACompactedStreamReadsEveryPutOfAKey(t *testing.T) {
+	c := startAny(t)
+	ctx := context.Background()
+	cl := connect(t, c)
+	p := cl.Producer("state", "collector")
+	for i, v := range []string{"v1", "v2"} {
+		p.Put(uint64(i), []byte("k1"), []byte(v))
+		if err := p.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := cl.ConsumerAt("state", nil)
+	got := []string{}
+	for {
+		evs, err := r.Poll(ctx, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) == 0 {
+			break
+		}
+		for _, e := range evs {
+			got = append(got, string(e.Payload))
+		}
+	}
+	if fmt.Sprint(got) != "[v1 v2]" {
+		t.Fatalf("got %v", got)
+	}
+}
+
 // A stream whose producers and readers try node `i` first.
 func streamOn(t *testing.T, cl *Client, i int) string {
 	for n := range 1000 {
