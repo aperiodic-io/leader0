@@ -18,9 +18,9 @@
 //!   with the staged copy (its mark may have grown without a write, `write_mark` false).
 //! - `PersistStart(id, incarnation)` (`Copies::drive`'s redb write): the host starts the
 //!   durable write of the staged record.
-//! - `PersistDone(id)` (`Db::durable`): the record is durable; only now may a reply that
+//! - `PersistDone(id)` (`Db::durable_in_runs`): the record is durable; only now may a reply that
 //!   depends on it be released.
-//! - `PersistFail(id)` (`Db::write`/`Db::durable` error): the write failed; the host emits
+//! - `PersistFail(id)` (`Db::write`/`Db::durable_in_runs` error): the write failed; the host emits
 //!   `Action::FenceNode` and answers nothing more.
 //! - `Reply(id)` (`Action::Reply`; `owned_control`'s `ControlResp::Copy`): the answer is
 //!   released, after its persistence.
