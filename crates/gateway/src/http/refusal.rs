@@ -162,10 +162,10 @@ pub(super) fn fenced(newer: u64) -> Refusal {
 /// every node of the stream, and a durable copy record.
 /// Limitation: a fixed price; the nodes' own cost of a takeover if tenants claim at a rate.
 pub const CLAIM_BYTES: u64 = 64 << 10;
-/// What a seek (`from_time`) counts as of its tenant's append rate and of its reads: the
-/// node it asks may read the stream's index past the time under its lock
+/// What a seek (`from_time`) counts as of its tenant's append rate and of its reads: each
+/// node it asks (2 of a stream's 3) may read the stream's index past the time under its lock
 /// (`Store::cursor_at`).
-/// Limitation: a fixed price; the node's own cost of the seek (its `viewed` and
+/// Limitation: a fixed price; the nodes' own cost of the seek (its `viewed` and
 /// `unlocked_reads`) if tenants seek at a rate.
 pub(super) const SEEK_BYTES: u64 = 64 << 10;
 
