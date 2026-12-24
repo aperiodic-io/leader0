@@ -369,6 +369,8 @@ and `log.rs` (frames, recovery, `drop_cached`), and the models `OwnedGroup`, `Do
   what is not yet flushed;
 - a random `get` is under 10 µs from the page cache.
 
+**The POC met them** (#200, its numbers there). The model of step 2 is `DbLog` (`crates/models/src/db_log.rs`).
+
 **Steps.**
 1. A seam: `Db` and `Log` stop handing out `redb` types. A pure refactor, on its own.
 2. The model, before the store: `DbLog` in `crates/models`, with commit, flush, a merge, a manifest

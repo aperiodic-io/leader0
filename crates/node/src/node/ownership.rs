@@ -8,8 +8,8 @@ impl<A: Addon> LocalNode<A> {
     /// stream alone: an owner asks each of the stream's nodes itself (a cluster's node checks
     /// it is one of them first: `Node::owned_control`).
     ///
-    /// This is the host adapter for the replica engine (`owned::replica`): it reads the
-    /// delete floor and takes `plain_fence_gate`, raises the RAM owned fence before the
+    /// This is the host adapter for the replica engine (`owned::replica`): it syncs
+    /// the log for a request with a gone point, reads the delete floor and takes `plain_fence_gate`, raises the RAM owned fence before the
     /// durable step, drives the engine's `Observe`/`Persist` actions under the copies lock
     /// (`Copies::drive`), drops the gate, and executes the remaining actions (`Acked`,
     /// `GoneBelow`, `StoreBatch`, `Observe(Held)`, `Reply`) in order.
@@ -25,7 +25,15 @@ impl<A: Addon> LocalNode<A> {
         if !matches!(c, Control::Owned { .. }) && self.no_owner(&stream) {
             bail!("forbidden: an owned stream cannot be of a pack, extents or compacted class");
         }
-        // (the delete's floor: owned::Copy, rule delete_refuses)
+        // (the batches below a gone point count as held from its record on, which is on disk
+        // before the answer: under write caching those stored before the request are too, model
+        // rule `sync_before_gone`; one with a batch says no gone point, `decide::told_gone`)
+        if let Control::Own { batch, gone, .. } = &c
+            && crate::owned::decide::told_gone(batch.is_none(), *gone) > 0
+        {
+            self.wal.sync().await?;
+        }
+        // (the delete's floor, read after that wait: owned::Copy, rule delete_refuses)
         let floor = self.store.floor(&stream);
         let answer = match c {
             Control::Promise { epoch, .. } => {

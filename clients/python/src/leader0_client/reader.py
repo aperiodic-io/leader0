@@ -24,7 +24,6 @@ from .errors import (
     RemoteError,
     TransportError,
 )
-from .mesh import need_of
 
 if TYPE_CHECKING:
     from .mesh import Mesh
@@ -63,6 +62,9 @@ class Consumer:
         self._node = c.preferred(stream)
         self._gen: int | None = None
         self._nodes: list[int] = []
+        self._known = 0  # how many of them, the first, the stream's nodes name
+        self._need = 1  # how many of them must answer
+        self._short = ""  # what an error says of nodes this client was not given
         self._nodes_until = 0.0
 
     @property
@@ -87,13 +89,18 @@ class Consumer:
         if len(self._cursor) > codec.MAX_CURSOR_LOGS:
             raise InvalidArgument(f"leader0: a cursor of {len(self._cursor)} writer logs: more than a node reads from")
         loop = asyncio.get_running_loop()
-        if not self._nodes or loop.time() >= self._nodes_until:
-            self._nodes = (await c._readers(self.stream, self._node))[0]
+        asked = not self._nodes or loop.time() >= self._nodes_until
+        if asked:
+            its, total, _, ok = await c._readers(self.stream, self._node)
+            self._known = len(its) if ok else 0
+            self._nodes, self._need, self._short = c._quorum(its, total)
             self._nodes_until = loop.time() + NODES_AGE
         req = codec.ctl_read_cursor(self.stream, self._cursor, max_bytes)
-        need, answered = need_of(len(self._nodes)), 0
+        need, answered = self._need, 0
         last: Leader0Error | None = None
-        for i in self._nodes:
+        for at, i in enumerate(self._nodes):
+            if at >= self._known and answered >= need:
+                break  # (the client's others: asked only for want of the stream's own)
             try:
                 kind, b = await c._call(i, codec.K_CONTROL, req)
             except Closed:
@@ -113,12 +120,17 @@ class Consumer:
             if n:
                 self._node, self._cursor = i, cur
                 return events, n
-        self._nodes = []  # (a node that did not answer may be one the stream has left: asked again)
+        # (the next read asks where the stream is. Caught up by nodes it was told of before this read,
+        # it reads on, by one batch: the stream may be on more by now, and one of these be enough
+        # without an acknowledged batch, ListChange rule asks_again in crates/models/src/lists.rs)
+        self._nodes = []
         if answered >= need:
-            return [], 0
+            return [], 0 if asked else 1
         if isinstance(last, ProtocolError):
             raise last
-        raise TransportError(f"leader0: a read of {self.stream} needs {need} nodes, {answered} answered: {last}")
+        raise TransportError(
+            f"leader0: a read of {self.stream} needs {need} nodes, {answered} answered{self._short}: {last}"
+        )
 
     async def commit(self) -> None:
         """Stores the cursor as the group's position (after what was read is made durable)."""

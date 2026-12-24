@@ -954,3 +954,38 @@ fn a_restart_after_a_delete_s_rewrite_holds_the_window_s_ids() {
         assert_eq!(node.dedup_dropped.load(Ordering::Relaxed), 1);
     });
 }
+
+/// Why (OwnedWriter rule `empty_asks`): the mark says the node lost the promises its streams
+/// database held, and must be told from a node that holds nothing yet. It stands from the
+/// database's first write, over restarts and what the node takes since, till cleared; and again
+/// once the database is rebuilt from the log, which holds no promise.
+#[tokio::test]
+async fn a_new_disk_is_marked_until_the_mark_is_cleared_and_a_rebuild_marks_it_again() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("streams.redb");
+    // (stopped before its first checkpoint)
+    drop(crate::summary::Db::open(&path, 1 << 20).unwrap());
+    let id = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    for seq in 0..2 {
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert!(node.store.db().unfenced().unwrap(), "start {seq}");
+        let b = Batch::encode(&id, seq, &[(seq, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.shutdown().await;
+    }
+    let node = Node::open(config(d.path())).await.unwrap();
+    node.store.db().clear_unfenced().unwrap();
+    node.shutdown().await;
+    drop(node);
+    let node = Node::open(config(d.path())).await.unwrap();
+    assert!(!node.store.db().unfenced().unwrap(), "cleared for good");
+    node.shutdown().await;
+    drop(node);
+    std::fs::remove_file(&path).unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    assert!(node.store.db().unfenced().unwrap(), "rebuilt from its log");
+}

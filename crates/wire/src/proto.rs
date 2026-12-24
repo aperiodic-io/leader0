@@ -958,6 +958,10 @@ pub enum Kind {
     /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11 (`OWNER_PROTOCOL`): a node of
     /// a version before it refuses the frame (an unknown kind).
     Owner = 19,
+    /// What a copy of a prefix's streams into another cluster asks of a node of either
+    /// (`import::Import`), and its answer (`import::Imported`, or `TimedBatches`), each
+    /// `encode_owner`'s body. A node of a version before it refuses the frame (an unknown kind).
+    Import = 20,
 }
 
 /// What a node answers a client's `Control::Promise` or `Control::Own` (an owner run by an SDK
@@ -998,6 +1002,7 @@ impl Kind {
             17 => Kind::TimedBatches,
             18 => Kind::ReplicateTimed,
             19 => Kind::Owner,
+            20 => Kind::Import,
             _ => bail!("unknown frame kind {v}"),
         })
     }
@@ -1643,10 +1648,15 @@ pub enum Control {
     Ends {
         stream: String,
     },
-    /// A cursor at the first batch logged at or after `time_ms` (`u64::MAX`: the end).
+    /// A cursor at the first batch logged at or after `time_ms` (`u64::MAX`: the end). `settled`:
+    /// only from a node whose "nothing more" of the stream would count toward a reader's end
+    /// (ListChange rule `fewer_silent`, crates/models/src/lists.rs); others refuse. A node of a
+    /// version before it answers as if it were not asked.
     CursorAt {
         stream: String,
         time_ms: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settled: bool,
     },
     /// Store a reader group's position. A node keeps the join of a group's commits of its
     /// highest `generation` (the Resume model's rule A, crates/models/src/consumers.rs; per writer
@@ -1891,6 +1901,14 @@ pub enum Control {
     Owned {
         stream: String,
     },
+    /// The fences this node holds of owned streams, by name past `after`, `max` of them looked at:
+    /// `ControlResp::Fences`. A peer's that started with an empty data directory, and takes no
+    /// plain write of a stream before it knows whether an owner fenced it (OwnedWriter rule
+    /// `empty_asks`). A node before it answers an error, which tells the asker nothing.
+    Fences {
+        after: String,
+        max: u32,
+    },
 }
 
 impl Control {
@@ -2121,9 +2139,36 @@ pub fn decode_owner<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<(T, Byt
 /// name are read to their end (`store::position`).
 pub type WireCursor = Vec<(String, u64, u64)>;
 
+/// A node's fence of an owned stream (`ControlResp::Fences`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fence {
+    pub stream: String,
+    /// The highest epoch the node promised, or took a log of.
+    pub fence: u64,
+    /// The epoch of the owner whose log the node took; 0: it took none.
+    #[serde(default)]
+    pub owner: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlResp {
+    /// `Control::Fences`: those of a page, a deleted stream's left out, and the name to ask past
+    /// for the next (None: the last page).
+    Fences {
+        fences: Vec<Fence>,
+        /// The nodes of the lists the node went by since it last settled: none, it settled. One
+        /// that has not may be new to a stream an owner holds, whose nodes these are: that it
+        /// names no fence of it says nothing till they were asked too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        since: Vec<u32>,
+        /// The version of the list the node goes by, and a digest of its nodes and rules. One on
+        /// another list than the asker's, and no newer one, may be new to a stream by the
+        /// asker's, and does not say so.
+        list: (u64, u64),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
     Status(Status),
     Read {
         events: Vec<Event>,
@@ -3872,7 +3917,7 @@ mod props {
                     // a kind that took its number would be misread there)
                     (16, k) => prop_assert!(k.unwrap_err().to_string().contains("frame kind 16 is reserved")),
                     (_, Ok(k)) => prop_assert_eq!(k as u8, v),
-                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17 | 18), "{}", e),
+                    (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17..=20), "{}", e),
                 }
             }
             prop_assert!(OLDEST_PEER_PROTOCOL < PEER_PROTOCOL);

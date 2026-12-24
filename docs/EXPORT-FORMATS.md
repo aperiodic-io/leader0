@@ -21,7 +21,9 @@ a new prefix and a fresh export.
 
 - `metadata/v0.metadata.json` (the empty table), then `v<N>.metadata.json` per snapshot;
   `metadata/<snapshot>-m<rand>.avro` manifests; `metadata/snap-<snapshot>-0-<rand>.avro`
-  manifest lists; `data/<rand>-<max_epoch>-<max_accept_ms>-<rows>.parquet` data files.
+  manifest lists; `data/<rand>-<min_epoch>-<max_epoch>-<max_accept_ms>-<rows>.parquet` data
+  files (the oldest and newest epoch of their rows). A table with a name of another shape is
+  refused at load, naming the file.
 - Schema: envelope field ids 1..8, promoted scalar columns next (config order), then the
   identity partition columns. Data files carry the Iceberg field ids. The schema and partition
   spec are fixed for a table: a config that differs is refused on load.
@@ -80,11 +82,24 @@ a new prefix and a fresh export.
 - A key value that starts with `_` is stored with one more `_` (Delta's rule too), so
   `WHERE key = '_x'` finds nothing; `_other` is the overflow partition.
 
+## A deleted stream's rows (both formats)
+
+A file whose rows are all of a deleted stream is removed. One that holds a later writer's rows too
+is written again without the deleted ones, at the next pass, whatever `export.compact_files` is
+(the file it replaces is deleted `compact_grace_ms` later). The agents' messages table does the
+same with a file of messages that deleted spans and others name. If a file it must read for this is
+damaged or gone, the node says so in its log once and leaves what it would replace as it is, deleted
+rows and all, until it restarts; the export goes on (the agents' export aside, where a damaged spans
+file shares its topic and day with a messages file of deleted or expired spans alone: as above, that
+stops the table). In a cluster, the node that exports the stream does it, so the rows wait while no
+node does.
+
 ## A compactor beside the nodes (Delta, prototype)
 
 By default a node merges the small files of the table it exports. `leader0-export-compactor` does
 it in a process of its own instead, on any machine that reaches the table, so a merge takes none
-of a broker's CPU or memory. Build it from source (no release ships it yet), and set
+of a broker's CPU or memory (the nodes still write a file again to drop a deleted stream's rows, as
+above). Build it from source (no release ships it yet), and set
 `export.compact_files` to 0 on the nodes:
 
 ```sh

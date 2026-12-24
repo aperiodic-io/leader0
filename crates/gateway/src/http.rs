@@ -772,7 +772,7 @@ impl Http {
                     // a position names only writer logs the stream has, as a node checks a key's
                     // commit (the door commits under the nodes' token)
                     if !cursor.is_empty() {
-                        let end = match self.client.end(stream).await {
+                        let end = match self.client.end_unsettled(stream).await {
                             Ok(end) => end,
                             Err(e) => return unknown(e),
                         };

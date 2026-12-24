@@ -89,7 +89,7 @@ mod model_follow {
                         let c = serde_json::from_slice(&f.body).unwrap();
                         let _ = tx.send((id, c, to)).await;
                         let Ok(r) = answer.await else { return };
-                        (Kind::ControlResp, serde_json::to_vec(&r).unwrap())
+                        (Kind::ControlResp, r.encode().unwrap())
                     };
                     let mut out = BytesMut::new();
                     Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
@@ -166,6 +166,54 @@ mod model_follow {
             writer: "w".into(),
             epoch: 1,
         }
+    }
+
+    /// Why: a repair goes on past a log its peer answers with an error, as the peer is up and
+    /// its other logs read. After any other error of a fetch it is not known that it is: a
+    /// follow that went on asked for every page of its log, each to fail in turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_that_fails_with_no_error_of_the_peer_s_ends_the_follow() {
+        let d = tempfile::tempdir().unwrap();
+        let (tx, mut asked) = mpsc::channel(64);
+        let mut c = cfg(0, d.path());
+        c.peers.push(scripted(1, tx).await);
+        let node = Node::open(c).await.unwrap();
+        let pass = {
+            let node = node.clone();
+            tokio::spawn(async move { node.follow_peers(&node.members()).await })
+        };
+        let (mut pages, mut fetches) = (0, 0);
+        while !pass.is_finished() {
+            let t = Duration::from_millis(100);
+            let Ok(Some((_, ask, answer))) = tokio::time::timeout(t, asked.recv()).await else {
+                continue;
+            };
+            let _ = answer.send(match ask {
+                Control::Inventory { from, .. } => {
+                    pages += 1;
+                    ControlResp::Inventory(Inventory {
+                        incarnation: 1,
+                        next: from + 1,
+                        end: 5,
+                        logs: vec![Frontier {
+                            log: log(from as usize),
+                            contiguous: 1,
+                            high: 1,
+                        }],
+                    })
+                }
+                // (no answer to a fetch: this node's own error, as a broken connection's is)
+                Control::FetchLog { .. } => {
+                    fetches += 1;
+                    ControlResp::Committed
+                }
+                _ => ControlResp::Committed,
+            });
+        }
+        let (fetched, errors, waits) = pass.await.unwrap();
+        assert_eq!((fetched, errors.len()), (0, 1), "{errors:?}");
+        assert_eq!((pages, fetches), (1, 1), "it went on: {errors:?}");
+        assert_eq!((waits, node.local.store.peer(1)), (Ids::from([1]), None));
     }
 
     /// Batches `0..n` of log `l`, as replication gives them.

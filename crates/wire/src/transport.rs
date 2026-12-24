@@ -67,8 +67,7 @@ impl std::fmt::Display for Addr {
 }
 
 /// The CAs a `tls://` address is checked against.
-/// Limitation: one trust store a process; per client if one process ever talks to two clusters
-/// with different CAs.
+/// Limitation: one trust store a process: one that talks to two clusters trusts both CAs for each.
 static TRUST: RwLock<Option<Arc<rustls::ClientConfig>>> = RwLock::new(None);
 
 /// rustls with ring, named here: the workspace also builds rustls with another provider.
@@ -79,12 +78,19 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// Trusts the CA certificates in the PEM file `ca` for every `tls://` address this process
 /// dials from now on (in place of those trusted before).
 pub fn trust(ca: &Path) -> Result<()> {
+    trust_all(&[ca])
+}
+
+/// `trust`, for the CAs of several files.
+pub fn trust_all(cas: &[&Path]) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
-    let certs = CertificateDer::pem_file_iter(ca).with_context(|| format!("{}", ca.display()))?;
-    for c in certs {
-        roots.add(c.with_context(|| format!("{}", ca.display()))?)?;
+    for ca in cas {
+        let (name, before) = (|| format!("{}", ca.display()), roots.len());
+        for c in CertificateDer::pem_file_iter(ca).with_context(name)? {
+            roots.add(c.with_context(name)?)?;
+        }
+        ensure!(roots.len() > before, "no certificate in {}", ca.display());
     }
-    ensure!(!roots.is_empty(), "no certificate in {}", ca.display());
     let cfg = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
@@ -239,6 +245,43 @@ mod tests {
         ] {
             assert!(bad.parse::<Addr>().is_err(), "{bad}");
         }
+    }
+
+    /// Why: `leader0-node copy` talks to two clusters, each with a CA of its own: both are
+    /// trusted, and neither's file read last takes the other's place.
+    #[tokio::test]
+    async fn two_clusters_cas_are_trusted_together() {
+        let d = tempfile::tempdir().unwrap();
+        let mut at = vec![];
+        for i in 0..2 {
+            let (cert, key) = (d.path().join(format!("{i}.pem")), d.path().join("key"));
+            let c = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+            std::fs::write(&cert, c.cert.pem()).unwrap();
+            std::fs::write(&key, c.key_pair.serialize_pem()).unwrap();
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let tls = acceptor(&cert, &key).unwrap();
+            tokio::spawn(async move {
+                while let Ok((s, _)) = l.accept().await {
+                    let _ = tls.accept(s).await;
+                }
+            });
+            at.push((
+                cert,
+                format!("tls://localhost:{port}").parse::<Addr>().unwrap(),
+            ));
+        }
+        let within = Duration::from_secs(5);
+        trust(&at[1].0).unwrap();
+        assert!(connect(&at[0].1, within).await.is_err());
+        connect(&at[1].1, within).await.unwrap();
+        trust_all(&[&at[0].0, &at[1].0]).unwrap();
+        for (_, a) in &at {
+            connect(a, within).await.unwrap();
+        }
+        let none = d.path().join("none");
+        std::fs::write(&none, "").unwrap();
+        assert!(trust_all(&[&at[0].0, &none]).is_err());
     }
 
     #[tokio::test]

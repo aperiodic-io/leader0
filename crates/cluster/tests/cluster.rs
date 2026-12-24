@@ -665,6 +665,7 @@ async fn a_cursor_read_over_rpc_answers_in_frames_that_fit() {
             &Control::CursorAt {
                 stream: "s".into(),
                 time_ms: 0,
+                settled: false,
             },
         )
         .await
@@ -3110,6 +3111,7 @@ mod props_placement {
         let c = Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled: false,
         };
         match mc.control(node, &c).await.unwrap() {
             ControlResp::Cursor {
@@ -3970,6 +3972,7 @@ mod props_placement {
         let q = Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled: false,
         };
         let f = conn.call(Kind::Control, serde_json::to_vec(&q).unwrap().into(), t);
         let r: ControlResp = serde_json::from_slice(&f.await.unwrap().body).unwrap();
@@ -4380,6 +4383,10 @@ mod props_placement {
         let up = not_here("session-y")
             .find(|s| placed(s, 3).contains(&left))
             .unwrap();
+        // (each heard the others before some go down: `Node::take_fences`)
+        for n in &nodes {
+            n.repair_pass().await;
+        }
         for n in placed(&down, 3) {
             nodes[n].shutdown().await;
         }
@@ -6120,6 +6127,83 @@ mod props_move {
         assert_eq!(told(&c, &[2], &stream).await, Ok(1));
     }
 
+    /// A consumer of `stream` by the addresses of all nodes that read its first event: it keeps
+    /// where the stream is for a while.
+    async fn reading(c: &Cluster, stream: &str) -> leader0_client::Consumer {
+        let addrs: Vec<String> = c.addrs.iter().map(|a| a.to_string()).collect();
+        let sdk = leader0_client::Client::connect(&addrs, "secret-token").unwrap();
+        let mut p = sdk.producer(stream, "first");
+        p.send(1, b"", b"first");
+        p.sync().await.unwrap();
+        let mut r = sdk.consumer_at(stream, leader0_client::Cursor::new());
+        assert_eq!(r.poll(1 << 20).await.unwrap().len(), 1);
+        r
+    }
+
+    /// Why (ListChange rule `asks_again`, `MC_lists_raised_kept`: crates/models/src/lists.rs): a
+    /// reader keeps where a stream is for 10 s. Copies raised from two to three within
+    /// them, it counted by the two: one answer, of a node that missed a batch acknowledged on
+    /// the two others, told it that it was caught up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_read_before_copies_were_raised_is_not_caught_up_by_the_nodes_before() {
+        let (c, mut nodes, mc) = four(2).await;
+        let all = [0, 1, 2, 3];
+        let stream = stream_on(&all, &[0, 1, 2]);
+        let mut r = reading(&c, &stream).await;
+        for n in &nodes {
+            let two = n.adopt_list(2, list(&c, &all), rules(3, &[]));
+            assert!(two.await.unwrap());
+        }
+        settle(&nodes).await;
+        nodes[1].shutdown().await;
+        let ack = mc.append(0, &batch(&stream, 0), 2).await.unwrap().ack;
+        assert_eq!(ack.nodes, [0, 2]);
+        nodes[1] = start(&c, 1).await;
+        assert_eq!(read(&mc, 1, &stream).await, 1, "node 1 has the first alone");
+        nodes[0].shutdown().await;
+        let got = r.poll(1 << 20).await.map(|e| e.len());
+        assert!(!matches!(got, Ok(0)), "caught up with 0 of 1 event");
+    }
+
+    /// Why (ListChange rule `fewer_silent`): `end` and `latest` count answers as a reader does.
+    /// Copies lowered to two, one answer is enough, and a node that missed a batch and has not
+    /// settled gave it: an end before the acknowledged batch, and values without its put.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_not_settled_gives_no_end_and_no_newest_values() {
+        let (c, mut nodes, mc) = four(3).await;
+        let all = [0, 1, 2, 3];
+        let stream = stream_on(&all, &[0, 2, 1]);
+        let on = acknowledged_without(&c, &mut nodes, &mc, 2, &stream).await;
+        assert_eq!(on, [0, 1]);
+        for n in &nodes {
+            let two = n.adopt_list(2, list(&c, &all), rules(2, &[]));
+            assert!(two.await.unwrap());
+        }
+        settle(&nodes[3..]).await;
+        nodes[0].shutdown().await;
+        let sdk = leader0_client::Client::connect(&[c.addrs[3].to_string()], "secret-token");
+        let sdk = sdk.unwrap();
+        let (end, latest) = (sdk.end(&stream).await, sdk.latest_ordered(&stream).await);
+        let said = (end.map(|e| e.len()).ok(), latest.map(|l| l.0.len()).ok());
+        assert_eq!(said, (None, None), "an end or values without the batch");
+        // (a consumer still starts at the end they know of, and a commit is still checked by it)
+        let at_end = sdk.consumer(&stream, "g", leader0_client::Start::End).await;
+        assert!(at_end.is_ok());
+        nodes[0] = start(&c, 0).await;
+        settle(&nodes).await;
+        assert_eq!(sdk.end(&stream).await.unwrap().len(), 1);
+        sdk.latest_ordered(&stream).await.unwrap();
+        // node 1 is not the stream's: it passes the question on, and gives no end as its own
+        let end = |settled| Control::CursorAt {
+            stream: stream.clone(),
+            time_ms: u64::MAX,
+            settled,
+        };
+        assert!(mc.control(1, &end(false)).await.is_ok());
+        let why = mc.control(1, &end(true)).await.unwrap_err();
+        assert!(format!("{why:#}").contains("does not hold"), "{why:#}");
+    }
+
     /// Nodes as an ack names them (`Ack::nodes`).
     fn sorted(nodes: &[usize]) -> Vec<u32> {
         let ids: std::collections::BTreeSet<u32> = nodes.iter().map(|&n| n as u32).collect();
@@ -7231,13 +7315,16 @@ mod props_move {
         let stream = "session-1";
         let all = [0, 1, 2, 3, 4];
         let its = placed(stream, &all);
-        // one of the stream's nodes and the two that do not hold it are up
         let mut up = vec![];
-        for i in (0..5).filter(|i| *i == its[0] || !its.contains(i)) {
+        for i in 0..5 {
             up.push((i, start(&c, i).await));
         }
-        let holder = &up.iter().find(|(i, _)| *i == its[0]).unwrap().1;
+        let holder = &up[its[0]].1.clone();
         assert!(holder.append(1, batch(stream, 0)).await.is_success());
+        // one of the stream's nodes and the two that do not hold it stay up
+        for (_, n) in up.extract_if(.., |(i, _)| its[1..].contains(i)) {
+            n.shutdown().await;
+        }
         let e = holder.delete_stream(stream).await.unwrap_err().to_string();
         assert!(
             e.contains("asks 2 nodes for its writers: 1 answered"),
@@ -8319,6 +8406,75 @@ mod props_list {
         match mc.control(node, &q).await? {
             ControlResp::Streams { names, more, .. } => Ok((names, more)),
             r => anyhow::bail!("{r:?}"),
+        }
+    }
+
+    /// Why: a tenant waits 1.5 s for a delete or a list, through a gateway that may have spent
+    /// a third of that on a frozen node already. The node that takes the request asks every
+    /// other: with two of them frozen (their links open, nothing answered) it asked one after
+    /// another, a timeout for each question. Asked at once, they cost one timeout, and from
+    /// then on, their links let go, the third of one a dial is given. The delete holds: it is
+    /// on the nodes that answered, and the frozen ones have it once they run again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn frozen_peers_cost_a_list_and_a_delete_one_timeout_and_later_ones_a_third() {
+        let mut c = cluster(5, &DOMAINS);
+        let mut frozen = vec![];
+        for p in [3, 4] {
+            let at = c.cfgs[p].listen_tcp.unwrap();
+            let (addr, f) = super::props_placement::freezing_proxy(at).await;
+            for peer in c.cfgs[0].peers.iter_mut().filter(|x| x.id as usize == p) {
+                peer.addr = addr.clone();
+            }
+            frozen.push(f);
+        }
+        let t = Duration::from_millis(1500);
+        for cfg in &mut c.cfgs {
+            (cfg.rpc_timeout_ms, cfg.target_copies) = (t.as_millis() as u64, 3);
+        }
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        // a stream on node 0, one frozen node and one that is not
+        let names = (0..).map(|i| format!("s{i}"));
+        let on = |s: &str, i: u32| nodes[0].archive_list(s).contains(&i);
+        let mut names =
+            names.filter(|s| on(s, 0) && [1, 2].iter().filter(|&&i| on(s, i)).count() == 1);
+        for ask in ["list", "delete"] {
+            // (its links are up: node 0 asks every peer)
+            page(&mc, 0, "", "", 10).await.unwrap();
+            for most in [t * 13 / 10, t * 6 / 10] {
+                let s = names.next().unwrap();
+                mc.append(0, &batch(&s, 0), 3).await.unwrap();
+                frozen.iter().for_each(|f| f.store(true, Ordering::Relaxed));
+                let from = std::time::Instant::now();
+                match ask {
+                    "list" => {
+                        // (two silent: a stream may be on them alone, and it is refused)
+                        let e = page(&mc, 0, "s", "", 10).await.unwrap_err().to_string();
+                        assert!(e.contains("2 did not answer"), "{e}");
+                    }
+                    _ => assert!(nodes[0].delete_stream(&s).await.unwrap() > 0),
+                }
+                let took = from.elapsed();
+                assert!(took < most, "{ask} took {took:?}, not {most:?}");
+                if most < t {
+                    frozen
+                        .iter()
+                        .for_each(|f| f.store(false, Ordering::Relaxed));
+                    tokio::time::sleep(t).await;
+                    let gone = || {
+                        (1..5).all(|i| ask == "list" || nodes[i].local.store.stream_bytes(&s) == 0)
+                    };
+                    while !gone() {
+                        assert!(from.elapsed() < PATIENCE, "a node still has {s}");
+                        for n in &nodes {
+                            let _ = pass(n).await;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -9413,6 +9569,54 @@ mod model_accept {
             );
         }
     }
+}
+
+/// Why (the Import model, `agreed`): retention runs on each node by itself, and one that drops the
+/// batches around a gap forgets the gap with them. Its word alone taken for the stream's, the
+/// target refused as gone a batch that the others still took, and that was acknowledged: the
+/// last copy left it behind and said it was done. But a gap that only one node still has (it was
+/// replaced empty, say) can be acknowledged by no two: readers in the target do not wait at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_that_a_batch_may_still_fill_is_not_copied_as_gone() {
+    let (source, target) = (cluster(3, &["a", "b", "c"]), cluster(1, &["a"]));
+    let nodes = start_all(&source).await;
+    let to = start(&target, 0).await;
+    let (a, b) = (client(&source).await, client(&target).await);
+    let batch = |s: &str, seq: u64| {
+        let (stream, writer) = (s.to_string(), "w".to_string());
+        let log = LogId {
+            stream,
+            writer,
+            epoch: 1,
+        };
+        Batch::encode(&log, seq, &[(1, b"e")]).unwrap()
+    };
+    let log = |s: &str| Batch::parse(batch(s, 0)).unwrap().id.log;
+    let trim = |n: &Arc<Node>, s: &str| n.local.store.trim_stream(s, Some(0), None, 0);
+    for (s, trimmed) in [("a/one", 1), ("a/two", 2)] {
+        for (i, n) in nodes.iter().enumerate() {
+            for seq in [1, 2] {
+                assert!(n.local.append(1, batch(s, seq)).await.is_success());
+            }
+            if i < trimmed {
+                trim(n, s);
+            }
+        }
+    }
+    leader0_cluster::import::copy(&a, &b, "a/", None)
+        .await
+        .unwrap();
+    let whole = |s: &str| to.local.store.frontier(&log(s)).contiguous;
+    assert_eq!((whole("a/one"), whole("a/two")), (0, 3));
+    for (i, n) in nodes.iter().enumerate() {
+        let taken = n.local.append(1, batch("a/one", 0)).await.is_success();
+        assert_eq!(taken, i > 0, "node {i}");
+    }
+    leader0_cluster::import::copy(&a, &b, "a/", None)
+        .await
+        .unwrap();
+    let held = to.local.store.ids(&log("a/one"), 0, 9).unwrap();
+    assert_eq!(held.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 1, 2]);
 }
 
 /// Why: which voter is replaced is `Consensus::replace_voter`'s; that a node asks for it, with the
