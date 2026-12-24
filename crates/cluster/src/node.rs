@@ -4943,6 +4943,7 @@ mod props_disk_check {
         let (major, minor) = (libc::major(dev), libc::minor(dev));
         let disk = d.path().join(format!("sys/dev/block/{major}:{minor}"));
         std::fs::create_dir_all(disk.join("queue")).unwrap();
+        std::fs::create_dir_all(disk.join("mq")).unwrap();
         std::fs::write(disk.join("queue/write_cache"), "write back\n").unwrap();
         std::fs::write(disk.join("stat"), "0 ".repeat(17)).unwrap();
         let mut c = leader0_node::test_util::single(0, "a", data.clone(), "tok".into());

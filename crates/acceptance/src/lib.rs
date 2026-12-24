@@ -7796,6 +7796,7 @@ pub async fn fake_disk(w: &mut Mesh, i: usize, which: String) {
         libc::minor(dev)
     ));
     std::fs::create_dir_all(disk.join("queue")).unwrap();
+    std::fs::create_dir_all(disk.join("mq")).unwrap();
     let cache = match which.starts_with("no ") {
         true => "write through",
         false => "write back",

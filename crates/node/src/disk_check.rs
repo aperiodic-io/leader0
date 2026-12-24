@@ -6,9 +6,6 @@
 //! of completed flushes moved over them. A count that did not move is a proven problem. Nothing
 //! proves the opposite: a hypervisor may count a flush it drops, or call its cache write
 //! through, and another process's flush moves the count too.
-//!
-//! Limitation: a driver that takes flushes without the kernel's request queue (persistent
-//! memory, a multipath NVMe head) may not count them, and is then reported as not flushing.
 
 use crate::clock;
 use serde::{Deserialize, Serialize};
@@ -40,7 +37,7 @@ pub enum Flushes {
     /// No disk says it has a volatile write cache.
     NoVolatileCache,
     /// The disks or their counts cannot be read (a filesystem with no block device of its own,
-    /// a kernel before 5.5, `iostats` off).
+    /// a kernel before 5.5, a device that counts none).
     Unknown,
 }
 
@@ -82,24 +79,40 @@ pub fn verdict(disks: &[Reading]) -> Flushes {
     }
 }
 
-/// The disks under the sysfs directory of a block device: what a stack (LVM, RAID, dm-crypt)
-/// rests on (its flushes are counted there, not on the stack), and a partition's whole disk.
+/// The disks under the sysfs directory of a block device, where their flushes are counted: the
+/// members of a stack (LVM, RAID, dm-crypt), a partition's whole disk (or what that rests on:
+/// `md0p1`), a multipath device itself (its requests are queued and counted there, not on its
+/// paths).
 fn disks(dev: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    let below: Vec<PathBuf> = std::fs::read_dir(dev.join("slaves"))
-        .map(|d| d.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    if depth < 8 && !below.is_empty() {
-        below.iter().for_each(|d| disks(d, depth + 1, out));
-    } else if dev.join("partition").exists() {
+    if depth < 8 && dev.join("partition").exists() {
         // (through the link: `..` of the partition's own directory is its disk's)
-        out.extend(
-            dev.canonicalize()
-                .ok()
-                .and_then(|d| Some(d.parent()?.into())),
-        );
+        let whole = dev.canonicalize().ok();
+        if let Some(whole) = whole.as_deref().and_then(Path::parent) {
+            return disks(whole, depth + 1, out);
+        }
+    }
+    let multipath = read(dev, "dm/uuid").is_some_and(|u| u.starts_with("mpath-"));
+    let below: Vec<PathBuf> = std::fs::read_dir(dev.join("slaves"))
+        .map(|d| {
+            d.flatten()
+                .filter(|e| in_use(dev, e))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    if depth < 8 && !multipath && !below.is_empty() {
+        below.iter().for_each(|d| disks(d, depth + 1, out));
     } else {
         out.push(dev.into());
     }
+}
+
+/// Whether the device `dev` rests on sends `member` its flushes: not a RAID's spare or failed
+/// member (md's own `state` of it).
+fn in_use(dev: &Path, member: &std::fs::DirEntry) -> bool {
+    let name = member.file_name();
+    let state = read(dev, &format!("md/dev-{}/state", name.to_string_lossy()));
+    !state.is_some_and(|s| s.split(',').any(|w| matches!(w.trim(), "spare" | "faulty")))
 }
 
 fn read(disk: &Path, file: &str) -> Option<String> {
@@ -107,8 +120,12 @@ fn read(disk: &Path, file: &str) -> Option<String> {
 }
 
 /// The disk's completed flush requests: the 16th field of `stat` (kernel 5.5 on), unless the
-/// disk counts nothing (`queue/iostats` 0).
+/// disk counts none: `queue/iostats` 0, or no `mq`, its requests not going through the kernel's
+/// queue, where flushes are counted (persistent memory, a ZFS volume, an NVMe multipath head).
 fn flush_count(disk: &Path) -> Option<u64> {
+    if !disk.join("mq").is_dir() {
+        return None;
+    }
     if read(disk, "queue/iostats").is_some_and(|s| s.trim() == "0") {
         return None;
     }
@@ -166,7 +183,7 @@ pub fn check_dir(
 
 /// Up to this many synced writes, each of 4 KiB.
 const WRITES: u32 = 100;
-/// ... and no more of them once this long has gone by: a slow disk's start stays quick.
+/// ... and no more of them once this long has gone by (one slow sync is not cut short).
 const BUDGET: Duration = Duration::from_millis(250);
 
 /// The median of a few synced writes to a file in `dir`, removed after.
@@ -185,7 +202,12 @@ pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
         took.push(clock::now() - t);
         io::Result::Ok(())
     });
-    let removed = std::fs::remove_file(&path);
+    // (another process starting on this directory, before either has its lock, may have
+    // removed it first)
+    let removed = std::fs::remove_file(&path).or_else(|e| match e.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    });
     wrote.and(removed)?;
     took.sort();
     Ok(took[took.len() / 2])
@@ -223,7 +245,7 @@ pub fn at_start(mode: DiskCheck, root: &Path, data_dir: &Path) -> anyhow::Result
             Some(p) if mode == DiskCheck::Refuse => {
                 anyhow::bail!("disk check: {p}; disk_check is \"refuse\"")
             }
-            Some(p) => tracing::warn!("disk check: {p}"),
+            Some(p) => tracing::warn!(sync = "fdatasync", sync_ms, "disk check: {p}"),
             None => tracing::info!(
                 dir = %at,
                 sync = "fdatasync",

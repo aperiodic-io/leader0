@@ -2608,14 +2608,17 @@ It now reads on until events come back or no batch does. Tests:
 to three under a stack; `write_cache`, `iostats` and a flush count moved by 0 to 2 over the
 writes) against the rule restated: one disk with a volatile cache that counted no flush is
 `not_seen`, one that cannot be read keeps the rest from `seen`, write through needs none, and
-writes that fail say nothing. Beside it: each `disk_check` mode over a disk that does not
+writes that fail say nothing. Made-up arrays beside it: a partition of one, its spare or failed
+member, a multipath device, a device that counts no flush, and two probes of one directory at
+once (each failed first: an independent review's findings). Beside it: each `disk_check` mode over a disk that does not
 flush, a check whose writes fail, a log on a volume of its own, and a node that starts to serve
 (`a_node_that_starts_to_serve_checks_its_disk`; a cluster's,
 `node::props_disk_check` in `crates/cluster`). `features/disk-check.feature` is the same on the
 node's binary, with a sysfs of the test's own (`disk_check_root`). No protocol model (one node,
 once, before its log opens).
 
-Not verified: a real drive's counts, a filesystem's flushes and any hypervisor. The check reads
+Not verified: a real drive's counts, a real array, multipath or ZFS volume (which device counts
+a flush is read from the kernel's source), a filesystem's flushes and any hypervisor. The check reads
 what the kernel says, and can show that flushes are not sent or not counted, never that a sync
 reaches stable storage (docs/ARCHITECTURE.md, "The disk check"); power-cut behaviour is the
 lost-writes scenarios' and the storage crate's failpoints', which assume the disk keeps what it

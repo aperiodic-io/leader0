@@ -1,7 +1,9 @@
 //! `disk_check` against a reference, on sysfs trees made up of disks, partitions and stacks.
 
 use super::*;
-use crate::disk_check::{DiskCheck, Flushes, Reading, at_start, check_dir, render, verdict};
+use crate::disk_check::{
+    DiskCheck, Flushes, Reading, at_start, check_dir, render, synced_writes, verdict,
+};
 use proptest::prelude::*;
 use std::io;
 use std::os::unix::fs::{MetadataExt, symlink};
@@ -69,6 +71,8 @@ fn stat(flushes: u64) -> String {
 /// Writes the disk's files under `d`, with `flushes` completed.
 fn put(d: &Path, disk: &Disk, flushes: u64) {
     std::fs::create_dir_all(d.join("queue")).unwrap();
+    // (a disk whose requests go through the kernel's queue, which counts its flushes)
+    std::fs::create_dir_all(d.join("mq")).unwrap();
     if let Some(c) = disk.cache {
         let c = if c { "write back" } else { "write through" };
         std::fs::write(d.join("queue/write_cache"), format!("{c}\n")).unwrap();
@@ -251,4 +255,134 @@ async fn a_node_that_starts_to_serve_checks_its_disk() {
         "{m}"
     );
     node.shutdown().await;
+}
+
+/// Runs the check over `sys` for `data`, the flush counts of `moved` rising meanwhile.
+fn said(sys: &Path, data: &Path, moved: &[&Path]) -> Flushes {
+    let (checked, wrote) = check_dir(sys, "data", data, |_| {
+        for d in moved {
+            std::fs::write(d.join("stat"), stat(9)).unwrap();
+        }
+        Ok(Duration::from_micros(10))
+    });
+    wrote.unwrap();
+    checked.flushes
+}
+
+/// A made-up array: a sysfs whose device for `data` is `top`, over two member disks, each with
+/// a volatile cache. The array counts no flush of its own, as md and LVM count none.
+struct Array {
+    root: tempfile::TempDir,
+    data: tempfile::TempDir,
+    top: std::path::PathBuf,
+    members: [std::path::PathBuf; 2],
+}
+
+fn array() -> Array {
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let top = root.path().join("devices/md0");
+    let members = ["sda", "sdb"].map(|n| root.path().join(format!("devices/{n}")));
+    let healthy = Disk {
+        cache: Some(true),
+        counts: true,
+        moved: 0,
+        partition: false,
+    };
+    std::fs::create_dir_all(top.join("slaves")).unwrap();
+    std::fs::create_dir_all(top.join("queue")).unwrap();
+    std::fs::write(top.join("queue/write_cache"), "write back\n").unwrap();
+    std::fs::write(top.join("stat"), stat(0)).unwrap();
+    for (m, n) in members.iter().zip(["sda", "sdb"]) {
+        put(m, &healthy, 5);
+        symlink(m, top.join("slaves").join(n)).unwrap();
+    }
+    Array {
+        root,
+        data,
+        top,
+        members,
+    }
+}
+
+impl Array {
+    /// Makes `dev` the device of the data directory.
+    fn holds(&self, dev: &Path) {
+        let at = entry(self.root.path(), self.data.path());
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(dev, at).unwrap();
+    }
+
+    fn says(&self, moved: &[&Path]) -> Flushes {
+        said(self.root.path(), self.data.path(), moved)
+    }
+}
+
+/// Why: a data directory on a partition of an array (`md0p1`) rests on the array's members,
+/// not on the array, which counts no flush: a healthy one must not be refused.
+#[test]
+fn a_partition_of_an_array_is_judged_by_its_members() {
+    let a = array();
+    let part = a.top.join("md0p1");
+    std::fs::create_dir_all(&part).unwrap();
+    std::fs::write(part.join("partition"), "1\n").unwrap();
+    a.holds(&part);
+    let [x, y] = &a.members;
+    assert_eq!(a.says(&[x, y]), Flushes::Seen);
+}
+
+/// Why: md sends no flush to a spare or a failed member, and a degraded array is when a node
+/// must still start. A member in use that did not flush is still reported.
+#[test]
+fn an_array_s_spare_or_failed_member_needs_no_flush() {
+    for (state, want) in [
+        ("spare", Flushes::Seen),
+        ("faulty", Flushes::Seen),
+        ("in_sync", Flushes::NotSeen),
+    ] {
+        let a = array();
+        std::fs::create_dir_all(a.top.join("md/dev-sdb")).unwrap();
+        std::fs::write(a.top.join("md/dev-sdb/state"), format!("{state}\n")).unwrap();
+        a.holds(&a.top);
+        assert_eq!(a.says(&[&a.members[0]]), want, "{state}");
+    }
+}
+
+/// Why: a request-based multipath device counts its flushes itself; its paths count none.
+#[test]
+fn a_multipath_device_is_judged_by_its_own_count() {
+    let a = array();
+    std::fs::create_dir_all(a.top.join("dm")).unwrap();
+    std::fs::write(a.top.join("dm/uuid"), "mpath-3600a098\n").unwrap();
+    std::fs::create_dir_all(a.top.join("mq")).unwrap();
+    a.holds(&a.top);
+    assert_eq!(a.says(&[&a.top]), Flushes::Seen);
+    std::fs::write(a.top.join("stat"), stat(0)).unwrap();
+    assert_eq!(a.says(&[]), Flushes::NotSeen);
+}
+
+/// Why: a device that takes its requests outside the kernel's queue (persistent memory, a ZFS
+/// volume, an NVMe multipath head) counts no flush, so a count that did not move proves
+/// nothing there.
+#[test]
+fn a_device_that_counts_no_flush_is_unknown() {
+    let a = array();
+    let [x, _] = &a.members;
+    std::fs::remove_dir(x.join("mq")).unwrap();
+    a.holds(x);
+    assert_eq!(a.says(&[]), Flushes::Unknown);
+}
+
+/// Why: two processes started on one data directory both probe it before one takes its lock.
+/// The one that finds its probe file removed must not report a disk that failed.
+#[test]
+fn two_probes_of_one_directory_do_not_fail_each_other() {
+    let d = tempfile::tempdir().unwrap();
+    std::thread::scope(|s| {
+        let probes: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| (0..3).try_for_each(|_| synced_writes(d.path()).map(drop))))
+            .collect();
+        for p in probes {
+            p.join().unwrap().unwrap();
+        }
+    });
 }
