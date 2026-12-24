@@ -1194,6 +1194,9 @@ impl<T: Tenancy> NodeOf<T> {
     /// order, up to the first it refuses or does not answer. A peer that takes no dial in a third of
     /// `rpc_timeout_ms` counts as one that is down (a frozen one takes none; its dial goes on,
     /// and marks it so): the client of a request that asks them all waits about one timeout.
+    /// Limitation: the link to a node that only another's list names (`peer_at`) lasts one list of the
+    /// streams, so one that takes longer than that to dial is silent each time, till that node
+    /// settles; keep those links if it shows.
     async fn ask_peers(
         self: &Arc<Self>,
         peers: &[Arc<Peer>],
@@ -1303,11 +1306,13 @@ impl<T: Tenancy> NodeOf<T> {
             let on = |ids: &Vec<u32>| ids.contains(&p.cfg.id);
             !on(&now) && on(&heard) && lists.iter().any(on)
         });
-        let to: Vec<Arc<Peer>> = peers.into_iter().chain(leaving).collect();
-        let ids = (to.iter().map(|p| p.cfg.id)).chain([me]);
+        let leaving: Vec<Arc<Peer>> = leaving.collect();
+        let ids = (peers.iter().chain(&leaving).map(|p| p.cfg.id)).chain([me]);
         let waits = ids.filter(|id| heard.contains(id)).collect();
         let t = crate::clock::now();
-        let ack = self.append_waiting(n.min(2) as u8, waits, b, to).await;
+        let ack = self
+            .append_waiting(n.min(2) as u8, waits, b, peers, leaving)
+            .await;
         self.local.appended(&ack, t);
         // (durable on two of its nodes now: one that leaves is no copy for long)
         let on = ack.nodes.iter().filter(|id| now.contains(id)).count();

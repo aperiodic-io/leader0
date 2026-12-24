@@ -87,16 +87,16 @@ impl Listing {
     /// round is to come. An error if a stream may be on silent nodes alone, by any of the lists
     /// (rule `each_list`) that a node goes by, of the newest two versions: all nodes but one have
     /// settled from an older one, which may name nodes long gone. As many rounds as lists (rule
-    /// `rounds`), the configs' for one: they place nothing a newer one moves (Placement rule
-    /// `config_unsettled`).
+    /// `rounds`; two of one version are two), the configs' for one: they place nothing a newer one
+    /// moves (Placement rule `config_unsettled`).
     fn round_ends(&mut self) -> Result<bool> {
         let answered: BTreeSet<u32> = (self.asked.iter().filter(|a| *a.1))
             .map(|a| a.0.0)
             .collect();
-        let versions: BTreeSet<u64> = (self.lists.iter().chain(&self.before))
-            .map(|l| l.version)
+        let lists: BTreeSet<(u64, u64)> = (self.lists.iter().chain(&self.before))
+            .map(|l| if l.version == 0 { (0, 0) } else { key(l) })
             .collect();
-        let newest = versions.last().copied().unwrap_or_default();
+        let newest = lists.last().map_or(0, |k| k.0);
         for l in self
             .lists
             .iter()
@@ -113,7 +113,7 @@ impl Listing {
         }
         self.asked.clear();
         self.rounds += 1;
-        Ok(self.rounds >= versions.len())
+        Ok(self.rounds >= lists.len())
     }
 }
 
@@ -467,6 +467,29 @@ mod model_list_streams {
             asked.dedup();
             assert_eq!(asked[..2], [1, 2]);
             assert!(all.round_ends().unwrap());
+        }
+    }
+
+    /// Why: two lists of one version are two: two operators gave one each. A stream may move
+    /// between them while the nodes are asked, so there are two rounds; and in the second the nodes
+    /// are told that the list changes, and name the one they settled from, whose nodes count
+    /// for one more.
+    #[test]
+    fn two_lists_of_one_version_are_two_rounds() {
+        let (mine, theirs) = (list(3, &[0, 1, 2], 2), list(3, &[0, 1], 2));
+        let mut all = Listing::default();
+        for (told, over) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(all.changing(), told);
+            all.hears(0, "", Some(says(0, &[], std::slice::from_ref(&mine))));
+            let wave = all.to_ask(0);
+            assert_eq!(wave.len(), 2, "both at once");
+            for n in wave {
+                let goes_by = if n.id == 1 { &theirs } else { &mine };
+                let (page, mut of) = says(n.id, &[], std::slice::from_ref(goes_by));
+                of.before = told.then(|| list(2, &[0, 1, 2], 2));
+                all.hears(n.id, &n.addr, Some((page, of)));
+            }
+            assert_eq!(all.round_ends().unwrap(), over);
         }
     }
 

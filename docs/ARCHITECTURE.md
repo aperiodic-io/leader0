@@ -1382,8 +1382,8 @@ Limits.
   streams, or given a delete, asks all its peers at once (`Node::ask_peers`): about one timeout
   for those that do not answer, and once their links are let go, the third of one a dial is given.
   Where the frozen node is the first the gateway asks, that comes on top of the gateway's own wait
-  for it, and the first list or delete can time out at the tenant (the delete's outcome is then
-  unknown); the ones after it do not.
+  for it, and the list or delete can time out at the tenant (the delete's outcome is then
+  unknown); the next ones do not, at a node whose link to the frozen one was let go.
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,
@@ -1518,16 +1518,16 @@ names of the streams under a prefix that hold something, in order, a page at a t
   nodes are asked too, but their silence is no error: they may have been switched off since. Nor is
   that of nodes only a list older than the last two names, as a node that was away or wiped may
   (`crates/cluster/src/node/list_streams.rs`; ListStreams, crates/models/src/list_streams.rs).
-- **Cost.** A page asks every node once, all at a time, and once
-  more for each list a node still goes by while the list of nodes changes; each looks at the
-  streams it has in RAM (trimming those past their age limit, as a read would) and reads the
-  summaries from the page's start in name order (`Db::after`: the summaries' table is ordered by
-  name). A stream idle on disk is named or passed over by its summary alone (it holds nothing, or
-  its newest batch is past its class's age limit) and is never loaded: a list puts no stream in
-  RAM and reads no index, however many of a tenant's sessions have expired. What is not bounded is
-  the summaries it decodes on its way past streams that hold nothing (`Limitation:` in
-  `Store::streams`). A page is at most 1,000 names. A summary that does not read is an error of
-  the list.
+- **Cost.** A page asks every node once, all at a time. While the list of nodes changes it does so
+  once for each list heard of, and asks the nodes that only an answer named after the others; each
+  looks at the streams it has in RAM (trimming those past their age limit, as a read would) and
+  reads the summaries from the page's start in name order (`Db::after`: the summaries' table is
+  ordered by name). A stream idle on disk is named or passed over by its summary alone (it holds
+  nothing, or its newest batch is past its class's age limit) and is never loaded: a list puts no
+  stream in RAM and reads no index, however many of a tenant's sessions have expired. What is not
+  bounded is the summaries it decodes on its way past streams that hold nothing (`Limitation:` in
+  `Store::streams`). A page is at most 1,000 names. A summary that does not read is an error of the
+  list.
 
 Limits.
 - **Not a snapshot.** A stream created or deleted while a caller pages may or may not be

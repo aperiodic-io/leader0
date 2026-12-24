@@ -179,17 +179,20 @@ impl<T: Tenancy> NodeOf<T> {
         bytes: Bytes,
         targets: Vec<Arc<Peer>>,
     ) -> Ack {
-        self.append_waiting(copies, vec![], bytes, targets).await
+        self.append_waiting(copies, vec![], bytes, targets, vec![])
+            .await
     }
 
     /// `append_timed`, acknowledged once each node of `all` holds it, if it names any, in place of
-    /// as many by each list (`joint`).
+    /// as many by each list (`joint`). `leaving`: nodes it goes to as well, whose copies are none of
+    /// `copies`.
     pub(super) async fn append_waiting(
         self: &Arc<Self>,
         copies: u8,
         all: Vec<u32>,
         bytes: Bytes,
         targets: Vec<Arc<Peer>>,
+        leaving: Vec<Arc<Peer>>,
     ) -> Ack {
         let crc = batch_ident(&bytes);
         let reject = Ack {
@@ -293,7 +296,9 @@ impl<T: Tenancy> NodeOf<T> {
         // the stream's nodes by each list since this node settled too (rule `joint_fanout`):
         // their copies count toward `joint`, not toward `copies` by its list (`Confine`): no
         // domain bit
-        let also = self.fan_also(&batch.id.log.stream, &targets);
+        let mut also = self.fan_also(&batch.id.log.stream, &targets);
+        // (a delete's, whose record is of a stream of the nodes' own: none of `fan_also`'s)
+        also.extend(leaving);
         let mut domains = vec![self.members().domain.clone()];
         domains.extend(targets.iter().map(|p| p.cfg.domain.clone()));
         let mut bits = domain_bits(&domains);

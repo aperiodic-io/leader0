@@ -10285,7 +10285,8 @@ mod props_counted {
         }
     }
 
-    /// A peer, as node `id`, and how many batches it acknowledged.
+    /// A peer, as node `id`, and how many batches it acknowledged (of one that gives a page: how
+    /// many times it was told that the list of nodes changes).
     async fn peer(id: u32, says: Says) -> (String, Arc<AtomicUsize>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
@@ -10323,7 +10324,8 @@ mod props_counted {
                                     });
                                     (Kind::ControlResp, r)
                                 }
-                                Ok(Control::Streams { .. }) if says.page.is_some() => {
+                                Ok(Control::Streams { have, .. }) if says.page.is_some() => {
+                                    n.fetch_add(have.unwrap().changing.into(), Ordering::SeqCst);
                                     (Kind::ControlResp, json(says.page.clone().unwrap()))
                                 }
                                 Ok(Control::Owned { .. }) if says.answers[1] => {
@@ -10370,6 +10372,17 @@ mod props_counted {
                 addr: peers[id as usize - 1].parse().unwrap(),
             })
             .collect();
+        (d, Node::open(c).await.unwrap())
+    }
+    /// Node 0 of two, its peer 1 at `at`.
+    async fn pair(at: &str) -> (tempfile::TempDir, Arc<Node>) {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "d0", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: at.parse().unwrap(),
+        }];
         (d, Node::open(c).await.unwrap())
     }
     /// (nothing listens there)
@@ -10439,6 +10452,34 @@ mod props_counted {
         }
     }
 
+    /// Why: a stream on two nodes is leaving a third. One of the two answers no question yet (it has
+    /// just started, say), and stores what it is sent. The one that leaves stores it sooner and
+    /// is no copy for long: the delete waits for the other, and does not fail one that is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_the_stream_is_leaving_does_not_end_the_wait_for_one_it_is_on() {
+        let slow = Says {
+            ack: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let (at, stored) = peer(1, slow).await;
+        let (leaves, _) = peer(6, both()).await;
+        let (_d, n) = pair(&at).await;
+        let m = n.members();
+        let mut nodes = m.nodes.clone();
+        nodes.push(Member {
+            id: 6,
+            domain: "d6".into(),
+            addr: leaves,
+        });
+        *n.since.lock() = vec![Listed {
+            version: 1,
+            nodes,
+            rules: m.rules.clone(),
+        }];
+        assert_eq!(n.delete_stream("s").await.unwrap(), 8);
+        assert_eq!(stored.load(Ordering::SeqCst), 1);
+    }
+
     /// Why (rule BothAnswers): an owner is promised by a majority. A node that told a delete
     /// its writers and not the owner it promised is not one that said there is none: with the
     /// other down, an owner no node named could be there, and an older one's delete would go
@@ -10503,10 +10544,11 @@ mod props_counted {
 
     /// Why (rule Again): a node leaving the stream hands a batch to this one and lets go of it
     /// while the delete asks: this node said it had none, and so does that one, asked after.
-    /// What this node holds once the answers are in counts too, and an owner it promised by then.
+    /// What this node holds once the answers are in counts too, and an owner it promised by then:
+    /// one older than that deletes nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_goes_above_what_this_node_was_handed_while_it_asked() {
-        for owner in [false, true] {
+        for (owner, by) in [(false, None), (true, None), (true, Some(20))] {
             let gate = [(); 2].map(|()| Arc::new(tokio::sync::Semaphore::new(0)));
             let says = Says {
                 gate: Some(gate.clone()),
@@ -10516,7 +10558,7 @@ mod props_counted {
             let (_d, n) = node_of([&at, DOWN]).await;
             n.since.lock().clear();
             let asking = n.clone();
-            let delete = tokio::spawn(async move { asking.delete_stream("s").await });
+            let delete = tokio::spawn(async move { asking.delete_as("s", by).await });
             gate[0].acquire().await.unwrap().forget();
             if owner {
                 let c = Control::Promise {
@@ -10535,12 +10577,19 @@ mod props_counted {
                 assert_eq!(took, [Ok(true)]);
             }
             gate[1].add_permits(1);
-            assert_eq!(delete.await.unwrap().unwrap(), 51, "an owner: {owner}");
+            let r = delete.await.unwrap();
+            if by.is_some() {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("fenced"), "{e}");
+                continue;
+            }
+            assert_eq!(r.unwrap(), 51, "an owner: {owner}");
         }
     }
 
     /// Why: a node back with an old list may name an address this node cannot dial (of a cluster
     /// before it had TLS, say). That node is silent, as one that is down: it ends no list by itself.
+    /// The one that names the list is asked again, and told of the change (rule `before`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_at_an_address_this_one_cannot_dial_is_silent_and_ends_no_list() {
         let node = |id: u32, addr: &str| Member {
@@ -10575,20 +10624,14 @@ mod props_counted {
                 page: Some(page),
                 ..both()
             };
-            let (at, _) = peer(1, says).await;
-            let d = tempfile::tempdir().unwrap();
-            let mut c = NodeConfig::single(0, "d0", d.path().join("n0"), "tok".into());
-            c.peers = vec![PeerConfig {
-                id: 1,
-                domain: "d1".into(),
-                addr: at.parse().unwrap(),
-            }];
-            let n = Node::open(c).await.unwrap();
+            let (at, told) = peer(1, says).await;
+            let (_d, n) = pair(&at).await;
             let got = n.streams_of_all((String::new(), String::new(), 10)).await;
             assert_eq!(got.is_ok(), whole, "{got:?}");
             if whole {
                 assert_eq!(got.unwrap(), (vec!["s".to_string()], false));
             }
+            assert_eq!(told.load(Ordering::SeqCst), whole as usize);
         }
     }
 
@@ -10599,14 +10642,7 @@ mod props_counted {
     async fn a_delete_of_a_stream_on_two_nodes_is_on_both() {
         let ack = Duration::from_secs(30);
         let (at, _) = peer(1, Says { ack, ..both() }).await;
-        let d = tempfile::tempdir().unwrap();
-        let mut c = NodeConfig::single(0, "d0", d.path().join("n0"), "tok".into());
-        c.peers = vec![PeerConfig {
-            id: 1,
-            domain: "d1".into(),
-            addr: at.parse().unwrap(),
-        }];
-        let n = Node::open(c).await.unwrap();
+        let (_d, n) = pair(&at).await;
         n.since.lock().clear();
         let e = n.delete_stream("s").await.unwrap_err().to_string();
         assert!(
