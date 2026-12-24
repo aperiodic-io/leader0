@@ -205,11 +205,17 @@ pub fn lost() -> object_store::Error {
 }
 
 /// A read that failed for what the object is (missing, damaged, of another version, gone)
-/// is passed over when `lossy`, and said; an error of the store itself is never.
+/// is passed over when `lossy`, and said; an error of the store itself is never, nor batches of
+/// an earlier release (`OldFormat`), which are all there: a node given their store would serve
+/// their streams as if it were empty.
 pub fn passed<T>(read: Result<T>, lossy: bool) -> Result<Option<T>> {
     match read {
         Ok(object) => Ok(Some(object)),
-        Err(e) if lossy && e.downcast_ref::<object_store::Error>().is_none() => {
+        Err(e)
+            if lossy
+                && e.downcast_ref::<object_store::Error>().is_none()
+                && e.downcast_ref::<crate::proto::OldFormat>().is_none() =>
+        {
             tracing::warn!("object store: {e:#}");
             Ok(None)
         }
@@ -2612,6 +2618,31 @@ mod props_config {
 mod props_tier {
     use super::*;
     use crate::node::NodeConfig;
+
+    /// Why: what a look passes over is lost to the node that looks. An object damaged is passed
+    /// over when told to; an error of the store itself, and batches of an earlier release, which
+    /// are all there, never are.
+    #[test]
+    fn only_a_damaged_object_is_passed_over_and_only_when_told_to() {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let mut old = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap().to_vec();
+        old[..4].copy_from_slice(b"PCB3");
+        let end = old.len() - 4;
+        let crc = crc32c::crc32c(&old[..end]);
+        old[end..].copy_from_slice(&crc.to_le_bytes());
+        let old = Batch::parse(old.into()).err().unwrap().context("a chunk");
+        assert!(passed::<()>(Err(old), true).is_err());
+        for lossy in [false, true] {
+            assert!(passed::<()>(Err(lost().into()), lossy).is_err());
+            let damaged = passed::<()>(Err(anyhow::anyhow!("damaged")), lossy);
+            assert_eq!(damaged.is_ok(), lossy);
+            assert_eq!(passed(Ok(7), lossy).unwrap(), Some(7));
+        }
+    }
 
     /// Why: a node alone (the Community binary, `LocalNode::until_fault`) puts its log in the
     /// store by passes of their own, `interval_ms` apart, that no append waits for: a batch

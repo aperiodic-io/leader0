@@ -194,11 +194,12 @@ err = c.Commit(ctx)
 Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 `cl.Latest(ctx, stream)` to read the newest value of every key.
 
-## Compatibility: upgrade nodes first
+## Compatibility: move nodes and clients together
 
 Each version of these clients is tested against one Leader0 build: the release's node image,
-`testkit::IMAGE` (`ghcr.io/aperiodic-io/leader0:<version>`). A newer client may send
-requests an older node rejects. **Upgrade your nodes before you upgrade your readers.**
+`testkit::IMAGE` (`ghcr.io/aperiodic-io/leader0:<version>`). From 0.10.0 a node and a
+client read one batch format, and each refuses, by name, one that speaks an older protocol.
+**Move your nodes and your clients together.**
 
 ## Contributing
 

@@ -3477,6 +3477,91 @@ mod props_placement {
         }
     }
 
+    /// Why (rule `dropped`, crates/models/src/chunked_read.rs): a producer's batch may be whole on
+    /// one node and with a duplicate dropped on the others (its outcome was unknown, and it was
+    /// sent again to a node that held the event's other copy). A group whose reader had it
+    /// without the event, and goes on where it is whole, still delivers the event, from the copy
+    /// that was kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_event_dropped_where_a_group_read_it_is_delivered_from_the_copy_kept() {
+        let (whole, kept, late) = (0, 1, 2);
+        let mut c = cluster(3, &DOMAINS[..3]);
+        let (link, cut) = freezing_proxy(c.cfgs[kept].listen_tcp.unwrap()).await;
+        let direct = c.cfgs[whole].peers.clone();
+        for p in c.cfgs[whole].peers.iter_mut() {
+            if p.id as usize == kept {
+                p.addr = link.clone();
+            }
+        }
+        let n0 = start(&c, whole).await;
+        let _n1 = start(&c, kept).await;
+        let mc = client(&c).await;
+        looked(&mc, whole, &n0).await;
+        let send = async |node: usize, writer: &str, events: &[(u64, &[u8], &[u8])], tries| {
+            let log = LogId {
+                stream: "feed".into(),
+                writer: writer.into(),
+                epoch: 1,
+            };
+            let b = Batch::encode_keyed(&log, 0, events).unwrap();
+            for _ in 0..tries {
+                let f = mc.call(node, Kind::Append, encode_append(2, &b)).await;
+                let ack = f
+                    .ok()
+                    .and_then(|f| leader0_cluster::node::parse_frame_ack(&f).ok());
+                if ack.is_some_and(|a| a.is_success()) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        };
+        assert!(send(kept, "k", &[(1, b"x", b"x of k")], 50).await);
+        // the other copy, on a node cut off: stored there alone
+        cut.store(true, Ordering::Relaxed);
+        let d: [(u64, &[u8], &[u8]); 2] = [(1, b"x", b"x of d"), (2, b"y", b"y")];
+        assert!(!send(whole, "d", &d, 1).await);
+        n0.shutdown().await;
+        let n2 = start(&c, late).await;
+        looked(&mc, late, &n2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await; // (node 1's mark of it as down)
+        assert!(send(kept, "d", &d, 50).await);
+        // (a client that asks `node` first)
+        let sdk = |node: usize| {
+            let at = placed_in("feed", 3, 3)[0];
+            let addrs: Vec<String> = (0..3)
+                .map(|i| c.addrs[(node + i + 3 - at) % 3].to_string())
+                .collect();
+            leader0_client::Client::connect(&addrs, "secret-token").unwrap()
+        };
+        let beginning = || leader0_client::Start::Committed {
+            or: Box::new(leader0_client::Start::Beginning),
+        };
+        let read = async |node: usize, once: bool| {
+            let mut r = sdk(node).consumer("feed", "g", beginning()).await.unwrap();
+            let mut got = vec![];
+            loop {
+                let evs = r.poll(if once { 1 } else { 1 << 20 }).await.unwrap();
+                let end = evs.is_empty();
+                got.extend(evs.into_iter().map(|e| e.payload));
+                if end || once {
+                    break;
+                }
+            }
+            r.commit().await.unwrap();
+            got
+        };
+        assert_eq!(read(late, true).await, [&b"y"[..]], "x dropped there");
+        c.cfgs[whole].peers = direct;
+        let _n0 = start(&c, whole).await;
+        assert_eq!(
+            read(whole, false).await,
+            [&b"x of k"[..]],
+            "x, yet to be had"
+        );
+        assert!(read(whole, false).await.is_empty(), "had before");
+    }
+
     /// Why (crates/models/src/dedup_read.rs, rule `window`): the log may hold a dedup
     /// id twice, and a consumer delivers it once, whichever of the stream's nodes it reads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

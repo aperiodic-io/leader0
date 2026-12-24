@@ -21,8 +21,8 @@ fn hex(b: &[u8]) -> String {
     hex_encode(b)
 }
 
-/// `good` (a PCZ3 batch) with its block replaced by blocks of its payloads that libzstd
-/// decompresses and a PCZ3 reader refuses (as `proto::props::odd_zstd_blocks`): both SDKs
+/// `good` (a PCZ7 batch) with its block replaced by blocks of its payloads that libzstd
+/// decompresses and a PCZ7 reader refuses (as `proto::props::odd_zstd_blocks`): both SDKs
 /// must refuse every one.
 fn odd_zstd(good: &Bytes, raw: &[u8]) -> serde_json::Value {
     let frame = |r: &[u8]| zstd::bulk::compress(r, 3).unwrap();
@@ -216,7 +216,7 @@ fn go_client_golden_fixture_matches_the_rust_encoders() {
     }
 }
 
-/// The Go producer's PCZ5 batches (its zstd is klauspost's, not libzstd): the nodes' readers
+/// The Go producer's PCZ7 batches (its zstd is klauspost's, not libzstd): the nodes' readers
 /// take them, payloads and a frame of nothing alike (`clients/go`'s `TestGoZstdBatchesForRust`
 /// writes them).
 #[test]
@@ -237,7 +237,7 @@ fn the_go_producer_s_zstd_batches_read_here() {
             .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
             .collect();
         let b = Batch::parse(Bytes::from(b)).unwrap();
-        assert_eq!(&b.bytes[..4], b"PCZ5", "{k}");
+        assert_eq!(&b.bytes[..4], b"PCZ7", "{k}");
         b.readable().unwrap();
         let got: Vec<Vec<u8>> = b.events().map(|e| e.payload.to_vec()).collect();
         assert_eq!(got, payloads, "{k}");

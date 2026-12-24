@@ -26,7 +26,7 @@ fn batch(r: &Rec) -> Batch {
         epoch: r.2,
     };
     let payload = encode_position(r.0, &cursor(r), &missed(r));
-    let b = Batch::encode_keyed_v2(&log, r.3, &[(r.4, b"g\0s", &payload)]).unwrap();
+    let b = Batch::encode_keyed(&log, r.3, &[(r.4, b"g\0s", &payload)]).unwrap();
     Batch::parse(b).unwrap()
 }
 
@@ -108,7 +108,7 @@ fn a_record_that_does_not_read_is_left_out_of_the_join() {
             writer: "n".into(),
             epoch: 1,
         };
-        let b = Batch::encode_keyed_v2(&log, seq, &[(0, b"g\0s", &other[..])]).unwrap();
+        let b = Batch::encode_keyed(&log, seq, &[(0, b"g\0s", &other[..])]).unwrap();
         Batch::parse(b).unwrap()
     };
     for good_first in [true, false] {

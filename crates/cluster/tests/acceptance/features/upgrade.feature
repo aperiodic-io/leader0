@@ -1,3 +1,6 @@
+# These need a previous release that writes batch format 4: this release refuses an earlier one's
+# batches and data by name (formats.feature), so against v0.9.0 the scenarios below fail. No CI
+# job runs them.
 @upgrade
 Feature: A cluster is upgraded and rolled back node by node, with clients writing and reading
   An operator replaces the node binary on one machine at a time. Nodes of the previous

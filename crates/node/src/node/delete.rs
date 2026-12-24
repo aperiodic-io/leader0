@@ -87,9 +87,7 @@ impl<A: Addon> LocalNode<A> {
         // (the delete's time is its event's: the bound counts from it on every node, one
         // that learns of it late by repair too: the Followed model in crates/models/src/deletes.rs, ByDeleteTime)
         let at = crate::store::now_ms();
-        // (format 1, as the release before 3 wrote it: the node's own record, which its peers
-        // of that release take)
-        let b = Batch::encode_v1(&self.floor_log, seq, &[(at * 1000, &event)])?;
+        let b = Batch::encode(&self.floor_log, seq, &[(at * 1000, &event)])?;
         Ok(Some((epoch, at, b)))
     }
 

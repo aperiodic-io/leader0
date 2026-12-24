@@ -476,7 +476,6 @@ fn peers_of(cfg: &NodeConfig, nodes: &[Member], have: &[Arc<Peer>]) -> Result<Ve
                 used: Default::default(),
                 idle: Default::default(),
                 down_until: Default::default(),
-                speaks: Default::default(),
                 replicate: Histogram::new(SECONDS),
                 fetched_bytes: AtomicU64::new(0),
                 waiting: Default::default(),
@@ -4271,8 +4270,8 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Node `id`'s answer to an owner's request `c` (`owner::Mesh::call`): this node's own, as
-    /// a peer's request is answered, or a peer's: a `Control::Own` with its batch in binary to
-    /// one that speaks `OWNER_PROTOCOL` (`OwnerReq::Peer`), else in JSON. An error that is
+    /// a peer's request is answered, or a peer's: a `Control::Own` with its batch in binary
+    /// (`OwnerReq::Peer`). An error that is
     /// `NotSent`: the peer could not be dialled, or left the list, and was sent nothing.
     pub(crate) async fn owner_call(&self, id: u32, c: Control) -> Result<Frame> {
         if id == self.local.cfg.id {
@@ -4298,7 +4297,7 @@ impl<T: Tenancy> NodeOf<T> {
                 acked,
                 ckpt,
                 handed: false,
-            } if p.speaks.load(Ordering::Relaxed) >= OWNER_PROTOCOL => {
+            } => {
                 let own = Control::Own {
                     stream,
                     epoch,

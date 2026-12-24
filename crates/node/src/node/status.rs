@@ -149,8 +149,7 @@ impl<A: Addon> LocalNode<A> {
         // protocol 8; on this node it never goes back (equal times fall to the sequence)
         let now = crate::store::now_ms() * 1000;
         let time = self.pos_time.fetch_max(now, Ordering::Relaxed).max(now);
-        // (format 2: the node's own record, which its peers of a release before 3 take)
-        let b = Batch::encode_keyed_v2(
+        let b = Batch::encode_keyed(
             &self.pos_log,
             seq,
             &[(time, &position_key(group, stream), &payload)],
