@@ -2695,6 +2695,20 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    /// Why: where each node's batch is, is digits of one number (`Owner::in_flight`): one read or
+    /// written wrong is steps lost, or a batch of another node's, and changes the count even where
+    /// no invariant notices.
+    #[test]
+    fn a_store_apart_from_its_answer_is_held_to_the_fence_and_has_every_step() {
+        for (rules, violated, distinct) in [
+            (ALL, None, 588_460),
+            (off(|r| r.answer_fenced = false), Some("NoLostAck"), 104_077),
+        ] {
+            let r = run_split_with(rules, 2, 1, |m| m.split_store = true);
+            assert_eq!((r.violated, r.distinct), (violated, distinct));
+        }
+    }
+
     /// Why: OwnerKeeps counts an aged entry only once the move is over (`moved` in Takeover);
     /// no config's counterexample reaches that arm alone.
     #[test]
