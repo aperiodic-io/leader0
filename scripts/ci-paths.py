@@ -9,8 +9,10 @@ usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py test            # and its own check: a pattern that leaves a file out is caught
        scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
        scripts/ci-paths.py packages <range>  # the packages whose build holds a change
+       scripts/ci-paths.py inputs <package>  # a hash of what decides its proofs' result
        scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
 """
+import hashlib
 import json
 import re
 import subprocess
@@ -56,9 +58,9 @@ def unchecked(ci, models, files):
     return [f for f in files if not is_docs(f) and not runs(ci, f) and not runs(models, f) and not by_pr(f)]
 
 
-def closure(roots, dev=()):
+def closure(roots, dev=(), optional=False):
     """The directories of the crates that a default-feature build of `roots` compiles (of `dev`'s
-    too: their dev-dependencies)."""
+    too: their dev-dependencies; `optional`: with whatever features)."""
 
     def on(features):
         """The optional dependencies that the default feature turns on."""
@@ -79,7 +81,7 @@ def closure(roots, dev=()):
             elif name in ("dependencies", "build-dependencies") or dev and name == "dev-dependencies":
                 for n, d in table.items():
                     d = d if isinstance(d, dict) else {}
-                    if not d.get("optional") or n in enabled:
+                    if optional or not d.get("optional") or n in enabled:
                         yield d.get("package", n)
 
     files = subprocess.run(["git", "ls-files", "crates/*/Cargo.toml", "clients/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split()
@@ -149,6 +151,35 @@ def undrafted(text, light=()):
     return left
 
 
+def locked(package, lock):
+    """The entries of Cargo.lock that a package resolves to, its own among them."""
+    entries = {}
+    for p in lock["package"]:
+        entries.setdefault(p["name"], []).append(p)
+    todo, seen = [package], {}
+    while todo:
+        name, _, version = todo.pop().partition(" ")
+        for p in entries[name]:
+            if version.split(" ")[0] in ("", p["version"]) and (name, p["version"]) not in seen:
+                seen[name, p["version"]] = p
+                todo += p.get("dependencies", [])
+    return [seen[k] for k in sorted(seen)]
+
+
+def inputs(package):
+    """What decides a deterministic check of a package's library (its Kani proofs): the sources of
+    every crate that any build of it compiles (but their `tests/`), what it locks, the workspace's
+    manifest but for its list of members, and the toolchain, as they are in HEAD. One hash: a
+    check that passed on it passes on it again."""
+    show = lambda f: tomllib.loads(subprocess.run(["git", "show", f"HEAD:{f}"], check=True, capture_output=True, text=True).stdout)
+    what = [*closure([package], dev=[package], optional=True), "clients/fixtures/corpus.rs", "rust-toolchain.toml"]
+    tree = subprocess.run(["git", "ls-tree", "-r", "HEAD", "--", *what], check=True, capture_output=True, text=True).stdout
+    tree = [line for line in tree.splitlines() if not re.search(r"\t(crates|clients)/[^/]+/(tests|benches|examples)/", line)]
+    manifest = show("Cargo.toml")
+    manifest["workspace"].pop("members", None)
+    return hashlib.sha256(json.dumps([tree, manifest, locked(package, show("Cargo.lock"))], sort_keys=True).encode()).hexdigest()[:16]
+
+
 def unmeasured(perf):
     return [d for d in measured() if not runs(perf, d + "src/lib.rs")]
 
@@ -160,6 +191,9 @@ def main():
         return
     if sys.argv[1:2] == ["packages"]:
         print(*packages(changed(sys.argv[2])), sep="\n")
+        return
+    if sys.argv[1:2] == ["inputs"]:
+        print(inputs(sys.argv[2]))
         return
     if sys.argv[1:2] == ["released"]:
         print(str(any(map(released, changed(sys.argv[2])))).lower())
@@ -188,6 +222,13 @@ def main():
         assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
+        # a proof's inputs hold the crates that only a feature builds in, and its own
+        assert "crates/node/" in closure(["leader0-kafka"], dev=["leader0-kafka"], optional=True)
+        assert {"crates/node-agents/", "crates/cluster/"} <= set(closure(["leader0-cluster"], optional=True)) > set(closure(["leader0-cluster"]))
+        assert len({inputs(p) for p in ("leader0-storage", "leader0-node", "leader0-codec")}) == 3
+        lock = {"package": [{"name": "a", "version": "1", "dependencies": ["b 2", "c"]}, {"name": "b", "version": "1"}, {"name": "b", "version": "2"},
+                            {"name": "c", "version": "1", "dependencies": ["a"]}, {"name": "d", "version": "1"}]}
+        assert [(p["name"], p["version"]) for p in locked("a", lock)] == [("a", "1"), ("b", "2"), ("c", "1")]
         # perf-gate.yml runs for what its binaries are built from, not for the agents' crates,
         # which no default feature builds into them, nor for a crate's own tests
         assert all(runs(perf, f) for f in ("crates/cluster/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))

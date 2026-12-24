@@ -149,7 +149,10 @@ jobs:
         run: cargo test --locked -p leader0-storage -p leader0-node --lib model_shuttle
 
   # Kani's proofs, a crate's harnesses two at a time (two have taken 10.7 GB
-  # of the runner's 16), in three jobs
+  # of the runner's 16), in three jobs. A crate whose proofs passed is not proved again while
+  # nothing that decides them changed (`scripts/ci-paths.py inputs`: the sources of every crate it
+  # is built from, the locked dependencies, the toolchain; and Kani's version and arguments): a
+  # pass is an empty file named by them, kept as models.yml keeps its own
   kani:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
@@ -167,16 +170,40 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: kani }
-      - run: rustup set auto-self-update disable && cargo install --locked kani-verifier --version "$KANI" && cargo kani setup
-      # (every crate, whatever an earlier one says)
-      - run: |
-          failed=
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/kani-passes, key: "kani-passes-${{ strategy.job-index }}-${{ github.run_id }}", restore-keys: "kani-passes-${{ strategy.job-index }}-" }
+      - id: todo
+        run: |
+          mkdir -p target/kani-passes
+          todo=
           while read -r args; do
-            echo "::group::cargo kani -p $args"
-            env -u RUSTFLAGS cargo kani -p $args -j 2 --output-format=terse < /dev/null || { failed=1; echo "::error::kani: $args"; }
-            echo "::endgroup::"
+            # (an assignment of its own: a hash that cannot be made ends the step, not proves nothing)
+            inputs=$(scripts/ci-paths.py inputs "${args%% *}")
+            pass="${args%% *}-$inputs-$(sha256sum <<< "$KANI $args" | cut -c1-8)"
+            if [ -e "target/kani-passes/$pass" ]; then echo "proved before, on the same inputs: $args"
+            else todo+="$pass $args;"; fi
           done < <(tr ';' '\n' <<< "$CRATES")
+          echo "todo=${todo%;}" >> "$GITHUB_OUTPUT"
+      - if: steps.todo.outputs.todo != ''
+        run: rustup set auto-self-update disable && cargo install --locked kani-verifier --version "$KANI" && cargo kani setup
+      # (every crate, whatever an earlier one says)
+      - if: steps.todo.outputs.todo != ''
+        env: { TODO: "${{ steps.todo.outputs.todo }}" }
+        run: |
+          failed=
+          while read -r pass args; do
+            echo "::group::cargo kani -p $args"
+            if env -u RUSTFLAGS cargo kani -p $args -j 2 --output-format=terse < /dev/null; then
+              rm -f target/kani-passes/"${args%% *}"-*
+              touch "target/kani-passes/$pass"
+            else failed=1; echo "::error::kani: $args"; fi
+            echo "::endgroup::"
+          done < <(tr ';' '\n' <<< "$TODO")
           [ -z "$failed" ]
+      # (a few hundred bytes; a pull request's own serve its next pushes, main's every branch)
+      - if: ${{ !cancelled() && steps.todo.outputs.todo != '' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: target/kani-passes, key: "kani-passes-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}" }
 
   fuzz:
     if: ${{ !github.event.pull_request.draft }}
