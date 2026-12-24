@@ -10934,6 +10934,7 @@ mod props_counted {
                                 }
                                 Ok(Control::CursorAt { .. }) if says.answers[0] => {
                                     let r = json(ControlResp::Cursor {
+                                        taken: vec![],
                                         cursor: Some(vec![]),
                                         order: vec![],
                                         generation: 0,

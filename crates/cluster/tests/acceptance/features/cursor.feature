@@ -8,6 +8,8 @@ Feature: A reader's cursor across writer starts
   acknowledged commit whichever node its client asks first, one that missed the commit too.
   A commit behind the group's, a late or retried one, does not move it back; a rewind does,
   and a reader from before the rewind does not undo it (the Resume model's rule A).
+  A reader that starts at a time reads nothing logged before it, whichever node its client
+  asks first, one that missed those events too.
 
   @cluster
   Scenario: A reader reads on past more starts of a writer than a position names, across a node killed and restarted
@@ -58,3 +60,24 @@ Feature: A reader's cursor across writer starts
     And the reader of reader group "g" from before the rewind commits batch 10 of the writer's stream
     And node 0 is killed and restarted
     Then a reader of reader group "g" whose client asks node 0 first resumes at batch 2 of the writer's stream
+
+  # crates/models/src/start_time.rs, rule `quorum`: the second node missed both events, and asked
+  # alone answers a start before the first.
+  @cluster
+  Scenario: A reader that starts at a time gets nothing older, though a node of its stream missed the events
+    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
+    When the operator sets "repair_interval_ms" to 3600000 in node 0's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And node 0 says it has heard its peers since it started, within 10 seconds
+    And node 1 says it has heard its peers since it started, within 10 seconds
+    And node 2 says it has heard its peers since it started, within 10 seconds
+    And the second node of stream "raw" is stopped
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
+    And the time is noted
+    And writer "a" appends its second event with dedup key "t2" to stream "raw" through its first node
+    And the second node of stream "raw" is started and has heard its peers
+    Then a reader of stream "raw" that starts at the noted time delivers 1 event, whichever node it asks first

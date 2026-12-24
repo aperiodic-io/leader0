@@ -62,6 +62,7 @@ mod restore;
 mod scrub;
 mod seed;
 mod skips;
+mod start_time;
 mod storage;
 mod store;
 mod suspend;
@@ -111,6 +112,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(seed::cases());
     out.extend(chunked_dedup::cases());
     out.extend(skips::cases());
+    out.extend(start_time::cases());
     out.extend(chunked_read::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
@@ -266,6 +268,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("skips", skips::cases().len(), 7),
+                ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
                 ("import", import::cases().len(), 10),
