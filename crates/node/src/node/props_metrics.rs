@@ -160,7 +160,7 @@ proptest! {
                         let group = format!("g{g}");
                         commit(&node, &group, STREAMS[s], 1).await;
                         let key = position_key(&group, STREAMS[s]);
-                        let at_us = node.compact.lock()[POSITIONS][&key].0.0;
+                        let at_us = node.compact[POSITIONS].lock()[&key].0.0;
                         held.insert((g, s), at_us / 1000);
                         continue;
                     }
@@ -204,7 +204,7 @@ async fn a_position_is_answered_with_the_order_its_node_keeps_it_by() {
     };
     for at in [1, 2] {
         commit(&node, "g", "named", at).await;
-        let kept = node.compact.lock()[POSITIONS][&position_key("g", "named")]
+        let kept = node.compact[POSITIONS].lock()[&position_key("g", "named")]
             .0
             .clone();
         let want = (Some(vec![("w".to_string(), 1, at)]), vec![kept]);
@@ -237,7 +237,10 @@ async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle
             // and a stream no config covers: its ingest is counted under `*`
             write(&node, &format!("free/{round}-{i}"), 1).await;
         }
-        lines.push(node.metrics().lines().count());
+        // (but the long holds since the last scrape: one a place in the code, not a session)
+        let m = node.metrics();
+        let held = |l: &&str| l.starts_with("leader0_lock_hold_max_seconds{");
+        lines.push(m.lines().filter(|l| !held(l)).count());
     }
     assert_eq!(lines[0], lines[1], "as many series at 10 streams as at 70");
     let class = r#"stream="s/*""#.to_string();
@@ -691,4 +694,66 @@ async fn the_lag_in_a_stream_that_does_not_read_is_left_out_not_0() {
     assert_eq!((lag("bad"), lag("good")), (Some(3), Some(3)));
     crate::test_util::unreadable(&node, "bad").await;
     assert_eq!((lag("bad"), lag("good")), (None, Some(3)));
+}
+
+/// Why: the number that says which lock to split next is no use if it is of another lock, or if a
+/// lock that no append takes is counted. A plain append takes the store's; with a window, that
+/// one's too; a position its own stream's; and each is counted under its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_lock_s_waits_are_counted_under_its_name() {
+    for window in [None, Some(60_000)] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.dedup_window_ms = window;
+        let node = Node::open(c).await.unwrap();
+        let waits = |lock: &str| -> Option<u64> {
+            let of = format!("leader0_lock_wait_seconds_count{{lock=\"{lock}\"}} ");
+            let m = node.metrics();
+            Some(
+                m.lines()
+                    .find_map(|l| l.strip_prefix(&of))?
+                    .parse()
+                    .unwrap(),
+            )
+        };
+        let all = || ["store", "dedup", "compacted"].map(waits);
+        let none = all();
+        assert_eq!(none[1].is_some(), window.is_some());
+        // (a scrape takes them too: what one adds is what the second has over the first)
+        let added = |to: [Option<u64>; 3], from: [Option<u64>; 3]| {
+            [0, 1, 2].map(|i| to[i].unwrap_or(0) - from[i].unwrap_or(0))
+        };
+        let before = all();
+        let scrape = added(before, none);
+        write(&node, "named", 1).await;
+        let after = all();
+        let append = added(after, before);
+        assert!(
+            append[0] >= scrape[0] + 2,
+            "reserved, then durable: {append:?}"
+        );
+        assert_eq!(append[1] > scrape[1], window.is_some(), "{append:?}");
+        assert_eq!(append[2], scrape[2], "no position: {append:?}");
+        commit(&node, "g", "named", 1).await;
+        assert!(added(all(), after)[2] > scrape[2]);
+        // held here, by this line, longer than any other
+        let line = line!() + 1;
+        let held = node.compact[POSITIONS].lock();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(held);
+        let by = format!(
+            "leader0_lock_hold_max_seconds{{lock=\"compacted\",caller=\"node/src/node/props_metrics.rs:{line}\"}} "
+        );
+        let longest = || -> Option<f64> {
+            let m = node.metrics();
+            Some(
+                m.lines()
+                    .find_map(|l| l.strip_prefix(&by))?
+                    .parse()
+                    .unwrap(),
+            )
+        };
+        assert!(longest().unwrap() >= 0.03);
+        assert_eq!(longest(), None, "the scrape before took it");
+    }
 }

@@ -25,7 +25,8 @@ impl<A: Addon> LocalNode<A> {
 
     /// `status` without the frontiers.
     pub fn counters(&self) -> Status {
-        let (dedup_entries, dedup_window_s) = self.dedup.lock().as_ref().map_or((0, 0), |d| {
+        let (dedup_entries, dedup_window_s) = self.dedup.as_ref().map_or((0, 0), |d| {
+            let d = d.lock();
             (
                 d.len() as u64,
                 d.effective_window_s(crate::node::dedup_now_s()),
@@ -92,8 +93,8 @@ impl<A: Addon> LocalNode<A> {
     /// at; and of what the node holds when it asks, so commits of new groups in flight together
     /// (here or on another node) pass it together, as many over as are in flight.
     pub fn groups_room(&self, prefix: &str, group: &str, max: u64) -> Result<()> {
-        let g = self.compact.lock();
-        let held: HashSet<&str> = (g.get(POSITIONS).into_iter())
+        let g = self.compact.get(POSITIONS).map(|m| m.lock());
+        let held: HashSet<&str> = (g.iter())
             .flat_map(|m| m.keys())
             .filter_map(|k| std::str::from_utf8(k).ok()?.split_once('\0'))
             .filter(|(_, s)| s.starts_with(prefix))

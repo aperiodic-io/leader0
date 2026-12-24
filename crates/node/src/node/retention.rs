@@ -22,8 +22,8 @@ impl<A: Addon> LocalNode<A> {
     /// good. (A restart may replay an expired one from the log; the next pass drops it again.
     /// A position of unknown age, time 0, stays.)
     pub fn expire_positions(&self, now_ms: u64) {
-        if let Some(m) = self.compact.lock().get_mut(POSITIONS) {
-            m.retain(|key, ((time_us, ..), ..)| {
+        if let Some(m) = self.compact.get(POSITIONS) {
+            m.lock().retain(|key, ((time_us, ..), ..)| {
                 let stream = std::str::from_utf8(key)
                     .ok()
                     .and_then(|k| k.split_once('\0'));

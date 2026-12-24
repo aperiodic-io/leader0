@@ -172,6 +172,39 @@ async fn a_delete_takes_a_compacted_stream_s_values_and_the_stream_s_dedup_ids()
     assert_eq!(dropped(&node), 1);
 }
 
+/// Why (review): a value of a deleted writer that lands just after the delete's sweep stays until a
+/// restart, and hides a new writer's of an earlier event time. A batch durable while a walk holds
+/// the stream's values waits for it, and goes by the floor there is once it has them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_that_waits_out_a_delete_brings_no_deleted_value_back() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+    c.target_copies = 1;
+    let compacted = StreamConfig {
+        compacted: true,
+        ..Default::default()
+    };
+    c.streams.insert("kv".into(), compacted);
+    let node = Node::open(c).await.unwrap();
+    let log = LogId {
+        stream: "kv".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let old = Batch::parse(Batch::encode_keyed(&log, 0, &[(9, b"k", b"old")]).unwrap()).unwrap();
+    let mut walk = node.compact["kv"].lock();
+    std::thread::scope(|s| {
+        let put = s.spawn(|| node.compacted_durable(&old, 0));
+        std::thread::sleep(Duration::from_millis(100)); // it waits for the walk
+        // the delete: its floor, then its sweep of the values, before the put has them
+        node.store.set_floor("kv", 2);
+        walk.retain(|_, _| false);
+        drop(walk);
+        put.join().unwrap();
+    });
+    assert_eq!(node.latest("kv"), vec![]);
+}
+
 #[cfg(feature = "enterprise")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_stream_is_gone_for_good_and_a_new_one_of_its_name_works() {

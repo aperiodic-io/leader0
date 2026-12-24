@@ -178,11 +178,11 @@ impl<A: Addon> LocalNode<A> {
     /// ids of the new stream of its name go too if the delete's record arrives late (repair),
     /// so an event sent twice across that moment is stored twice; ids per epoch if it matters.
     pub(super) fn forget_deleted(&self, stream: &str, epoch: u64, at: u64) {
-        if let Some(m) = self.compact.lock().get_mut(stream) {
-            m.retain(|_, ((_, _, e, _), ..)| *e >= epoch);
+        if let Some(m) = self.compact.get(stream) {
+            m.lock().retain(|_, ((_, _, e, _), ..)| *e >= epoch);
         }
-        if let Some(d) = self.dedup.lock().as_mut() {
-            d.forget(stream);
+        if let Some(d) = &self.dedup {
+            d.lock().forget(stream);
         }
         // (and its dedup ids in the export's list, at its next pass)
         #[cfg(feature = "export")]
