@@ -284,6 +284,18 @@ fn a_commit_of_many_rows_is_a_layer_of_its_own() {
     assert_eq!((s.active.len(), s.frozen.len()), (0, 2));
 }
 
+/// Why: a row written over and over takes its last value's room: counted each time, it would turn
+/// the log over for nothing, and not counted at all, never for memory's sake.
+#[test]
+fn a_row_written_again_takes_the_room_of_its_last_value() {
+    let mut s = State::default();
+    let one = |v: Option<&[u8]>| Layer::from([(key(1).into(), v.map(Into::into))]);
+    for v in [Some(&[1; 9][..]), None, Some(&[2; 5]), Some(&[3; 7])] {
+        s.apply(one(v));
+        assert_eq!(s.bytes, cost(&key(1), v));
+    }
+}
+
 /// Why: an empty log sealed is a file of no rows, which ends the store at every start.
 #[test]
 fn options_of_nothing_still_make_a_store() {
