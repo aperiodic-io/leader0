@@ -9890,6 +9890,64 @@ mod model_place_logged {
         assert_eq!(given(&mc, 1).await, None);
     }
 
+    /// Why: the leader gives a list too, without a node that stays silent, and the nodes go by it
+    /// from the log as by an operator's. (That it names the list before: `replaces`'s own test.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_leader_s_list_without_a_silent_node_is_gone_by_from_the_log() {
+        let mut c = cluster(4, &["a", "b", "c", "d"]);
+        for cfg in &mut c.cfgs {
+            (cfg.control, cfg.place_through_log) = (true, true);
+            (cfg.repair_interval_ms, cfg.replace_after_ms) = (300, Some(4_000));
+        }
+        let up = start_all(&c).await;
+        let silent = start(&c, 3).await;
+        let mc = patient(&c).await;
+        let mut first = place(&c, 1, 2);
+        let Control::Place { nodes: n, .. } = &mut first else {
+            unreachable!()
+        };
+        n.push(Member {
+            id: 3,
+            addr: c.addrs[3].to_string(),
+            domain: "d".into(),
+            group: None,
+        });
+        mc.control(0, &first).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2, 3], (1, 2)).await;
+        let ask = Control::Placement {
+            have: None,
+            last: None,
+        };
+        // (the leader replaces a node only once the others have settled under the list)
+        let settled = async || {
+            let mut all = true;
+            for i in 0..4 {
+                let r = mc.control(i, &ask).await.unwrap();
+                all &= matches!(r, ControlResp::Placement { settled, .. } if settled);
+            }
+            all
+        };
+        let t = std::time::Instant::now();
+        while !settled().await {
+            assert!(t.elapsed() < PATIENCE, "the nodes never settle");
+            for n in up.iter().chain([&silent]) {
+                n.repair_step().await;
+            }
+        }
+        for n in &up {
+            n.spawn_controller();
+        }
+        silent.shutdown().await;
+        all_go_by(&mc, &[0, 1, 2], (2, 2)).await;
+        for i in 0..3 {
+            let ControlResp::Placement { nodes, .. } = mc.control(i, &ask).await.unwrap() else {
+                panic!("node {i} says no list");
+            };
+            assert!(nodes.iter().map(|n| n.id).eq(0..3));
+            assert_eq!(given(&mc, i).await, Some(2));
+        }
+    }
+
     /// Why: a list is looked at against the one before it, which a node just back may not know
     /// of (it was handed to the others with no log). It gives none made from that one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
