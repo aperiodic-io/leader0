@@ -403,7 +403,7 @@ impl<X: Ext> Exporter<X> {
         // (asked before the logs are looked at: one its peers bring meanwhile is not one that
         // no node holds; a node alone has no peer to bring what it does not hold)
         let filled = self.filled.get().map(|f| f());
-        let here: HashMap<LogId, u64> = (node.store.frontiers(Some(s)).into_iter())
+        let here: HashMap<LogId, u64> = (node.store.frontiers(Some(s))?.into_iter())
             .map(|f| (f.log, f.contiguous))
             .collect();
         // (waited for no more: every id held here is, whatever is missing below it)
@@ -412,7 +412,7 @@ impl<X: Ext> Exporter<X> {
         let waited = now - asked.unwrap_or(now);
         let over = gap(true, filled.is_some(), waited) == Gap::Lost;
         let since = newest.saturating_sub(w);
-        let start = node.store.cursor_at(s, since);
+        let start = node.store.cursor_at(s, since)?;
         let (mut ids, mut missing, mut gone) = (vec![], vec![], 0);
         for (log, mark) in own {
             let id = app_id(&log);

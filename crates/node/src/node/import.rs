@@ -404,7 +404,7 @@ mod model {
         let names = ["a/", "a/1", "a/2", "a/3", "a/4"];
         for s in ["a", "b/1"].iter().chain(&names) {
             append(&node, &log(s, "w"), &[0]).await;
-            let cursor = node.store.cursor_at(s, u64::MAX);
+            let cursor = node.store.cursor_at(s, u64::MAX).unwrap();
             node.commit_ranked("g", s, &cursor, Default::default(), 0)
                 .await
                 .unwrap();
@@ -475,7 +475,7 @@ mod model {
         let node = open(d.path(), |_| ()).await;
         let stream = "a/session-1";
         append(&node, &log(stream, "w"), &[0]).await;
-        let cursor = node.store.cursor_at(stream, u64::MAX);
+        let cursor = node.store.cursor_at(stream, u64::MAX).unwrap();
         let page = async |groups: [&str; 2]| {
             for g in groups {
                 node.commit_ranked(g, stream, &cursor, Default::default(), 0)

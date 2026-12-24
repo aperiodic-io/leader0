@@ -2,7 +2,8 @@
 //! the event twice. The nodes' dedup is best effort (`DedupRead`), so two copies of an event
 //! under one dedup id may both be stored; `DedupRead` has the consumer's window for events of
 //! one piece. Here an event is two chunks, its head and its tail, in the writer log of the
-//! producer that sent it, the id on the tail (`ChunkedDedup`, rule `last`).
+//! producer that sent it, the id on the tail (`ChunkedDedup`, rule `last`); or one chunk
+//! (`MC_chunked_read_one`), as every event is to the Go SDK's consumer (`Consumer.take`).
 //!
 //! Copy `A` and copy `B`, each in a log of its own, chunks stored in order, at any time. One
 //! consumer reads the logs in any order, holds an event in the making a log, commits, and starts
@@ -31,9 +32,6 @@
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
 const A: usize = 0;
-/// The chunks of a copy.
-const WHOLE: u8 = 2;
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct State {
     /// The chunks stored of each copy, and how many retention cut of `A`.
@@ -54,6 +52,8 @@ struct State {
 }
 
 struct ChunkedRead {
+    /// The chunks of a copy: two, or one.
+    chunks: u8,
     window: bool,
     complete: bool,
     rebuild: bool,
@@ -72,13 +72,16 @@ impl Model for ChunkedRead {
             inside: true,
             ..Default::default()
         };
-        vec![State::default(), inside]
+        // (no position is inside an event of one chunk)
+        let mut from = vec![State::default(), inside];
+        from.truncate(self.chunks.into());
+        from
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
         for c in 0..2 {
             // a chunk is stored
-            if s.stored[c] < WHOLE {
+            if s.stored[c] < self.chunks {
                 let mut ns = *s;
                 ns.stored[c] += 1;
                 out.push(ns);
@@ -87,9 +90,10 @@ impl Model for ChunkedRead {
             if s.at[c] < s.stored[c] && !(c == A && s.at[c] < s.cut) {
                 let mut ns = *s;
                 ns.at[c] += 1;
-                ns.head[c] = s.at[c] == 0;
-                if s.at[c] == 1 {
-                    let whole = s.head[c];
+                let tail = ns.at[c] == self.chunks;
+                ns.head[c] = !tail;
+                if tail {
+                    let whole = s.head[c] || self.chunks == 1;
                     ns.delivered[c] = whole && !(self.window && s.seen);
                     ns.seen |= whole || !self.complete;
                     ns.missed |= c == A && !whole;
@@ -109,7 +113,7 @@ impl Model for ChunkedRead {
             let mut ns = *s;
             ns.at[A] = s.cut;
             ns.head[A] = false;
-            ns.missed |= self.jumped && s.cut == WHOLE;
+            ns.missed |= self.jumped && s.cut == self.chunks;
             out.push(ns);
         }
         // a commit: the start of the event it is inside (`Assembly::boundary`)
@@ -124,7 +128,7 @@ impl Model for ChunkedRead {
         (ns.at, ns.head, ns.seen) = (s.committed, [false; 2], false);
         ns.missed = s.said;
         for c in 0..2 {
-            let past = s.committed[c] == WHOLE;
+            let past = s.committed[c] == self.chunks;
             ns.delivered[c] &= past;
             // (a tail claims, its head read back or not: the position says what was missed)
             let said = self.missed && c == A && s.said;
@@ -137,7 +141,7 @@ impl Model for ChunkedRead {
         if s.delivered == [true; 2] {
             return Err("Once");
         }
-        let past = |c: usize| s.at[c] == WHOLE && !(c == A && (s.cut > 0 || s.inside));
+        let past = |c: usize| s.at[c] == self.chunks && !(c == A && (s.cut > 0 || s.inside));
         if (past(0) || past(1)) && s.delivered == [false; 2] {
             return Err("Read");
         }
@@ -145,9 +149,10 @@ impl Model for ChunkedRead {
     }
 }
 
-/// The rules, `off` turned off.
-fn run(off: &str) -> CheckResult {
+/// The rules, `off` turned off, over events of so many chunks.
+fn run(chunks: u8, off: &str) -> CheckResult {
     check_safety(&ChunkedRead {
+        chunks,
         window: off != "window",
         complete: off != "complete",
         rebuild: off != "rebuild",
@@ -167,19 +172,25 @@ pub fn cases() -> Vec<Case> {
     };
     let (once, read) = (Some("Once"), Some("Read"));
     vec![
-        case("chunked/MC_chunked_read", None, || run("")),
-        case("chunked/MC_chunked_read_no_window", once, || run("window")),
+        case("chunked/MC_chunked_read", None, || run(2, "")),
+        case("chunked/MC_chunked_read_no_window", once, || {
+            run(2, "window")
+        }),
         case("chunked/MC_chunked_read_tail_claims", read, || {
-            run("complete")
+            run(2, "complete")
         }),
         case("chunked/MC_chunked_read_no_rebuild", once, || {
-            run("rebuild")
+            run(2, "rebuild")
         }),
         case("chunked/MC_chunked_read_missed_unsaid", read, || {
-            run("missed")
+            run(2, "missed")
         }),
         case("chunked/MC_chunked_read_jump_unsaid", read, || {
-            run("jumped")
+            run(2, "jumped")
+        }),
+        case("chunked/MC_chunked_read_one", None, || run(1, "")),
+        case("chunked/MC_chunked_read_one_jump_unsaid", read, || {
+            run(1, "jumped")
         }),
     ]
 }
@@ -192,13 +203,14 @@ mod tests {
     #[test]
     fn a_copy_passed_undelivered_is_a_lost_read_whichever_it_is() {
         let m = ChunkedRead {
+            chunks: 2,
             window: true,
             complete: true,
             rebuild: true,
             missed: true,
             jumped: true,
         };
-        for at in [[WHOLE, 0], [0, WHOLE]] {
+        for at in [[2, 0], [0, 2]] {
             let s = State {
                 stored: at,
                 at,
@@ -224,6 +236,8 @@ mod tests {
             ("chunked/MC_chunked_read_no_rebuild", once, 328),
             ("chunked/MC_chunked_read_missed_unsaid", read, 284),
             ("chunked/MC_chunked_read_jump_unsaid", read, 330),
+            ("chunked/MC_chunked_read_one", None, 40),
+            ("chunked/MC_chunked_read_one_jump_unsaid", read, 40),
         ];
         assert_eq!(got, want);
     }

@@ -229,6 +229,8 @@ struct Pass {
     /// Parts of the control state here that their tenant's record no longer names here:
     /// removed once the destination it names holds this node's (`Archive::pass`).
     stale: Vec<(String, Path)>,
+    /// Streams whose summaries did not read when it looked for what the node holds.
+    unread: leader0_node::store::Unread,
     /// Logs whose archiving failed at the pass before: looked at again.
     retry: BTreeSet<LogId>,
     /// The scopes that held packs of a node not fresh at the look at everything: the first
@@ -600,7 +602,12 @@ impl Dest {
         };
         let mut left = BTreeSet::new();
         for log in std::mem::take(&mut p.tier) {
-            if log.epoch >= node.local.store.begins(&log).1 && behind(&log)? {
+            // (one that does not read is looked at again: how far it goes is not known)
+            let left_of = match node.local.store.begins(&log) {
+                Ok((_, below)) => log.epoch >= below && behind(&log)?,
+                Err(_) => true,
+            };
+            if left_of {
                 left.insert(log);
             }
         }
@@ -808,8 +815,12 @@ impl Dest {
         // answers or not: what the node drops above it before a chunk holds it is counted
         for log in &work.logs {
             if node.archive_dest(&log.stream).as_deref() == Some(&*self.name) {
-                let since = || first_seen(node.local.store.begins(log).0);
-                p.since.entry(log.clone()).or_insert_with(since);
+                // (one that does not read fails alone, `Sync::log`)
+                if !p.since.contains_key(log)
+                    && let Ok((begins, _)) = node.local.store.begins(log)
+                {
+                    p.since.insert(log.clone(), first_seen(begins));
+                }
             }
         }
         self.beat(me, takeover_ms, p).await?;
@@ -835,7 +846,7 @@ impl Dest {
         // used by the first pass after it ends whose look began in the same epoch; it is
         // waited for while the look leaves room. A listing that fails is taken again at
         // the next pass, and the logs this node knows of are archived meanwhile.
-        let mut swept = Ok(());
+        let (mut swept, mut look) = (Ok(()), !waiting && p.unread.due());
         if !waiting
             && p.listing.is_none()
             && p.swept.is_none_or(|at| crate::clock::elapsed(at) >= SWEEP)
@@ -862,12 +873,21 @@ impl Dest {
                 swept = match listed {
                     Ok(all) if epoch == p.epoch && !waiting => {
                         let listing = self.parse(all)?;
-                        self.sweep(node, me, &mine, &mut todo, p, listing).await
+                        let swept = self.sweep(node, me, &mine, &mut todo, p, listing).await;
+                        look |= swept.is_ok();
+                        swept
                     }
                     Ok(_) => Ok(()),
                     Err(e) => Err(e),
                 };
             }
+        }
+        // (what the node holds. A stream that does not read is the pass's error once the
+        // others are archived: retention, which waits for no archive, would drop theirs)
+        if look {
+            let (held, unread) = p.unread.look(&node.local.store);
+            todo.extend(held.into_iter().map(|f| f.log).filter(|l| mine(&l.stream)));
+            swept = swept.and(unread.map_or(Ok(()), |e| Err(e.into())));
         }
         // (a log is archived here only by what a look at everything told of the store since
         // this node last forgot it; until then its logs wait)
@@ -887,13 +907,21 @@ impl Dest {
         };
         let db = node.local.store.db();
         let here = |s: &str| node.archive_dest(s).as_deref() == Some(&*self.name);
-        let (mut gone, mut nowhere) = (vec![], vec![]);
+        let (mut gone, mut nowhere, mut unread) = (vec![], vec![], None);
         for stream in deleted.1.keys() {
             for log in db
                 .remote_logs(&of_stream(stream))
                 .map_err(anyhow::Error::msg)?
             {
-                let deleted = log.epoch < node.local.store.begins(&log).1;
+                // (one that does not read: its delete waits, the others' do not)
+                let below = match node.local.store.begins(&log) {
+                    Ok((_, below)) => below,
+                    Err(e) => {
+                        unread.get_or_insert(anyhow::Error::from(e));
+                        0
+                    }
+                };
+                let deleted = log.epoch < below;
                 if mine(&log.stream) {
                     todo.insert(log);
                 } else if deleted && !here(&log.stream) {
@@ -946,7 +974,7 @@ impl Dest {
         done.extend(ran.done);
         let failed = match ran.error {
             Some(e) if ran.stopped => return Err(e),
-            failed => failed,
+            failed => failed.or(unread),
         };
         if o.p.wait.is_empty() {
             for log in gone {
@@ -1071,8 +1099,6 @@ impl Dest {
             .cloned()
             .collect();
         self.compact_view(node, me, p, &mut view, ids, true).await?;
-        let held = node.local.store.frontiers(None).into_iter().map(|f| f.log);
-        todo.extend(held.filter(|l| mine(&l.stream)));
         todo.extend(logs);
         p.swept = Some(crate::clock::now());
         self.packer.stats.sweeps.fetch_add(1, Relaxed);
@@ -1955,6 +1981,76 @@ mod model {
             look.1
         );
     }
+    /// Why: retention waits for no archive. One stream whose summary never reads again must not
+    /// keep the others' batches out of it, at the first look or at a later one; the pass says
+    /// what it lacks, and does not list the store again for it each time.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_that_never_reads_again_keeps_no_other_out_of_the_archive() {
+        let (data, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut c = leader0_node::test_util::single(0, "a", data.path().into(), "t".into());
+        c.peers = vec![crate::node::PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: "tcp://127.0.0.1:7001".parse().unwrap(),
+            group: None,
+        }];
+        let o = serde_json::json!({ "url": format!("file://{}", store.path().display()) });
+        c.object_store = Some(serde_json::from_value(o).unwrap());
+        let node = Node::open(c).await.unwrap();
+        for stream in ["bad", "good"] {
+            // (its peer is not up: a copy, not an append)
+            let log = leader0_node::test_util::log(stream);
+            let b = crate::proto::Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+            let b = crate::proto::Batch::parse(b).unwrap();
+            let stored = node.local.store_local(&b, false).await.unwrap();
+            assert!(matches!(stored, leader0_node::node::Local::Stored));
+        }
+        leader0_node::test_util::unreadable(&node.local, "bad").await;
+        let ends = |s: &str| {
+            let log = leader0_node::test_util::log(s);
+            node.local
+                .store
+                .db()
+                .remote_ends(&log)
+                .unwrap()
+                .map(|e| e.1)
+        };
+        let (mut said, mut n) = (String::new(), 0);
+        while ends("good").is_none() && n < 200 {
+            if let Err(e) = node.archive_pass().await {
+                said = format!("{e:#}");
+            }
+            n += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ends("good"), Some(1), "after {n} passes: {said}");
+        assert!(said.contains("\"bad\""), "it names the stream: {said}");
+        let d = &node.archive.as_ref().unwrap().dests[DEFAULT];
+        let sweeps = || d.packer.stats.sweeps.load(Relaxed);
+        for _ in 0..3 {
+            let _ = node.archive_pass().await;
+        }
+        assert_eq!(sweeps(), 1, "the store is listed once");
+        // of the logs others put, one whose chunks reach its end is done, one this node has yet
+        // to see the end of is not
+        let (good, behind) = ["good", "behind"].map(leader0_node::test_util::log).into();
+        let tier = [good.clone(), behind.clone()];
+        d.pass.lock().await.tier.extend(tier);
+        let _ = node.archive_pass().await;
+        let left = d.pass.lock().await.tier.clone();
+        assert_eq!(left, BTreeSet::from([behind]));
+        // a delete whose log does not read waits, as does a log another node put: how far each
+        // goes is not known. Taken for done, the log's chunks stayed in the store for good
+        leader0_node::test_util::unreadable(&node.local, "good").await;
+        d.deleted.note(&good.stream);
+        d.pass.lock().await.tier.insert(good.clone());
+        let said = format!("{:#}", node.archive_pass().await.unwrap_err());
+        assert!(said.contains("\"good\""), "{said}");
+        assert!(d.deleted.noted().1.contains_key(&good.stream), "forgotten");
+        assert!(d.pass.lock().await.tier.contains(&good), "forgotten");
+    }
+
     /// Why: a drain that cannot remove its heartbeat (the store refuses) still drains: the
     /// heartbeat lapses as a crashed node's does, and the next node takes over by the bound.
     #[cfg(feature = "enterprise")]

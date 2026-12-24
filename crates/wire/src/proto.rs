@@ -2823,6 +2823,9 @@ pub struct Status {
     /// protocol 9 or before says none (0), and its `logs` are every log.
     #[serde(default)]
     pub logs_total: u64,
+    /// Why some of the node's streams are in neither: their summaries do not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
     /// Streams in RAM, and streams that are only a summary on disk (dormant).
     #[serde(default)]
     pub streams_hot: u64,

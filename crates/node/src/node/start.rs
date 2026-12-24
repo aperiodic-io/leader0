@@ -437,7 +437,18 @@ impl<A: Addon> LocalNode<A> {
         }
         let n = store.totals().0;
         // the compacted streams' replay (bounded: those, not the log)
-        let held: Vec<Vec<u64>> = compact.keys().map(|name| store.lsns(name)).collect();
+        let held = compact.keys().map(|name| {
+            let db = cfg.data_dir.join("streams.redb");
+            let why = || {
+                format!(
+                    "compacted stream {name:?}: its summary in {} does not read (remove the file \
+                     to rebuild it from the log)",
+                    db.display()
+                )
+            };
+            store.lsns(name).with_context(why)
+        });
+        let held = held.collect::<Result<Vec<Vec<u64>>>>()?;
         let total = held.iter().map(|l| l.len() as u64).sum();
         rec.phase("compacted replay", "batches", total);
         let mut replayed = 0;
@@ -581,7 +592,7 @@ impl<A: Addon> LocalNode<A> {
         // owners' fences were in the one removed or lost, streams.redb 11 on)
         if rebuilt && copies.is_empty() {
             let owner = store
-                .frontiers(None)
+                .frontiers(None)?
                 .into_iter()
                 .find(|f| f.log.writer == OWNER);
             if let Some(f) = owner {
