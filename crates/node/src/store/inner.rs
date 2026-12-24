@@ -206,6 +206,8 @@ impl Inner {
             .filter_map(|x| Some((as_was(x)?, &x.0)))
             .collect();
         for (ix, id) in gone {
+            // (nothing of it is left to read: no reader lags by it)
+            self.lags.landed(id, 0);
             self.ix_remove(id);
             let l = self.logs.remove(&ix).expect("a log in RAM");
             if let Some(s) = self.streams.get_mut(&id.stream) {
@@ -657,7 +659,6 @@ impl Inner {
             || l.cold.iter().any(|c| c.hi > first);
         if first + e.count as u64 > l.high {
             l.high = first + e.count as u64;
-            self.lags.landed(&l.id, l.high);
         }
         let l = &self.logs[ix as usize];
         let at_contig = first == l.contiguous();
@@ -677,6 +678,8 @@ impl Inner {
         if at_contig {
             self.advance(r, ix);
         }
+        let l = &self.logs[ix as usize];
+        self.lags.landed(&l.id, l.end());
     }
 
     /// Meets the log in a replay: from here on `clear` knows what it holds. (A replay meets
@@ -765,9 +768,15 @@ impl Inner {
     pub(super) fn trim_log(&mut self, r: &Reader, ix: u32, lo: u64, end: u64) {
         self.stream_mut(ix).dirty = true;
         let lo = if self.deleted(ix) { 0 } else { lo };
+        let was = self.logs[ix as usize].end();
         self.logs[ix as usize].forget(lo, end);
         self.stamp(ix);
         self.advance_past_gone(r, ix);
+        // (what is gone past the furthest batch: a copy's, an owner's word)
+        let l = &self.logs[ix as usize];
+        if l.end() > was {
+            self.lags.landed(&l.id, l.end());
+        }
         self.trim_below_held(r, ix);
     }
 

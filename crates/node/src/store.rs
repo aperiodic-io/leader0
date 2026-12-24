@@ -179,6 +179,11 @@ impl Log {
         self.past_gone(self.contig)
     }
 
+    /// The end of what it holds, or knows to be gone.
+    fn end(&self) -> u64 {
+        self.high.max(self.contiguous())
+    }
+
     /// Forgets `lo..hi`: joined to the ranges it touches, and none kept once all from 0 went.
     fn forget(&mut self, lo: u64, hi: u64) {
         if lo >= hi {

@@ -99,11 +99,10 @@ impl Store {
     /// (Contiguous past what went, not past the floor: a sequence never held below it is
     /// missing, and repair brings it.)
     pub(super) fn frontier_of(l: &Log) -> Frontier {
-        let contiguous = l.contiguous();
         Frontier {
             log: l.id.clone(),
-            contiguous,
-            high: l.high.max(contiguous),
+            contiguous: l.contiguous(),
+            high: l.end(),
         }
     }
 
@@ -290,35 +289,27 @@ impl Store {
                 .is_some_and(|(_, l)| id.first_seq >= l.contiguous())
     }
 
-    /// The end of each of the stream's logs, as `frontiers`, but a dormant stream's from its
-    /// summary: it is not woken.
+    /// The end of each of the stream's logs the node holds something of, a dormant stream's
+    /// from its summary: it is not woken. Not of a log a checkpoint retired (`Inner::retire`),
+    /// back in RAM or not: nothing of it is left to read.
     fn highs(&self, g: &Inner, stream: &str) -> Vec<(LogId, u64)> {
-        let end = |l: &Log| (l.id.clone(), Self::frontier_of(l).high);
-        let (mut v, since): (Vec<_>, _) = match g.streams.get(stream) {
-            Some(s) => {
-                let logs = s.logs.iter().filter_map(|ix| g.logs.get(ix));
-                (logs.map(end).collect(), s.retired.then_some(s.since))
-            }
-            None => match self.db.stream(stream) {
-                Ok(s) => {
-                    let s = s.unwrap_or_default();
-                    let since = s.retired.then_some(s.since);
-                    let logs = s.logs.into_iter().map(|l| end(&log_of(stream, l)));
-                    (logs.collect(), since)
-                }
-                Err(e) => {
-                    tracing::error!("{e}");
-                    (vec![], None)
-                }
-            },
+        let end = |l: &Log| (l.id.clone(), l.end());
+        let Some(s) = g.streams.get(stream) else {
+            let s = self.db.stream(stream).unwrap_or_else(|e| {
+                tracing::error!("{e}");
+                None
+            });
+            let logs = s.unwrap_or_default().logs.into_iter();
+            return logs.map(|l| end(&log_of(stream, l))).collect();
         };
-        if since.is_some() {
-            let since = since.map(|s| (stream.to_string(), s)).into_iter().collect();
-            let held: BTreeSet<LogId> = v.iter().map(|(l, _)| l.clone()).collect();
-            let retired = self.retired_logs(g, Some(stream), &since);
-            v.extend(retired.iter().filter(|l| !held.contains(&l.id)).map(end));
-        }
-        v
+        let retired = |l: &Log| {
+            let of = || self.db.retired(&encode_log_key(&l.id)).ok().flatten();
+            s.retired
+                && l.holds_nothing()
+                && of().is_some_and(|(r, at)| at == s.since && r == log_sum(l))
+        };
+        let logs = s.logs.iter().filter_map(|ix| g.logs.get(ix));
+        logs.filter(|l| !retired(l)).map(end).collect()
     }
 
     /// A reader group's position in a stream is `at` (writer, epoch, sequence) now: its lag is
@@ -340,23 +331,37 @@ impl Store {
 
     /// Follows the logs of each dormant stream `under` names a count for, their ends from one
     /// walk of the summaries: a start's, whose positions come next (`read_to`), a read each
-    /// otherwise. A stream it leaves out (in RAM, with retired logs) is read there.
+    /// otherwise. A stream it leaves out (in RAM) is read there.
+    /// A summary that does not read counts for no lag until the node starts again.
     pub fn read_all(&self, under: impl Fn(&str) -> Option<crate::lag::Under>) {
         let mut g = self.inner.lock();
         let Inner { lags, streams, .. } = &mut *g;
         let read = self.db.each(|name, s| {
-            if s.retired || streams.contains_key(name) {
+            if streams.contains_key(name) {
                 return;
             }
             if let Some(under) = under(name) {
                 let ends = s.logs.into_iter().map(|l| log_of(name, l));
-                let ends = ends.map(|l| (l.id.clone(), Self::frontier_of(&l).high));
+                let ends = ends.map(|l| (l.id.clone(), l.end()));
                 lags.open(name, under, ends.collect());
             }
         });
         if let Err(e) = read {
             tracing::error!("{e}");
         }
+    }
+
+    /// Whether the log, whose end is `high`, is one a checkpoint retired: no batch since.
+    #[cfg(test)]
+    pub fn is_retired(&self, log: &LogId, high: u64) -> bool {
+        let of = self.db.retired(&encode_log_key(log)).unwrap();
+        of.is_some_and(|(l, _)| log_of(&log.stream, l).end() == high)
+    }
+
+    /// The logs the counts keep.
+    #[cfg(test)]
+    pub fn lag_logs(&self) -> usize {
+        self.inner.lock().lags.logs()
     }
 
     /// The group has no position in the stream any more.
@@ -369,13 +374,13 @@ impl Store {
     pub fn lag_counts(
         &self,
         max: usize,
-        tenant: impl Fn(&str) -> bool,
+        tenants: &[String],
     ) -> (
         BTreeMap<String, crate::lag::Count>,
         Vec<crate::lag::Named>,
         crate::lag::Count,
     ) {
-        self.inner.lock().lags.counts(max, tenant)
+        self.inner.lock().lags.counts(max, tenants)
     }
 
     pub fn frontiers(&self, stream: Option<&str>) -> Vec<Frontier> {

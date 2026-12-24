@@ -28,6 +28,11 @@ fn log(stream: &str, epoch: u64) -> LogId {
     }
 }
 
+/// A sequence number, or a fold's mark.
+fn read() -> impl Strategy<Value = u64> {
+    prop_oneof![7 => 0u64..8, 1 => Just(leader0_wire::cursor::FOLDED)]
+}
+
 #[derive(Clone, Debug)]
 enum Op {
     /// (stream, epoch): its writer's next batch, of 1 to 3 events
@@ -39,6 +44,8 @@ enum Op {
     Expire,
     Delete(usize),
     GiveUp(usize),
+    /// Retention elsewhere took this much more of the log past what the node holds
+    Gone(usize, u64, u64),
     Restart,
 }
 
@@ -57,11 +64,11 @@ fn walk(node: &Node) -> Counts {
     for (key, p) in held {
         let (group, stream) = position_of(&key).unwrap();
         let (_, at) = decode_position(&p).unwrap();
-        let of = |l: &LogId| {
-            let at = at.iter().find(|(w, e, _)| (w, *e) == (&l.writer, l.epoch));
-            at.map_or(0, |x| x.2)
-        };
-        let ends = node.store.frontiers(Some(stream));
+        let at = leader0_wire::cursor::cursor_from_wire(at, stream);
+        let of = |l: &LogId| leader0_wire::cursor::position(&at, l).unwrap_or(0);
+        // (a log retention took whole and a checkpoint retired holds nothing to read: no lag)
+        let mut ends = node.store.frontiers(Some(stream));
+        ends.retain(|f| !node.store.is_retired(&f.log, f.high));
         let lag = ends.iter().map(|f| f.high.saturating_sub(of(&f.log))).sum();
         if stream.starts_with("s/") {
             let c = classes.entry("s/*".to_string()).or_default();
@@ -85,11 +92,12 @@ proptest! {
     fn the_scrape_s_counts_are_a_walk_s_through_every_step_of_a_node(
         ops in prop::collection::vec(prop_oneof![
             6 => (0usize..4, 1u64..3, 1u64..4).prop_map(|(s, e, n)| Op::Append(s, e, n)),
-            5 => (0usize..2, 0usize..4, [0u64..8, 0u64..8]).prop_map(|(g, s, at)| Op::Commit(g, s, at)),
+            5 => (0usize..2, 0usize..4, [read(), read()]).prop_map(|(g, s, at)| Op::Commit(g, s, at)),
             2 => Just(Op::Pass),
             1 => Just(Op::Expire),
             1 => (0usize..4).prop_map(Op::Delete),
             1 => (0usize..4).prop_map(Op::GiveUp),
+            1 => (0usize..4, 1u64..3, 1u64..4).prop_map(|(s, e, n)| Op::Gone(s, e, n)),
             1 => Just(Op::Restart),
         ], 1..24),
     ) {
@@ -98,14 +106,20 @@ proptest! {
         rt.block_on(async {
             let mut node = Node::open(config(d.path())).await.unwrap();
             let mut filler = 0;
+            // each writer's own next number: a stream given up does not turn it back
+            let mut next = HashMap::new();
             for op in ops {
                 match op.clone() {
                     Op::Append(s, e, n) => {
                         let l = log(STREAMS[s], e);
-                        let seq = node.store.frontier(&l).high;
+                        let seq = next.get(&(s, e)).copied().unwrap_or(0);
+                        let seq = node.store.frontier(&l).high.max(seq);
                         let events: Vec<_> = (0..n).map(|i| (seq + i, &b"x"[..])).collect();
                         // (refused, below a delete's floor: nothing lands)
-                        node.append(1, Batch::encode(&l, seq, &events).unwrap()).await;
+                        let b = Batch::encode(&l, seq, &events).unwrap();
+                        if node.append(1, b).await.is_success() {
+                            next.insert((s, e), seq + n);
+                        }
                     }
                     Op::Commit(g, s, at) => {
                         let at = (1..3).map(|e| (log(STREAMS[s], e), at[e as usize - 1]));
@@ -127,6 +141,11 @@ proptest! {
                             node.store.release(STREAMS[s], held);
                         }
                     }
+                    Op::Gone(s, e, n) => {
+                        let l = log(STREAMS[s], e);
+                        let end = node.store.frontier(&l).high;
+                        node.store.gone_between(&l, end, end + n);
+                    }
                     Op::Restart => {
                         drop(node);
                         tokio::time::sleep(Duration::from_millis(300)).await; // the WAL thread releases its lock
@@ -134,10 +153,53 @@ proptest! {
                     }
                 }
                 let loads = node.store.hot_stats().loads;
-                let got = node.store.lag_counts(1_000, |_| false);
+                let got = node.store.lag_counts(1_000, &[]);
                 assert_eq!(node.store.hot_stats().loads, loads, "no stream loaded");
                 assert_eq!(got, walk(&node), "after {op:?}");
             }
         });
     }
+}
+
+/// Why: a producer that starts again takes a new epoch, a log of its own; those retention took
+/// whole leave RAM for a record each. Their readers have nothing left to read there: the counts
+/// keep none of them (one a restart would grow a node without bound), and a stream handed off
+/// after it leaves no lag behind (it stayed until the node's restart).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_retention_took_whole_counts_for_nothing_and_neither_does_a_stream_given_up() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let mut filler = 0;
+    let first: Cursor = [(log("own", 1), 1)].into();
+    for e in 1..=20 {
+        let b = Batch::encode(&log("own", e), 0, &[(0, &b"x"[..]), (1, b"y")]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        if e == 1 {
+            node.commit_position("g", "own", &first).await.unwrap();
+        }
+        for _ in 0..4 {
+            let b = Batch::encode(&log("filler", 1), filler, &[(0, &[0u8; 5_000][..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+            filler += 1;
+        }
+        // (its age limit's trim, the position kept)
+        let later = crate::store::now_ms() + 10_000;
+        node.store.trim_stream("own", None, Some(1), later);
+        node.apply_retention().await.unwrap();
+    }
+    node.apply_retention().await.unwrap();
+    assert_eq!(node.store.lag_counts(9, &[]), walk(&node));
+    let retired = (1..=20)
+        .filter(|&e| node.store.is_retired(&log("own", e), 2))
+        .count();
+    assert!(retired >= 15, "{retired} retired");
+    let logs = node.store.lag_logs();
+    assert!(
+        logs <= 1 + 20 - retired,
+        "{logs} logs kept, {retired} of 20 retired"
+    );
+    let held = node.store.held("own").unwrap();
+    assert!(node.store.release("own", held));
+    let (_, named, _) = node.store.lag_counts(9, &[]);
+    assert_eq!(named, [("g".to_string(), "own".to_string(), 0)]);
 }

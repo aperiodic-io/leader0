@@ -4243,6 +4243,15 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         })
     }
 
+    fn tenants(&self) -> Vec<String> {
+        if !self.local.cfg.control {
+            return vec![];
+        }
+        let s = self.plane.state();
+        let named = s.tenants().into_iter().map(|(t, _)| format!("{t}/"));
+        named.filter(|t| s.class(t).is_some()).collect()
+    }
+
     fn class_unknown(&self, stream: &str) -> bool {
         Self::class_unknown(self, stream)
     }
@@ -4568,6 +4577,9 @@ fn ack_unknown(f: &Frame) -> bool {
 // route them through `crate::clock` (as the src/ reads are) once a simulated clock drives them
 #[allow(clippy::disallowed_methods)]
 mod tests;
+
+#[cfg(test)]
+mod props_lag;
 
 /// `Control::Voters` on a node that keeps the control plane (`Consensus::members`, `change`):
 /// the Voters model's operator steps, through the request an operator's command sends.

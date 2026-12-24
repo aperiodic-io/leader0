@@ -216,8 +216,8 @@ impl<A: Addon> LocalNode<A> {
         // a class, as the design notes says); of the others the first `NAMED_POSITIONS` have
         // series of their own, and the rest are counted together. Kept as positions and
         // batches come (`crate::lag`): a scrape walks none and wakes no stream.
-        let class = |t: &str| self.ext().is_some_and(|x| x.class(t).is_some());
-        let (counted, named, rest) = self.store.lag_counts(NAMED_POSITIONS, class);
+        let tenants = self.ext().map_or(vec![], |x| x.tenants());
+        let (counted, named, rest) = self.store.lag_counts(NAMED_POSITIONS, &tenants);
         let mut classes: BTreeMap<String, crate::lag::Count> = (self.cfg.streams.keys())
             .filter(|k| k.ends_with('*'))
             .map(|k| (k.clone(), Default::default()))

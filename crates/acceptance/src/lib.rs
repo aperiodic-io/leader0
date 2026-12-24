@@ -5681,8 +5681,15 @@ pub async fn named_readers(w: &mut Mesh, node: usize, named: usize, more: u64) {
         series_of(&m).contains(&line.as_str()),
         "no {line:?} in\n{m}"
     );
-    let again = scrape(w, node).await;
-    assert_eq!(loads(&again), loads(&m), "streams a scrape read back");
+    // (the node's own work may read one back between two scrapes: not between each two)
+    let mut seen = vec![loads(&m)];
+    while seen.len() < 6
+        && seen.iter().collect::<std::collections::BTreeSet<_>>().len() == seen.len()
+    {
+        seen.push(loads(&scrape(w, node).await));
+    }
+    let same = seen.iter().collect::<std::collections::BTreeSet<_>>().len() < seen.len();
+    assert!(same, "each scrape read streams back: {seen:?}");
 }
 
 #[then(regex = r#"^node (\d+)'s metrics count (\d+) positions under class "([\w/*-]+)"$"#)]

@@ -1210,14 +1210,16 @@ class: `leader0_class_positions{stream="acme/*"}` and `leader0_class_lag_events{
 one series each however many streams and groups the class has. A stream the config names has
 `leader0_group_lag_events{group,stream}` and `leader0_group_commit_age_seconds`, as
 a Kafka deployment's alerts expect, and so does a stream no config covers, up to 1,000 positions
-in all: the config's own streams first, then by name. The positions past those are counted
+in all: the config's own streams first, then by tenant and name. The positions past those are counted
 together, `leader0_unnamed_positions` and `leader0_unnamed_lag_events`: a deployment with
 sessions gives them a class (`"*"` covers every stream).
 
 The counts are kept, not taken: a position moves them as it is committed, expires or is deleted,
 and a batch as it lands, under the store's lock (`crates/node/src/lag.rs`). A scrape walks no
 position and wakes no stream, and the lag it says is that of streams out of RAM too: their ends
-are read from their summaries once, at a stream's first position and at the node's start.
+are read from their summaries once, at a stream's first position and at the node's start. A
+reader does not lag by a writer log that retention took whole, once a checkpoint has retired it,
+nor by one its position has folded (`FOLDED`: every earlier epoch of the writer is read).
 
 **Traffic, per token.** `leader0_token_{appends,append_bytes,requests,sent_bytes,refused}_total`,
 labelled with the token's prefixes (`token="acme/"`; the unscoped token is `token="*"`), never
