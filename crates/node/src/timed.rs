@@ -194,7 +194,15 @@ mod props {
         *g += 1;
         assert!(l.try_lock().is_none());
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| *l.lock());
+            let (asks, asked) = std::sync::mpsc::channel();
+            let waiter = s.spawn({
+                let l = &l;
+                move || {
+                    asks.send(()).unwrap();
+                    *l.lock()
+                }
+            });
+            asked.recv().unwrap();
             std::thread::sleep(Duration::from_millis(60));
             drop(g);
             assert_eq!(waiter.join().unwrap(), 8);

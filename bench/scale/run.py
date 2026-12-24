@@ -38,7 +38,7 @@ ROWS = {
     "ack p99 ms": ((25, 600), (50, 3000)),  # 4, 5, 10, 11, 17
     "appends offered, less those acked, a second": ((50, 250), (50, 500)),
     "memory MiB, a feed on each active stream": ((2560, 4500), (2560, 3000)),  # 8
-    "longest hold of the store's lock ms": ((20, 1500), (20, 1500)),  # 4, 5, 6
+    "longest hold of the store's lock ms": ((20, 1000), (20, 1000)),  # 4, 5, 6
     "retention pass s, the mean": ((1, 3), (1, 3)),
     "/metrics s": ((0.1, 4), (0.1, 4)),  # 10
     "/metrics series": ((400, 400), (400, 400)),
@@ -176,7 +176,8 @@ def mix(c, streams, feeds, secs):
         t.join()
     if failed:
         print(f"{len(failed)} scrapes failed, the first of {failed[0]}", file=sys.stderr)
-        seen["scrape_s"] = math.inf
+        # (it took the holds it read, which no other says)
+        seen["scrape_s"], hold = math.inf, (math.inf, "a scrape that failed")
     after = [c.metrics(i)[0] for i in range(c.n)]
     seen["pass_s"] = max(mean_pass(b, a) for b, a in zip(before, after))
     seen = {k: v or math.inf for k, v in seen.items()}

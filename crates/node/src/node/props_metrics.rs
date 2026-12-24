@@ -698,19 +698,22 @@ async fn each_lock_s_waits_are_counted_under_its_name() {
         let none = all();
         assert_eq!(none[1].is_some(), window.is_some());
         // (a scrape takes them too: what one adds is what the second has over the first)
-        let scrape = all()[2].unwrap() - none[2].unwrap();
+        let added = |to: [Option<u64>; 3], from: [Option<u64>; 3]| {
+            [0, 1, 2].map(|i| to[i].unwrap_or(0) - from[i].unwrap_or(0))
+        };
         let before = all();
+        let scrape = added(before, none);
         write(&node, "named", 1).await;
         let after = all();
-        assert!(after[0].unwrap() >= before[0].unwrap() + 2, "{after:?}");
-        assert_eq!(
-            after[2].unwrap() - before[2].unwrap(),
-            scrape,
-            "no position"
+        let append = added(after, before);
+        assert!(
+            append[0] >= scrape[0] + 2,
+            "reserved, then durable: {append:?}"
         );
+        assert_eq!(append[1] > scrape[1], window.is_some(), "{append:?}");
+        assert_eq!(append[2], scrape[2], "no position: {append:?}");
         commit(&node, "g", "named", 1).await;
-        let last = all();
-        assert!(last[2].unwrap() - after[2].unwrap() > scrape, "{last:?}");
+        assert!(added(all(), after)[2] > scrape[2]);
         // held here, by this line, longer than any other
         let line = line!() + 1;
         let held = node.compact[POSITIONS].lock();
