@@ -24,6 +24,11 @@ async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
     (c.dedup_window_ms, c.dedup_max_entries) = (Some(60_000), 7);
+    let compacted = StreamConfig {
+        compacted: true,
+        ..Default::default()
+    };
+    c.streams.insert("state".into(), compacted);
     let node = Node::open(c).await.unwrap();
     let scope = Control::Scope { token: "k".into() };
     let said = node.control(scope, Ident::Client).await.unwrap();
@@ -43,6 +48,15 @@ async fn a_node_alone_names_itself_for_every_stream_and_takes_no_key() {
         group: None,
     };
     assert_eq!((nodes, dedup), (vec![me], Some((60_000, 7))));
+    // (a compacted stream's keys are no dedup ids: a consumer skips none of their puts)
+    let nodes = Control::Nodes {
+        stream: "state".into(),
+    };
+    let said = node.control(nodes, Ident::Client).await.unwrap();
+    assert!(
+        matches!(said, ControlResp::Nodes { dedup: None, .. }),
+        "{said:?}"
+    );
 }
 
 /// Why: a client whose answer was lost sends its batch again, and a gateway in between counts

@@ -30,6 +30,7 @@ mod identity;
 mod kafka;
 mod latest;
 mod list_pull;
+mod list_streams;
 mod lists;
 mod livefeed;
 mod manifest_chain;
@@ -124,6 +125,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(lists::cases());
     out.extend(list_pull::cases());
     out.extend(parallel_repair::cases());
+    out.extend(list_streams::cases());
     out.extend(livefeed::cases());
     out.extend(livefeed::news_cases());
     out.extend(livefeed::push_cases());
@@ -193,7 +195,7 @@ mod tests {
                 ("archive", archive::cases().len(), 21),
                 ("archive_pack", archive_pack::cases().len(), 21),
                 ("dedup_gap", dedup_gap::cases().len(), 9),
-                ("dedup_read", dedup_read::cases().len(), 14),
+                ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
@@ -208,7 +210,7 @@ mod tests {
                 ("export parts", export::parts_cases().len(), 5),
                 ("export window", export::window_cases().len(), 5),
                 ("export takeover", export::takeover_cases().len(), 6),
-                ("export shared", export::shared_cases().len(), 6),
+                ("export shared", export::shared_cases().len(), 8),
                 ("export compact", export::compact_cases().len(), 11),
                 ("export compactor", export_compactor::cases().len(), 10),
                 ("export iceberg", export_iceberg::cases().len(), 8),
@@ -220,6 +222,7 @@ mod tests {
                 ("lists", lists::cases().len(), 14),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
+                ("list_streams", list_streams::cases().len(), 11),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
@@ -235,7 +238,7 @@ mod tests {
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 9),
-                ("owned_settle", owned_settle::cases().len(), 37),
+                ("owned_settle", owned_settle::cases().len(), 38),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
@@ -247,7 +250,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("skips", skips::cases().len(), 7),
-                ("storage", storage::cases().len(), 23),
+                ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
                 ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),

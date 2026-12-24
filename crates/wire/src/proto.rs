@@ -1090,10 +1090,12 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// `HOLDERS_PROTOCOL`), not by a bit each of 32; a connection whose hello says less is answered
 /// the ack of before (`acks_for`), and an ack of 9 to 11 is still read (`Ack::decode`), so at 12
 /// a hello answer of 9 to 11 is still taken.
+/// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
+/// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 12;
+pub const PEER_PROTOCOL: u32 = 13;
 
 /// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
 /// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
@@ -1110,7 +1112,7 @@ pub const HOLDERS_PROTOCOL: u32 = 12;
 /// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
 /// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
 /// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
-/// a status of every log without its total, read as 0; so a cluster rolls from 9, 10 or 11 to 12 a
+/// a status of every log without its total, read as 0; so a cluster rolls from 9 or later to 13 a
 /// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
 pub const OLDEST_PEER_PROTOCOL: u32 = 9;
 
@@ -1708,6 +1710,10 @@ pub enum Control {
         limit: u32,
         #[serde(default)]
         local: bool,
+        /// A peer's, with `local`: the answer then says whose page it is, and the lists of nodes
+        /// it goes by (`PageOf`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        have: Option<Heard>,
     },
     /// What the streams with this prefix hold on this node, and how many hold something
     /// (`Store::stored`): the usage meter's sample. A node answers for itself; the asker asks
@@ -2149,6 +2155,14 @@ pub enum ControlResp {
         /// read as 0 from a node before it.
         #[serde(default, skip_serializing_if = "is_zero")]
         generation: u64,
+        /// To `CursorAt` of a time, the logs the node lacks the batches of just before the position
+        /// it answers, each with the first sequence it lacks: a reader that rebuilds its dedup
+        /// window from there takes another node first (rule `named` of
+        /// crates/models/src/dedup_read.rs). It is no refusal: the gap may never fill, on a node
+        /// that never held a log's start, which retention took elsewhere. Left out if there is
+        /// none, and by a node before it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gaps: WireCursor,
     },
     /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
     /// retention took it to, one past the highest sequence it holds or has reserved); per
@@ -2182,6 +2196,9 @@ pub enum ControlResp {
     Streams {
         names: Vec<String>,
         more: bool,
+        /// To a peer alone, which asked with `have`: whose page it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<PageOf>,
     },
     /// A command committed (`Control::Tenant`); `refused`: why the state did not take it.
     Tenant {
@@ -2210,8 +2227,8 @@ pub enum ControlResp {
     /// address the asker reached it at.
     Nodes {
         nodes: Vec<Member>,
-        /// The node's dedup window and its cap of ids per stream (`dedup_window_ms`,
-        /// `dedup_max_entries`), if it keeps one: a consumer keeps the ids it delivered for as
+        /// The stream's dedup window and its cap of ids (the node's `dedup_window_ms`,
+        /// `dedup_max_entries`), if it has one, as a compacted stream has not: a consumer keeps the ids it delivered for as
         /// long (crates/models/src/dedup_read.rs). A node of a version without it says
         /// nothing, and its consumers keep none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2439,7 +2456,8 @@ impl Rules {
     }
 }
 
-/// The list of nodes before the one it is sent with (`Control::Place`, `ControlResp::Placement`):
+/// A list of nodes: one a node names in its page of streams (`PageOf`), or the one before the list
+/// it is sent with (`Control::Place`, `ControlResp::Placement`):
 /// a node that was down for it goes from an older list straight to the newer, and does not settle
 /// without this one's nodes, which may hold what it was given since (OwnedConfig rule
 /// `skip_learns`: crates/models/src/owned_config.rs). A node of a version without it ignores it.
@@ -2478,6 +2496,30 @@ pub struct Member {
     /// of no groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u32>,
+}
+
+/// What a node that asks another for its page of streams knows of the lists of nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    /// The list it goes by, keyed as `Placement`'s `have`.
+    pub key: (u64, u64),
+    /// It heard of more than one: the list of nodes is changing.
+    pub changing: bool,
+}
+
+/// The node a page of streams is from, as another node must know it (crates/models/src/
+/// list_streams.rs, rule `named`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageOf {
+    /// The node that answers: another may have the address of the one that was asked.
+    pub node: u32,
+    /// The list it goes by and those it went by since it last settled, whose nodes may hold a
+    /// stream too. Empty if the asker's list is the only one.
+    pub lists: Vec<ListBefore>,
+    /// To an asker that heard of more than one (`Heard::changing`), the list it last settled from:
+    /// its nodes are asked too, and may be gone (rule `before`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ListBefore>,
 }
 
 impl ControlResp {
@@ -3944,17 +3986,20 @@ mod props {
         #[test]
         fn a_position_says_its_order_and_an_answer_without_one_reads_with_none(
             order in prop::option::of((any::<u64>(), "[a-z\u{2028}]{0,4}", any::<u64>(), any::<u64>())),
+            gaps in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
         ) {
             let order: Vec<_> = order.into_iter().collect();
-            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0 };
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone() };
             let j = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(j.contains("order"), !order.is_empty());
+            // (as the gaps a node names before a time's position)
+            prop_assert_eq!(j.contains("gaps"), !gaps.is_empty());
             match serde_json::from_str::<ControlResp>(&j).unwrap() {
-                ControlResp::Cursor { order: back, .. } => prop_assert_eq!(back, order),
+                ControlResp::Cursor { order: back, gaps: g, .. } => prop_assert_eq!((back, g), (order, gaps.clone())),
                 r => prop_assert!(false, "{r:?}"),
             }
             let old: ControlResp = serde_json::from_str(r#"{"op":"cursor","cursor":[["w",1,2]]}"#).unwrap();
-            let none = matches!(old, ControlResp::Cursor { order, .. } if order.is_empty());
+            let none = matches!(old, ControlResp::Cursor { order, gaps, .. } if order.is_empty() && gaps.is_empty());
             prop_assert!(none, "an answer without one reads with no order");
             let bad = r#"{"op":"cursor","cursor":null,"order":[[1,"w",2]]}"#;
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
@@ -4176,6 +4221,51 @@ mod props {
         }
     }
 
+    /// Why: a node counts another's streams by whose page it is, and asks the nodes of the lists
+    /// it names: both must reach it as they were said. A client's page has neither.
+    #[test]
+    fn a_page_of_streams_says_whose_it_is_to_a_peer_alone() {
+        let list = ListBefore {
+            version: 3,
+            nodes: vec![Member {
+                group: None,
+                id: 7,
+                domain: "a".into(),
+                addr: "tcp://h:1".into(),
+            }],
+            rules: Rules {
+                groups: Default::default(),
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 2,
+                copies: Default::default(),
+                owned: Default::default(),
+            },
+        };
+        for (lists, before) in [(vec![], None), (vec![list.clone()], Some(list))] {
+            let its = PageOf {
+                node: 9,
+                lists,
+                before,
+            };
+            for of in [None, Some(its)] {
+                let page = ControlResp::Streams {
+                    names: vec!["s".into()],
+                    more: true,
+                    of: of.clone(),
+                };
+                let said = serde_json::to_string(&page).unwrap();
+                if of.is_none() {
+                    assert_eq!(said, r#"{"op":"streams","names":["s"],"more":true}"#);
+                }
+                let ControlResp::Streams { of: read, .. } = serde_json::from_str(&said).unwrap()
+                else {
+                    panic!("{said}")
+                };
+                assert_eq!(read, of);
+            }
+        }
+    }
+
     #[test]
     fn an_inventory_is_answered_in_binary_and_any_other_answer_in_json() {
         // Why: the JSON costs more than all other control traffic at 50k streams, so an
@@ -4214,6 +4304,7 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
+                gaps: vec![]
             }
             .ends(),
             None
@@ -4260,6 +4351,7 @@ mod props {
             order: vec![],
             cursor: Some(c.clone()),
             generation: 0,
+            gaps: vec![],
         };
         assert_eq!(answer.cursor(), Some(c));
         assert_eq!(
@@ -4267,6 +4359,7 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
+                gaps: vec![]
             }
             .cursor(),
             None

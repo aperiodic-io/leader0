@@ -87,8 +87,17 @@ fn idx_of(format: u8) -> (u32, usize) {
         _ => (IDX_VERSION, IDX_ENTRY),
     }
 }
-/// Limitation: 64 KiB manifest slots hold ~1,300 segments (1.3 TB at 1 GiB); grow the slot when needed.
+/// Limitation: a 64 KiB manifest slot holds 1,336 segments (1.3 TiB at 1 GiB; 1,335 with write
+/// caching), `Manifest::fits`: past them the log is full (`Error::Full`). Grow the slot when
+/// needed.
 const MF_SLOT: usize = 64 << 10;
+/// A slot's header; its body's fields before the segments; a segment; `Caching`.
+const MF_HEADER: usize = 24;
+const MF_FIELDS: usize = 28;
+const MF_SEG: usize = 49;
+const MF_CACHING: usize = 24;
+/// The segments a manifest has room for (one fewer with write caching).
+pub const MAX_SEGMENTS: usize = (MF_SLOT - MF_HEADER - MF_FIELDS) / MF_SEG;
 /// Largest write group. Bounds the recovery search window (2x this) on restart.
 pub const MAX_GROUP: usize = 32 << 20;
 
@@ -180,6 +189,8 @@ impl Config {
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub segments: usize,
+    /// The segments the manifest has room for beside them (0: the log is full, `Error::Full`).
+    pub room: u64,
     /// Bytes of records in the log (sealed segments' ends plus the active segment's offset).
     pub log_bytes: u64,
     /// Sealed segments whose index file was missing or invalid at startup and was rebuilt.
@@ -1182,6 +1193,22 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Whether a slot has room for it (`encode` refuses one that does not fit: asked first, by
+    /// whatever adds to a manifest).
+    fn fits(&self) -> bool {
+        self.segs.len() <= self.most()
+    }
+
+    /// The segments a slot has room for, and how many more than it lists.
+    fn most(&self) -> usize {
+        let caching = self.caching.map_or(0, |_| MF_CACHING);
+        (MF_SLOT - MF_HEADER - MF_FIELDS - caching) / MF_SEG
+    }
+
+    fn room(&self) -> u64 {
+        self.most().saturating_sub(self.segs.len()) as u64
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
@@ -2404,6 +2431,26 @@ impl Log {
                 {
                     let s = scan(&file, (g, format), b, None, successor_unsynced)?;
                     log.stats.recovery_scanned_bytes += s.scanned;
+                    let mut m = manifest.clone();
+                    m.segs.push(MfSeg::default());
+                    if !m.fits() {
+                        // a roll of a full log, by a release that made the segment before it
+                        // found the manifest had no room (`Log::roll`; the FullRoll model's
+                        // `shed`). Nothing is appended to a segment no manifest lists: one that
+                        // holds anything is damage
+                        if s.damaged || !s.entries.is_empty() {
+                            return Err(Error::Corrupt(format!(
+                                "segment {id} holds records but MANIFEST does not list it, and \
+                                 has no room to"
+                            )));
+                        }
+                        // (gone, durably, before the log takes an append: its header names the
+                        // LSN the log ends at now, and an open refuses a successor elsewhere;
+                        // `remove`, `sync_removal`. Not to the pool, header and all)
+                        fs::remove_file(&path)?;
+                        sync_dir(&dir)?;
+                        break;
+                    }
                     if let Some((prev, ps)) = active.take() {
                         // Lost records would make the successor's base LSN mismatch (refused
                         // below); bytes past the last record of a full segment hold nothing.
@@ -2466,8 +2513,14 @@ impl Log {
                 from: s.end,
                 bound: Log::unsynced_bound(&log.cfg),
             });
-            if manifest.caching != run {
-                manifest.caching = run;
+            let was = std::mem::replace(&mut manifest.caching, run);
+            // (a log filled without caching has no room to say that it is written with it: it
+            // is written without for this run, an fsync per group, which promises more)
+            if !manifest.fits() {
+                manifest.caching = None;
+                log.cfg.flush_delay_ms = 0;
+            }
+            if manifest.caching != was {
                 log.write_manifest(&mut manifest)?;
             }
             *seg.entries.write().unwrap() = s.entries;
@@ -2525,12 +2578,12 @@ impl Log {
         // listens: decided, not an oversight. Reserved by `fallocate` it opened 0.7 s sooner, and
         // its fsyncs then acked 37-45% fewer MB/s at ~2x the latency until the segment was full
         // (spec/README.md, "Decided (#40, PR #61)").
-        if log
-            .active
-            .as_ref()
-            .is_none_or(|a| a.seg.format < record::FORMAT)
-        {
-            log.roll()?;
+        if log.must_roll(0) {
+            match log.roll() {
+                // (a full log opens, to be read and to drop segments: its appends are refused)
+                Err(Error::Full(_)) => {}
+                r => r?,
+            }
         }
         let sp = log.spares.clone();
         log.prealloc = Some(
@@ -2691,6 +2744,7 @@ impl Log {
         s.removes_failed = self.spares.removes_failed.load(Ordering::Relaxed);
         s.spares_ready = self.spares.pool.lock().unwrap().len();
         s.segments = self.shared.segs.read().unwrap().len();
+        s.room = self.manifest.room();
         s.log_bytes = self
             .manifest
             .segs
@@ -2752,13 +2806,16 @@ impl Log {
     }
 
     fn must_roll(&self, total: u64) -> bool {
+        // (a segment of an older format takes no record of this one)
         self.active
             .as_ref()
-            .is_none_or(|a| a.offset + total > a.capacity)
+            .is_none_or(|a| a.seg.format < record::FORMAT || a.offset + total > a.capacity)
     }
 
     /// Appends one write group. Returns the LSN of its first record after the whole group is
-    /// on stable storage. On an I/O error the log becomes unusable (`Error::Fatal`).
+    /// on stable storage. On an I/O error the log becomes unusable (`Error::Fatal`). A group that
+    /// needs a segment more than the manifest has room for is refused (`Error::Full`, nothing
+    /// written) until a drop makes room.
     pub fn append(&mut self, group: &[(Meta, &[u8])]) -> Result<Lsn> {
         self.append_with(group, |p| bytes::Bytes::copy_from_slice(p))
     }
@@ -2947,7 +3004,6 @@ impl Log {
         Ok(true)
     }
 
-    /// Seals the active segment (if any) and starts a new one from a spare.
     /// The bytes of records in the active segment.
     pub fn active_bytes(&self) -> u64 {
         (self.active.as_ref()).map_or(0, |a| a.offset - SEG_HEADER)
@@ -2998,6 +3054,8 @@ impl Log {
         self.refuse_if_failed()
     }
 
+    /// Seals the active segment (if any) and starts a new one from a spare. `Error::Full`, the
+    /// log unchanged and not fenced, if the manifest has no room for one more.
     fn roll(&mut self) -> Result<()> {
         self.join_sealer()?;
         let dir = self.cfg.dir.clone();
@@ -3005,6 +3063,36 @@ impl Log {
         let generation = self.manifest.next_generation;
         let base = self.next_lsn();
         let sealing = self.active.is_some();
+        let mut m = self.manifest.clone();
+        if let Some(a) = &self.active {
+            let last = m.segs.last_mut().unwrap();
+            last.sealed = true;
+            last.end_offset = a.offset;
+            last.end_lsn = base;
+            last.max_time = a.max_time;
+        }
+        m.segs.push(MfSeg {
+            id,
+            generation,
+            base_lsn: base,
+            ..Default::default()
+        });
+        m.next_segment_id = id + 1;
+        m.next_generation = generation + 1;
+        m.caching = (self.cfg.flush_delay_ms > 0).then(|| Caching {
+            segment: id,
+            from: SEG_HEADER,
+            bound: Log::unsynced_bound(&self.cfg),
+        });
+        // (before anything is written or renamed: a refusal changes nothing, so the log goes on,
+        // and rolls once retention has made room; the FullRoll model's `check_room`)
+        if !m.fits() {
+            return Err(Error::Full(format!(
+                "its manifest lists {} segments and has no room for another: nothing is \
+                 appended until retention drops some",
+                self.manifest.segs.len()
+            )));
+        }
         // a sealed segment is never written again: its unsynced tail is synced now or never (a
         // `Flush` that is out may not have run yet)
         if (self.unsynced_since.is_some() || self.inflight > 0)
@@ -3024,27 +3112,6 @@ impl Log {
             file.sync_data()?;
             self.failpoint("roll:after_header", sealing)?;
 
-            let mut m = self.manifest.clone();
-            if let Some(a) = &self.active {
-                let last = m.segs.last_mut().unwrap();
-                last.sealed = true;
-                last.end_offset = a.offset;
-                last.end_lsn = base;
-                last.max_time = a.max_time;
-            }
-            m.segs.push(MfSeg {
-                id,
-                generation,
-                base_lsn: base,
-                ..Default::default()
-            });
-            m.next_segment_id = id + 1;
-            m.next_generation = generation + 1;
-            m.caching = (self.cfg.flush_delay_ms > 0).then(|| Caching {
-                segment: id,
-                from: SEG_HEADER,
-                bound: Log::unsynced_bound(&self.cfg),
-            });
             self.write_manifest(&mut m)?;
             self.manifest = m;
             self.failpoint("roll:after_manifest", sealing)?;
@@ -4808,6 +4875,52 @@ mod model_format {
         }
     }
 
+    /// Why: a segment of an older format takes no record of this one, so the open rolls past
+    /// it: a full log an older release left (it does not start there, and the operator
+    /// upgrades) has no room for that roll either. It opens all the same, serves what it
+    /// holds, writes nothing in the old segment, though it has bytes left, and rolls once
+    /// a drop has made room.
+    #[test]
+    fn a_full_log_whose_active_segment_is_of_format_2_opens_and_rolls_once_there_is_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(dir.path());
+        (cfg.segment_size, cfg.spares) = (8 << 10, 0);
+        let mut log = Log::open(cfg.clone()).unwrap();
+        let meta = Meta::default();
+        for _ in 0..(MF_SLOT - 24 - 28) / 49 - 1 {
+            log.append(&[(meta.clone(), &b"new"[..])]).unwrap();
+            log.seal_active().unwrap();
+        }
+        let a = log.active.as_ref().unwrap();
+        let (id, generation, base) = (a.seg.id, a.seg.generation, a.seg.base_lsn);
+        drop(log);
+        let mut b = seg_header(id, generation, base);
+        b[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let c = crc32c::crc32c(&b[..32]);
+        b[32..36].copy_from_slice(&c.to_le_bytes());
+        let at = b.len() as u64;
+        record::encode_in(2, &mut b, (generation, at, base), &meta, b"old");
+        let f = OpenOptions::new()
+            .write(true)
+            .open(seg_path(dir.path(), id));
+        f.unwrap().write_all_at(&b, 0).unwrap();
+
+        let mut log = Log::open(cfg).unwrap();
+        let read = |log: &Log, l| log.reader().read(l).unwrap().map(|r| r.payload.to_vec());
+        assert_eq!(
+            (log.next_lsn(), read(&log, 0)),
+            (base + 1, Some(b"new".to_vec()))
+        );
+        assert_eq!(read(&log, base), Some(b"old".to_vec()));
+        let r = log.append(&[(meta.clone(), &b"x"[..])]);
+        assert!(matches!(r, Err(Error::Full(_))), "{r:?}");
+        assert_eq!(log.active.as_ref().unwrap().seg.id, id);
+        log.drop_until(1).unwrap();
+        assert_eq!(log.append(&[(meta, &b"x"[..])]).unwrap(), base + 1);
+        assert_eq!(log.active.as_ref().unwrap().seg.format, record::FORMAT);
+        assert_eq!(read(&log, base), Some(b"old".to_vec()));
+    }
+
     fn a_log_of_an_old_format_still_reads_and_appends_in_this_one(format: u8) {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::new(dir.path());
@@ -5434,6 +5547,33 @@ mod props_manifest {
             prop_assert_eq!(Manifest::decode(&short), None);
             let old = Manifest::decode(&as_v2(&m)).unwrap();
             prop_assert_eq!(old, Manifest { caching: None, ..m });
+        }
+    }
+
+    /// Why: `fits` is asked before a segment is made durable, so it must say what `encode`
+    /// does: one that said yes to a manifest `encode` refuses would strand the segment.
+    #[test]
+    fn a_manifest_fits_exactly_when_it_encodes() {
+        let caching = Caching {
+            segment: 1,
+            from: 2,
+            bound: 3,
+        };
+        assert_eq!(MAX_SEGMENTS, 1_336, "what a node warns of a cap by");
+        for (caching, most) in [(None, 1_336), (Some(caching), 1_335)] {
+            for n in most - 2..most + 3 {
+                let segs = vec![MfSeg::default(); n];
+                let m = Manifest {
+                    segs,
+                    caching,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    (m.fits(), m.encode().is_ok(), m.room()),
+                    (n <= most, n <= most, most.saturating_sub(n) as u64),
+                    "{n}"
+                );
+            }
         }
     }
 

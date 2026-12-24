@@ -546,6 +546,11 @@ impl<A: Addon> LocalNode<A> {
                     else {
                         bail!("a peer's owner request is a Control::Own")
                     };
+                    // (the write gate: a copy of what its coordinator admitted waits under the
+                    // floor, as a hand-off's does; refused before any side effect)
+                    let Some(_admitted) = self.gate.repair(tail.len() as u64) else {
+                        bail!(crate::gate::UNDER_FLOOR)
+                    };
                     let batch = Some(tail.to_vec());
                     let own = Control::Own {
                         stream,
@@ -574,6 +579,21 @@ impl<A: Addon> LocalNode<A> {
                     }
                     _ => None,
                 };
+                // the write gate (crates/models/src/gate.rs, Admit): an owner's append and a
+                // fork's copies are new writes, refused before any side effect
+                let write = matches!(req, OwnerReq::Append { .. } | OwnerReq::Fork { .. });
+                let admitted = write.then(|| self.gate.admit(tail.len() as u64));
+                if let Some(Err(r)) = admitted {
+                    let refused = OwnerResp::Refused {
+                        code: OwnerCode::Unknown,
+                        at: 0,
+                        why: format!(
+                            "the write gate is closed ({}): nothing was stored: claim again and retry",
+                            crate::gate::RESOURCES[r]
+                        ),
+                    };
+                    return Ok(Frame::new(Kind::Owner, id, encode_owner(&refused, &[])));
+                }
                 // (the cluster's owner, else this node's own: `Ext::owner`)
                 let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
                     Some(cluster) => cluster.await,
@@ -848,14 +868,23 @@ impl<A: Addon> LocalNode<A> {
                     errors,
                 }
             }
+            // (a peer's: with the lists of nodes this one goes by, which only a cluster's has)
+            c @ Control::Streams { have: Some(_), .. }
+                if matches!(ident, Ident::Peer(..)) && self.ext().is_some() =>
+            {
+                let x = self.ext().expect("looked");
+                return x.control(c, ident).await;
+            }
             Control::Streams {
                 prefix,
                 after,
                 limit,
                 local,
+                have: _,
             } => {
                 let (names, more) = self.streams(&prefix, &after, limit, local).await?;
-                ControlResp::Streams { names, more }
+                let of = None;
+                ControlResp::Streams { names, more, of }
             }
             c @ (Control::Repair
             | Control::Tenant { .. }
@@ -887,14 +916,14 @@ impl<A: Addon> LocalNode<A> {
             }
             // (one node: it keeps no control plane, so it takes no key, and holds every stream)
             Control::Scope { .. } | Control::ScopeOf { .. } => ControlResp::Scope { scope: None },
-            Control::Nodes { .. } => ControlResp::Nodes {
+            Control::Nodes { stream } => ControlResp::Nodes {
                 nodes: vec![Member {
                     id: self.cfg.id,
                     domain: self.cfg.domain.clone(),
                     addr: String::new(),
                     group: None,
                 }],
-                dedup: self.dedup_window(),
+                dedup: self.dedup_window(&stream),
                 earlier: 0,
             },
             Control::Stored { prefix } => {
@@ -917,11 +946,28 @@ impl<A: Addon> LocalNode<A> {
             }
             Control::CursorAt { stream, time_ms } => {
                 self.expire(&stream, crate::store::now_ms());
+                let mut gaps = match time_ms {
+                    u64::MAX => vec![],
+                    _ => self.store.frontiers(Some(&stream)),
+                };
                 let c = self.store.cursor_at(&stream, time_ms);
+                // (rule `named` of crates/models/src/dedup_read.rs: a gap up to the position. One
+                // that ends before it is none of what is read from there, and one that fills as
+                // this looks is named, as the position is past it. Limitation: not one that fills
+                // then with an older gap of its log left)
+                gaps.retain(|f| {
+                    let lacks = |seq| self.store.lacks(&f.log, seq);
+                    let up_to = |at| lacks(at - 1) || !lacks(f.contiguous);
+                    c.get(&f.log)
+                        .is_some_and(|&at| at > f.contiguous && up_to(at))
+                });
                 ControlResp::Cursor {
                     order: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     generation: 0,
+                    gaps: (gaps.into_iter())
+                        .map(|f| (f.log.writer, f.log.epoch, f.contiguous))
+                        .collect(),
                 }
             }
             Control::Commit {
@@ -980,11 +1026,13 @@ impl<A: Addon> LocalNode<A> {
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
                     generation,
+                    gaps: vec![],
                 },
                 None => ControlResp::Cursor {
                     cursor: None,
                     order: vec![],
                     generation: 0,
+                    gaps: vec![],
                 },
             },
             Control::Floor { stream } => ControlResp::Deleted {

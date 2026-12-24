@@ -528,26 +528,35 @@ mod model {
     /// the caller reads, within the client's timeout: not a panic, and not a wait for ever.
     #[tokio::test]
     async fn a_node_that_answers_a_list_with_something_else_or_takes_no_feed_is_an_error() {
-        use leader0_wire::proto::{ControlResp, Frame, Kind};
+        use leader0_wire::proto::{Control, ControlResp, Frame, Kind};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
-        // it takes a hello, answers every control request as it would a delete, and says
-        // nothing to a subscription
+        // it takes a hello, answers every control request but a list under `its/` as it would a
+        // delete, and says nothing to a subscription
         tokio::spawn(async move {
             while let Ok((s, _)) = l.accept().await {
                 tokio::spawn(async move {
                     let (mut r, mut w) = s.into_split();
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut r, &mut buf).await {
-                        let deleted = ControlResp::Deleted { epoch: 7 };
+                        let answer = match serde_json::from_slice(&f.body) {
+                            Ok(Control::Streams { prefix, .. }) if prefix == "its/" => {
+                                ControlResp::Streams {
+                                    names: vec!["its/1".into()],
+                                    more: true,
+                                    of: None,
+                                }
+                            }
+                            _ => ControlResp::Deleted { epoch: 7 },
+                        };
                         let (kind, body) = match f.kind {
                             Kind::Hello => (
                                 Kind::Ack,
                                 leader0_wire::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
                             ),
                             Kind::Control => {
-                                (Kind::ControlResp, serde_json::to_vec(&deleted).unwrap())
+                                (Kind::ControlResp, serde_json::to_vec(&answer).unwrap())
                             }
                             _ => continue,
                         };
@@ -560,6 +569,8 @@ mod model {
         });
         let timeout = std::time::Duration::from_millis(200);
         let client = Client::connect_with_timeout(&[at], "tok", timeout).unwrap();
+        let page = client.streams_page("its/", "", 1).await.unwrap();
+        assert_eq!(page, (vec!["its/1".to_string()], true));
         let e = client.streams_page("acme/", "", 10).await.unwrap_err();
         assert!(format!("{e:#}").contains("unexpected Deleted"), "{e:#}");
         #[cfg(feature = "wire")]

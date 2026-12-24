@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 
 mod follow;
 
+mod list_streams;
 mod lists;
 
 mod peer;
@@ -193,13 +194,21 @@ type LastList = ((u64, u64), Arc<Rules>);
 /// versions), and, of a node new to the stream (`Node::gained`), those the nodes with an owner's
 /// log name (`named`, `Node::owner_lists`): it went by none of the lists the stream was placed by
 /// before, though a hand-off may have given it a log. Its config's list (version 0) need never have
-/// placed the stream: with no log of its own (`took`) it does not count itself for it, and goes by
-/// it only if none is named (OwnedSettle rule `old_counts`, `MC_owned_settle_config_counts`).
-fn to_meet(own: &[(u64, Vec<u32>)], took: bool, named: &[Vec<u32>]) -> Vec<(Ids, bool)> {
+/// placed the stream: the node counts itself for it only with a log (`took`) or a promise
+/// (`promised`) of its own, and with no log goes by it only if none is named (OwnedSettle rule
+/// `old_counts`, `MC_owned_settle_config_counts`). A joiner may have promised a stream by its config
+/// alone, and so count itself wrongly: no claim goes by that, for with none named every node asked
+/// that did not answer is one the node settled without (`Node::forgot_none_of`).
+fn to_meet(
+    own: &[(u64, Vec<u32>)],
+    took: bool,
+    promised: bool,
+    named: &[Vec<u32>],
+) -> Vec<(Ids, bool)> {
     let ids = |l: &Vec<u32>| l.iter().copied().collect();
     let own = (own.iter())
         .filter(|l| l.0 > 0 || took || named.is_empty())
-        .map(|l| (ids(&l.1), l.0 > 0 || took));
+        .map(|l| (ids(&l.1), l.0 > 0 || took || promised));
     own.chain(named.iter().map(|l| (ids(l), true))).collect()
 }
 
@@ -782,6 +791,10 @@ pub struct NodeOf<T: Tenancy> {
     /// The lists the node went by since it last settled, before the one it goes by
     /// (`PlacementFile::since`).
     since: parking_lot::Mutex<Vec<Listed>>,
+    /// The newest it knew of before its own as it last settled, since this start, for a list of the
+    /// streams: its nodes may hold what a node that is yet to settle lacks (ListStreams rule `before`).
+    /// `Members::before` stands for it after a restart, but for a config's list, which it never is.
+    settled_from: parking_lot::Mutex<Option<Listed>>,
     /// The nodes it settled without (`PlacementFile::forgot`; `adopting` orders its writes).
     forgot: parking_lot::Mutex<Forgot>,
     /// The peers that asked this node for its log since it last forgot them or found them down
@@ -1035,6 +1048,7 @@ impl<T: Tenancy> NodeOf<T> {
             consensus: Default::default(),
             members: parking_lot::RwLock::new(Arc::new(members)),
             since: parking_lot::Mutex::new(since),
+            settled_from: Default::default(),
             forgot: parking_lot::Mutex::new(forgot),
             asked_by: Default::default(),
             adopting: Default::default(),
@@ -1188,47 +1202,6 @@ impl<T: Tenancy> NodeOf<T> {
     /// The copies the node's own records (reader positions, deletes) are acknowledged at.
     fn majority(&self) -> u8 {
         self.copies().min(2)
-    }
-}
-
-impl<T: Tenancy> NodeOf<T> {
-    /// `LocalNode::streams` of every node: `here` is this node's page.
-    async fn streams_of_all(
-        self: &Arc<Self>,
-        (prefix, after, limit): (String, String, u32),
-        here: (Vec<String>, bool),
-    ) -> Result<(Vec<String>, bool)> {
-        let mut pages = vec![here];
-        let q = Control::Streams {
-            prefix: prefix.clone(),
-            after: after.clone(),
-            limit,
-            local: true,
-        };
-        let m = self.members();
-        let mut silent = 0;
-        for p in &m.peers {
-            let f = self.peer_control(p, &q).await;
-            match f.and_then(|f| Ok(serde_json::from_slice::<ControlResp>(&f.body)?)) {
-                Ok(ControlResp::Streams { names, more }) => pages.push((names, more)),
-                _ => silent += 1,
-            }
-        }
-        // a stream is placed on one node of as many failure domains as it has copies, and a
-        // batch is acknowledged on two of them (`delete_stream` counts the same): a stream a
-        // client was told is stored is on that many nodes, and no more are sure to hold it
-        let domains: std::collections::BTreeSet<&str> =
-            m.nodes.iter().map(|n| n.domain.as_str()).collect();
-        let copies = (m.rules.copies.values().copied())
-            .chain([m.rules.target_copies])
-            .min()
-            .expect("target_copies") as usize;
-        let on = copies.min(domains.len()).clamp(1, 2);
-        anyhow::ensure!(
-            silent < on,
-            "a list asks every node, and a stream is sure to be on {on}: {silent} did not answer"
-        );
-        Ok(merge_pages(pages, limit as usize))
     }
 }
 
@@ -1859,9 +1832,26 @@ impl<T: Tenancy> NodeOf<T> {
                 let (nodes, earlier) = self.named(&stream, asks).await?;
                 ControlResp::Nodes {
                     nodes,
-                    dedup: self.local.dedup_window(),
+                    dedup: self.local.dedup_window(&stream),
                     earlier,
                 }
+            }
+            // (a peer's page of this node's own: `LocalNode::control` passes on no other)
+            Control::Streams {
+                prefix,
+                after,
+                limit,
+                have,
+                ..
+            } => {
+                let changing = have.is_some_and(|h| h.changing);
+                let page = self.page_of((&prefix, &after, limit), changing).await?;
+                let ((names, more), mut of) = page;
+                if (of.lists.iter()).all(|l| have.is_some_and(|h| h.key == list_streams::key(l))) {
+                    of.lists.clear();
+                }
+                let of = Some(of);
+                ControlResp::Streams { names, more, of }
             }
             Control::Placement { have, last } => {
                 let m = self.members();
@@ -2298,8 +2288,8 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// As the node settles under its list (`hand_off`: every peer goes by it and was followed):
-    /// of each owned stream it holds some of and whose nodes changed (`moved`), the best copy of
-    /// enough of the stream's nodes by each list it went by since it last settled to meet every
+    /// of each owned stream it promised or holds some of and whose nodes changed (`moved`), the best
+    /// copy of enough of the stream's nodes by each list it went by since it last settled to meet every
     /// majority of them, to be taken (`take_copies`) as a hand-off's (`LocalNode::handed_copy`'s
     /// word: the log, how far it is held as gone, the mark, the checkpoint). Else it says 0 of the
     /// batches repair brought it, or counts them by an older owner's log, and a takeover from it numbers over what they acknowledged
@@ -2324,6 +2314,10 @@ impl<T: Tenancy> NodeOf<T> {
             .filter(|f| f.log.writer == OWNER)
             .map(|f| f.log.stream)
             .collect();
+        // (and those it promised an owner and holds no event of: OwnedSettle rule `asks_unheld`)
+        let fences = self.local.owned.fences()?.into_iter();
+        let promised: HashSet<String> = fences.map(|f| f.0).collect();
+        streams.extend(promised.iter().cloned());
         streams.sort();
         streams.dedup();
         // Limitation: one stream at a time; several at once if a list that moves many owned
@@ -2338,6 +2332,7 @@ impl<T: Tenancy> NodeOf<T> {
             };
             // (this node's copy is its own: counted, not asked)
             let mine = self.local.owned_control(look.clone()).await?;
+            let promised = promised.contains(stream);
             let took = matches!(&mine, ControlResp::Copy { log, .. } if !log.is_empty());
             let own: Vec<(u64, Vec<u32>)> = (since.iter())
                 .map(|l| (l.version, placed_by(stream, &l.nodes, &l.rules)))
@@ -2379,8 +2374,11 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 answered.insert(p.cfg.id);
             }
-            if let Some((n, of)) = unmet(&to_meet(&own, took, &named), &answered, self.local.cfg.id)
-            {
+            if let Some((n, of)) = unmet(
+                &to_meet(&own, took, promised, &named),
+                &answered,
+                self.local.cfg.id,
+            ) {
                 anyhow::bail!("{n} of {stream:?}'s {of} earlier nodes answered");
             }
             if let Some(c) = pulled(&copies) {
@@ -3054,6 +3052,12 @@ impl<T: Tenancy> NodeOf<T> {
             // (before `since` goes: a promise names the one or refuses by the other)
             *self.forgot.lock() = forgot;
             self.asked_by.lock().retain(|id| !silent.contains(id));
+            // (named before `since` goes: a page reads them in the other order, `goes_by`)
+            if let Some(left) = self.since.lock().last() {
+                // (`before` is as new or newer: a node that held nothing counts none it missed)
+                let from = m.before.as_deref().unwrap_or(left).clone();
+                *self.settled_from.lock() = Some(from);
+            }
             self.since.lock().clear();
             if !silent.is_empty() {
                 tracing::warn!(
@@ -3852,7 +3856,7 @@ impl<T: Tenancy> NodeOf<T> {
             let req = Control::FetchLog {
                 log: t.log.clone(),
                 from_seq: from,
-                max_bytes: 4 << 20,
+                max_bytes: self.local.gate.repair_page(4 << 20),
                 times: true,
                 end: None,
             };
@@ -3883,7 +3887,9 @@ impl<T: Tenancy> NodeOf<T> {
             // counted whole as it is written, must leave what retention needs to free any)
             let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
             let Some(_taken) = self.local.gate.repair(bytes) else {
-                anyhow::bail!("the disk is under the write gate's floor: repair waits for room");
+                anyhow::bail!(
+                    "the disk or the log is under the write gate's floor: repair waits for room"
+                );
             };
             // the page's batches go to the log together: one group commit, not one each.
             // Every batch that was stored has its dedup ids recorded, whichever failed
@@ -4086,9 +4092,8 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
     fn streams(
         self: Arc<Self>,
         q: (String, String, u32),
-        here: (Vec<String>, bool),
     ) -> BoxFuture<'static, Result<(Vec<String>, bool)>> {
-        Box::pin(async move { self.streams_of_all(q, here).await })
+        Box::pin(async move { self.streams_of_all(q).await })
     }
 
     fn durable(&self, batch: &Batch) {
