@@ -134,9 +134,8 @@ impl<A: Addon> LocalNode<A> {
         group: &str,
         stream: &str,
     ) -> Result<Option<(Order, u64, Cursor, Missed)>> {
-        let Some(g) = self.compact.get(POSITIONS).map(|m| m.lock()) else {
-            return Ok(None);
-        };
+        // (every node holds the table from its start: `start.rs`, `load_snapshots`)
+        let g = self.compact[POSITIONS].lock();
         let Some((order, _, p)) = g.get(&position_key(group, stream)) else {
             return Ok(None);
         };
