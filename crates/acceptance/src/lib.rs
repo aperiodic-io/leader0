@@ -1163,7 +1163,8 @@ pub async fn append_frames(w: &mut Mesh, node: usize) {
 }
 
 /// Each writer's stream read from its start on every node: each writer's acknowledged batches,
-/// each once, in order (an append sent again is stored once).
+/// each once, in order (an append sent again is stored once). A node may still be taking the
+/// newest, acknowledged by the others at fewer copies than nodes: it is waited for.
 #[then(regex = r"^every writer's acknowledged batches are read once each from every node$")]
 pub async fn read_once(w: &mut Mesh) {
     let streams: std::collections::BTreeSet<String> =
@@ -1173,6 +1174,7 @@ pub async fn read_once(w: &mut Mesh) {
             // (each writer log's batches, and where the cursor stands in it)
             let mut seqs: std::collections::HashMap<(String, u64), Vec<u64>> = Default::default();
             let mut at: std::collections::HashMap<(String, u64), u64> = Default::default();
+            let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let req = Control::ReadCursor {
                     stream: stream.clone(),
@@ -1184,7 +1186,16 @@ pub async fn read_once(w: &mut Mesh) {
                 let f = w.client().call(node, Kind::Control, body).await.unwrap();
                 assert_eq!(f.kind, Kind::Batches);
                 if f.body.is_empty() {
-                    break;
+                    let mut its = w.writers.iter().filter(|ws| ws.stream == stream);
+                    let whole = its.all(|ws| {
+                        let end = at.get(&(ws.name.clone(), ws.epoch));
+                        end.copied().unwrap_or(0) >= ws.acked
+                    });
+                    if whole || Instant::now() > deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
                 let mut b = &f.body[..];
                 while b.len() >= 4 {
