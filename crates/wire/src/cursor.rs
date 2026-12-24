@@ -27,20 +27,23 @@ pub fn position(cursor: &Cursor, log: &LogId) -> Option<u64> {
 }
 
 /// A group's position as a `__positions` record holds it (leader0-node's `decode_position`):
-/// its generation and its cursor's (writer, epoch, seq).
-pub type Position = (u64, WireCursor);
+/// its generation, its cursor's (writer, epoch, seq), and the events its readers missed.
+pub type Position = (u64, WireCursor, Missed);
 
 /// Two commits of a group's position as one (rule A, `ResumeLogs`' `LogFloor`): the higher
 /// generation's whole; of one generation, per writer log the further of where each reads it
 /// from (`position`: its entry; for one it does not name, read for good if a later epoch of its
 /// writer is a fold's mark, else its start), in its normal form (`normal`). A log one read for
 /// good, by a fold that dropped it, so stays: a record from before that names it does not bring
-/// it back. A pointwise max: commutative, associative and idempotent, so every node keeps the
-/// same, whatever order the records come in.
+/// it back. The events either's reader missed stay said, those a start reads back (`Missed::of`).
+/// A pointwise max: commutative, associative and idempotent, so every node keeps the same,
+/// whatever order the records come in.
 pub fn join_positions(a: Position, b: Position) -> Position {
     if a.0 != b.0 {
-        let (g, c) = if a.0 > b.0 { a } else { b };
-        return (g, normal(c));
+        let (g, c, m) = if a.0 > b.0 { a } else { b };
+        let c = normal(c);
+        let m = m.of(&c);
+        return (g, c, m);
     }
     let reads = |c: &WireCursor, w: &str, e: u64| {
         let named = c.iter().find(|x| x.0 == w && x.1 == e).map(|x| x.2);
@@ -55,7 +58,9 @@ pub fn join_positions(a: Position, b: Position) -> Position {
             (w, e, s)
         })
         .collect();
-    (a.0, normal(joined))
+    let joined = normal(joined);
+    let missed = a.2.join(b.2).of(&joined);
+    (a.0, joined, missed)
 }
 
 /// A cursor in the fewest entries that read as it does: per writer with a fold's mark (its
@@ -85,6 +90,94 @@ fn normal(c: WireCursor) -> WireCursor {
             !below && !unread && !marked
         })
         .collect()
+}
+
+/// The most events a position says of one writer log by their place (`Missed`).
+pub const MISSED_MAX: usize = 8;
+
+/// `Missed` on the wire and on disk: per writer log, (writer, epoch, floor, sequences).
+pub type WireMissed = Vec<(String, u64, u64, Vec<u64>)>;
+
+/// What a position is past and its consumer did not have: per (writer, epoch), a floor and the
+/// events at or above it, each by the sequence of its last chunk. A consumer that starts there
+/// takes every other event before the position for one delivered (rules `missed` and `jumped`,
+/// crates/models/src/chunked_read.rs).
+///
+/// Every event below the floor may be one missed: it is where a consumer behind retention's cut
+/// went on, and past `MISSED_MAX` events it rises over the lowest. One below it that was had may
+/// then be read twice; none is lost. A join takes the higher floor and the highest events of
+/// both, so it is commutative, associative and idempotent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Missed(BTreeMap<(String, u64), (u64, std::collections::BTreeSet<u64>)>);
+
+impl Missed {
+    /// The event whose last chunk is at `seq` was passed over.
+    pub fn add(&mut self, writer: &str, epoch: u64, seq: u64) {
+        self.join_log(writer, epoch, 0, [seq]);
+    }
+
+    /// The consumer went on at `floor`, whatever was before it unread.
+    pub fn jump(&mut self, writer: &str, epoch: u64, floor: u64) {
+        self.join_log(writer, epoch, floor, []);
+    }
+
+    fn join_log(
+        &mut self,
+        writer: &str,
+        epoch: u64,
+        floor: u64,
+        seqs: impl IntoIterator<Item = u64>,
+    ) {
+        let of = self.0.entry((writer.into(), epoch)).or_default();
+        of.0 = of.0.max(floor);
+        of.1.extend(seqs);
+        while of.1.len() > MISSED_MAX || of.1.first().is_some_and(|&s| s < of.0) {
+            let lowest = of.1.pop_first().expect("one is there");
+            of.0 = of.0.max(lowest + 1);
+        }
+    }
+
+    /// Whether the event that ends at `seq` may be one missed.
+    pub fn says(&self, writer: &str, epoch: u64, seq: u64) -> bool {
+        (self.0.get(&(writer.into(), epoch))).is_some_and(|of| seq < of.0 || of.1.contains(&seq))
+    }
+
+    /// What it says before `cursor`, of the logs that names short of their end: a consumer that
+    /// starts there reads back no other, and a join in any order keeps the same.
+    pub fn of(mut self, cursor: &WireCursor) -> Missed {
+        let at: BTreeMap<_, _> = (cursor.iter().filter(|x| x.2 != FOLDED))
+            .map(|x| ((x.0.as_str(), x.1), x.2))
+            .collect();
+        self.0.retain(|(w, e), of| {
+            let to = at.get(&(w.as_str(), *e)).copied().unwrap_or(0);
+            of.0 = of.0.min(to);
+            of.1.retain(|&s| s < to);
+            of.0 > 0 || !of.1.is_empty()
+        });
+        self
+    }
+
+    /// What either says.
+    pub fn join(mut self, other: Missed) -> Missed {
+        for ((w, e), (floor, seqs)) in other.0 {
+            self.join_log(&w, e, floor, seqs);
+        }
+        self
+    }
+
+    pub fn to_wire(&self) -> WireMissed {
+        (self.0.iter())
+            .map(|((w, e), of)| (w.clone(), *e, of.0, of.1.iter().copied().collect()))
+            .collect()
+    }
+
+    pub fn from_wire(w: WireMissed) -> Missed {
+        let mut m = Missed::default();
+        for (writer, epoch, floor, seqs) in w {
+            m.join_log(&writer, epoch, floor, seqs);
+        }
+        m
+    }
 }
 
 pub fn cursor_to_wire(c: &Cursor, stream: &str) -> WireCursor {
@@ -133,13 +226,15 @@ mod props {
             prop_oneof![0u64..12, Just(FOLDED)],
             0..5,
         );
-        (0u64..2, c).prop_map(|(g, c)| {
-            (
-                g,
-                c.into_iter()
-                    .map(|((w, e), s)| (format!("w{w}"), e, s))
-                    .collect(),
-            )
+        let missed = prop::collection::vec((0u8..2, 0u64..4, 0u64..12), 0..5);
+        (0u64..2, c, missed).prop_map(|(g, c, m)| {
+            let c: WireCursor = (c.into_iter())
+                .map(|((w, e), s)| (format!("w{w}"), e, s))
+                .collect();
+            // (a jump to some, an event at the others)
+            let m = (m.into_iter()).map(|(w, e, s)| (format!("w{w}"), e, s % 3 / 2 * s, vec![s]));
+            let m = Missed::from_wire(m.collect()).of(&c);
+            (g, c, m)
         })
     }
 
@@ -177,7 +272,7 @@ mod props {
                     if c.iter().any(|x| x.0 == w && x.1 > e && x.2 == FOLDED) { FOLDED } else { 0 },
                 )
             };
-            let j = join_positions((0, a.1.clone()), (0, b.1.clone())).1;
+            let j = join_positions((0, a.1.clone(), a.2), (0, b.1.clone(), b.2)).1;
             for w in ["w0", "w1"] {
                 for e in 0..4 {
                     prop_assert_eq!(reads(&j, w, e), reads(&a.1, w, e).max(reads(&b.1, w, e)), "{} {}", w, e);
@@ -202,7 +297,7 @@ mod props {
                 .map(|(w, e)| { let s = reads(&a.1, &w, e); (w, e, s) })
                 .collect();
             let j = join_positions(a.clone(), a.clone());
-            prop_assert_eq!(&j, &join_positions((a.0, all.clone()), (a.0, all)));
+            prop_assert_eq!(&j, &join_positions((a.0, all.clone(), a.2.clone()), (a.0, all, a.2)));
             for (w, e, s) in &j.1 {
                 let mark = j.1.iter().filter(|x| x.0 == *w && x.2 == FOLDED).map(|x| x.1).max();
                 prop_assert!(!(*s == 0 && mark.is_none_or(|m| *e > m)), "{:?}", j);
@@ -250,7 +345,7 @@ mod props {
                 some.swap(i, (o % (i as u64 + 1)) as usize);
                 o /= i as u64 + 1;
             }
-            let joined = some.into_iter().map(|c| (0, c)).reduce(join_positions).unwrap();
+            let joined = some.into_iter().map(|c| (0, c, Missed::default())).reduce(join_positions).unwrap();
             prop_assert_eq!(joined.1, normal(newest));
         }
     }
@@ -264,5 +359,94 @@ mod tests {
     fn now_is_the_wall_clock_in_milliseconds() {
         let now = super::now_ms();
         assert!(now > 1_577_836_800_000, "after 2020: {now}");
+    }
+}
+
+/// `Missed` against the set of all a consumer did not have: whatever order its parts are joined
+/// in, it says each of them, and says no other above its floor.
+#[cfg(test)]
+mod props_missed {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// (log, seq, whether a jump to it or an event at it)
+    type Part = Vec<(u8, u64, bool)>;
+
+    fn said(parts: &[(u8, u64, bool)]) -> Missed {
+        let mut m = Missed::default();
+        for &(w, seq, jump) in parts {
+            match jump {
+                true => m.jump(&format!("w{w}"), 1, seq),
+                false => m.add(&format!("w{w}"), 1, seq),
+            }
+        }
+        m
+    }
+
+    fn part() -> impl Strategy<Value = Part> {
+        prop::collection::vec((0u8..2, 0u64..60, prop::bool::weighted(0.1)), 0..12)
+    }
+
+    /// Why: a rewind is the next generation: a commit of the one before, in whichever order the
+    /// two are joined, neither moves the group on again nor says what it missed.
+    #[test]
+    fn a_join_of_two_generations_is_the_higher_s_whole() {
+        let at = |g, seq, missed| {
+            let m = Missed::from_wire(vec![("w".into(), 1, 0, vec![missed])]);
+            (g, vec![("w".to_string(), 1, seq)], m)
+        };
+        let (before, rewound) = (at(0, 9, 7), at(1, 5, 3));
+        for (a, b) in [(&before, &rewound), (&rewound, &before)] {
+            assert_eq!(join_positions(a.clone(), b.clone()), rewound);
+        }
+    }
+
+    /// Why: a position is written for every commit of a group: it names no log of which nothing
+    /// was missed, and an event by its place as long as there is room for it.
+    #[test]
+    fn a_position_names_only_what_was_missed() {
+        let m = said(&[(0, 0, false), (0, 4, false), (1, 3, false)]);
+        let of = m.of(&vec![("w0".into(), 1, 9), ("w1".into(), 1, 2)]);
+        assert_eq!(of.to_wire(), vec![("w0".into(), 1, 0, vec![0, 4])]);
+    }
+
+    proptest! {
+        /// Why: a node joins a group's commits in whatever order they reach it, and a client the
+        /// answers of several nodes. One event missed and not said is an event lost at the next
+        /// start; one said that was had may be read twice, so only below the floor (the furthest
+        /// jump, or the lowest event but the `MISSED_MAX` highest) is that allowed.
+        #[test]
+        fn a_join_says_every_event_missed(a in part(), b in part(), c in part()) {
+            let all = said(&[a.clone(), b.clone(), c.clone()].concat());
+            let (x, y, z) = (said(&a), said(&b), said(&c));
+            prop_assert_eq!(&x.clone().join(y.clone()).join(z.clone()), &all);
+            prop_assert_eq!(&z.join(y.join(x)), &all);
+            prop_assert_eq!(&all.clone().join(all.clone()), &all);
+            for w in 0..2 {
+                let of = |jump| ([&a, &b, &c].into_iter().flatten())
+                    .filter(move |p| p.0 == w && p.2 == jump)
+                    .map(|p| p.1);
+                let jumped = of(true).max().unwrap_or(0);
+                let seqs: std::collections::BTreeSet<u64> = of(false).filter(|&s| s >= jumped).collect();
+                let floor = seqs.iter().rev().nth(MISSED_MAX).map_or(jumped, |s| s + 1);
+                for seq in 0..60 {
+                    let want = seq < floor || seqs.contains(&seq);
+                    prop_assert_eq!(all.says(&format!("w{w}"), 1, seq), want, "w{} {}", w, seq);
+                }
+            }
+            prop_assert_eq!(Missed::from_wire(all.to_wire()), all);
+        }
+
+        /// Why: a position says what is before it alone, whichever cursor it is kept beside: all
+        /// that was missed before that one is still said.
+        #[test]
+        fn a_position_says_what_was_missed_before_it(a in part(), to in 0u64..60) {
+            let all = said(&a);
+            let of = all.clone().of(&vec![("w0".into(), 1, to), ("w1".into(), 1, FOLDED)]);
+            for seq in 0..60 {
+                prop_assert_eq!(of.says("w0", 1, seq), seq < to && all.says("w0", 1, seq));
+                prop_assert!(!of.says("w1", 1, seq));
+            }
+        }
     }
 }

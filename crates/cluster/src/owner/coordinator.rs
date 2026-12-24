@@ -81,6 +81,7 @@ pub type Acts = SmallVec<[Action; 2]>;
 
 /// An event the host feeds the coordinator.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // (an append's answer inline: as `Action`)
 pub enum Event {
     /// The answer to `Action::Send` with this call.
     Answered { call: Call, reply: Reply },

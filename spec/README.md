@@ -369,7 +369,7 @@ it). Older versions are refused, naming the format found and the ones read:
 |---|---|---|---|
 | Stream summary, checkpoint; `REMOTE` rows and `PACK_NAMES` (10 on); the owned streams' copies and the placement (11 on); the compacted streams' snapshots (`compact`, 12 on) | 4 to 12 (a summary of 10 to 12 is one of 9, and none is written; the checkpoint is written as 12, which a release before refuses) | 2, 3; a row of another format, by name | `summary::props::summaries_of_version_4_still_read_and_older_or_another_is_refused`, `summary::props::a_value_that_does_not_read_is_refused_naming_its_format_or_damage`, `summary::props_remote::a_row_of_a_newer_format_is_refused_naming_it` |
 | Control-plane snapshot (`control::VERSION`) | 2 to 10: until 1.0 a state is written as format 7, the release before's, which it reads (so a cluster rolls back to it), unless it holds what 8 added (`Class::position_groups_max`), 9 (`Command::Suspend`) or 10 (a list with placement groups, `control::props_core`); 2 to 6 are read as the release before wrote them, the lowest that held the state (`Class::tier` keeps its JSON name `pack`). A Core state (`NoTenants`) is an Enterprise state of no tenant to the byte; a Core node refuses one that holds anything of a tenant's, or a field it does not know | 1 (never written) and 11 on, naming the format found | `tenants::model::a_list_takes_its_room_once_and_an_older_snapshot_reads_without_one` (failed first: format 2 written), `tenants::model::a_snapshot_that_is_not_one_is_refused`, `tenants::model_audit::a_snapshot_keeps_the_audit_log_and_one_of_the_release_before_reads`, `tenants::props_core` (`private:tenant-suite`), `control::props_core` (`crates/cluster`) |
-| The placement a node stores (`PLACEMENT_FORMAT`, a row of `streams.redb`) | 3 to 6, and 8: 8 is written only when a list it holds has placement groups, 6 when one names an id past 31, else 4 or 5 | 7, 9 on, and 2 and older, naming the format | `node::props_lists` |
+| The placement a node stores (`PLACEMENT_FORMAT`, a row of `streams.redb`) | 9 alone | any other, naming the format | `node::props_since`, `node::props_lists` |
 | `owned.redb` and `placement.json` (a node before streams.redb 11) | none: the release before this one carried them into `streams.redb` | either file, at the start (`Node::open`, `Copies::open`) and at a backup (`members_of`), naming it and saying to start the node once with the release before, and the file kept; a rebuild from the log (`streams.redb` removed) that finds owner logs and no copies (`node::props_edition::a_rebuild_that_finds_owner_batches_and_no_copies_is_refused`). Not verified: a removed `streams.redb` whose owners took a promise and wrote no batch, or whose cluster adopted a list, is rebuilt without them, undetected (the runbooks say not to remove it from 11 on) | `owned::props_carry::an_owned_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept`, `props_export::an_export_refuses_a_placement_file_not_yet_carried`, `props_move::a_placement_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept` |
 | Compacted-stream snapshot (a row of `streams.redb`'s `compact`, 12 on) | `PCS2` | `PCS1` | `node::props_snapshot::a_format_1_snapshot_is_refused_naming_its_format` |
 | `compact/<hex>.snap` (a node before streams.redb 12) | carried into `streams.redb`'s `compact` once at the first start, then removed and the directory synced; a crash before, after the commit or after the removal is carried again, or found done; the row and the file decode to the same map | a file that does not read or decode, by its path, and the file kept, nothing carried; a rebuild from the log (`streams.redb` removed or lost) once retention cut it, a compacted stream's snapshot not in it (`node::props_snapshot::carry::a_rebuild_from_a_cut_log_with_a_compacted_stream_is_refused`). Not verified: `__positions` is not held to that refusal (a rebuild of a cut log brings reader groups' positions back to what the log holds, as before 12 for every other summary) | `node::props_snapshot::carry` (`pcs2_snapshots_carry_into_the_table_as_they_were_and_a_crash_at_any_step_recovers`, `a_damaged_pcs2_snapshot_is_refused_loudly_and_kept`, `a_snapshot_is_a_row_of_the_streams_database_and_a_write_killed_before_its_commit_leaves_the_last`), `features/upgrade.feature` (a compacted stream's newest values read back through an upgrade, a restart and a rollback; no release it starts from writes a `.snap`) |
@@ -395,8 +395,8 @@ block by its reading), so a format change without a new version fails. After an 
 bump the last version's entries may read as refused, naming their version, and nowhere else
 (`an_old_entry_may_read_as_refused_only_where_its_test_allows`).
 
-A node or a client says peer protocol 16 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`) and
-takes 9 to 15, 9 the stand-in release's (`OLDEST_PEER_PROTOCOL` 9; a peer of 9 or 10 is sent an owner's `Control::Own` in JSON,
+A node or a client says peer protocol 17 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`) and
+takes 9 to 16, 9 the stand-in release's (`OLDEST_PEER_PROTOCOL` 9; a peer of 9 or 10 is sent an owner's `Control::Own` in JSON,
 `OWNER_PROTOCOL`; until 1.0 each format and protocol keeps its current version and the one
 before, for the upgrade test): a node of 9 speaks every kind this release sends (each replicate
 with its batch's accept time, `Kind::ReplicateTimed`,
@@ -1110,6 +1110,9 @@ up (`Store::release`).
 | `MC_move_end_heard` | rule `gained_unheard` off | expects `EndCoversAckedMoved` to fail: d, new and empty, and c, not yet repaired, say they hold nothing more |
 | `MC_move_end_passed_on` | rule `own_end` off | expects it to fail: d, still on the list before, passes the read to c, and c's answer counts for both |
 | `MC_move_end_single_ack` | rule `joint_ack` off | expects it to fail: d acknowledges on {b, d} by the new list; a reader by the old one asks {a, b, c}, of which {a, c} hold nothing |
+| `MC_move_in_flight` | `MC_move_end`'s move with no node forgotten, an append begun and acknowledged in two steps, its node taking the list between them or not; rule `list_at_ack` | `EndCoversAckedMoved`: 3,083,000 distinct states |
+| `Nightly_move_in_flight` | the same, and a node down that the list drops forgotten | the same: 12,749,698 distinct states |
+| `MC_move_in_flight_as_begun` | rule `list_at_ack` off | expects it to fail: a acknowledges on {a, b} by the list the append began with, once c and d settled holding nothing |
 | `MC_move_fanout` | 4 nodes, {a, b} becomes {c, d}: no copy shared; 1 batch, copies 2, crashes, no node forgotten (forgetting both leaving nodes is losing what only they hold); rule `joint_fanout` | `AcksDuringMove` (with every node up and on the newest list and none settled under it, a batch not yet acknowledged can be, with no settle first), `EndCoversAckedMoved`, `AckedDurable`, `Settled`: 321,643 distinct states |
 | `Nightly_move_fanout` | `MC_move_fanout` with 2 batches, the alike nodes ({a, b}, {c, d}) taken as alike (`SYMMETRY Alike`) | the same: 112,058,544 distinct states, 31 min |
 | `MC_move_fanout_newest_only` | rule `joint_fanout` off (a node takes a batch by its newest list only: the code before it) | expects `AcksDuringMove` to fail: a and b take no batch, and `joint_ack`'s count by {a, b} waits for the settle |
@@ -1177,12 +1180,18 @@ each is in the code:
 - `gained_unheard`: a node new to the stream since it last settled (`Node::gained`, an earlier change's
   `since` record) answers an empty `ReadCursor` with an error, which the SDKs take for "not
   caught up" (`Ext::unsettled`); `config_unsettled`: a config list the node never settled under
-  places nothing (`Listed::version` 0; the placement record's format 4).
+  places nothing (`Listed::version` 0, in the placement's record).
 - `own_end`: a read passed on (`Node::serve`'s pass-on) answered with no batch is an error.
 - `joint_ack`: a node acknowledges at `copies` of the stream's nodes by its list and by each list
   since it last settled (`Node::joint`, both counts of `append_timed`). Where the old and new
   nodes of a stream share fewer than `copies`, an append waits (Unknown, sent again) till the
   node settles, unless `joint_fanout` gets the batch onto the old nodes too.
+- `list_at_ack`: an append is acknowledged at `copies` of the stream's nodes by the lists its node
+  went by as it began and by those it goes by as it acknowledges (`Node::by_lists_now`); one a list
+  taken meanwhile leaves short is Unknown, and the client's retry is sent by that list. At the code,
+  against a reference that counts by each list
+  (`an_append_in_flight_as_its_node_takes_a_list_counts_by_that_list_too`; two lists taken in one
+  append there, one in the model).
 - `joint_fanout`: an append goes to the stream's nodes by the node's list and by each list since
   it last settled (`Node::fan_also`), and a node takes a peer's batch of a stream that is its own
   by any of those lists (`Node::takes`, `replicate`'s Confine). A node the stream leaves takes
@@ -2763,9 +2772,10 @@ failure (a node behind answering alone) but not `NoRewind`: a late or retried co
 after an acknowledged one is the newest everywhere, on every node read. The code keeps rule A
 (`max_merge`) since peer protocol 9.
 
-**Rule A in the code.** A `__positions` record of format 1 (`POSITION_FORMAT`,
-`encode_position`) says its generation; one of format 0 (a node or a client before it) reads as
-generation 0, and another format is refused (`decode_position`). A node keeps the join of a
+**Rule A in the code.** A `__positions` record of format 2 (`POSITION_FORMAT`,
+`encode_position`) says its generation and the events its readers missed (`ChunkedRead`, below);
+another format is refused, naming it (`decode_position`), and so is the start of a group that has
+one (`a_group_of_an_older_position_is_refused_*`). A node keeps the join of a
 key's records (`apply_compacted`, `join_positions` in `crates/wire/src/cursor.rs`, Go's
 `joinPositions`): the higher generation's whole; of one generation, per writer log the further
 of where each record reads it from (the SDK's `position`: its entry; one it does not name is
@@ -2791,8 +2801,7 @@ is ignored until it reopens (`RewindKept`). Tests: `cursor::props::the_join_is_c
 (a reader's commits under the SDK's fold, NameUnread among them, joined in any order and any
 subset with the newest: NoRewind, NoSkip, NoResurrect); `node::model_positions::a_node_keeps_the_join_*`
 (any arrival order, against the join; fails with the node-time rule) and
-`a_position_of_format_1_reads_and_format_0_or_another_is_refused_naming_it` (was
-`a_position_of_either_format_*` before an earlier change); the Rust SDK's `props_latest::a_reopen_keeps_the_join_*`,
+`a_position_of_format_2_reads_and_another_is_refused_naming_it`; the Rust SDK's `props_latest::a_reopen_keeps_the_join_*`,
 `a_reopen_joins_the_answers_of_nodes_before_rule_a_*` and `props::a_rewind_is_the_next_generation_*`;
 the Go SDK's `TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt` and
 `TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed`; the door's
@@ -2805,9 +2814,7 @@ write (no reopen while one is in flight). More than one group or rewind; more th
 is `ResumeLogs`, below. A log `forget` dropped (retention took all of it) can come back from an older record of
 the generation: its bytes are gone, so it costs a slot of the cursor, not a read. A client
 given fewer of the cluster's nodes than it has reads a majority of those it was given (a
-commit's two copies may both be on nodes it was not given). At the upgrade, a group taken back
-under the node-time rule by an older commit rises again to the furthest record of format 0 a
-node holds (the release note).
+commit's two copies may both be on nodes it was not given).
 
 ### A position over several logs: `ResumeLogs` (same file)
 
@@ -4052,9 +4059,9 @@ protocol 0. "The previous one" is the newest `vX.Y.Z` tag before the commit unde
 pinned commit, which is no longer served. A rollback to it is taken and read back, except of a
 node that wrote with write caching, whose MANIFEST 3 it refuses (that scenario starts from
 v0.9.0, the release that reads no MANIFEST 3). A release that writes another format by default
-fails the rollback steps, to be decided then. Not run: a rollback of a node that records one it
-settled without (placement format 5, which v0.9.0 refuses), and the control plane across
-releases. No CI job runs the `@upgrade`
+fails the rollback steps, to be decided then. The placement is such a one: its record is of format 9
+alone, so a cluster whose operator gave a list neither upgrades from v0.9.0 nor rolls back to it, and
+the scenario of its upgrade is gone. Not run: the control plane across releases. No CI job runs the `@upgrade`
 scenarios: there is no backward compatibility or rolling upgrade before v1.0 (the owner's
 decision), so they are not a gate, and go with the old-version code.
 
@@ -5165,28 +5172,32 @@ send`), `wait` (the batch that ends an event goes once those before it are ackno
 ## An event of several chunks read once: `ChunkedRead` (`crates/models/src/chunked_read.rs`), `model_chunked_read`
 
 A consumer that puts chunks back together, over two copies of an event of two chunks, each in a
-log of its own, the first of which retention may cut inside the event. It reads the logs in any
+log of its own, the first of which retention may cut, inside the event or whole. It reads the logs in any
 order, commits, and starts again from what it committed. Invariants: `Once` (the event delivered
-from one copy at most) and `Read` (a consumer past a whole copy delivered the event).
+from one copy at most) and `Read` (a consumer past a whole copy delivered the event). The consumer
+may begin inside the first copy, and the node a start reads back from may still have all of it.
 
 | Config | Bound | Result |
 |---|---|---|
-| `chunked/MC_chunked_read` | every rule | holds, 114 states |
+| `chunked/MC_chunked_read` | every rule | holds, 286 states |
 | `chunked/MC_chunked_read_no_window` (expect) | `window` off: a delivered id is not looked up | `Once` fails |
 | `chunked/MC_chunked_read_tail_claims` (expect) | `complete` off: a tail with no head claims its id | `Read` fails |
 | `chunked/MC_chunked_read_no_rebuild` (expect) | `rebuild` off: a start indexes nothing | `Once` fails |
-| `chunked/MC_chunked_read_rebuild_tail_claims` (expect) | `rebuild_complete` off: a start indexes a tail with no head | `Read` fails |
-| `chunked/MC_chunked_read_cut_late` (expect) | every rule, retention cutting an event after it was delivered | `Once` fails: the design's bound |
-| `chunked/MC_chunked_read_inside` (expect) | every rule, a consumer that began inside the first copy (or read it from a node that had lost a part, and starts again from one that has it whole) | `Read` fails: the design's bound |
+| `chunked/MC_chunked_read_missed_unsaid` (expect) | `missed` off: the position does not say which events were passed over | `Read` fails |
+| `chunked/MC_chunked_read_jump_unsaid` (expect) | `jumped` off: nor what the consumer went on past, unread, behind retention's cut | `Read` fails |
 
 The code: `leader0-client`'s `model_chunked_read` (any copies of any events, logs cut anywhere and
 read in any order, by a reader started again anywhere, against what is whole in some copy) and
-`model_rebuild` (what a start reads back from a node), a cluster test of two stored copies
-(`crates/cluster/tests/sdk_model.rs`), and an acceptance scenario (`dedup.feature`).
+`model_rebuild` (what a start reads back from a node), cluster tests of two stored copies
+(`crates/cluster/tests/sdk_model.rs`: read from the start, and by a group that began inside one),
+and two acceptance scenarios (`dedup.feature`). What a position says is missed (`Missed`,
+`crates/wire/src/cursor.rs`) goes through the nodes' and the clients' joins:
+`cursor::props_missed` (against the set of all of them, joined in any order) and
+`cursor::props::the_join_is_commutative_*`.
 
-**Not verified.** The window's time and cap, and which node is read, are `DedupRead`'s. An event
-that begins before what a start reads back, and ends in it, claims nothing, as one cut late does;
-no config has it.
+**Not verified.** The window's time and cap, and which node is read, are `DedupRead`'s. Past
+`MISSED_MAX` (8) missed events of a log, one below them may be delivered twice: the property
+test's, no config has it.
 
 ## Dedup past a gap: `DedupGap` (`crates/models/src/dedup_gap.rs`), `model_dedup_gap`
 
@@ -5679,6 +5690,17 @@ Not modelled: two logs whose hashes share a lock (a follow holds one at a time, 
 circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
 in which order a follow takes the logs it waited for (the code's tests have these).
 
+## A key for each node: `NodeKeys` (`crates/models/src/node_keys.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| Three nodes, one of them taken, a list that revokes its key while another node leaves, heard by each node at its own time | `leader0-models` (`NodeKeys`, `pr`) | `NotAnother`, `RevokedOut`, `RevokedUnheard`, `LeaverServed`. Rules off that fail: `names_target`, `of_id`, `required`, `closes`, `asks`, `answers`, `apart` | `crates/models/src/node_keys.rs` |
+| The same hellos, sent to a node that listens | cluster test | Each is taken or refused as the model says, and the revoked node's open connection is closed | `node::peer::model_keys` |
+| The signature and the keys' text | `proptest` | Another key, id, target or a damaged signature is refused; a key has one spelling | `node_key::props` |
+| Nodes with keys, one revoked | acceptance | The others refuse it and go on | `features/node_keys.feature` |
+
+Not verified: that Ed25519 signatures are not forged (the model takes it as given; `ring`'s).
+
 ## The batches queued for peers: `PeerAnswers` (`crates/models/src/peer_answers.rs`)
 
 | Part | Tool | What it holds | Where |
@@ -5698,7 +5720,7 @@ config's verdict and states, and what the code has of the design.
 | A node down as a list leaves it out, and one that leaves before it hands off: a plain batch acknowledged on it alone, and a claim by the list's nodes | `OwnedConfig` (`forget_refuses`, `meet_waits`, `follow_dropped`; the code as it was fails `ExclusiveMode`: `MC_owned_config_down_forgotten`, `MC_owned_config_dropped_unfollowed`), proptest, cluster tests, acceptance | The settle follows a leaving node that answers and records one that does not; while it is recorded no claim of a stream it may hold is promised without an owner's log; it is struck off once it goes by the list, settled, and is followed. The record round-trips, and names a stream's node exactly when the reference does | `model_owner_dropped` (crates/cluster/tests/owned.rs), `node::tests::props_since` (crates/cluster), `crates/cluster/tests/acceptance/features/owned.feature` |
 | A list a node was down for: it goes from the one before to the one after, whose only node it may be | `OwnedConfig` (`skip_learns`; without it `NoLostAck` fails: `MC_owned_config_skip_unlearned`, `_three`; `settle_hears` and `meet_settled`, which the code had, `_skip_settled_unheard`, `_skip_met_unsettled`), proptest, cluster tests, acceptance | It settles only with the nodes of the list it skipped, which the list it is given or a peer names. The field reads by the version before, and it reads that one's | `Node::adopt_after`, `Node::learn_before` (crates/cluster/src/node.rs); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `owned.feature` |
 | What a reader is told by a node that was down for one list or more, of a plain stream | `leader0-models` (`SkippedLists`; states pinned), cluster tests | `EndCoversAcked`: no node says "nothing more" without an acknowledged batch, over all 224 sequences (up to the nodes' names) of four lists of two or three of three nodes, the stream on two. A list that carries the one before it does as well as one that carries every one (`MC_skips_every`, `_every_all`), as `place` gives none while two nodes have not settled. With none carried, or with `--force`, it fails: `MC_skips_one_unlearned`, `_two_unlearned`, `_back_ungated` | `crates/models/src/skips.rs`; `Node::adopt_after`, `Node::unsettled`; `props_move::a_node_taken_out_while_down_and_put_back_says_no_end`, `a_node_taken_out_by_two_lists_while_down_and_put_back_says_no_end` (crates/cluster/tests/cluster.rs) |
-| An owner's log on the nodes a list leaves out, as a stream's copies go from 5 to 3 (or 3 to 1): which copies a node takes as it settles, of which nodes, when, and under which fence | `leader0-models` (`OwnedConfig`'s `pull_copies`, by the rules the code has; `OwnedSettle`, each config's states pinned in its tests), proptest, cluster tests, acceptance | `NoLostAck`, `ExclusiveMode` and `AckHeld`, all in `pr`. The code as it was fails `NoLostAck` (`MC_owned_config_copies_unpulled`, `MC_owned_settle_gained_only`, `_early_pull`, `_fenced`); `ExclusiveMode` held (`MC_owned_config_copies_unpulled_writer`). Every node of a stream whose nodes changed takes the best copy of enough of its earlier nodes to meet every majority of them, once each goes by the list, under a newer fence too, what it lacks of it is retention's alone (`HeldStored`), and a checkpoint is neither dropped nor left behind (`CkptKept`), nor kept from a node an owner died at in its takeover (`older_marks`, `MC_owned_settle_dies_older_refused`). `decide::accept` and the replica engine agree with a reference on handed copies | `crates/models/src/owned_config.rs`, `crates/models/src/owned_settle.rs`; `owned::decide::model_decide`, `owned::replica::model_replica` (crates/node); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `node::tests::model_settle_order` (crates/cluster); `owned.feature` |
+| An owner's log on the nodes a list leaves out, as a stream's copies go from 5 to 3 (or 3 to 1): which copies a node takes as it settles, of which nodes, when, and under which fence | `leader0-models` (`OwnedConfig`'s `pull_copies`, by the rules the code has; `OwnedSettle`, each config's states pinned in its tests), proptest, cluster tests, acceptance | `NoLostAck`, `ExclusiveMode` and `AckHeld`, all in `pr`. The code as it was fails `NoLostAck` (`MC_owned_config_copies_unpulled`, `MC_owned_settle_gained_only`, `_early_pull`, `_fenced`); `ExclusiveMode` held (`MC_owned_config_copies_unpulled_writer`). Every node of a stream whose nodes changed takes the best copy of enough of its earlier nodes to meet every majority of them, once each goes by the list, under a newer fence too, what it lacks of it is retention's alone (`HeldStored`), and a checkpoint is neither dropped nor left behind (`CkptKept`), nor kept from a node an owner died at in its takeover (`older_marks`, `MC_owned_settle_dies_older_refused`). A node that was down for the claim of nodes it then settled without promises none till half of the stream's are back (`forgot_most`, `MC_owned_settle_away_forgot`), each settle counted alone (`Forgot::most_of` agrees with a reference: `props_since`). `decide::accept` and the replica engine agree with a reference on handed copies | `crates/models/src/owned_config.rs`, `crates/models/src/owned_settle.rs`; `owned::decide::model_decide`, `owned::replica::model_replica` (crates/node); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `node::tests::model_settle_order` (crates/cluster); `owned.feature` |
 
 Not verified: in `OwnedSettle`, several list changes at once, retention and more than one entry;
 the five-node skip ABC to ABCDE to ABC (past 13.5 GB); an owned stream's node that skips two
@@ -5706,7 +5728,8 @@ lists at once (a plain one's: `SkippedLists`), a skipped list no node says, and 
 disk, which counts none as skipped (`Node::missed`: tests alone); more than one node down at a
 settle, more than two claims, rival claims at once (`OwnedStreams`); the per-epoch
 configurations in the code (not built); a claim whose every node joined, or was wiped, after the
-others settled without a node (they know of none: a known gap, `spec/OWNED-CONFIG.md` §4).
+others settled without a node (they know of none: a known gap, `spec/OWNED-CONFIG.md` §4;
+`MC_owned_settle_away_joiner` fails).
 A known limit, kept as a config that fails (`MC_owned_config_holders_silent`, `ExclusiveMode`): every node
 that held a stream under an earlier list is silent as a node settles without it, and a claim they
 promised completes beside a plain batch it acknowledged.
