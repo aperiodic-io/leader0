@@ -909,6 +909,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Suspend { .. }
             | Control::Suspension { .. }
             | Control::Lacks { .. }
+            | Control::Fences { .. }
             | Control::Inventory { .. }) => {
                 let x = self
                     .ext()

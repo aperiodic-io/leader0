@@ -320,6 +320,32 @@ majority with a node down" (`features/owned.feature`) and "With its topics' clas
 topic is created and produced to while a node is down" (`features/kafka.feature`), each of
 which failed first without the class ("a claim needs all 3 of its nodes' promises").
 
+*A node that lost its disk (rules `empty_asks`, `asks_twice`).* A claim no owner's log answered
+needs every node's promise because each then refuses plain writes. A node wiped after its
+promise forgot it: on three nodes, one restarted on an empty directory acknowledged a plain
+batch at one copy while the owner went on appending
+(`owned::model_wiped_fence::a_wiped_node_takes_no_plain_batch_of_an_owned_stream`, failed first).
+`OwnedWriter`'s `wipe_promised` wipes a node that promised, once. The node now asks its peers
+for their fences before it takes a plain batch (`NodeOf::take_fences`), which leaves one case: a
+node wiped before the claim's last promise, whose peers hold no fence yet. So a claim that found
+no owner's log asks each node for its promise a second time, before any node takes its log (one
+that did would let the next claim do with a majority, `owned_log`), and a node that holds a
+writer's batch by then refuses (`Coordinator::stood`, `decide::written_since`). The same step
+refuses a batch repair brought to nodes that had promised, whose first node was wiped and then
+promised too. `MC_owned_writer_wiped_promised` (604,145 states) holds; `_unasked` (`empty_asks`
+off, 478,131) and `_once` (`asks_twice` off, 172,721) fail `ExclusiveMode`.
+The fence taken is the owner's whose log a node took, or with every other node heard the lowest
+(none, if one holds none: the claim that raised the others' owns nothing), or with one silent any
+heard (`fences::fence_of`). A peer not settled under its list, which may be new to the stream, is
+silent unless it names a fence, till every node of the lists since it settled answered. So is one
+on another list that is not newer, which settled under that one and does not say it is new to the
+stream. No model has the lists: `OwnedWriter`'s wipe has no list change. `owned::model_wiped_fence`
+has a test on real nodes for each case, which failed first: a peer on an older list, or whose config
+names other nodes; the wiped node left out by the list, or alone with the stream by it; a peer's batch
+that comes before its first look; and a node that ran alone, which waits for none. Cost: one round trip on a stream's first claim, none of an owned class
+or of a stream that has an owner's log; and an empty node, a new cluster's too, takes plain
+batches of a stream only once one of its other nodes answered.
+
 *A log of the current generation (rule `live_log`, found by the review of this change).* A
 node that missed a stream's delete still hands over the deleted generation's owner's log. Taken
 for a sign the recreated stream was claimed, it let a majority claim a stream a plain writer
@@ -550,6 +576,7 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 | `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 53,257 states; retention config 6,050 states; recreation config 8,099 states; each rule-off config above fails its named invariant. |
 | `OwnedWriter`, fence-set rule | `k` = 1, 2, 3 of 3 nodes, two claims, the owner's-log shortcut; `MC_owned_writer_k1` 30,411, `_k2` 61,841, `_k3` 59,640 states; `_k1_short`, `_k2_short`, `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`, `_k1_fence_as_log` fail `ExclusiveMode` (§4.1); across a delete with a node that missed it, `MC_owned_writer_k1_recreate` 505,585 states, `_k1_stale_log` fails `ExclusiveMode`. |
 | `OwnedWriter`, owned class | each node takes the class at its own step (the list's skew), two claims; `MC_owned_writer_class` 182,119 states; `_class_takes_writes` (`class_refuses` off) 418,067, `_class_over_a_batch` (`adopt_clean` off) 421,058 and `_class_by_promisers` (`class_settled` off: a majority once the claim's promisers go by it) 33,059 fail `ExclusiveMode`; a node wiped and back on a config without the class, `MC_owned_writer_class_wiped` 333,827 states holds, `_class_wiped_fresh` (an empty node taken as looked, `restart_looks` off for it) 406,235 fails `ExclusiveMode` (§4.1). |
+| `OwnedWriter`, a node wiped after it promised | once, not the last with the batch; two claims, a writer at one copy; `MC_owned_writer_wiped_promised` 604,145 states holds; `_unasked` (`empty_asks` off) 478,131 and `_once` (`asks_twice` off) 172,721 fail `ExclusiveMode` (§4.1). Not checked: two nodes wiped at once, a wipe across a delete, a wipe during a change of the stream's nodes (at the node, `model_wiped_fence::a_wiped_node_does_not_go_by_a_peer_new_to_the_stream`), and what a wiped node's lost promise means between two owners |
 | `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE (and ABCDE → ABC), one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`; with the fence-set rule `_copies_k1` 6,522, `_copies_k1_stale` 23,286, `_copies_shrink_k1` 24,880 states, `_copies_k1_short` and `_copies_shrink_stale` fail `ExclusiveMode` (§4.3). |
 | `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
 | `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |

@@ -244,7 +244,7 @@ mod tests {
                 ("owned_replica", owned_replica::cases().len(), 10),
                 ("owned_settle", owned_settle::cases().len(), 38),
                 ("owned_skew", owned_skew::cases().len(), 10),
-                ("owned_writer", owned_writer::cases().len(), 37),
+                ("owned_writer", owned_writer::cases().len(), 40),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),

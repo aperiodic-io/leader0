@@ -126,11 +126,15 @@ impl SimNode {
             Control::Promise { epoch, .. } => {
                 // (`decide::live`: a copy whose log names a deleted owner hands nothing)
                 let names_deleted = self.log.iter().any(|r| r.0 < self.floor);
+                let unowned = self.log.is_empty() || names_deleted;
                 let refused = if *epoch < self.floor {
                     Some(Refused::Deleted(self.floor))
+                } else if *epoch == self.fence && self.written && unowned {
+                    // (`decide::written_since`)
+                    Some(Refused::Written)
                 } else if *epoch <= self.fence {
                     Some(Refused::Fenced(self.fence))
-                } else if self.written && (self.log.is_empty() || names_deleted) {
+                } else if self.written && unowned {
                     Some(Refused::Written)
                 } else {
                     self.fence = *epoch;
@@ -1170,6 +1174,52 @@ mod engine {
         let (mut co, acts) = Coordinator::takeover(STREAM, 11, vec![0, 1, 2]);
         let (said, _) = run(&sim, &mut co, acts, &mut pick, false, &[], 0);
         assert!(!said.contains("Claimed"), "{said}");
+    }
+
+    /// What happens to node 2 between its promise and the second time a claim asks for it.
+    fn claim_with(between: fn(&mut SimNode)) -> (String, Vec<SimNode>) {
+        let sim = Sim::new(0, 0, 3);
+        let mut done = false;
+        let mut pick = |_: usize| {
+            let promised = (sim.sent.lock().unwrap().iter())
+                .all(|s| s.iter().any(|r| r.contains("\"op\":\"promise\"")));
+            if promised && !done {
+                between(&mut sim.nodes.lock().unwrap()[2]);
+                done = true;
+            }
+            0
+        };
+        let (mut co, acts) = Coordinator::takeover(STREAM, 1, vec![0, 1, 2]);
+        let (said, _) = run(&sim, &mut co, acts, &mut pick, false, &[], 0);
+        assert!(done);
+        let nodes = sim.nodes.lock().unwrap().clone();
+        (said, nodes)
+    }
+
+    /// Why (OwnedWriter rule `asks_twice`, `MC_owned_writer_wiped_promised_once`): a node that
+    /// promised, lost its disk and came back before the claim's last promise holds no fence, and
+    /// took a plain writer's batch no other node knew to refuse; so did one that repair brought
+    /// a batch acknowledged on a node wiped since. The claim owned the stream beside it. It asks
+    /// each node for its promise again: the batch refuses it, and no node took the owner's log,
+    /// which would let the next claim do with a majority. One wiped that took none promises anew.
+    #[test]
+    fn a_claim_owns_only_by_promises_that_stand_once_every_node_gave_one() {
+        let no_log = |nodes: &[SimNode]| nodes.iter().all(|n| n.log.is_empty());
+        for refuses in [
+            (|n| (n.fence, n.written) = (0, true)) as fn(&mut SimNode),
+            |n| n.written = true,
+            |n| n.fence = 2,
+            |n| n.down = true,
+        ] {
+            let (said, nodes) = claim_with(refuses);
+            assert!(said.contains("did not stand"), "{said}");
+            assert!(no_log(&nodes), "{nodes:?}");
+        }
+        for stands in [(|_| ()) as fn(&mut SimNode), |n| n.fence = 0] {
+            let (said, nodes) = claim_with(stands);
+            assert!(said.contains("Claimed"), "{said}");
+            assert!(nodes.iter().all(|n| n.fence == 1), "{nodes:?}");
+        }
     }
 
     /// Why (rule `delete_refuses`): a delete that lands once every node promised makes the log the

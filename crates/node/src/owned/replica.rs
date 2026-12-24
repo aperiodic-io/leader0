@@ -541,8 +541,11 @@ impl Replica {
                 // raises its fence alone, as `Copy::promise` leaves the old runs for a
                 // deleted stream's record while handing the live blank copy; a writer's
                 // stream is refused with nothing stored, `decide::written`)
-                let promised = decide::promise(&self.copy, epoch, floor)
-                    .and_then(|handed| decide::written(handed, written));
+                let promised = match decide::written_since(&self.copy, epoch, floor, written) {
+                    true => Err(Refused::Written),
+                    false => decide::promise(&self.copy, epoch, floor)
+                        .and_then(|handed| decide::written(handed, written)),
+                };
                 match promised {
                     Ok(handed) => {
                         let mut record = self.copy.clone();
