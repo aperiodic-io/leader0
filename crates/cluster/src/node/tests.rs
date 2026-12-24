@@ -2101,7 +2101,12 @@ mod props_since {
             let since: Vec<Listed> = (lists.iter())
                 .map(|(v, l)| Listed { version: *v, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
                 .collect();
+            let came = since.first().map(|l| Came {
+                before: Some(l.clone()),
+                settled: since.last().cloned(),
+            });
             let f = PlacementFile {
+                came: came.clone(),
                 before: since.last().cloned().map(Box::new),
                 format: PLACEMENT_FORMAT,
                 version: 7,
@@ -2112,14 +2117,15 @@ mod props_since {
                 forgot: Forgot::default(),
             };
             let mut v = serde_json::to_value(&f).unwrap();
-            let (m, handed_off, got, _) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+            let (m, handed_off, got, _, kept) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
             prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
             prop_assert_eq!(&got, &since);
             prop_assert_eq!(m.before.as_deref(), since.last(), "the list it passes on");
+            prop_assert_eq!(&kept, &came, "how it came");
             v["format"] = other.into();
             let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
             let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
-            prop_assert!(why.contains(&format!("format {other}:")) && why.contains("reads 9 alone"), "{}", why);
+            prop_assert!(why.contains(&format!("format {other}:")) && why.contains("reads 10 alone"), "{}", why);
         }
 
         /// Why: a list's groups say where its streams are: lost from any list a record keeps, the
@@ -2143,9 +2149,10 @@ mod props_since {
                 Listed { version: 6, nodes, rules }
             };
             let mut lost = Forgot::default();
-            lost.add(&[40], &[listed(forgot)]);
+            lost.add(&[40], &BTreeMap::from([(1, 7)]), &[listed(forgot)]);
             let list = listed(now);
             let f = PlacementFile {
+                came: None,
                 before: Some(Box::new(listed(since))),
                 format: PLACEMENT_FORMAT,
                 version: 7,
@@ -2156,7 +2163,7 @@ mod props_since {
                 forgot: lost.clone(),
             };
             let bytes = serde_json::to_vec(&f).unwrap();
-            let (m, _, got, back) = decode_placement(&cfg, &bytes).unwrap();
+            let (m, _, got, back, _) = decode_placement(&cfg, &bytes).unwrap();
             prop_assert_eq!((&m.nodes, &m.rules), (&list.nodes, &list.rules));
             prop_assert_eq!(&got[..], &[listed(since)][..]);
             prop_assert_eq!(back, lost);
@@ -2203,20 +2210,27 @@ mod props_since {
         /// config's list, version 0, says nothing by its classes).
         #[test]
         fn a_node_keeps_which_nodes_it_settled_without_till_it_hears_them(
-            steps in prop::collection::vec(
+            steps in prop::collection::vec((
                 // (a settle's lists, one or two; the nodes silent, or met)
-                (prop::collection::vec((0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>()), 1..3), 0u32..64, any::<bool>()),
-                1..8,
+                (prop::collection::vec((0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>()), 1..3), 0u32..64, any::<(bool, bool)>()),
+                // (a node that came with nothing, and `Came::until`, by the nodes that answer)
+                prop::collection::btree_map(0u32..6, prop_oneof![0u64..4, Just(u64::MAX)], 0..4),
+                ), 1..8,
             ),
         ) {
             let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
             let mut forgot = Forgot::default();
             // (the reference: each list settled from with a silent node of it, and the silent)
             let (mut kept, mut silent) = (Vec::<Listed>::new(), BTreeSet::<u32>::new());
-            // (and each settle's own: its list, and which of its silent are not heard since)
-            let mut each = Vec::<(Listed, BTreeSet<u32>)>::new();
-            for (lists, bits, settles) in steps {
+            // (and each settle's own: its list, and which of its silent are not heard since, and
+            // those that came with nothing after it)
+            let mut each = Vec::<(Listed, BTreeSet<u32>, BTreeSet<u32>)>::new();
+            for ((lists, bits, (settles, takes)), came) in steps {
                 let some: Vec<u32> = (0..6).filter(|i| bits >> i & 1 == 1).collect();
+                let lost = |l: &Listed, id: &u32| l.version > 0 && came.get(id).is_some_and(|v| *v > l.version);
+                let met = |ids: &[u32]| -> BTreeMap<u32, u64> {
+                    ids.iter().map(|id| (*id, came.get(id).copied().unwrap_or(0))).collect()
+                };
                 if settles {
                     let since: Vec<Listed> = lists.iter().map(|(version, on, classed)| {
                         let copies = 2 + (version % 2) as u8;
@@ -2230,24 +2244,52 @@ mod props_since {
                     // (a node asks only those its lists name)
                     let named = |id: &u32| lists.iter().any(|l| l.1.contains(id));
                     let some: Vec<u32> = some.into_iter().filter(named).collect();
-                    forgot.add(&some, &since);
+                    // (its own, or two others', who say the same: `takes_forgot`. To them each node was
+                    // silent; those it met itself are not. A config's list is theirs alone)
+                    if takes {
+                        let mut other = Forgot::default();
+                        other.add(&[0, 1, 2, 3, 4, 5], &BTreeMap::new(), &since);
+                        let heard: Vec<u32> = (0..6).filter(|id| !some.contains(id)).collect();
+                        for _ in 0..2 {
+                            forgot.take(other.lists.clone(), &met(&heard));
+                        }
+                    } else {
+                        forgot.add(&some, &came, &since);
+                    }
                     for (l, (_, on, _)) in since.into_iter().zip(&lists) {
+                        if takes && l.version == 0 {
+                            continue;
+                        }
                         let gone: BTreeSet<u32> = some.iter().copied().filter(|id| on.contains(id)).collect();
                         if gone.is_empty() {
                             continue;
                         }
-                        match each.iter_mut().find(|(k, _)| *k == l) {
-                            Some((_, of)) => of.extend(&gone),
-                            None => each.push((l.clone(), gone)),
+                        let blank: BTreeSet<u32> = on.iter().filter(|id| lost(&l, id) && !(takes && some.contains(id))).copied().collect();
+                        silent.extend(&gone);
+                        match each.iter_mut().find(|(k, ..)| *k == l) {
+                            Some((_, of, blanks)) => {
+                                of.extend(&gone);
+                                blanks.extend(&blank);
+                            }
+                            None => each.push((l.clone(), gone, blank)),
                         }
                         kept.push(l);
                     }
-                    silent.extend(some);
                 } else {
-                    forgot.strike(&some);
+                    forgot.strike(&met(&some));
                     silent.retain(|id| !some.contains(id));
                     kept.retain(|l| l.nodes.iter().any(|n| silent.contains(&n.id)));
-                    each.iter_mut().for_each(|(_, of)| of.retain(|id| !some.contains(id)));
+                    each.retain(|(l, ..)| l.nodes.iter().any(|n| silent.contains(&n.id)));
+                    for (l, of, blanks) in &mut each {
+                        blanks.extend(some.iter().filter(|id| of.contains(id) && lost(l, id)));
+                        of.retain(|id| !some.contains(id));
+                    }
+                }
+                // (each once: every node that comes takes them from every other)
+                for (_, of, blanks) in &forgot.lists {
+                    for ids in [of, blanks, &forgot.nodes] {
+                        prop_assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len(), "{:?}", ids);
+                    }
                 }
                 prop_assert_eq!(forgot.nodes.iter().copied().collect::<BTreeSet<_>>(), silent.clone());
                 prop_assert_eq!(forgot.lists.is_empty(), silent.is_empty(), "lists kept for no node");
@@ -2259,16 +2301,18 @@ mod props_since {
                     prop_assert_eq!(got.is_some(), want, "{}", stream);
                     prop_assert!(got.is_none_or(|id| silent.contains(&id)));
                     // (OwnedSettle rule `forgot_most`: whatever the list owns, and of one settle's
-                    // silent nodes alone)
-                    let most = each.iter().find(|(l, of)| {
-                        let on = placed_by(stream, &l.nodes, &l.rules);
-                        let gone = on.iter().filter(|id| of.contains(id)).count();
-                        gone > on.len() - gone
+                    // silent nodes alone; `forgets_blank`: beside one, of those that lost their
+                    // disks, then or as they came back)
+                    let most = each.iter().find(|(l, of, blanks)| {
+                        let on: BTreeSet<u32> = placed_by(stream, &l.nodes, &l.rules).into_iter().collect();
+                        let gone = on.iter().filter(|id| of.union(blanks).any(|g| g == *id)).count();
+                        !on.is_disjoint(of) && gone > on.len() - gone
                     });
                     prop_assert_eq!(forgot.most_of(stream).is_some(), most.is_some(), "{}", stream);
                 }
             }
             let f = PlacementFile {
+                came: None,
                 before: None,
                 format: PLACEMENT_FORMAT,
                 version: 7,
@@ -2278,7 +2322,7 @@ mod props_since {
                 since: vec![],
                 forgot: forgot.clone(),
             };
-            let (_, _, _, got) = decode_placement(&cfg, &serde_json::to_vec(&f).unwrap()).unwrap();
+            let (_, _, _, got, _) = decode_placement(&cfg, &serde_json::to_vec(&f).unwrap()).unwrap();
             prop_assert_eq!(got, forgot);
         }
 
@@ -2386,9 +2430,20 @@ mod model_forgot {
         let (n, _back) = node(d.path()).await;
         *n.asked_by.lock() = Ids::from([1, 2]);
         let said = || buf.text().contains("settled without nodes");
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], Default::default())
+            .await
+            .unwrap();
         assert!(!said() && asked(&n) == Ids::from([1, 2]));
-        n.record_handed_off(&n.members(), &[2]).await.unwrap();
+        // (from a list that names it: its config's)
+        let m = n.members();
+        *n.since.lock() = vec![Listed {
+            version: 0,
+            nodes: m.nodes.clone(),
+            rules: m.rules.clone(),
+        }];
+        n.record_handed_off(&n.members(), &[2], Default::default())
+            .await
+            .unwrap();
         assert!(said(), "{}", buf.text());
         assert_eq!(asked(&n), Ids::from([1]));
     }
@@ -2667,6 +2722,8 @@ mod model_settle_order {
         let by = |n: &Arc<Node>, id| n.members().nodes.iter().find(|m| m.id == id).cloned();
         let list = vec![by(&front, 0).unwrap(), by(&n, 1).unwrap()];
         for n in &nodes {
+            // (it heard its peer before it took an owner's write, `owned_control`)
+            n.looked.store(true, Ordering::Release);
             n.local.owned_control(own(Some(0), 0)).await.unwrap();
             assert!(n.adopt(1, list.clone()).await.unwrap());
         }
@@ -2785,9 +2842,11 @@ mod model_settle_order {
         assert!(e.contains("peer 1's owned streams"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], Default::default())
+            .await
+            .unwrap();
         // (the peer is still gone: asked, it would fail the pull)
-        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        assert!(n.pull_copies(&sources).await.unwrap().0.is_empty());
     }
 
     /// Why (OwnedLists rule `settle_pulls`): a node that cannot read which owned streams it
@@ -2809,7 +2868,7 @@ mod model_settle_order {
         let pulled = n.pull_copies(&sources).await;
         n.local.store.set_failpoint(None);
         assert!(pulled.is_err(), "{pulled:?}");
-        assert_eq!(n.pull_copies(&sources).await.unwrap().len(), 1);
+        assert_eq!(n.pull_copies(&sources).await.unwrap().0.len(), 1);
     }
 
     /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
@@ -2849,10 +2908,12 @@ mod model_settle_order {
         };
         // (a list since that placed the stream on the same two nodes)
         *n.since.lock() = listed(1, nodes.clone());
-        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        assert!(n.pull_copies(&sources).await.unwrap().0.is_empty());
         // (now on node 0 alone, and before on it and node 6)
         let me: Vec<Member> = nodes.into_iter().filter(|m| m.id == 0).collect();
-        assert!(n.adopt(2, me.clone()).await.unwrap());
+        for n in [&n, &peer.node] {
+            assert!(n.adopt(2, me.clone()).await.unwrap());
+        }
         let six = Member {
             group: None,
             id: 6,
@@ -2861,7 +2922,7 @@ mod model_settle_order {
         };
         let before: Vec<Member> = me.into_iter().chain([six]).collect();
         *n.since.lock() = listed(1, before.clone());
-        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        assert!(n.pull_copies(&sources).await.unwrap().0.is_empty());
         *n.since.lock() = listed(0, before);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy"), "{e}");
@@ -3225,6 +3286,61 @@ mod model_settle_order {
         }
     }
 
+    /// Why (OwnedSettle rules `emptied_waits`, `config_unnamed`): a node that came to a list with
+    /// nothing, given it by one that knew of none before it, is no witness of any all the same, a
+    /// restart included, and names the list before in its config's place once a peer says it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_given_a_list_alone_hears_which_came_before_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
+        cfg.repair_interval_ms = 0;
+        // (a peer that does not answer: gone, as the list says that leaves it out)
+        (cfg.target_copies, cfg.rpc_timeout_ms) = (2, 500);
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: "tcp://127.0.0.1:1".into(),
+            group: None,
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        assert_eq!(n.blank("s"), u64::MAX, "on its config's list, with nothing");
+        let (mut nodes, rules) = (n.members().nodes.clone(), n.members().rules.clone());
+        nodes.retain(|n| n.id == 0);
+        let mut other = nodes.clone();
+        other[0].id = 7;
+        n.adopt_list(5, nodes.clone(), rules.clone()).await.unwrap();
+        let of = |n: &Arc<Node>| {
+            let of = n.earlier("s").into_iter();
+            of.map(|mut l| {
+                l.on.sort();
+                (l.config, l.version, l.on)
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (of(&n), n.blank("s")),
+            (vec![(true, 0, vec![0, 1])], u64::MAX)
+        );
+        for version in [4, 3] {
+            let before = Some(Box::new(Listed {
+                version,
+                nodes: other.clone(),
+                rules: rules.clone(),
+            }));
+            let took = n.adopt_after(5, nodes.clone(), rules.clone(), before);
+            assert!(!took.await.unwrap());
+            assert_eq!((of(&n), n.blank("s")), (vec![(true, 4, vec![7])], u64::MAX));
+        }
+        n.shutdown().await;
+        let n = Node::open(cfg).await.unwrap();
+        assert_eq!((of(&n), n.blank("s")), (vec![(true, 4, vec![7])], u64::MAX));
+        // (one it was given since: a list of the cluster's, in its config's place too)
+        n.repair_pass().await;
+        n.hand_off().await;
+        assert!(n.handed_off.load(Ordering::Acquire), "not settled");
+        assert_eq!(n.blank("s"), 0, "of what it holds, once settled");
+    }
+
     async fn copy_of(n: &Arc<Node>) -> (u64, Option<u64>) {
         let stream = STREAM.into();
         match n.local.owned_control(Control::Owned { stream }).await {
@@ -3346,11 +3462,16 @@ mod model_settle_order {
                         .filter(move |i| bits >> i & 1 == 1)
                         .map(move |i| first + i)
                 };
-                let own: Vec<_> = own.iter().map(|&(v, l)| (v, ids(l).collect())).collect();
-                let named: Vec<_> = named.iter().map(|&l| ids(l).collect()).collect();
+                let own = own.iter().map(|&(version, l)| super::Earlier {
+                    config: version == 0,
+                    version,
+                    on: ids(l).collect(),
+                });
+                let own: Vec<_> = own.collect();
+                let named: Vec<_> = named.iter().map(|&l| (1, ids(l).collect())).collect();
                 super::unmet(
-                    &super::to_meet(&own, took, promised, &named),
-                    &ids(answered).collect(),
+                    &super::to_meet(&own, (took, promised, false), &named),
+                    &ids(answered | 0b1000).map(|id| (id, 0)).collect(),
                     first + 3,
                 )
             });
@@ -3392,6 +3513,132 @@ mod model_settle_order {
         );
     }
 
+    /// Why (OwnedSettle rule `emptied_waits`): a node that came to a list with nothing is no witness of
+    /// what that list's nodes held, itself or another that says so. Half of the list are to answer
+    /// that are, or every other node of it: then no node has more to say.
+    #[test]
+    fn a_settle_counts_no_node_that_came_with_nothing() {
+        // (this node the fourth, with a log; what each answered: `Came::blank`)
+        let short = |(version, on): (u64, &[u32]), mine, named: &[(u64, Vec<u32>)], said: &[_]| {
+            let own = [super::Earlier {
+                config: version == 0,
+                version,
+                on: on.to_vec(),
+            }];
+            let lists = super::to_meet(&own, (true, false, mine == u64::MAX), named);
+            let said = said.iter().copied().chain([(3, mine)]).collect();
+            super::unmet(&lists, &said, 3)
+        };
+        let abd: (u64, &[u32]) = (5, &[0, 1, 3]);
+        // it counts itself, with one more, unless it came with nothing
+        assert_eq!(short(abd, 0, &[], &[(0, 0)]), None);
+        assert_eq!(short(abd, u64::MAX, &[], &[(0, 0)]), Some((1, 3)));
+        // both others answered: enough, whatever they are witnesses of
+        assert_eq!(short(abd, u64::MAX, &[], &[(0, 0), (1, u64::MAX)]), None);
+        // of a list of four, one that settled after it, or with it and off it, is no witness of
+        // it; one that did before it is: by a list it went by, and by one named
+        let four = [0, 1, 2, 3];
+        for (blank, said) in [(u64::MAX, Some(1)), (5, Some(1)), (4, None), (0, None)] {
+            let said = said.map(|n| (n, 4));
+            let got = short((5, &four), 0, &[], &[(0, blank)]);
+            assert_eq!(got, said, "one no witness up to {blank}");
+            let named = [(5, vec![0, 1, 2, 4])];
+            let got = short((6, &[3]), 0, &named, &[(0, 0), (1, blank)]);
+            assert_eq!(got, said, "of a list named, up to {blank}");
+        }
+        // its config's list says nothing to one that came with nothing, once a list is named
+        let config: (u64, &[u32]) = (0, &[3, 7, 8]);
+        let on = [(1, vec![0])];
+        assert_eq!(short(config, u64::MAX, &on, &[(0, 0)]), None);
+        assert_eq!(short(config, u64::MAX, &[], &[(0, 0)]), Some((0, 3)));
+        assert_eq!(
+            short(config, 0, &on, &[(0, 0)]),
+            Some((1, 3)),
+            "a log of its own"
+        );
+    }
+
+    proptest::proptest! {
+           /// Why (OwnedSettle rule `emptied_waits`): a node that says it is a witness of a list's nodes
+           /// of a stream was one of them with what it held, or took what they held as it settled: one
+           /// that said so wrongly would have others settle short of an acknowledged event. Along the
+           /// lists that follow the one an empty node came to, some of which it settles under.
+           #[test]
+           fn props_a_node_that_came_with_nothing_is_no_witness_of_what_it_never_had(
+               lists in proptest::collection::vec((proptest::collection::btree_set(0u32..4, 1..4), proptest::bool::ANY), 1..6),
+               came_to in 0usize..6,
+           ) {
+               let came_to = came_to.min(lists.len() - 1);
+               let listed = |i: usize| super::Listed {
+                   version: i as u64 + 1,
+                   nodes: lists[i].0.iter().map(|&id| Member {
+                       id,
+                       domain: format!("d{id}"),
+                       addr: format!("tcp://127.0.0.1:{}", 1 + id),
+    group: None,
+                   }).collect(),
+                   rules: NodeConfig::single(0, "d0", "/nowhere".into(), "t".into()).rules(),
+               };
+               let mut came = super::Came { before: None, settled: None };
+               // (the lists whose nodes of the stream, one copy a list, this node can speak for)
+               let mut speaks = std::collections::BTreeSet::new();
+               for (i, (_, settles)) in lists.iter().enumerate().skip(came_to) {
+                   let l = listed(i);
+                   let holds = placed_by("s", &l.nodes, &l.rules).contains(&0);
+                   if came.settled.is_some() {
+                       speaks.insert(l.version);
+                   } else if *settles {
+                       came.settled = Some(l.clone());
+                       // (it took what the nodes before held of what it holds, and no more)
+                       speaks.extend((0..=i).filter(|_| holds).map(|j| j as u64 + 1));
+                   }
+                   let blank = came.blank("s", 0);
+                   for v in 1..=l.version {
+                       let says = blank == 0 || blank < v;
+                       proptest::prop_assert_eq!(says, speaks.contains(&v), "list {} by {}", v, l.version);
+                   }
+               }
+           }
+       }
+
+    /// Why (OwnedSettle rule `before_ends`): a node that came with nothing goes by the list before till
+    /// every majority with it has a node that settled under its list or a newer one. Of fewer, a
+    /// majority of nodes that took nothing yet would acknowledge what the nodes before it refuse.
+    #[tokio::test]
+    async fn the_list_before_ends_once_every_majority_has_a_node_that_settled() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = single(0, "d0", d.path().into(), "tok".into());
+        c.target_copies = 3;
+        let n = Node::open(c).await.unwrap();
+        let of = |ids: &[u32]| -> Vec<Member> {
+            let of = ids.iter().map(|id| Member {
+                id: *id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://127.0.0.1:{}", 1 + id),
+                group: None,
+            });
+            of.collect()
+        };
+        for (version, nodes) in [(1, of(&[0, 1, 2])), (2, of(&[0, 1])), (3, of(&[0]))] {
+            assert!(n.adopt(version, nodes).await.unwrap());
+            let (key, others) = (n.members().key, n.members().nodes.len() - 1);
+            let ends = |of: &[(u64, u64)]| {
+                *n.settled_by.lock() = (1..).zip(of.iter().copied()).collect();
+                n.before_ended("s")
+            };
+            let (older, rival, newer) = ((version - 1, 9), (version, !key.1), (version + 1, 9));
+            for settled in 0..=others {
+                for by in [key, newer] {
+                    let of = vec![by; settled];
+                    assert_eq!(ends(&of), others > 0 && settled == others, "{of:?}");
+                }
+                for by in [older, rival] {
+                    assert!(!ends(&vec![by; settled]), "settled under another list");
+                }
+            }
+        }
+    }
+
     /// Why: a node back after the others of its list were replaced for good cannot hear half of
     /// that list, and waits: what they acknowledged may be on none it hears. It is not to hold up
     /// the nodes that stay, which went by every list since: they do not wait for its lost ones. A
@@ -3422,7 +3669,7 @@ mod model_settle_order {
         *peer.node.since.lock() = of(&[1, 6, 7]);
         let sources = n.members().peers.clone();
         *n.since.lock() = of(&[0]);
-        let took = n.pull_copies(&sources).await.unwrap();
+        let took = n.pull_copies(&sources).await.unwrap().0;
         assert!(
             matches!(&took[..], [Control::Own { acked: 2, .. }]),
             "{took:?}"
@@ -3469,17 +3716,50 @@ mod model_settle_order {
         if let Control::Own { gone, handed, .. } = &mut newer {
             (*gone, *handed) = (1, true);
         }
-        n.take_copies(&other, vec![newer]).await.unwrap();
+        // (and says so: a node that leaves the stream would else hand on the copy it had)
+        let e = n.take_copies(&other, vec![newer]).await.unwrap_err();
+        assert!(e.to_string().contains("the list of nodes changed"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
-        n.record_handed_off(&other, &[]).await.unwrap();
+        n.record_handed_off(&other, &[], Default::default())
+            .await
+            .unwrap();
         let copy = n.local.owned_control(Control::Owned {
             stream: STREAM.into(),
         });
         let acked = matches!(copy.await, Ok(ControlResp::Copy { acked: 0, .. }));
         assert!(acked, "took a copy asked for under another list");
         assert!(!n.handed_off.load(Ordering::Acquire), "settled");
-        n.record_handed_off(&m, &[]).await.unwrap();
+        n.record_handed_off(&m, &[], Default::default())
+            .await
+            .unwrap();
+        assert!(n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why (OwnedSettle rule `fresh_forgets`): a node that came with nothing hears of the list before its
+    /// first as it settles. It asked none of that one's nodes, so it would record none as silent: the
+    /// settle under way is over, and the next one asks them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_is_over_as_the_node_hears_of_a_list_before_its_first() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let m = n.members();
+        *n.came.lock() = Some(Came::default());
+        let before = Listed {
+            version: 1,
+            nodes: m.nodes.clone(),
+            rules: m.rules.clone(),
+        };
+        n.look.store(false, Ordering::Release);
+        n.learn_came(&m, Some(&before)).unwrap();
+        n.record_handed_off(&m, &[], Default::default())
+            .await
+            .unwrap();
+        assert!(!n.handed_off.load(Ordering::Acquire), "settled");
+        let now = n.members();
+        n.record_handed_off(&now, &[], Default::default())
+            .await
+            .unwrap();
         assert!(n.handed_off.load(Ordering::Acquire));
     }
 }
@@ -8978,11 +9258,15 @@ mod model_acked {
         let n = linked_pair(dir.path()).await.swap_remove(0);
         let nodes = n.members().nodes.clone();
         assert!(n.adopt(1, nodes).await.unwrap());
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], Default::default())
+            .await
+            .unwrap();
         assert!(!n.handed_off.load(Ordering::Acquire), "settled unlooked");
         // (what a pass does first)
         n.look.store(false, Ordering::Release);
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], Default::default())
+            .await
+            .unwrap();
         assert!(n.handed_off.load(Ordering::Acquire));
     }
 
@@ -9926,6 +10210,7 @@ mod props_export {
             })
             .collect();
         let f = PlacementFile {
+            came: None,
             before: None,
             format: PLACEMENT_FORMAT,
             version: 1,
@@ -11338,6 +11623,8 @@ pub(crate) fn empty_peer_answer(asked: &[u8]) -> Option<Bytes> {
                 since: vec![],
                 // (newer than the asker's: it does not know that one's digest)
                 list: (u64::MAX, 0),
+                came: 0,
+                forgot: vec![],
                 next: None,
             };
             Some(Bytes::from(serde_json::to_vec(&none).unwrap()))
@@ -11490,6 +11777,8 @@ mod props_counted {
                                             acked: 0,
                                             lists: says.lists.clone(),
                                             floor: 0,
+                                            versions: vec![],
+                                            blank: 0,
                                         }),
                                     )
                                 }

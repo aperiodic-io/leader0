@@ -87,7 +87,9 @@ replaced (step 2) unless `replace_voters_after_ms` is set too.
 The command refuses two lists that can lose acknowledged events:
 
 - **"have not settled under the list the cluster goes by"**: more than one node has yet to finish
-  the last change. Wait (`leader0_settle_waits_for{node}` says for which node), then run it again.
+  the last change. Wait (`leader0_settle_waits_for{node}` says for which node), then run it again. A
+  node that is gone counts too: keep it in `cluster.json` till every other has settled without it, or
+  the command cannot tell that a second one has not.
 - **"does not answer: a new list now can lose acknowledged events"**: the list takes out a node that
   is down together with another. A batch the two acknowledged is on the other alone, and is lost to
   readers if that one stops before it handed it off. Take the dead node out alone, wait until the
@@ -120,7 +122,13 @@ Its config must name the cluster as it is now: if the list changed since the con
 (`leader0-node place`), bring its `peers` up to date first, the nodes added in and the nodes gone for
 good out. A node missing from it may be the leader the empty one voted for; one that is gone is waited
 for. With four voters, one gone and another emptied, the control plane has no majority until the one
-gone is back, with its data and in the list.
+gone is back, with its data and in the list. Nor may its config name no peer, as one of a cluster grown
+from one node does: it takes itself for a cluster of its own, and owners' requests with it.
+
+Where streams have owners, the cluster must have been given its list once (`leader0-node place`; one
+that names the nodes of the configs will do), and have settled under it, before a disk of it is
+replaced. Replace one disk at a time: start the next node empty once `leader0_settle_waits_for` is gone
+from every node and `leader0_streams_leaving` is 0 on each.
 
 ## 5. A claim is refused after a node was taken out
 
@@ -133,19 +141,25 @@ an owned class counts only if a list given by `place` had it, not the nodes' con
 stream an owner has held is claimed only while a node that has that owner's log answers.
 
 One case more, of any stream and class: at one change of the list, more than half of a stream's nodes
-were down and left out. They may hold an owner's events that no node that stays was up for, so those
-promise no claim of it till half are back, or empty nodes in their place. A stream with 1 copy is such
-a case whenever its node is lost. Nodes lost and replaced one after the other are not, except to a
-node started on an empty disk with a config that still names them all: it asks the nodes its config
-names, so bring `peers` up to date first (4). Only a node the earlier list named refuses: one that
-joined after the nodes were lost need not know of them, so have them back, or empty ones in their
-place, before an owner claims a stream that is on such nodes alone.
+were down and left out, or had lost their disks beside one that was. They may hold an owner's events
+that no node that stays was up for, so those promise no claim of it till half are back with their data,
+or all are, empty nodes in the place of lost ones included: one empty node says nothing of what another,
+still down, holds. A stream with 1 copy is such a case whenever its node is lost. Nodes lost
+and replaced one after the other are not, except to a node started on an empty disk with a config that
+still names them all: it asks the nodes its config names, so bring `peers` up to date first (4). Each
+node learns of the lost ones from the others as it settles: so replace the next disk only once every
+node has.
+A new cluster that loses a node before any has settled under its first list is such a case too: start
+an empty node in its place.
 
 - The node still has its disk: start it again, on no list. It hands off what it holds, and within a few
-  repair passes the gauge is gone and the claim goes through, or is refused as the stream is a writer's.
+  repair passes the gauge no longer names it, and the claim goes through, or is refused as the stream is
+  a writer's, or as the node itself settled without another: the gauge then names that one.
 - Its disk is lost: what was on it alone is gone. Say so by starting an empty node in its place, with
   its id, its address and a config that names the cluster's nodes; stop it once
-  `leader0_settled_without` is gone from every node.
+  `leader0_settled_without` and `leader0_settle_waits_for` are gone from every node of the list. A node
+  that was down or off the list then may still name it once it is back, and the others take it from that
+  one: start the empty one again.
 
 Replace a stream's nodes a few at a time, with one of its earlier nodes up at each list. If every
 node that held it is down and left out at once, no node that stays can say whether an owner was
@@ -154,14 +168,16 @@ claiming it, and a plain append may be acknowledged beside that owner.
 ## 6. A node does not settle after the list changed a stream's nodes
 
 A node of an owned stream whose nodes the list changed (its copies lowered or raised, or a node
-replaced) settles once half of the stream's earlier nodes or more, itself counted if it was one, have answered. With
+replaced) settles once half of the stream's earlier nodes or more, itself counted if it was one, have answered,
+a node started on an empty disk since not counted; or once every one of them has, empty ones included. With
 fewer than that up it waits, and its log says "N of the stream's M earlier nodes answered". Till
 then it acknowledges nothing the nodes of the earlier list lack. So lower a stream's copies with its
 nodes up. If it waits:
 
 - The nodes the list left out still have their disks: start them again, till every node has settled.
 - Their disks are lost, and with them what they alone held: say so by starting empty nodes in their
-  place, as in 5, till every node has settled.
+  place, as in 5, till every node has settled. If fewer than half of the earlier nodes still have
+  their data, that takes an empty node in the place of each lost one.
 - It was down while a list came and went: it waits for that list's nodes too, one of which may hold
   what the stream's owner wrote meanwhile. Start them, or start empty nodes in their place, as above.
 - It was down while the other nodes of its list were replaced for good, and a list took it back: stop

@@ -1747,7 +1747,7 @@ the nodes the list adds, and off the nodes it leaves out.
   goes by that one says so in place of sending it, with the list before for a node that has not
   settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
-  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 9, the one a node
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 10, the one a node
   reads; another release's is refused by name;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
@@ -2308,7 +2308,7 @@ Limits.
 ## Upgrading and rolling back
 
 **The release that brings batch format 4 (0.10.0) is not a rolling upgrade.** Its nodes and SDKs
-work only with each other: a node, a gateway and an SDK refuse a peer protocol below 18 by name at
+work only with each other: a node, a gateway and an SDK refuse a peer protocol below 20 by name at
 the hello, and a node refuses to start on an earlier release's batches (step 4). Stop the whole
 cluster, start it on empty data directories and an empty object-store prefix (a look at one that
 holds an earlier release's chunks fails, naming their format), and move every SDK with it. The rest of this section
@@ -2345,7 +2345,7 @@ The release rule:
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
    name.
-   **The placement (in `streams.redb`) is of format 9 alone**: a node that a release with another
+   **The placement (in `streams.redb`) is of format 10 alone**: a node that a release with another
    format gave an operator's list does not start on this one, nor the other way round. It says so,
    naming the format.
    **The exception, segment format 2, before v0.9.0: the release that brought it cannot be

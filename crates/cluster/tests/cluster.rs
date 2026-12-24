@@ -7193,9 +7193,9 @@ mod props_move {
         // node must not start on its config's list)
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
-        assert!(text.contains("\"format\": 9"), "{text}");
-        for other in [1, 6, 10] {
-            let other_text = text.replace("\"format\": 9", &format!("\"format\": {other}"));
+        assert!(text.contains("\"format\": 10"), "{text}");
+        for other in [1, 6, 9, 11] {
+            let other_text = text.replace("\"format\": 10", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;
             let e = format!("{:#}", Node::open(cfg.clone()).await.err().unwrap());

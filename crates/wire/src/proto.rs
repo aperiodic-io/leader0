@@ -981,12 +981,14 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// reader that starts at a time goes by another node's answer; a node of 13 names none.
 /// 17: `Control::Commit` and a `Position`'s answer say the events a group's readers missed
 /// (`missed`); a node before it keeps none of them.
-/// 18: batch format 4, the only one a node or a client reads (`FORMAT`), so none before it is
-/// taken: an answer of one (`peer_protocol`) and a hello (`hello_protocol`) are refused alike.
-/// Protocols 1 to 17 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
+/// 18: batch format 4, the only one a node or a client reads (`FORMAT`).
+/// 20: `ControlResp::Copy` says of whose nodes a node is no witness (`blank`), and which lists it
+/// names (`versions`): a node before it neither says nor reads them. None before it is taken: an
+/// answer of one (`peer_protocol`) and a hello (`hello_protocol`) are refused alike.
+/// Protocols 1 to 19 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 18;
+pub const PEER_PROTOCOL: u32 = 20;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
@@ -996,9 +998,9 @@ pub const TIMED_PROTOCOL: u32 = 7;
 /// one only on a connection whose hello says it (`acks_for`).
 pub const HOLDERS_PROTOCOL: u32 = 12;
 
-/// The oldest peer protocol a node or a client takes: the first whose batches it reads. Until
-/// 1.0 no release before is kept.
-pub const OLDEST_PEER_PROTOCOL: u32 = 18;
+/// The oldest peer protocol a node or a client takes: this release's. Until 1.0 no release before
+/// is kept.
+pub const OLDEST_PEER_PROTOCOL: u32 = 20;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
 #[derive(Debug)]
@@ -2078,6 +2080,13 @@ pub enum ControlResp {
         /// another list than the asker's, and no newer one, may be new to a stream by the
         /// asker's, and does not say so.
         list: (u64, u64),
+        /// The node came with nothing, joined or on an empty disk, and is no witness of what the
+        /// nodes of a list of a version below this one held (0: it is one of every list).
+        came: u64,
+        /// With the first page, whom the node settled without and has not met since: each list, its
+        /// silent nodes and those that had come with nothing after it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        forgot: Vec<(ListBefore, Vec<u32>, Vec<u32>)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<String>,
     },
@@ -2304,6 +2313,10 @@ pub enum ControlResp {
         /// release before it: an owner then needs the majority it read at its takeover.
         #[serde(default, skip_serializing_if = "Vec::is_empty", with = "node_lists")]
         lists: Vec<Vec<u32>>,
+        /// Each of `lists`' version: a node that settles counts for a list the nodes that are
+        /// witnesses of it (`blank`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        versions: Vec<u64>,
         /// The stream's delete floor at the node (`Store::floor`): a claim counts an owner's log
         /// as a sign the stream was claimed only if it is above the highest floor its promises
         /// name (crates/models/src/owned_writer.rs, rule `live_log`: a node that missed a
@@ -2311,6 +2324,11 @@ pub enum ControlResp {
         /// it, and of a stream never deleted.
         #[serde(default, skip_serializing_if = "is_zero")]
         floor: u64,
+        /// The newest list of nodes, by its version, of whose nodes of the stream this one is no
+        /// witness: it came to the cluster's lists with nothing, and settled since at the earliest
+        /// under that one (`Node::blank`; OwnedSettle rule `emptied_waits`). 0: it is one of each.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        blank: u64,
     },
 }
 
@@ -3482,7 +3500,7 @@ mod props {
         /// reads back as sent, is left out when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_says_what_was_acknowledged_only_when_it_is_not_0(acked in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0, versions: vec![], blank: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("acked"), acked != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3548,7 +3566,7 @@ mod props {
         /// when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_s_floor_reads_back_and_is_left_out_when_0(floor in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor, versions: vec![], blank: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("floor"), floor != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3577,21 +3595,23 @@ mod props {
         #[test]
         fn a_copy_s_lists_read_back_and_their_absence_is_none(
             lists in prop::collection::vec(prop::collection::btree_set(prop_oneof![0u32..32, 0u32..40], 0..5), 0..4),
+            blank in prop_oneof![Just(0u64), any::<u64>()],
         ) {
+            let versions: Vec<u64> = (0..lists.len() as u64).map(|v| v.wrapping_add(blank)).collect();
             let lists: Vec<Vec<u32>> = lists.into_iter().map(|l| l.into_iter().collect()).collect();
             #[derive(Deserialize)]
             struct Old {
                 #[serde(default)]
                 lists: Vec<u32>,
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0, versions: versions.clone(), blank };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("lists"), !lists.is_empty());
             let old = serde_json::from_str::<Old>(&json).ok().map(|o| o.lists);
             let mask = |l: &Vec<u32>| l.iter().try_fold(0u32, |m, &id| Some(m | 1u32.checked_shl(id)?));
             prop_assert_eq!(old, lists.iter().map(mask).collect::<Option<Vec<u32>>>());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
-                ControlResp::Copy { lists: back, .. } => prop_assert_eq!(back, lists),
+                ControlResp::Copy { lists: back, versions: v, blank: b, .. } => prop_assert_eq!((back, v, b), (lists, versions, blank)),
                 r => prop_assert!(false, "{r:?}"),
             }
         }
@@ -3662,7 +3682,7 @@ mod props {
                 Control::Own { ckpt: back, .. } => prop_assert_eq!(back, ckpt),
                 c => prop_assert!(false, "{c:?}"),
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0, versions: vec![], blank: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {

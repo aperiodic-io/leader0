@@ -55,11 +55,13 @@ const (
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
-	// (ackLen); 17, a position says the events a reader missed; 18, batch format 4
-	peerProtocol = 18
-	// the oldest it takes, the first whose batches it reads, as leader0's OLDEST_PEER_PROTOCOL;
+	// (ackLen); 17, a position says the events a reader missed; 18, batch format 4;
+	// 20, an owned copy says more
+	// between nodes, none of it read here
+	peerProtocol = 20
+	// the oldest it takes, as leader0's OLDEST_PEER_PROTOCOL;
 	// one below is refused (ErrOldProtocol)
-	oldestPeerProtocol = 18
+	oldestPeerProtocol = 20
 
 	// the most appends one AppendMany frame carries, as leader0's MAX_PARTS_PER_FRAME: a node
 	// refuses a frame of more

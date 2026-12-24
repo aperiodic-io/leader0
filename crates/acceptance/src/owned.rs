@@ -700,6 +700,29 @@ pub async fn meanwhile_stopped(w: &mut Mesh) {
     w.kill(w.owned.moved_to[0]);
 }
 
+/// As an operator waits for it (docs/runbooks/replace-a-node.md, 3).
+#[when(regex = r"^no node waits for another to settle, within (\d+) seconds$")]
+pub async fn none_waits_to_settle(w: &mut Mesh, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    for i in 0..w.n {
+        loop {
+            // (a pass, then whom it waited for)
+            let r = w.client().control(i, &Control::Repair).await;
+            let m = scrape(w, i).await;
+            let waits = m
+                .lines()
+                .find(|l| l.starts_with("leader0_settle_waits_for{"));
+            if waits.is_none()
+                && matches!(&r, Ok(ControlResp::Repair { errors, .. }) if errors.is_empty())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "node {i}: {waits:?}, {r:?}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+}
+
 async fn settle_nodes(w: &mut Mesh, nodes: Vec<usize>, stream: &str) {
     // (a repair pass each, as the operator's `leader0-node repair` runs it, till every peer is
     // followed: the nodes the list left out still hold the stream, and hand nothing off)

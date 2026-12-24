@@ -1,4 +1,4 @@
-- **Breaking: batch format 4 and peer protocol 18.** 0.10.0 nodes and SDKs work only with each other.
+- **Breaking: batch format 4.** 0.10.0 nodes and SDKs work only with each other.
   A node, a gateway and an SDK refuse an earlier peer protocol by name when the connection opens,
   and refuse batch formats 1 to 3 by name.
 - **Breaking: existing data directories do not open.** A node whose log holds an earlier release's

@@ -145,6 +145,31 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session-8" over
     Then owner "second" reads every acknowledged event of stream "session-8" at its number, 10 of them
 
+  # (crates/models/src/owned_settle.rs, OwnedSettle rule emptied_waits)
+  @cluster
+  Scenario: A node started again on an empty disk is not counted for the events it held, as a list drops the last node that has them
+    The owner's last events are on two of the stream's three nodes. One of those loses its disk, and the
+    other goes down and is taken out of the list. The two nodes left cannot tell what the owner had
+    acknowledged: they wait for the one taken out, and the stream has no new owner till it is back.
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes
+    And the cluster has settled
+    And owner "first" takes stream "session-witness" over through node 1
+    And owner "first" appends 5 events to stream "session-witness"
+    And node 0 is stopped
+    And owner "first" appends 5 events to stream "session-witness"
+    And owner "first" is done with stream "session-witness"
+    And nodes 1 and 2 are killed
+    And node 0 is started
+    And node 1 is replaced by an empty one
+    And the operator forces the list of nodes 0 and 1
+    Then node 0's log says "3 earlier nodes answered" within 30 seconds
+    And owner "second" taking stream "session-witness" over is refused, as its new nodes have not settled
+    When node 2 is started
+    And no node waits for another to settle, within 60 seconds
+    And owner "second" takes stream "session-witness" over through node 0
+    Then owner "second" reads every acknowledged event of stream "session-witness" at its number, 10 of them
+
   # (crates/models/src/owned_config.rs, MC_owned_config_copies_unpulled)
   @cluster
   Scenario: A stream's copies go from 5 to 3, and no event acknowledged on the nodes that leave is lost
@@ -470,6 +495,32 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session/9" over through node 0
     And owner "second" appends 3 events to stream "session/9"
     Then owner "first"'s next append to stream "session/9" is refused, as another owner took over
+
+  # (crates/models/src/owned_settle.rs, MC_owned_settle_away_emptied_counts)
+  @cluster
+  Scenario: No owner claims a stream whose events only a node that is down still has, another having lost its disk
+    Two of three nodes gave a stream its owner while the third was down. One of the two loses its disk,
+    and the other is down as the operator puts a node that never had the stream in its place. No node that is up has
+    heard of the stream, but they know that a node that lost its disk and one they did not hear are most of
+    its nodes: a claim is refused till the one that is down is back.
+    Given a 4-node cluster with 1 MiB segments
+    When the operator forces the list of nodes 0, 1 and 2, where the streams "session/*" are owned
+    And the cluster has settled
+    And node 0 is stopped
+    And owner "first" takes stream "session/4" over through node 1
+    And owner "first" appends 2 events to stream "session/4"
+    And owner "first" is done with stream "session/4"
+    And nodes 1 and 2 are killed
+    And node 0 is started
+    And node 1 is replaced by an empty one
+    And the operator forces the list of nodes 0, 1 and 3, where the streams "session/*" are owned
+    Then node 0's metrics say it settled without node 2, within 30 seconds
+    And owner "second" taking stream "session/4" over through node 0 cannot complete, as node 0 promises no claim of it
+    When node 2 is started
+    Then node 0's metrics say it settled without no node, within 30 seconds
+    And node 1's metrics say it settled without no node, within 30 seconds
+    When owner "second" takes stream "session/4" over through node 0
+    Then owner "second" reads every acknowledged event of stream "session/4" at its number, 2 of them
 
   @cluster
   Scenario: A node wiped and started on a config that lacks an owned class refuses a plain writer of it, once it has heard a peer

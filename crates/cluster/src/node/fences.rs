@@ -39,6 +39,19 @@ fn live(mut f: Fence, floor: u64) -> Option<Fence> {
 /// The peers whose fences a node took, each with the nodes its lists since it settled name.
 pub(super) type Heard = BTreeMap<u32, Vec<u32>>;
 
+/// A peer's answer to `Control::Fences`, whole (`Node::peer_fences`).
+pub(super) struct PeerFences {
+    pub fences: HashMap<String, Fence>,
+    /// The nodes of its lists since it settled.
+    pub since: Vec<u32>,
+    /// It went by the list asked by, or a newer one, with every page.
+    pub goes: bool,
+    /// `Came::until`.
+    pub came: u64,
+    /// `Forgot::lists`.
+    pub forgot: Vec<Without>,
+}
+
 impl<T: Tenancy> NodeOf<T> {
     /// A page of this node's fences (`Control::Fences`), those of a deleted stream left out.
     pub(super) fn fences(&self, after: &str, max: u32) -> Result<ControlResp> {
@@ -48,6 +61,11 @@ impl<T: Tenancy> NodeOf<T> {
         // as it settled is in the page)
         let list = self.members().key;
         let since = self.since_nodes();
+        let came = self.came_until();
+        let forgot = match after {
+            "" => self.forgot.lock().lists.clone(),
+            _ => vec![],
+        };
         let (fences, next) = self.local.owned.fences_page(after, max)?;
         let fences = (fences.into_iter())
             .filter_map(|f| {
@@ -59,6 +77,8 @@ impl<T: Tenancy> NodeOf<T> {
             fences,
             since,
             list,
+            came,
+            forgot,
             next,
         })
     }
@@ -167,8 +187,13 @@ impl<T: Tenancy> NodeOf<T> {
         let mut errors = vec![];
         for (id, a) in answers {
             match a {
-                Ok((f, since, goes)) => {
-                    heard.insert(id, f);
+                Ok(PeerFences {
+                    fences,
+                    since,
+                    goes,
+                    ..
+                }) => {
+                    heard.insert(id, fences);
                     // (one that settled under another list may be new to a stream by this one,
                     // and does not say so: the settle's rule `sources_go_by`)
                     if goes {
@@ -238,15 +263,11 @@ impl<T: Tenancy> NodeOf<T> {
         Ok(())
     }
 
-    /// Every fence of the peer's, by stream, and the nodes of its lists since it settled, and
-    /// whether it went by the list `by` (its `Members::key`) or a newer one with every page.
-    pub(super) async fn peer_fences(
-        &self,
-        p: &Peer,
-        by: (u64, u64),
-    ) -> Result<(HashMap<String, Fence>, Vec<u32>, bool)> {
+    /// The peer's fences, every page of them, and whether it goes by the list `by` (its
+    /// `Members::key`).
+    pub(super) async fn peer_fences(&self, p: &Peer, by: (u64, u64)) -> Result<PeerFences> {
         let (mut out, mut after, mut on) = (HashMap::new(), String::new(), BTreeSet::new());
-        let mut goes = true;
+        let (mut goes, mut came, mut forgot) = (true, 0, vec![]);
         loop {
             let ask = Control::Fences {
                 after,
@@ -257,6 +278,8 @@ impl<T: Tenancy> NodeOf<T> {
                 fences,
                 since,
                 list,
+                came: until,
+                forgot: without,
                 next,
             } = serde_json::from_slice(&f.body)?
             else {
@@ -265,10 +288,20 @@ impl<T: Tenancy> NodeOf<T> {
             // (two lists of one version are the configs' of two nodes, or two operators')
             goes &= list == by || list.0 > by.0;
             on.extend(since);
+            came = came.max(until);
+            forgot.extend(without);
             out.extend(fences.into_iter().map(|f| (f.stream.clone(), f)));
             match next {
                 Some(n) => after = n,
-                None => return Ok((out, on.into_iter().collect(), goes)),
+                None => {
+                    return Ok(PeerFences {
+                        fences: out,
+                        since: on.into_iter().collect(),
+                        goes,
+                        came,
+                        forgot,
+                    });
+                }
             }
         }
     }
