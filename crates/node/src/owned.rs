@@ -13,6 +13,7 @@
 //! longer on its log), without touching the store: like a delete, a truncation is logical, and
 //! the bytes go when their segments do.
 
+use crate::proto::Fence;
 use crate::summary::Db;
 use anyhow::{Context, Result, bail};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -437,6 +438,31 @@ impl Copies {
             }
         }
         Ok(out)
+    }
+
+    /// The fences of the `max` records past the name `after` (`fences`, a page of it), each with
+    /// the epoch of the owner whose log the copy took (0: none), and the last name looked at, None
+    /// once there is no record past it.
+    pub fn fences_page(&self, after: &str, max: usize) -> Result<(Vec<Fence>, Option<String>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let tx = self.db().begin_read()?;
+        let t = tx.open_table(TABLE)?;
+        let (mut out, mut looked) = (vec![], None);
+        let mut past = t.range::<&str>((Excluded(after), Unbounded))?;
+        for r in past.by_ref().take(max.max(1)) {
+            let (k, v) = r?;
+            let c = decode_named(k.value(), v.value())?;
+            if c.fence != 0 {
+                out.push(Fence {
+                    stream: k.value().to_string(),
+                    fence: c.fence,
+                    owner: c.rank(),
+                });
+            }
+            looked = Some(k.value().to_string());
+        }
+        let more = past.next().transpose()?.is_some();
+        Ok((out, looked.filter(|_| more)))
     }
 
     /// The node's copy of the stream (an empty one if it has none). A record that does not
@@ -1004,6 +1030,40 @@ mod props_owned {
     }
 
     proptest! {
+        /// Why (OwnedWriter rule `empty_asks`): a node that lost its disk learns from these pages
+        /// which streams an owner fenced. A record a page's end passed over is a stream whose
+        /// owner it takes a plain writer beside; a page that never says it is the last holds the
+        /// node up. The pages in turn, of any size, are every fence once, each with its owner.
+        #[test]
+        fn the_pages_of_the_fences_are_every_fence_once(
+            held in prop::collection::btree_map("[a-c]{1,3}", copy(), 0..12),
+            max in 0usize..5,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
+            let copies = Copies::open(&db, dir.path()).unwrap();
+            let tx = copies.db().begin_write().unwrap();
+            for (s, c) in &held {
+                tx.open_table(TABLE).unwrap().insert(s.as_str(), c.encode().as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+            let (mut got, mut after) = (vec![], String::new());
+            for page in 0.. {
+                let (fences, next) = copies.fences_page(&after, max).unwrap();
+                prop_assert!(fences.len() <= max.max(1) && page <= held.len());
+                got.extend(fences);
+                match next {
+                    Some(n) => after = n,
+                    None => break,
+                }
+            }
+            let all: Vec<Fence> = (held.iter())
+                .filter(|(_, c)| c.fence > 0)
+                .map(|(s, c)| Fence { stream: s.clone(), fence: c.fence, owner: c.rank() })
+                .collect();
+            prop_assert_eq!(got, all);
+        }
+
         /// Why: a fence read back wrong after a restart lets a superseded owner write again,
         /// and runs read back wrong put a loser's entry on the log. A record reads back as
         /// it was written, and one damaged anywhere, cut short or longer, reads as nothing.

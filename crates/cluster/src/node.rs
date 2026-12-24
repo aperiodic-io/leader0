@@ -26,11 +26,10 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod fences;
 mod follow;
-
 mod list_streams;
 mod lists;
-
 mod peer;
 
 mod placed;
@@ -816,6 +815,15 @@ pub struct NodeOf<T: Tenancy> {
     asked_by: parking_lot::Mutex<Ids>,
     /// It asked its peers' lists since it started (`Node::look`).
     looked: std::sync::atomic::AtomicBool,
+    /// The node started with nothing and has not taken every peer's fences (`take_fences`).
+    unfenced: std::sync::atomic::AtomicBool,
+    /// The peers whose fences it took since, while it is so, each with the nodes its lists since
+    /// it settled name (`ControlResp::Fences`), and the list this node went by.
+    fences_from: parking_lot::Mutex<(Weak<Members>, fences::Heard)>,
+    /// Held while the node takes its peers' fences: one at a time.
+    fencing: tokio::sync::Mutex<()>,
+    /// The times it asked for them.
+    fence_rounds: AtomicU64,
     /// It started on its config's list, and held nothing (`Node::missed`).
     began_empty: bool,
     /// The list each peer said it goes by at this node's last ask (`Node::repair_peer`), by
@@ -1041,6 +1049,10 @@ impl<T: Tenancy> NodeOf<T> {
         let began_empty = unlisted && holds_nothing(&local);
         let fresh =
             unlisted && local.store.frontiers(None).is_empty() && local.cfg.peers.is_empty();
+        // (one on a new disk may have held a stream's fence and lost it with the disk before)
+        // (with no peer to ask, it waits for none while it runs, nor once a list gives it some.
+        // Its mark stays: started again with peers in its config, it asks them)
+        let unfenced = local.store.db().unfenced()? && !fresh;
         let (members, handed_off, since, forgot) = members_of(&local)?;
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
         // at everything first
@@ -1072,6 +1084,10 @@ impl<T: Tenancy> NodeOf<T> {
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             filled: Default::default(),
             looked: std::sync::atomic::AtomicBool::new(fresh),
+            unfenced: std::sync::atomic::AtomicBool::new(unfenced),
+            fences_from: Default::default(),
+            fencing: Default::default(),
+            fence_rounds: Default::default(),
             began_empty,
             peer_lists: Default::default(),
             peers_newest: Default::default(),
@@ -2134,6 +2150,7 @@ impl<T: Tenancy> NodeOf<T> {
                     epoch: Self::delete_as(self, &stream, owner).await?,
                 }
             }
+            Control::Fences { after, max } => self.fences(&after, max)?,
             c @ (Control::Promise { .. } | Control::Own { .. } | Control::Owned { .. }) => {
                 self.owned_control(c, ident).await?
             }
@@ -2547,7 +2564,6 @@ impl<T: Tenancy> NodeOf<T> {
             return vec![];
         }
         let (m, me) = (self.members(), self.local.cfg.id);
-        let mut old = self.old_peers.lock();
         let mut out: Vec<Arc<Peer>> = Vec::new();
         for l in &since {
             for id in placed_by(stream, &l.nodes, &l.rules) {
@@ -2555,18 +2571,23 @@ impl<T: Tenancy> NodeOf<T> {
                 if id == me || targets.iter().any(seen) || out.iter().any(seen) {
                     continue;
                 }
-                let have = m.peers.iter().chain(old.iter()).find(|p| seen(p)).cloned();
-                let p = have.or_else(|| {
-                    let n = l.nodes.iter().find(|n| n.id == id)?;
-                    let p = peers_of(&self.local.cfg, std::slice::from_ref(n), &[]).ok()?;
-                    let p = p.into_iter().next()?;
-                    old.push(p.clone());
-                    Some(p)
-                });
-                out.extend(p);
+                out.extend(self.listed_peer(&m, l, id));
             }
         }
         out
+    }
+
+    /// The peer `id` of the list `l`, one `m` leaves out included.
+    fn listed_peer(&self, m: &Members, l: &Listed, id: u32) -> Option<Arc<Peer>> {
+        let mut old = self.old_peers.lock();
+        let have = (m.peers.iter().chain(old.iter())).find(|p| p.cfg.id == id);
+        have.cloned().or_else(|| {
+            let n = l.nodes.iter().find(|n| n.id == id)?;
+            let p = peers_of(&self.local.cfg, std::slice::from_ref(n), &[]).ok()?;
+            let p = p.into_iter().next()?;
+            old.push(p.clone());
+            Some(p)
+        })
     }
 
     /// This node stores the stream: it is one of the stream's nodes.
@@ -3124,6 +3145,11 @@ impl<T: Tenancy> NodeOf<T> {
             looked = false;
         }
         if looked {
+            // (with its first look, the peers' fences if it lost its own: one that goes down
+            // before the node's first plain write holds none up. What is missing is asked again)
+            if !was && let Err(e) = self.take_fences(None).await {
+                tracing::warn!("the peers' fences: {e:#}");
+            }
             self.looked.store(true, Ordering::Release);
         }
         looked
@@ -3780,9 +3806,14 @@ impl<T: Tenancy> NodeOf<T> {
         let _g = self.repair_lock.lock().await;
         let started = crate::clock::now();
         self.prune_acked();
-        self.look(false).await;
+        let looked = self.look(false).await;
         let mut fetched = 0;
         let mut errors = Vec::new();
+        // (not by a list that may be older than its peers')
+        if looked && let Err(e) = self.take_fences(None).await {
+            // (no error of the pass: a peer of a version without them holds up no settle)
+            tracing::warn!("the peers' fences: {e:#}");
+        }
         let m = self.members();
         let (more, follow_errors, waits) = self.follow_peers(&m).await;
         fetched += more;

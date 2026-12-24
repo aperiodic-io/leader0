@@ -133,6 +133,14 @@ struct State {
     /// stream was claimed before (`decide::claim_need`).
     logged: [u8; CLAIMS],
     owns: [bool; CLAIMS],
+    /// Per claim: nodes whose promise a wipe took from them, not from the claim that counted it;
+    /// and nodes whose promise the claim saw stand once it had all it needs (`asks_twice`).
+    lost: [u8; CLAIMS],
+    stands: [u8; CLAIMS],
+    /// The node wiped after a promise, till it asked another node (`empty_asks`); and whether that
+    /// node told it a fence.
+    empty: u8,
+    told: u8,
     /// Nodes that go by a list naming the stream's owned class (`Rules::owned`), each taken
     /// at its own time, and those the claim's node heard going by it (`peers_newest`).
     cls: u8,
@@ -185,6 +193,14 @@ struct Rules {
     /// a node that starts empty (`fresh`, which counts as looked), an open finding
     /// (`MC_owned_writer_class_wiped_fresh`, spec/OWNED.md §4.1).
     restart_looks: bool,
+    /// A node that started empty takes no plain write of a stream before it asked another of its
+    /// nodes for the stream's fence, and refuses it if there is one (`NodeOf::take_fences`).
+    empty_asks: bool,
+    /// A claim that found no owner's log asks each node for its promise a second time once it has
+    /// them all, and owns the stream once each gave it again: a node wiped between its promise and
+    /// another's holds no fence, and none it could ask had one to tell it (`Coordinator::stood`,
+    /// and at the node `decide::written_since`).
+    asks_twice: bool,
 }
 
 const ALL: Rules = Rules {
@@ -204,6 +220,8 @@ const ALL: Rules = Rules {
     adopt_clean: true,
     class_settled: true,
     restart_looks: true,
+    empty_asks: true,
+    asks_twice: true,
 };
 
 /// `ALL` with the fence-set rule on.
@@ -235,6 +253,8 @@ struct OwnedWriter {
     class: bool,
     /// A node may be wiped once (`Wipe`).
     wipe: bool,
+    /// A node that promised may be wiped once (`WipePromised`).
+    wipe_promised: bool,
 }
 
 impl OwnedWriter {
@@ -245,7 +265,8 @@ impl OwnedWriter {
     /// Whether node `n` has granted ownership to any claim, or taken an owner's log.
     fn has_promised(&self, s: &State, n: usize) -> bool {
         let bit = 1 << n;
-        s.owner_log[n] != 0 || (0..self.claims).any(|c| s.promised[c] & bit != 0)
+        let promised = |c: usize| s.promised[c] & !s.lost[c] & bit != 0;
+        s.owner_log[n] != 0 || s.told & bit != 0 || (0..self.claims).any(promised)
     }
 
     /// Whether node `n` refuses a claim, from what it holds (`written`) and its copy: no
@@ -329,7 +350,14 @@ impl Model for OwnedWriter {
                 flags(s.saw),
                 flags(s.recorded),
                 flags(s.looked),
-                (flags(s.promised), flags(s.logged)),
+                (
+                    flags(s.promised),
+                    flags(s.logged),
+                    flags(s.lost),
+                    flags(s.stands),
+                    s.empty & bit != 0,
+                    s.told & bit != 0,
+                ),
             )
         };
         let mut order: Vec<usize> = (0..NODES).collect();
@@ -349,12 +377,15 @@ impl Model for OwnedWriter {
         t.deleted = rename(old.deleted);
         t.cls = rename(old.cls);
         t.seen = rename(old.seen);
+        (t.empty, t.told) = (rename(old.empty), rename(old.told));
         for (j, &i) in order.iter().enumerate() {
             t.fence[j] = old.fence[i];
             t.owner_log[j] = old.owner_log[i];
         }
         for c in 0..self.claims {
             t.saw[c] = rename(old.saw[c]);
+            t.lost[c] = rename(old.lost[c]);
+            t.stands[c] = rename(old.stands[c]);
             t.recorded[c] = rename(old.recorded[c]);
             t.looked[c] = rename(old.looked[c]);
             t.promised[c] = rename(old.promised[c]);
@@ -411,8 +442,10 @@ impl Model for OwnedWriter {
                     continue;
                 }
                 let classed = self.class && self.r.class_refuses && s.cls & bit != 0;
+                let ask = self.r.empty_asks && s.empty & bit != 0;
                 if s.evidence & bit == 0
                     && !classed
+                    && !ask
                     && !(self.r.owner_refuses_write && self.has_promised(s, n))
                 {
                     // local admission, or a peer's replication from an origin holding it
@@ -462,6 +495,48 @@ impl Model for OwnedWriter {
                 t.stored |= bit;
                 t.evidence |= bit;
                 out.push(t);
+            }
+        }
+        // WipePromised(n): node `n`, which promised, comes back empty, once. (Not one alone with the
+        // batch: what a one-copy acknowledgement loses with its only disk is no matter of fences.)
+        if self.wipe_promised {
+            for n in 0..NODES {
+                let bit = 1 << n;
+                let kept = s.evidence & bit == 0 || s.stored & !bit != 0;
+                if !s.wiped && s.fence[n] != 0 && kept {
+                    let mut t = *s;
+                    (t.fence[n], t.owner_log[n]) = (0, 0);
+                    (t.stored, t.evidence) = (s.stored & !bit, s.evidence & !bit);
+                    (t.admitted, t.pending) = (s.admitted & !bit, s.pending & !bit);
+                    for c in 0..self.claims {
+                        t.lost[c] |= s.recorded[c] & bit;
+                        t.looked[c] |= s.recorded[c] & bit;
+                    }
+                    (t.empty, t.wiped) = (bit, true);
+                    out.push(t);
+                }
+                // AskAll(n): each other node answers. The fence of the owner whose log one holds,
+                // else the lowest, none if a node holds none: a claim no node handed a log owns
+                // the stream only once every node promised it (`fences::fence_of`).
+                if s.empty & bit != 0 {
+                    let others = || (0..NODES).filter(|&m| m != n);
+                    let owner = others().map(|m| s.owner_log[m]).max().unwrap_or(0);
+                    let least = others().map(|m| s.fence[m]).min().unwrap_or(0);
+                    let mut t = *s;
+                    (t.empty, t.fence[n]) = (0, if owner > 0 { owner } else { least });
+                    t.told |= if t.fence[n] > 0 { bit } else { 0 };
+                    out.push(t);
+                }
+                // Ask(n, m): one of them alone answers, and what fence it holds is taken.
+                for m in (0..NODES).filter(|&m| m != n && s.empty & bit != 0) {
+                    let mut t = *s;
+                    t.empty = 0;
+                    if s.fence[m] > 0 {
+                        t.fence[n] = s.fence[n].max(s.fence[m]);
+                        t.told |= bit;
+                    }
+                    out.push(t);
+                }
             }
         }
         // AdoptClass(n): node `n` goes by the list naming the owned class (`Node::adopt_list`);
@@ -594,8 +669,25 @@ impl Model for OwnedWriter {
                     out.push(t);
                 }
             }
+            // Again(c, n): with the promises it needs, the claim asks each node for its promise
+            // again. A node with a writer's batch by now refuses; one wiped since promises anew.
+            // (A claim that found an owner's log asks nothing: every node was fenced before it.)
+            let enough = s.promised[c].count_ones() >= self.need(s, c);
+            let again = self.wipe_promised && self.r.asks_twice && s.logged[c] == 0;
+            for n in (0..NODES).filter(|_| again && enough && !s.owns[c]) {
+                let bit = 1 << n;
+                let e = self.epoch(c, s);
+                if s.promised[c] & !s.stands[c] & !s.evidence & bit != 0 && s.fence[n] <= e {
+                    let mut t = *s;
+                    t.fence[n] = e;
+                    t.stands[c] |= bit;
+                    t.lost[c] &= !bit;
+                    out.push(t);
+                }
+            }
             // Own(c): the promises the claim needs, not a partial promise.
-            if !s.owns[c] && s.promised[c].count_ones() >= self.need(s, c) {
+            let stood = !again || s.stands[c].count_ones() >= self.need(s, c);
+            if !s.owns[c] && enough && stood {
                 let mut t = *s;
                 t.owns[c] = true;
                 out.push(t);
@@ -641,6 +733,7 @@ fn run_writer(
         stale: false,
         class: false,
         wipe: false,
+        wipe_promised: false,
     })
 }
 
@@ -659,6 +752,25 @@ fn run_k(r: Rules, k: u32) -> CheckResult {
         stale: false,
         class: false,
         wipe: false,
+        wipe_promised: false,
+    })
+}
+
+/// `run_k` with a node wiped once after it promised.
+fn run_wiped_promised(r: Rules) -> CheckResult {
+    check_safety(&OwnedWriter {
+        r,
+        claims: 2,
+        retention: false,
+        lifecycle: false,
+        extended: true,
+        k: 1,
+        shortcut: true,
+        exclusive_first: true,
+        stale: false,
+        class: false,
+        wipe: false,
+        wipe_promised: true,
     })
 }
 
@@ -676,6 +788,7 @@ fn run_classed(r: Rules) -> CheckResult {
         stale: false,
         class: true,
         wipe: false,
+        wipe_promised: false,
     })
 }
 
@@ -693,6 +806,7 @@ fn run_classed_wiped(r: Rules) -> CheckResult {
         stale: false,
         class: true,
         wipe: true,
+        wipe_promised: false,
     })
 }
 
@@ -710,6 +824,7 @@ fn run_k_recreated(r: Rules) -> CheckResult {
         stale: true,
         class: false,
         wipe: false,
+        wipe_promised: false,
     })
 }
 
@@ -1085,6 +1200,21 @@ pub fn cases() -> Vec<Case> {
             Some("ExclusiveMode"),
             || run_classed_wiped(fs(|r| r.restart_looks = false)),
         ),
+        // A node that promised, wiped and back empty, takes a plain write beside the owner, unless it
+        // asks another node first and a claim checks its promises stand.
+        w("owned_writer/MC_owned_writer_wiped_promised", None, || {
+            run_wiped_promised(FENCE_SET)
+        }),
+        w(
+            "owned_writer/MC_owned_writer_wiped_promised_unasked",
+            Some("ExclusiveMode"),
+            || run_wiped_promised(fs(|r| r.empty_asks = false)),
+        ),
+        w(
+            "owned_writer/MC_owned_writer_wiped_promised_once",
+            Some("ExclusiveMode"),
+            || run_wiped_promised(fs(|r| r.asks_twice = false)),
+        ),
         // The same rule while the copies change: on a raise every old node is in the new list,
         // so a claim of all of it meets the writer's node even with the stale follow; on a
         // shrink the writer's node may leave, and only the fresh follow carries its evidence.
@@ -1130,6 +1260,7 @@ mod tests {
             stale: false,
             class: false,
             wipe: false,
+            wipe_promised: false,
         };
         let s = State::default();
         assert!(m.refuses(true, &s, 0, true));
@@ -1159,6 +1290,7 @@ mod tests {
             stale: false,
             class: false,
             wipe: false,
+            wipe_promised: false,
         };
 
         let mut s = State {
@@ -1190,6 +1322,7 @@ mod tests {
             stale: false,
             class: false,
             wipe: false,
+            wipe_promised: false,
         };
         let with = |n: usize| State {
             stored: 1 << n,
@@ -1255,6 +1388,7 @@ mod tests {
             stale: false,
             class: false,
             wipe: false,
+            wipe_promised: false,
         };
         let s = State::default();
         let needs = |r: Rules| [1, 2, 3].map(|k| m(k, r).need(&s, 0));
@@ -1310,7 +1444,7 @@ mod tests {
     /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
     /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
     /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
-    const DISTINCT: [(&str, usize); 37] = [
+    const DISTINCT: [(&str, usize); 40] = [
         ("owned_writer/MC_owned_writer", 53257),
         ("owned_writer/MC_owned_writer_claimed", 1115),
         ("owned_writer/MC_owned_writer_look_first", 2683),
@@ -1343,6 +1477,12 @@ mod tests {
         ("owned_writer/MC_owned_writer_class_by_promisers", 33059),
         ("owned_writer/MC_owned_writer_class_wiped", 333827),
         ("owned_writer/MC_owned_writer_class_wiped_fresh", 406235),
+        ("owned_writer/MC_owned_writer_wiped_promised", 604145),
+        (
+            "owned_writer/MC_owned_writer_wiped_promised_unasked",
+            478131,
+        ),
+        ("owned_writer/MC_owned_writer_wiped_promised_once", 172721),
         ("owned_writer/MC_owned_writer_copies_k1", 6522),
         ("owned_writer/MC_owned_writer_copies_k1_stale", 23286),
         ("owned_writer/MC_owned_writer_copies_k1_short", 23298),

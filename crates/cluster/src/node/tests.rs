@@ -2910,7 +2910,13 @@ mod model_settle_order {
                     addr: "tcp://127.0.0.1:1".into(),
                 }];
             }
-            let mut n = Node::open(cfg.clone()).await.unwrap();
+            // (as if it had its peers' fences: without, it takes no plain batch while none answers)
+            let open = async |cfg: &NodeConfig| {
+                let n = Node::open(cfg.clone()).await.unwrap();
+                n.unfenced.store(false, Ordering::Release);
+                n
+            };
+            let mut n = open(&cfg).await;
             let write = async |n: &Arc<Node>| {
                 let log = LogId {
                     stream: "plain".into(),
@@ -2928,7 +2934,7 @@ mod model_settle_order {
                 "a batch before it started" => {
                     write(&n).await;
                     drop(n);
-                    n = Node::open(cfg).await.unwrap();
+                    n = open(&cfg).await;
                 }
                 "an owner's log" => {
                     n.local.owned_control(own(None, 1)).await.unwrap();
@@ -8499,13 +8505,11 @@ mod model_acked {
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                         // (a list, as a peer answers a node that looks before its first
                         // acknowledgement, rule `restart_looks`)
-                        let placement = || {
-                            serde_json::from_slice::<Control>(&f.body)
-                                .is_ok_and(|c| matches!(c, Control::Placement { .. }))
-                        };
-                        if f.kind == Kind::Control && placement() {
+                        if f.kind == Kind::Control
+                            && let Some(r) = crate::node::tests::empty_peer_answer(&f.body)
+                        {
                             let mut out = BytesMut::new();
-                            let r = Frame::new(Kind::ControlResp, f.req_id, super::list_answer());
+                            let r = Frame::new(Kind::ControlResp, f.req_id, r);
                             r.encode_into(&mut out);
                             s.write_all(&out).await.unwrap();
                             continue;
@@ -9323,13 +9327,10 @@ mod model_replicate_many {
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                         // (a list, as a peer answers a node that looks before its first
                         // acknowledgement)
-                        let placement = || {
-                            serde_json::from_slice::<Control>(&f.body)
-                                .is_ok_and(|c| matches!(c, Control::Placement { .. }))
-                        };
-                        if f.kind == Kind::Control && placement() {
+                        if f.kind == Kind::Control
+                            && let Some(r) = crate::node::tests::empty_peer_answer(&f.body)
+                        {
                             let mut out = BytesMut::new();
-                            let r = crate::node::tests::list_answer();
                             Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
                             s.write_all(&out).await.unwrap();
                             continue;
@@ -9824,6 +9825,11 @@ mod props_reask {
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                         let (kind, body) = match f.kind {
                             Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            // (what fences it holds is another question)
+                            _ if f.body.starts_with(b"{\"op\":\"fences\"") => (
+                                Kind::ControlResp,
+                                super::empty_peer_answer(&f.body).unwrap(),
+                            ),
                             _ => {
                                 count.fetch_add(1, Ordering::Relaxed);
                                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -9989,6 +9995,11 @@ mod props_reask {
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                         let (kind, body) = match f.kind {
                             Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            // (what fences it holds is another question)
+                            _ if f.body.starts_with(b"{\"op\":\"fences\"") => (
+                                Kind::ControlResp,
+                                super::empty_peer_answer(&f.body).unwrap(),
+                            ),
                             Kind::Control => {
                                 count.fetch_add(1, Ordering::Relaxed);
                                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -10640,6 +10651,25 @@ mod model_owned_class {
         drop(gate);
         let said = format!("{:#}", adopt.await.unwrap().unwrap_err());
         assert!(said.contains("holds a plain writer's batch"), "{said}");
+    }
+}
+
+/// What a peer that holds nothing answers a node that starts, before its first acknowledgement:
+/// its list (`list_answer`), and that it holds no fence. None: another request.
+pub(crate) fn empty_peer_answer(asked: &[u8]) -> Option<Bytes> {
+    match serde_json::from_slice(asked).ok()? {
+        Control::Placement { .. } => Some(list_answer()),
+        Control::Fences { .. } => {
+            let none = ControlResp::Fences {
+                fences: vec![],
+                since: vec![],
+                // (newer than the asker's: it does not know that one's digest)
+                list: (u64::MAX, 0),
+                next: None,
+            };
+            Some(Bytes::from(serde_json::to_vec(&none).unwrap()))
+        }
+        _ => None,
     }
 }
 

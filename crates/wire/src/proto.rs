@@ -1896,6 +1896,14 @@ pub enum Control {
     Owned {
         stream: String,
     },
+    /// The fences this node holds of owned streams, by name past `after`, `max` of them looked at:
+    /// `ControlResp::Fences`. A peer's that started with an empty data directory, and takes no
+    /// plain write of a stream before it knows whether an owner fenced it (OwnedWriter rule
+    /// `empty_asks`). A node before it answers an error, which tells the asker nothing.
+    Fences {
+        after: String,
+        max: u32,
+    },
 }
 
 impl Control {
@@ -2126,9 +2134,36 @@ pub fn decode_owner<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<(T, Byt
 /// name are read to their end (`store::position`).
 pub type WireCursor = Vec<(String, u64, u64)>;
 
+/// A node's fence of an owned stream (`ControlResp::Fences`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fence {
+    pub stream: String,
+    /// The highest epoch the node promised, or took a log of.
+    pub fence: u64,
+    /// The epoch of the owner whose log the node took; 0: it took none.
+    #[serde(default)]
+    pub owner: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlResp {
+    /// `Control::Fences`: those of a page, a deleted stream's left out, and the name to ask past
+    /// for the next (None: the last page).
+    Fences {
+        fences: Vec<Fence>,
+        /// The nodes of the lists the node went by since it last settled: none, it settled. One
+        /// that has not may be new to a stream an owner holds, whose nodes these are: that it
+        /// names no fence of it says nothing till they were asked too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        since: Vec<u32>,
+        /// The version of the list the node goes by, and a digest of its nodes and rules. One on
+        /// another list than the asker's, and no newer one, may be new to a stream by the
+        /// asker's, and does not say so.
+        list: (u64, u64),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
     Status(Status),
     Read {
         events: Vec<Event>,
