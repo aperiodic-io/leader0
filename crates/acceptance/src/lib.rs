@@ -112,6 +112,13 @@ impl std::fmt::Debug for Ext {
     }
 }
 
+/// Where cargo put this suite's build, and the binaries beside it: `debug` in its target
+/// directory, whichever that is. (The suite itself is in its `deps`.)
+pub fn built_dir() -> PathBuf {
+    let suite = std::env::current_exe().unwrap();
+    suite.ancestors().nth(2).unwrap().into()
+}
+
 /// The node's binary: `LEADER0_NODE_BIN`, else the one cargo built for this test.
 pub fn node_bin() -> &'static Path {
     static BIN: LazyLock<PathBuf> = LazyLock::new(|| {

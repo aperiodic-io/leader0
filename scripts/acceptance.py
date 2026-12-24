@@ -17,7 +17,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from unittest import mock
 
 CORE, AGENTS = "crates/cluster/tests/acceptance/features/", "crates/acceptance-agents/features/"
 SKIP = "not @nightly and not @stress and not @memory and not @disk and not @upgrade"
@@ -82,6 +84,11 @@ def tracked():
     return {f: open(f).read() for f in files}
 
 
+def target():
+    """Cargo's target directory, where it is told of one."""
+    return Path(os.environ.get("CARGO_TARGET_DIR") or "target").resolve()
+
+
 def python():
     """A virtual environment of what the agents' scenarios import, kept by the pins' hash."""
     pins = hashlib.sha256(" ".join(PIP).encode() + b"".join(Path(r).read_bytes() for r in HASHED)).hexdigest()[:12]
@@ -104,9 +111,10 @@ def build(suites):
             must("cargo", "build", "--locked", *BUILDS[s])
     for p in dict.fromkeys(SUITES[s][1] for s in suites):
         must("cargo", "test", "--locked", "-p", p, "--test", "acceptance", "--no-run")
-    if not Path("target/debug/packs-s3-server").exists():
-        must("cargo", "build", "--release", "--locked", "--manifest-path", "crates/acceptance/s3-server/Cargo.toml", "--target-dir", "target/s3-server")
-        must("cp", "target/s3-server/release/packs-s3-server", "target/debug/")
+    at = target()
+    if not (at / "debug/packs-s3-server").exists():
+        must("cargo", "build", "--release", "--locked", "--manifest-path", "crates/acceptance/s3-server/Cargo.toml", "--target-dir", f"{at}/s3-server")
+        must("cp", f"{at}/s3-server/release/packs-s3-server", f"{at}/debug/")
 
 
 def tags(expression, features):
@@ -120,7 +128,7 @@ def run(suite, files):
     """The suite's scenarios, of `files` alone if there are any: what failed."""
     features, package, runs = SUITES[suite]
     env = {"LEADER0_ACCEPTANCE_PORT_BASE": os.environ.get("LEADER0_ACCEPTANCE_PORT_BASE", "16100")}
-    debug = Path("target/debug").resolve()
+    debug = target() / "debug"
     env["LEADER0_GATEWAY_BIN"] = str(debug / "leader0-gateway-community")
     if suite != "agents":
         del env["LEADER0_GATEWAY_BIN"]
@@ -187,6 +195,13 @@ def test():
     cuts = CORE + "lostwrites.feature"
     assert not any("not @lostwrites" in tags for s in SUITES.values() for _, tags in s[2])
     assert cuts in reached(["crates/storage/src/log.rs"], {cuts: Path(cuts).read_text()})
+    # cargo's target directory is where the binaries are looked for, and the S3 stand-in put
+    with tempfile.TemporaryDirectory() as t:
+        with mock.patch.dict(os.environ, CARGO_TARGET_DIR=t), mock.patch.object(sys.modules[__name__], "must") as must, mock.patch.object(sys.modules[__name__], "sh", return_value=0) as sh:
+            build(["node"])
+            assert must.call_args_list[-2].args[-1] == f"{t}/s3-server"
+            assert must.call_args.args == ("cp", f"{t}/s3-server/release/packs-s3-server", f"{t}/debug/")
+            assert run("node", []) == [] and sh.call_args.kwargs["LEADER0_NODE_BIN"] == f"{t}/debug/leader0-node-single"
     print("scripts/acceptance.py: ok")
 
 

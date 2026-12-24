@@ -17,17 +17,20 @@ impl Drop for S3 {
     }
 }
 
+/// Where the S3 stand-in is, built beside the suite's other binaries (scripts/acceptance.py).
+fn s3_built() -> PathBuf {
+    built_dir().join("packs-s3-server")
+}
+
 /// The S3 stand-in (s3-server), built once: its own workspace and lockfile,
-/// built into the workspace's target directory.
+/// built into the suite's target directory.
 pub fn s3_server() -> PathBuf {
-    // (built beside the suite's other binaries, as CI's acceptance-build does:
-    // scripts/acceptance-bins.sh)
-    let built = repo().join("target/debug/packs-s3-server");
+    let built = s3_built();
     if built.exists() {
         return built;
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("s3-server");
-    let target = repo().join("target/s3-server");
+    let target = built_dir().with_file_name("s3-server");
     // (the cargo that built this binary, with its own rustc: a toolchain's cargo runs the
     // `rustc` on PATH, rustup's, which picks no toolchain for a build script outside the
     // repository on a machine with no default. Built elsewhere and restored from a cache, as
@@ -209,5 +212,17 @@ pub async fn cursor_reads_all_within(w: &mut Mesh, secs: u64, stream: String) {
             assert!(Instant::now() < deadline, "node {i}: {seqs:?}");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Why: cargo's target directory may be another than the repository's `target` (a worktree's,
+    /// `CARGO_TARGET_DIR`): the stand-in is looked for where the suite itself was built.
+    #[test]
+    fn the_s3_stand_in_is_beside_the_suites_binaries() {
+        let suite = std::env::current_exe().unwrap();
+        let built = suite.parent().unwrap().parent().unwrap();
+        assert_eq!(super::s3_built().parent(), Some(built));
     }
 }

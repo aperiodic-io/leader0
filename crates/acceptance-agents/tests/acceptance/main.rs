@@ -48,7 +48,7 @@ use steps::*;
 #[tokio::main]
 async fn main() {
     const NODE: &str = "LEADER0_NODE_BIN";
-    let core_node = repo().join("target/debug/leader0-node");
+    let core_node = built_dir().join("leader0-node");
     if std::env::var_os(NODE).is_none() {
         // (Core's steps start the node the variable names, else Core's own)
         let agents = core_node.with_file_name("leader0-node-core-agents");
