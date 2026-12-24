@@ -188,6 +188,8 @@ pub struct Mesh {
     /// A consumer that read its stream's first event, and keeps where the stream is.
     pub reading: Option<(String, leader0_client::Consumer)>,
     pub writers: Vec<WriterState>,
+    /// The nodes' public keys (node_keys.feature).
+    pub node_keys: Vec<String>,
     pub subs: Vec<(SubLog, Arc<AtomicBool>)>,
     /// A reader reading a stream from its start over and over (catch-up.feature): what stops
     /// it, and the events it read.
@@ -1707,7 +1709,7 @@ pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
     match how.as_str() {
         "stopped" => stop(w, i).await,
         "started" => start(w, i).await,
-        // (a node with peers acknowledges nothing till one answered it, `restart_looks`)
+        // (a node with peers acknowledges nothing till enough answered it, `restart_looks`)
         "started and has heard its peers" => {
             start(w, i).await;
             looked_within(w, i, 10).await;
@@ -1801,6 +1803,29 @@ pub async fn resumed_past_a_writer(w: &mut Mesh, stream: String, writer: String,
         let sdk = leader0_client::Client::connect(&addrs, &w.token).unwrap();
         let mut r = sdk.consumer_at(&stream, [(log.clone(), 2)].into());
         assert_eq!(r.poll(1 << 20).await.unwrap().len(), n, "{addrs:?}");
+    }
+}
+
+/// A reader opened at the time noted: one a node, each from a client given the nodes in another
+/// order, which asks another of them first.
+#[then(
+    regex = r#"^a reader of stream "([\w/-]+)" that starts at the noted time delivers (\d+) events?, whichever node it asks first$"#
+)]
+pub async fn read_from_the_noted_time(w: &mut Mesh, stream: String, n: usize) {
+    let mut addrs: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
+    for _ in 0..addrs.len() {
+        addrs.rotate_left(1);
+        let sdk = leader0_client::Client::connect(&addrs, &w.token).unwrap();
+        let start = leader0_client::Start::Time(w.noted_us.div_ceil(1000));
+        let mut r = sdk.consumer(&stream, "reader", start).await.unwrap();
+        let mut got = 0;
+        loop {
+            match r.poll(1 << 20).await.unwrap().len() {
+                0 => break,
+                more => got += more,
+            }
+        }
+        assert_eq!(got, n, "{addrs:?}");
     }
 }
 
@@ -3166,6 +3191,7 @@ pub async fn tenant_commits(w: &mut Mesh, tenant: String, stream: String, seq: u
         stream: stream.clone(),
         cursor: vec![(writer.into(), 1, seq)],
         generation: 0,
+        missed: vec![],
     };
     mc.control(0, &commit("tenant-writer")).await.unwrap();
     let e = mc.control(0, &commit("nobody")).await.unwrap_err();
@@ -3487,6 +3513,7 @@ pub async fn commit_at(w: &mut Mesh, group: String, seq: u64, i: usize) {
         stream: ws.stream.clone(),
         cursor: vec![(ws.name.clone(), ws.epoch, seq)],
         generation: 0,
+        missed: vec![],
     };
     w.client().control(i, &c).await.unwrap();
 }
@@ -4233,6 +4260,7 @@ pub async fn key_commit(
         stream: stream.into(),
         cursor,
         generation: 0,
+        missed: vec![],
     };
     mc.control(i, &commit).await.map(drop)
 }
@@ -5681,6 +5709,7 @@ pub async fn sessions(w: &mut Mesh, n: usize, batches: u64, prefix: String, node
             stream: ws.stream.clone(),
             cursor: vec![(ws.name.clone(), ws.epoch, ws.acked)],
             generation: 0,
+            missed: vec![],
         };
         w.client().control(node, &c).await.unwrap();
     }
@@ -6248,6 +6277,55 @@ pub async fn chunked_once(w: &mut Mesh, stream: String, kib: usize) {
             "not the event sent"
         );
     }
+}
+
+/// A chunked consumer of `group` that begins inside the event of `chunked_through` in `writer`'s
+/// log, past its first chunk: it passes the event over, and commits past it.
+#[when(
+    regex = r#"^a chunked consumer of reader group "(\w+)" begins inside writer "(\w+)"'s event of stream "([\w/-]+)", delivers nothing and commits$"#
+)]
+pub async fn chunked_begins_inside(w: &mut Mesh, group: String, writer: String, stream: String) {
+    let end = sdk(w).end(&stream).await.unwrap();
+    let log = end.keys().find(|l| l.writer == writer).expect("its log");
+    let inside = [(log.clone(), 1)].into();
+    (sdk(w).commit(&group, &stream, &inside).await).unwrap();
+    assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
+}
+
+/// Another process of `group`, twice: the first delivers what the group has yet to have.
+#[then(
+    regex = r#"^a chunked consumer of reader group "(\w+)" restarted on stream "([\w/-]+)" delivers the event of (\d+) KiB, and one restarted after it nothing$"#
+)]
+pub async fn chunked_other_copy(w: &mut Mesh, group: String, stream: String, kib: usize) {
+    let end = sdk(w).end(&stream).await.unwrap();
+    let got = chunked_resumes(w, &stream, &group, &end).await;
+    assert_eq!(got.len(), 1);
+    assert!(
+        got[0].payload[..] == large_event(0, kib << 10)[..],
+        "not the event sent"
+    );
+    assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
+}
+
+/// The events a consumer of `group` started now delivers up to `end`, where it commits.
+async fn chunked_resumes(
+    w: &Mesh,
+    stream: &str,
+    group: &str,
+    end: &leader0_client::Cursor,
+) -> Vec<leader0_client::Event> {
+    let start = leader0_client::Start::Committed {
+        or: Box::new(leader0_client::Start::Beginning),
+    };
+    let mut c = sdk(w).consumer(stream, group, start).await.unwrap();
+    c.set_chunked(true);
+    let (mut got, deadline) = (vec![], Instant::now() + Duration::from_secs(60));
+    while !(end.iter()).all(|(l, at)| c.cursor().get(l).is_some_and(|x| x >= at)) {
+        assert!(Instant::now() < deadline, "not caught up");
+        got.extend(c.poll(1 << 20).await.unwrap());
+    }
+    c.commit().await.unwrap();
+    got
 }
 
 /// A chunked producer that is gone once the first stored event of a large one, as the SDK cut it,
@@ -8210,6 +8288,86 @@ pub async fn place(w: &mut Mesh, all: String, without: String, copies: String, c
     );
 }
 
+/// Each node's own key, as an operator makes it (`node-key`) and writes it in its config, and the
+/// list of every node with their public halves.
+#[when(regex = r"^the operator gives each node a key, and every node the list with their keys$")]
+pub async fn keys_given(w: &mut Mesh) {
+    for i in 0..w.n {
+        let out = std::process::Command::new(node_bin())
+            .arg("node-key")
+            .output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let made: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        w.node_keys.push(made["public"].as_str().unwrap().into());
+        w.kill(i);
+        let p = w.root().join(format!("node-{i}.json"));
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        v["node_key"] = made["node_key"].clone();
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.start(i);
+        w.wait_ready(i).await;
+    }
+    place_keys(w, None);
+}
+
+fn place_keys(w: &Mesh, without: Option<usize>) {
+    let keys = (0..w.n).filter(|&i| Some(i) != without);
+    let keys: serde_json::Map<_, _> = keys
+        .map(|i| (i.to_string(), w.node_keys[i].clone().into()))
+        .collect();
+    let list = serde_json::json!({ "nodes": members(w, 0..w.n), "target_copies": 3, "keys": keys });
+    let said = match without {
+        None => run_place(w, list),
+        // (it stays in the list, which the other nodes would refuse it by: the operator must mean it)
+        Some(i) => {
+            let (ok, said, err) = try_place(w, list.clone(), false);
+            assert!(!ok, "{said}");
+            let named = err.contains(&format!("no key of nodes [{i}]"));
+            assert!(named && err.contains("--force"), "{err}");
+            let (ok, said, err) = try_place(w, list, true);
+            assert!(ok, "{said}{err}");
+            said
+        }
+    };
+    assert!(
+        said.contains(&format!("with {0} of {0} nodes", w.n)),
+        "{said}"
+    );
+}
+
+#[when(regex = r"^the operator gives every node the list without node (\d+)'s key, by force$")]
+pub async fn key_revoked(w: &mut Mesh, i: usize) {
+    place_keys(w, Some(i));
+}
+
+#[then(
+    regex = r"^within (\d+) seconds an append through node (\d+) that asks for (\d+) copies is not acknowledged$"
+)]
+pub async fn append_alone(w: &mut Mesh, secs: u64, i: usize, copies: u8) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    for epoch in 1.. {
+        let log = LogId {
+            stream: "refused".into(),
+            writer: "w".into(),
+            epoch,
+        };
+        let b = Batch::encode_keyed(&log, 0, &[(1, b"", b"x")]).unwrap();
+        let f = one_node_client(w)
+            .call(i, Kind::Append, encode_append(copies, &b))
+            .await;
+        let ack = f.map(|f| leader0_wire::proto::parse_frame_ack(&f).unwrap());
+        if !ack.is_ok_and(|a| a.is_success()) {
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "node {i}'s peers still take its batches"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A list of every node that makes a class of streams owned (`Rules::owned`, scheme 2), as an
 /// operator writes it.
 #[when(
@@ -8230,7 +8388,7 @@ pub async fn place_owned(w: &mut Mesh, n: usize, class: String) {
     tokio::time::sleep(Duration::from_secs(3)).await;
 }
 
-/// A node restarted with what it held says nothing more of a stream till it heard a peer
+/// A node restarted with what it held says nothing more of a stream till it heard half its list
 /// (Placement rule `restart_looks`): it has, within the bound (`leader0_looked`).
 /// A read of a stream it holds nothing of has a node that has not looked ask (an append does
 /// too): a node whose repair passes do not run looks at a client's first request.
@@ -8242,7 +8400,7 @@ pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     while metric(w, node, "leader0_looked").await != 1 {
         assert!(
             Instant::now() < deadline,
-            "node {node} has not heard a peer"
+            "node {node} has not heard enough of its list"
         );
         let read = Control::ReadCursor {
             stream: "nothing-yet".into(),

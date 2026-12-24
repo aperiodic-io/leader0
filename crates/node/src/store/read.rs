@@ -572,8 +572,9 @@ impl Store {
                 return true;
             }
             let cap = cap(&l.id);
+            // (passed over, and the log read on: batches below its end may come later in this
+            // node's order; what is past the end is held back here, each batch of it)
             if x.first + x.e.count as u64 > cap {
-                blocked.insert(l.id.clone());
                 return true;
             }
             // the batch is next if only what the log forgot lies between, and none it holds: a

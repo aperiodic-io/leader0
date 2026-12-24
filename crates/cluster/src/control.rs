@@ -967,11 +967,13 @@ mod props_core {
                 })
                 .collect(),
             rules: Rules {
+                zones: false,
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             },
         }
     }

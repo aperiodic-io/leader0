@@ -805,7 +805,7 @@ impl Http {
                         Err(e) => unknown(e),
                     };
                 }
-                let (at, _, generation) = match self.client.position(group, stream).await {
+                let (at, _, generation, _) = match self.client.position(group, stream).await {
                     Ok(p) => p,
                     Err(e) => return unknown(e),
                 };

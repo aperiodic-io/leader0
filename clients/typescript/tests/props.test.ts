@@ -33,6 +33,7 @@ import {
   endsNewest,
   ownerRequest,
   splitAcks,
+  startAt,
   takeBatches,
 } from "../src/wire.ts";
 import { oneZstdFrame, zstdDecode, zstdEncode } from "../src/zstd.ts";
@@ -325,6 +326,53 @@ test("model: nodes' newest values merged as a reference merges them", () => {
   const old = parseJson('{"op":"latest","entries":[[[107],[1]]]}');
   const now = parseJson('{"op":"latest","entries":[[[107],[2]],[[108],[3]]],"order":[[1,"w",1,1],[1,"w",1,2]],"floor":0}');
   assert.deepEqual(mergeLatest([old, now]).map((e) => [...e.value]), [[1]]);
+});
+
+// Why (SkipsNone and StartsAtTime of crates/models/src/start_time.rs, at the code): whatever two of
+// three nodes hold of a log, and whenever they logged it, a start skips no event on two nodes
+// (acknowledged) that may have been sent since (no node logged it, or a later one of its writer's,
+// before that time) and that retention did not take on one of the two, and reads none older that two
+// logged before it, if both nodes asked took theirs in order and hold the last. And (rule held) a gap
+// that every node names, which retention made and nothing fills, is not where a reader starts.
+test("props: a start at a time skips nothing logged since and reads nothing older", () => {
+  const [lacks, before, after, gone] = [0, 1, 2, 3];
+  const c = (seq?: number) => (seq === undefined ? new Cursor() : new Cursor().set("w", 1n, seq));
+  const answer = (node: number[]) => {
+    const past = Math.max(...[before, after, gone].map((v) => node.lastIndexOf(v))) + 1;
+    if (past === 0) return { at: c(), gaps: c(), taken: c() };
+    const since = node.indexOf(after);
+    const at = since < 0 ? past : since;
+    const gap = node.slice(0, at).indexOf(lacks);
+    const named = gap >= 0 && node[at - 1] === lacks ? gap : undefined;
+    const to = named ?? at;
+    return { at: c(at), gaps: c(named), taken: c(node[to - 1] === gone ? to : undefined) };
+  };
+  const of = (x: Cursor) => Number(x.get("w", 1n) ?? 0n);
+  const logged = fc.array(fc.constantFrom(lacks, before, after), { minLength: 5, maxLength: 5 });
+  // (retention took what it held of its first few)
+  const node = fc.tuple(logged, fc.nat(5)).map(([l, n]) => l.map((v, i) => (i < n && v !== lacks ? gone : v)));
+  fc.assert(
+    fc.property(node, node, node, (x, y, z) => {
+      const start = of(startAt([answer(x), answer(y)]));
+      assert.equal(start, of(startAt([answer(y), answer(x)])));
+      const inOrder = [x, y].every((n) => {
+        const had = n.filter((v) => v === before || v === gone).length;
+        const first = n.slice(0, had);
+        return first.every((v) => v === before || v === gone) && (had === 0 || first[had - 1] === before);
+      });
+      for (let i = 0; i < 5; i++) {
+        const on = [x[i], y[i], z[i]];
+        const old = on.filter((v) => v === before).length;
+        const acked = on.filter((v) => v !== lacks).length >= 2;
+        const taken = on.slice(0, 2).includes(gone) && on.slice(0, 2).every((v) => v === gone || v === lacks);
+        if (i < start) assert.ok(!acked || taken || [x, y, z].some((n) => n.lastIndexOf(before) >= i), `${i} skipped, from ${start}`);
+        else assert.ok(!inOrder || old < 2, `${i} is older, from ${start}`);
+      }
+    }),
+    params,
+  );
+  assert.equal(of(startAt([{ at: c(50), gaps: c(0), taken: c() }, { at: c(60), gaps: c(0), taken: c() }])), 50);
+  assert.equal(of(startAt([{ at: c(50), gaps: c(0), taken: c() }, { at: c(55), gaps: c(), taken: c() }])), 55);
 });
 
 test("props: frames round-trip their header; acks of both layouts split back, one an append", () => {
