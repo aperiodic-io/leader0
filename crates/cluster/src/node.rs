@@ -1403,6 +1403,17 @@ impl<T: Tenancy> NodeOf<T> {
         // (durable on two of its nodes now: one that leaves is no copy for long)
         let on = ack.nodes.iter().filter(|id| now.contains(id)).count();
         anyhow::ensure!(on >= n.min(2), "delete not acknowledged: {ack:?}");
+        // (and by the lists this node goes by now: the nodes of one it took since the record was
+        // sent may have settled without it, and serve the stream. `deletes/Recorded`, rules AtAck
+        // and Since)
+        for l in self.owner_lists(stream) {
+            let on = l.iter().filter(|id| ack.nodes.contains(id)).count();
+            anyhow::ensure!(
+                on >= l.len().min(2),
+                "delete not acknowledged by the stream's nodes {l:?}, though its record is stored \
+                 and may still take effect: {ack:?}"
+            );
+        }
         self.local.deleted(stream, epoch, at);
         Ok(epoch)
     }
