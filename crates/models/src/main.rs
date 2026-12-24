@@ -35,6 +35,7 @@ mod import;
 mod kafka;
 mod labels;
 mod latest;
+mod list_log;
 mod list_pull;
 mod list_streams;
 mod lists;
@@ -135,6 +136,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export_iceberg::cases());
     out.extend(early_ack::cases());
     out.extend(gate::cases());
+    out.extend(list_log::cases());
     out.extend(groups::cases());
     out.extend(lists::cases());
     out.extend(list_pull::cases());
@@ -240,6 +242,7 @@ mod tests {
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
+                ("list_log", list_log::cases().len(), 11),
                 ("lists", lists::cases().len(), 15),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
@@ -273,7 +276,7 @@ mod tests {
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
-                ("skips", skips::cases().len(), 7),
+                ("skips", skips::cases().len(), 8),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
