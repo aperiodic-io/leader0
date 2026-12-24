@@ -1672,6 +1672,25 @@ mod props {
         }
     }
 
+    /// Why (Caching rule `by_start`): a peer's identity moves on by one for each stream it gives
+    /// up, and is another number altogether once it starts again.
+    #[test]
+    fn a_peer_s_start_is_told_from_the_streams_it_gave_up() {
+        let start = 7 << 40;
+        for (was, now, same) in [
+            (start, start, true),
+            (start, start + 1, true),
+            (start, start + (1 << 32) - 1, true),
+            (start, start + (1 << 32), false),
+            (start, start - 1, false),
+            (u64::MAX, 0, true),
+            (0, 0, true),
+            (0, 1, false),
+        ] {
+            assert_eq!(same_start(was, now), same, "{was} {now}");
+        }
+    }
+
     /// Why (Caching rule `by_start`): once a peer that started again counts no more, the domains
     /// are of those left, two in one domain counted once.
     #[test]
