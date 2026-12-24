@@ -20,6 +20,7 @@ mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
+mod early_ack;
 mod editions;
 mod emptiest;
 mod export;
@@ -132,6 +133,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::compact_cases());
     out.extend(export_compactor::cases());
     out.extend(export_iceberg::cases());
+    out.extend(early_ack::cases());
     out.extend(gate::cases());
     out.extend(groups::cases());
     out.extend(lists::cases());
@@ -232,6 +234,7 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 13),
                 ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
+                ("early_ack", early_ack::cases().len(), 26),
                 ("gate", gate::cases().len(), 9),
                 ("groups", groups::cases().len(), 36),
                 ("holders", holders::cases().len(), 7),
@@ -244,8 +247,8 @@ mod tests {
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
-                ("mesh_a", mesh_a::cases().len(), 59),
-                ("mesh_b", mesh_b::cases().len(), 60),
+                ("mesh_a", mesh_a::cases().len(), 65),
+                ("mesh_b", mesh_b::cases().len(), 65),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("labels", labels::cases().len(), 6),
