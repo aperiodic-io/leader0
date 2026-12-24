@@ -1729,6 +1729,7 @@ fn a_community_build_refuses_each_enterprise_setting_by_name() {
                     id: 1,
                     domain: "b".into(),
                     addr: "tcp://127.0.0.1:1".into(),
+                    group: None,
                 })
             }),
         ),

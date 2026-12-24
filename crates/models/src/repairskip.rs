@@ -74,6 +74,15 @@
 //! mid-log and names it at every write). Off, a dormant log keeps its record for good:
 //! invariant `Kept`.
 //!
+//! Rule `whole_answers`: a read that fails at A (its index, a dormant stream's summary) is an
+//! error, which leaves B's position where it is, never an answer without what did not read
+//! (`Store::log_batches_below`, `Store::inventory`). Otherwise B goes past a batch no page names.
+//!
+//! Rule `keeps_place`: past a page that failed so, B goes on to A's later pages in the same pass
+//! and stores what they name, and its position stays before the page that failed
+//! (`NodeOf::repair_peer`'s `failed`). Otherwise the position it saves after a later page is past
+//! what the failed one had.
+//!
 //! Invariant: `Hidden` never holds: a batch A holds that B neither holds nor has a replicate of
 //! on the way, whose LSN B's position has passed, and that A's inventory would skip for B in
 //! every page of the rest of its log now.
@@ -148,6 +157,11 @@ struct RepairSkip {
     /// A's stream can leave RAM (`Store::evict`).
     dormancy: bool,
     prune: bool,
+    /// A read that fails at A (its index, a dormant stream's summary) answers an error, not
+    /// what it read as if it were all.
+    whole_answers: bool,
+    /// B's position stays before a page that failed, whatever it stores of the later ones.
+    keeps_place: bool,
 }
 
 impl RepairSkip {
@@ -170,6 +184,8 @@ impl RepairSkip {
             resend: false,
             dormancy: false,
             prune: false,
+            whole_answers: true,
+            keeps_place: true,
         }
     }
 
@@ -426,6 +442,34 @@ impl Model for RepairSkip {
             }
             ns.pos = hi;
             out.push(ns);
+            // A's read of its index fails, and it answers as if it held no more
+            // (`Store::log_batches`, `Store::inventory`): B goes on past what it did not get
+            if !self.whole_answers {
+                (ns.has, ns.durable) = (s.has, s.durable);
+                out.push(ns);
+            }
+            // A's read for that page fails, and B asks for a later one in the same pass
+            // (`repair_peer`'s `failed`), any of them: those between may fail too. Named there,
+            // the log is fetched from B's contiguous end (`fetch_log`), whole, or that fails too
+            let acked = ns.acked;
+            let mut lo = hi;
+            while lo < s.end {
+                let hi = (lo + self.page).min(s.end);
+                let mut ns = St { acked, ..*s };
+                if !self.keeps_place {
+                    ns.pos = hi;
+                    out.push(ns);
+                }
+                if !self.skips(s, acked, s.inc, lo, hi) {
+                    let all = self.seqs(s, 0, s.end);
+                    ns.has |= all;
+                    if !self.write_caching {
+                        ns.durable |= all;
+                    }
+                    out.push(ns);
+                }
+                lo = hi;
+            }
         }
     }
 
@@ -834,6 +878,30 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         ),
+        // a read that failed at A answered as if A held no more (`whole_answers`)
+        case(
+            "repairskip/MC_repairskip_short_answer",
+            Some("Hidden"),
+            false,
+            || {
+                check_safety(&RepairSkip {
+                    whole_answers: false,
+                    ..RepairSkip::base()
+                })
+            },
+        ),
+        // the position saved after a page past one that failed (`keeps_place`)
+        case(
+            "repairskip/MC_repairskip_place_lost",
+            Some("Hidden"),
+            false,
+            || {
+                check_safety(&RepairSkip {
+                    keeps_place: false,
+                    ..RepairSkip::base()
+                })
+            },
+        ),
         // records of dormant logs dropped (`prune`), and kept for good without
         case("repairskip/MC_repairskip_pruned", None, false, || {
             check_safety(&RepairSkip {
@@ -1166,6 +1234,41 @@ mod tests {
             result.distinct, 218,
             "keep all move and retry interleavings"
         );
+    }
+
+    /// Why: a model whose good step is gone still holds, and says nothing of it. Past a page that
+    /// failed, B stores what a later one names and keeps its position, unless A skips the log;
+    /// and A's record is then of the incarnation that asked.
+    #[test]
+    fn a_pass_past_a_page_that_failed_stores_the_log_and_keeps_its_place() {
+        for write_caching in [true, false] {
+            let m = RepairSkip {
+                write_caching,
+                ..RepairSkip::base()
+            };
+            let start = St {
+                end: 4,
+                inc: 1,
+                ..m.init()[0]
+            };
+            let next = |s: St| {
+                let mut out = Vec::new();
+                m.next(&s, &mut out);
+                out
+            };
+            let stored = St {
+                has: 0b1111,
+                durable: if write_caching { 0 } else { 0b1111 },
+                acked: (1, 0),
+                ..start
+            };
+            assert!(next(start).contains(&stored), "caching {write_caching}");
+            let skipped = St {
+                acked: (1, 0b1111),
+                ..start
+            };
+            assert!(next(skipped).iter().all(|n| n.pos > 0 || n.has == 0));
+        }
     }
 
     #[test]

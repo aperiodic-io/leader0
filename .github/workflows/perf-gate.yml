@@ -5,7 +5,7 @@ name: perf-gate
 on:
   pull_request:
     # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
-    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
   workflow_call:
     inputs:
       labelled: { type: boolean, default: false }

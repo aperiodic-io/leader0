@@ -174,30 +174,16 @@ impl<K: Hash + Eq + Clone, T: Clone + Send + Sync + 'static> Inflight<K, T> {
     }
 }
 
-/// The object store at `url` (`object_store::parse_url_opts`) and the prefix within it, with
-/// `options` over the `AWS_*` variables of the environment.
+/// The object store at `url` (`object_store::open`) and the prefix within it, with `options`
+/// over the `AWS_*` variables of the environment. A file store answers a PUT once the object
+/// and its directories are on disk, as a remote one does (a node drops its batches on that
+/// answer: "Ack means durable").
 pub fn open_store(
     url: &str,
     options: &BTreeMap<String, String>,
 ) -> Result<(Arc<dyn ObjectStore>, Path)> {
-    // (an https store's TLS is rustls on ring, as the node's own: results/packs.md)
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let parsed: reqwest::Url = url
-        .parse()
-        .with_context(|| format!("object store: {url}"))?;
-    // the environment's credentials and region, as the SDKs read them
     let env = std::env::vars().filter(|(k, _)| k.starts_with("AWS_"));
-    let env = env.map(|(k, v)| (k.to_ascii_lowercase(), v));
-    let (store, prefix) = object_store::parse_url_opts(&parsed, env.chain(options.clone()))
-        .with_context(|| format!("object store: {url}"))?;
-    // a file store answers a PUT once the object and its directories are on disk, as a
-    // remote one does (a node drops its batches on that answer: "Ack means durable");
-    // `parse_url_opts` makes one that syncs nothing
-    let store: Arc<dyn ObjectStore> = match parsed.scheme() {
-        "file" => Arc::new(object_store::local::LocalFileSystem::new().with_fsync(true)),
-        _ => store.into(),
-    };
-    Ok((store, prefix))
+    object_store::open(url, env, options).with_context(|| format!("object store: {url}"))
 }
 
 /// A store, and its calls each given up at the owner's deadline (and a test's faults): the

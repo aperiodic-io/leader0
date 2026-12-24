@@ -251,6 +251,10 @@ taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}`
 stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
 because this node does not hold the stream; an interrupted scan leaves some unexamined).
+While a peer cannot read a log this node lacks, the position in the peer's log stays before it, and
+a pass that goes on to the logs after it reads all of the peer's log from there: it does so again
+only after ten times as long as that took, at most a minute (`past_unread_wait`), and the passes
+between end at the page that failed.
 
 **Metrics**: `leader0_streams_hot`, `leader0_streams_dormant`, `leader0_stream_loads_total`,
 `leader0_stream_evictions_total`, `leader0_stream_load_microseconds_total` (its rate over the
@@ -1385,8 +1389,16 @@ Limits.
   window, an event of several chunks that both send is stored twice. So is one id used for two
   payloads, one of a single chunk and one of several. An id that ends in `\0chunked` may be
   another event's key: do not end ids so.
-- **A chunked consumer has no dedup window of its own**: two copies the nodes both stored (a
-  failover) are both delivered.
+- **A chunked consumer skips an event it delivered**, as any consumer does: by its dedup id,
+  within the window, at the event's last chunk. Only an event it has whole claims its id. A
+  consumer of parts (`set_parts`) gets a second copy's parts as they come, then an abort in
+  place of the last. Events keyed as an SDK of 0.9.0 keys them (the id on the first of several
+  chunks) are not looked up: each copy is delivered.
+- **A chunked consumer that resumes goes by what it can read back**, not by what it delivered. An
+  event it delivered whose start it cannot read back (retention took it, or it is older than the
+  window) may be delivered again from another copy. An event it passed over without its start (it
+  began inside it, or the node it read had lost a part) and now reads back whole hides another
+  copy it has yet to read: the event is not delivered.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
@@ -1688,8 +1700,9 @@ the nodes the list adds, and off the nodes it leaves out.
   (a JSON array: streams are placed as the newest list says) or
   `{"nodes": [...], "target_copies": 3, "copies": {"scratch/*": 2}}`, with
   `"owned": {"sessions/*": true}` for the owned classes (below; a list naming any is of
-  scheme 2, which a node of a release before refuses). A node refuses a list of a scheme it
-  does not know, or of 0 copies: it stays on its own list and takes nothing that list does not
+  scheme 2, which a node of a release before refuses), and a `group` for each node of a
+  larger cluster (scheme 3: "Placement groups", below). A node refuses a list of a scheme it
+  does not know, of 0 copies, or whose groups cannot hold a stream's copies: it stays on its own list and takes nothing that list does not
   give it. A node's config still names its classes' retention.
 - **The command says which nodes did not take the list**: one that did not answer (it takes
   the list from a peer), and one that goes by another list as new, for which the command
@@ -1951,6 +1964,60 @@ that reach some nodes, repairs and hand-offs in any order against `AckedDurable`
 `Settled`), and `features/moves.feature` (real node processes: nodes added, a node killed on
 the way while clients write, a node taken out).
 
+## Placement groups
+
+In one large pool every node ends up sharing streams with every other, so any few nodes lost
+together lose some stream, and a node added takes streams from all of them. An operator of a
+larger cluster lays its nodes out in placement groups instead: a stream's name chooses a group,
+then its nodes among the group's (`placement::group_of`, `placement::nodes_among`; GroupPlace
+and GroupMove, `crates/models/src/groups.rs`). Off unless a list names groups; how to give one:
+[runbooks/placement-groups.md](runbooks/placement-groups.md).
+
+- **Groups are in the list** (`Member.group`, `Rules::groups`), so nodes agree on them as they
+  do on the list, and a list that has them is of placement scheme 3. A list of none is of the
+  scheme it was, and the same bytes on the wire and on disk.
+- **A group's share of the streams is its weight's**, the number of nodes it was laid out with
+  unless the operator gives another. The weight stays when a node comes or goes, so that moves
+  streams of its own group alone. A stream changes groups only to one whose weight rose (or is
+  new), or from one whose weight fell (or is gone).
+- **Each group spans as many failure domains as a stream has copies**, the most any class has:
+  a stream's copies are all in one group, each in a domain of its own. `place` and every node
+  refuse a list with a group that does not, and `replace_after_ms` leaves a dead node in the
+  list rather than cut its group below that.
+- **The layout** (`place --groups-of N`, `placement::lay_out`): each failure domain's nodes are
+  dealt over the groups evenly, so new groups differ by a node at most and each has its share of
+  every domain. A group has N nodes or more, as none is left over: 23 nodes in groups of 12 are
+  one group. Nodes that name a group keep it, and a file that leaves out the group of a node the
+  cluster has in one is refused, not laid out anew.
+- **12 nodes a group, unless told.** Twelve divide evenly over two, three, four or six domains.
+  At three copies in three domains, `n * g^2 / 27` sets of three nodes hold every copy of some
+  stream (`n` nodes in groups of `g`): a quarter as many at 12 as at 24. The price is that a dead node's
+  streams go to fewer nodes: with three domains, to the three others of its own domain in the
+  group, a third more each, where a group of 24 has seven. A cluster kept fuller than three
+  quarters wants larger groups.
+- **Growing**: a node added to a group takes streams from that group; a group added takes its
+  weight's share from every group. **Groups of uneven sizes** are allowed: a group that gained
+  a node keeps its weight, so its nodes each hold less until the operator raises it.
+
+Limits.
+- **A move still waits for every node.** A node settles once it has followed every peer of the
+  list, its group's or not, and probes and "one node at a time" are the cluster's.
+- **Laying out a cluster that holds data moves most of its streams**, once.
+- **The largest class sets the floor**: a class of 5 copies needs 5 domains in every group.
+- **At most 128 nodes**, as any list: ten groups of 12.
+- **A choice of group costs a hash for each unit of weight of every group**, on each lookup:
+  weights are for numbers of nodes, not for thousands (1024 at most).
+- **Formats**: the placement a node stores is of format 8 when a list it holds has groups, and the
+  control plane's snapshot of format 10. A placement of format 7 is not written, and a node
+  refuses it. A node also refuses a stored list, earlier ones too, and a snapshot's, of a scheme it does not
+  know (`Rules::known`).
+
+Tests: `placement::props_groups` (a stream changes groups only as weights let it; a node that
+comes or goes moves streams of its group alone; every layout holds; the answers this version
+gives, which every version must), `node::props_lists` (what a node refuses, the format it
+writes), `props_core` in `crates/cluster/src/control.rs` (the snapshot's format) and `features/groups.feature` (real
+node processes).
+
 ## Replacing a node that stays unreachable
 
 With `replace_after_ms` set on every node of a cluster that keeps the control plane
@@ -1972,7 +2039,7 @@ then put each of its streams back on `target_copies` nodes. Off by default.
   (`waits` in its answer: a node killed before its peers settled holds them unsettled until it
   is replaced), the leader too (Settle); the nodes
   left are in as many failure domains as a stream is on, `target_copies` or a class's
-  `copies` (Floor). A cluster of three is never cut to two: a node down there stays down
+  `copies`, and so are those left of its placement group (Floor). A cluster of three is never cut to two: a node down there stays down
   until it is back or an operator acts.
 - **The list goes through the control plane's log** (`Command::Replace { from, nodes, rules
   }`): committed, it is the list of version `from + 1`, and refused if one was committed from
@@ -2765,6 +2832,8 @@ What Iggy's VSR provides and the mesh deliberately does not:
 * Placement ("A stream's nodes", "Changing the list of nodes"): a stream is on 3 nodes chosen
   by a hash, one per failure domain, and moves when an operator changes the list. There is no
   controller that moves streams by load or size, and no rack/zone awareness beyond labels.
+  Nodes may be laid out in placement groups ("Placement groups"); a move still waits for
+  every node.
   A node that stays unreachable is replaced by the control plane's leader when `replace_after_ms`
   is set ("Replacing a node that stays unreachable").
 * Security: a config's tokens are static; a tenant's keys are issued and revoked through the
