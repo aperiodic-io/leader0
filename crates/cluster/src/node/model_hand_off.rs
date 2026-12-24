@@ -48,6 +48,12 @@ async fn moving_of(
         }
     }
     let to = up.pop().unwrap();
+    moves_to(&node, &to, others).await;
+    (node, to)
+}
+
+/// The list of node 1, `to`, and `others` alone, one copy a stream, which it and `node` go by.
+async fn moves_to(node: &Node, to: &Node, others: &[PeerConfig]) {
     let mut nodes = vec![
         node.members()
             .nodes
@@ -61,10 +67,9 @@ async fn moving_of(
         target_copies: 1,
         ..node.members().rules.clone()
     };
-    for n in [&to, &node] {
+    for n in [to, node] {
         assert!(n.adopt_list(1, nodes.clone(), rules.clone()).await.unwrap());
     }
-    (node, to)
 }
 
 fn member(p: &PeerConfig) -> Member {
@@ -303,4 +308,89 @@ async fn logs_left_for_later_are_fetched_within_the_budget_too() {
     let least = Duration::from_secs_f64((3 * N as usize * size) as f64 / rate as f64);
     assert!(took >= least, "{took:?}");
     up[0].shutdown().await;
+}
+
+/// Batch `seq` of a log of stream `s0`, one of several.
+fn of_writer(w: usize, seq: u64) -> Batch {
+    let log = LogId {
+        writer: format!("w{w}"),
+        ..log(0)
+    };
+    Batch::parse(Batch::encode(&log, seq, &[(seq, &b"event"[..])]).unwrap()).unwrap()
+}
+
+/// Why: a pass asks of a stream's logs from the first, and has time for batches till its end alone:
+/// one whose asking takes a pass (a million writers) would hand off one batch a pass. The next asks
+/// first of the log the last had no time for, and of all the others before the stream is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_cut_short_goes_on_with_the_log_it_was_cut_at() {
+    let d = tempfile::tempdir().unwrap();
+    let (tx, mut asked) = tokio::sync::mpsc::channel(1024);
+    let peer = scripted(2, tx).await;
+    let (node, mut up) = mesh_of(d.path(), &[vec![]], |_| ()).await;
+    let to = up.pop().unwrap();
+    for (w, n) in [(0, 1), (1, 3), (2, 2)] {
+        for seq in 0..n {
+            let took = node.local.take(&[of_writer(w, seq)]).await.unwrap();
+            assert_eq!(took, [Ok(true)]);
+        }
+    }
+    moves_to(&node, &to, &[]).await;
+    let stream = &log(0).stream;
+    let cut = || node.cut.lock().get(stream).map(|l| l.writer.to_string());
+    // (a pass of no time hands one batch: log 0's only one, and it is cut at log 1)
+    for at in ["w1", "w1", "w1"] {
+        assert_eq!(node.hand_off_for(Duration::ZERO).await.0, 0);
+        assert_eq!(cut().as_deref(), Some(at));
+    }
+    // a new node that says it has all is asked of that log first, then of every other
+    let rules = node.members().rules.clone();
+    assert!(
+        node.adopt_list(2, vec![member(&peer)], rules)
+            .await
+            .unwrap()
+    );
+    let says = tokio::spawn(async move {
+        let mut of = vec![];
+        while let Some((_, c, answer)) = asked.recv().await {
+            let Control::Lacks { log, .. } = c else {
+                continue;
+            };
+            of.push(log.writer.to_string());
+            let _ = answer.send(ControlResp::Lacks { seqs: vec![] });
+            if of.len() == 3 {
+                break;
+            }
+        }
+        of
+    });
+    assert_eq!(node.hand_off_for(Duration::ZERO).await.0, 1);
+    assert_eq!(says.await.unwrap(), ["w1", "w2", "w0"]);
+    assert_eq!(cut(), None);
+    to.shutdown().await;
+}
+
+/// Why: `Control::Repair` told an operator nothing of streams a pass had no time for: a node that
+/// still holds the only copy of some would look done with, and be switched off. And the batches the
+/// budget has no time for are not read from the disk: it is there to spare the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_the_budget_ends_reads_no_more_and_says_what_is_left() {
+    let d = tempfile::tempdir().unwrap();
+    let (node, to) = moving(d.path(), 1, 10, 1, &[]).await;
+    let pass = HandOffs::new(&node.members(), Duration::from_secs(1));
+    let gave = node.hand_off_stream(&log(0).stream, &pass).await;
+    assert!(!gave.unwrap());
+    assert_eq!(stored(&to, 0), 1);
+    assert!(
+        pass.read.load(Ordering::Relaxed) <= 2,
+        "the first, and the one refused"
+    );
+    let d = tempfile::tempdir().unwrap();
+    let (node, to) = moving(d.path(), 1, 10, 1, &[]).await;
+    let c = node.control_cluster(Control::Repair, Ident::Client).await;
+    let ControlResp::Repair { errors, .. } = c.unwrap() else {
+        panic!("not a repair's answer");
+    };
+    assert_eq!(errors, ["1 streams are still to be handed off"]);
+    to.shutdown().await;
 }

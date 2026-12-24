@@ -285,6 +285,10 @@ struct HandOffs {
     /// The peers that did not answer: no other stream of theirs is begun in this pass, so one
     /// that hangs takes the time of one timeout from it.
     silent: parking_lot::Mutex<Ids>,
+    /// The budget let no more of its batches begin before `end`: the others are not read for it.
+    over: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    read: AtomicU64,
 }
 
 impl HandOffs {
@@ -294,6 +298,9 @@ impl HandOffs {
             room: tokio::sync::Semaphore::new(HAND_OFF_AT_ONCE),
             end: crate::clock::tokio_now() + long,
             silent: Default::default(),
+            over: Default::default(),
+            #[cfg(test)]
+            read: Default::default(),
         }
     }
 }
@@ -838,6 +845,9 @@ pub struct NodeOf<T: Tenancy> {
     /// The stream of `leaving` a pass began last: the next begins with those after it, so that
     /// ones that wait for a peer keep no other from its turn.
     begun: parking_lot::Mutex<String>,
+    /// The log of each stream of `leaving` whose batches a pass had no more time for: the next asks
+    /// of that one first. Asking of all of a stream's logs can take longer than a pass.
+    cut: parking_lot::Mutex<HashMap<String, LogId>>,
     look: std::sync::atomic::AtomicBool,
     /// The placement says every stream the list took from the node is handed off.
     handed_off: std::sync::atomic::AtomicBool,
@@ -1136,6 +1146,7 @@ impl<T: Tenancy> NodeOf<T> {
             adopting: Default::default(),
             leaving: Default::default(),
             begun: Default::default(),
+            cut: Default::default(),
             look: std::sync::atomic::AtomicBool::new(!handed_off),
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
@@ -1962,6 +1973,11 @@ impl<T: Tenancy> NodeOf<T> {
                 // then what the node holds of streams that are no longer its own goes to
                 // their nodes
                 errors.extend(self.hand_off().await.1);
+                // (those a pass had no time for, or that were written meanwhile, failed nowhere)
+                let left = self.leaving.lock().len();
+                if left > 0 && errors.is_empty() {
+                    errors.push(format!("{left} streams are still to be handed off"));
+                }
                 ControlResp::Repair { fetched, errors }
             }
             Control::Admit {
@@ -3358,6 +3374,7 @@ impl<T: Tenancy> NodeOf<T> {
                         gave += given;
                         self.released.fetch_add(given, Ordering::Relaxed);
                         self.leaving.lock().remove(&stream);
+                        self.cut.lock().remove(&stream);
                     }
                 }
                 Err(e) => errors.push(format!("handing off stream {stream:?}: {e:#}")),
@@ -3588,7 +3605,11 @@ impl<T: Tenancy> NodeOf<T> {
         let peers = self.holders(stream);
         anyhow::ensure!(!peers.is_empty() || found.0 == 0, "it has no node");
         let begun = std::sync::atomic::AtomicBool::new(false);
-        for f in self.local.store.frontiers(Some(stream)) {
+        let mut logs = self.local.store.frontiers(Some(stream));
+        let cut = self.cut.lock().get(stream).cloned();
+        let first = cut.and_then(|cut| logs.iter().position(|f| f.log == cut));
+        logs.rotate_left(first.unwrap_or(0));
+        for f in logs {
             let mut from = 0;
             loop {
                 let page = self.local.store.ids(&f.log, from, HAND_OFF_PAGE);
@@ -3613,12 +3634,18 @@ impl<T: Tenancy> NodeOf<T> {
                         async move {
                             let by = begun.swap(true, Ordering::AcqRel).then_some(pass.end);
                             let _room = pass.room.acquire().await?;
+                            if by.is_some() && pass.over.load(Ordering::Acquire) {
+                                return Ok(false);
+                            }
+                            #[cfg(test)]
+                            pass.read.fetch_add(1, Ordering::Relaxed);
                             let b = self
                                 .local
                                 .store
                                 .get(&id)
                                 .context("a batch it held is gone")?;
                             if !self.pace.take(b.bytes.len(), by).await {
+                                pass.over.store(true, Ordering::Release);
                                 return Ok(false);
                             }
                             // (unfenced, as repair: the node may hold a newer epoch of its
@@ -3640,6 +3667,7 @@ impl<T: Tenancy> NodeOf<T> {
                         all &= took?;
                     }
                     if !all {
+                        self.cut.lock().insert(stream.into(), f.log.clone());
                         return Ok(false);
                     }
                 }
@@ -4142,7 +4170,7 @@ impl<T: Tenancy> NodeOf<T> {
             let req = Control::FetchLog {
                 log: t.log.clone(),
                 from_seq: from,
-                max_bytes: self.local.gate.repair_page(4 << 20),
+                max_bytes: self.pace.page(self.local.gate.repair_page(4 << 20)),
                 times: true,
                 end: None,
             };

@@ -1742,12 +1742,15 @@ the nodes the list adds, and off the nodes it leaves out.
   is in flight.
 - **Streams move in the background** (the Rebalance model, crates/models/src/rebalance.rs): a node
   hands off 8 at once, with 64 batches on the way at most. A peer that does not answer is asked
-  about no other stream in that pass, so it holds the others up for one timeout at most, and
-  the node says that it waits for that peer alone. No repair runs meanwhile, so a pass hands off for 10 seconds and the
-  next goes on where it stopped: a stream it began takes up with the batches its nodes lack.
+  about no other stream in that pass (nor are a stream's other nodes, if it is one of them), so it
+  holds the others up for one timeout at most, and the node says that it waits for that peer alone. No repair runs meanwhile, so a pass hands off for 10 seconds and the
+  next goes on where it stopped: a stream it began takes up at
+  the log it was cut at, with the batches its nodes lack. `Control::Repair` says how many streams are left.
   `repair_bytes_per_sec` (0, the default: no budget) bounds the bytes a second a node hands off and
   its repair fetches, together (`Pace`), so that clients keep the rest. It bounds the repair of a
-  node replaced empty too. A node handed a batch pays for none, so one that takes streams from
+  node replaced empty too. A page repair fetches is a second's
+  budget at most, from each of up to 8 peers. What a node sends again of its own writes, to a peer that did
+  not acknowledge them, is outside the budget. A node handed a batch pays for none, so one that takes streams from
   several takes the budget of each. A pass hands one batch of each of its first 8 streams whatever
   the budget, so at a budget of less than a few batches a second it lasts longer than 10 seconds;
   and the repair of an empty node, which has no such end, keeps its hand-offs waiting.

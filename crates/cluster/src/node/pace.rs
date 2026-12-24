@@ -51,6 +51,15 @@ impl Pace {
         *next = Some(due(*next, tokio_now()) + self.time(bytes));
     }
 
+    /// The most bytes a fetch asks for, of `most` it might: a second's budget. Its size is charged
+    /// once it came, so that several at once begin together and the rest wait for them all.
+    pub(super) fn page(&self, most: u32) -> u32 {
+        match self.rate {
+            0 => most,
+            r => most.min(u32::try_from(r).unwrap_or(u32::MAX)),
+        }
+    }
+
     fn time(&self, bytes: usize) -> Duration {
         match self.rate {
             0 => Duration::ZERO,
@@ -154,6 +163,15 @@ mod props {
                 prop_assert!((first..=first + 1).contains(&at), "{at} {first}");
                 Ok(())
             })?;
+        }
+
+        /// Why: a fetch is charged after it came. One of 4 MiB at 128 KiB a second would be half a
+        /// minute's budget at once, and as much from each peer a node follows.
+        #[test]
+        fn a_page_is_a_second_s_budget_at_most(rate: u64, most in 1u32..1 << 24) {
+            let page = Pace::new(rate).page(most);
+            let least = if rate == 0 { u64::from(most) } else { rate.min(most.into()) };
+            prop_assert_eq!(u64::from(page), least);
         }
 
         /// Why: with no budget, the default, nothing waits and none is ever late.
