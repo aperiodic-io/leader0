@@ -138,7 +138,8 @@ pub struct NodeConfig {
     pub tail_cache_bytes: usize,
     /// Drop an event whose dedup key this node saw within this window (5 minutes on raw
     /// market-data streams); `None`, the default, leaves dedup off: no ids are held and a restart rebuilds
-    /// no window. Events without a key are never dropped.
+    /// no window. Events without a key are never dropped, nor a compacted stream's: its keys are
+    /// what it keeps a newest value of, not ids.
     #[serde(default = "dedup_window_ms")]
     pub dedup_window_ms: Option<u64>,
     /// At most this many dedup ids per stream (~28 bytes each where the stream is accepted, 8
