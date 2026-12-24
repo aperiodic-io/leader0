@@ -294,7 +294,7 @@ mod tests {
     /// new, which it meets first.
     #[test]
     fn the_hash_alone_misses_a_list() {
-        let misses = |m| check_safety(&crate::checker::Only(m, "Missed")).violated;
+        let misses = |m| check_safety(&crate::checker::Steps(m)).violated;
         let hash_alone = ListPull {
             version: false,
             ..ALL

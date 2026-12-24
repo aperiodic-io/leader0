@@ -1211,7 +1211,7 @@ mod tests {
     /// the move, which it meets first and which alone loses nothing.
     #[test]
     fn server_only_filtering_hides_a_batch() {
-        let hides = |f| check_safety(&crate::checker::Only(f, "Hidden")).violated;
+        let hides = |f| check_safety(&crate::checker::Steps(f)).violated;
         assert_eq!(hides(Filter::ServerOnly), Some("Hidden"));
         assert_eq!(hides(Filter::Safe), None);
     }

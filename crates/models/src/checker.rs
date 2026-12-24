@@ -58,10 +58,10 @@ pub trait Model: Sized {
 struct Walk<'m, M: Model> {
     model: &'m M,
     state: Option<M::State>,
-    next: Steps<M>,
+    next: Next<M>,
 }
 
-type Steps<M> = fn(&M, &<M as Model>::State, &mut Vec<(<M as Model>::State, u64)>);
+type Next<M> = fn(&M, &<M as Model>::State, &mut Vec<(<M as Model>::State, u64)>);
 
 /// A step to `0`, as the fair action `1` (`PLAIN`: none).
 #[derive(Clone, Debug)]
@@ -73,9 +73,6 @@ impl<M: Model> Clone for Walk<'_, M> {
     fn clone(&self) -> Self {
         let state = self.state.clone();
         Self { state, ..*self }
-    }
-    fn clone_from(&mut self, of: &Self) {
-        self.state.clone_from(&of.state);
     }
 }
 
@@ -155,8 +152,11 @@ impl<M: FairModel> klaw::Fair for Walk<'_, M> {
 /// takes many times a check's time and memory. A panic is its finding: a form that hides
 /// something, or one that is not the same for all states alike (`OwnedLists`: more states, none
 /// missed).
-fn audited<S, C, G, M: klaw::Machine>(c: klaw::Checker<M, S, C, G>) -> klaw::Checker<M, S, C, G> {
-    match auditing() {
+fn audited<S, C, G, M: klaw::Machine>(
+    c: klaw::Checker<M, S, C, G>,
+    audit: bool,
+) -> klaw::Checker<M, S, C, G> {
+    match audit {
         true => c.audit(),
         false => c,
     }
@@ -201,6 +201,10 @@ fn result<M: Model>(r: Result<klaw::Stats, klaw::Error<Walk<'_, M>>>) -> CheckRe
 /// Checks the invariants in every state the model reaches, and the action properties on every
 /// step, breadth first.
 pub fn check_safety<M: Model>(model: &M) -> CheckResult {
+    safety(model, auditing())
+}
+
+fn safety<M: Model>(model: &M, audit: bool) -> CheckResult {
     let walk = Walk {
         model,
         state: None,
@@ -211,7 +215,7 @@ pub fn check_safety<M: Model>(model: &M) -> CheckResult {
         },
     };
     let form = |w: &Walk<'_, M>| w.state.clone().map(|s| w.model.canonicalize(s));
-    result(audited(klaw::checker(walk)).canonical(form).check())
+    result(audited(klaw::checker(walk), audit).canonical(form).check())
 }
 
 /// A model with weak-fairness liveness `<>[]goal` under weak fairness of `num_fair_actions`
@@ -252,7 +256,7 @@ pub fn check_liveness<M: FairModel>(model: &M) -> CheckResult {
     let settles = klaw::Property::settles(model.property_name(), |w: &Walk<'_, M>| {
         w.state.as_ref().is_none_or(|s| w.model.goal(s))
     });
-    result(audited(klaw::checker(walk)).live(&[settles]))
+    result(audited(klaw::checker(walk), auditing()).live(&[settles]))
 }
 
 /// Registration entry for one model configuration (one a config of the TLA+ spec it replaced).
@@ -471,10 +475,11 @@ pub fn run_case(case: &Case, repo_root: &Path, cache_dir: Option<&Path>) -> (boo
     (ok, msg)
 }
 
-/// A model whose one promise is `1`: whether a config that breaks another first breaks it too (the tests').
-pub struct Only<M>(pub M, pub &'static str);
+/// A model held to its promises about steps alone: whether a config that breaks one about a
+/// state first breaks one of these too (the tests').
+pub struct Steps<M>(pub M);
 
-impl<M: Model> Model for Only<M> {
+impl<M: Model> Model for Steps<M> {
     type State = M::State;
 
     fn init(&self) -> Vec<M::State> {
@@ -485,14 +490,12 @@ impl<M: Model> Model for Only<M> {
         self.0.next(state, out);
     }
 
-    fn check_inv(&self, state: &M::State, has_next: bool) -> Result<(), &'static str> {
-        let r = self.0.check_inv(state, has_next);
-        r.or_else(|e| if e == self.1 { Err(e) } else { Ok(()) })
+    fn check_inv(&self, _: &M::State, _: bool) -> Result<(), &'static str> {
+        Ok(())
     }
 
     fn check_step(&self, prev: &M::State, next: &M::State) -> Result<(), &'static str> {
-        let r = self.0.check_step(prev, next);
-        r.or_else(|e| if e == self.1 { Err(e) } else { Ok(()) })
+        self.0.check_step(prev, next)
     }
 }
 
@@ -812,6 +815,45 @@ mod tests {
         );
     }
 
+    /// From 0 to 4, which ends there, or to 5, which goes on to 1. `forgets`: a form that takes 5
+    /// for 4.
+    struct Forms {
+        forgets: bool,
+    }
+    impl Model for Forms {
+        type State = u8;
+        fn init(&self) -> Vec<u8> {
+            vec![0]
+        }
+        fn next(&self, &s: &u8, out: &mut Vec<u8>) {
+            out.extend([[4, 5].as_slice(), &[], &[], &[], &[], &[1]][s as usize]);
+        }
+        fn canonicalize(&self, s: u8) -> u8 {
+            if self.forgets && s == 5 { 4 } else { s }
+        }
+        fn check_inv(&self, &s: &u8, _has_next: bool) -> Result<(), &'static str> {
+            if s == 1 { Err("NotOne") } else { Ok(()) }
+        }
+    }
+
+    /// Why: a form that forgets what a step reads hides the states behind it, and the config
+    /// passes. The audit is what finds that, and it must not refuse a form that is right.
+    #[test]
+    fn an_audit_finds_a_form_that_hides_states() {
+        let sound = Forms { forgets: false };
+        assert_eq!(safety(&sound, true).violated, Some("NotOne"));
+        let hides = Forms { forgets: true };
+        assert_eq!(safety(&hides, false).violated, None);
+        assert!(std::panic::catch_unwind(|| safety(&hides, true)).is_err());
+        // (it keeps the states it saw whole)
+        let at = |s| Walk {
+            model: &sound,
+            state: Some(s),
+            next: |_, _, _| {},
+        };
+        assert!(at(4) == at(4) && at(4) != at(5));
+    }
+
     /// From 0 to 2 and back for ever, the step back a fair action's; the other fair action leaves
     /// for the goal, from 0 alone.
     struct Turns;
@@ -849,7 +891,9 @@ mod tests {
     /// the runs a protocol has to survive.
     #[test]
     fn an_action_possible_now_and_then_may_be_left_for_ever() {
-        assert_eq!(check_liveness(&Turns).violated, Some("Leaves"));
+        let r = check_liveness(&Turns);
+        // (0, then 2 and 0 for ever)
+        assert_eq!((r.violated, r.distinct), (Some("Leaves"), 3), "{}", r.trace);
     }
 
     #[test]
