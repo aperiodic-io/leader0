@@ -96,8 +96,8 @@ async fn start(c: &Cluster, i: usize) -> Arc<Node> {
     node
 }
 
-/// Node `n` of `c`, once it heard a peer: a node whose config names peers acknowledges nothing
-/// till one answered its list (OwnedWriter rule `restart_looks`, `MC_owned_writer_class_wiped`).
+/// Node `n` of `c` (three nodes), once it heard a peer: a node whose config names peers acknowledges nothing
+/// till more than half of its list's nodes did (here a peer of three: OwnedWriter rule `restart_looks`, `MC_owned_writer_class_wiped`).
 /// A peer is started for that and stopped again, its port held: the test goes on with `n` as
 /// the only node up.
 async fn heard(c: &Cluster, n: &Arc<Node>) {

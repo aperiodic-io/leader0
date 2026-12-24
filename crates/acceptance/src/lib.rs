@@ -1710,7 +1710,7 @@ pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
     match how.as_str() {
         "stopped" => stop(w, i).await,
         "started" => start(w, i).await,
-        // (a node with peers acknowledges nothing till one answered it, `restart_looks`)
+        // (a node with peers acknowledges nothing till enough answered it, `restart_looks`)
         "started and has heard its peers" => {
             start(w, i).await;
             looked_within(w, i, 10).await;
@@ -1804,6 +1804,29 @@ pub async fn resumed_past_a_writer(w: &mut Mesh, stream: String, writer: String,
         let sdk = leader0_client::Client::connect(&addrs, &w.token).unwrap();
         let mut r = sdk.consumer_at(&stream, [(log.clone(), 2)].into());
         assert_eq!(r.poll(1 << 20).await.unwrap().len(), n, "{addrs:?}");
+    }
+}
+
+/// A reader opened at the time noted: one a node, each from a client given the nodes in another
+/// order, which asks another of them first.
+#[then(
+    regex = r#"^a reader of stream "([\w/-]+)" that starts at the noted time delivers (\d+) events?, whichever node it asks first$"#
+)]
+pub async fn read_from_the_noted_time(w: &mut Mesh, stream: String, n: usize) {
+    let mut addrs: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
+    for _ in 0..addrs.len() {
+        addrs.rotate_left(1);
+        let sdk = leader0_client::Client::connect(&addrs, &w.token).unwrap();
+        let start = leader0_client::Start::Time(w.noted_us.div_ceil(1000));
+        let mut r = sdk.consumer(&stream, "reader", start).await.unwrap();
+        let mut got = 0;
+        loop {
+            match r.poll(1 << 20).await.unwrap().len() {
+                0 => break,
+                more => got += more,
+            }
+        }
+        assert_eq!(got, n, "{addrs:?}");
     }
 }
 
@@ -8271,7 +8294,7 @@ pub async fn place_owned(w: &mut Mesh, n: usize, class: String) {
     tokio::time::sleep(Duration::from_secs(3)).await;
 }
 
-/// A node restarted with what it held says nothing more of a stream till it heard a peer
+/// A node restarted with what it held says nothing more of a stream till it heard half its list
 /// (Placement rule `restart_looks`): it has, within the bound (`leader0_looked`).
 /// A read of a stream it holds nothing of has a node that has not looked ask (an append does
 /// too): a node whose repair passes do not run looks at a client's first request.
@@ -8283,7 +8306,7 @@ pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     while metric(w, node, "leader0_looked").await != 1 {
         assert!(
             Instant::now() < deadline,
-            "node {node} has not heard a peer"
+            "node {node} has not heard enough of its list"
         );
         let read = Control::ReadCursor {
             stream: "nothing-yet".into(),

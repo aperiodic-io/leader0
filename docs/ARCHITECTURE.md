@@ -274,13 +274,19 @@ node).
 
 ## Recovery: what a start does, what it costs, what it says
 
-Once open, a node whose config names peers acknowledges no append until a peer has answered its
-list, and goes by the newest list it hears (`Node::look`; `leader0_looked` is 1 once it has).
+Once open, a node whose config names peers acknowledges no append until more than half of the
+nodes of its list, itself among them, have said which list they go by, and goes by the newest it
+hears (`Node::look`; `leader0_looked` is 1 once it has). If that list is another, more than half of
+its nodes have to be heard too. One other node is enough of a list of two or three, two of four or
+five, and a node its list leaves out does not count itself. A peer that was down as long as the node may be as far behind.
 That holds for every start, a new or wiped node's first included: such a node may be on a
-config older than its cluster's list, which can make a class of streams owned. With no peer
+config older than its cluster's list, which can make a class of streams owned. With fewer
 answering it acknowledges nothing (`Unknown`, which a client sends again) and keeps asking
 under the peer timeouts; it does not fall back to its config's list. A new cluster's first
 appends wait one list round trip for this. A node with no peers is not held.
+**Limitation:** half of a cluster that restarts does not serve: of four nodes started again, two that
+are up refuse writes, and reads that find nothing more, till a third is. Two that have not
+restarted since go on.
 
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 
@@ -1518,11 +1524,12 @@ Limits.
   still meet one dedup index; it asks again when another node took an append. Its consumer
   reads from the stream's nodes only, and asks again every 10 seconds, after an error, and
   before it is caught up.
-  `Client::end` asks the stream's nodes and counts their answers: two answers through nodes
+  `Client::end`, and a reader that starts at a time, ask the stream's nodes and count their
+  answers (`Client::cursor_at`, crates/models/src/start_time.rs): two answers through nodes
   that pass the question on can be one node's end. A stream's first request costs one more
   round trip; a request to any other node is still passed on, as before. Nodes of a version
   that does not say where a stream is: producers and consumers work as before, and
-  `Client::end` is an error. Upgrade nodes before clients. The Go client's consumer reads
+  `Client::end` and a start at a time are errors. Upgrade nodes before clients. The Go client's consumer reads
   from the stream's nodes as the Rust one does (a node it was not given is not read from, and
   counts in how many must answer); its producer asks where the stream is too.
   Until a node says, a producer asks for as many copies as its client has addresses, two at
@@ -1926,9 +1933,9 @@ the nodes the list adds, and off the nodes it leaves out.
   twice.
 - **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
   knows no other address: by its own list the stream may be on fewer nodes than it is now.
-- **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is
-  an error, and the client asks its next address): the list may have changed while it was down.
-  While every other node is down, a new consumer therefore gets no event from a node that
+- **A node that has not heard more than half of its list since it started does not say where a stream
+  is** (`Control::Nodes` is an error, and the client asks its next address): the list may have
+  changed while it was down. While so many of the others are down, a new consumer therefore gets no event from a node that
   restarted, not only no end, and a client given that node's address alone reads a compacted
   stream's newest values from it alone: give clients several nodes' addresses, each node once: an answer
   names no node, so one given by two addresses counts as two.
