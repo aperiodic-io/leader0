@@ -702,6 +702,37 @@ impl Store {
         Ok(c)
     }
 
+    /// What the node holds of each of the stream's writer logs, by (writer, epoch): where one is
+    /// whole to, the end of what is durable, and the ranges it forgot (for a copy of the stream,
+    /// `LocalNode::import`).
+    pub fn logs_held(
+        &self,
+        stream: &str,
+    ) -> Res<BTreeMap<(String, u64), leader0_wire::import::HeldLog>> {
+        let mut g = self.inner.lock();
+        g.wake(&self.db, &self.reader, stream, true)?;
+        let retired = self.retired_logs(&g, Some(stream), &HashMap::new())?;
+        let here = (g.streams.get(stream).into_iter()).flat_map(|s| &s.logs);
+        let logs = here.map(|&ix| &g.logs[ix as usize]).chain(&retired);
+        let held = logs.map(|l| {
+            let f = Self::frontier_of(l);
+            let gone = match l.gone.is_empty() {
+                true if l.trimmed > 0 => vec![(0, l.trimmed)],
+                _ => l.gone.clone(),
+            };
+            let (writer, epoch) = (l.id.writer.clone(), l.id.epoch);
+            let held = leader0_wire::import::HeldLog {
+                writer: writer.clone(),
+                epoch,
+                gone,
+                whole: f.contiguous,
+                end: f.high.max(l.trimmed),
+            };
+            ((writer, epoch), held)
+        });
+        Ok(held.collect())
+    }
+
     /// What a reader's fold asks each node (the CursorBound model in crates/models/src/cursor.rs, Ask): per writer log of
     /// the stream here, where retention took it to and one past the highest sequence it holds
     /// or has reserved (Pending: a reserved batch may be acknowledged after the fold), and per

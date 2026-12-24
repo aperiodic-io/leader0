@@ -25,6 +25,7 @@ pub use std::time::{Duration, Instant};
 pub mod archive;
 pub mod churn;
 pub mod conns;
+pub mod copy;
 pub mod damage;
 pub mod drain;
 pub mod export;
@@ -239,6 +240,9 @@ pub struct Mesh {
     pub old_cert: Vec<u8>,
     /// The sizes of the large events a scenario sent.
     pub large: Vec<usize>,
+    /// Another cluster, and the token its prefix is suspended under (features/copy.feature).
+    pub other: Option<Box<Mesh>>,
+    pub token_there: Option<String>,
     /// The batch a writer appended, which a scenario sends again or forges against.
     pub appended: Option<Bytes>,
     /// The node a scenario killed, to start again.
@@ -1686,11 +1690,12 @@ pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
 
 /// An append sent to that node alone, as a producer's that failed over there is.
 #[when(
-    regex = r#"^writer "(\w+)" appends an event with dedup key "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+))$"#
+    regex = r#"^writer "(\w+)" appends (an|its second) event with dedup key "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+))$"#
 )]
 pub async fn keyed_through(
     w: &mut Mesh,
     writer: String,
+    which: String,
     key: String,
     stream: String,
     k: String,
@@ -1707,7 +1712,8 @@ pub async fn keyed_through(
         writer: writer.clone(),
         epoch: 1,
     };
-    let batch = Batch::encode_keyed(&log, 0, &[(0, key.as_bytes(), writer.as_bytes())]).unwrap();
+    let seq = (which == "its second") as u64;
+    let batch = Batch::encode_keyed(&log, seq, &[(0, key.as_bytes(), writer.as_bytes())]).unwrap();
     let f = w
         .client()
         .call(i, Kind::Append, encode_append(1, &batch))
@@ -1746,6 +1752,27 @@ pub async fn two_consumers_deliver(w: &mut Mesh, stream: String, n: usize) {
     for c in 0..2 {
         let (got, _) = consume(w, &stream, Default::default(), 1 << 20).await;
         assert_eq!(got, n, "consumer {c}");
+    }
+}
+
+/// A consumer opened at a cursor past the first two events of `writer`, which another process
+/// delivered: one a node, each from a client given the nodes in another order, which reads
+/// another of them first.
+#[then(
+    regex = r#"^a consumer of stream "([\w/-]+)" that resumes past both of writer "(\w+)"'s events delivers (\d+) events?, whichever node it reads first$"#
+)]
+pub async fn resumed_past_a_writer(w: &mut Mesh, stream: String, writer: String, n: usize) {
+    let log = LogId {
+        stream: stream.clone(),
+        writer,
+        epoch: 1,
+    };
+    let mut addrs: Vec<String> = w.addrs.iter().map(|a| a.to_string()).collect();
+    for _ in 0..addrs.len() {
+        addrs.rotate_left(1);
+        let sdk = leader0_client::Client::connect(&addrs, &w.token).unwrap();
+        let mut r = sdk.consumer_at(&stream, [(log.clone(), 2)].into());
+        assert_eq!(r.poll(1 << 20).await.unwrap().len(), n, "{addrs:?}");
     }
 }
 
@@ -3048,8 +3075,9 @@ pub async fn tenant_lists(w: &mut Mesh, tenant: String, list: String, prefix: St
                 after: after.clone(),
                 limit: 2,
                 local: false,
+                have: None,
             };
-            let ControlResp::Streams { names, more } = mc.control(i, &q).await.unwrap() else {
+            let ControlResp::Streams { names, more, .. } = mc.control(i, &q).await.unwrap() else {
                 panic!("node {i}: not a list")
             };
             after = names.last().cloned().unwrap_or(after);
@@ -3058,6 +3086,24 @@ pub async fn tenant_lists(w: &mut Mesh, tenant: String, list: String, prefix: St
                 break;
             }
         }
+        assert_eq!(got, names(&list), "node {i}");
+    }
+}
+
+#[then(regex = r#"^every node that is up lists streams "([\w/, -]+)" under "([\w/]+)"$"#)]
+pub async fn up_lists(w: &mut Mesh, list: String, prefix: String) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)) {
+        let q = Control::Streams {
+            prefix: prefix.clone(),
+            after: String::new(),
+            limit: 100,
+            local: false,
+            have: None,
+        };
+        let r = w.client().control(i, &q).await.unwrap();
+        let ControlResp::Streams { names: got, .. } = r else {
+            panic!("node {i}: not a list: {r:?}")
+        };
         assert_eq!(got, names(&list), "node {i}");
     }
 }
@@ -3071,6 +3117,7 @@ pub async fn list_whole_or_refused(w: &mut Mesh, prefix: String, node: usize, st
         after: String::new(),
         limit: 10,
         local: false,
+        have: None,
     };
     match w.client().control(node, &q).await {
         Ok(ControlResp::Streams { names, .. }) => {
@@ -5654,6 +5701,24 @@ pub async fn gauge(w: &Mesh, node: usize, name: &str) -> f64 {
         .find(|l| l.starts_with(&format!("{name} ")));
     let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
     line[name.len() + 1..].parse().unwrap()
+}
+
+#[then(
+    regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) open connections to peers and (\d+) peers up$"
+)]
+pub async fn peer_links(w: &mut Mesh, secs: u64, i: usize, open: f64, up: usize) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let links = gauge(w, i, "leader0_peer_links").await;
+        let m = scrape(w, i).await;
+        let ups = m.lines().filter(|l| l.starts_with("leader0_peer_up{"));
+        let ups = ups.filter(|l| l.ends_with(" 1")).count();
+        if (links, ups) == (open, up) {
+            return;
+        }
+        assert!(Instant::now() < end, "{links} open connections, {ups} up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// `leader0_control_stopped`: this node's part of the control plane stopped for good.

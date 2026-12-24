@@ -781,11 +781,11 @@ mod tests {
             })
             .collect();
         let want = vec![
-            ("export/MC_export_compact", None, 4432986),
+            ("export/MC_export_compact", None, 4068504),
             (
                 "export/MC_export_compact_reaches_the_end",
                 Some("Reached"),
-                11233,
+                11471,
             ),
             (
                 "export/MC_export_compact_spans_first",
@@ -795,34 +795,40 @@ mod tests {
             (
                 "export/MC_export_compact_no_carry",
                 Some("NoDangling"),
-                4769,
+                2170,
             ),
             (
                 "export/MC_export_compact_no_recheck",
                 Some("NoDangling"),
-                13624,
+                6352,
             ),
             (
                 "export/MC_export_compact_no_topic_check",
                 Some("MsgOnce"),
-                1182,
+                1189,
             ),
             (
                 "export/MC_export_compact_stale_set",
                 Some("NoDangling"),
-                2189,
+                2164,
             ),
             (
                 "export/MC_export_compact_no_live_check",
                 Some("MsgOnce"),
-                48774,
+                49948,
             ),
             (
                 "export/MC_export_compact_resurrect",
                 Some("NoResurrect"),
                 118,
             ),
-            ("export/MC_export_compact_overwrite", Some("NoLoss"), 2483),
+            ("export/MC_export_compact_own_messages", None, 1572430),
+            (
+                "export/MC_export_compact_no_msg_repair",
+                Some("MsgGone"),
+                445,
+            ),
+            ("export/MC_export_compact_overwrite", Some("NoLoss"), 2510),
         ];
         assert_eq!(got, want);
     }
@@ -838,16 +844,22 @@ mod tests {
             })
             .collect();
         let want = vec![
-            ("export/MC_export_shared", None, 78364),
+            ("export/MC_export_shared", None, 520006),
             (
                 "export/MC_export_shared_reaches_the_end",
                 Some("Reached"),
-                13414,
+                26922,
             ),
-            ("export/MC_export_shared_replay_all", None, 76068),
-            ("export/MC_export_shared_no_txn_check", Some("Once"), 13019),
+            ("export/MC_export_shared_replay_all", None, 495006),
+            ("export/MC_export_shared_no_txn_check", Some("Once"), 25593),
             ("export/MC_export_shared_settle_all", Some("NoStall"), 277),
             ("export/MC_export_shared_forget_held", Some("NoStall"), 56),
+            (
+                "export/MC_export_shared_look_at_the_last",
+                Some("NoStall"),
+                94949,
+            ),
+            ("export/MC_export_shared_no_look", Some("NoStall"), 24295),
         ];
         assert_eq!(got, want);
     }
@@ -856,13 +868,7 @@ mod tests {
     /// watermark of the second log passed an event no file holds breaks it, as the first's does.
     #[test]
     fn a_shared_table_missing_an_event_of_either_log_breaks_no_loss() {
-        let m = ExportShared {
-            goal: false,
-            rebase: true,
-            txn_check: true,
-            keep_noted: true,
-            note_held: true,
-        };
+        let m = SHARED;
         for l in 0..2 {
             let mut s = m.init()[0];
             s.end[l] = 1;
@@ -1567,6 +1573,15 @@ pub fn takeover_cases() -> Vec<Case> {
 /// - `note_held`: a node with no table loaded (a restart, a failed pass) notes every log it holds
 ///   (`Exporter::pass`). Off: a restarted node knows only what is appended after, and the tail
 ///   of a log it takes over waits.
+/// - `look`: the log's commits up to the newest may be deleted once a checkpoint covers them
+///   (Delta's log cleanup), and their version numbers are free again. A node commits only where
+///   the log says no version past the one it read (`Exporter::past`); else it is refused, and
+///   reads the table from the checkpoint (`Exporter::missed`). Off: its commit takes a number
+///   under the checkpoint, which no reader reads, and what it held is lost.
+/// - `past`: it looks for any later version, not for the last it read: a cleanup may leave a
+///   commit (its delete failed, or is yet to come), and the one after it is free all the same.
+///   Off: as `look`'s, for the node that read up to the one left.
+///   Assumed: no cleanup between the look and the commit (a log's retention is days).
 ///
 /// Invariants: `Once` and `NoLoss` (each event below a log's watermark in the table once) and
 /// `NoStall`: a log the table lacks events of is noted, or being read, at its owner.
@@ -1577,6 +1592,10 @@ pub struct Share {
     moves: u8,
     restarts: u8,
     nv: u8,
+    /// The versions below it are cleaned up: a checkpoint holds the table there.
+    clean: u8,
+    /// The one of them the cleanup left (0: none), counted from 1.
+    kept: u8,
     files: [u8; SV],
     txn: [[u8; 2]; SV],
     loaded: [bool; 2],
@@ -1598,6 +1617,8 @@ struct ExportShared {
     txn_check: bool,
     keep_noted: bool,
     note_held: bool,
+    look: bool,
+    past: bool,
 }
 
 impl ExportShared {
@@ -1640,6 +1661,8 @@ impl Model for ExportShared {
             moves: 0,
             restarts: 0,
             nv: 0,
+            clean: 0,
+            kept: 0,
             files: [0; SV],
             txn: [[0; 2]; SV],
             loaded: [false; 2],
@@ -1667,6 +1690,14 @@ impl Model for ExportShared {
                 (ns.owner[l], ns.moves) = (1 - s.owner[l], 1);
                 out.push(ns);
             }
+        }
+        // Cleanup: a checkpoint of the newest version, and the commits up to it deleted, but one
+        if s.clean == 0 && s.nv > 0 {
+            out.extend((0..=s.nv).map(|kept| Share {
+                clean: s.nv,
+                kept,
+                ..*s
+            }));
         }
         for i in 0..2 {
             // Restart: the node's memory goes
@@ -1707,6 +1738,9 @@ impl Model for ExportShared {
             // the version after its table's
             let reads = |l: usize| s.set[i] & bit(l as u8) != 0;
             let moved = s.buf[i] != 0;
+            let free = s.ver[i] < s.clean && s.kept != s.ver[i] + 1;
+            let last_there = s.ver[i] > 0 && s.kept == s.ver[i];
+            let looks = self.look && (self.past || !last_there);
             if moved && (s.nv as usize) < SV {
                 let mut ns = *s;
                 if s.ver[i] == s.nv {
@@ -1724,6 +1758,15 @@ impl Model for ExportShared {
                             ns.set[i] &= !bit(l as u8);
                         }
                     }
+                } else if free && !looks {
+                    // (the number is free: the commit lands where no reader looks)
+                    for l in (0..2).filter(|&l| reads(l)) {
+                        ns.tx[i][l] = s.rd[i][l];
+                        if s.rd[i][l] == s.end[l] {
+                            ns.set[i] &= !bit(l as u8);
+                        }
+                    }
+                    (ns.ver[i], ns.buf[i]) = (s.ver[i] + 1, 0);
                 } else {
                     let tw = Self::tw(s);
                     let conflict = (0..2).any(|l| reads(l) && tw[l] != s.tx[i][l]);
@@ -1767,15 +1810,16 @@ impl Model for ExportShared {
     }
 }
 
-fn shared(rebase: bool, txn_check: bool, keep_noted: bool, note_held: bool) -> CheckResult {
-    check_safety(&ExportShared {
-        goal: false,
-        rebase,
-        txn_check,
-        keep_noted,
-        note_held,
-    })
-}
+/// Every rule on.
+const SHARED: ExportShared = ExportShared {
+    goal: false,
+    rebase: true,
+    txn_check: true,
+    keep_noted: true,
+    note_held: true,
+    look: true,
+    past: true,
+};
 
 pub fn shared_cases() -> Vec<Case> {
     let case = |name, expect, run| Case {
@@ -1787,38 +1831,65 @@ pub fn shared_cases() -> Vec<Case> {
         run,
     };
     vec![
-        case("export/MC_export_shared", None, || {
-            shared(true, true, true, true)
-        }),
+        case("export/MC_export_shared", None, || check_safety(&SHARED)),
         case(
             "export/MC_export_shared_reaches_the_end",
             Some("Reached"),
             || {
                 check_safety(&ExportShared {
                     goal: true,
-                    rebase: true,
-                    txn_check: true,
-                    keep_noted: true,
-                    note_held: true,
+                    ..SHARED
                 })
             },
         ),
         case("export/MC_export_shared_replay_all", None, || {
-            shared(false, true, true, true)
+            check_safety(&ExportShared {
+                rebase: false,
+                ..SHARED
+            })
         }),
         case("export/MC_export_shared_no_txn_check", Some("Once"), || {
-            shared(true, false, true, true)
+            check_safety(&ExportShared {
+                txn_check: false,
+                ..SHARED
+            })
         }),
         case(
             "export/MC_export_shared_settle_all",
             Some("NoStall"),
-            || shared(true, true, false, true),
+            || {
+                check_safety(&ExportShared {
+                    keep_noted: false,
+                    ..SHARED
+                })
+            },
         ),
         case(
             "export/MC_export_shared_forget_held",
             Some("NoStall"),
-            || shared(true, true, true, false),
+            || {
+                check_safety(&ExportShared {
+                    note_held: false,
+                    ..SHARED
+                })
+            },
         ),
+        case(
+            "export/MC_export_shared_look_at_the_last",
+            Some("NoStall"),
+            || {
+                check_safety(&ExportShared {
+                    past: false,
+                    ..SHARED
+                })
+            },
+        ),
+        case("export/MC_export_shared_no_look", Some("NoStall"), || {
+            check_safety(&ExportShared {
+                look: false,
+                ..SHARED
+            })
+        }),
     ]
 }
 
@@ -1859,6 +1930,9 @@ pub fn shared_cases() -> Vec<Case> {
 /// - `drop_deleted`: what is written (a span's file, its messages, a merged file) holds nothing
 ///   of a log deleted below, and a compaction a delete overtook is dropped (`Exporter::compact`,
 ///   the floor read again before its commit). Off: a merged file brings deleted rows back.
+/// - `msg_repair`: the messages files that spans of both sides of the delete named are removed as
+///   those of deleted spans alone are, `carry` writing again what surviving spans name
+///   (`mixed`). Off: what deleted spans alone named stays beside the others' messages.
 /// - `create`: every commit is `PutMode::Create` of the next version. Off: one writer's commit
 ///   replaces another's version.
 /// - `lease`: a pass begins only at the stream's owner. Not a safety rule.
@@ -1870,7 +1944,8 @@ pub fn shared_cases() -> Vec<Case> {
 /// deleted, in a live file. `NoResurrect`: no version (of either table) made after the delete
 /// holds a deleted span or a message only deleted spans named. `MsgOnce`: no message in two
 /// live files of the partition. `NoDangling`: every message a live, undeleted span names is
-/// in a live messages file. `Reached` (`goal`): the watermark covers every span and a
+/// in a live messages file. `MsgGone`: with no messages file left to remove, every message in a
+/// live one is named by a span that is not deleted. `Reached` (`goal`): the watermark covers every span and a
 /// compaction landed (the model gets there).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Cmp {
@@ -1917,10 +1992,13 @@ const CV: usize = 6;
 /// The messages each span names: the second names the first's again, as a model call
 /// repeats the conversation so far.
 const MSG: [u8; CN as usize] = [0b01, 0b11, 0b10];
+/// As `MSG`, but one of the first's messages is its own alone till the third names it.
+const MSG_OWN: [u8; CN as usize] = [0b11, 0b10, 0b01];
 
 #[allow(clippy::struct_excessive_bools)]
 struct ExportCompact {
     goal: bool,
+    msgs: [u8; CN as usize],
     msg_first: bool,
     carry: bool,
     recheck: bool,
@@ -1928,6 +2006,7 @@ struct ExportCompact {
     live_set: bool,
     live_check: bool,
     drop_deleted: bool,
+    msg_repair: bool,
     create: bool,
     lease: bool,
 }
@@ -1935,6 +2014,7 @@ struct ExportCompact {
 impl ExportCompact {
     const ALL: Self = Self {
         goal: false,
+        msgs: MSG,
         msg_first: true,
         carry: true,
         recheck: true,
@@ -1942,6 +2022,7 @@ impl ExportCompact {
         live_set: true,
         live_check: true,
         drop_deleted: true,
+        msg_repair: true,
         create: true,
         lease: true,
     };
@@ -1979,10 +2060,10 @@ impl ExportCompact {
         }
     }
 
-    fn named(ev: u8) -> u8 {
+    fn named(&self, ev: u8) -> u8 {
         (0..CN)
             .filter(|&k| ev & bit(k) != 0)
-            .fold(0, |m, k| m | MSG[k as usize])
+            .fold(0, |m, k| m | self.msgs[k as usize])
     }
 
     /// The pass reads both tables again (`Exporter::replay`), from the watermark.
@@ -1993,18 +2074,21 @@ impl ExportCompact {
     }
 
     /// The messages files a commit at `view` removes (`Exporter::follow`): live, of spans all
-    /// deleted.
-    fn msg_removes(s: &Cmp, view: u8) -> u8 {
+    /// deleted, or of some that are (`msg_repair`).
+    fn msg_removes(&self, s: &Cmp, view: u8) -> u8 {
         let d = Self::deleted(s);
         (0..view)
             .filter(|&u| Self::live(&s.mrem, view) & bit(u) != 0)
-            .filter(|&u| s.mev[u as usize] != 0 && s.mev[u as usize] & !d == 0)
+            .filter(|&u| {
+                let named = s.mev[u as usize];
+                named & d != 0 && (named & !d == 0 || self.msg_repair)
+            })
             .fold(0, |m, u| m | bit(u))
     }
 
     fn commit_messages(&self, s: &Cmp, i: usize, out: &mut Vec<Cmp>) {
         let view = s.mver[i];
-        let rm = Self::msg_removes(s, view);
+        let rm = self.msg_removes(s, view);
         let known = match self.live_set {
             true => Self::of(&s.mfiles, Self::live(&s.mrem, view) & !rm),
             false => Self::of(&s.mfiles, below(view)),
@@ -2017,10 +2101,10 @@ impl ExportCompact {
         // commit landing, two exporters' overlap at a takeover, is not modelled)
         let surviving = Self::of(&s.files, Self::live(&s.rem, s.nv)) & !Self::deleted(s);
         let carry = match self.carry && rm != 0 {
-            true => Self::named(surviving) & !known,
+            true => self.named(surviving) & !known,
             false => 0,
         };
-        let write = (Self::named(prov) | carry) & !known;
+        let write = (self.named(prov) | carry) & !known;
         let prov = if carry != 0 { prov | surviving } else { prov };
         let mut ns = *s;
         if write == 0 && rm == 0 {
@@ -2283,8 +2367,11 @@ impl Model for ExportCompact {
         if s.del != NONE && gone {
             return Err("NoResurrect");
         }
-        if Self::named(held & !d) & !msgs != 0 {
+        if self.named(held & !d) & !msgs != 0 {
             return Err("NoDangling");
+        }
+        if self.msg_removes(s, s.mnv) == 0 && msgs & !self.named(below(s.end) & !d) != 0 {
+            return Err("MsgGone");
         }
         if self.goal && Self::tw(s) == CN && s.merged > 0 {
             return Err("Reached");
@@ -2342,6 +2429,10 @@ pub fn compact_cases() -> Vec<Case> {
         compact_case!("MC_export_compact_resurrect", Some("NoResurrect"), |m| m
             .drop_deleted =
             false),
+        compact_case!("MC_export_compact_own_messages", None, |m| m.msgs = MSG_OWN),
+        compact_case!("MC_export_compact_no_msg_repair", Some("MsgGone"), |m| {
+            (m.msgs, m.msg_repair) = (MSG_OWN, false)
+        }),
         compact_case!("MC_export_compact_overwrite", Some("NoLoss"), |m| m
             .create =
             false),

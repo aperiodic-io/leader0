@@ -919,11 +919,13 @@ mod model_arenas {
         assert!(trim::<crate::Agents>(&s, "acme/session", &plain_class, u64::MAX) > 0);
     }
 
-    /// Why: what a trim cuts by is what the store lists. Where a stream's summary does not read,
-    /// a list cut short would take an arena for one with nothing to keep: nothing goes, and it
-    /// goes once the stream reads.
+    /// Why: what a trim keeps is what the store lists. An arena over two segments, its first
+    /// events past the limit: where the later segment's index does not read, a list cut short
+    /// takes the log for one with nothing to keep, and the arena's start goes from under the
+    /// events that are kept. Nothing goes while it does not read, nor while the summary does not.
     #[test]
     fn a_stream_that_does_not_read_is_not_trimmed() {
+        use std::os::unix::fs::FileExt;
         let dir = tempfile::tempdir().unwrap();
         let mut c = leader0_storage::Config::new(dir.path().join("log"));
         c.spares = 0;
@@ -932,9 +934,11 @@ mod model_arenas {
         let id = log_id("agent");
         for seq in 0..4 {
             append(&mut log, &s, &id, seq, seq, 100 + seq);
+            if seq % 2 == 1 {
+                assert!(log.seal_active().unwrap());
+                log.wait_index().unwrap();
+            }
         }
-        assert!(log.seal_active().unwrap());
-        log.wait_index().unwrap();
         s.absorb();
         s.checkpoint().unwrap();
         let idle = Dormancy {
@@ -945,7 +949,22 @@ mod model_arenas {
         s.set_failpoint(Some("summary:read"));
         assert_eq!(trim_arenas(&s, "acme/session", 0, 104), 0);
         s.set_failpoint(None);
+        // the limit keeps the last two events, and so the arena they are in
+        let trim = || trim_arenas(&s, "acme/session", 2, 104);
+        let files = std::fs::read_dir(dir.path().join("log")).unwrap();
+        let files = files.map(|e| e.unwrap().path());
+        let last = files.filter(|p| p.extension().is_some_and(|x| x == "idx"));
+        let file = (std::fs::File::options().read(true).write(true))
+            .open(last.max().unwrap())
+            .unwrap();
+        let mut whole = vec![0; file.metadata().unwrap().len() as usize];
+        file.read_exact_at(&mut whole, 0).unwrap();
+        file.set_len(0).unwrap();
+        assert!(s.due("acme/session", 2, 104));
+        assert_eq!(trim(), 0);
+        file.write_all_at(&whole, 0).unwrap();
         assert_eq!(held(&s, &id), [0, 1, 2, 3]);
+        assert_eq!(trim(), 0);
         assert_eq!(trim_arenas(&s, "acme/session", 0, 104), 4);
     }
 

@@ -1392,9 +1392,9 @@ impl<T: Tenancy> Owner for Own<'_, T> {
         Box::pin(async move {
             let local = &self.node.local;
             let tier = local.tier_class(&log.stream);
-            self.dedup = (local.cfg.dedup_window_ms)
+            self.dedup = (local.dedup_window(&log.stream))
                 .filter(|_| !tier)
-                .map(|w| (Duration::from_millis(w), local.cfg.dedup_max_entries));
+                .map(|(w, cap)| (Duration::from_millis(w), cap as usize));
             if let Some(d) = self.dedup
                 && (self.p.ids.get(&log.stream)).is_none_or(|i| i.epoch != self.p.epoch)
             {
@@ -2029,9 +2029,16 @@ mod model {
             let _ = node.archive_pass().await;
         }
         assert_eq!(sweeps(), 1, "the store is listed once");
+        // of the logs others put, one whose chunks reach its end is done, one this node has yet
+        // to see the end of is not
+        let (good, behind) = ["good", "behind"].map(leader0_node::test_util::log).into();
+        let tier = [good.clone(), behind.clone()];
+        d.pass.lock().await.tier.extend(tier);
+        let _ = node.archive_pass().await;
+        let left = d.pass.lock().await.tier.clone();
+        assert_eq!(left, BTreeSet::from([behind]));
         // a delete whose log does not read waits, as does a log another node put: how far each
         // goes is not known. Taken for done, the log's chunks stayed in the store for good
-        let good = leader0_node::test_util::log("good");
         leader0_node::test_util::unreadable(&node.local, "good").await;
         d.deleted.note(&good.stream);
         d.pass.lock().await.tier.insert(good.clone());

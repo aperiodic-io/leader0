@@ -545,7 +545,7 @@ snapshot that holds an extents class, and stops its plane at one a leader sends 
 | Release tarball | `leader0-node` alone. `release.yml`, `release.sh`, `third-party.py` and `shipped-features.sh` name one binary. |
 | `leader0-node-single`, `leader0-node-community` | gone. `docs/releases/` gives the new line: `leader0-node serve --single --config …`. No alias: the next release changes the name either way. |
 | Image | the same name; it holds `leader0-node` already |
-| crates.io | `leader0-codec` is published first (PR 10), then `leader0-wire` and `leader0-client` depend on it |
+| crates.io | `leader0-codec`'s source moves into `leader0-wire` (PR 10); no new crate is published |
 | `leader0-client` | adds modules. `Producer<T>` and `Consumer<R>` keep their hooks `Transform` and `Rebuild`, because the agent features plug into them; whether they stay public is for a later change. `publish = false` crates disappear with no user. |
 | npm, PyPI, Go | no change of name or API: each has its forks and extents already, or does not offer them. Their docs drop "a node of the agents' build". |
 | `StreamConfig::extents`, `Fork`, `ReadEvent` | the same spelling, now served by the released binary |
@@ -581,7 +581,7 @@ checked before anything is written or sent. Property tests cover them:
   rules that change when the writer is a client: floors asked over the wire, from a node that may be
   behind; the exclusive create; the watermark read again after losing; the messages committed before
   the spans. Each has a case that fails.
-- **Kani:** `leader0-codec`'s proofs stay. The header that `arena_start` reads and the reader's fork
+- **Kani:** `leader0-codec`'s proofs move with its source into `leader0-wire`. The header that `arena_start` reads and the reader's fork
   event get one each if they have none by then.
 - **Shuttle:** the flag is read by appends while the control plane sets it, so it joins
   `model_shuttle`.
@@ -614,7 +614,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 8 | `ci: teach the gates a second workspace` | M | | 6-10 | |
 | 9 | `build: give the adapters a workspace of their own`, with its check and its two workflows | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |
 | | **Move 1** | | | | |
-| 10 | `build(release): publish the trace codec's crate` | S | | 3-5 | the cleanup |
+| 10 | `refactor(wire): take the trace codec into leader0-wire` | S | | 3-5 | the cleanup |
 | 11 | `refactor(wire,client): move extents, forks and the agent features into the published crates` | M | 1,900 | 6-10 | 9, 10 |
 | 12 | `feat(node): serve extents, event reads and forks in every build` | L | 3,500 | 12-20 | 11 |
 | 13 | `test(acceptance): run a node's features in Core's suite` | M | 2,000 | 6-10 | 12 |
@@ -640,8 +640,9 @@ wait for a person or a runner.
 - **Until PR 12**, `dev` and the testkit start `leader0-node-single-agents`, since their streams need
   an extents class. The name is in one place, and PR 12 changes it to `leader0-node`.
 - **PR 10 comes before PR 11**: `release.yml` packages `leader0-wire` and `leader0-client` on each
-  pull request, and a dependency on a crate with no version fails there. PR 10 gives the codec its
-  place in `release.yml`, in `scripts/release.sh` and in what the publishing job may publish.
+  pull request, and a dependency on an unpublished crate fails there. PR 10 puts the codec's source
+  in `leader0-wire` (its module, its proofs, its fuzz targets, the C ABI's build), so nothing
+  published depends on `leader0-codec`.
 - **PR 12 also changes `no-agents.feature`**, whose build without agents was `leader0-node`, to the
   previous release's binary.
 - **`dev` between PR 12 and PR 17** runs `leader0-node serve`, and then `--single`. PR 17 has a
@@ -738,22 +739,18 @@ Settled since, in review:
    neither the node nor its storage, and the node's own export needs it, so the other way would be a
    second copy.
 
-## Questions for the owner
+## The owner's answers
 
-The plan assumes the answer given.
+The owner's, 2026-12-23, to the questions this plan asked:
 
-1. **Does the traces table move to a reader beside the gateway (A), or become a table described in
-   the node's config (B)?** Assumed: A.
-2. **Is `serve --single` enough, with no `leader0-edge` binary?** Assumed: yes. An edge user's binary
-   grows by about 7 MB.
-3. **May the one-node binary's name go with no alias?** Assumed: yes. The next release changes
-   `leader0-node-community` in any case, so users edit that line once.
-4. **May `leader0-codec` be published on crates.io as a crate of its own?** Assumed: yes. Otherwise
-   its source goes into `leader0-wire`, and the C ABI for the other SDKs is built from there.
-5. **Who tells the traces reader that a tenant was deleted?** Assumed: the gateway that starts it,
-   through its admission; alone, it asks each stream's delete floor.
-6. **Do the server-side types belong in the published `leader0-wire`, behind a feature?** Assumed:
-   yes, as decided. The alternative is an unpublished crate.
-7. **Should nodes refuse each other when their configs have different extents classes?** Assumed:
-   no, the runbook says that they must agree. A field in the hello could carry a digest of them, and
-   a node could refuse, or only log, a peer whose digest differs.
+1. **The traces table moves to a reader beside the gateway** (A, `apps/traces`).
+2. **`serve --single` is enough.** No `leader0-edge` binary; an edge user's binary grows by about 7 MB.
+3. **The one-node binary's name goes with no alias.**
+4. **`leader0-codec` is not published as a crate of its own.** Its source moves into `leader0-wire`,
+   and the C ABI for the other SDKs is built from there (PR 10).
+5. **The gateway that starts the traces reader tells it that a tenant was deleted**, through its
+   admission; alone, the reader asks each stream's delete floor.
+6. **The server-side types go in the published `leader0-wire`, behind a feature.**
+7. **Nodes whose configs have different extents classes do not refuse each other, but say so.** The
+   hello carries a digest of the classes, and a node logs a peer whose digest differs from its own.
+   The field rides on the cleanup's peer protocol.

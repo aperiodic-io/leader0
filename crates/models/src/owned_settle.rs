@@ -66,6 +66,10 @@
 //! - `keeps_ckpt`: a copy handed off or pulled brings its checkpoint, and takes none from a node
 //!   that holds it (`owned::decide::gone_of`). Off, how far the copy is held drops the
 //!   checkpoint below it, as an owner's word of what retention took does.
+//! - `asks_unheld`: a node that holds none of the stream's batches asks for its copies as one that
+//!   does (`Node::pull_copies` walks its promises too, not its logs alone). Off, it settles
+//!   without a word of the stream's earlier nodes.
+//!   (Every earlier node here promised the stream; one that did not is not modelled.)
 //! - `older_marks` (only with `dies`): a node whose copy names a newer log, one that goes on from
 //!   the log it is handed or pulls, keeps its own and takes the other's marks: how far it is held,
 //!   and its checkpoint. Off, as the code was, it refuses the older log and its marks with it: one
@@ -108,6 +112,7 @@ struct Rules {
     same_list: bool,
     old_counts: bool,
     keeps_ckpt: bool,
+    asks_unheld: bool,
     older_marks: bool,
 }
 
@@ -122,6 +127,7 @@ const ALL: Rules = Rules {
     same_list: true,
     old_counts: true,
     keeps_ckpt: true,
+    asks_unheld: true,
     older_marks: true,
 };
 
@@ -275,6 +281,9 @@ impl OwnedSettle {
     /// `Node::forgot_none_of` keeps claims off, which is not here (OwnedConfig `forget_refuses`).
     fn heard_enough(&self, s: &State, n: usize, from: u8, of: u8) -> bool {
         let bit = 1u8 << n;
+        if !self.r.asks_unheld && !self.gained(n) && !s.nodes[n].batch {
+            return true;
+        }
         if self.r.old_counts && self.gained(n) {
             let has_log = |m: &usize| {
                 let c = &s.nodes[*m];
@@ -722,6 +731,9 @@ pub fn cases() -> Vec<Case> {
             Some("CkptKept"),
             || ckpts(off(|r| r.keeps_ckpt = false), ABC, A),
         ),
+        lost("owned_settle/MC_owned_settle_unheld", || {
+            run(off(|r| r.asks_unheld = false), ABC, A)
+        }),
     ]
 }
 
@@ -872,7 +884,8 @@ mod tests {
 
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 21] = [
+    const FAST: [(&str, usize); 22] = [
+        ("owned_settle/MC_owned_settle_unheld", 16390),
         ("owned_settle/MC_owned_settle_dies_replace_all", 19934),
         ("owned_settle/MC_owned_settle_dies_replace_all_ckpt", 21802),
         (

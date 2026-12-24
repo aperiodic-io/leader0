@@ -56,16 +56,10 @@ impl Compactor {
     /// the next.
     pub async fn pass(&mut self, now: u64) -> Result<()> {
         let prefix = self.st.prefix.clone();
-        // (no next version in the log says nothing once the log is cleaned up past it: the last
-        // read is looked for, and the table read again from its checkpoint if it is gone)
-        if let Some(t) = &self.st.table {
-            let last = commit_path(&prefix, t.next - 1);
-            if self.x.get_object(&last, 1 << 30).await?.is_none() {
-                self.st.table = None;
-            }
-        }
-        if let Some(table) = self.st.table.as_mut() {
-            self.x.missed(&prefix, table, false).await?;
+        // (one it fails to follow, made again say, is read whole at the next pass)
+        if let Some(mut table) = self.st.table.take() {
+            self.x.missed(&prefix, &mut table, false).await?;
+            self.st.table = Some(table);
         } else {
             let table = self.x.read_log_table(&prefix).await?;
             if table.next == 0 {
@@ -79,7 +73,13 @@ impl Compactor {
             self.st.table = Some(table);
         }
         let table = self.st.table.as_ref().context("no table")?;
-        let mut work = self.mixed(table);
+        let mixed = self.x.mixed(table, |topic| floor_said(table, topic));
+        let mut work: Vec<_> = (mixed.into_iter())
+            .map(|one| {
+                let dir = one.0.rsplit_once('/').map_or("", |d| d.0).to_string();
+                (dir, vec![one])
+            })
+            .collect();
         // (one repaired here is live no more, and a merge that took it too is dropped)
         work.extend(self.picks(table));
         let mut failed = Ok(());
@@ -103,22 +103,6 @@ impl Compactor {
     /// newest event, which a compactor cannot drop events by (it knows no class).
     fn picks(&self, table: &Table) -> Vec<(String, Vec<(String, File)>)> {
         self.x.picks_by(table, |f| f.max_accept_ms / DAY_MS)
-    }
-
-    /// The files that may hold rows of both sides of their stream's floor, by their tags (the
-    /// model's `mixed`): no node removes one, its newest epoch being live. One wholly under the
-    /// floor is the nodes' to remove.
-    fn mixed(&self, table: &Table) -> Vec<(String, Vec<(String, File)>)> {
-        (table.files.iter())
-            .filter(|(_, f)| {
-                let floor = floor_said(table, &f.topic);
-                f.min_epoch < floor && floor <= f.max_epoch
-            })
-            .map(|(path, f)| {
-                let dir = path.rsplit_once('/').map_or("", |d| d.0);
-                (dir.to_string(), vec![(path.clone(), f.clone())])
-            })
-            .collect()
     }
 }
 
@@ -223,9 +207,18 @@ mod model_compactor {
         );
     }
 
+    /// A pass that says the floor and writes no file again (`Exporter::mixed`), as of a node that
+    /// stops between the two.
+    async fn says_the_floor_alone(node: &LocalNode) {
+        let x = node.exporter.as_ref().unwrap();
+        x.faults.lock().overtaken = 1;
+        node.export_pass_at(now()).await.unwrap();
+        assert_eq!(std::mem::take(&mut x.faults.lock().overtaken), 0);
+    }
+
     /// Why (the ExportCompactor model's `publish`, `min_tag`, `repair`): events written after a
-    /// delete may be exported before the node learns of it; merged with the deleted ones, no node
-    /// removes their file. The table then says the floor, and the file is written again.
+    /// delete may be exported before the node learns of it, and merged with the deleted ones. The
+    /// table then says the floor, and the file is written again.
     #[tokio::test]
     async fn a_merge_across_a_delete_learnt_late_is_repaired() {
         let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -238,12 +231,8 @@ mod model_compactor {
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].min_epoch, got[0].max_epoch), (1, 5));
         node.deleted("s", 5, now());
-        node.export_pass_at(now()).await.unwrap();
-        assert_eq!(
-            rows(table.path()).await,
-            [(1, 0), (5, 0)],
-            "no file of the node's to remove"
-        );
+        says_the_floor_alone(&node).await;
+        assert_eq!(rows(table.path()).await, [(1, 0), (5, 0)]);
         c.pass(now()).await.unwrap();
         assert_eq!(rows(table.path()).await, [(5, 0)]);
         let v = c.st.table.as_ref().unwrap().next;
@@ -311,7 +300,7 @@ mod model_compactor {
         c.x.missed(&prefix, t, true).await.unwrap();
         let (dir, picked) = c.x.picks(t).remove(0);
         node.deleted("s", 5, now());
-        node.export_pass_at(now()).await.unwrap();
+        says_the_floor_alone(&node).await;
         let by = By {
             id: "compactor".into(),
             keep: None,
@@ -360,6 +349,33 @@ mod model_compactor {
         let want: Vec<_> = (0..seq).map(|s| (1, s)).collect();
         assert_eq!(rows(table.path()).await, want);
         assert_eq!((c.merged(), files(table.path()).await.len()), (1, 1));
+    }
+
+    /// Why: a table made again where the last was (its directory emptied) is not the one read:
+    /// the pass that finds so fails, and the next reads the new one.
+    #[tokio::test]
+    async fn a_table_made_again_is_read_at_the_next_pass() {
+        let table = tempfile::tempdir().unwrap();
+        let mut c = Compactor::open(&table_cfg(table.path(), 2)).unwrap();
+        for n in [5, 2] {
+            let data = tempfile::tempdir().unwrap();
+            let node = node(data.path(), table.path()).await;
+            for seq in 0..n {
+                export(&node, 1, seq).await;
+            }
+            if n == 2 {
+                let e = c.pass(now()).await.unwrap_err();
+                assert!(format!("{e:#}").contains("made again"), "{e:#}");
+            }
+            c.pass(now()).await.unwrap();
+            let want: Vec<_> = (0..n).map(|s| (1, s)).collect();
+            assert_eq!(rows(table.path()).await, want);
+            assert_eq!(files(table.path()).await.len(), 1);
+            node.shutdown().await;
+            for e in std::fs::read_dir(table.path()).unwrap().flatten() {
+                std::fs::remove_dir_all(e.path()).unwrap();
+            }
+        }
     }
 
     /// Why: a table's log grows till its cleanup. A pass reads the commits since the last alone,
@@ -436,7 +452,7 @@ mod model_compactor {
             export(&node, 5, seq).await;
         }
         node.deleted("s", 5, now());
-        node.export_pass_at(now()).await.unwrap();
+        says_the_floor_alone(&node).await;
         let x = Exporter::open(&table_cfg(table.path(), 0)).unwrap();
         let t = x.read_log_table(&x.prefix).await.unwrap();
         let mixed = t.files.iter().find(|(_, f)| f.min_epoch == 1).unwrap().0;

@@ -36,6 +36,10 @@ pub struct NodeConfig {
     pub rpc_timeout_ms: u64,
     #[serde(default = "repair_ms")]
     pub repair_interval_ms: u64,
+    /// A connection to a peer that no request has used for this long is closed, and the next
+    /// request opens another (`NodeOf::close_idle`). 0: never.
+    #[serde(default = "peer_idle_ms")]
+    pub peer_idle_ms: u64,
     /// SIGTERM drains the node (`LocalNode::drain`, `sigterm`): it exits once drained, or this
     /// long after the signal, whichever is first (a second SIGTERM: at once).
     #[serde(default = "drain_ms")]
@@ -138,7 +142,8 @@ pub struct NodeConfig {
     pub tail_cache_bytes: usize,
     /// Drop an event whose dedup key this node saw within this window (5 minutes on raw
     /// market-data streams); `None`, the default, leaves dedup off: no ids are held and a restart rebuilds
-    /// no window. Events without a key are never dropped.
+    /// no window. Events without a key are never dropped, nor a compacted stream's: its keys are
+    /// what it keeps a newest value of, not ids.
     #[serde(default = "dedup_window_ms")]
     pub dedup_window_ms: Option<u64>,
     /// At most this many dedup ids per stream (~28 bytes each where the stream is accepted, 8
@@ -426,6 +431,12 @@ impl NodeConfig {
         }
     }
 
+    /// The budget of the batches queued for peers (`PeerAnswers`): above one connection's bound, or
+    /// one peer that takes nothing takes it all.
+    pub(super) fn peer_answer_bytes(&self) -> usize {
+        self.inflight_bytes.max(2 * CONN_OUT_BYTES)
+    }
+
     /// `say_plan`'s line under `limit`, and whether the budgets pass it.
     pub(super) fn plan_said(&self, limit: Option<u64>) -> (String, bool) {
         let Some(limit) = limit else {
@@ -436,19 +447,25 @@ impl NodeConfig {
         };
         let dedup = (self.dedup_window_ms)
             .map_or(0, |_| self.dedup_max_total_entries as u64 * DEDUP_ID_BYTES);
+        // (a node whose config names no peers queues none, till a list gives it some)
+        let queued = match self.peers.is_empty() {
+            true => 0,
+            false => self.peer_answer_bytes() as u64,
+        };
         let parts = [
             self.tail_cache_bytes as u64,
             3 * self.inflight_bytes as u64,
+            queued,
             self.hot_streams_bytes,
             self.summary_cache_bytes,
             dedup,
             self.memory_reserve(),
         ];
         let sum: u64 = parts.iter().sum();
-        let [tail, flight, hot, summaries, ids, reserve] = parts.map(|b| b >> 20);
+        let [tail, flight, queued, hot, summaries, ids, reserve] = parts.map(|b| b >> 20);
         let said = format!(
             "memory plan: limit {} MiB; tail cache {tail}, requests in flight {flight} (clients, \
-             peers, copies after an ack), streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
+             peers, copies after an ack), batches queued for peers {queued}, streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
              reserve {reserve}: {} MiB in all",
             limit >> 20,
             sum >> 20,
@@ -472,6 +489,7 @@ impl NodeConfig {
             target_copies: copies(),
             rpc_timeout_ms: rpc_ms(),
             repair_interval_ms: repair_ms(),
+            peer_idle_ms: peer_idle_ms(),
             drain_timeout_ms: drain_ms(),
             write_timeout_ms: write_timeout_ms(),
             max_conns: max_conns(),
@@ -610,6 +628,24 @@ impl NodeConfig {
             (share * 100.0).round(),
             (fits * 100.0).round()
         ))
+    }
+
+    /// What an operator is told at the start when the log fills its manifest before its cap
+    /// (`retention_bytes`) drops any: the write gate then closes for good.
+    pub fn segments_warning(&self) -> Option<String> {
+        let most = leader0_storage::log::MAX_SEGMENTS as u64 - crate::gate::LOG_RESERVE;
+        let holds = self
+            .segment_size
+            .saturating_sub(leader0_storage::SEG_HEADER);
+        // (the cap's own, the active one and one a pass waits for)
+        let cap = self.retention_bytes? / holds.max(1) + 2;
+        (cap > most).then(|| {
+            format!(
+                "the node's cap (retention_bytes) takes {cap} segments of segment_size, and new \
+                 writes are refused past {most} (docs/MEMORY.md, \"A full manifest\"): lower the \
+                 cap or raise segment_size"
+            )
+        })
     }
 
     /// How the list of this config places streams (`Rules`).

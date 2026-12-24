@@ -19,6 +19,7 @@ use leader0_client::{Client, Consumer, Event, LogId, Producer, Rebuild, Result, 
 use leader0_wire::client::MeshClient;
 use leader0_wire::proto::{Control, ControlResp, Kind, OwnerCode, OwnerReq, OwnerResp};
 use leader0_wire::proto::{decode_owner, encode_owner};
+use leader0_wire::rpc::RpcClient;
 use std::sync::Arc;
 
 pub use leader0_wire_agents::extents::{self, Extents};
@@ -177,8 +178,9 @@ pub trait ClientExt {
     /// One event of an extents stream, rebuilt by a node: for a reader that does not hold
     /// the stream's arena (a debugger opening one request). `seq` is the event's sequence
     /// number as a consumer yields it. `None`: retention took the event, or the start of the
-    /// arena it is stored against. An event over about 16 MiB, or one whose arena is over
-    /// `extents::REBUILD_BYTES` stored or rebuilt, is refused: read it with a consumer.
+    /// arena it is stored against, on a node, and no node that answered holds it. An event over
+    /// about 16 MiB, or one whose arena is over `extents::REBUILD_BYTES` stored or rebuilt, is
+    /// refused: read it with a consumer.
     async fn event(
         &self,
         stream: &str,
@@ -218,23 +220,15 @@ async fn event(
         epoch,
     };
     let body = Bytes::from(serde_json::to_vec(&Control::ReadEvent { log, seq })?);
+    let of = || format!("{stream}/{writer} seq {seq}");
     let mc = client.mesh();
-    let (n, start) = (mc.node_count(), client.preferred(stream));
-    let mut last = anyhow::anyhow!("no node holds all of the event");
-    // a node that does not hold all of it may be behind (an acked batch is on 2 of 3)
-    for i in 0..n {
-        match mc.call((start + i) % n, Kind::Control, body.clone()).await {
-            Ok(f) if f.kind == Kind::Batches => return Ok(Some(f.body)),
-            // gone for good; or this node does not hold all of it, and the next may
-            Ok(f) => {
-                if let Ok(ControlResp::Event { gone: true }) = serde_json::from_slice(&f.body) {
-                    return Ok(None);
-                }
-            }
-            Err(e) => last = e,
-        }
+    let asked = mc.read_event(client.preferred(stream), body, mc.rpc_timeout);
+    let f = RpcClient::answer(asked.await.with_context(of)?).with_context(of)?;
+    match serde_json::from_slice(&f.body) {
+        _ if f.kind == Kind::Batches => Ok(Some(f.body)),
+        Ok(ControlResp::Event { gone: true }) => Ok(None),
+        _ => bail!("{}: no node holds all of the event", of()),
     }
-    Err(last).with_context(|| format!("{stream}/{writer} seq {seq}"))
 }
 
 /// `fork(A, at, B)` (the model is `crates/models/src/fork.rs`):
@@ -377,5 +371,190 @@ mod props {
             }),
             None
         );
+    }
+}
+
+/// The read of one event (`event`), against a reference: nodes that each answer it their way.
+#[cfg(test)]
+mod model_event {
+    use super::*;
+    use leader0_wire::proto::{Frame, PEER_PROTOCOL};
+    use proptest::prelude::*;
+
+    /// What a node says of the event.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Says {
+        Holds,
+        /// Its retention took it.
+        Gone,
+        Lacks,
+        /// It holds it and cannot give it (larger than a frame, damaged).
+        Refuses,
+        /// It is down.
+        Nothing,
+    }
+
+    async fn node(says: Says) -> String {
+        slow_node(says, std::time::Duration::ZERO).await
+    }
+
+    /// A node that answers `after` it was asked.
+    async fn slow_node(says: Says, after: std::time::Duration) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                if says == Says::Nothing {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut c, &mut buf).await {
+                        let event = |gone| {
+                            let r = serde_json::to_vec(&ControlResp::Event { gone }).unwrap();
+                            (Kind::ControlResp, r.into())
+                        };
+                        let (kind, body) = match (f.kind, says) {
+                            (Kind::Hello, _) => {
+                                (Kind::Hello, PEER_PROTOCOL.to_le_bytes().to_vec().into())
+                            }
+                            (_, Says::Holds) => (Kind::Batches, "the event".into()),
+                            (_, Says::Refuses) => (Kind::Error, "larger than a frame".into()),
+                            (_, says) => event(says == Says::Gone),
+                        };
+                        if f.kind != Kind::Hello {
+                            tokio::time::sleep(after).await;
+                        }
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if tokio::io::AsyncWriteExt::write_all(&mut c, &out)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Why: a node that takes a connection and answers nothing (frozen) says nothing of the
+    /// event. With another that says it is gone, the reader hears so once its timeout is over,
+    /// however many are frozen; with the frozen node alone it is an error.
+    #[tokio::test]
+    async fn a_frozen_node_does_not_keep_a_reader_from_hearing_an_event_is_gone() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let frozen = format!("tcp://{}", l.local_addr().unwrap());
+        let t = std::time::Duration::from_secs(6);
+        let addrs = [frozen.clone(), frozen.clone(), node(Says::Gone).await];
+        let client = Client::connect_with_timeout(&addrs, "tok", t).unwrap();
+        // (past the timeout: a limit of the same length is a race of the two)
+        let got = tokio::time::timeout(t * 7 / 6, client.event("s", "w", 1, 0)).await;
+        assert_eq!(got.expect("once the timeout is over").unwrap(), None);
+        // asked first, by one that waits less: what the third says ends the wait
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let body = serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap();
+        let asked = client.mesh().read_event(0, body.into(), t * 2 / 3);
+        let got = tokio::time::timeout(t, asked).await;
+        assert_eq!(
+            got.expect("within the timeout").unwrap().kind,
+            Kind::ControlResp
+        );
+        let t = std::time::Duration::from_millis(200);
+        let client = Client::connect_with_timeout(&[frozen], "tok", t).unwrap();
+        client.event("s", "w", 1, 0).await.unwrap_err();
+    }
+
+    /// Why: a large event over a slow link, or one read from the object store, takes most of the
+    /// timeout. The node that holds it is waited for as long as the caller can wait, whatever
+    /// the others say. One that waits less (the gateway's door, whose tenant waits for it) is
+    /// told what they said.
+    #[tokio::test]
+    async fn a_slow_node_that_holds_an_event_is_waited_for() {
+        let t = std::time::Duration::from_secs(6);
+        let slow = || slow_node(Says::Holds, t * 4 / 5);
+        let ask = |says, wait| async move {
+            let addrs = [node(says).await, slow().await, node(says).await];
+            let client = Client::connect_with_timeout(&addrs, "tok", t).unwrap();
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let body = serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap();
+            client
+                .mesh()
+                .read_event(1, body.into(), wait)
+                .await
+                .unwrap()
+        };
+        let got = tokio::join!(
+            ask(Says::Gone, t),
+            ask(Says::Lacks, t),
+            ask(Says::Lacks, t * 2 / 3),
+            ask(Says::Gone, t * 2 / 3),
+        );
+        let event = |f: &Frame| f.kind == Kind::Batches;
+        assert_eq!([event(&got.0), event(&got.1)], [true; 2]);
+        assert_eq!([event(&got.2), event(&got.3)], [false; 2]);
+    }
+
+    /// Why: "gone" says that no node that answered holds the event. The one that holds it is
+    /// down: the reader is told it is gone, not an error for as long as any node is down.
+    #[tokio::test]
+    async fn an_event_only_a_node_that_is_down_holds_reads_as_gone() {
+        for says in [[Says::Gone, Says::Nothing], [Says::Nothing, Says::Gone]] {
+            let addrs = [node(says[0]).await, node(says[1]).await];
+            let client = Client::connect(&addrs, "tok").unwrap();
+            let got = client.event("s", "w", 1, 0).await.unwrap();
+            assert_eq!(got, None, "{says:?}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Why: each node trims by its own clock and bytes, so one that says an event is gone
+        /// says it of its own copy. The event is read if any node gives it, whichever is asked
+        /// first; a node that holds it and refuses it is heard over one that trimmed it; it is
+        /// gone if a node says so and no other says more, a node down or not.
+        #[test]
+        fn an_event_is_gone_only_if_no_node_says_more(
+            says in prop::collection::vec(
+                prop::sample::select(vec![
+                    Says::Holds, Says::Gone, Says::Lacks, Says::Refuses, Says::Nothing,
+                ]),
+                1..5,
+            ),
+            stream in "[a-z]{3}",
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let got = rt.block_on(async {
+                let mut addrs = vec![];
+                for &s in &says {
+                    addrs.push(node(s).await);
+                }
+                let client = Client::connect(&addrs, "tok").unwrap();
+                client.event(&stream, "w", 1, 0).await
+            });
+            let any = |s| says.contains(&s);
+            match got {
+                Ok(Some(e)) => prop_assert!(any(Says::Holds) && e == "the event"),
+                Ok(None) => prop_assert!(
+                    any(Says::Gone) && !any(Says::Holds) && !any(Says::Refuses)
+                ),
+                Err(e) => {
+                    let refused = format!("{e:#}").contains("larger than a frame");
+                    prop_assert_eq!(refused, any(Says::Refuses), "{:#}", e);
+                    prop_assert!(!any(Says::Holds) && (refused || !any(Says::Gone)), "{:#}", e);
+                }
+            }
+        }
     }
 }

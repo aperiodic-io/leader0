@@ -235,13 +235,16 @@ impl<A: Addon> LocalNode<A> {
             n += 1;
         }
         // (the copies need room until the segments are dropped: with less than twice what
-        // they take free on the volume, the rewrite waits, said in the log and in
-        // `leader0_deleted_oldest_seconds`, rather than fill the disk)
-        if whole_cost > 0 && self.free_bytes().is_some_and(|free| free < 2 * whole_cost) {
+        // they take free on the volume, or no room for them in the log, the rewrite waits, said
+        // in the log and in `leader0_deleted_oldest_seconds`, rather than fill either)
+        if whole_cost > 0
+            && (self.free_bytes().is_some_and(|free| free < 2 * whole_cost)
+                || !self.gate.log_takes(whole_cost + cost.min(room), limit))
+        {
             self.rewrite_waits.store(whole_cost, Ordering::Relaxed);
             tracing::warn!(
                 "deletes: the rewrite would copy {whole_cost} bytes, and the volume has less \
-                 than twice that free; it waits for a pass with room"
+                 than twice that free, or the log no room for it; it waits for a pass with room"
             );
             n = n.min(want);
             whole.clear();
@@ -255,6 +258,19 @@ impl<A: Addon> LocalNode<A> {
         let bases: Vec<u64> = segs[..n].iter().map(|s| s.base).collect();
         let budget = cap.saturating_sub(left).min(room);
         self.fit(&mut keep, budget, &bases, min_time);
+        // (copies the log has no room for would fill it to the last segment and drop nothing,
+        // this pass and the next: none is made, and what room there is stays)
+        let copies =
+            |k: &HashMap<String, Vec<Kept>>| k.values().flatten().map(|k| k.cost).sum::<u64>();
+        let copied = copies(&whole) + copies(&keep);
+        if !self.gate.log_takes(copied, limit) {
+            tracing::warn!(
+                "retention: the log is full: it has no room for the {copied} bytes that streams \
+                 retain in the segments to drop, and drops none (docs/MEMORY.md, \"A full \
+                 manifest\")"
+            );
+            return Ok(false);
+        }
         // (what a delete dooms first: a record of it that does not read back stops the pass
         // before anything is dropped)
         if !self.copy_forward(whole, true).await? {
@@ -299,9 +315,10 @@ impl<A: Addon> LocalNode<A> {
         Ok(true)
     }
 
-    /// What the rewrite for a delete copies a pass, at most.
+    /// What the rewrite for a delete copies a pass, at most: what the log has room for too, as
+    /// a pass copies before it drops.
     fn doom_pass_bytes(&self) -> u64 {
-        self.doom_pass.load(Ordering::Relaxed)
+        (self.doom_pass.load(Ordering::Relaxed)).min(self.gate.log_share())
     }
 
     /// The write gate looks again: the volume's free bytes, read under `looking` right before
@@ -309,6 +326,7 @@ impl<A: Addon> LocalNode<A> {
     pub fn look(&self, memory: Option<u64>) {
         let _one = self.looking.lock();
         self.gate.look(self.free_bytes(), memory);
+        self.gate.warn_full(self.cfg.id);
     }
 
     /// The free bytes of the data directory's volume (None: not known).

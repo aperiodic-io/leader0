@@ -206,6 +206,35 @@ def single_stream(bindir, work, port, bench):
     return ro["msgs_per_sec"], ro["ack_p99_us"], rm["msgs_per_sec"], rm["ack_p99_us"]
 
 
+def many_streams(bindir, work, port, bench):
+    """The ack p99 (ms, from when an append was due) of 2,000 appends a second to 160,000 streams on
+    one node that keeps about 43,000 of them in RAM (`hot_streams_bytes`), 1% to any of them: it
+    evicts, wakes and checkpoints throughout, and what those hold the store for is in the tail
+    (docs/proposals/500k-streams.md, PR 1). Write caching, so that no fsync is: with one before
+    each ack, or with a quarter of the streams, a node that swept each eviction twice was within
+    the noise. `bench`: the driver's directory."""
+    d = tempfile.mkdtemp(dir=work)
+    node = None
+    try:
+        subprocess.run([f"{bindir}/leader0-node", "init", "--nodes", "1", "--dir", d, "--base-port", str(port),
+                        "--segment-mb", "64"], check=True, capture_output=True, timeout=60)
+        cfg = json.load(open(f"{d}/node-0.json"))
+        cfg |= {"hot_streams_bytes": 64 << 20, "flush_delay_ms": 100}
+        json.dump(cfg, open(f"{d}/node-0.json", "w"))
+        node = subprocess.Popen([f"{bindir}/leader0-node", "serve", "--config", f"{d}/node-0.json"],
+                                stdout=subprocess.DEVNULL, stderr=open(f"{d}/n0.log", "w"))
+        wait_port(port)
+        out = f"{d}/r.jsonl"
+        run([f"{bench}/leader0-bench", "streams", "--cluster", f"{d}/cluster.json", "--copies", "1", "--size", "200",
+             "--streams", "160000", "--active", "16000", "--rate", "2000", "--duration", "6", "--json", out], 120, d)
+        return json.loads(open(out).read().strip().splitlines()[-1])["ack"]["p99_ms"]
+    finally:
+        if node:
+            node.send_signal(signal.SIGKILL)
+            node.wait()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def pipelines(bindir, flag="--pipelined"):
     """Whether `bindir`'s leader0-bench has `flag` (`--pipelined`: drives the SDK's producer;
     `--burst`): a merge base from before it has none, and its runs that need it take the head's
@@ -302,6 +331,9 @@ def main():
     latency_bench = {d: (d if pipelines(d, "--latency") else a.head) for d in (a.base, a.head)}
     if latency_bench[a.base] != a.base:
         print("the base's leader0-bench has no --latency: its single-stream runs use the head's", flush=True)
+    streams_bench = {d: (d if pipelines(d, "--steps") else a.head) for d in (a.base, a.head)}
+    if streams_bench[a.base] != a.base:
+        print("the base's leader0-bench has no streams target: its many-streams runs use the head's", flush=True)
     if follow_bench[a.base] != a.base:
         print("the base's leader0-bench has no --follow: its follow runs use the head's", flush=True)
     # (a merge base whose Go SDK has no benchmark, or no test binary: its row is the head's)
@@ -399,6 +431,10 @@ def main():
           ("owned single-stream ack p99 us (lower is better)", 0.5, True),
           ("plain single-stream msg/s (3 nodes, 1 writer, batches of 100, durable-2)", a.threshold, False),
           ("plain single-stream ack p99 us (lower is better)", 0.5, True)]),
+        # more streams than fit in RAM: what an eviction, a wake and a checkpoint hold up. It fails
+        # at a third worse: an eviction that swept its streams twice was 1.5 times (test_gate.py)
+        (lambda b, k: (many_streams(b, work, 18000 + 10 * k, streams_bench[b]),),
+         [("many streams write-caching ack p99 ms (1 node, 160,000 streams, 43,000 in RAM; lower is better)", 0.25, True)]),
         # the Go SDK's producer and subscriber CPU path, which the Rust leader0-bench above never runs
         (lambda b, k: (go_sdk(go_dir[b], work),), [("Go SDK batch path MB/s (4,096 events of 200 B)", a.threshold, False)]),
     ]

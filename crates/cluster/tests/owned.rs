@@ -245,6 +245,12 @@ fn shared() -> &'static (tokio::runtime::Runtime, Cluster) {
             .build()
             .unwrap();
         let c = rt.block_on(cluster());
+        // (each knows its peers' fences: one that asks for them amid the steps takes a promise
+        // of a peer's that no step made)
+        for n in &c.nodes {
+            rt.block_on(n.repair_pass());
+            assert!(!n.local.store.db().unfenced().unwrap());
+        }
         (rt, c)
     })
 }
@@ -1510,6 +1516,7 @@ mod model_fenced_delete {
 /// the client claims again through another node and sends again at the number it expected.
 mod model_owner_rpc {
     use super::*;
+    use leader0_client::Error;
     use leader0_client::owned::Owner;
     use std::collections::BTreeMap;
 
@@ -1537,6 +1544,28 @@ mod model_owner_rpc {
 
     static CASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// Claims `stream` through node `i` above `epoch`. A node sent the claim that did not answer
+    /// may have run it (`MeshClient::once`: the claim is not sent again), so the client claims
+    /// again, at a newer epoch, which settles it. Only after a link found dead as it is used,
+    /// which fails at once and once a node at most: a claim that hangs fails the test.
+    async fn claim(c: &Cluster, i: usize, stream: &str, epoch: &mut u64) -> Result<Owner, Error> {
+        let mut dead = 0;
+        loop {
+            *epoch += 1;
+            let asked = std::time::Instant::now();
+            match Owner::takeover_on(c.mc.clone(), i, stream, *epoch).await {
+                Err(e)
+                    if format!("{e:#}").contains("was sent the request and did not answer")
+                        && asked.elapsed() < Duration::from_secs(5)
+                        && dead < c.nodes.len() =>
+                {
+                    dead += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
     async fn walk(c: &mut Cluster, steps: Vec<Step>) -> Result<(), TestCaseError> {
         let stream = format!(
             "rpc/{}",
@@ -1554,8 +1583,7 @@ mod model_owner_rpc {
         for st in steps {
             match st {
                 Step::Claim(i) | Step::Rival(i) if up(down, i) => {
-                    epoch += 1;
-                    let mut o = Owner::takeover_on(c.mc.clone(), i, &stream, epoch).await;
+                    let mut o = claim(c, i, &stream, &mut epoch).await;
                     // (a stream no owner has held needs every node's promise, rule `fence_set`
                     // of crates/models/src/owned_writer.rs: the node down is started again and
                     // the claim made again)
@@ -1565,8 +1593,7 @@ mod model_owner_rpc {
                         c.nodes[d] = Node::open(c.cfgs[d].clone()).await.unwrap();
                         c.nodes[d].spawn_listeners().await.unwrap();
                         down = None;
-                        epoch += 1;
-                        o = Owner::takeover_on(c.mc.clone(), i, &stream, epoch).await;
+                        o = claim(c, i, &stream, &mut epoch).await;
                     }
                     let o = o.map_err(fail)?;
                     // NoLostAck, OkIsAcked: the claim holds each acknowledged event at its number
@@ -1660,6 +1687,92 @@ mod model_owner_rpc {
             c.nodes[d].spawn_listeners().await.unwrap();
         }
         Ok(())
+    }
+
+    /// Why: a claim whose answer was lost, while the node that runs it goes on (the client gave
+    /// up on it at any moment). The next claim, on that node or another, settles it: that one is
+    /// the owner, it holds every acknowledged event at its number, and neither the lost claim's
+    /// owner nor a plain writer has an event acknowledged that it does not hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_whose_answer_was_lost_is_settled_by_the_next() {
+        let c = cluster().await;
+        let event = |seq: usize, p: &'static str| (seq as u64, Bytes::from_static(p.as_bytes()));
+        let mut given_up = 0;
+        // (in ms: before the node has the claim, as it runs it, and once it has answered)
+        for ms in [0, 2, 5, 10, 15, 20, 25, 30, 40, 10_000] {
+            for (first, next) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+                let stream = format!("lost/{ms}/{first}/{next}");
+                let mut want = vec![];
+                if !first {
+                    let o = Owner::takeover_on(c.mc.clone(), 1, &stream, 1).await;
+                    assert_eq!(o.unwrap().append(&[(0, b"a")]).await.unwrap(), 0);
+                    want.push(event(0, "a"));
+                }
+                let lost = Owner::takeover_on(c.mc.clone(), 0, &stream, 2);
+                match tokio::time::timeout(Duration::from_millis(ms), lost).await {
+                    Ok(o) => assert_eq!(o.unwrap().len(), want.len() as u64),
+                    Err(_) => given_up += 1,
+                }
+                // (the owner the lost claim made, if it did, appends as the next claim runs)
+                let held = |len| Owner::held(c.mc.clone(), 0, &stream, 2, len, None);
+                let mut old = held(want.len() as u64);
+                let mut epoch = 2;
+                let (olds, o) = tokio::join!(
+                    old.append(&[(1, b"old")]),
+                    claim(&c, next, &stream, &mut epoch)
+                );
+                let mut o = o.unwrap_or_else(|e| panic!("{stream}: {e:#}"));
+                let log = o.read(0, u32::MAX).await.unwrap();
+                // (acknowledged, it is there; refused, nowhere; else it is there or nowhere)
+                let nowhere = |e: &Error| {
+                    e.downcast_ref::<leader0_cluster::proto::Refused>()
+                        .is_some()
+                        || e.reclaim()
+                };
+                let stored = match &olds {
+                    Ok(seq) => {
+                        assert_eq!(*seq, want.len() as u64, "{stream}");
+                        true
+                    }
+                    Err(e) if nowhere(e) => false,
+                    Err(_) => log.len() > want.len(),
+                };
+                if stored {
+                    want.push(event(want.len(), "old"));
+                }
+                assert_eq!(log, want, "{stream}, the older claim's append: {olds:?}");
+                // (a new handle of it: `old` may be poisoned, and would send nothing)
+                let mut old = held(log.len() as u64);
+                match old.current().await {
+                    Ok(owns) => assert!(!owns, "{stream}: two owners"),
+                    Err(e) => assert!(e.reclaim(), "{stream}: {e:#}"),
+                }
+                let e = old.append(&[(2, b"older")]).await.unwrap_err();
+                assert!(nowhere(&e), "{stream}: {e:#}");
+                let writer = LogId {
+                    stream: stream.clone(),
+                    writer: "w".into(),
+                    epoch: 1,
+                };
+                let plain = Batch::encode(&writer, 0, &[(0, b"plain")]).unwrap();
+                for n in &c.nodes {
+                    let ack = n.append(1, plain.clone()).await;
+                    assert!(!ack.is_success(), "{stream}: {ack:?}");
+                }
+                let seq = o.append(&[(3, b"new")]).await.unwrap();
+                assert_eq!(seq, want.len() as u64, "{stream}");
+                want.push(event(want.len(), "new"));
+                assert_eq!(o.read(0, u32::MAX).await.unwrap(), want, "{stream}");
+            }
+        }
+        // (0 ms: every one of those at least; and none of the last)
+        assert!(
+            (4..=36).contains(&given_up),
+            "{given_up} claims given up on"
+        );
+        for n in &c.nodes {
+            n.shutdown().await;
+        }
     }
 
     /// Why: the model's counterexamples, each a rule of the coordinator's: a node holding no
@@ -2677,6 +2790,104 @@ mod model_owner_shrunk {
         assert_eq!(o.unwrap().len(), 3, "the new owner numbers over an event");
     }
 
+    /// Why (OwnedSettle rule `asks_unheld`): the two nodes that stay promised the stream's owner
+    /// and hold none of its events. They ask for its copies as they settle, as for a stream they
+    /// hold some of: with too few of its earlier nodes up they wait, and with enough they have
+    /// its event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_holds_no_event_of_a_stream_asks_for_its_copies_as_it_settles() {
+        // (`config`: the nodes go by their config's list till the one that lowers the copies)
+        for (up, settled, config) in [
+            (2, false, false),
+            (3, true, false),
+            (2, false, true),
+            (3, true, true),
+        ] {
+            let c = cluster_of(5, 5).await;
+            let stream = "shrunk/unheld";
+            let on = c.mc.nodes_of(stream, 0).await.unwrap();
+            let on: Vec<usize> = on.iter().map(|n| n.1 as usize).collect();
+            if !config {
+                place(&c, 1, 5).await;
+                settle(&c, &on).await;
+            }
+            for &i in &on {
+                promise(&c, i, stream, 1).await;
+            }
+            write(&c, &on[2..], stream, 1, &[(1, 0)], 0).await;
+            for &i in &on[up..] {
+                c.nodes[i].shutdown().await;
+            }
+            stay(&c, &on[..up], &on[..2]).await;
+            for &i in &on[..2] {
+                let is = settles(&c, i).await;
+                assert_eq!(is, settled, "node {i}, {up} of 5 nodes up, {config}");
+            }
+            if settled {
+                let o = Owner::takeover_on(c.mc.clone(), on[0], stream, 9).await;
+                assert_eq!(o.unwrap().len(), 1);
+            }
+        }
+    }
+
+    /// The nodes `up` go by list 2, of the nodes `on` alone, each stream on all of them; those
+    /// repair and hand off.
+    async fn stay(c: &Cluster, up: &[usize], on: &[usize]) {
+        let members = on.iter().map(|&i| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+        });
+        let members: Vec<Member> = members.collect();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: on.len() as u8,
+            copies: Default::default(),
+            owned: Default::default(),
+        };
+        for &i in up {
+            let took = c.nodes[i].adopt_list(2, members.clone(), rules.clone());
+            assert!(took.await.unwrap());
+        }
+        for &i in on.iter().chain(on) {
+            c.nodes[i].repair_pass().await;
+            c.nodes[i].hand_off().await;
+        }
+    }
+
+    async fn settles(c: &Cluster, i: usize) -> bool {
+        match c
+            .mc
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+        {
+            Ok(ControlResp::Placement { settled, .. }) => settled,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Why: a fence no claim lifts holds up no settle. The nodes go by their config's list. One
+    /// is lost and a list leaves it out: each node that stays promised the stream, so it counts
+    /// itself among its earlier nodes, and with the other that is enough.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fence_that_holds_no_event_does_not_keep_a_node_from_settling() {
+        let c = cluster_of(3, 3).await;
+        for i in [0, 1] {
+            promise(&c, i, "shrunk/failed-claim", 1).await;
+        }
+        c.nodes[2].shutdown().await;
+        stay(&c, &[0, 1], &[0, 1]).await;
+        for i in [0, 1] {
+            assert!(settles(&c, i).await, "node {i}");
+        }
+    }
+
     /// Why (OwnedSettle rule `under_fence`): the newest owner's log on the nodes that leave
     /// alone, which hand it off and give the stream up before the two that stay settle. Those
     /// are fenced by a claim that failed. If they refused the copy handed to them, the giver
@@ -3100,5 +3311,540 @@ mod props_fork_host {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+}
+
+/// A node whose data directory was lost after it promised an owner (crates/node/src/owned.rs,
+/// `Copy::fence`): crates/models/src/owned_writer.rs, `MC_owned_writer_wiped_promised`.
+mod model_wiped_fence {
+    use super::*;
+    use leader0_client::owned::Owner;
+
+    fn plain(stream: &str, seq: u64) -> Bytes {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        Batch::encode(&log, seq, &[(0, &b"plain"[..])]).unwrap()
+    }
+
+    /// The nodes, each out of here while it is down: a stopped node still held keeps the files of
+    /// the directory a wipe removed, which no process that ended does.
+    type Nodes = Vec<Option<Arc<Node>>>;
+
+    fn nodes_of(c: &mut Cluster) -> Nodes {
+        std::mem::take(&mut c.nodes).into_iter().map(Some).collect()
+    }
+
+    async fn stop(nodes: &mut Nodes, i: usize) {
+        nodes[i].take().unwrap().shutdown().await;
+    }
+
+    async fn start(c: &Cluster, nodes: &mut Nodes, i: usize) {
+        let n = Node::open(c.cfgs[i].clone()).await.unwrap();
+        n.spawn_listeners().await.unwrap();
+        nodes[i] = Some(n);
+    }
+
+    async fn wipe(c: &Cluster, nodes: &mut Nodes, i: usize) {
+        stop(nodes, i).await;
+        std::fs::remove_dir_all(&c.cfgs[i].data_dir).unwrap();
+    }
+
+    async fn append(nodes: &Nodes, copies: u8, stream: &str) -> Ack {
+        let n = nodes[2].as_ref().unwrap();
+        n.append(copies, plain(stream, 0)).await
+    }
+
+    /// Why (rule `empty_asks`): the node acknowledged a plain writer's batch, `copies` 1, on a
+    /// stream whose owner went on appending: the owner's log and a writer's, both acknowledged.
+    /// So whether the owner has appended or only claimed, and whether repair has run; a stream
+    /// no owner claimed takes the batch, and the owner goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_takes_no_plain_batch_of_an_owned_stream() {
+        for (appends, passes) in [(false, false), (true, false), (true, true)] {
+            let mut c = cluster_of(3, 3).await;
+            let mut nodes = nodes_of(&mut c);
+            let mut o = Owner::takeover_on(c.mc.clone(), 0, "wiped/s", 1)
+                .await
+                .unwrap();
+            if appends {
+                o.append(&[(0, &Bytes::from_static(b"0"))]).await.unwrap();
+            }
+            wipe(&c, &mut nodes, 2).await;
+            start(&c, &mut nodes, 2).await;
+            for _ in 0..if passes { 3 } else { 0 } {
+                for n in nodes.iter().flatten() {
+                    n.repair_pass().await;
+                }
+            }
+            for copies in [1, 2] {
+                let ack = append(&nodes, copies, "wiped/s").await;
+                assert_eq!(
+                    ack.status,
+                    AckStatus::Rejected,
+                    "{appends} {passes} {ack:?}"
+                );
+            }
+            let ack = append(&nodes, 1, "wiped/none").await;
+            assert_eq!(ack.status, AckStatus::Ok);
+            o.append(&[(9, &Bytes::from_static(b"9"))]).await.unwrap();
+        }
+    }
+
+    /// A stream `on` of the nodes hold, and `off` does not.
+    async fn placed(c: &Cluster, on: usize, off: usize) -> String {
+        for i in 0.. {
+            let s = format!("wiped/{i}");
+            let ids = c.mc.nodes_of(&s, 0).await.unwrap();
+            let is = |n: usize| ids.iter().any(|x| x.1 as usize == n);
+            if is(on) && !is(off) {
+                return s;
+            }
+        }
+        unreachable!()
+    }
+
+    /// What node 2 answers a plain batch node `from` passes it for `stream`.
+    async fn replicated(c: &Cluster, from: u32, stream: &str) -> AckStatus {
+        let to = format!("tcp://{}", c.cfgs[2].listen_tcp.unwrap());
+        let to = to.parse().unwrap();
+        let conn = leader0_cluster::transport::connect(&to, PATIENCE);
+        let conn = conn.await.unwrap();
+        let hello = Hello {
+            token: "t".into(),
+            node_id: Some(from),
+            incarnation: Some(1),
+            protocol: Some(PEER_PROTOCOL),
+        };
+        let hello = serde_json::to_vec(&hello).unwrap().into();
+        conn.call(Kind::Hello, hello, PATIENCE).await.unwrap();
+        let body = encode_replicate(from, &plain(stream, 0));
+        let f = conn.call(Kind::Replicate, body, PATIENCE).await.unwrap();
+        Ack::decode(f.body).unwrap().status
+    }
+
+    /// Why (rule `empty_asks`): the node knows of no fence until a node of the stream said so. It
+    /// has heard a peer, which holds none of the stream, and acknowledges no plain batch of it,
+    /// its own or a peer's; nor once it holds another stream's and was started again, by the
+    /// record that it had lost its disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_takes_no_plain_batch_before_a_node_told_it_its_fences() {
+        let mut c = cluster_of(4, 3).await;
+        let (s, other) = (placed(&c, 2, 3).await, placed(&c, 3, 0).await);
+        let mut nodes = nodes_of(&mut c);
+        let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        stop(&mut nodes, 1).await;
+        for _ in 0..2 {
+            start(&c, &mut nodes, 2).await;
+            assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+            assert_eq!(replicated(&c, 0, &s).await, AckStatus::Unknown);
+            // (node 3 holds this one, and says it has no fence of it)
+            // (the second time a Duplicate: it has the batch)
+            assert!(append(&nodes, 1, &other).await.is_success());
+            stop(&mut nodes, 2).await;
+        }
+        start(&c, &mut nodes, 2).await;
+        // (one of them is enough)
+        start(&c, &mut nodes, 1).await;
+        assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Rejected);
+        assert_eq!(replicated(&c, 0, &s).await, AckStatus::Rejected);
+    }
+
+    /// Why: a peer says its fences a page at a time, and a wiped node that stopped at the first
+    /// took a plain batch of a stream named past it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_takes_every_page_of_a_peer_s_fences() {
+        use futures::StreamExt;
+        let mut c = cluster_of(3, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        let peers: Vec<_> = nodes[..2].iter().flatten().cloned().collect();
+        let promises = (0..4100).flat_map(|i| peers.iter().map(move |n| (i, n)));
+        futures::stream::iter(promises)
+            .map(|(i, n)| {
+                n.local.owned_control(Control::Promise {
+                    stream: format!("wiped/{i:04}"),
+                    epoch: 1,
+                })
+            })
+            .buffer_unordered(512)
+            .for_each(|r| async { drop(r.unwrap()) })
+            .await;
+        wipe(&c, &mut nodes, 2).await;
+        start(&c, &mut nodes, 2).await;
+        for s in ["wiped/0000", "wiped/4099"] {
+            assert_eq!(append(&nodes, 1, s).await.status, AckStatus::Rejected);
+        }
+    }
+
+    /// Why: a peer the list has just placed the stream on holds no fence of it till it settles.
+    /// That it names none is no word of an owner, and the wiped node took a plain batch by it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_does_not_go_by_a_peer_new_to_the_stream() {
+        let mut c = cluster_of(4, 3).await;
+        let s = placed(&c, 2, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
+        // node 3 in the place of node 0
+        let list = (1..4).map(|i| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+        });
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: 3,
+            copies: Default::default(),
+            owned: Default::default(),
+        };
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        stop(&mut nodes, 1).await;
+        // (with no node up that holds the owner's log: it takes the fence with it as it settles)
+        let joins = nodes[3].as_ref().unwrap();
+        assert!(joins.adopt_list(1, list.collect(), rules).await.unwrap());
+        start(&c, &mut nodes, 2).await;
+        assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        start(&c, &mut nodes, 1).await;
+        // (node 1 is asked once its link is back)
+        let mut said = AckStatus::Unknown;
+        for _ in 0..200 {
+            said = append(&nodes, 1, &s).await.status;
+            if said != AckStatus::Unknown {
+                break;
+            }
+            nodes[2].as_ref().unwrap().repair_pass().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(said, AckStatus::Rejected);
+    }
+
+    /// Why (OwnedSettle rule `same_or_newer`): a peer that still goes by the older list, which
+    /// does not place the stream on it, says it settled and names no fence. The wiped node, on
+    /// the newer list, took that for no owner's word, and acknowledged a plain batch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_does_not_go_by_a_peer_on_an_older_list() {
+        let mut c = cluster_of(4, 3).await;
+        let s = placed(&c, 2, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
+        let list = (1..4).map(|i| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+        });
+        let list: Vec<Member> = list.collect();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: 3,
+            copies: Default::default(),
+            owned: Default::default(),
+        };
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        stop(&mut nodes, 1).await;
+        start(&c, &mut nodes, 2).await;
+        let wiped = nodes[2].as_ref().unwrap();
+        assert!(wiped.adopt_list(1, list, rules).await.unwrap());
+        assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+    }
+
+    /// The nodes `up` go by list `version`, of the nodes `on`, a stream on `copies` of them.
+    async fn list(
+        c: &Cluster,
+        nodes: &Nodes,
+        up: &[usize],
+        version: u64,
+        on: &[usize],
+        copies: u8,
+    ) {
+        let members = on.iter().map(|&i| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+        });
+        let members: Vec<Member> = members.collect();
+        let rules = Rules {
+            scheme: PLACEMENT_SCHEME,
+            target_copies: copies,
+            copies: Default::default(),
+            owned: Default::default(),
+        };
+        for &i in up {
+            let n = nodes[i].as_ref().unwrap();
+            let took = n.adopt_list(version, members.clone(), rules.clone());
+            assert!(took.await.unwrap(), "node {i}");
+        }
+    }
+
+    /// Why (rule `joint_fanout`): a node takes a batch of a stream an earlier list alone has it
+    /// hold (`Node::takes`), so it takes that stream's fence too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_the_list_leaves_out_takes_no_plain_batch_of_an_owned_stream() {
+        let mut c = cluster_of(4, 3).await;
+        let s = placed(&c, 2, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
+        // (node 3 knows the fences there are, and takes none after)
+        nodes[3].as_ref().unwrap().repair_pass().await;
+        wipe(&c, &mut nodes, 2).await;
+        list(&c, &nodes, &[0, 1, 3], 1, &[0, 1, 3], 3).await;
+        start(&c, &mut nodes, 2).await;
+        // (it goes by the list, which leaves it out, before the batch comes)
+        nodes[2].as_ref().unwrap().repair_pass().await;
+        assert_eq!(replicated(&c, 3, &s).await, AckStatus::Rejected);
+        let joins = nodes[3].as_ref().unwrap();
+        let ack = joins.append(1, plain(&s, 0)).await;
+        assert!(!ack.is_success(), "{ack:?}");
+    }
+
+    /// Why: a list that has the wiped node alone hold a stream names no peer to ask, but the
+    /// nodes of the list before it may hold its fence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_alone_with_a_stream_asks_the_nodes_of_the_list_before() {
+        let mut c = cluster_of(4, 3).await;
+        let mut s = String::new();
+        for i in 0.. {
+            s = format!("wiped/{i}");
+            let ids = c.mc.nodes_of(&s, 0).await.unwrap();
+            if ids[0].1 == 2 && ids.iter().all(|x| x.1 != 3) {
+                break;
+            }
+        }
+        let mut nodes = nodes_of(&mut c);
+        let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        stop(&mut nodes, 1).await;
+        list(&c, &nodes, &[3], 1, &[0, 1, 2, 3], 1).await;
+        start(&c, &mut nodes, 2).await;
+        assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        start(&c, &mut nodes, 0).await;
+        start(&c, &mut nodes, 1).await;
+        let mut said = AckStatus::Unknown;
+        for _ in 0..200 {
+            said = append(&nodes, 1, &s).await.status;
+            if said != AckStatus::Unknown {
+                break;
+            }
+            nodes[2].as_ref().unwrap().repair_pass().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(said, AckStatus::Rejected);
+    }
+
+    /// Why: a stream the empty node alone holds, by every list it goes by, has no other node to
+    /// ask: it takes a plain batch of it while a peer is down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_empty_node_asks_no_one_of_a_stream_it_alone_ever_held() {
+        let mut c = cluster_of(3, 1).await;
+        let mut s = String::new();
+        for i in 0.. {
+            s = format!("wiped/{i}");
+            if c.mc.nodes_of(&s, 0).await.unwrap()[0].1 == 2 {
+                break;
+            }
+        }
+        let mut nodes = nodes_of(&mut c);
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        list(&c, &nodes, &[1], 1, &[0, 1, 2], 1).await;
+        start(&c, &mut nodes, 2).await;
+        assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Ok);
+        let on = nodes[2].as_ref().unwrap().local.store.db().unfenced();
+        assert!(on.unwrap(), "it has not heard node 0");
+    }
+
+    /// Why (rule `restart_looks`): a peer's batch may come before the wiped node has asked for
+    /// the newest list. By its config's it is alone with the stream; by the newest it is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_looks_before_it_takes_a_peer_s_plain_batch() {
+        let mut c = cluster_of(3, 1).await;
+        let mut s = String::new();
+        for i in 0.. {
+            s = format!("wiped/{i}");
+            if c.mc.nodes_of(&s, 0).await.unwrap()[0].1 == 2 {
+                break;
+            }
+        }
+        let mut nodes = nodes_of(&mut c);
+        list(&c, &nodes, &[0, 1, 2], 1, &[0, 1, 2], 3).await;
+        for _ in 0..2 {
+            for n in nodes.iter().flatten() {
+                n.repair_pass().await;
+                n.hand_off().await;
+            }
+        }
+        let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
+        wipe(&c, &mut nodes, 2).await;
+        // (nor while none answers)
+        stop(&mut nodes, 0).await;
+        stop(&mut nodes, 1).await;
+        start(&c, &mut nodes, 2).await;
+        assert_eq!(replicated(&c, 0, &s).await, AckStatus::Unknown);
+        start(&c, &mut nodes, 0).await;
+        // (it dials a peer it found down again after 250 ms)
+        let t = std::time::Instant::now();
+        let mut said = replicated(&c, 0, &s).await;
+        while said == AckStatus::Unknown && t.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            said = replicated(&c, 0, &s).await;
+        }
+        assert_eq!(said, AckStatus::Rejected);
+    }
+
+    /// Why: every config's list is of version 0. A peer whose config names other nodes than the
+    /// empty node's may not hold the stream, and that it names no fence is no word of an owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_empty_node_does_not_go_by_a_peer_whose_config_names_other_nodes() {
+        let mut c = cluster_of(4, 2).await;
+        let mut nodes = nodes_of(&mut c);
+        for i in 0..4 {
+            wipe(&c, &mut nodes, i).await;
+        }
+        // (nodes 0 to 2, and node 3 with node 2 alone: by its config the two hold every stream)
+        c.cfgs[3].peers.retain(|p| p.id == 2);
+        for i in 0..3 {
+            c.cfgs[i].peers.retain(|p| p.id != 3);
+            start(&c, &mut nodes, i).await;
+        }
+        let mut owned = None;
+        for s in (0..200).map(|i| format!("wiped/{i}")) {
+            let o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await;
+            let fence = |i: usize| {
+                nodes[i]
+                    .as_ref()
+                    .unwrap()
+                    .local
+                    .owned
+                    .get(&s)
+                    .unwrap()
+                    .fence
+            };
+            if o.is_ok() && fence(2) == 0 {
+                owned = Some(s);
+                break;
+            }
+        }
+        let s = owned.expect("a stream nodes 0 and 1 hold");
+        start(&c, &mut nodes, 3).await;
+        let ack = nodes[3].as_ref().unwrap().append(1, plain(&s, 0)).await;
+        assert!(!ack.is_success(), "{ack:?}");
+        // (by a list they all go by it takes a stream no owner holds)
+        list(&c, &nodes, &[0, 1, 2, 3], 1, &[0, 1, 2, 3], 4).await;
+        let joins = nodes[3].as_ref().unwrap();
+        let ack = joins.append(1, plain("wiped/none", 0)).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+    }
+
+    /// Why: a node that ran on its own lost no fence. Once a list gives it peers, it waits for
+    /// none that is down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_ran_alone_waits_for_no_peer_s_fences_once_it_has_some() {
+        let mut c = cluster_of(3, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        wipe(&c, &mut nodes, 2).await;
+        c.cfgs[2].peers.clear();
+        start(&c, &mut nodes, 2).await;
+        assert_eq!(append(&nodes, 1, "wiped/a").await.status, AckStatus::Ok);
+        stop(&mut nodes, 0).await;
+        list(&c, &nodes, &[1, 2], 1, &[0, 1, 2], 3).await;
+        assert_eq!(append(&nodes, 1, "wiped/b").await.status, AckStatus::Ok);
+    }
+
+    /// Why: a wiped node started with a config that names no peer, an operator's slip, has none
+    /// to ask, and may have lost a fence all the same: started again with its peers it asks them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_started_once_with_no_peers_asks_them_when_it_has_them() {
+        let mut c = cluster_of(3, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        let _o = Owner::takeover_on(c.mc.clone(), 0, "wiped/s", 1).await;
+        wipe(&c, &mut nodes, 2).await;
+        let peers = std::mem::take(&mut c.cfgs[2].peers);
+        for i in 0..2 {
+            start(&c, &mut nodes, 2).await;
+            nodes[2].as_ref().unwrap().repair_pass().await;
+            let ack = append(&nodes, 1, &format!("wiped/none/{i}")).await;
+            assert_eq!(ack.status, AckStatus::Ok);
+            stop(&mut nodes, 2).await;
+        }
+        c.cfgs[2].peers = peers;
+        start(&c, &mut nodes, 2).await;
+        let ack = append(&nodes, 1, "wiped/s").await;
+        assert_eq!(ack.status, AckStatus::Rejected);
+    }
+
+    /// Why: a stream whose class takes no owner since refuses a promise, and the wiped node took
+    /// no peer's fences at all for it: it answered every plain batch Unknown from then on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fence_of_a_class_no_owner_writes_holds_up_no_other_stream() {
+        let mut c = cluster_of(3, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        for s in ["wiped/s", "latest/s"] {
+            Owner::takeover_on(c.mc.clone(), 0, s, 1).await.unwrap();
+        }
+        wipe(&c, &mut nodes, 2).await;
+        let class = leader0_node::node::StreamConfig {
+            compacted: true,
+            ..Default::default()
+        };
+        c.cfgs[2].streams.insert("latest/s".into(), class);
+        start(&c, &mut nodes, 2).await;
+        assert_eq!(
+            append(&nodes, 1, "wiped/s").await.status,
+            AckStatus::Rejected
+        );
+        assert_eq!(append(&nodes, 1, "wiped/none").await.status, AckStatus::Ok);
+    }
+
+    /// Why (`fences::fence_of`): a claim one node promised and another refused owns nothing. A
+    /// node wiped since took no fence for it, and two copies of a plain batch can still be had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wiped_node_takes_no_fence_of_a_claim_that_failed() {
+        let mut c = cluster_of(3, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        let promise = Control::Promise {
+            stream: "wiped/s".into(),
+            epoch: 1,
+        };
+        ask(&c, 0, promise).await;
+        wipe(&c, &mut nodes, 2).await;
+        start(&c, &mut nodes, 2).await;
+        let ack = append(&nodes, 2, "wiped/s").await;
+        assert_eq!((ack.status, ack.copies), (AckStatus::Ok, 2));
+    }
+
+    /// Why (`take_fences`): so though its nodes answered one after the other, the one that
+    /// promised last. Judged by its answer alone, the fence shut the wiped node too, and no two
+    /// nodes were left to take a plain batch of a stream nobody owns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_claim_s_fence_is_told_from_an_owner_s_by_every_answer_so_far() {
+        let mut c = cluster_of(3, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        let promise = Control::Promise {
+            stream: "wiped/s".into(),
+            epoch: 1,
+        };
+        ask(&c, 0, promise).await;
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        start(&c, &mut nodes, 2).await;
+        nodes[2].as_ref().unwrap().repair_pass().await;
+        start(&c, &mut nodes, 0).await;
+        // (node 0 is asked again once its link is back)
+        let n = nodes[2].as_ref().unwrap();
+        for _ in 0..200 {
+            if !n.local.store.db().unfenced().unwrap() {
+                break;
+            }
+            n.repair_pass().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!n.local.store.db().unfenced().unwrap());
+        let ack = append(&nodes, 2, "wiped/s").await;
+        assert_eq!((ack.status, ack.copies), (AckStatus::Ok, 2));
     }
 }

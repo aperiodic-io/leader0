@@ -25,8 +25,19 @@ impl Unread {
         let from = crate::clock::now();
         let (read, unread) = store.frontiers_read(None);
         let to = crate::clock::now();
-        self.0 = (unread.is_some()).then(|| to + to.duration_since(from) * 50);
+        self.0 = (unread.is_some()).then(|| Self::next(from, to));
         (read, unread)
+    }
+
+    /// When the look after one that took from `from` to `to` is due.
+    fn next(from: std::time::Instant, to: std::time::Instant) -> std::time::Instant {
+        to + to.duration_since(from) * 50
+    }
+
+    /// One whose next look is due at `at`.
+    #[cfg(test)]
+    pub fn until(at: std::time::Instant) -> Unread {
+        Unread(Some(at))
     }
 }
 
@@ -148,6 +159,16 @@ impl Store {
         let mut g = self.inner.lock();
         self.wake_log(&mut g, log, false);
         g.trimmed(&self.reader, log, seq)
+    }
+
+    /// Whether sequence `seq` of the log is neither durable here nor gone (`went`); a log or an
+    /// index that does not read lacks it.
+    pub fn lacks(&self, log: &LogId, seq: u64) -> bool {
+        let mut g = self.inner.lock();
+        self.wake_log(&mut g, log, false);
+        let held = |ix| g.overlap(&self.reader, ix, seq, seq + 1);
+        let e = g.log(log).and_then(|(ix, _)| held(ix).ok().flatten());
+        !e.is_some_and(|(_, e)| e.durable()) && !g.went(&self.reader, log, seq, seq + 1)
     }
 
     /// A log's durable batches from sequence `from` (one that starts before it included), up to
@@ -567,5 +588,39 @@ impl Store {
         );
         read.with_context(|| format!("reading the index of stream {stream:?}"))?;
         Ok(lsns)
+    }
+}
+
+#[cfg(test)]
+mod props_unread {
+    use super::*;
+
+    /// Why: a look walks every stream under the store's lock. After one that read whole none is
+    /// due; after one that did not, none before its time, or a pass every few seconds holds the
+    /// lock for a stream that never reads; and one then, or what reads again is never taken.
+    #[test]
+    fn a_look_that_did_not_read_whole_is_due_again_at_its_time_and_not_before() {
+        let said = |u: &Unread| (u.due(), u.waits());
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(said(&Unread::default()), (false, false));
+        assert_eq!(
+            said(&Unread::until(crate::clock::now() + hour)),
+            (false, true)
+        );
+        let mut u = Unread::until(crate::clock::now());
+        assert_eq!(said(&u), (true, false));
+        // (a store that reads: the look is the last)
+        let dir = tempfile::tempdir().unwrap();
+        let c = leader0_storage::Config::new(dir.path().join("log"));
+        let log = leader0_storage::Log::open(c).unwrap();
+        let s = Store::open(log.reader(), Db::memory()).unwrap();
+        assert!(u.look(&s).1.is_none());
+        assert_eq!(said(&u), (false, false));
+        s.set_failpoint(Some("summary:read"));
+        assert!(u.look(&s).1.is_some());
+        assert!(u.due() || u.waits());
+        // (one that took 2 s: 100 s after it, so that looks hold the lock a fiftieth of the time)
+        let (from, s) = (crate::clock::now(), std::time::Duration::from_secs);
+        assert_eq!(Unread::next(from, from + s(2)), from + s(102));
     }
 }

@@ -101,20 +101,24 @@ write and the node exits for its supervisor to restart it (diskfull.feature). A 
 up must therefore not be how a node finds out it is full. The write gate (`leader0_node::gate`;
 the WriteGate model, `crates/models/src/gate.rs`) refuses new writes before then:
 
-- a client's append, and a peer's fresh replicate of one (a new write here too), is refused
+- a client's append (an owner's and a fork too), and a peer's fresh replicate of one (a new write here too), is refused
   while the data directory's volume has less than `disk_reserve_bytes` free (default: two
   segments, what a roll that finds no spare ready, its seal's index and the checkpoints take),
   as the node looks at it every 100 ms, less what was written since and what the writes
   admitted and not yet written will take (`count_pending`), or while the
   memory available is under `memory_reserve_bytes` (the cgroup's limit less what the node
-  holds resident; default a tenth of the limit, none without one). The refusal comes before any
+  holds resident; default a tenth of the limit, none without one), or while the log's manifest
+  has room for fewer than 36 more segments and those the pending writes may begin (it holds
+  1,336: docs/MEMORY.md, "A full manifest"). The refusal comes before any
   side effect and is the answer a client retries (`Unknown`, no copy: the SDK fails over and
   retries until its deadline); the origin of a refused replicate answers its client `Unknown`
   as for any copy short, so an ack still means `copies` durable copies (`short_is_unknown`);
-- repair and a hand-off's copies (of what is acknowledged already) pass the gate, and wait
-  only if their copy would leave less than half the reserve, counted as an admission is
+- repair, a hand-off's copies (of what is acknowledged already) and an owner's batch at a peer
+  (its coordinator admitted it) pass the gate, and wait
+  only if their copy would leave less than half the disk's or the log's reserve, counted as an admission is
   (`repair_floor`): what is under it is for retention, which
-  needs room to copy forward and write its checkpoint;
+  needs room to copy forward and write its checkpoint. A pass makes no copies that the log has
+  no room for, and a delete's rewrite goes on a pass at a time in what there is;
 - retention and deletes are never refused, and free what reopens the gate.
 
 The model checks that no write finds the disk full while another writer on the volume takes
@@ -122,7 +126,7 @@ no more than the margin between the reserve and the floor (`MC_gate`), and that 
 needed (a config without it fails). Write caching (`flush_delay_ms`) changes nothing here: a
 batch's room is taken when it is written, not when it is synced. `/metrics` says whether the
 gate is closed and what it refused, by resource (`leader0_write_gate_closed`,
-`leader0_write_gate_refused_total`). `0` turns either half off. A volume that says no size (a
+`leader0_write_gate_refused_total`). `0` turns the disk's or the memory's half off; the log's is always on. A volume that says no size (a
 filesystem with no statfs, as some FUSE ones: 0 blocks) is not known, and neither is memory
 with no figure for it: that half of the gate stays open, never closed on what it cannot
 measure, `leader0_write_gate_unknown` says so, and for the disk the node warns at its start (found by the
@@ -233,6 +237,17 @@ then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch ea
 node's first pass after a start still hears every peer, or its timeout, before it follows any
 (`NodeOf::look`).
 
+**A connection to a peer that no request has used for `peer_idle_ms`** (60,000; 0: never) is
+closed, and the next request opens another (`NodeOf::close_idle`; PeerLink,
+crates/models/src/peer_link.rs). Repair asks every peer each pass, so this comes up only where passes
+are further apart. `leader0_peer_links` counts the open ones. `leader0_peer_up` is 1 while the
+connection is open and once it was closed for being idle, and 0 after a request that failed, or once
+the peer closed it (it restarted), until a request reaches it again: a peer
+that dies while its connection is closed reads as up until something is asked of it. The batches
+queued for peers are within one budget for all of them (`LocalNode::peer_answers`; PeerAnswers,
+crates/models/src/peer_answers.rs), of which one peer holds 64 MiB at most, over however many
+connections. Live feeds relayed to a peer are outside it, each within its connection's 64 MiB.
+
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
@@ -241,6 +256,10 @@ taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}`
 stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
 because this node does not hold the stream; an interrupted scan leaves some unexamined).
+While a peer cannot read a log this node lacks, the position in the peer's log stays before it, and
+a pass that goes on to the logs after it reads all of the peer's log from there: it does so again
+only after ten times as long as that took, at most a minute (`past_unread_wait`), and the passes
+between end at the page that failed.
 
 **Metrics**: `leader0_streams_hot`, `leader0_streams_dormant`, `leader0_stream_loads_total`,
 `leader0_stream_evictions_total`, `leader0_stream_load_microseconds_total` (its rate over the
@@ -533,6 +552,20 @@ volume is about what streams retain beyond the newest segments per cap's worth w
 
 RAM: the copies of a pass stay in RAM as the active segment's batches do, until absorbed; the
 old records' LSNs are held until their segment is dropped (the same pass).
+
+**One event's read.** Nodes trim one by one, each by its own clock and bytes, so what one has let go
+another may still hold. `MeshClient::read_event` (`ClientExt::event`, and `Control::ReadEvent`
+through the gateway) asks the nodes in turn and gives the event if one answers with it in time. If
+none does, the answer is the one that says most: a refusal (the event is damaged or larger than a
+frame, or the node cannot say: an error the reader can retry), then "gone", then that a node lacks
+it. "Gone" means that a node's retention took it and no node that answered holds it.
+
+"In time" is the client's timeout, and through the gateway two thirds of it (the tenant's own client
+is waiting), from the start of the read. With nothing said by then, the first answer after it is
+taken. So a node that is down, slower than that, or not asked yet behind such nodes is not told
+apart from one that trimmed: if it alone still holds the event, the reader hears "gone" where
+another node trimmed it, an error where the others lack it, and gets the event once that node
+answers in time.
 
 ## Stream classes: retention for streams no config names
 
@@ -1010,8 +1043,9 @@ An operator who copies a prefix's streams, or compares or repairs them, needs th
 `leader0-node suspend --cluster cluster.json --prefix a/` (more than one `--prefix`, all of them at
 once) commits it to the control plane's log (`Command::Suspend`), and ends once **every** node has
 said that it goes by it and has answered each request it took before. `--reads` suspends the
-streams' reads too, and ends their open feeds. `leader0-node resume --prefix a/` lifts it. The
-Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
+streams' reads too, and ends their open feeds. `leader0-node resume --prefix a/` lifts it, and
+ends once that is committed: a node hears of it a moment later, one that is down as it is back, and
+answers "ask again later" until then. The Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
 
 - **What a client sees.** An append is answered `Unknown`, which a client sends again, and any
   other request with an error, "is suspended: ask again later". A reader's commit of its position
@@ -1045,6 +1079,57 @@ Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
 Limits: 4,096 prefixes of 256 bytes, those lifted since counted too (the token each has seen
 stays). A cluster with no control plane has none of this. A snapshot that holds a suspension is of
 format 9, which the release before refuses by name; one that never had any is as before.
+
+### Copying a prefix into another cluster
+
+`leader0-node copy --from old.json --cluster new.json --prefix a/` copies every stream of a prefix
+from one cluster into another, so that its writers and readers go on there where they were. The
+batches keep their bytes, their identity `(stream, writer, epoch, first_seq)` and the time they
+were accepted, so a batch sent again after the move is a duplicate there too. The Import model
+(`crates/models/src/import.rs`) has a switch for each rule here. In order:
+
+1. `suspend --reads --token T` the prefix in the target, so that nobody uses it half copied.
+2. `copy --token T`, while its clients still write to the source. Repeat it as often as it helps:
+   each run goes on from what every node of the target holds.
+3. `suspend` the prefix's writes in the source, and `copy --token T` once more: now the target has
+   every acknowledged batch.
+4. `resume --token T` the prefix in the target, and point the clients at it.
+
+- **What is copied.** What any of the source's nodes holds of a stream goes to each of the
+  target's nodes for it, what is past a gap too, and what only the source's object store still
+  holds (to be uploaded again to the target's). Then the ranges of each log that retention took,
+  without which a reader would wait for them (a gap stays one while enough of the source's nodes to
+  acknowledge a batch would still take it, though one that dropped what lay around it says it is
+  gone); the epoch below which a stream was deleted; an owned stream's
+  acknowledged end and checkpoint; and the readers' positions, which only move on.
+- **When it ends**, each node of the target has all that on its disk (a position: a majority of
+  them). One that ends early is run again. It says how many batches no node of the target took, as
+  the retention there was past them.
+- **Every node is needed**: each of the source's, and those of the target that hold the streams. If
+  one does not answer, or `--from` leaves one out, or either cluster is still handing streams to
+  other nodes (a change of its list), the copy fails. So it does for a stream deleted in the target
+  and not in the source, whose batches the target refuses for good, and while the disk of a node of
+  the target is under the floor of its write gate, and where a node of the source holds a batch back
+  that the stream's nodes do not agree on yet (a repair settles it).
+- **Under its own suspension only.** With `--token` a node takes a batch only while the prefix is
+  under that run's suspension, without it only while it is under none, so a request of a copy that
+  died, arriving late, writes nothing under a later run.
+
+Limits: the values of a compacted stream that only its snapshot still holds stay behind, as they do
+when a node hands a stream to another. What the target's own configuration says of a stream (its
+class, retention, its owner) is the target's: give it the source's first. The batches go through
+the machine the command runs on.
+
+- A tenant's audit stream is left out unless `--prefix` is its whole name: each cluster writes it
+  itself, and two clusters' records are different batches of one identity.
+- The target's retention keeps an owned stream from its owner's checkpoint while it is copied. A node
+  that starts again between a copy's batches and its end forgets that, and if its retention passes
+  the checkpoint then, the copy fails and does so again: replace that node empty. A copy that died and
+  is not run again leaves its streams kept so until the node starts again.
+- A target's own disk counts a stream's age (`retention_ms`) and answers a seek by time from when the
+  batch was copied; its object store goes by when the source accepted it.
+- With a dedup window, the target knows no event id of the source's: an event sent again in another
+  batch, once in each cluster, is kept twice (a batch sent again is a duplicate).
 
 ## The audit log: what was done to a tenant, in its own stream
 
@@ -1355,8 +1440,9 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
   taken to the rest by repair (a read of it on another node a moment later may be the one
   before); a delete's record reaches every node, so a node that takes a stream later (a
   changed list) already knows what was deleted.
-- **A delete asks the stream's nodes** for its writers, and returns once each of them that is
-  up has applied it. A conflict under one identity is settled by a majority of the stream's
+- **A delete asks the stream's nodes** for its writers and its owner, and returns once each of
+  them that answered has applied it, those the stream is leaving too. One that did not answer, or
+  takes longer than a timeout to store it, has it a moment later, or from repair. A conflict under one identity is settled by a majority of the stream's
   nodes.
 
 Limits.
@@ -1382,8 +1468,11 @@ Limits.
   feed's connection, and a delete's, is dialled the same way: a dial asks nothing of a node. A
   commit of a reader's position and a delete are on one node at a time: the first one after a
   node freezes with its connection open can time out at the tenant. A node asked for the list of
-  streams, or given a delete, asks its peers one after another, so either can time out while one
-  of them does not answer (a delete's outcome is then unknown).
+  streams, or given a delete, asks all its peers at once (`Node::ask_peers`): about one timeout
+  for those that do not answer, and once their links are let go, the third of one a dial is given.
+  Where the frozen node is the first the gateway asks, that comes on top of the gateway's own wait
+  for it, and the list or delete can time out at the tenant (the delete's outcome is then
+  unknown); the next ones do not, at a node whose link to the frozen one was let go.
 - **Upgrading a cluster of more nodes than `target_copies`**: a node of the version before
   still stores what a client hands it and copies it to peers of its own choosing, and the
   upgraded nodes that are not the stream's refuse those copies. Until every node is upgraded,
@@ -1500,29 +1589,59 @@ names of the streams under a prefix that hold something, in order, a page at a t
 - **A token lists what it reads.** A scoped token needs to read the prefix it asks for: the
   prefix must start with one of its own, so it never names another tenant's streams, and
   never the nodes' own (`__...`), which are named only under a prefix that says so.
-- **With nodes down, the list is whole or an error.** A batch is acknowledged on two nodes
-  (on one, where its stream has one place), whatever the number its stream is placed on:
-  a stream created while one of its three nodes was down is on the other two. So a list
-  tolerates one silent node where streams have two places or more, and none where a class
-  has one; with more silent the request is refused: a short list would read as "that
-  session does not exist". A stream written only by a writer that asked for one copy
-  (`copies` 1) may be missing from a list while the one node that holds it is silent.
-- **Cost.** A page asks every node once (one after another, `Limitation:` in the code), and
-  each looks at the streams it has in RAM (trimming those past their age limit, as a read
-  would) and reads the summaries from the page's start in name order (`Db::after`: the
-  summaries' table is ordered by name). A stream idle on disk is named or passed over by
-  its summary alone (it holds nothing, or its newest batch is past its class's age limit)
-  and is never loaded: a list puts no stream in RAM and reads no index, however many of a
-  tenant's sessions have expired. What is not bounded is the summaries it decodes on its
-  way past streams that hold nothing (`Limitation:` in `Store::streams`). A page is at most
-  1,000 names. A summary that does not read is an error of the list.
+- **With nodes down, the list is whole or an error.** A batch is acknowledged on two nodes (on
+  one, where its stream has one place), whatever the number its stream is placed on: a stream
+  created while one of its three nodes was down is on the other two. So a list tolerates one
+  silent node where streams have two places or more, and none where a class has one; with more
+  silent the request is refused: a short list would read as "that session does not exist". While
+  nodes go by different lists the silent ones are counted against the newest and the one before
+  it, each by itself. A stream written only by a writer that asked for one copy (`copies` 1) may
+  be missing from a list while the one node that holds it is silent.
+- **While the list of nodes changes** a stream may be on nodes the newest list leaves out, until
+  they have handed it off, and moves while the nodes are being asked. So each node that is asked
+  also names the lists it goes by (the newest it adopted, and those since it last settled), the
+  nodes of all of them are asked, and there are as many rounds as lists: a stream moves at most
+  once for each list after the first, and a round misses it only if it moved meanwhile.
+  Once more than one list was heard of, a node also names the list it last settled from: a node
+  that was away, or is new, may pass over it, and the stream be on nodes it alone names. Those
+  nodes are asked too, but their silence is no error: they may have been switched off since. Nor is
+  that of nodes only a list older than the last two names, as a node that was away or wiped may
+  (`crates/cluster/src/node/list_streams.rs`; ListStreams, crates/models/src/list_streams.rs).
+- **Cost.** A page asks every node once, all at a time. While the list of nodes changes it does so
+  once for each list heard of, and asks the nodes that only an answer named after the others; each
+  looks at the streams it has in RAM (trimming those past their age limit, as a read would) and
+  reads the summaries from the page's start in name order (`Db::after`: the summaries' table is
+  ordered by name). A stream idle on disk is named or passed over by its summary alone (it holds
+  nothing, or its newest batch is past its class's age limit) and is never loaded: a list puts no
+  stream in RAM and reads no index, however many of a tenant's sessions have expired. What is not
+  bounded is the summaries it decodes on its way past streams that hold nothing (`Limitation:` in
+  `Store::streams`). A page is at most 1,000 names. A summary that does not read is an error of the
+  list.
 
 Limits.
 - **Not a snapshot.** A stream created or deleted while a caller pages may or may not be
   named. While a stream moves, either of its nodes names it.
-- **While nodes go by different lists** the count of silent nodes is the asked node's list's.
-- **Nodes of a version before this** do not answer and count as silent: upgrade nodes before
-  relying on the list.
+- **A list forced with `place --force`** while more than one node had not settled is checked on four
+  nodes only (ListStreams `MC_list_streams_forced`): wait until every node has settled.
+  `place` checks that, so give a list with it, not straight to a node, and run one `place` at a
+  time.
+- **A node of the release before** does not say whose page it sends, so it counts as silent: with two
+  of them left in a rolling upgrade, an upgraded node refuses lists.
+- **A node that restarts** names the list before its own from its disk, but neither a config's (under
+  the first list `place` gave) nor, before it has settled, one older. So restart no more than one node
+  while a list settles: a stream may else be missing until its hand-off ends.
+- **Nodes that only an earlier list names** (one the others have settled from, or one older than the
+  last two) may be silent without an error. So while a list settles, a stream may be missing if one
+  of them and another node are silent at once (ListStreams `MC_list_streams_window`, which must
+  fail). A stream of a class of one copy may be if one of them is, or if the node it moves to is
+  taken out again before it holds it. Let nodes taken out settle before you switch them off
+  (docs/runbooks/replace-a-node.md, step 3).
+- **A node back that missed a list** names the nodes of the last one it went by: a wiped node its
+  config's, which count only under the first list `place` gave. With two of them switched off (one
+  for a class of one copy), lists are refused until it settles, and it does not while a node of the
+  newest list is down. Bring a wiped node's `peers` up to date first (the runbook, step 4).
+- **A node the others settled without** (`leader0_settled_without`) is no error: a machine lost for
+  good would end every list. A stream only it held is not named.
 - **Names only**: no size, no time of last write, no count. A stream's bytes are
   `Store::stream_bytes` on a node, not yet in an answer.
 - Not in the Go client.
@@ -1531,9 +1650,11 @@ Tests: `store::model_list` (the list against the set of streams that hold a batc
 writes, deletes, absorbed segments, streams out of RAM and restarts, at every page size and
 prefix; a summary that does not read is an error), `node::props_list` (paging through any
 nodes' pages names every stream once, in order), `props_list` in `crates/cluster/tests/cluster.rs`
-(five nodes: every node lists a tenant's streams, in pages, with two nodes down; refused with
+(five nodes: every node lists a tenant's streams, in pages, with two nodes down; streams on nodes
+that left the list, before and after they handed them off, and with one of them down; refused with
 three down, outside the token's prefix and to a token that only writes; a deleted stream and
-a stream past its age limit are not named) and `features/list.feature` (real node processes).
+a stream past its age limit are not named), `node::list_streams::model_list_streams` (the rounds
+against a cluster that takes the model's steps) and `features/list.feature` (real node processes).
 
 ### What a prefix stores
 
@@ -1607,7 +1728,7 @@ the nodes the list adds, and off the nodes it leaves out.
   (`PlacementFile::since`, format 3); a node not one of a stream's nodes by one of them
   refuses a promise (`Node::owned_control`).
 - **A node takes the owner's log as it settles, whether it is new to the stream or stays**: of
-  each owned stream it holds some of and whose nodes the list changed, the copies of half or more
+  each owned stream it promised or holds some of and whose nodes the list changed, the copies of half or more
   of the stream's nodes by each list since it last settled (one new to the stream: by
   each list the nodes with an owner's log name too), the best as a hand-off's word
   (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`). A
@@ -1631,12 +1752,39 @@ the nodes the list adds, and off the nodes it leaves out.
   RAM; a collision can only refuse a plain write on another stream). A promise granted for a
   claim that later fails still leaves the node's fence raised (a promise refused as a writer's
   stream, below, raises nothing), so plain writers are refused on that node for that stream
-  until it is deleted and recreated above the floor; they see a bare
+  until it is deleted and recreated above the floor; no clock lifts it (what an operator does:
+  runbooks/owned-streams.md); they see a bare
   `Rejected` ack (the node logs the reason; no distinct wire reason). A stream deleted and
   recreated above the floor takes writers again. Repair and a hand-off's copies are not
   admission: they copy a batch a peer already holds, are never refused by a fence and never
   count toward an acknowledgement, so a batch acknowledged before a promise still reaches a
   fenced node that missed it (OwnedWriter `Repaired`).
+- **A node that lost its disk takes no plain writer's batch before it took its peers' fences**:
+  back on an empty data directory it has forgotten which owners it promised, till one
+  writes to it again or it settles, which waits for every peer. It records that it
+  started so (`unfenced` in `streams.redb`; a database rebuilt from the log too, which holds no
+  promise), asks each peer for the fences it holds with its first
+  look at their lists and again at each repair pass (`Control::Fences`, a page of 4,096 at a time;
+  `NodeOf::take_fences`), and stores them as promises of its own: the owner's whose log a node
+  took, else the lowest if every other node of the stream answered, since a claim no node took the
+  log of owns the stream only once each promised it (`fences::fence_of`). Till one of a stream's
+  other nodes answered (of the lists since it settled too, if the newest has it hold the stream
+  alone), its plain batches, a client's or a peer's, are answered Unknown; no repair,
+  owner's append or settling fails for it. A peer that has not settled under its list may be new to
+  the stream: the fences it names are taken, but it counts as having answered only once every node
+  of the lists since has; and one on another list than this node's (an older one, or its own
+  config's that names other nodes or rules) not till it goes by this one. A node with no peers has
+  none to ask, and waits for none till it is started again with some; **limitation:** so a wiped one
+  whose config names no peer, handed the cluster's list as it runs, asks none. The record goes once every peer answered (OwnedWriter rule `empty_asks`). A node wiped between its promise and the claim's last
+  one finds no fence to take yet, so a claim no node handed an owner's log asks each node for its
+  promise again once it has them all, and before any takes its log (`Coordinator::stood`, rule
+  `asks_twice`): a node that holds a plain writer's batch by then refuses (`decide::written_since`).
+  **Limitation (availability):** a new cluster's nodes are empty too, and so is one added to it, so
+  each takes plain batches of a stream only once it has heard one of the stream's other nodes since
+  its first start; and a claim that failed may leave its fence on the empty node too, if a node that
+  refused it has not answered. **Limitation (safety):** a fence is forgotten if two of the stream's
+  nodes lost their disks at once with the others down, or if the one node heard missed both the
+  stream's delete and the log of its next owner.
 - **A writer's stream is no owner's to claim, and a claim of a stream no owner has held
   needs every node**: a node that holds a plain writer's log of a stream (`Store::ends`, which
   keeps a log retention took all of) and no owner's log refuses a promise
@@ -1755,8 +1903,10 @@ the nodes the list adds, and off the nodes it leaves out.
   requests on until it is stopped. A peer's connection is accepted by the peers' token from
   any node id but the node's own: a node that joins asks before the others list it, and one
   that leaves hands off after they no longer do.
-- **A delete during a move** asks every node for the stream's writers and counts the answers
-  of the stream's nodes: a leaving node may hold writers the new nodes do not yet.
+- **A delete during a move** asks every node for the stream's writers, and is refused unless
+  all but one of the stream's nodes answer (its one node, if it has one), by the new list and by
+  each one before it that a node that answers has not settled past: a leaving node may hold
+  writers the new nodes do not yet (`deletes/Counted`, rules EachList and Named).
 - **Operators see** `leader0_placement_version`, `leader0_streams_leaving` (streams a node is
   handing off), `leader0_streams_released_total` and `leader0_settled_without{node}` (a node
   left out while it was down: docs/runbooks/replace-a-node.md, step 5).
@@ -2174,7 +2324,7 @@ which compaction never puts again for space: the stream's retention removes it w
 quiet streams' packs are left as they were. **The upload limit** (§7.2): every background PUT
 of the node (packs, compaction, the export's files) keeps to `upload_bytes_per_sec` past a
 burst of `upload_burst_bytes` (two chunks), so a backlog does not take ingest's disk and
-network; it is lifted while the disk write gate is closed, as a tiered stream's disk then
+network; it is lifted while the write gate is closed for the disk or the memory (not the log's segments), as a tiered stream's disk then
 drains only by uploading. None (the default): no limit.
 
 **In a cluster** (U5) the archive's pass is the uploader: the first fresh node of each
