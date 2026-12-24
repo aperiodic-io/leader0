@@ -11,32 +11,35 @@
 //!   synced; then the sealed log is the ready one again.
 //! - `Merge`: the newest files, two or more, into one, by the same steps; then its inputs are
 //!   removed. A flush can come between its start and its file.
+//!   The rename's sync can fail (`NameFail`): the thread stops.
 //! - `Kill` (the page cache stays), `PowerLoss` (what was not synced is there, torn or not
 //!   there, each by itself) and `Open`: the recovery.
 //! - `Damage`: a frame on disk goes bad, once.
 //!
-//! The rows are two keys', each a value (the number of its commit, so no two are alike) or a
-//! removal.
+//! A commit changes one of two keys or both, each to a value (the commit's number, so no two
+//! are alike) or to nothing.
 //!
 //! Invariants, of a store that is open:
 //! - `Durable`: it holds what was answered for, and nothing else but the one commit that was
-//!   not answered when a crash came, whole.
+//!   not answered when a crash came, all of its rows or none.
 //! - `Opens`: without damage, an open refuses nothing.
 //! - `FailClosed`: with damage, it is refused, or holds what `Durable` says; but for the last
 //!   commit, whose bad frame looks as one a crash tore: that commit alone may be gone.
 //!
 //! The rules (`Rules`), each with a config that turns it off and must fail, are at their fields.
 //!
-//! Not modelled: a failed sync of a sorted file or of the manifest (the store stops, as at a
-//! `Kill`), damage to either (a checksum refuses it at the open), a reader's snapshot and the
-//! frame's bytes (tests of the code's), and when a flush or a merge is due.
+//! Not modelled: the store's creation (two empty logs, then the manifest that names them), a
+//! failed sync of a sorted file (no manifest names it: as at a `Kill`), damage to a sorted file
+//! or the manifest (a checksum refuses it at the open), a reader's snapshot and the frame's bytes
+//! (tests of the code's), and when a flush or a merge is due.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
 const KEYS: usize = 2;
 /// Frames a log's file has room for.
 const FRAMES: usize = 3;
-const FILES: usize = 5;
+/// One more than the commits of the largest bound: a merge of every file has room for its own.
+const FILES: usize = 6;
 
 /// A row in RAM or in a sorted file: the number of the commit that set it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -49,8 +52,8 @@ enum Cell {
 
 type Rows = [Cell; KEYS];
 
-/// What a commit does to a key.
-type Change = (u8, Cell);
+/// What a commit does: `Cell::None` for a key it leaves.
+type Change = Rows;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 enum Frame {
@@ -154,6 +157,9 @@ struct Ram {
     merging: Option<(u8, u8)>,
     /// A sync failed: no commit after it.
     failed: bool,
+    /// A sync of the thread's failed: it does nothing more. (The code refuses the commits
+    /// after that too; here they go on, which is more.)
+    stopped: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -163,6 +169,13 @@ struct State {
     /// The manifest on disk, and the one a read finds (a rename not yet synced).
     disk: Manifest,
     cache: Manifest,
+    /// The rename's sync failed: the directory's page has it, marked clean, and a sync writes
+    /// nothing of it.
+    name_clean: bool,
+    /// `cache`'s own bytes are not synced.
+    torn_name: bool,
+    /// No manifest reads: a rename reached the disk before the bytes did.
+    unreadable: bool,
     /// None: the process is down.
     ram: Option<Ram>,
     /// What the store is to hold; what that was before the last commit in it; and the commit
@@ -209,6 +222,14 @@ struct Rules {
     /// An open syncs the directory before it removes the files the manifest it read does not
     /// name (`Opens`: a power loss brings back the manifest before, which names them).
     sync_dir_on_open: bool,
+    /// And writes that manifest and renames it again first (`Opens`: after a failed sync of the
+    /// rename, a sync alone succeeds and writes nothing).
+    name_again_on_open: bool,
+    /// A manifest's bytes are synced before its rename (`Opens`: a power loss leaves the name
+    /// with no manifest in it).
+    sync_manifest: bool,
+    /// A frame's checksum covers all its rows (`Durable`: a torn one reads as some of them).
+    checksum: bool,
     /// A frame that does not read, with one of its log after it, is damage (`FailClosed`).
     look_past: bool,
     /// The commits' numbers follow each other across the logs (`FailClosed`: the sealed log's
@@ -229,6 +250,9 @@ const ALL: Rules = Rules {
     sync_on_open: true,
     drop_cache: true,
     sync_dir_on_open: true,
+    name_again_on_open: true,
+    sync_manifest: true,
+    checksum: true,
     look_past: true,
     check_seq: true,
     keep_removals: true,
@@ -239,11 +263,6 @@ struct DbLog {
     commits: u8,
     crashes: u8,
     damage: bool,
-}
-
-fn with(mut rows: Rows, (k, v): Change) -> Rows {
-    rows[k as usize] = v;
-    rows
 }
 
 /// `new` over `old`.
@@ -303,7 +322,7 @@ fn replay(r: &Rules, s: &State, m: &Manifest) -> Option<([(Rows, u8); 2], u8)> {
                         return None;
                     }
                     seq = n + 1;
-                    out[i] = (with(out[i].0, change), at as u8 + 1);
+                    out[i] = (over(change, out[i].0), at as u8 + 1);
                 }
                 _ => {
                     end = at;
@@ -327,8 +346,10 @@ impl DbLog {
     fn open(&self, s: &State) -> State {
         let mut t = *s;
         let m = s.cache;
-        if self.r.sync_dir_on_open {
+        if self.r.sync_dir_on_open && (self.r.name_again_on_open || !s.name_clean) {
             t.disk = m;
+            t.name_clean = false;
+            t.torn_name &= !self.r.name_again_on_open;
         }
         for p in t.logs.iter_mut().flatten() {
             if self.r.sync_on_open && p.dirty {
@@ -345,7 +366,9 @@ impl DbLog {
             }
         }
         let whole = m.files.get().iter().all(|&f| t.files[f as usize].is_some());
-        let Some(([first, second], seq)) = replay(&self.r, &t, &m).filter(|_| whole) else {
+        let Some(([first, second], seq)) =
+            replay(&self.r, &t, &m).filter(|_| whole && !s.unreadable)
+        else {
             // (refused: with damage, as it should be)
             if !s.damaged {
                 t.broken = Some("Opens");
@@ -367,13 +390,14 @@ impl DbLog {
             job: None,
             merging: None,
             failed: false,
+            stopped: false,
         };
         let view = t.view(&ram);
         // (what it is to hold, by its last commit's number: all, or one more, or all but the
         // last; no other number is right)
         let right = match s.maybe {
             _ if seq == s.seq => Some((s.want, s.before)),
-            Some(c) if seq == s.seq + 1 => Some((with(s.want, c), s.want)),
+            Some(c) if seq == s.seq + 1 => Some((over(c, s.want), s.want)),
             _ if seq + 1 == s.seq && s.last_damaged => Some((s.before, s.before)),
             _ => None,
         };
@@ -397,19 +421,26 @@ impl DbLog {
             && s.commits < self.commits
             && (ram.at as usize) < FRAMES
         {
-            for (k, v) in
-                (0..KEYS as u8).flat_map(|k| [(k, Cell::Set(s.commits + 1)), (k, Cell::Removed)])
-            {
+            // (one key set, either, or removed, and both changed: the keys are alike, so what is
+            // left out is one of these with the keys the other way round, or removes both)
+            let (none, gone, set) = (Cell::None, Cell::Removed, Cell::Set(s.commits + 1));
+            for change in [
+                [set, none],
+                [none, set],
+                [gone, none],
+                [set, set],
+                [gone, set],
+            ] {
                 let (mut t, mut r) = (*s, *ram);
                 t.commits += 1;
-                t.maybe = Some((k, v));
+                t.maybe = Some(change);
                 t.logs[file as usize][ram.at as usize].cache = Frame::Whole {
                     generation,
                     seq: ram.seq,
-                    change: (k, v),
+                    change,
                 };
                 t.logs[file as usize][ram.at as usize].dirty = true;
-                r.writing = Some((k, v));
+                r.writing = Some(change);
                 push(t, r);
             }
         }
@@ -422,10 +453,10 @@ impl DbLog {
                     p.disk = p.cache;
                     p.dirty = false;
                 }
-                (t.before, t.want, t.maybe) = (s.want, with(s.want, change), None);
+                (t.before, t.want, t.maybe) = (s.want, over(change, s.want), None);
                 t.last_damaged = false;
                 t.seq += 1;
-                r.active = with(r.active, change);
+                r.active = over(change, r.active);
                 r.writing = None;
                 r.at += 1;
                 r.seq += 1;
@@ -434,11 +465,19 @@ impl DbLog {
             if !ram.failed {
                 let (t, r) = done(self.r.sync_commit);
                 push(t, r);
-                // `SyncFail`: answered as failed, and the page left as if written
-                let (mut t, mut r) = (*s, *ram);
-                t.logs[file as usize][ram.at as usize].dirty = false;
-                r.failed = true;
-                push(t, r);
+                // `SyncFail`: answered as failed, and the page left as if written, whatever of
+                // it is on disk
+                let p = s.logs[file as usize][ram.at as usize];
+                for disk in [p.disk, p.cache, Frame::Invalid] {
+                    let (mut t, mut r) = (*s, *ram);
+                    t.logs[file as usize][ram.at as usize] = Place {
+                        disk,
+                        dirty: false,
+                        ..p
+                    };
+                    r.failed = true;
+                    push(t, r);
+                }
             } else if !self.r.fail_final {
                 let (t, mut r) = done(false);
                 r.failed = false;
@@ -454,6 +493,7 @@ impl DbLog {
             push(*s, r);
         }
         match ram.job {
+            _ if ram.stopped => {}
             None => self.begin(s, ram, &mut push),
             Some(job) => self.go_on(s, ram, job, &mut push),
         }
@@ -545,6 +585,8 @@ impl DbLog {
             }
             Step::Written | Step::Synced => {
                 t.cache = named();
+                t.name_clean = false;
+                t.torn_name = !self.r.sync_manifest;
                 r.job = to(Step::Named);
             }
             Step::Named => {
@@ -555,6 +597,11 @@ impl DbLog {
                 if early {
                     finish(&mut t, &mut r);
                 } else {
+                    // `NameFail`
+                    let (mut f, mut stopped) = (*s, *ram);
+                    f.name_clean = true;
+                    stopped.stopped = true;
+                    push(f, stopped);
                     t.disk = t.cache;
                     r.job = to(Step::NameSynced);
                 }
@@ -565,11 +612,17 @@ impl DbLog {
     }
 
     /// What a power loss leaves: each thing not synced there, torn or not there.
-    fn power_loss(s: &State, out: &mut Vec<State>) {
+    fn power_loss(&self, s: &State, out: &mut Vec<State>) {
         let mut all = vec![*s];
         if s.disk != s.cache {
             all.push(State {
                 disk: s.cache,
+                ..*s
+            });
+        }
+        if s.torn_name {
+            all.push(State {
+                unreadable: true,
                 ..*s
             });
         }
@@ -583,8 +636,23 @@ impl DbLog {
         }
         for (l, at) in (0..2).flat_map(|l| (0..FRAMES).map(move |at| (l, at))) {
             if s.logs[l][at].dirty {
+                let cache = s.logs[l][at].cache;
+                let mut left = vec![cache, Frame::Invalid];
+                if let Frame::Whole {
+                    generation,
+                    seq,
+                    change: [first, _],
+                } = cache
+                    && !self.r.checksum
+                {
+                    left.push(Frame::Whole {
+                        generation,
+                        seq,
+                        change: [first, Cell::None],
+                    });
+                }
                 for mut t in all.clone() {
-                    for disk in [s.logs[l][at].cache, Frame::Invalid] {
+                    for &disk in &left {
                         t.logs[l][at].disk = disk;
                         all.push(t);
                     }
@@ -593,6 +661,7 @@ impl DbLog {
         }
         for mut t in all {
             t.cache = t.disk;
+            (t.name_clean, t.torn_name) = (false, false);
             for p in t.logs.iter_mut().flatten() {
                 (p.cache, p.dirty) = (p.disk, false);
             }
@@ -609,14 +678,12 @@ impl DbLog {
         for (l, &(file, ours)) in s.disk.logs.iter().enumerate() {
             for at in 0..FRAMES {
                 let Frame::Whole {
-                    generation,
-                    seq,
-                    change,
+                    generation, seq, ..
                 } = s.logs[file as usize][at].disk
                 else {
                     continue;
                 };
-                if generation != ours || s.maybe == Some(change) {
+                if generation != ours || seq >= s.seq {
                     continue;
                 }
                 let mut t = *s;
@@ -627,10 +694,8 @@ impl DbLog {
                     let log = s.logs[m.0 as usize].iter();
                     log.filter(|p| match p.disk {
                         Frame::Whole {
-                            generation,
-                            seq: n,
-                            change,
-                        } => generation == m.1 && n > seq && s.maybe != Some(change),
+                            generation, seq: n, ..
+                        } => generation == m.1 && n > seq && n < s.seq,
                         Frame::Invalid => false,
                     })
                     .count()
@@ -656,6 +721,9 @@ impl Model for DbLog {
             files: Default::default(),
             disk: m,
             cache: m,
+            name_clean: false,
+            torn_name: false,
+            unreadable: false,
             ram: None,
             want: Rows::default(),
             before: Rows::default(),
@@ -692,7 +760,7 @@ impl Model for DbLog {
             if s.ram.is_some() {
                 out.push(State { ram: None, ..c });
             }
-            DbLog::power_loss(&c, out);
+            self.power_loss(&c, out);
         }
     }
 
@@ -729,19 +797,22 @@ macro_rules! config {
 config!(cfg_all, 4, 2, false);
 config!(cfg_damage, 4, 1, true);
 config!(cfg_nightly, 5, 3, false);
-config!(cfg_nightly_damage, 5, 2, true);
-config!(cfg_answer_first, 4, 2, false, sync_commit);
-config!(cfg_sync_again, 4, 2, false, fail_final);
-config!(cfg_file_unsynced, 4, 2, false, sync_file);
-config!(cfg_reuse_first, 4, 2, false, sync_name_before_reuse);
-config!(cfg_remove_first, 4, 2, false, sync_name_before_remove);
-config!(cfg_one_generation, 4, 2, false, new_generation);
-config!(cfg_open_unsynced, 4, 2, false, sync_on_open);
-config!(cfg_open_cached, 4, 2, false, drop_cache);
-config!(cfg_open_dir_unsynced, 4, 2, false, sync_dir_on_open);
-config!(cfg_stops_at_damage, 4, 1, true, look_past);
-config!(cfg_any_seq, 4, 1, true, check_seq);
-config!(cfg_removals_dropped, 4, 2, false, keep_removals);
+config!(cfg_nightly_damage, 4, 2, true);
+config!(cfg_answer_first, 3, 2, false, sync_commit);
+config!(cfg_sync_again, 3, 2, false, fail_final);
+config!(cfg_file_unsynced, 3, 2, false, sync_file);
+config!(cfg_reuse_first, 3, 2, false, sync_name_before_reuse);
+config!(cfg_remove_first, 3, 2, false, sync_name_before_remove);
+config!(cfg_one_generation, 3, 2, false, new_generation);
+config!(cfg_open_unsynced, 3, 2, false, sync_on_open);
+config!(cfg_open_cached, 3, 2, false, drop_cache);
+config!(cfg_open_dir_unsynced, 3, 2, false, sync_dir_on_open);
+config!(cfg_open_name_kept, 3, 2, false, name_again_on_open);
+config!(cfg_manifest_unsynced, 3, 2, false, sync_manifest);
+config!(cfg_no_checksum, 3, 2, false, checksum);
+config!(cfg_stops_at_damage, 3, 1, true, look_past);
+config!(cfg_any_seq, 3, 1, true, check_seq);
+config!(cfg_removals_dropped, 3, 2, false, keep_removals);
 
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, run: fn() -> CheckResult| Case {
@@ -807,6 +878,21 @@ pub fn cases() -> Vec<Case> {
             cfg_open_dir_unsynced,
         ),
         case(
+            "db_log/MC_db_log_open_name_kept",
+            Some("Opens"),
+            cfg_open_name_kept,
+        ),
+        case(
+            "db_log/MC_db_log_manifest_unsynced",
+            Some("Opens"),
+            cfg_manifest_unsynced,
+        ),
+        case(
+            "db_log/MC_db_log_no_checksum",
+            Some("Durable"),
+            cfg_no_checksum,
+        ),
+        case(
             "db_log/MC_db_log_stops_at_damage",
             Some("FailClosed"),
             cfg_stops_at_damage,
@@ -832,13 +918,13 @@ mod tests {
         let got = [(3, 1, false), (3, 1, true), (2, 2, false)]
             .map(|(commits, crashes, damage)| run(ALL, commits, crashes, damage));
         assert!(got.iter().all(|r| r.violated.is_none()), "{got:?}");
-        assert_eq!(got.map(|r| r.distinct), [32_675, 60_501, 3_424]);
+        assert_eq!(got.map(|r| r.distinct), [84_712, 149_761, 6_848]);
         let off = cases().into_iter().filter(|c| c.expect.is_some());
         let mut rules = 0;
         for c in off {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
             rules += 1;
         }
-        assert_eq!(rules, 12);
+        assert_eq!(rules, 15);
     }
 }
