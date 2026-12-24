@@ -450,13 +450,11 @@ struct IdxPages {
     file: File,
     len: u64,
     sums: Vec<u32>,
-    /// The segment: its id, its file, its (generation, format), its first LSN and where its
-    /// last record ends (less its padding).
+    /// The segment: its id, its file, its (generation, format) and its first LSN.
     segment: u64,
     records: Arc<File>,
     of: (u64, u8),
     base_lsn: Lsn,
-    end: u64,
     /// It is being rebuilt, or could not be: once is enough, as each reads the whole segment.
     rebuilding: AtomicBool,
     /// Why it could not be.
@@ -467,9 +465,6 @@ impl IdxFile {
     /// `file`, open for reads and writes, holds `b`: the index `decode_index` took, of the
     /// segment of `format` whose records `records` holds.
     fn of(file: File, b: &[u8], records: &Arc<File>, format: u8) -> IdxFile {
-        let (n, entry) = (u32_at(b, 32) as usize, idx_entry_of(b));
-        let last = n.checked_sub(1).map(|i| &b[IDX_HEADER + i * entry..]);
-        let end = last.map_or(SEG_HEADER, |e| u64_at(e, 0) + u32_at(e, 8) as u64);
         IdxFile(Arc::new(IdxPages {
             file,
             len: b.len() as u64,
@@ -478,7 +473,6 @@ impl IdxFile {
             records: records.clone(),
             of: (u64_at(b, 16), format),
             base_lsn: u64_at(b, 24),
-            end,
             rebuilding: AtomicBool::new(false),
             failed: OnceLock::new(),
         }))
@@ -552,7 +546,8 @@ impl IdxPages {
     /// recycled since. In place: a read of a part not written yet is refused as before, and an
     /// open after a crash checks the file whole, as any.
     fn rebuild(&self) -> Result<()> {
-        let s = scan(&self.records, self.of, self.base_lsn, Some(self.end), None)?;
+        // (to the last record it reads: whether that is the segment's last, the sums say)
+        let s = scan(&self.records, self.of, self.base_lsn, Some(u64::MAX), None)?;
         let b = encode_index_as(
             self.of.1,
             self.segment,
