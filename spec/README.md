@@ -2,9 +2,10 @@
 
 What is checked, with which tool, to what bound, and what is left out. Every check runs in CI
 on each pull request (`leader0-models`, the Rust model checker of `crates/models`, Core's models,
-and a build's own models on its runner, which a public tree does not hold, in the `tla` job; Kani in `kani`, a crate's proofs again when the files they reach change, and all of them in
-`nightly.yml`; the property and model tests in `test`), with bigger bounds in
-`nightly.yml`, which runs when someone dispatches it, not on a schedule; `formal-coverage` fails a pull request whose changed code no property or model
+and a build's own models on its runner, which a public tree does not hold, in the `tla` job; Kani in `kani`, a crate's proofs again when the files they reach change; the property and model tests in `test`). This tree has no `nightly.yml`:
+what this file says of a nightly job (bigger bounds, more seeds, every mutant) is run by hand here,
+and `scale.yml`, dispatched by hand, runs only `leader0-cluster`'s scenarios tagged `@memory`,
+`@stress` or `@nightly` and the many-streams bench. `formal-coverage` fails a pull request whose changed code no property or model
 test runs (below). The TLA+ specs and TLC went in an earlier change: each protocol model is a Rust model in
 `crates/models`, named here by the model and its file (`Retire` in
 `crates/models/src/store.rs`), and `private:scripts/spec-paths.py check` fails on any path this file cites
@@ -5553,6 +5554,14 @@ Not modelled: two logs whose hashes share a lock (a follow holds one at a time, 
 circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
 in which order a follow takes the logs it waited for (the code's tests have these).
 
+## The batches queued for peers: `PeerAnswers` (`crates/models/src/peer_answers.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| Three peers of two connections each that ask for batches, any of which may take none of them, against each connection's room, each peer's share and one budget for all | `leader0-models` (`PeerAnswers`, `pr`) | `Bound`: the budget is never passed. `OneTakesAll`: a peer holds no more of it than its share, over all its connections. `AcksWaitForOwn`: a request that waits for the budget holds none of its connection's room. `Stuck`: while peers read, every request is answered. Rules off that fail: `all`, `share`, `by_peer`, `room_last`, `back` | `crates/models/src/peer_answers.rs` |
+| The same, in the code | node tests, proptest | A peer's request for batches waits for the budget, holds what its answer takes until its last copy is gone, and nothing else waits for it; more requests than fit are all answered; peers that take nothing hold their shares at most | `node::peer_answers::model`, `node::props_cluster_hooks` |
+| A link closed for being idle | `leader0-models` (`PeerLink`, rule `unheld`), a cluster test against a scripted peer, acceptance | No request holds a link that is closed for being idle; the peer reads as up, and the next request dials | `crates/models/src/peer_link.rs`, `node::peer::model_idle`, `features/metrics.feature` |
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
 
 `spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each
@@ -5916,6 +5925,7 @@ refuses what needs them by name (`crates/acceptance-agents/features/no-agents.fe
 | The codec's C ABI, for SDKs in other languages | proptest, a fixture | its bytes are the encoder's for any session; what C allows (a NULL handle, NULL bytes with a length, a length over the bound) is refused or a no-op; `clients/fixtures/codec.json` decodes back | `props` in `clients/codec/src/abi.rs` |
 | The reader that starts anywhere | proptest model-based, libFuzzer | below | `extents::model` in `crates/wire-agents`; `reader` in `fuzz` |
 | One event of an extents stream rebuilt by a node, against retention at any time and a node that holds part of the log | `leader0-models` (`ExtentsRead`), proptest | a read is several reads of the store, and a trim runs between any two; what one rebuild decodes is bounded before it is decoded | `crates/models/src/extents.rs`; `props_event`, `props_damage` in `crates/node-agents/src/extents.rs` |
+| One event asked of a stream's nodes (`MeshClient::read_event`), by the SDK and by the gateway's door: the event if a node gives it in time, else the answer that says most (a refusal, gone, lacking); a slow node that holds it is waited for as long as the caller can wait, and a frozen one keeps no tenant of the door's from an answer within its timeout | proptest against a reference, cluster test, acceptance | up to 4 fake nodes, each holding it, trimmed, lacking it, refusing or down, in any order; a holder that takes 4/5 of the timeout, and two frozen nodes asked first; every pair of answers through the door; three real nodes trimmed one after another, one down or not | `model_event` in `clients/rust-agents/src/lib.rs`; `a_door_answers_an_event_from_any_node_that_holds_it`; `what_several_nodes_answer_comes_within_the_tenant_s_timeout_with_one_frozen`; `an_event_one_node_trimmed_is_read_from_another`; `features/cluster/extents.feature` |
 | Retention on an extents class: a log is trimmed at a chain's root alone, an idle log is closed, and an event whose root is trimmed is not taken | `leader0-models` (`ExtentsTrim`), proptest model-based | the model's steps on a real store (appends, trims at any age, absorbed segments, evictions, restarts) against a reference after each | `crates/models/src/extents.rs`; `model_arenas`, `props_class_refuses`, `props_bound`, `model_tier_events` in `crates/node-agents/src/extents.rs`; `crates/node-agents/tests/agents/extents.rs` |
 | An extents producer after a failed append, with batches in flight | `leader0-models` (`Extents`) | acks, failures and stores in any order against what a reader can rebuild | `crates/models/src/client_agents.rs` |
 | `fork(A, at, B)` by copy: cut short and asked again, A's owner writing meanwhile, another client claiming B | `leader0-models` (`Forks`), proptest model-based | `CommittedOnly`, `NoSuperseded`, `PrefixIntact`, `Provenance`, `Fenced` | `crates/models/src/fork.rs`; `props_fork` in `crates/node-agents/src/fork.rs`; `model_fork` in `crates/node-agents/tests/agents/fork.rs`; `props` in `crates/wire-agents/src/fork.rs` |

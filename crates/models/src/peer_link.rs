@@ -8,8 +8,8 @@
 //! request can still fail, slow to answer while the link carries others' answers.
 //!
 //! Invariants:
-//! - `LiveLinkKept`: a link that is not dead is never cleared: it carries other requests,
-//!   which a clear would cut off and redial for.
+//! - `LiveLinkKept`: a link that is not dead is never cleared while a request holds it: a clear
+//!   would cut the request off.
 //! - `FailedLinkNotReused`: a link a request failed on, dead, is not taken again (a stalled one
 //!   is not closed, so `peer_client` would hand it out until the kernel gives up, minutes on).
 //!
@@ -20,6 +20,10 @@
 //!   dialled meanwhile is dropped (`LiveLinkKept`).
 //! - `guard`: only if the link is dead (closed, or nothing heard over it for the whole wait).
 //!   Off: a live link whose request was only slow is dropped (`LiveLinkKept`).
+//! - `unheld`: a link is closed for being idle (`NodeOf::close_idle`) only if no request holds
+//!   it, taken or not yet sent. Off: by when it was last taken alone, and a link whose answer
+//!   takes longer than that stays open for its request while the next one dials a second
+//!   (`LiveLinkKept`).
 //!
 //! Both off is `Node::forward`'s clear after `peer_raw` before its fix: any
 //! failure cleared whatever was the link.
@@ -52,6 +56,7 @@ struct PeerLink {
     clear: bool,
     same: bool,
     guard: bool,
+    unheld: bool,
 }
 
 fn has(set: u8, i: u8) -> bool {
@@ -107,6 +112,10 @@ impl Model for PeerLink {
                 }
             }
         }
+        // Idle: `close_idle` (that it was not taken lately only makes it rarer)
+        if s.link != 0 && !(self.unheld && s.task.contains(&s.link)) {
+            out.push(State { link: 0, ..*s });
+        }
         // Stall(c), Close(c): a link dies
         for c in 1..s.next_inc {
             if !has(s.dead, c) {
@@ -124,7 +133,8 @@ impl Model for PeerLink {
     }
 
     fn check_step(&self, prev: &State, next: &State) -> Result<(), &'static str> {
-        if prev.link != 0 && !has(prev.dead, prev.link) && next.link != prev.link {
+        let cleared = prev.link != 0 && next.link != prev.link;
+        if cleared && !has(prev.dead, prev.link) && next.task.contains(&prev.link) {
             return Err("LiveLinkKept");
         }
         for t in 0..TASKS {
@@ -136,8 +146,13 @@ impl Model for PeerLink {
     }
 }
 
-fn run(clear: bool, same: bool, guard: bool) -> CheckResult {
-    check_safety(&PeerLink { clear, same, guard })
+fn run(clear: bool, same: bool, guard: bool, unheld: bool) -> CheckResult {
+    check_safety(&PeerLink {
+        clear,
+        same,
+        guard,
+        unheld,
+    })
 }
 
 pub fn cases() -> Vec<Case> {
@@ -150,27 +165,52 @@ pub fn cases() -> Vec<Case> {
         run,
     };
     vec![
-        case("peer_link/MC_peer_link", None, || run(true, true, true)),
+        case("peer_link/MC_peer_link", None, || {
+            run(true, true, true, true)
+        }),
         case(
             "peer_link/MC_peer_link_kept",
             Some("FailedLinkNotReused"),
-            || run(false, true, true),
+            || run(false, true, true, true),
         ),
         case(
             "peer_link/MC_peer_link_any_link",
             Some("LiveLinkKept"),
-            || run(true, false, true),
+            || run(true, false, true, true),
         ),
         case(
             "peer_link/MC_peer_link_live_cleared",
             Some("LiveLinkKept"),
-            || run(true, true, false),
+            || run(true, true, false, true),
         ),
         // `Node::forward`'s clear before an earlier change's fix
         case(
             "peer_link/MC_peer_link_unguarded",
             Some("LiveLinkKept"),
-            || run(true, false, false),
+            || run(true, false, false, true),
+        ),
+        case(
+            "peer_link/MC_peer_link_idle_held",
+            Some("LiveLinkKept"),
+            || run(true, true, true, false),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The design holds and each rule is needed, each over as many states as its steps make: a
+    /// step or an invariant that changes changes a count.
+    #[test]
+    fn every_case_ends_as_it_should_over_so_many_states() {
+        let of = |c: &Case| {
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{}", c.name);
+            r.distinct
+        };
+        let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
+        assert_eq!(distinct, [1_378, 28, 32, 16, 16, 5]);
+    }
 }
