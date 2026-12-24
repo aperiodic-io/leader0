@@ -94,6 +94,7 @@ mod router;
 mod router_lease;
 mod session;
 mod session_store;
+mod settled_without;
 mod stream_state;
 mod tasks;
 
@@ -115,6 +116,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(kafka::cases());
     out.extend(seed::cases());
     out.extend(chunked_dedup::cases());
+    out.extend(settled_without::cases());
     out.extend(skips::cases());
     out.extend(start_time::cases());
     out.extend(chunked_read::cases());
@@ -266,7 +268,7 @@ mod tests {
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 10),
-                ("owned_settle", owned_settle::cases().len(), 46),
+                ("owned_settle", owned_settle::cases().len(), 82),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 40),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
@@ -279,6 +281,7 @@ mod tests {
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
+                ("settled_without", settled_without::cases().len(), 8),
                 ("skips", skips::cases().len(), 8),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),

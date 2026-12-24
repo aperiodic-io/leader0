@@ -1310,10 +1310,8 @@ fn off(f: fn(&mut Rules)) -> Rules {
 //   reconfiguration): not done (spec/README.md, Not verified).
 //
 // Not checked: an entry retention took on every node of a stream while it moves. A node new
-// to the stream that holds none of it knows nothing of it to pull (`settle_pulls` pulls a
-// stream the node holds some of), and a takeover before the move is over may number from 0
-// again; nothing acknowledged is lost (all of it went), and once the move is over the
-// hand-off's copy carries the numbering (`handoff_gone`).
+// to the stream that holds none of it asks the others for it as it settles, which is not here:
+// owned_settle.rs, `asks_owned`.
 
 const L_NODES: usize = 5;
 
