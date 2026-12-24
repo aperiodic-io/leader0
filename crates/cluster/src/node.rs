@@ -81,7 +81,7 @@ struct PlacementFile {
     /// nothing till then (crates/models/src/owned.rs, OwnedLists rules `gained_refuses`,
     /// `settle_pulls`).
     since: Vec<Listed>,
-    /// Format 5 (`Forgot`).
+    /// From format 5 (`Forgot`).
     #[serde(default, skip_serializing_if = "Forgot::is_empty")]
     forgot: Forgot,
     /// `Members::before`. Of no format of its own: a release before it reads the record without
@@ -143,11 +143,13 @@ impl Forgot {
 type Listed = crate::proto::ListBefore;
 
 /// The format a record of the list `nodes`, and what the node keeps beside it, is written in.
-fn placement_format(nodes: &[Member], since: &[Listed], forgot: &Forgot) -> u8 {
-    let lists = since.iter().chain(&forgot.lists).map(|l| &l.nodes);
-    let named = lists.flatten().chain(nodes).map(|n| n.id);
+fn placement_format(nodes: &[Member], rules: &Rules, since: &[Listed], forgot: &Forgot) -> u8 {
+    let earlier = || since.iter().chain(&forgot.lists);
+    let mut by = earlier().map(|l| &l.rules).chain([rules]);
+    let named = earlier().flat_map(|l| &l.nodes).chain(nodes).map(|n| n.id);
     match forgot.is_empty() {
-        _ if named.chain(forgot.nodes.iter().copied()).any(|id| id > 31) => PLACEMENT_FORMAT,
+        _ if by.any(|r| !r.groups.is_empty()) => PLACEMENT_FORMAT,
+        _ if named.chain(forgot.nodes.iter().copied()).any(|id| id > 31) => PLACEMENT_PAST_31,
         true => PLACEMENT_UNFORGOT,
         false => PLACEMENT_FORGOT,
     }
@@ -160,8 +162,12 @@ fn placement_format(nodes: &[Member], since: &[Listed], forgot: &Forgot) -> u8 {
 /// streams without. 6: a list of it, the node's or an earlier one, names an id past 31, which
 /// the release before cannot tell an owner (it shifted a mask by the id, and named another
 /// node); written only while one does, so it goes as the node settles under a list without
-/// one. 2 (no `since`) is refused by name.
-const PLACEMENT_FORMAT: u8 = 6;
+/// one. 8: one has placement groups (`Rules::groups`), written only then: the release before
+/// would leave the groups out of an earlier list it reads, and place its streams over every node.
+/// 7 is kept for the keys of each node, which this release does not read, and it is refused; 2
+/// (no `since`) is refused by name.
+const PLACEMENT_FORMAT: u8 = 8;
+const PLACEMENT_PAST_31: u8 = 6;
 const PLACEMENT_FORGOT: u8 = 5;
 const PLACEMENT_UNFORGOT: u8 = 4;
 const PLACEMENT_OLDEST: u8 = 3;
@@ -281,7 +287,9 @@ struct Heard {
 ///   peer and handed off), so no node of the next list learns of two nodes leaving at once.
 ///   Or it waits only for the node gone (rule `waits`, `MC_replace_dies_unsettled`): one killed
 ///   before the others settled holds them unsettled until it is replaced.
-/// - Floor: the nodes left are in as many failure domains as a stream is on.
+/// - Floor: the nodes left are in as many failure domains as a stream is on; in a list of
+///   placement groups, those left in the node's own group are (GroupReplace rule `floor`,
+///   crates/models/src/groups.rs).
 #[allow(clippy::too_many_arguments)]
 fn replacement(
     me: u32,
@@ -307,13 +315,13 @@ fn replacement(
             .get(&id)
             .is_some_and(|h| h.missed == 0 && settles(h, list, x))
     };
-    let need = rules.copies.values().chain([&rules.target_copies]).max();
+    let group = nodes.iter().find(|n| n.id == x)?.group;
     let left: BTreeSet<&str> = nodes
         .iter()
-        .filter(|n| n.id != x)
+        .filter(|n| n.id != x && n.group == group)
         .map(|n| &*n.domain)
         .collect();
-    let floor = left.len() >= *need.unwrap_or(&0) as usize;
+    let floor = left.len() >= rules.most_copies() as usize;
     (others().filter(|&id| id != x).all(ready) && floor).then_some(x)
 }
 
@@ -370,11 +378,11 @@ fn key_of(l: &Listed) -> (u64, u64) {
     list_key(l.version, &l.nodes, &l.rules)
 }
 
-/// Which list a node goes by, as `config_agrees` compares two: its version, and its nodes' ids
-/// and failure domains and its rules. Not their addresses: a node's config list names itself
+/// Which list a node goes by, as `config_agrees` compares two: its version, and its nodes' ids,
+/// failure domains and groups and its rules. Not their addresses: a node's config list names itself
 /// with none, and two nodes of one config list must compare the same.
 fn list_key(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
-    let mut ids: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, &*n.domain)).collect();
+    let mut ids: Vec<_> = nodes.iter().map(|n| (n.id, &n.domain, n.group)).collect();
     ids.sort();
     let bytes = serde_json::to_vec(&(ids, rules)).unwrap_or_default();
     (version, xxhash_rust::xxh3::xxh3_64(&bytes))
@@ -391,13 +399,28 @@ fn list_agrees(mine: (u64, u64), heard: &[(u64, u64)], nodes: usize) -> bool {
 /// A node `id` that goes from the list `old` to `new` (nodes, rules) is given no stream it
 /// did not hold: it need not look through its peers' logs for one (`Node::adopt_list`).
 /// True when the new list leaves the node out (it holds no stream), and when it only adds
-/// nodes to a list the node was in and places streams the same way: a node added takes
-/// streams and moves none between the others (`placement::props`). False whenever unsure.
+/// nodes or groups to a list the node was in and places streams the same way: a node added takes
+/// streams and moves none between the others (`placement::props`), and a stream comes to the
+/// node's group only if that weighs more than it did, or another less (GroupMove's `flows`,
+/// crates/models/src/groups.rs). False whenever unsure.
 fn gains_none(id: u32, old: (&[Member], &Rules), new: (&[Member], &Rules)) -> bool {
-    let kept = |o: &Member| new.0.iter().any(|n| n.id == o.id && n.domain == o.domain);
+    let Some(me) = new.0.iter().find(|n| n.id == id) else {
+        return true;
+    };
+    let same = |o: &Member, n: &Member| (n.id, &n.domain, n.group) == (o.id, &o.domain, o.group);
+    let kept = |o: &Member| new.0.iter().any(|n| same(o, n));
     let was_in = old.0.iter().any(|n| n.id == id);
-    let grown = old.1 == new.1 && was_in && old.0.iter().all(kept);
-    !new.0.iter().any(|n| n.id == id) || grown
+    let alike = |r: &Rules| (r.scheme, r.target_copies, r.copies.clone(), r.owned.clone());
+    // (each group there was is there still: the node's own no heavier, no other lighter)
+    let weighs = |o: &Group| {
+        let now = new.1.groups.iter().find(|g| g.id == o.id);
+        now.is_some_and(|g| match Some(g.id) == me.group {
+            true => g.weight <= o.weight,
+            false => g.weight >= o.weight,
+        })
+    };
+    let grown = alike(old.1) == alike(new.1) && old.1.groups.iter().all(weighs);
+    was_in && grown && old.0.iter().all(kept)
 }
 
 /// The node's peers in a list of nodes (itself left out), dialled as its config says: TLS is
@@ -483,8 +506,9 @@ fn decode_placement(cfg: &NodeConfig, b: &[u8]) -> Result<Placed> {
     }
     let f: Format = serde_json::from_slice(b)?;
     anyhow::ensure!(
-        (PLACEMENT_OLDEST..=PLACEMENT_FORMAT).contains(&f.format),
-        "the placement has format {}: this node reads {PLACEMENT_OLDEST} to {PLACEMENT_FORMAT}{}",
+        (PLACEMENT_OLDEST..=PLACEMENT_PAST_31).contains(&f.format) || f.format == PLACEMENT_FORMAT,
+        "the placement has format {}: this node reads {PLACEMENT_OLDEST} to {PLACEMENT_PAST_31}, \
+         and {PLACEMENT_FORMAT}{}",
         f.format,
         match f.format < PLACEMENT_OLDEST {
             true =>
@@ -494,6 +518,14 @@ fn decode_placement(cfg: &NodeConfig, b: &[u8]) -> Result<Placed> {
         }
     );
     let f: PlacementFile = serde_json::from_slice(b)?;
+    for l in f
+        .since
+        .iter()
+        .chain(&f.forgot.lists)
+        .chain(f.before.as_deref())
+    {
+        l.rules.known().map_err(anyhow::Error::msg)?;
+    }
     let mut m = Members::new(cfg, f.version, f.nodes, f.rules, &[])?;
     m.before = f.before;
     Ok((m, f.handed_off, f.since, f.forgot))
@@ -512,17 +544,12 @@ fn unheard(lists: &[Vec<u32>], heard: &[u32]) -> Option<(usize, usize)> {
 }
 
 /// The nodes of `stream` by a list of `nodes` placing streams by `rules`, in the order a request
-/// for it tries them (`placement::nodes_of`; the Placement model in crates/models/src/mesh_b.rs):
-/// as many as its class's `copies`, else `target_copies`. Of the list a node goes by
+/// for it tries them (`placement::nodes_among`; the Placement model in crates/models/src/mesh_b.rs,
+/// and GroupPlace in groups.rs): as many as its class's `copies`, else `target_copies`. Of the list a node goes by
 /// (`Node::nodes_of`), and of a list it went by before (`pull_copies`).
 fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
-    let nodes: Vec<(u32, &str)> = (nodes.iter()).map(|n| (n.id, n.domain.as_str())).collect();
-    let copies = class_of(&rules.copies, stream).map(|(_, c)| *c);
-    crate::placement::nodes_of(
-        stream,
-        &nodes,
-        copies.unwrap_or(rules.target_copies) as usize,
-    )
+    let copies = class_of(&rules.copies, stream).map_or(rules.target_copies, |(_, c)| *c);
+    crate::placement::nodes_among(stream, nodes, &rules.groups, copies as usize)
 }
 
 /// How long after a pass that went on past a page that did not read, and took `took`, the next
@@ -553,6 +580,7 @@ fn members_of<A: Addon>(local: &LocalNode<A>) -> Result<Placed> {
         id: cfg.id,
         domain: cfg.domain.clone(),
         addr: String::new(),
+        group: None,
     };
     let nodes = std::iter::once(me)
         .chain(cfg.peers.iter().cloned())
@@ -613,17 +641,9 @@ impl Members {
         rules: Rules,
         have: &[Arc<Peer>],
     ) -> Result<Members> {
-        // (scheme 2 is scheme 1 with owned classes, which a list of scheme 1 names none of)
-        let scheme = match rules.owned.is_empty() {
-            true => PLACEMENT_SCHEME,
-            false => PLACEMENT_SCHEME_OWNED,
-        };
-        anyhow::ensure!(
-            rules.scheme == scheme,
-            "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, and \
-             {PLACEMENT_SCHEME_OWNED} with owned classes",
-            rules.scheme
-        );
+        // (a list says the scheme its rules are of, or it is not one this node can read)
+        rules.known().map_err(anyhow::Error::msg)?;
+        crate::placement::check(&nodes, &rules).map_err(anyhow::Error::msg)?;
         let none = rules.target_copies == 0 || rules.copies.values().any(|&c| c == 0);
         anyhow::ensure!(!none, "a stream on no node: 0 copies");
         // (as many domains as the list has, at most: copies past them ask for them all)
@@ -3205,7 +3225,7 @@ impl<T: Tenancy> NodeOf<T> {
         forgot: &Forgot,
     ) -> Result<()> {
         let f = PlacementFile {
-            format: placement_format(&m.nodes, since, forgot),
+            format: placement_format(&m.nodes, &m.rules, since, forgot),
             version: m.version,
             nodes: m.nodes.clone(),
             rules: m.rules.clone(),

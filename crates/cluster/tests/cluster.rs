@@ -73,6 +73,7 @@ fn cluster(n: u32, domains: &[&str]) -> Cluster {
                     id: j,
                     domain: domains[j as usize].into(),
                     addr: addrs[j as usize].clone(),
+                    group: None,
                 })
                 .collect();
             c.rpc_timeout_ms = 500;
@@ -4786,6 +4787,7 @@ mod props_move {
             id,
             domain: DOMAINS[id as usize].into(),
             addr: c.addrs[id as usize].to_string(),
+            group: None,
         };
         ids.iter().map(member).collect()
     }
@@ -4797,6 +4799,7 @@ mod props_move {
             target_copies: target,
             copies: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
             owned: Default::default(),
+            groups: vec![],
         }
     }
 
@@ -8581,6 +8584,7 @@ mod props_list {
     /// Every node goes by the list of `ids`, and has handed nothing off yet.
     async fn gives(c: &Cluster, nodes: &[Arc<Node>], version: u64, ids: &[u32]) {
         let member = |&id: &u32| Member {
+            group: None,
             id,
             domain: DOMAINS[id as usize].into(),
             addr: c.addrs[id as usize].to_string(),
@@ -9105,6 +9109,7 @@ mod props_tail {
                 id,
                 domain: DOMAINS[id as usize].into(),
                 addr: c.addrs[id as usize].to_string(),
+                group: None,
             })
             .collect();
         for n in &nodes {
@@ -9783,6 +9788,7 @@ mod model_voter_replaced {
             id: i as u32,
             domain: c.cfgs[i].domain.clone(),
             addr: c.addrs[i].to_string(),
+            group: None,
         };
         let list = Control::Place {
             version: 1,
@@ -9792,6 +9798,7 @@ mod model_voter_replaced {
                 target_copies: 3,
                 copies: Default::default(),
                 owned: Default::default(),
+                groups: Default::default(),
             },
             before: None,
         };
