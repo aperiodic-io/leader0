@@ -188,6 +188,21 @@ pub async fn http_refuses(
     }
 }
 
+/// A node the gateway does not ask first: it is one the node that takes a request asks.
+#[when(regex = r#"^a node the gateway does not ask first about stream "([\w/-]+)" is frozen$"#)]
+pub async fn freeze_another(w: &mut Mesh, stream: String) {
+    let first = leader0_gateway::frames::preferred(&stream, w.n);
+    signal(w, (first + 1) % w.n, "STOP");
+}
+
+/// Sent once: `the tenant deletes` sends it again until it is answered.
+#[when(regex = r#"^the tenant "(\w+)" deletes stream "([\w/-]+)" with one request$"#)]
+pub async fn delete_once(w: &mut Mesh, tenant: String, stream: String) {
+    let c = Control::Delete { stream };
+    let r = w.tenants[&tenant].control(0, &c).await;
+    assert!(r.expect("the delete's answer").deleted().is_some());
+}
+
 /// The answer of the tenant's append, sent again.
 #[derive(Default)]
 pub struct Again(pub Option<leader0_wire::proto::AckStatus>);

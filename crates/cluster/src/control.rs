@@ -446,15 +446,17 @@ impl<T: Tenancy> StateOf<T> {
         on.map(|(p, _)| p)
     }
 
-    /// What is suspended of a stream: the most that any prefix of its name says.
+    /// What is suspended of a stream, the most that any prefix of its name says, and by which
+    /// run: 0, no run's, where two runs' suspensions hold it (a copy goes under one alone).
     // ponytail: every prefix is looked at (4,096 at most); by the name's own prefixes if a request
     // ever notices
-    pub fn suspended(&self, stream: &str) -> Option<Level> {
-        let of = self
-            .suspended
-            .iter()
-            .filter(|(p, _)| stream.starts_with(p.as_str()));
-        of.filter_map(|(_, s)| s.level).max()
+    pub fn suspended(&self, stream: &str) -> Option<Suspension> {
+        let of =
+            (self.suspended.iter()).filter(|(p, s)| s.level.is_some() && stream.starts_with(*p));
+        of.map(|(_, s)| *s).reduce(|a, b| Suspension {
+            token: if a.token == b.token { a.token } else { 0 },
+            level: a.level.max(b.level),
+        })
     }
 
     /// The list of nodes the control plane gave last, if it gave one.
@@ -1210,8 +1212,15 @@ mod props_core {
                     proptest::prop_assert_eq!(is, want.get(p).copied());
                 }
                 let at = |p| want.get(p).and_then(|w: &(u64, Option<Level>)| w.1);
-                proptest::prop_assert_eq!(state.suspended("a/x"), at("a/"));
-                proptest::prop_assert_eq!(state.suspended("a/b/x"), at("a/").max(at("a/b/")));
+                proptest::prop_assert_eq!(state.suspended("a/x").and_then(|s| s.level), at("a/"));
+                proptest::prop_assert_eq!(state.suspended("a/b/x").and_then(|s| s.level), at("a/").max(at("a/b/")));
+                // (by the run whose suspension holds it, or by none where two runs' do)
+                let of = |p| want.get(p).filter(|w: &&(u64, Option<Level>)| w.1.is_some()).map(|w| w.0);
+                let run = match (of("a/"), of("a/b/")) {
+                    (Some(x), Some(y)) if x != y => Some(0),
+                    (x, y) => x.or(y),
+                };
+                proptest::prop_assert_eq!(state.suspended("a/b/x").map(|s| s.token), run);
                 proptest::prop_assert_eq!(state.suspended("a"), None);
                 let snap = state.encode();
                 proptest::prop_assert!(snap.len() <= state.bytes() + 64);
