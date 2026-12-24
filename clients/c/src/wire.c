@@ -1,13 +1,15 @@
 /* Leader0's wire formats (leader0's crates/wire/src/proto.rs; the Go SDK's wire.go):
  *
  *   frame := u32 len | u8 kind | u64 req_id | body           (len covers kind..body)
- *   batch := "PCB3" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
+ *   batch := "PCB4" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
  *          | u32 count | u64 ident | count * (u64 time | u16 key_len | u32 payload_len | key | payload)
  *          | u32 crc32c(everything before)
- *   PCZ4:  header as PCB3 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
+ *   PCZ6:  header as PCB4 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
  *          | u32 block_len | lz4 block of every payload | u32 crc32c
- *   PCZ5:  PCZ4 with the block one zstd frame
- *   PCB2, PCZ2, PCZ3: the same with a u32 ident; PCB1: no keys and no ident.
+ *   PCZ7:  PCZ6 with the block one zstd frame
+ *   An event dropped as a duplicate keeps its key: in a PCB4, payload_len 2^32-1 and no payload;
+ *   in a compressed batch, payload_len's top bit set, its bytes still in the block.
+ *   The formats before (PCB1 to PCB3, PCZ2 to PCZ5) are refused (L0_PROTOCOL).
  *
  * All integers are little-endian. Every length read is the sender's claim: it is checked
  * against the bytes there before anything is sized from it. */
@@ -23,8 +25,8 @@
 #include <zstd.h>
 #endif
 
-#define TOMBSTONE 0xffffffffu /* PCB2: a dropped event */
-#define DROPPED 0x80000000u   /* PCZ2..5: a dropped event's payload length flag */
+#define TOMBSTONE 0xffffffffu /* PCB4: a dropped event */
+#define DROPPED 0x80000000u   /* PCZ6, PCZ7: a dropped event's payload length flag */
 
 /* ---- buffers ---- */
 
@@ -350,11 +352,9 @@ static l0_status batch_read(const uint8_t *b, size_t len, hdr *h, evb *e, const 
     size_t bl = len - 4;
     if (crc32c(b, bl) != rd32(b + bl)) return L0_PROTOCOL;
     const char *m = (const char *)b;
-    bool v1 = memcmp(m, "PCB1", 4) == 0;
-    bool zst = memcmp(m, "PCZ3", 4) == 0 || memcmp(m, "PCZ5", 4) == 0;
-    bool z = zst || memcmp(m, "PCZ2", 4) == 0 || memcmp(m, "PCZ4", 4) == 0;
-    bool wide = memcmp(m, "PCB3", 4) == 0 || memcmp(m, "PCZ4", 4) == 0 || memcmp(m, "PCZ5", 4) == 0;
-    if (!v1 && !z && !wide && memcmp(m, "PCB2", 4) != 0) return L0_PROTOCOL;
+    bool zst = memcmp(m, "PCZ7", 4) == 0;
+    bool z = zst || memcmp(m, "PCZ6", 4) == 0;
+    if (!z && memcmp(m, "PCB4", 4) != 0) return L0_PROTOCOL;
     rd r = {b + 4, bl - 4, false};
     h->slen = take16(&r);
     h->stream = take(&r, h->slen);
@@ -363,10 +363,7 @@ static l0_status batch_read(const uint8_t *b, size_t len, hdr *h, evb *e, const 
     h->epoch = take64(&r);
     h->first = take64(&r);
     h->count = take32(&r);
-    if (wide)
-        (void)take64(&r); /* ident */
-    else if (!v1)
-        (void)take32(&r);
+    (void)take64(&r); /* ident */
     /* (refused before anything is sized from count) */
     if (r.err || h->slen == 0 || h->wlen == 0 || h->slen > MAX_NAME || h->wlen > MAX_NAME ||
         h->count == 0 || h->count > MAX_EVENTS || h->first + h->count < h->first)
@@ -386,11 +383,12 @@ static l0_status batch_read(const uint8_t *b, size_t len, hdr *h, evb *e, const 
     if (!z) {
         for (uint32_t i = 0; i < h->count; i++) {
             uint64_t t = take64(&r);
-            size_t k = v1 ? 0 : take16(&r);
+            size_t k = take16(&r);
             uint32_t n = take32(&r);
+            const uint8_t *key = take(&r, k);
             if (r.err) return L0_PROTOCOL;
-            if (n == TOMBSTONE && !v1) continue;
-            const uint8_t *key = take(&r, k), *pl = take(&r, n);
+            if (n == TOMBSTONE) continue;
+            const uint8_t *pl = take(&r, n);
             if (r.err) return L0_PROTOCOL;
             if (e && h->first + i >= from &&
                 !evb_push(e, sidx, widx, h->epoch, h->first + i, t, key, k, pl, n))
@@ -513,7 +511,7 @@ l0_status l0_batch_encode(const char *stream, const char *writer, uint64_t epoch
         if (ZSTD_isError(block_len)) goto nomem;
     }
 #endif
-    buf_str(&b, z ? "PCZ5" : "PCB3");
+    buf_str(&b, z ? "PCZ7" : "PCB4");
     buf_u16(&b, (uint16_t)strlen(stream));
     buf_str(&b, stream);
     buf_u16(&b, (uint16_t)strlen(writer));

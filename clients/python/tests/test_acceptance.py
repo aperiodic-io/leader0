@@ -359,8 +359,8 @@ def test_c06_large_events(cluster: Cluster) -> None:
 @pytest.mark.parametrize("name", ["none", "zstd", "lz4"])
 def test_c07_each_codec_the_client_writes_reads_back(cluster: Cluster, name: str) -> None:
     """R14: a producer of each codec this client writes, 1000 numbered events each, read back once
-    each in order: none (PCB3) and zstd (PCZ5). lz4 is skipped by name: this client writes none,
-    it reads PCZ2 and PCZ4 (ARCHITECTURE.md G14)."""
+    each in order: none (PCB4) and zstd (PCZ7). lz4 is skipped by name: this client writes none,
+    it reads PCZ6 (ARCHITECTURE.md G14)."""
     if name == "lz4":
         pytest.skip("this client writes no lz4 batches (G14, leader0#21): it reads them")
     if name == "zstd" and not codec.HAS_ZSTD:

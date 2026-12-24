@@ -28,7 +28,7 @@
 //! - `whole`: a batch whose own identity is 0 is kept whole (`Batch::without`): its rewrite's
 //!   header would say 0, "my own", and name it by the rewrite's bytes. Off: `RetryIsDuplicate`.
 //! - `legacy`: an old-format batch keeps its old identity, its CRC widened, and so does the
-//!   record that stored it (`record::decode` of format 2, `Batch::parse` of PCB2/PCZ2/PCZ3).
+//!   record that stored it (`record::decode` of format 2).
 //!   Off: the new release names an old-format batch by its 64-bit hash, the record that stored
 //!   it still says its CRC, and a retry across the upgrade is a conflict (`RetryIsDuplicate`).
 //!

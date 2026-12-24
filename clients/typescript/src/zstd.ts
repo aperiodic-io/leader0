@@ -1,6 +1,6 @@
-// zstd blocks (PCZ3, PCZ5) by the runtime's own zlib (node:zlib's zstd: Node 22.15 and later,
+// zstd blocks (PCZ7) by the runtime's own zlib (node:zlib's zstd: Node 22.15 and later,
 // Bun), no native addon of this package's. Where the runtime has none, a zstd batch is
-// UnsupportedError and a producer writes PCB3, as the C client built without libzstd.
+// UnsupportedError and a producer writes PCB4, as the C client built without libzstd.
 
 import * as zlib from "node:zlib";
 

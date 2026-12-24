@@ -38,7 +38,7 @@ def decode(kind: str, b: bytes, e: dict[str, Any]) -> None:
 @pytest.mark.parametrize("e", DAMAGED, ids=[e["name"] for e in DAMAGED])
 def test_r14_damaged_is_refused_with_protocol(e: dict[str, Any]) -> None:
     b = bytes.fromhex(e["hex"])
-    zstd = e["kind"] == "batch" and b[:4] in (b"PCZ3", b"PCZ5")
+    zstd = e["kind"] == "batch" and b[:4] == b"PCZ7"
     try:
         decode(e["kind"], b, e)
     except errors.ProtocolError:

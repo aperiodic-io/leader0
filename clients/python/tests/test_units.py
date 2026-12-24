@@ -16,7 +16,7 @@ from .fakenode import FakeNode, Reply, acks_ok
 
 
 def test_without_zstd_a_zstd_batch_is_unsupported_and_none_is_written(monkeypatch: pytest.MonkeyPatch) -> None:
-    pcz5 = bytes.fromhex(fixture("batch.json")["PCZ5"]["hex"])
+    pcz5 = bytes.fromhex(fixture("batch.json")["PCZ7"]["hex"])
     monkeypatch.setattr(codec, "_unzstd", None)
     monkeypatch.setattr(codec, "_zstd", None)
     with pytest.raises(errors.Unsupported):
@@ -30,7 +30,7 @@ def test_without_zstd_a_zstd_batch_is_unsupported_and_none_is_written(monkeypatc
 
 
 def test_a_zstd_module_that_fails_is_a_damaged_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    pcz5 = bytes.fromhex(fixture("batch.json")["PCZ5"]["hex"])
+    pcz5 = bytes.fromhex(fixture("batch.json")["PCZ7"]["hex"])
 
     def boom(b: bytes, n: int) -> bytes:
         raise RuntimeError("bad block")

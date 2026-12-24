@@ -1723,14 +1723,16 @@ pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
 
 /// An append sent to that node alone, as a producer's that failed over there is.
 #[when(
-    regex = r#"^writer "(\w+)" appends (an|its second) event with dedup key "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+))$"#
+    regex = r#"^writer "(\w+)" appends (an|its second) event with dedup key "(\w+)" to stream "([\w/-]+)"(?: for (\d) copies)? through (?:its (first|second) node|node (\d+))$"#
 )]
+#[allow(clippy::too_many_arguments)] // (its words)
 pub async fn keyed_through(
     w: &mut Mesh,
     writer: String,
     which: String,
     key: String,
     stream: String,
+    copies: String,
     k: String,
     n: String,
 ) {
@@ -1749,7 +1751,11 @@ pub async fn keyed_through(
     let batch = Batch::encode_keyed(&log, seq, &[(0, key.as_bytes(), writer.as_bytes())]).unwrap();
     let f = w
         .client()
-        .call(i, Kind::Append, encode_append(1, &batch))
+        .call(
+            i,
+            Kind::Append,
+            encode_append(copies.parse().unwrap_or(1), &batch),
+        )
         .await;
     // (failed once on CI with "rpc timeout after 1.5s" three seconds after the first writer's
     // append, on a node doing nothing else: say how long each part took, and what the node did)
@@ -1759,6 +1765,96 @@ pub async fn keyed_through(
     });
     let ack = leader0_wire::proto::parse_frame_ack(&f).unwrap();
     assert_eq!(ack.status, AckStatus::Ok, "{ack:?}");
+}
+
+/// One batch of two events for two copies, sent once more for each step that says it: its
+/// producer's retry, the same bytes.
+#[when(
+    regex = r#"^writer "(\w+)" sends one batch of dedup keys "(\w+)" and "(\w+)" to stream "([\w/-]+)" through its (first|second) node, and it is (acknowledged|not acknowledged)$"#
+)]
+pub async fn keyed_batch_through(
+    w: &mut Mesh,
+    writer: String,
+    a: String,
+    b: String,
+    stream: String,
+    k: String,
+    said: String,
+) {
+    let i = its_node(w, &stream, &k).await;
+    let payload = [&a, &b].map(|key| format!("{key} of {writer}"));
+    let log = LogId {
+        stream,
+        writer,
+        epoch: 1,
+    };
+    let evs = [
+        (1, a.as_bytes(), payload[0].as_bytes()),
+        (2, b.as_bytes(), payload[1].as_bytes()),
+    ];
+    let batch = Batch::encode_keyed(&log, 0, &evs).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let f = w
+            .client()
+            .call(i, Kind::Append, encode_append(2, &batch))
+            .await;
+        let ack = f.map(|f| leader0_wire::proto::parse_frame_ack(&f).unwrap());
+        let taken = ack.as_ref().is_ok_and(|a| a.is_success());
+        if said == "not acknowledged" {
+            return assert!(!taken, "node {i}: {ack:?}");
+        }
+        if taken {
+            return;
+        }
+        // (its peer may still count as down: the producer sends it again)
+        assert!(Instant::now() < deadline, "node {i}: {ack:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A member of the group from its committed position, one event a poll from the node it asks
+/// first (the cluster's nodes given it in the order that makes it so) while that node has any.
+#[then(
+    regex = r#"^a consumer of reader group "(\w+)" that reads the (first|third) node of stream "([\w/-]+)" first delivers (?:"([\w ]+)" alone|(nothing)), and commits$"#
+)]
+pub async fn group_reads_first(
+    w: &mut Mesh,
+    group: String,
+    k: String,
+    stream: String,
+    event: String,
+    _nothing: String,
+) {
+    let (at, node) = (
+        its_node(w, &stream, "first").await,
+        its_node(w, &stream, &k).await,
+    );
+    let n = w.addrs.len();
+    let nodes: Vec<String> = (0..n)
+        .map(|i| w.addrs[(node + i + n - at) % n].to_string())
+        .collect();
+    let client = leader0_client::Client::connect(&nodes, &w.token).unwrap();
+    let start = leader0_client::Start::Committed {
+        or: Box::new(leader0_client::Start::Beginning),
+    };
+    let mut r = client.consumer(&stream, &group, start).await.unwrap();
+    let mut got = vec![];
+    // (a poll that delivers what it has; the third node is read once, before another copy comes)
+    loop {
+        let evs = r.poll(1).await.unwrap();
+        let end = evs.is_empty();
+        got.extend(
+            evs.into_iter()
+                .map(|e| String::from_utf8(e.payload.to_vec()).unwrap()),
+        );
+        if end || k == "third" {
+            break;
+        }
+    }
+    r.commit().await.unwrap();
+    let want: Vec<String> = Some(event).filter(|e| !e.is_empty()).into_iter().collect();
+    assert_eq!(got, want);
 }
 
 /// What an SDK consumer from `cursor` delivers of the stream until it is caught up, in polls of
@@ -2763,6 +2859,30 @@ pub async fn rewrite_format(w: &mut Mesh, i: usize, file: String, version: u32) 
     std::fs::write(&path, b).unwrap();
 }
 
+/// The first batch in node `i`'s log rewritten to say format `format` (its uncompressed magic,
+/// `PCB<format>`), its checksum and its record's made good again: a log whose oldest batch
+/// another release wrote (crates/storage/src/record.rs: magic, len, CRC-32C of
+/// what follows it, the magic in it).
+#[when(
+    regex = r"^the first batch in node (\d+)'s log is rewritten as format (\d+), under valid checksums$"
+)]
+pub async fn rewrite_batch_format(w: &mut Mesh, i: usize, format: u8) {
+    let path = w.root().join(format!("n{i}/log/seg-{:016}.log", 1));
+    let mut b = std::fs::read(&path).unwrap();
+    let (at, len) = records(&path).1[0];
+    let rec = &mut b[at as usize..at as usize + len];
+    let key = u16::from_le_bytes(rec[12..14].try_into().unwrap()) as usize;
+    let batch = &mut rec[record::HEADER + key..];
+    assert_eq!(&batch[..3], b"PCB", "an uncompressed batch");
+    batch[3] = b'0' + format;
+    let end = batch.len() - 4;
+    let crc = crc32c::crc32c(&batch[..end]);
+    batch[end..].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32c::crc32c(&rec[12..]) ^ record::MAGIC;
+    rec[8..12].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, b).unwrap();
+}
+
 /// Node `i`'s MANIFEST with its first two segments listed the other way round in both slots,
 /// each slot's checksum made good again: damage its checksum misses (crates/storage/src/log.rs:
 /// a slot's 24-byte header, then 28 bytes and 49 a segment).
@@ -2817,7 +2937,7 @@ pub async fn refuses_unchanged(w: &mut Mesh, i: usize, msg: String) {
     assert!(changed.is_empty(), "node {i} wrote {changed:?}");
 }
 
-/// A batch of the format after this one's (`PCB3`), its checksum good: refused, and no log of
+/// A batch of the format after this one's (`PCB5`), its checksum good: refused, and no log of
 /// its writer on the node.
 #[then(
     regex = r"^a batch of a newer format under a valid checksum is refused by node (\d+), which stores nothing of it$"
@@ -2830,7 +2950,7 @@ pub async fn newer_batch_refused(w: &mut Mesh, i: usize) {
     };
     let b = Batch::encode(&log, 0, &[(0, &[7u8; 100][..])]).unwrap();
     let mut b = b.to_vec();
-    b[..4].copy_from_slice(b"PCB4");
+    b[..4].copy_from_slice(b"PCB5");
     let n = b.len() - 4;
     let crc = crc32c::crc32c(&b[..n]);
     b[n..].copy_from_slice(&crc.to_le_bytes());
@@ -9293,7 +9413,7 @@ pub async fn puts_raw(w: &mut Mesh, kvs: String, stream: String) {
         let (k, v) = kv.split_once(" = ").unwrap();
         let (k, v): (u8, u8) = (k.parse().unwrap(), v.parse().unwrap());
         let (seq, time) = (seq as u64, now + seq as u64);
-        let batch = Batch::encode_keyed_v2(&log, seq, &[(time, &[k][..], &[v][..])]);
+        let batch = Batch::encode_keyed(&log, seq, &[(time, &[k][..], &[v][..])]);
         w.client().append(0, &batch.unwrap(), 3).await.unwrap();
     }
 }

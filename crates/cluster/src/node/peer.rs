@@ -23,9 +23,6 @@ pub(super) struct Peer {
     /// Replicates waiting for its next `ReplicateTimed` frame, and how many senders have a frame
     /// out (`replicate_to`, at most `replicate_frames_in_flight`).
     pub(super) waiting: parking_lot::Mutex<(Vec<Waiting>, usize)>,
-    /// The peer protocol its last hello answer said (`dial`; 0: none yet): from 11, an owner's
-    /// `Control::Own` with its batch goes as `Kind::Owner` (`OWNER_PROTOCOL`).
-    pub(super) speaks: std::sync::atomic::AtomicU32,
 }
 
 /// A replicate waiting for its frame: its batch, when it was accepted, and where its ack goes.
@@ -309,8 +306,7 @@ impl<T: Tenancy> NodeOf<T> {
         };
         let hello = Bytes::from(serde_json::to_vec(&SignedHello { hello, signed })?);
         let speaks = c.call(Kind::Hello, hello, timeout).await?;
-        let speaks = peer_protocol(&speaks.body).with_context(|| format!("peer {}", p.cfg.id))?;
-        p.speaks.store(speaks, std::sync::atomic::Ordering::Relaxed);
+        peer_protocol(&speaks.body).with_context(|| format!("peer {}", p.cfg.id))?;
         Ok(c)
     }
 

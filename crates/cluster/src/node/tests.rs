@@ -1674,16 +1674,17 @@ mod props {
 
     use proptest::prelude::*;
 
-    /// Why: a peer's answer names the batch it is about by its CRC (`Ack::crc`), a refusal
+    /// Why: a peer's answer names the batch it is about by its identity (`Ack::crc`), a refusal
     /// too: the origin goes by an answer only for the bytes it sent. Bytes that are no batch
-    /// are refused under their last four, and fewer than four under none, never a panic.
+    /// are refused under theirs, and fewer than a CRC's under none, never a panic.
     #[tokio::test]
     async fn a_replica_that_is_no_batch_is_refused_under_its_own_crc() {
         let d = tempfile::tempdir().unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.segment_size = 1 << 20;
         let node = Node::open(c).await.unwrap();
-        for (bytes, crc) in [(vec![], 0), (vec![1, 2, 3], 0), (vec![9; 40], 0x0909_0909)] {
+        let nines = crate::proto::ack_crc(crate::proto::batch_ident(&vec![9; 40].into()));
+        for (bytes, crc) in [(vec![], 0), (vec![1, 2, 3], 0), (vec![9; 40], nines)] {
             let ack = node
                 .replicate(Bytes::from(bytes.clone()), true, (1, 0), None)
                 .await;

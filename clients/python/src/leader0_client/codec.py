@@ -1,18 +1,21 @@
 """Leader0's wire formats (crates/wire/src/proto.rs; the Go SDK's wire.go, the C SDK's wire.c)::
 
   frame := u32 len | u8 kind | u64 req_id | body            (len covers kind..body)
-  batch := "PCB3" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
+  batch := "PCB4" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
          | u32 count | u64 ident | count * (u64 time | u16 key_len | u32 payload_len | key | payload)
          | u32 crc32c(everything before)
-  PCZ4:  header as PCB3 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
+  PCZ6:  header as PCB4 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
          | u32 block_len | lz4 block of every payload | u32 crc32c
-  PCZ5:  PCZ4 with the block one zstd frame
-  PCB2, PCZ2, PCZ3: the same with a u32 ident; PCB1: no keys and no ident.
+  PCZ7:  PCZ6 with the block one zstd frame
+
+An event dropped as a duplicate keeps its key: in a PCB4, payload_len 2^32-1 and no payload; in
+a compressed batch, payload_len's top bit set, its bytes still in the block. The formats before
+(PCB1 to PCB3, PCZ2 to PCZ5) are refused, naming their version.
 
 All integers are little-endian. Every length read is the sender's claim: it is checked against
 the bytes there before anything is sized from it. Pure Python: zstd blocks need a zstd module
 (the standard library's ``compression.zstd`` from 3.14, else ``zstandard``); without one a zstd
-batch read is :class:`~leader0_client.errors.Unsupported` and a producer writes PCB3.
+batch read is :class:`~leader0_client.errors.Unsupported` and a producer writes PCB4.
 """
 
 from __future__ import annotations
@@ -46,8 +49,8 @@ K_TIMED_BATCHES = 17
 K_OWNER = 19
 
 #: the peer protocol this client speaks, and the oldest it takes (the Go SDK's wire.go)
-PEER_PROTOCOL = 17
-OLDEST_PEER_PROTOCOL = 9
+PEER_PROTOCOL = 18
+OLDEST_PEER_PROTOCOL = 18
 MAX_FRAME_BYTES = 16 << 20
 MAX_BATCH_BYTES = 8 << 20
 MAX_EVENTS = 65536
@@ -57,8 +60,8 @@ MAX_PARTS_PER_FRAME = 4096
 MAX_CURSOR_LOGS = 4096
 U64 = (1 << 64) - 1
 
-_TOMBSTONE = 0xFFFFFFFF  # PCB2: a dropped event
-_DROPPED = 0x80000000  # PCZ2..5: a dropped event's payload length flag
+_TOMBSTONE = 0xFFFFFFFF  # PCB4: a dropped event
+_DROPPED = 0x80000000  # PCZ6, PCZ7: a dropped event's payload length flag
 _ZSTD_MAGIC = 0xFD2FB528
 
 xxh3_64 = _xxh3.xxh3_64
@@ -87,7 +90,7 @@ except ImportError:  # pragma: no cover
     except ImportError:
         pass
 
-#: whether zstd batches (PCZ3, PCZ5: every Go and Rust producer's default) read and write here
+#: whether zstd batches (PCZ7: every Go and Rust producer's default) read and write here
 HAS_ZSTD = _unzstd is not None
 
 
@@ -156,7 +159,7 @@ class Batch:
 
 
 class Codec(enum.IntEnum):
-    """How a batch's payloads are compressed: none (PCB3), or zstd (PCZ5)."""
+    """How a batch's payloads are compressed: none (PCB4), or zstd (PCZ7)."""
 
     NONE = 0
     ZSTD = 2
@@ -190,7 +193,7 @@ def encode_batch(
     events: Sequence[EventIn],
     codec: Codec = Codec.NONE,
 ) -> bytes:
-    """A batch as an append sends it: PCB3, or PCZ5 with ``Codec.ZSTD``. Its identity is
+    """A batch as an append sends it: PCB4, or PCZ7 with ``Codec.ZSTD``. Its identity is
     (stream, writer, epoch, first_seq); a retry sends these very bytes."""
     s, w = _name(stream, "stream"), _name(writer, "writer")
     n = len(events)
@@ -208,7 +211,7 @@ def encode_batch(
         total += len(e.payload)
         if total > 4 * MAX_BATCH_BYTES:
             raise InvalidArgument("leader0: a batch over 8 MiB")
-    out = bytearray(b"PCZ5" if z else b"PCB3")
+    out = bytearray(b"PCZ7" if z else b"PCB4")
     out += struct.pack("<H", len(s)) + s + struct.pack("<H", len(w)) + w
     out += struct.pack("<QQIQ", epoch, first_seq, n, 0)  # (ident 0: the batch is its own identity)
     if z:
@@ -368,8 +371,12 @@ def _unzstd_exact(b: bytes, raw_len: int) -> bytes:
     return out
 
 
+#: the format of each magic before 4's
+_OLD_FORMATS = {b"PCB1": 1, b"PCB2": 2, b"PCZ2": 2, b"PCZ3": 2, b"PCB3": 3, b"PCZ4": 3, b"PCZ5": 3}
+
+
 def decode_batch(b: bytes, skip: Cursor | None = None) -> Batch:
-    """A batch read (PCB1..3, PCZ2/PCZ4 lz4, PCZ3/PCZ5 zstd), its checksum and every bound
+    """A batch read (PCB4, PCZ6 lz4, PCZ7 zstd), its checksum and every bound
     checked; ProtocolError if it does not read. With ``skip``, the events before its position of
     the batch's log are left out."""
     b = bytes(b)
@@ -378,20 +385,17 @@ def decode_batch(b: bytes, skip: Cursor | None = None) -> Batch:
     if crc32c(memoryview(b)[:-4]) != int.from_bytes(b[-4:], "little"):
         raise ProtocolError("leader0: batch checksum mismatch")
     m = b[:4]
-    v1 = m == b"PCB1"
-    zst = m in (b"PCZ3", b"PCZ5")
-    z = zst or m in (b"PCZ2", b"PCZ4")
-    wide = m in (b"PCB3", b"PCZ4", b"PCZ5")
-    if not (v1 or z or wide or m == b"PCB2"):
+    if m in _OLD_FORMATS:
+        raise ProtocolError(f"leader0: batch format {_OLD_FORMATS[m]}: this version reads format 4")
+    zst = m == b"PCZ7"
+    z = zst or m == b"PCZ6"
+    if not z and m != b"PCB4":
         raise ProtocolError("leader0: bad batch magic")
     r = _Reader(b[:-4], 4)
     sb = r.take(r.u16())
     wb = r.take(r.u16())
     epoch, first, count = r.u64(), r.u64(), r.u32()
-    if wide:
-        r.u64()
-    elif not v1:
-        r.u32()
+    r.u64()  # ident
     if not (0 < len(sb) <= MAX_NAME and 0 < len(wb) <= MAX_NAME and 0 < count <= MAX_EVENTS) or first + count > U64:
         raise ProtocolError("leader0: bad batch header")
     try:
@@ -402,12 +406,11 @@ def decode_batch(b: bytes, skip: Cursor | None = None) -> Batch:
     events: list[Event] = []
     if not z:
         for i in range(count):
-            t = r.u64()
-            k = 0 if v1 else r.u16()
-            n = r.u32()
-            if n == _TOMBSTONE and not v1:
+            t, k, n = r.u64(), r.u16(), r.u32()
+            key = r.take(k)
+            if n == _TOMBSTONE:
                 continue
-            key, pl = r.take(k), r.take(n)
+            pl = r.take(n)
             if first + i >= start:
                 events.append(Event(stream, writer, epoch, first + i, t, key, pl))
         if r.left():
