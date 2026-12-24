@@ -697,13 +697,13 @@ impl Copies {
         }
     }
 
-    /// The open group made durable (one `Db::durable`), or failed: either way done, and its
+    /// The open group made durable (one `Db::durable_in_runs`), or failed: either way done, and its
     /// requests told.
     fn commit(&self, g: &mut Group) {
         // (a group commits only with a write in it: its transaction is open)
         let r = (g.tx.take())
             .context("the open group's transaction")
-            .and_then(|tx| Ok(self.db.durable(tx)?));
+            .and_then(|tx| Ok(self.db.durable_in_runs(tx)?));
         match r {
             Ok(()) => {
                 g.staged = 0;

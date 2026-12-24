@@ -615,9 +615,14 @@ pub fn decode_checkpoint(b: &[u8]) -> Option<Checkpoint> {
     r.0.is_empty().then_some(c)
 }
 
+/// The small writes whose freed pages are used again together (`Db::durable_in_runs`).
+const RUN: u32 = 8;
+
 /// What the handles of one database share.
 struct Shared {
     db: redb::Database,
+    /// The read that keeps the pages the last commits freed, and how many (`durable_in_runs`).
+    freed: Mutex<Option<(u32, redb::ReadTransaction)>>,
     /// Test fault injection: "summary:before_commit" fails a commit before it writes anything,
     /// "summary:after_commit" right after it is durable, "summary:read" every read.
     fail_at: Mutex<Option<&'static str>>,
@@ -746,9 +751,10 @@ impl Db {
             tx.open_table(crate::export::ids::MARKS).map_err(err)?;
         }
         tx.commit().map_err(err)?;
-        let (fail_at, reads, fence) = Default::default();
+        let (freed, fail_at, reads, fence) = Default::default();
         Ok(Shared {
             db,
+            freed,
             fail_at,
             reads,
             fence,
@@ -882,7 +888,30 @@ impl Db {
         &self,
         tx: redb::WriteTransaction,
     ) -> std::result::Result<(), redb::CommitError> {
+        *lock(&self.s().freed) = None;
         self.fenced(tx.commit())
+    }
+
+    /// `durable`, of a small write that comes again and again (an owned stream's copy): the
+    /// pages the last `RUN` of them freed are used again all at once. A page freed is the next
+    /// one written, one here and one there, each a write of the disk's own; many freed one
+    /// after the other are written side by side, in fewer. What it keeps is `RUN` small
+    /// writes' pages: a larger write (`durable`) lets them go.
+    pub(crate) fn durable_in_runs(
+        &self,
+        tx: redb::WriteTransaction,
+    ) -> std::result::Result<(), redb::CommitError> {
+        self.fenced(tx.commit())?;
+        let mut freed = lock(&self.s().freed);
+        match &mut *freed {
+            Some((n, _)) if *n < RUN => *n += 1,
+            f => {
+                // (the one before ends first: its pages are free from the next write on)
+                *f = None;
+                *f = self.redb().begin_read().ok().map(|r| (1, r));
+            }
+        }
+        Ok(())
     }
 
     /// The database itself (the owned streams' copies, `owned::Copies`, share it).
@@ -1373,6 +1402,56 @@ mod props {
         assert!(db.stream("s").unwrap().is_none(), "a wake reads");
         (0..200).for_each(write);
         assert!(len() <= before * 2, "{} from {before} bytes", len());
+    }
+
+    /// Why: a volume is sold by its writes a second, and an owned append's commit on the pages
+    /// the one before it freed, scattered, took a quarter more of them than one at the file's
+    /// end. Commits in runs write fewer stretches of the file than as many alone, keep the file
+    /// as bounded, and leave nothing kept to the next larger write.
+    #[test]
+    fn small_writes_in_runs_write_fewer_stretches_and_keep_the_file_bounded() {
+        let written = |runs: bool| {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("streams.redb");
+            let db = Db::open(&p, 1 << 20).unwrap();
+            let read = || std::fs::read(&p).unwrap();
+            let write = |n: u32| {
+                let tx = db.write().unwrap();
+                let v = [n as u8; 200];
+                (tx.open_table(STREAMS).unwrap())
+                    .insert(format!("s{}", n % 40).as_str(), &v[..])
+                    .unwrap();
+                match runs {
+                    true => db.durable_in_runs(tx).unwrap(),
+                    false => db.durable(tx).unwrap(),
+                }
+            };
+            (0..100).for_each(write);
+            let (mut before, start, mut stretches) = (read(), read().len(), 0);
+            for n in 100..300 {
+                write(n);
+                let after = read();
+                let page = |b: &[u8], i: usize| b.get(i * 4096..(i + 1) * 4096).map(<[u8]>::to_vec);
+                let changed = |i: &usize| page(&before, *i) != page(&after, *i);
+                let changed: Vec<usize> = (0..after.len() / 4096).filter(changed).collect();
+                stretches += 1 + changed.windows(2).filter(|w| w[1] != w[0] + 1).count();
+                before = after;
+            }
+            assert!(
+                before.len() <= start * 2,
+                "{} from {start} bytes",
+                before.len()
+            );
+            assert_eq!(lock(&db.s().freed).is_some(), runs);
+            db.set_snapshots(&[("s".into(), vec![1])]).unwrap();
+            assert!(lock(&db.s().freed).is_none(), "a larger write keeps none");
+            stretches
+        };
+        let (alone, runs) = (written(false), written(true));
+        assert!(
+            runs * 10 <= alone * 9,
+            "{runs} stretches in runs, {alone} alone"
+        );
     }
 
     /// How many pages of the file at `path` the page cache holds, of how many (`mincore` over
