@@ -55,6 +55,7 @@ fn setup(n: u32) -> Run {
                     id: j,
                     domain: domains[j as usize].into(),
                     addr: addrs[j as usize].clone(),
+                    group: None,
                 })
                 .collect();
             c

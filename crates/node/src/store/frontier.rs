@@ -138,8 +138,9 @@ impl Store {
 
     /// A log's durable batches from sequence `from` (one that starts before it included), up to
     /// about `max_bytes` (repair).
-    /// `Err`: the first of them does not read (`read_batch`); one after the first that does
-    /// not ends them.
+    /// `Err`: the first of them does not read (`read_batch`), nor the index or the summary that
+    /// says where it is; one after the first that does not ends them. So none is the log's end
+    /// here, and a peer's repair may go past it (the RepairSkip model, `whole_answers`).
     pub fn log_batches(
         &self,
         log: &LogId,
@@ -183,9 +184,9 @@ impl Store {
         let lsns: Vec<Lsn> = {
             let mut g = self.inner.lock();
             // (a dormant stream's from its summary: a peer's repair fetches every log)
-            let v = self.asleep(&g, log);
+            let v = self.asleep(&g, log)?;
             if v.is_none() {
-                self.wake_log(&mut g, log, false);
+                self.wake_or(&mut g, log)?;
             }
             let g = v.as_ref().unwrap_or(&g);
             let Some((ix, _)) = g.log(log) else {
@@ -203,8 +204,14 @@ impl Store {
                 }
                 true
             });
+            // (as a batch that does not read below: it ends what came before it, and is an
+            // error at the next read, which starts at it. Nothing read is not the log's end)
             if let Err(e) = read {
-                tracing::error!("reading the index of {log:?}: {e}");
+                let e = format!("reading the index of {log:?}: {e}");
+                tracing::error!("{e}");
+                if out.is_empty() {
+                    return Err(e);
+                }
             }
             out
         };
@@ -447,7 +454,10 @@ impl Store {
     /// cut by logs: cut by records, 256-record pages named ~256 logs each at 1k streams where
     /// 16k-record pages named ~1k (11% of 1k streams' throughput).
     /// An index that does not read is an error: an empty page at `from` would have the peer
-    /// ask again at once, for as long as it does not read.
+    /// ask again at once, for as long as it does not read. A log whose summary does not read is
+    /// named up to its records in the page, not left out: a peer that lacks one of them asks for
+    /// it, and that is the error (the RepairSkip model, `whole_answers`); one that holds them
+    /// goes on to the other logs.
     pub fn inventory(
         &self,
         from: Lsn,
@@ -458,7 +468,7 @@ impl Store {
         let end = self.durable_len();
         let from = from.max(self.reader.first_lsn());
         let stop = end.min(from.saturating_add(max as u64));
-        let (mut next, mut logs) = (from.max(end.min(from)), BTreeSet::new());
+        let (mut next, mut logs) = (from.max(end.min(from)), BTreeMap::<LogId, u64>::new());
         // read a chunk at a time: a page of many streams ends after a few of its records, and
         // one whose logs reach `max_logs` at a chunk's end reads no further for a log it holds
         'page: while next < stop && logs.len() < max_logs.max(1) {
@@ -478,32 +488,42 @@ impl Store {
                 // page's own records, before its frontier is looked up, RepairSkip's
                 // `skip_by_page`; a later record of it that the asker lacks names it)
                 let end = e.meta.first_seq + e.meta.count as u64;
-                if let Ok((log, _)) = decode_record_key(&e.meta.key)
-                    && !logs.contains(&log)
-                    && !skip(&log, end)
-                {
-                    // (it ends before the record of a log one too many: at least one log a page)
-                    if logs.len() >= max_logs.max(1) {
-                        next = e.lsn;
-                        break 'page;
+                if let Ok((log, _)) = decode_record_key(&e.meta.key) {
+                    if let Some(to) = logs.get_mut(&log) {
+                        *to = end.max(*to);
+                    } else if !skip(&log, end) {
+                        // (it ends before the record of a log one too many: at least one log
+                        // a page)
+                        if logs.len() >= max_logs.max(1) {
+                            next = e.lsn;
+                            break 'page;
+                        }
+                        logs.insert(log, end);
                     }
-                    logs.insert(log);
                 }
                 next = e.lsn + 1;
             }
         }
         let mut g = self.inner.lock();
         let mut out = vec![];
-        for log in logs {
+        for (log, high) in logs {
             // a dormant stream's from its summary (`asleep`): woken, every stream a peer's
             // full repair named was in RAM at once
-            let f = match self.asleep(&g, &log) {
-                Some(v) => v.log(&log).map(|(_, l)| Self::frontier_of(l)),
+            let f = self.asleep(&g, &log).and_then(|v| match v {
+                Some(v) => Ok(v.log(&log).map(|(_, l)| Self::frontier_of(l))),
                 None => {
-                    self.wake_log(&mut g, &log, false);
-                    g.log(&log).map(|(_, l)| Self::frontier_of(l))
+                    self.wake_or(&mut g, &log)?;
+                    Ok(g.log(&log).map(|(_, l)| Self::frontier_of(l)))
                 }
-            };
+            });
+            let f = f.unwrap_or_else(|e| {
+                tracing::error!("{e}");
+                Some(Frontier {
+                    log,
+                    contiguous: 0,
+                    high,
+                })
+            });
             // (one of a stream given up holds nothing: as one never seen, as `frontiers` lists)
             out.extend(f.filter(|f| f.high > 0));
         }
@@ -513,10 +533,10 @@ impl Store {
     /// The log's stream as waking it would put it in RAM (`wake_log`, `reconcile` included),
     /// in an `Inner` of its own as `view` copies one: what a peer's repair reads of a dormant
     /// stream (inventory, fetches), which then stays out of RAM. None: the stream is in
-    /// RAM, or its summary does not read (the caller's wake logs it).
-    pub(super) fn asleep(&self, g: &Inner, log: &LogId) -> Option<Inner> {
+    /// RAM. `Err`: its summary does not read.
+    pub(super) fn asleep(&self, g: &Inner, log: &LogId) -> Result<Option<Inner>, String> {
         if g.streams.contains_key(&log.stream) {
-            return None;
+            return Ok(None);
         }
         let mut v = Inner {
             cold_end: g.cold_end,
@@ -524,8 +544,15 @@ impl Store {
             floor: g.floor,
             ..Default::default()
         };
-        v.wake_log(&self.db, &self.reader, log, false).ok()?;
-        Some(v)
+        (v.wake_log(&self.db, &self.reader, log, false))
+            .map_err(|e| format!("waking {log:?}: {e}"))?;
+        Ok(Some(v))
+    }
+
+    /// `wake_log` for a peer's read: what does not wake is an error, not a log never seen.
+    pub(super) fn wake_or(&self, g: &mut Inner, log: &LogId) -> Result<(), String> {
+        g.wake_log(&self.db, &self.reader, log, false)
+            .map_err(|e| format!("waking {log:?}: {e}"))
     }
 
     /// The log's frontier here (contiguous 0 for a log this node has never seen).

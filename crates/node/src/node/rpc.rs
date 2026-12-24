@@ -951,6 +951,7 @@ impl<A: Addon> LocalNode<A> {
                     id: self.cfg.id,
                     domain: self.cfg.domain.clone(),
                     addr: String::new(),
+                    group: None,
                 }],
                 dedup: self.dedup_window(&stream),
                 earlier: 0,

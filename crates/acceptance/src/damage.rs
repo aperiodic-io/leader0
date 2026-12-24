@@ -56,6 +56,62 @@ pub async fn damage_index(w: &mut Mesh, i: usize) {
     patch(&idx, at, &[b ^ 0xA5]);
 }
 
+/// Where the bytes of the oldest sealed segment's index are kept while its file is emptied.
+fn index_and_copy(w: &Mesh, i: usize) -> (PathBuf, PathBuf) {
+    let idx = segments(w, i).remove(0).with_extension("idx");
+    (idx, w.root().join(format!("n{i}.idx")))
+}
+
+/// Of a running node, which holds the file open: written in place, once it is whole.
+#[when(regex = r"^node (\d+)'s index of its oldest sealed segment is emptied while it runs$")]
+pub async fn empty_index(w: &mut Mesh, i: usize) {
+    let (idx, copy) = index_and_copy(w, i);
+    for _ in 0..200 {
+        if idx.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::copy(&idx, &copy).unwrap();
+    std::fs::write(&idx, b"").unwrap();
+}
+
+#[when(regex = r"^node (\d+)'s index of its oldest sealed segment is put back$")]
+pub async fn put_index_back(w: &mut Mesh, i: usize) {
+    let (idx, copy) = index_and_copy(w, i);
+    std::fs::write(&idx, std::fs::read(&copy).unwrap()).unwrap();
+}
+
+/// A consumer's read of the writer's stream from its start (`Control::ReadCursor`).
+async fn read_start(w: &Mesh, i: usize) -> anyhow::Result<Frame> {
+    let read = Control::ReadCursor {
+        stream: w.writers.last().unwrap().stream.clone(),
+        cursor: vec![],
+        max_bytes: 1 << 20,
+        times: false,
+    };
+    let body = Bytes::from(serde_json::to_vec(&read)?);
+    w.client().call(i, Kind::Control, body).await
+}
+
+#[then(
+    regex = r"^a consumer that reads from the start on node (\d+) is given an error, not an end$"
+)]
+pub async fn read_refused(w: &mut Mesh, i: usize) {
+    let f = read_start(w, i).await.map(|f| f.body.len());
+    assert!(
+        f.is_err(),
+        "an answer of {f:?} bytes: the consumer takes it for all there is"
+    );
+}
+
+#[then(regex = r"^a consumer that reads from the start on node (\d+) is given the first batch$")]
+pub async fn read_starts(w: &mut Mesh, i: usize) {
+    let body = read_start(w, i).await.unwrap().body;
+    let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    assert_eq!(Batch::parse(body.slice(4..4 + n)).unwrap().id.first_seq, 0);
+}
+
 /// A MANIFEST has two slots, a block of the file each (`MF_SLOT` in crates/storage/src/log.rs):
 /// bytes of a slot's body overwritten, so its checksum no longer holds.
 #[when(regex = r"^node (\d+)'s MANIFEST is damaged in (its first slot|both slots)$")]
