@@ -2337,6 +2337,12 @@ pub enum ControlResp {
         /// version without it, which counts as waiting for itself.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
+        /// The node gives a list it is sent (`Control::Place`) through the control plane's log
+        /// (`place_through_log`). None: it has that off, and would take a list the log refused, so
+        /// no list is given while the nodes differ (ListLog rule `one_mode`).
+        /// It is the version of the last list the log gave (0: none), which may be newer than any
+        /// a node goes by, if none can go by it: the next is given a version above it.
+        logged: Option<u64>,
         /// The list before it (`ListBefore`), if the node knows one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<Box<ListBefore>>,
@@ -3239,7 +3245,7 @@ mod props {
 
             let said = ControlResp::Placement {
                 version, nodes: nodes.clone(), rules: rules.clone(), settled,
-                waits: waits.clone(), before: before.clone(),
+                waits: waits.clone(), logged: None, before: before.clone(),
             };
             let bytes = serde_json::to_vec(&said).unwrap();
             let read = match serde_json::from_slice(&bytes).unwrap() {
@@ -3254,6 +3260,48 @@ mod props {
             prop_assert!(none, "an answer with none before it read as another");
         }
     }
+
+    proptest! {
+            /// Why: `place` gives no list while the nodes differ in the setting, and makes the next
+            /// one from the version the log gave last (ListLog rules `one_mode`, `gate`): a node's
+            /// answer must say both as they are, a node with the setting off too.
+            #[test]
+            fn a_placement_says_whether_and_what_the_log_gave(
+                version in any::<u64>(),
+                ids in proptest::collection::vec(any::<u32>(), 0..5),
+                target_copies in any::<u8>(),
+                (settled, logged) in any::<(bool, Option<u64>)>(),
+                waits in proptest::collection::vec(any::<u32>(), 0..3),
+            ) {
+                let nodes: Vec<Member> = ids
+                    .iter()
+                    .map(|id| Member { id: *id, domain: format!("d{id}"), addr: format!("tcp://h{id}:1") , group: None,})
+                    .collect();
+                let rules = Rules {
+                    keys: Default::default(),
+                    zones: false,
+    groups: vec![],
+                    scheme: PLACEMENT_SCHEME,
+                    target_copies,
+                    copies: Default::default(),
+                    owned: Default::default(),
+                };
+                let now = ControlResp::Placement {
+                    version,
+                    nodes,
+                    rules,
+                    settled,
+                    waits,
+                    logged,
+                    before: None,
+                };
+                let bytes = serde_json::to_vec(&now).unwrap();
+                let back: ControlResp = serde_json::from_slice(&bytes).unwrap();
+                prop_assert_eq!(serde_json::to_vec(&back).unwrap(), bytes.clone());
+                let said = matches!(back, ControlResp::Placement { logged: l, .. } if l == logged);
+                prop_assert!(said, "logged is lost");
+            }
+        }
 
     proptest! {
         /// Why (an earlier change's review): a reader that asked for its batches' node times gets them

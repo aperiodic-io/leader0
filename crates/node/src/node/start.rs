@@ -249,6 +249,10 @@ impl<A: Addon> LocalNode<A> {
             "replace_after_ms needs control: the control plane's leader replaces a node"
         );
         anyhow::ensure!(
+            !cfg.place_through_log || cfg.control,
+            "place_through_log needs control: the control plane's log holds the list"
+        );
+        anyhow::ensure!(
             cfg.replace_voters_after_ms.is_none() || cfg.control,
             "replace_voters_after_ms needs control: the control plane's leader replaces a voter"
         );

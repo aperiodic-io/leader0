@@ -20,6 +20,7 @@ mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
+mod early_ack;
 mod editions;
 mod emptiest;
 mod export;
@@ -34,6 +35,7 @@ mod import;
 mod kafka;
 mod labels;
 mod latest;
+mod list_log;
 mod list_pull;
 mod list_streams;
 mod lists;
@@ -132,7 +134,9 @@ fn all_cases() -> Vec<Case> {
     out.extend(export::compact_cases());
     out.extend(export_compactor::cases());
     out.extend(export_iceberg::cases());
+    out.extend(early_ack::cases());
     out.extend(gate::cases());
+    out.extend(list_log::cases());
     out.extend(groups::cases());
     out.extend(lists::cases());
     out.extend(list_pull::cases());
@@ -221,7 +225,7 @@ mod tests {
                 ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
                 ("db_log", db_log::cases().len(), 19),
-                ("deletes", deletes::cases().len(), 25),
+                ("deletes", deletes::cases().len(), 30),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
                 ("export", export::cases().len(), 22),
@@ -232,11 +236,13 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 13),
                 ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
+                ("early_ack", early_ack::cases().len(), 26),
                 ("gate", gate::cases().len(), 9),
                 ("groups", groups::cases().len(), 36),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
+                ("list_log", list_log::cases().len(), 11),
                 ("lists", lists::cases().len(), 15),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
@@ -244,8 +250,8 @@ mod tests {
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
-                ("mesh_a", mesh_a::cases().len(), 59),
-                ("mesh_b", mesh_b::cases().len(), 60),
+                ("mesh_a", mesh_a::cases().len(), 65),
+                ("mesh_b", mesh_b::cases().len(), 65),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("labels", labels::cases().len(), 6),
@@ -270,7 +276,7 @@ mod tests {
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
-                ("skips", skips::cases().len(), 7),
+                ("skips", skips::cases().len(), 8),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
