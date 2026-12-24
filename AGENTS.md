@@ -101,7 +101,7 @@ in the pull request.
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
-| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` jobs each build both sides (the merge base's kept per base) and run a third of the rows (`--shard k/3`) |
+| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) and runs every row; `--shard k/n` runs a part of them |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
 | Several pull requests merged as one | `scripts/train-check.sh <pr>...` (merges them onto main in order in a worktree of its own, compiles, runs the unit tests and the scenarios they reach, and names the first that breaks the rest) |
 | Whether a pull request's CI is still good after a merge of main | `scripts/green-since.sh <pr>` (its last green head, and whether main alone came in since; needs `gh`) |
@@ -172,8 +172,8 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 - **Docs follow the code in the same pull request**: a change that makes a doc's description of
   the code wrong fixes the description.
 - A deliberate performance regression needs a line in the pull request saying why, plus the
-  `perf-gate` jobs' numbers (each compares the pull request with its merge base on one runner;
-  they run when a crate the nodes or the bench are built from, `clients/go`, `clients/rust`,
+  `perf-gate` job's numbers (it compares the pull request with its merge base on one runner;
+  it runs when a crate the nodes or the bench are built from, `clients/go`, `clients/rust`,
   `bench/perf-gate`, `Cargo.*` or the toolchain change, and on a pull request labelled `perf`).
 - **A pull request is a draft until `scripts/ci-local.sh` passes on its head.** Paste the summary
   the script prints into the description: it names the commit and the merge base it is of, so run
