@@ -1648,10 +1648,15 @@ pub enum Control {
     Ends {
         stream: String,
     },
-    /// A cursor at the first batch logged at or after `time_ms` (`u64::MAX`: the end).
+    /// A cursor at the first batch logged at or after `time_ms` (`u64::MAX`: the end). `settled`:
+    /// only from a node whose "nothing more" of the stream would count toward a reader's end
+    /// (ListChange rule `fewer_silent`, crates/models/src/lists.rs); others refuse. A node of a
+    /// version before it answers as if it were not asked.
     CursorAt {
         stream: String,
         time_ms: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settled: bool,
     },
     /// Store a reader group's position. A node keeps the join of a group's commits of its
     /// highest `generation` (the Resume model's rule A, crates/models/src/consumers.rs; per writer

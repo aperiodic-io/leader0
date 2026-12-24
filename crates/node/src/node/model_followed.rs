@@ -523,7 +523,14 @@ async fn a_list_of_what_the_node_holds_that_does_not_read_is_an_error_not_a_shor
     let stream = || STREAMS[2].to_string();
     let seek = async |time_ms| {
         let stream = stream();
-        let at = node.control(Control::CursorAt { stream, time_ms }, Ident::Client);
+        let at = node.control(
+            Control::CursorAt {
+                stream,
+                time_ms,
+                settled: false,
+            },
+            Ident::Client,
+        );
         at.await.map(|r| r.cursor().unwrap_or_default())
     };
     node.store.absorb();

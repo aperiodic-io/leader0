@@ -104,6 +104,7 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
             Control::CursorAt {
                 stream: s.clone(),
                 time_ms: 0,
+                settled: false,
             },
             read,
         ),
