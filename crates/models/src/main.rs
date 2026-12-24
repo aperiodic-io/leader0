@@ -207,7 +207,7 @@ mod tests {
                 ("voters", voters::cases().len(), 13),
                 ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
-                ("deletes", deletes::cases().len(), 19),
+                ("deletes", deletes::cases().len(), 25),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
                 ("export", export::cases().len(), 22),

@@ -71,6 +71,19 @@ Feature: Tenants reach the cluster through the gateway and nothing else
     And the tenant "acme" appends 20 batches of 500 bytes to stream "acme/session-1" with 2 copies
     Then the tenant "acme" reads 20 batches of stream "acme/session-1" from every node
 
+  @fault
+  Scenario: A tenant lists and deletes its streams as soon as a node is frozen
+    The node that takes a list or a delete asks every other node. A frozen one answers nothing,
+    and the tenant's SDK waits 1.5 s in all.
+    Given a 3-node cluster with 1 MiB segments
+    And a gateway where tenant "acme" holds a token for "acme/"
+    When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-1" with 2 copies
+    And a node the gateway does not ask first about stream "acme/session-1" is frozen
+    And the tenant "acme" deletes stream "acme/session-1" with one request
+    Then the tenant "acme" reads 0 batches of stream "acme/session-1" from every node
+    When the tenant "acme" appends 10 batches of 500 bytes to stream "acme/session-2" with 2 copies
+    Then the tenant "acme" lists streams "acme/session-2" under "acme/" through every node
+
   Scenario: A delete a node took and did not answer is said unknown, and not sent to another node
     A delete forgets the writers a stream has when it is applied. Sent again after a node took
     it, it would also forget a writer that started in between, whose batches were acknowledged.

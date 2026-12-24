@@ -8318,6 +8318,75 @@ mod props_list {
         }
     }
 
+    /// Why: a tenant waits 1.5 s for a delete or a list, through a gateway that may have spent
+    /// a third of that on a frozen node already. The node that takes the request asks every
+    /// other: with two of them frozen (their links open, nothing answered) it asked one after
+    /// another, a timeout for each question. Asked at once, they cost one timeout, and from
+    /// then on, their links let go, the third of one a dial is given. The delete holds: it is
+    /// on the nodes that answered, and the frozen ones have it once they run again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn frozen_peers_cost_a_list_and_a_delete_one_timeout_and_later_ones_a_third() {
+        let mut c = cluster(5, &DOMAINS);
+        let mut frozen = vec![];
+        for p in [3, 4] {
+            let at = c.cfgs[p].listen_tcp.unwrap();
+            let (addr, f) = super::props_placement::freezing_proxy(at).await;
+            for peer in c.cfgs[0].peers.iter_mut().filter(|x| x.id as usize == p) {
+                peer.addr = addr.clone();
+            }
+            frozen.push(f);
+        }
+        let t = Duration::from_millis(1500);
+        for cfg in &mut c.cfgs {
+            (cfg.rpc_timeout_ms, cfg.target_copies) = (t.as_millis() as u64, 3);
+        }
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        // a stream on node 0, one frozen node and one that is not
+        let names = (0..).map(|i| format!("s{i}"));
+        let on = |s: &str, i: u32| nodes[0].archive_list(s).contains(&i);
+        let mut names =
+            names.filter(|s| on(s, 0) && [1, 2].iter().filter(|&&i| on(s, i)).count() == 1);
+        for ask in ["list", "delete"] {
+            // (its links are up: node 0 asks every peer)
+            page(&mc, 0, "", "", 10).await.unwrap();
+            for most in [t * 13 / 10, t * 6 / 10] {
+                let s = names.next().unwrap();
+                mc.append(0, &batch(&s, 0), 3).await.unwrap();
+                frozen.iter().for_each(|f| f.store(true, Ordering::Relaxed));
+                let from = std::time::Instant::now();
+                match ask {
+                    "list" => {
+                        // (two silent: a stream may be on them alone, and it is refused)
+                        let e = page(&mc, 0, "s", "", 10).await.unwrap_err().to_string();
+                        assert!(e.contains("2 did not answer"), "{e}");
+                    }
+                    _ => assert!(nodes[0].delete_stream(&s).await.unwrap() > 0),
+                }
+                let took = from.elapsed();
+                assert!(took < most, "{ask} took {took:?}, not {most:?}");
+                if most < t {
+                    frozen
+                        .iter()
+                        .for_each(|f| f.store(false, Ordering::Relaxed));
+                    tokio::time::sleep(t).await;
+                    let gone = || {
+                        (1..5).all(|i| ask == "list" || nodes[i].local.store.stream_bytes(&s) == 0)
+                    };
+                    while !gone() {
+                        assert!(from.elapsed() < PATIENCE, "a node still has {s}");
+                        for n in &nodes {
+                            let _ = pass(n).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Five nodes settled under list 1, two copies a stream, `acme/1` acknowledged on both its
     /// nodes, which are returned.
     async fn placed_on_two() -> (Cluster, Vec<Arc<Node>>, Arc<MeshClient>, Vec<u32>) {
