@@ -3710,6 +3710,8 @@ mod any_copies_tests {
     fn the_any_copies_configs_give_their_outcomes() {
         assert_eq!(any_copies_cases().len(), 6);
         for (name, states) in [
+            // (with its own copy one of them, for the difference)
+            ("mesh/MC_append", 791_586),
             ("mesh/MC_any_append", 828_480),
             ("mesh/MC_any_append_queued", 0),
             ("mesh/MC_any_contested", 63_895),

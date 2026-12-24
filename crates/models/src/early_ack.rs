@@ -947,20 +947,38 @@ mod tests {
         }
     }
 
-    /// Why (the diff's mutants: one that reaches other states held all the same): the configs that
-    /// hold reach the spaces spec/README states.
+    /// Why (the diff's mutants: one that reaches other states held, or failed, all the same): each
+    /// config reaches as many states as it did, those that hold the ones spec/README states.
     #[test]
-    fn the_configs_that_hold_reach_the_spaces_the_spec_states() {
-        for (name, states) in [
-            ("early_ack/MC_early_retry", 125_346),
-            ("early_ack/MC_early_five", 31_294),
-            ("early_ack/MC_early_moves", 19_036),
-            ("early_ack/MC_early_mixed_domains", 121_041),
+    fn every_config_reaches_the_states_it_did() {
+        let pinned = [
+            ("early_ack/MC_early", 627_380),
             ("early_ack/MC_early_memory", 627_920),
-        ] {
-            let c = cases().into_iter().find(|c| c.name == name).unwrap();
-            let r = (c.run)();
-            assert_eq!((r.violated, r.distinct), (None, states), "{name}");
-        }
+            ("early_ack/MC_early_retry", 125_346),
+            ("early_ack/MC_early_shared_domain", 592_567),
+            ("early_ack/MC_early_five", 31_294),
+            ("early_ack/MC_early_own_copy", 879_471),
+            ("early_ack/MC_early_one_domain", 9_804),
+            ("early_ack/MC_early_unfenced", 1_048),
+            ("early_ack/MC_early_unfenced_logs_on", 6_433),
+            ("early_ack/MC_early_no_catch_up", 28_595),
+            ("early_ack/MC_early_judges_first", 17_281),
+            ("early_ack/MC_early_hears_wiped", 93_691),
+            ("early_ack/MC_early_counts_stale", 347_129),
+            ("early_ack/MC_early_unfenced_acked", 9_840),
+            ("early_ack/MC_early_voids_once", 352_980),
+            ("early_ack/MC_early_tells_last", 232_494),
+            ("early_ack/MC_early_mixed_domains", 121_041),
+            ("early_ack/MC_early_moves", 19_036),
+            ("early_ack/MC_early_moves_lost_disk", 525_952),
+            ("early_ack/MC_early_hears_gained", 7_827),
+            ("early_ack/MC_early_five_short", 11_431),
+            ("early_ack/MC_early_reads_now", 3_597),
+            ("early_ack/MC_early_reads_queued", 53),
+            ("early_ack/MC_early_unbounded", 83_804),
+        ];
+        let run: Vec<Case> = cases().into_iter().filter(|c| !c.nightly).collect();
+        let got: Vec<(&str, usize)> = run.iter().map(|c| (c.name, (c.run)().distinct)).collect();
+        assert_eq!(got, pinned);
     }
 }
