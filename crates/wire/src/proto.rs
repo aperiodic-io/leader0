@@ -2241,6 +2241,10 @@ pub enum ControlResp {
     Streams {
         names: Vec<String>,
         more: bool,
+        /// The nodes that were asked and did not answer: a stream acknowledged on one node alone
+        /// (`copies` 1) may be on them, and not named.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        silent: Vec<u32>,
         /// To a peer alone, which asked with `have`: whose page it is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         of: Option<PageOf>,
@@ -2551,6 +2555,10 @@ pub struct Heard {
     /// It heard of more than one: the list of nodes is changing.
     pub changing: bool,
 }
+
+/// A page of the streams of every node (`ControlResp::Streams`): the names, whether there are more,
+/// and the nodes that did not answer.
+pub type StreamsPage = (Vec<String>, bool, Vec<u32>);
 
 /// The node a page of streams is from, as another node must know it (crates/models/src/
 /// list_streams.rs, rule `named`).
@@ -4296,6 +4304,7 @@ mod props {
                 let page = ControlResp::Streams {
                     names: vec!["s".into()],
                     more: true,
+                    silent: vec![],
                     of: of.clone(),
                 };
                 let said = serde_json::to_string(&page).unwrap();

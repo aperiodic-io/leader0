@@ -4882,20 +4882,41 @@ pub async fn key_feeds_end(w: &mut Mesh, secs: u64) {
     }
 }
 
-#[then(regex = r#"^the operator's command lists streams "([\w/, -]+)"$"#)]
-pub async fn operator_lists(w: &mut Mesh, list: String) {
-    let out = Command::new(node_bin())
-        .args(["streams", "--cluster"])
-        .arg(w.root().join("cluster.json"))
-        .output()
-        .unwrap();
+#[then(
+    regex = r#"^the operator's command lists streams "([\w/, -]+)"(?: and names node (\d+) as silent)?$"#
+)]
+pub async fn operator_lists(w: &mut Mesh, list: String, silent: String) {
+    let ask = || {
+        let mut c = Command::new(node_bin());
+        c.args(["streams", "--cluster"])
+            .arg(w.root().join("cluster.json"));
+        c.output().unwrap()
+    };
+    let mut out = ask();
+    // (a node just back is silent till the others dial it again)
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while silent.is_empty()
+        && String::from_utf8_lossy(&out.stderr).contains("did not answer")
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        out = ask();
+    }
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(said.lines().collect::<Vec<_>>(), names(&list));
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(said.lines().collect::<Vec<_>>(), names(&list), "{why}");
+    match silent.is_empty() {
+        true => assert!(!why.contains("did not answer"), "{why}"),
+        false => assert!(
+            why.contains(&format!("nodes {{{silent}}} did not answer")),
+            "{why}"
+        ),
+    }
 }
 
 #[then(

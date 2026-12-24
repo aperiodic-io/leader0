@@ -283,7 +283,7 @@ impl ext::Ext for ToggleExt {
     fn streams(
         self: Arc<Self>,
         _: (String, String, u32),
-    ) -> BoxFuture<'static, Result<(Vec<String>, bool)>> {
+    ) -> BoxFuture<'static, Result<leader0_wire::proto::StreamsPage>> {
         unreachable!("no list is asked for")
     }
     fn durable(&self, _: &Batch) {}

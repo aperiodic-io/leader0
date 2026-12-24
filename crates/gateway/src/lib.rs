@@ -27,7 +27,7 @@
 //! | `GET /v1/streams/{stream}/export?format=&from_ms=&to_ms=&cursor=` | The stream as rows for eval tools, JSON Lines, streamed: a row an event (`jsonl`) or a model call the proxy recorded (`calls`), to where the stream ended when the export began; `leader0 export` prints it (`export`) |
 //! | `DELETE /v1/streams/{stream}` | Deletes the stream |
 //! | `PUT`, `POST`, `GET`, `HEAD`, `DELETE /v1/stream/{name}` | The Durable Streams protocol, `{name}` under the tenant's first prefix (`durable`) |
-//! | `GET /v1/streams?prefix=&after=&limit=` | The names of the streams under a prefix that hold something |
+//! | `GET /v1/streams?prefix=&after=&limit=` | The names of the streams under a prefix that hold something; `silent`, if any: the nodes that did not answer, on which a stream acknowledged on one node alone (`copies` 1) may be, and not named |
 //! | `POST /v1/streams/{stream}/share?ttl_s=` | A read-only link to the stream, for a week at most: `{share, expires_s}`; `?share=` then reads, tails and digests exactly that stream with no token (`share`) |
 //! | `GET /ui` | The viewer: one page that lists a tenant's streams, follows one live, and shares it; with no token |
 //! | `OPTIONS` any path | A browser's preflight: 204 for a page of a `cors_origins` origin, with no token |

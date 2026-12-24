@@ -30,6 +30,22 @@ Feature: A tenant lists its streams
     And node 1 is stopped
     Then a list of the streams under "acme/" through node 2 names "acme/session-1" or is refused
 
+  # ListStreams invariant Named (crates/models/src/list_streams.rs, MC_list_streams_one_copy)
+  @list-silent
+  @cluster
+  Scenario: A list that may lack a session written with one copy names the node that is down
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 3 batches of 500 bytes to stream "acme/session-1" with 3 copies
+    And node 0 is stopped
+    And node 1 is stopped
+    And a writer appends a batch to stream "acme/session-2" through node 2 with 1 copies
+    And node 2 is stopped
+    And node 0 is started
+    And node 1 is started
+    Then the operator's command lists streams "acme/session-1" and names node 2 as silent
+    When node 2 is started
+    Then the operator's command lists streams "acme/session-1, acme/session-2"
+
   # ListStreams (crates/models/src/list_streams.rs): node 4 is one of the new nodes, and while it is
   # down no node that left the list can give up a stream that goes to it
   @list-moves

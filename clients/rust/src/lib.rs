@@ -910,14 +910,15 @@ impl Client {
         self.mc.stored(prefix).await
     }
 
-    /// One page of `streams`: at most `limit` names after `after`, and whether there are
-    /// more (ask again with the last name as `after`).
+    /// One page of `streams`: at most `limit` names after `after`, whether there are more (ask
+    /// again with the last name as `after`), and the nodes that did not answer: a stream
+    /// acknowledged on one node alone (`copies` 1) may be on them, and not named.
     pub async fn streams_page(
         &self,
         prefix: &str,
         after: &str,
         limit: u32,
-    ) -> Result<(Vec<String>, bool)> {
+    ) -> Result<(Vec<String>, bool, Vec<u32>)> {
         self.streams_page_(prefix, after, limit)
             .await
             .map_err(Error)
@@ -928,7 +929,7 @@ impl Client {
         prefix: &str,
         after: &str,
         limit: u32,
-    ) -> anyhow::Result<(Vec<String>, bool)> {
+    ) -> anyhow::Result<(Vec<String>, bool, Vec<u32>)> {
         let q = Control::Streams {
             prefix: prefix.into(),
             after: after.into(),
@@ -937,7 +938,12 @@ impl Client {
             have: None,
         };
         match self.control(0, &q).await?.1 {
-            ControlResp::Streams { names, more, .. } => Ok((names, more)),
+            ControlResp::Streams {
+                names,
+                more,
+                silent,
+                ..
+            } => Ok((names, more, silent)),
             r => bail!("unexpected {r:?}"),
         }
     }
@@ -5466,7 +5472,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest`, `Position` and `CursorAt`.
+    /// `answer` to `Latest`, `Position`, `CursorAt` and `Streams`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -5497,7 +5503,8 @@ mod props_latest {
                             _ => match serde_json::from_slice(&f.body).unwrap() {
                                 Control::Latest { .. }
                                 | Control::Position { .. }
-                                | Control::CursorAt { .. } => {
+                                | Control::CursorAt { .. }
+                                | Control::Streams { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
@@ -5513,6 +5520,26 @@ mod props_latest {
             }
         });
         addr
+    }
+
+    /// Why: a stream acknowledged on one node alone is not in a list while that node is down: the
+    /// caller is told which nodes did not answer, with the page's names and whether there are more.
+    #[tokio::test]
+    async fn a_page_of_streams_names_the_nodes_that_did_not_answer() {
+        for (more, silent) in [(true, vec![2]), (false, vec![])] {
+            let page = (vec!["s/1".to_string()], more, silent);
+            let (names, more, silent) = page.clone();
+            let of = None;
+            let said = ControlResp::Streams {
+                names,
+                more,
+                silent,
+                of,
+            };
+            let at = latest_node(said).await;
+            let client = Client::connect(&[&at], "tok").unwrap();
+            assert_eq!(client.streams_page("s/", "", 1).await.unwrap(), page);
+        }
     }
 
     /// Why: one node's answer, the stream's preferred node's, missed a put the other two

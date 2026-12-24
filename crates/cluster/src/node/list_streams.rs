@@ -35,7 +35,9 @@ fn add(lists: &mut Vec<Listed>, more: Vec<Listed>) {
 /// A node's page, and whose it is, if that is what it answered.
 fn page_in(r: ControlResp) -> Option<(Page, PageOf)> {
     match r {
-        ControlResp::Streams { names, more, of } => Some(((names, more), of?)),
+        ControlResp::Streams {
+            names, more, of, ..
+        } => Some(((names, more), of?)),
         _ => None,
     }
 }
@@ -52,6 +54,9 @@ struct Listing {
     asked: BTreeMap<(u32, String), bool>,
     rounds: usize,
     pages: Vec<Page>,
+    /// The nodes that did not answer in a round, by whichever list (rule `says_silent`): a stream
+    /// acknowledged on one node may be on them alone.
+    silent: BTreeSet<u32>,
 }
 
 impl Listing {
@@ -111,6 +116,9 @@ impl Listing {
                 l.version
             );
         }
+        let nodes = (self.lists.iter().chain(&self.before)).flat_map(|l| &l.nodes);
+        let ids = nodes.map(|n| n.id).filter(|n| !answered.contains(n));
+        self.silent.extend(ids);
         self.asked.clear();
         self.rounds += 1;
         Ok(self.rounds >= lists.len())
@@ -118,11 +126,11 @@ impl Listing {
 }
 
 impl<T: Tenancy> NodeOf<T> {
-    /// `LocalNode::streams` of every node.
+    /// `LocalNode::streams` of every node, and those that did not answer.
     pub(super) async fn streams_of_all(
         self: &Arc<Self>,
         (prefix, after, limit): (String, String, u32),
-    ) -> Result<Page> {
+    ) -> Result<crate::proto::StreamsPage> {
         let me = self.local.cfg.id;
         let m = self.members();
         let q = |changing| Control::Streams {
@@ -165,7 +173,8 @@ impl<T: Tenancy> NodeOf<T> {
                 }
             }
             if all.round_ends()? {
-                return Ok(merge_pages(all.pages, limit as usize));
+                let (names, more) = merge_pages(all.pages, limit as usize);
+                return Ok((names, more, all.silent.into_iter().collect()));
             }
         }
     }
@@ -190,11 +199,11 @@ impl<T: Tenancy> NodeOf<T> {
         changing: bool,
     ) -> Result<(Page, PageOf)> {
         let mut of = self.goes_by(changing);
-        let page = self.local.streams(prefix, after, limit, true).await?;
+        let (names, more, _) = self.local.streams(prefix, after, limit, true).await?;
         let now = self.goes_by(changing);
         add(&mut of.lists, now.lists);
         of.before = now.before;
-        Ok((page, of))
+        Ok(((names, more), of))
     }
 
     fn goes_by(&self, changing: bool) -> PageOf {
@@ -402,6 +411,7 @@ mod model_list_streams {
             let (mut all, mut between) = (Listing::default(), between.into_iter());
             let (mut rounds, mut silent, mut past) = (0, BTreeSet::new(), false);
             let mut counted: Vec<Listed> = vec![];
+            let mut ever = BTreeSet::new();
             let whole = loop {
                 all.hears(asked, "", Some(c.answers(asked, (0, 0), all.changing())));
                 // (asked at once, told what was heard till then, and they answer in any order)
@@ -427,6 +437,7 @@ mod model_list_streams {
                 counted = all.lists.iter().filter(|l| l.version >= newest.saturating_sub(1)).cloned().collect();
                 let known = |id: &u32| counted.iter().any(|l| ids(l).contains(id));
                 past |= silent.len() >= copies.min(2) as usize && !silent.iter().all(known);
+                ever.extend(&silent);
                 match all.round_ends() {
                     Ok(false) => silent.clear(),
                     done => break done,
@@ -438,6 +449,8 @@ mod model_list_streams {
                 let (names, more) = merge_pages(all.pages, 10);
                 prop_assert!(past || names == STREAMS, "{:?}", names);
                 prop_assert!(!more);
+                // (rule `says_silent`)
+                prop_assert_eq!(&all.silent, &ever);
             } else {
                 prop_assert!(counted.iter().any(|l| most(l) >= sure_on(l)));
             }
@@ -577,6 +590,7 @@ mod model_list_streams {
         let page = |of| ControlResp::Streams {
             names: vec!["s".into()],
             more: true,
+            silent: vec![],
             of,
         };
         assert_eq!(
@@ -694,6 +708,11 @@ mod model_list_streams {
             done = all.round_ends().unwrap();
         }
         assert!(done);
+        assert_eq!(
+            all.silent,
+            [2, 3].into(),
+            "they may hold a stream of one copy"
+        );
         assert_eq!(merge_pages(all.pages, 10).0, ["s"]);
     }
 
@@ -734,6 +753,7 @@ mod model_list_streams {
                 assert_eq!(asked, 2);
                 let done = all.round_ends();
                 assert_eq!(done.is_ok(), whole, "{done:?}");
+                assert!(all.silent.is_empty(), "{:?}", all.silent);
                 if !whole {
                     break;
                 }

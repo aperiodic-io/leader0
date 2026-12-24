@@ -944,7 +944,7 @@ fn open_gw(cfg: Config) -> Result<Arc<Gateway>> {
 }
 
 #[cfg(test)]
-mod props {
+pub(crate) mod props {
     use super::*;
     use crate::admit::testing::Counted;
     use proptest::prelude::*;
@@ -1310,7 +1310,7 @@ mod props {
 
     /// A node over TCP that takes a hello and answers every other request with `answer`'s
     /// frame (for its req_id); and how many it was asked.
-    pub(super) async fn fake_node(
+    pub(crate) async fn fake_node(
         answer: fn(u64) -> Frame,
     ) -> (
         leader0_wire::transport::Addr,

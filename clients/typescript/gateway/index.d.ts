@@ -184,7 +184,9 @@ export class Leader0 {
   requester(replyTo: string, options?: { cursor?: string }): Requester;
   /** Agent `id`'s mailbox, from its group's committed position. */
   mailbox(prefix: string, id: string): Mailbox;
-  list(options?: { prefix?: string; after?: string; limit?: number }): Promise<{ streams: string[]; more: boolean }>;
+  /** `silent`, if any: the nodes that did not answer, on which a stream acknowledged on one node
+   *  alone may be, and not named. */
+  list(options?: { prefix?: string; after?: string; limit?: number }): Promise<{ streams: string[]; more: boolean; silent?: number[] }>;
   usage(options?: { fromMs?: number; toMs?: number }): Promise<Usage>;
   /** A cassette for an agent's model client: the proxy's base URL for
    *  `upstream` and the headers for every call. `record`: the session recorded to. `replay`:

@@ -452,7 +452,18 @@ impl MeshClient {
     /// Every stream with `prefix` that holds something, in order (`Control::Streams`, paged
     /// through), as the first node that answers from `start` has them.
     pub async fn streams(&self, prefix: &str, start: usize) -> Result<Vec<String>> {
+        Ok(self.streams_and_silent(prefix, start).await?.0)
+    }
+
+    /// `streams`, and the nodes that did not answer for a page of it: a stream acknowledged on
+    /// one node alone (`copies` 1) may be on them, and not named.
+    pub async fn streams_and_silent(
+        &self,
+        prefix: &str,
+        start: usize,
+    ) -> Result<(Vec<String>, std::collections::BTreeSet<u32>)> {
         let (mut all, mut after) = (vec![], String::new());
+        let mut missing = std::collections::BTreeSet::new();
         loop {
             let q = Control::Streams {
                 prefix: prefix.into(),
@@ -468,7 +479,13 @@ impl MeshClient {
             let mut page = None;
             for i in 0..n {
                 match self.control(turn(start, i, n), &q).await {
-                    Ok(ControlResp::Streams { names, more, .. }) => {
+                    Ok(ControlResp::Streams {
+                        names,
+                        more,
+                        silent,
+                        ..
+                    }) => {
+                        missing.extend(silent);
                         page = Some((names, more));
                         break;
                     }
@@ -485,7 +502,7 @@ impl MeshClient {
             after = names.last().cloned().unwrap_or(after);
             all.extend(names);
             if !more {
-                return Ok(all);
+                return Ok((all, missing));
             }
         }
     }

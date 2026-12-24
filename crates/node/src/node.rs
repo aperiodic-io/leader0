@@ -311,11 +311,12 @@ pub mod ext {
         fn majority(&self) -> u8;
         /// An append: this node's copy, and the stream's other nodes' (`Node::append`).
         fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack>;
-        /// The streams of every node, this one's among them (`Node::streams`).
+        /// The streams of every node, this one's among them, and the nodes that did not answer
+        /// (`Node::streams`).
         fn streams(
             self: Arc<Self>,
             q: (String, String, u32),
-        ) -> BoxFuture<'static, Result<(Vec<String>, bool)>>;
+        ) -> BoxFuture<'static, Result<StreamsPage>>;
         /// `batch` is durable on this node (the archive takes note).
         fn durable(&self, batch: &Batch);
         /// A retention pass dropped what it dropped (`Node::forget_gone`).

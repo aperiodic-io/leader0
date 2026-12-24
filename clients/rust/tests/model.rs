@@ -545,6 +545,7 @@ mod model {
                                 ControlResp::Streams {
                                     names: vec!["its/1".into()],
                                     more: true,
+                                    silent: vec![2],
                                     of: None,
                                 }
                             }
@@ -570,7 +571,7 @@ mod model {
         let timeout = std::time::Duration::from_millis(200);
         let client = Client::connect_with_timeout(&[at], "tok", timeout).unwrap();
         let page = client.streams_page("its/", "", 1).await.unwrap();
-        assert_eq!(page, (vec!["its/1".to_string()], true));
+        assert_eq!(page, (vec!["its/1".to_string()], true, vec![2]));
         let e = client.streams_page("acme/", "", 10).await.unwrap_err();
         assert!(format!("{e:#}").contains("unexpected Deleted"), "{e:#}");
         #[cfg(feature = "wire")]

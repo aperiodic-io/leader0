@@ -80,7 +80,8 @@ pub enum Cmd {
         #[arg(long, default_value_t = 0)]
         node: usize,
     },
-    /// The names of the streams with a prefix that hold something, one a line.
+    /// The names of the streams with a prefix that hold something, one a line; on stderr, the
+    /// nodes that did not answer.
     Streams {
         #[arg(long)]
         cluster: PathBuf,
@@ -1009,8 +1010,16 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             Ok(())
         }
         Cmd::Streams { cluster, prefix } => {
-            for name in client_from(&cluster)?.streams(&prefix, 0).await? {
+            let c = client_from(&cluster)?;
+            let (names, silent) = c.streams_and_silent(&prefix, 0).await?;
+            for name in names {
                 println!("{name}");
+            }
+            if !silent.is_empty() {
+                eprintln!(
+                    "nodes {silent:?} did not answer: a stream acknowledged on one of them alone \
+                     (`copies` 1) is not in this list"
+                );
             }
             Ok(())
         }

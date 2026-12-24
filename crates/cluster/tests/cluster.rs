@@ -8720,6 +8720,8 @@ mod props_list {
         }
         for node in 0..4 {
             assert_eq!(mc.streams("", node).await.unwrap(), streams, "node {node}");
+            let said = mc.streams_and_silent("", node).await.unwrap();
+            assert_eq!(said, (streams.clone(), [4].into()), "node {node}");
         }
         // three nodes, one down: whole while every stream is on all three, an error once a
         // class's streams are on one node each
@@ -8854,9 +8856,9 @@ mod props_list {
         let past = age + Duration::from_millis(2);
         tokio::time::sleep(past.saturating_sub(appended.elapsed())).await;
         let listed = node.local.streams("short/", "", 10, true).await.unwrap();
-        assert_eq!(listed, (vec![], false));
+        assert_eq!(listed, (vec![], false, vec![]));
         let listed = node.local.streams("", "", 10, true).await.unwrap();
-        assert_eq!(listed, (names_of(&["filler", "long/1"]), false));
+        assert_eq!(listed, (names_of(&["filler", "long/1"]), false, vec![]));
         assert_eq!(
             node.local.store.hot_stats().loads,
             loads,
@@ -8898,7 +8900,7 @@ mod props_list {
         let listed = node.local.streams("other/", "", 10, true).await.unwrap();
         assert_eq!(
             (listed, trimmed(&node)),
-            ((vec![], false), 0),
+            ((vec![], false, vec![]), 0),
             "another prefix"
         );
         let listed = node
@@ -8908,7 +8910,7 @@ mod props_list {
             .unwrap();
         assert_eq!(
             (listed, trimmed(&node)),
-            ((vec![], false), 0),
+            ((vec![], false, vec![]), 0),
             "before the page"
         );
         let listed = node
@@ -8918,7 +8920,7 @@ mod props_list {
             .unwrap();
         assert_eq!(
             (listed, trimmed(&node)),
-            ((vec![], false), 1),
+            ((vec![], false, vec![]), 1),
             "the one after"
         );
     }

@@ -2482,6 +2482,42 @@ async fn a_list_asks_which_prefix_of_a_tenant_of_several_and_no_node_is_unavaila
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
+/// Why: a stream acknowledged on one node alone is not named while that node is down, and a list
+/// without it reads as "that session does not exist": the door passes on which nodes did not
+/// answer, and says nothing of them when all did.
+#[tokio::test]
+async fn a_list_names_the_nodes_that_did_not_answer() {
+    use leader0_wire::proto::{ControlResp, Frame, Kind};
+    fn page(id: u64, silent: Vec<u32>) -> Frame {
+        let said = ControlResp::Streams {
+            names: vec!["acme/a".into()],
+            more: false,
+            silent,
+            of: None,
+        };
+        Frame::new(Kind::ControlResp, id, said.encode().unwrap().into())
+    }
+    type Node = fn(u64) -> Frame;
+    let nodes: [(Node, serde_json::Value); 2] = [
+        (|id| page(id, vec![]), serde_json::Value::Null),
+        (|id| page(id, vec![1, 2]), serde_json::json!([1, 2])),
+    ];
+    for (node, silent) in nodes {
+        let (at, _) = crate::frames::props::fake_node(node).await;
+        let (_door, at) = door_to(
+            at.to_string().trim_start_matches("tcp://").parse().unwrap(),
+            |_| {},
+        )
+        .await;
+        let (status, body) = ask_with(at, "GET", "/v1/streams?prefix=acme/", "acme", "", b"").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            (&body["streams"][0], &body["silent"]),
+            (&"acme/a".into(), &silent)
+        );
+    }
+}
+
 /// Why: a claim stores a copy record of a stream on every node of it. A tenant at its
 /// quota of streams claims no new one, and one at its quota of bytes claims nothing
 /// (507, as its appends are refused), and both the claim and the append ask the same

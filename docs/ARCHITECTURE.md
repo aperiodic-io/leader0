@@ -1617,7 +1617,12 @@ names of the streams under a prefix that hold something, in order, a page at a t
   silent the request is refused: a short list would read as "that session does not exist". While
   nodes go by different lists the silent ones are counted against the newest and the one before
   it, each by itself. A stream written only by a writer that asked for one copy (`copies` 1) may
-  be missing from a list while the one node that holds it is silent.
+  be missing from a list while the one node that holds it is silent, so an answer names each node
+  that was asked and did not answer (`silent`; ListStreams invariant `Named`). The HTTP door's list
+  has it too, `leader0-node streams` prints it on stderr, and the Rust client gives it
+  (`Client::streams_page`, `MeshClient::streams_and_silent`). The gateway's Python and
+  TypeScript clients return the door's answer as it is. Limitation: `Client::streams` and the
+  clients of the nodes' own protocol in other languages do not pass it on.
 - **While the list of nodes changes** a stream may be on nodes the newest list leaves out, until
   they have handed it off, and moves while the nodes are being asked. So each node that is asked
   also names the lists it goes by (the newest it adopted, and those since it last settled), the
@@ -1654,15 +1659,16 @@ Limits.
 - **Nodes that only an earlier list names** (one the others have settled from, or one older than the
   last two) may be silent without an error. So while a list settles, a stream may be missing if one
   of them and another node are silent at once (ListStreams `MC_list_streams_window`, which must
-  fail). A stream of a class of one copy may be if one of them is, or if the node it moves to is
-  taken out again before it holds it. Let nodes taken out settle before you switch them off
+  fail); the answer names them. A stream of a class of one copy may be if one of them is, or if the
+  node it moves to is taken out again before it holds it. Let nodes taken out settle before you
+  switch them off
   (docs/runbooks/replace-a-node.md, step 3).
 - **A node back that missed a list** names the nodes of the last one it went by: a wiped node its
   config's, which count only under the first list `place` gave. With two of them switched off (one
   for a class of one copy), lists are refused until it settles, and it does not while a node of the
   newest list is down. Bring a wiped node's `peers` up to date first (the runbook, step 4).
 - **A node the others settled without** (`leader0_settled_without`) is no error: a machine lost for
-  good would end every list. A stream only it held is not named.
+  good would end every list. A stream only it held is not named, and nor is the node.
 - **Names only**: no size, no time of last write, no count. A stream's bytes are
   `Store::stream_bytes` on a node, not yet in an answer.
 - Not in the Go client.

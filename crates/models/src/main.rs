@@ -234,7 +234,7 @@ mod tests {
                 ("lists", lists::cases().len(), 15),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
-                ("list_streams", list_streams::cases().len(), 11),
+                ("list_streams", list_streams::cases().len(), 14),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),

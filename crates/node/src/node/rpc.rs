@@ -911,9 +911,13 @@ impl<A: Addon> LocalNode<A> {
                 local,
                 have: _,
             } => {
-                let (names, more) = self.streams(&prefix, &after, limit, local).await?;
-                let of = None;
-                ControlResp::Streams { names, more, of }
+                let (names, more, silent) = self.streams(&prefix, &after, limit, local).await?;
+                ControlResp::Streams {
+                    names,
+                    more,
+                    silent,
+                    of: None,
+                }
             }
             c @ (Control::Repair
             | Control::Tenant { .. }

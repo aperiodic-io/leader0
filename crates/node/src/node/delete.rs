@@ -145,7 +145,8 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// The names of the streams with `prefix` that hold something, in order, after `after`:
-    /// at most `limit`, and whether there are more (`Control::Streams`). A stream is on some
+    /// at most `limit`, whether there are more, and the nodes that did not answer
+    /// (`Control::Streams`). A stream is on some
     /// of the nodes, so every node is asked for what it holds (`local`: this node alone) and
     /// the pages are merged (`merge_pages`). With as many nodes silent as an acknowledged
     /// batch is sure to be on (two, or one where a stream has one place) a stream could be
@@ -155,7 +156,8 @@ impl<A: Addon> LocalNode<A> {
     /// every stream whose batches were acknowledged on two nodes or more, but for the limits of
     /// docs/ARCHITECTURE.md (Listing streams: two nodes silent while a list settles); a stream
     /// written only with `copies` 1 (acknowledged on one node) may be missing while that node is
-    /// silent.
+    /// silent, and the answer then names the node, unless the others settled without it
+    /// (`leader0_settled_without`): it is of no list then, and not asked.
     ///
     /// Not a snapshot: a stream created or deleted while a caller pages may or may not be
     /// named.
@@ -165,11 +167,14 @@ impl<A: Addon> LocalNode<A> {
         after: &str,
         limit: u32,
         local: bool,
-    ) -> Result<(Vec<String>, bool)> {
+    ) -> Result<StreamsPage> {
         let limit = limit.clamp(1, LIST_MAX);
         match self.ext().filter(|_| !local) {
             Some(x) => x.streams((prefix.into(), after.into(), limit)).await,
-            None => self.streams_here(prefix, after, limit as usize),
+            None => {
+                let (names, more) = self.streams_here(prefix, after, limit as usize)?;
+                Ok((names, more, vec![]))
+            }
         }
     }
 

@@ -5,7 +5,8 @@ use super::*;
 impl Http {
     /// The names of the streams under `prefix` that hold something, a page of `limit` after
     /// `after`, as the list route answers: within `tenant`'s scope, and a tenant of one prefix
-    /// need not say it.
+    /// need not say it. `silent`, if any: the nodes that did not answer, on which a stream
+    /// acknowledged on one node alone may be, and not named.
     pub async fn list_as(
         &self,
         tenant: &Tenant,
@@ -23,7 +24,13 @@ impl Http {
             &prefix,
         )?;
         match self.client.streams_page(&prefix, after, limit).await {
-            Ok((streams, more)) => Ok(serde_json::json!({ "streams": streams, "more": more })),
+            Ok((streams, more, silent)) => {
+                let mut said = serde_json::json!({ "streams": streams, "more": more });
+                if !silent.is_empty() {
+                    said["silent"] = silent.into();
+                }
+                Ok(said)
+            }
             Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
         }
     }

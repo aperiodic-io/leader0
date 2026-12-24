@@ -680,7 +680,9 @@ class Leader0:
 
     def list(self, prefix: str | None = None, after: str | None = None, limit: int | None = None) -> dict[str, Any]:
         """The names of the streams under `prefix` (the key's own, if it has one) that hold
-        something, after the name `after`: `{"streams": [...], "more": bool}`."""
+        something, after the name `after`: `{"streams": [...], "more": bool}`, and `"silent"`, if
+        any: the nodes that did not answer, on which a stream acknowledged on one node alone may
+        be, and not named."""
         return self._idempotent("GET", "/v1/streams?" + _query(prefix=prefix, after=after, limit=limit))
 
     def usage(self, from_ms: int | None = None, to_ms: int | None = None) -> dict[str, Any]:

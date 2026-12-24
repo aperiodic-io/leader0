@@ -710,7 +710,7 @@ async fn ours(http: &Http, stream: &str) -> anyhow::Result<Option<bool>> {
             // (a reader is given an owner's events once the owner told the nodes they are
             // acknowledged, just after its answer; one that died before that never does, and
             // only a claim reads them)
-            let (names, _) = http.client.streams_page(stream, "", 1).await?;
+            let (names, ..) = http.client.streams_page(stream, "", 1).await?;
             if names.first().is_none_or(|n| n != stream) {
                 return Ok(None);
             }

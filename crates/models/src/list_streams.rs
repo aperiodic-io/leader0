@@ -17,6 +17,11 @@
 //! taken out, must not end every list. `MC_list_streams_window` checks those rounds too and fails:
 //! the limit docs/ARCHITECTURE.md states (Listing streams).
 //!
+//! Invariant `Named`, of a stream acknowledged on one node alone (`copies` 1; `one_copy`): a list
+//! without it, that is no error, names a node that did not answer and held it at some time
+//! while the others were asked (it moves meanwhile), but for a stream the nodes settled without, as above. So does a short list of those two silent nodes
+//! (`MC_list_streams_window_named`). Its lists still place the stream on two nodes.
+//!
 //! Its rules, and one of the lists', a switch each:
 //! - `earlier`: the nodes of the lists a node went by since it last settled are asked too, and
 //!   not those of its list alone. Off, as before it: a node dropped from the list holds the
@@ -33,6 +38,8 @@
 //!   and would end every list while the next node joins.
 //! - `each_list`: the silent nodes are counted against each list. Off: against the asked node's
 //!   alone, and both nodes of an earlier list go unheard.
+//! - `says_silent`: the answer names each node asked that did not answer in a round, whichever list
+//!   named it. Off, as before it: the list is short and says nothing.
 //!
 //! The lists that count are those a node goes by, of the newest heard of and the one before it: all
 //! nodes but one have settled from an older one, and a node that was away or wiped may name it, and
@@ -43,8 +50,7 @@
 //! too (`MC_list_streams_forced`); more nodes, and more lists forced, are not checked.
 //!
 //! Abstracted: a stream has two nodes by every list, so a list needs all but one of each list's
-//! nodes. A batch acknowledged on one node (`copies` 1) may be missing while that node is
-//! silent. No node restarts: one that does names the list before its own from its disk
+//! nodes. No node restarts: one that does names the list before its own from its disk
 //! (`Members::before`), but neither a config's nor, before it settles, one older.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
@@ -170,6 +176,10 @@ struct State {
     rounds: u8,
     /// The list was given without the stream.
     short: bool,
+    /// The nodes the answer will name, as they did not answer (rule `says_silent`), and those that
+    /// held the stream at some time since the list was asked for (both followed for `Named` alone).
+    named: [bool; NODES],
+    held: [bool; NODES],
 }
 
 struct ListStreams {
@@ -181,6 +191,10 @@ struct ListStreams {
     each_list: bool,
     gated: bool,
     window: bool,
+    /// `Named` is checked, and not `Whole`; and whether the stream was acknowledged on one node.
+    named_silent: bool,
+    one_copy: bool,
+    says_silent: bool,
 }
 
 impl ListStreams {
@@ -276,7 +290,7 @@ impl Model for ListStreams {
             by: 0,
             since: [false; LISTS],
             before: NONE,
-            holds: n < ON,
+            holds: n < if self.one_copy { 1 } else { ON },
         };
         let of = |scene| State {
             scene,
@@ -289,6 +303,8 @@ impl Model for ListStreams {
             heard: [Heard::Not; LISTS],
             rounds: 0,
             short: false,
+            named: [false; NODES],
+            held: std::array::from_fn(|n| self.named_silent && node(n).holds),
         };
         (0..self.scenes.len() as u8).map(of).collect()
     }
@@ -323,6 +339,7 @@ impl Model for ListStreams {
             if self.its_own(s, n) && !me.holds && s.nodes.iter().any(|p| p.holds) {
                 let mut ns = *s;
                 ns.nodes[n].holds = true;
+                ns.held[n] |= self.named_silent;
                 out.push(ns);
             }
             // Release (a node vouches for a stream only while it is its own by its own list)
@@ -354,6 +371,7 @@ impl Model for ListStreams {
                     let lacks = self.its_own(s, n) && !me.holds;
                     if lacks && (members.iter().chain(hears)).any(holds) {
                         ns.nodes[n].holds = true;
+                        ns.held[n] |= self.named_silent;
                     } else if lacks {
                         ns.forgot = true;
                     }
@@ -378,6 +396,7 @@ impl Model for ListStreams {
             let silent = (n != scene.asked).then(|| {
                 let mut silent = *s;
                 silent.asked[n] = Some(false);
+                silent.named[n] |= self.named_silent && self.says_silent;
                 silent
             });
             for mut ns in [hear, silent].into_iter().flatten() {
@@ -392,8 +411,12 @@ impl Model for ListStreams {
     }
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
-        if s.short && !s.forgot {
+        if s.short && !s.forgot && !self.named_silent {
             return Err("Whole");
+        }
+        let says = (0..NODES).any(|n| s.named[n] && s.held[n]);
+        if s.short && !s.forgot && !says {
+            return Err("Named");
         }
         Ok(())
     }
@@ -415,6 +438,26 @@ fn checks(scenes: &'static [Scene], rules: [bool; 6], window: bool) -> CheckResu
         each_list,
         gated,
         window,
+        named_silent: false,
+        one_copy: false,
+        says_silent: true,
+    })
+}
+
+/// `Named`, every other rule on.
+fn names(scenes: &'static [Scene], one_copy: bool, says_silent: bool) -> CheckResult {
+    check_safety(&ListStreams {
+        scenes,
+        earlier: true,
+        named: true,
+        rounds: true,
+        before: true,
+        each_list: true,
+        gated: true,
+        window: true,
+        named_silent: true,
+        one_copy,
+        says_silent,
     })
 }
 
@@ -457,6 +500,17 @@ pub fn cases() -> Vec<Case> {
         case("list_streams/MC_list_streams_window", whole, || {
             checks(&KEEPS, [true; 6], true)
         }),
+        case("list_streams/MC_list_streams_one_copy", None, || {
+            names(&SCENES, true, true)
+        }),
+        case(
+            "list_streams/MC_list_streams_one_copy_unsaid",
+            Some("Named"),
+            || names(&SCENES, true, false),
+        ),
+        case("list_streams/MC_list_streams_window_named", None, || {
+            names(&KEEPS, false, true)
+        }),
         case("list_streams/Nightly_list_streams_back", None, || {
             run(&BACK, [true; 6])
         }),
@@ -484,5 +538,7 @@ mod tests {
         // (those of `BACK` and `PASSED` are millions of states: the checker's own runs')
         let distinct: Vec<usize> = cases().into_iter().take(5).map(of).collect();
         assert_eq!(distinct, [122_271, 631, 4_281, 6_325, 2_188]);
+        let named = |c: &Case| c.name.ends_with("_unsaid") || c.name.ends_with("_window_named");
+        assert_eq!(cases().into_iter().filter(named).map(of).count(), 2);
     }
 }

@@ -248,9 +248,10 @@ async fn a_list_is_every_node_s_unless_it_asks_for_this_one_s() {
     }
     .attach(&node);
     let all = node.streams("acme/", "", 10, false).await.unwrap();
-    assert_eq!(all, (vec!["acme/1".to_string(), "acme/2".into()], false));
+    let want = vec!["acme/1".to_string(), "acme/2".into()];
+    assert_eq!(all, (want, false, vec![2]), "node 2 is silent");
     let here = node.streams("acme/", "", 10, true).await.unwrap();
-    assert_eq!(here, (vec!["acme/1".to_string()], false));
+    assert_eq!(here, (vec!["acme/1".to_string()], false, vec![]));
 }
 
 /// Why: a peer that lists the streams is told the lists of nodes too, by the cluster

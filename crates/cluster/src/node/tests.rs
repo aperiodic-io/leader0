@@ -11187,6 +11187,7 @@ mod props_counted {
             let page = ControlResp::Streams {
                 names: vec!["s".into()],
                 more: false,
+                silent: vec![],
                 of: Some(crate::proto::PageOf {
                     node: 1,
                     lists: vec![list],
@@ -11202,7 +11203,7 @@ mod props_counted {
             let got = n.streams_of_all((String::new(), String::new(), 10)).await;
             assert_eq!(got.is_ok(), whole, "{got:?}");
             if whole {
-                assert_eq!(got.unwrap(), (vec!["s".to_string()], false));
+                assert_eq!(got.unwrap(), (vec!["s".to_string()], false, vec![8]));
             }
             assert_eq!(told.load(Ordering::SeqCst), whole as usize);
         }

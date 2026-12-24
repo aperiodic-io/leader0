@@ -1952,8 +1952,12 @@ impl<T: Tenancy> NodeOf<T> {
                 if (of.lists.iter()).all(|l| have.is_some_and(|h| h.key == list_streams::key(l))) {
                     of.lists.clear();
                 }
-                let of = Some(of);
-                ControlResp::Streams { names, more, of }
+                ControlResp::Streams {
+                    names,
+                    more,
+                    silent: vec![],
+                    of: Some(of),
+                }
             }
             Control::Placement { have, last } => {
                 let m = self.members();
@@ -4273,7 +4277,7 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
     fn streams(
         self: Arc<Self>,
         q: (String, String, u32),
-    ) -> BoxFuture<'static, Result<(Vec<String>, bool)>> {
+    ) -> BoxFuture<'static, Result<crate::proto::StreamsPage>> {
         Box::pin(async move { self.streams_of_all(q).await })
     }
 
