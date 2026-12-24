@@ -259,6 +259,19 @@ pub fn preferred(stream: &str, nodes: usize) -> usize {
     (xxhash_rust::xxh3::xxh3_64(stream.as_bytes()) % nodes as u64) as usize
 }
 
+/// Whether a node's answer to a read past a cursor holds no batch; None: it is no such answer (a
+/// refusal, or times that do not read).
+fn says_nothing_more(f: &Frame) -> Option<bool> {
+    match f.kind {
+        Kind::Batches => Some(f.body.is_empty()),
+        Kind::TimedBatches => {
+            let (_, batches) = decode_timed_batches(f.body.clone()).ok()?;
+            Some(batches.is_empty())
+        }
+        _ => None,
+    }
+}
+
 /// The next connection: a failed accept (out of descriptors, a connection reset before it
 /// was taken) is tried again, after a pause (`retried`).
 pub async fn accepted(l: &tokio::net::TcpListener) -> tokio::net::TcpStream {
@@ -665,6 +678,11 @@ impl Gateway {
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
+                    // (and what a reader has not read: nothing only by as many of the stream's
+                    // nodes as a caught-up reader needs)
+                    Control::ReadCursor { ref stream, .. } => {
+                        self.poll(stream, first, f.body, id).await?
+                    }
                     // applied again, a delete forgets a writer that started in between: sent
                     // to one node at most
                     Control::Delete { .. } => {
@@ -729,6 +747,60 @@ impl Gateway {
         let (_, mut f) = answer.await?;
         f.req_id = id;
         Ok(f)
+    }
+
+    /// A read past a cursor (`Control::ReadCursor`). A node with nothing more may have missed an
+    /// acknowledged batch, or be passing on another's answer, and the tenant's reader takes this
+    /// door for all of the stream's nodes: the answer is batches if a node asked has any, else
+    /// nothing once `n - copies + 1` of the stream's nodes say so (`EndCoversAcked`,
+    /// crates/models/src/mesh_b.rs), as `Consumer::poll` counts them. Else a node's refusal, or
+    /// an error. The nodes are asked where the stream is at each such read, before they are read
+    /// (rule `asks_again`, crates/models/src/lists.rs), of the node that answered first (a frozen
+    /// one before it is waited for once), and all read at once. Too few answers in time: said
+    /// before the tenant's SDK, which waits for this door as the door does for a node, gives up.
+    // Limitation: an empty read asks every node of the stream; keep the nodes for a while, as the
+    // SDKs do, if tailing tenants' empty reads cost too much
+    async fn poll(&self, stream: &str, first: usize, body: Bytes, id: u64) -> Result<Frame> {
+        let (began, within) = (crate::clock::now(), self.mc.rpc_timeout * 5 / 6);
+        let one = self
+            .mc
+            .ask_in_turn(first, Kind::Control, body.clone(), true, Ok);
+        let (node, mut one) = one.await?;
+        if says_nothing_more(&one) == Some(false) {
+            one.req_id = id;
+            return Ok(one);
+        }
+        let its = self.mc.nodes_of(stream, node).await?;
+        let need = its.len() - its.len().min(2) + 1; // the producers' copies: 2, or one node's
+        // (a task each, which goes on when this returns: a node that never answers is found so)
+        let mut asking = futures_util::stream::FuturesUnordered::new();
+        for (node, _) in its {
+            let (mc, body) = (self.mc.clone(), body.clone());
+            asking.push(tokio::spawn(async move {
+                mc.raw(node, Kind::Control, body).await
+            }));
+        }
+        let (mut answered, mut refused) = (0, None);
+        while let Ok(Some(r)) = tokio::time::timeout_at(
+            (began + within).into(),
+            futures_util::StreamExt::next(&mut asking),
+        )
+        .await
+        {
+            let Ok(mut f) = r.context("a read")? else {
+                continue;
+            };
+            f.req_id = id;
+            match says_nothing_more(&f) {
+                Some(false) => return Ok(f),
+                Some(true) if answered + 1 == need => return Ok(f),
+                Some(true) => answered += 1,
+                None => refused = Some(f),
+            }
+        }
+        refused.with_context(|| {
+            format!("a read of {stream} needs {need} nodes, {answered} answered: try again")
+        })
     }
 
     /// An append: the ack the tenant gets. Refused before any side effect when the token
@@ -1391,6 +1463,7 @@ mod props {
 mod model_latest {
     use super::*;
     use crate::admit::testing::Counted;
+    use bytes::{BufMut, BytesMut};
 
     /// A stand-in node: `answer` to `Latest`, `Position` and `ReadEvent`, a refusal to anything
     /// else.
@@ -1431,6 +1504,14 @@ mod model_latest {
     async fn node_that(
         answer: impl Fn(Control) -> Option<ControlResp> + Send + Sync + 'static,
     ) -> String {
+        let json = |r| (Kind::ControlResp, serde_json::to_vec(&r).unwrap().into());
+        node_of_frames(move |c| answer(c).map(json)).await
+    }
+
+    /// `node_that`, of answers of any kind.
+    async fn node_of_frames(
+        answer: impl Fn(Control) -> Option<(Kind, Bytes)> + Send + Sync + 'static,
+    ) -> String {
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
@@ -1448,10 +1529,7 @@ mod model_latest {
                             }
                             _ => match serde_json::from_slice(&f.body).ok().and_then(|c| answer(c))
                             {
-                                Some(r) => {
-                                    let body = serde_json::to_vec(&r).unwrap();
-                                    Frame::new(Kind::ControlResp, f.req_id, body.into())
-                                }
+                                Some((kind, body)) => Frame::new(kind, f.req_id, body),
                                 None => {
                                     Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no"))
                                 }
@@ -1587,6 +1665,342 @@ mod model_latest {
             );
             sdk.cursor_at("acme/s", 5, false).await.unwrap();
             assert!(std::mem::take(&mut *asked.lock()).len() >= 2, "a start");
+        }
+    }
+
+    /// Why (`EndCoversAcked`: crates/models/src/mesh_b.rs): a tenant's SDK reads the gateway as one
+    /// node, so an empty answer tells it that it is caught up. The gateway passed on the one of the
+    /// node it asked first, which may have missed an acknowledged batch, or not have settled. Each
+    /// of the nodes has the batch, has nothing more, says nothing yet or is down; whichever is asked
+    /// first, a poll gives the batch if a node asked has it, is empty only by enough nodes, and else
+    /// is an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_through_the_door_is_empty_only_by_enough_of_the_stream_s_nodes() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Is {
+            Whole,
+            Behind,
+            Unsettled,
+            Down,
+        }
+        use Is::*;
+        let log = LogId {
+            stream: "acme/s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let batch = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+        let cases = [
+            (&[Behind, Whole, Whole][..], Some(1)),
+            (&[Behind, Whole, Down], Some(1)),
+            (&[Unsettled, Behind, Whole], Some(1)),
+            (&[Down, Unsettled, Whole], Some(1)),
+            (&[Behind, Behind, Unsettled], Some(0)),
+            (&[Behind, Down, Behind], Some(0)),
+            (&[Behind, Unsettled, Unsettled], None),
+            (&[Behind, Down, Unsettled], None),
+            (&[Behind, Down, Down], None),
+            // (four of five meet every two copies, three do not)
+            (&[Behind, Behind, Unsettled, Behind, Behind], Some(0)),
+            (&[Behind, Unsettled, Behind, Down, Behind], None),
+            (&[Behind], Some(0)),
+        ];
+        for (are, want) in cases {
+            for turn in 0..are.len() {
+                for times in [false, true] {
+                    let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+                    let mut nodes = vec![];
+                    for i in 0..are.len() {
+                        let (is, its) = (are[(i + turn) % are.len()], its.clone());
+                        if is == Down {
+                            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                            nodes.push(format!("tcp://{}", l.local_addr().unwrap()));
+                            continue;
+                        }
+                        let mut held = BytesMut::new();
+                        if is == Whole {
+                            held.put_u32_le(batch.len() as u32);
+                            held.put_slice(&batch);
+                        }
+                        let held = held.freeze();
+                        let at = node_of_frames(move |c| match c {
+                            Control::Nodes { .. } => {
+                                let r = ControlResp::Nodes {
+                                    nodes: its.get()?.clone(),
+                                    dedup: None,
+                                    earlier: 0,
+                                };
+                                let r = serde_json::to_vec(&r).unwrap();
+                                Some((Kind::ControlResp, r.into()))
+                            }
+                            Control::ReadCursor { .. } if is == Unsettled => None,
+                            Control::ReadCursor { times: true, .. } => {
+                                let at: &[u64] = if is == Whole { &[7] } else { &[] };
+                                Some((Kind::TimedBatches, encode_timed_batches(at, &held)))
+                            }
+                            Control::ReadCursor { .. } => Some((Kind::Batches, held.clone())),
+                            _ => None,
+                        });
+                        nodes.push(at.await);
+                    }
+                    let member = |(addr, id): (&String, u32)| Member {
+                        id,
+                        domain: String::new(),
+                        addr: addr.clone(),
+                        group: None,
+                    };
+                    its.set(nodes.iter().zip(0..).map(member).collect())
+                        .unwrap();
+                    let config = serde_json::json!({"nodes": nodes, "node_token": "tok",
+                        "tokens": [{"token": "acme", "prefixes": ["acme/"]}]});
+                    let gw = open_gw(serde_json::from_value(config).unwrap()).unwrap();
+                    let door = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+                    let sdk = MeshClient::new(
+                        vec![format!("tcp://{}", door.unwrap()).parse().unwrap()],
+                        "acme".into(),
+                    );
+                    let read = Control::ReadCursor {
+                        stream: "acme/s".into(),
+                        cursor: vec![],
+                        max_bytes: 1 << 20,
+                        times,
+                    };
+                    let body = Bytes::from(serde_json::to_vec(&read).unwrap());
+                    let got = sdk.unwrap().call(0, Kind::Control, body).await;
+                    let got = got.ok().map(|f| match times {
+                        true => decode_timed_batches(f.body).unwrap().1,
+                        false => f.body,
+                    });
+                    let got = got.map(|b| usize::from(!b.is_empty()));
+                    assert_eq!(got, want, "{are:?} from {turn}, times: {times}");
+                }
+            }
+        }
+    }
+
+    /// A door on `nodes`, and a tenant's SDK of it.
+    async fn sdk_of(nodes: &[String]) -> leader0_client::Client {
+        let config = serde_json::json!({"nodes": nodes, "node_token": "tok",
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}]});
+        let gw = open_gw(serde_json::from_value(config).unwrap()).unwrap();
+        let door = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+        let door = format!("tcp://{}", door.unwrap());
+        leader0_client::Client::connect(&[door], "acme").unwrap()
+    }
+
+    /// Why: the door asks for the stream's nodes when the first node read has nothing more, and
+    /// asked them of the frozen nodes it had just waited for once more: a caught-up tenant's poll
+    /// took longer than its SDK waits. The two nodes asked first are frozen, and the stream is on
+    /// the other three.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_waits_for_a_frozen_node_once() {
+        // (never accepted: a frozen node's kernel completes the handshake)
+        let frozen: [_; 2] =
+            std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+        let mut nodes: Vec<_> = (frozen.iter())
+            .map(|l| format!("tcp://{}", l.local_addr().unwrap()))
+            .collect();
+        for _ in 0..3 {
+            let its = its.clone();
+            let node = node_of_frames(move |c| match c {
+                Control::Nodes { .. } => {
+                    let nodes = its.get()?.clone();
+                    let (dedup, earlier) = (None, 0);
+                    let r = ControlResp::Nodes {
+                        nodes,
+                        dedup,
+                        earlier,
+                    };
+                    Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
+                }
+                Control::ReadCursor { .. } => Some((Kind::Batches, Bytes::new())),
+                _ => None,
+            });
+            nodes.push(node.await);
+        }
+        let member = |(addr, id): (&String, u32)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.clone(),
+            group: None,
+        };
+        its.set(nodes[2..].iter().zip(2..).map(member).collect())
+            .unwrap();
+        nodes.rotate_right(preferred("acme/s", 5));
+        let sdk = sdk_of(&nodes).await;
+        let mut c = sdk.consumer_at("acme/s", Default::default());
+        let got = c.poll(1 << 20).await;
+        assert!(got.as_ref().is_ok_and(|e| e.is_empty()), "{got:?}");
+    }
+
+    /// Why: a poll returns once enough nodes answered, or its time is up, and gave up on the others'
+    /// requests with it: a node whose host vanished was never found dead, and each poll left a
+    /// request on its dead connection. The third node takes a connection and answers nothing on it:
+    /// the door gives the connection up and dials the node again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_silent_to_polls_is_dialled_again() {
+        use tokio::io::AsyncWriteExt;
+        let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+        let mut nodes = vec![];
+        for _ in 0..2 {
+            let its = its.clone();
+            let node = node_of_frames(move |c| match c {
+                Control::Nodes { .. } => {
+                    let nodes = its.get()?.clone();
+                    let (dedup, earlier) = (None, 0);
+                    let r = ControlResp::Nodes {
+                        nodes,
+                        dedup,
+                        earlier,
+                    };
+                    Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
+                }
+                Control::ReadCursor { .. } => Some((Kind::Batches, Bytes::new())),
+                _ => None,
+            });
+            nodes.push(node.await);
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        nodes.push(format!("tcp://{}", l.local_addr().unwrap()));
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dialled = dials.clone();
+        tokio::spawn(async move {
+            let mut open = vec![];
+            while let Ok((mut c, _)) = l.accept().await {
+                let hello = leader0_wire::rpc::read_frame(&mut c, &mut BytesMut::new()).await;
+                let id = hello.unwrap().unwrap().req_id;
+                let mut b = BytesMut::new();
+                Frame::new(Kind::Ack, id, PEER_PROTOCOL.to_le_bytes().to_vec().into())
+                    .encode_into(&mut b);
+                c.write_all(&b).await.unwrap();
+                dialled.fetch_add(1, Ordering::Relaxed);
+                open.push(c);
+            }
+        });
+        let member = |(addr, id): (&String, u32)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.clone(),
+            group: None,
+        };
+        its.set(nodes.iter().zip(0..).map(member).collect())
+            .unwrap();
+        nodes.rotate_right(preferred("acme/s", 3));
+        let sdk = sdk_of(&nodes).await;
+        let mut c = sdk.consumer_at("acme/s", Default::default());
+        let until = crate::clock::now() + Duration::from_secs(10);
+        while dials.load(Ordering::Relaxed) < 2 {
+            assert!(crate::clock::now() < until, "never dialled again");
+            assert!(c.poll(1 << 20).await.unwrap().is_empty());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Why: one node has nothing more, one has not settled and one is frozen: too few can say, and
+    /// the door waited for the frozen one as long as the tenant's SDK waits for the door. The
+    /// tenant is told what the node that has not settled says, not that the door timed out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_too_few_nodes_answer_says_why_before_the_tenant_gives_up() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+        let mut nodes = vec![];
+        for settled in [true, false] {
+            let its = its.clone();
+            let node = node_of_frames(move |c| match c {
+                Control::Nodes { .. } => {
+                    let nodes = its.get()?.clone();
+                    let (dedup, earlier) = (None, 0);
+                    let r = ControlResp::Nodes {
+                        nodes,
+                        dedup,
+                        earlier,
+                    };
+                    Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
+                }
+                Control::ReadCursor { .. } if settled => Some((Kind::Batches, Bytes::new())),
+                _ => None,
+            });
+            nodes.push(node.await);
+        }
+        nodes.push(format!("tcp://{}", l.local_addr().unwrap()));
+        let member = |(addr, id): (&String, u32)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.clone(),
+            group: None,
+        };
+        its.set(nodes.iter().zip(0..).map(member).collect())
+            .unwrap();
+        nodes.rotate_right(preferred("acme/s", 3));
+        let sdk = sdk_of(&nodes).await;
+        let read = Control::ReadCursor {
+            stream: "acme/s".into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let body = Bytes::from(serde_json::to_vec(&read).unwrap());
+        let e = sdk.mesh().call(0, Kind::Control, body).await.unwrap_err();
+        assert_eq!(format!("{e:#}"), "remote error: no");
+    }
+
+    /// Why: a commit names only writer logs its stream has, and the door asked one node which
+    /// those are: a tenant that read a batch that node missed was refused the commit of it, until
+    /// repair. The node behind is each in turn; a log no node has is refused still.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_position_past_a_batch_one_node_missed_is_committed_through_the_door() {
+        for behind in 0..3 {
+            let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+            let mut nodes = vec![];
+            for i in 0..3 {
+                let its = its.clone();
+                let node = node_that(move |c| match c {
+                    Control::Nodes { .. } => Some(ControlResp::Nodes {
+                        nodes: its.get()?.clone(),
+                        dedup: None,
+                        earlier: 0,
+                    }),
+                    Control::CursorAt { .. } => Some(ControlResp::Cursor {
+                        cursor: Some(match i == behind {
+                            true => vec![],
+                            false => vec![("w".into(), 1, 1)],
+                        }),
+                        order: vec![],
+                        generation: 0,
+                        gaps: vec![],
+                        taken: vec![],
+                        missed: vec![],
+                    }),
+                    Control::Commit { .. } => Some(ControlResp::Committed),
+                    _ => None,
+                });
+                nodes.push(node.await);
+            }
+            let member = |(addr, id): (&String, u32)| Member {
+                id,
+                domain: String::new(),
+                addr: addr.clone(),
+                group: None,
+            };
+            its.set(nodes.iter().zip(0..).map(member).collect())
+                .unwrap();
+            let sdk = sdk_of(&nodes).await;
+            for (writer, taken) in [("w", true), ("other", false)] {
+                let commit = Control::Commit {
+                    group: "g".into(),
+                    stream: "acme/s".into(),
+                    cursor: vec![(writer.into(), 1, 1)],
+                    generation: 0,
+                    missed: vec![],
+                };
+                let got = sdk.mesh().control(0, &commit).await;
+                assert_eq!(
+                    got.is_ok(),
+                    taken,
+                    "node {behind} behind, {writer}: {got:?}"
+                );
+            }
         }
     }
 
