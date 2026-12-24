@@ -459,6 +459,8 @@ node has none); a cluster release older than the previous one.
 
 ## Protocol model checker
 
+How the models are written and what a pass means: [MODELS.md](MODELS.md).
+
 `leader0-models` rejects a selection with no cases and rejects and declines to cache any case
 that explores zero initial states. For weak fairness, the checker computes enabled actions from
 each state's labelled, non-stuttering transitions before canonicalization. A test graph whose
