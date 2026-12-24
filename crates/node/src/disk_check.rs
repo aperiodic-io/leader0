@@ -204,10 +204,8 @@ pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
     });
     // (another process starting on this directory, before either has its lock, may have
     // removed it first)
-    let removed = std::fs::remove_file(&path).or_else(|e| match e.kind() {
-        io::ErrorKind::NotFound => Ok(()),
-        _ => Err(e),
-    });
+    let gone = |e: io::Error| (e.kind() == io::ErrorKind::NotFound).then_some(()).ok_or(e);
+    let removed = std::fs::remove_file(&path).or_else(gone);
     wrote.and(removed)?;
     took.sort();
     Ok(took[took.len() / 2])

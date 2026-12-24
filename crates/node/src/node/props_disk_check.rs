@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::disk_check::{
-    DiskCheck, Flushes, Reading, at_start, check_dir, render, synced_writes, verdict,
+    Checked, DiskCheck, Flushes, Reading, at_start, check_dir, render, synced_writes, verdict,
 };
 use proptest::prelude::*;
 use std::io;
@@ -385,4 +385,43 @@ fn two_probes_of_one_directory_do_not_fail_each_other() {
             p.join().unwrap().unwrap();
         }
     });
+}
+
+/// Why: an operator alerts on what the log line and the series say: each verdict has its own
+/// name in both, and a disk the check finds nothing wrong with is said so, with its latency.
+#[test]
+fn each_verdict_is_named_in_the_metrics_and_a_sound_disk_in_the_log() {
+    let names = [
+        (Flushes::Seen, "seen"),
+        (Flushes::NotSeen, "not_seen"),
+        (Flushes::NoVolatileCache, "no_volatile_cache"),
+        (Flushes::Unknown, "unknown"),
+    ];
+    for (flushes, name) in names {
+        let checked = Checked {
+            dir: "data",
+            sync: None,
+            flushes,
+        };
+        let mut out = String::new();
+        render(&mut out, &[checked]);
+        let want = format!("leader0_disk_flushes{{dir=\"data\",flushes=\"{name}\"}} 1\n");
+        assert!(out.ends_with(&want), "{out}");
+    }
+    let (root, data) = silent_disk();
+    let d = Disk {
+        cache: Some(false),
+        counts: true,
+        moved: 0,
+        partition: false,
+    };
+    std::fs::remove_dir_all(root.path().join("sys")).unwrap();
+    sysfs(&root.path().join("sys"), &data, &[d]);
+    let (got, said) = crate::test_util::logged(|| at_start(DiskCheck::Warn, root.path(), &data));
+    assert_eq!(got.unwrap()[0].flushes, Flushes::NoVolatileCache);
+    let line = said.lines().find(|l| l.contains("disk check")).unwrap();
+    assert!(line.contains(" INFO "), "{line}");
+    let field = |name| crate::test_util::field(line, name);
+    assert_eq!(field("flushes"), Some("no_volatile_cache"), "{line}");
+    assert!(field("sync_ms").is_some(), "{line}");
 }
