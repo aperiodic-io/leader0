@@ -1098,7 +1098,7 @@ up (`Store::release`).
 | `MC_move_all` | {a, b} becomes {c, d}: every node of the stream changes | the same |
 | `MC_move_back` | {a, b}, then {c, d}, then {a, b} again, nodes on all three versions at once | the same |
 | `MC_move_lostdisk` | the move with one disk lost (the node returns empty, on its config's list) | `AckedDurable` |
-| `Nightly_move` | 5 nodes, {a, b, c} becomes {c, d, e}, 2 batches; the nodes in the same placements ({a, b}, {d, e}) taken as alike (`SYMMETRY Alike`) | `AckedDurable`, `Settled`: 108,925,216 distinct states, 92 min on a large-memory host (the nightly job's tla shard 2: 2 h) |
+| `Nightly_move` | 5 nodes, {a, b, c} becomes {c, d, e}, 2 batches; the nodes in the same placements ({a, b}, {d, e}) taken as alike (`SYMMETRY Alike`) | `AckedDurable`, `Settled`: 208,980,916 distinct states, 28 min on one core, 7.5 GB |
 | `MC_move_novouch` | a node gives the stream up as soon as it is not its own | expects `AckedDurable` to fail: the two leaving nodes held the only copies |
 | `MC_move_end` | 4 nodes, {a, b, c} becomes {b, c, d}, 1 batch, copies 2, crashes; the reader's end (`EndCoversAckedMoved`: a reader asking the stream's nodes by the list some up node goes by finds every acknowledged batch in any `n - copies + 1` of the nodes that answer for themselves) and `QuiesceSettles` (once faults stop, every up node settles under the newest list), with `AckedDurable`, `Settled` | 5,412,124 distinct states |
 | `MC_move_end_heard` | rule `gained_unheard` off | expects `EndCoversAckedMoved` to fail: d, new and empty, and c, not yet repaired, say they hold nothing more |
@@ -1296,11 +1296,11 @@ the newest list is down: one at a time still.
 
 | Config | Bounds | Checks |
 |---|---|---|
-| `MC_replace` | 4 nodes, copies 3, acks at 2, 1 batch, a death, a stop and a cut-off | `AckedKept` (an acknowledged batch is on a disk that is not lost), `FloorKept` (no list of fewer than `Copies`), `OneAtATime` (no node of a list sees two leave at once), `NoReAdd`, `VersionUp`: 1,161,297 distinct states, 55 s |
+| `MC_replace` | 4 nodes, copies 3, acks at 2, 1 batch, a death, a stop and a cut-off | `AckedKept` (an acknowledged batch is on a disk that is not lost), `FloorKept` (no list of fewer than `Copies`), `OneAtATime` (no node of a list sees two leave at once), `NoReAdd`, `VersionUp`: 1,161,297 distinct states, 2 s |
 | `MC_replace_twice` | 5 nodes, two deaths in turn, a cut-off | the same: 6,565,035 distinct states |
-| `MC_replace_heals` | 4 nodes, a death, under weak fairness of the deciders, the pull, repair and hand-off | `Heals` (`<>[]Calm`: the stream back on three nodes that hold every acknowledged batch, with no operator; the exit criterion of M4): 6,684 distinct states, 5 s |
-| `Nightly_replace` | `MC_replace` with 2 batches | the same invariants (the nightly job's; not run to the end here: past 12 minutes on the shared 4-core machine) |
-| `Nightly_replace_heals` | 5 nodes, a stop past the grace then a death | `Heals` (the nightly job's; not run here) |
+| `MC_replace_heals` | 4 nodes, a death, under weak fairness of the deciders, the pull, repair and hand-off | `Heals` (`<>[]Calm`: the stream back on three nodes that hold every acknowledged batch, with no operator; the exit criterion of M4): 6,684 distinct states, under 1 s |
+| `Nightly_replace` | `MC_replace` with 2 batches | the same invariants: 22,622,805 distinct states, 83 s |
+| `Nightly_replace_heals` | 5 nodes, a stop past the grace then a death | `Heals`: 952,272 distinct states, 3 s |
 | `MC_replace_nofloor` | Floor off, 3 nodes | expects `FloorKept` to fail: the dead node of three is taken out |
 | `MC_replace_nofloor_lost` | Floor off, 3 nodes, three deaths | expects `AckedKept` to fail: each death is healed down to one node, which dies with the only copy |
 | `MC_replace_noone` | One off, 5 nodes | expects `OneAtATime` to fail: a dead node and one cut off leave together |
@@ -3442,7 +3442,7 @@ scenario of a key used before two nodes are frozen, failed 1 in 25 runs that way
 | `MC_lease_from_apply` (expect) | the lease counted from when the answer was applied | `Bounded` fails |
 | `MC_lease_feed_once` (expect) | a live feed allowed when it is opened and never asked again | `Bounded` fails |
 | `MC_gateway` | 2 nodes and a gateway, lease 2, ttl 1, 4 ticks (`SYMMETRY Perms`) | both hold (with CheckNo) |
-| `Nightly_gateway` | 2 nodes and a gateway, the key issued during the run, lease 2, ttl 1, 4 ticks, the two nodes taken as alike (`SYMMETRY Perms`) | `Bounded`, `GwBounded`, `NoFalseNo` hold, 30,801,178 distinct states, 8 min 21 s on 4 cores (the nightly job: all configs within 120 minutes) |
+| `Nightly_gateway` | 2 nodes and a gateway, the key issued during the run, lease 2, ttl 1, 4 ticks, the two nodes taken as alike (`SYMMETRY Perms`) | `Bounded`, `GwBounded`, `NoFalseNo` hold, 30,801,178 distinct states, 33 s |
 | `MC_gateway_for_good` (expect) | the gateway goes by a yes for good | `GwBounded` fails |
 | `MC_gateway_issued` | 1 node and a gateway, the key issued during the run, lease 2, ttl 1, 5 ticks | all three hold, 324,338 states |
 | `MC_gateway_stale_no` (expect) | no `CheckNo`: a node says no from its copy while its lease runs | `NoFalseNo` fails (asked before the issue, answered, the key issued, the answer applied, the gateway asks) |
@@ -3478,7 +3478,7 @@ that fails or takes `SAY_NO_MS` leaves the copy as it was, and the answer cannot
 
 Not verified: `NoFalseNo` over two nodes at a PR's bound (the PR config has one: the gateway
 asks one node at a time, so the second adds no answer it could be given, only a cut-off node to
-pass over); `Nightly_gateway` checks it over two, 30,801,178 states in 8 minutes. A client of a node itself,
+pass over); `Nightly_gateway` checks it over two, 30,801,178 states. A client of a node itself,
 not of a gateway, is not covered by CheckNo: `Node::authenticate` answers a key its copy does
 not hold "bad token" (it does not confirm on a hello), so a key presented to a node directly in
 the quarter of a lease after its issue can be refused there until that node's next
@@ -4428,12 +4428,13 @@ fsynced); a pass's sync, at its Beat, makes what is written stable, a crash take
 node back to what is stable, and retention trims only what is stable. A deferred fsync is
 not a step of its own: it only makes more stable. The other configs run without it, so
 their state counts are as before. `MC_archive_caching` (every rule on, under write
-caching: what `MC_archive` checks but Single, and Synced) passes: 18,883,256 distinct
-states, 253 s on 4 cores; without Bound, Synced fails at once.
+caching: what `MC_archive` checks but Single, and Synced) passes: 30,256,656 distinct
+states, 22 s; without Bound, Synced fails at once.
 
 With every rule on they hold: `MC_archive` (two nodes, a log of 2 sequences:
-11,595,352 distinct states, 150 s on 4 cores); the fourteen PR configs, 6 min 37 s. Nightly:
-`Nightly_archive` (two nodes, 3 sequences: 99,150,808 states, 24 min 29 s). Before
+18,391,176 distinct states, 13 s); the twenty PR configs, under 3 min. Nightly:
+`Nightly_archive` (two nodes, 3 sequences) needs more than 9.5 GB with this checker, and was
+not run to its end. Before
 the look was modelled (one check of First at every Put) the same bounds were 5,423,600
 states and three nodes of 2 sequences 50,089,740; with the look, three nodes of even one
 sequence had 25 million states on the queue after ten minutes and growing, and are not
