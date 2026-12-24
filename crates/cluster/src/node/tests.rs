@@ -9976,15 +9976,16 @@ mod props_reask {
         );
     }
 
-    /// A peer that answers every ask of its list by no list of its own (its config's).
-    async fn answers(l: tokio::net::TcpListener) {
+    /// A peer that answers every ask of its list with `list`.
+    async fn answers(l: tokio::net::TcpListener, list: Bytes) {
         while let Ok((mut s, _)) = l.accept().await {
+            let list = list.clone();
             tokio::spawn(async move {
                 let mut buf = BytesMut::new();
                 while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                     let (kind, body) = match f.kind {
                         Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
-                        _ => (Kind::ControlResp, super::list_answer()),
+                        _ => (Kind::ControlResp, list.clone()),
                     };
                     let mut out = BytesMut::new();
                     Frame::new(kind, f.req_id, body).encode_into(&mut out);
@@ -10022,16 +10023,63 @@ mod props_reask {
         let (first, second) = (up.next().unwrap(), up.next().unwrap());
         drop(up);
         drop(ls); // (the last two are down)
-        tokio::spawn(answers(first));
+        tokio::spawn(answers(first, super::list_answer()));
         let at = second.local_addr().unwrap();
         drop(second);
         assert!(!node.look(false).await, "looked by one peer of four");
         let second = tokio::net::TcpListener::bind(at).await.unwrap();
-        tokio::spawn(answers(second));
+        tokio::spawn(answers(second, super::list_answer()));
         for p in node.members().peers.iter() {
             *p.down_until.lock() = None;
         }
         assert!(node.look(false).await, "three of five are more than half");
+    }
+
+    /// Why (GroupMove rule `look_taken`, `MC_move_look_before`): one peer of three is enough, but
+    /// not of the four on the newer list that peer brings: it may be behind the other two, which
+    /// settled without either. The node goes by that list, and has not looked till it heard more
+    /// than half of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_takes_a_longer_list_has_not_looked_by_the_shorter_one() {
+        let mut ls = vec![];
+        for _ in 0..3 {
+            ls.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let at = |i: usize| format!("tcp://{}", ls[i].local_addr().unwrap());
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = (0..2)
+            .map(|i| PeerConfig {
+                id: i as u32 + 1,
+                domain: format!("d{i}"),
+                addr: at(i).parse().unwrap(),
+                group: None,
+            })
+            .collect();
+        let added = Member {
+            group: None,
+            id: 3,
+            domain: "d2".into(),
+            addr: at(2),
+        };
+        let node = Node::open(c).await.unwrap();
+        let m = node.members();
+        let r = ControlResp::Placement {
+            before: None,
+            version: 1,
+            nodes: m.nodes.iter().cloned().chain([added]).collect(),
+            rules: m.rules.clone(),
+            settled: true,
+            waits: vec![],
+        };
+        let said = Bytes::from(serde_json::to_vec(&r).unwrap());
+        let third = ls.pop().unwrap();
+        drop(ls.pop()); // (node 2 is down)
+        tokio::spawn(answers(ls.pop().unwrap(), said.clone()));
+        assert!(!node.look(false).await, "two of four");
+        assert_eq!(node.members().version, 1, "it goes by the newer list");
+        tokio::spawn(answers(third, said));
+        assert!(node.look(true).await, "three of four");
     }
 
     /// Why (OwnedWriter rule `restart_looks`; mesh.feature, "A reader with only a node that

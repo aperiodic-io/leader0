@@ -129,7 +129,7 @@ impl Model for GroupPlace {
 // ---------------------------------------------------------------------------
 
 const MOVE_NODES: usize = 5;
-const LISTS: usize = 3;
+const LISTS: usize = 4;
 /// `List::group` of a node the list leaves out.
 const OUT: u8 = u8::MAX;
 
@@ -203,6 +203,8 @@ fn flows(from: &List, to: &List, a: usize, b: usize) -> bool {
 ///   node does while `look_group` is not built, hears more than half of them, itself counted if it
 ///   is one. Off: one of them. Two nodes that lists left out while they were down then start by each
 ///   other's word alone, on lists the others have settled past (`EndCoversAcked`).
+/// - `look_taken`: they are more than half of the list it goes by once it took the newest it
+///   heard. Off: of the one it went by before, which may be shorter (`EndCoversAcked`).
 struct GroupMove {
     lists: [List; LISTS],
     latest: u8,
@@ -212,12 +214,13 @@ struct GroupMove {
     linked: bool,
     rules_all: bool,
     gate: bool,
-    /// `Give` is the controller's (`node::replacement`), which takes out one node: every other of
+    /// A `Give` that takes a node out is the controller's (`node::replacement`), one node a list: every other of
     /// the newest list goes by it, and has settled or waits only for that one.
     controller: bool,
     look_group: bool,
     look_alone: bool,
     look_half: bool,
+    look_taken: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -347,16 +350,17 @@ impl GroupMove {
     /// Whether `place` gives the next list: every node of the newest but one has settled under it.
     /// (A node an earlier list left out is not asked: it is on no `--cluster` any more.)
     fn gives(&self, s: &MoveState) -> bool {
-        if self.controller && s.given < self.latest {
+        let shorter = |v: u8| self.list(v).nodes() & !self.list(v + 1).nodes() != 0;
+        if self.controller && s.given < self.latest && shorter(s.given) {
             let (now, next) = (self.list(s.given).nodes(), self.list(s.given + 1).nodes());
             let (x, left) = (now & !next, now & next);
-            // (fault bound: the node gone does not hold the last copy that is up)
+            // (fault bounds: the node gone is down, and does not hold the last copy that is up)
             let last = s.acked && s.has & s.up & left == 0;
             let ready = |n| {
                 let settled = s.since[n] == 0 || self.settles_but(s, n, x);
                 has(s.up, n) && s.ver[n] == s.given && settled
             };
-            return x.count_ones() == 1 && !last && members(left).all(ready);
+            return x.count_ones() == 1 && x & s.up == 0 && !last && members(left).all(ready);
         }
         let settled = |n: &usize| has(s.up, *n) && s.ver[*n] == s.given && s.since[*n] == 0;
         let asked = self.list(s.given).nodes();
@@ -375,15 +379,20 @@ impl GroupMove {
                 .map(|p| s.ver[p])
                 .collect::<Vec<_>>()
         };
-        // (whichever of them it hears: the newest list of any that are more than half)
-        let half = |of: u8| {
-            let up: Vec<u8> = members(of & s.up).map(|p| s.ver[p]).collect();
-            let hears = |v: &u8| up.iter().filter(|p| *p <= v).count() as u32;
-            let enough = |v: &u8| 2 * hears(v) > of.count_ones();
-            up.iter().copied().filter(enough).collect::<Vec<_>>()
+        // (whichever of them it hears, `v` the newest list any of those goes by)
+        let by = |v: u8| {
+            members(s.up)
+                .filter(|&p| s.ver[p] <= v)
+                .fold(0, |m, p| m | 1 << p)
+        };
+        let enough = |v: u8| {
+            let of = self
+                .list(if self.look_taken { v } else { s.ver[n] })
+                .nodes();
+            v >= s.ver[n] && 2 * (by(v) & of).count_ones() > of.count_ones()
         };
         let any = || match self.look_half {
-            true => half(list.nodes()),
+            true => (members(s.up).map(|p| s.ver[p]).filter(|&v| enough(v))).collect(),
             false => heard(list.nodes()),
         };
         let group = list.of_group(list.group[n]);
@@ -1000,7 +1009,7 @@ const fn list(group: [u8; MOVE_NODES], weight: [u8; 3], rules: u8, stream: u8) -
 
 /// Nodes a, b, c in group 0 and e in group 2; the list leaves a out, and its streams stay in the
 /// group: {a, b} becomes {b, c}.
-const WITHIN: [List; LISTS] = [
+const WITHIN: [List; 3] = [
     list([0, 0, 0, OUT, 2], [3, 0, 1], 0, 0b00011),
     list([OUT, 0, 0, OUT, 2], [3, 0, 1], 0, 0b00110),
     list([OUT, 0, 0, OUT, 2], [3, 0, 1], 0, 0b00110),
@@ -1008,42 +1017,42 @@ const WITHIN: [List; LISTS] = [
 
 /// A group added: {a, b} of group 0 becomes {c, d} of group 1; e is in group 2, whose weight
 /// stays and which the new group takes streams from too.
-const ADDED: [List; LISTS] = [
+const ADDED: [List; 3] = [
     list([0, 0, OUT, OUT, 2], [2, 0, 1], 0, 0b00011),
     list([0, 0, 1, 1, 2], [2, 2, 1], 0, 0b01100),
     list([0, 0, 1, 1, 2], [2, 2, 1], 0, 0b01100),
 ];
 
 /// Group 1's weight raised, then put back: the stream goes to it and comes back.
-const BACK: [List; LISTS] = [
+const BACK: [List; 3] = [
     list([0, 0, 1, 1, OUT], [2, 1, 0], 0, 0b00011),
     list([0, 0, 1, 1, OUT], [2, 2, 0], 0, 0b01100),
     list([0, 0, 1, 1, OUT], [2, 1, 0], 0, 0b00011),
 ];
 
 /// The stream's class raised from two copies to three: {a, b} becomes {a, b, c}.
-const RAISED: [List; LISTS] = [
+const RAISED: [List; 3] = [
     list([0, 0, 0, OUT, 2], [3, 0, 1], 0, 0b00011),
     list([0, 0, 0, OUT, 2], [3, 0, 1], 1, 0b00111),
     list([0, 0, 0, OUT, 2], [3, 0, 1], 1, 0b00111),
 ];
 
 /// Nodes a, b, c in group 0: list 1 leaves a out, and list 2 has it back.
-const READD: [List; LISTS] = [
+const READD: [List; 3] = [
     list([0, 0, 0, OUT, OUT], [3, 0, 0], 0, 0b00011),
     list([OUT, 0, 0, OUT, OUT], [3, 0, 0], 0, 0b00110),
     list([0, 0, 0, OUT, OUT], [3, 0, 0], 0, 0b00011),
 ];
 
 /// Group 0 is a, d and e, and b is group 1: list 1 leaves a out, and list 2 has b in group 0.
-const REGROUP: [List; LISTS] = [
+const REGROUP: [List; 3] = [
     list([0, 1, OUT, 0, 0], [3, 1, 0], 0, 0b01001),
     list([OUT, 1, OUT, 0, 0], [3, 1, 0], 0, 0b11000),
     list([OUT, 0, OUT, 0, 0], [3, 0, 0], 0, 0b01010),
 ];
 
 /// Two of a group of four left out at once: {a, b} becomes {c, d}.
-const HALVED: [List; LISTS] = [
+const HALVED: [List; 3] = [
     list([0, 0, 0, 0, OUT], [4, 0, 0], 0, 0b00011),
     list([OUT, OUT, 0, 0, OUT], [4, 0, 0], 0, 0b01100),
     list([OUT, OUT, 0, 0, OUT], [4, 0, 0], 0, 0b01100),
@@ -1051,15 +1060,23 @@ const HALVED: [List; LISTS] = [
 
 /// One group, a cluster whose lists have none: list 1 leaves d out and list 2 leaves b out, and the
 /// stream goes from {a, b} to {a, c}.
-const DROPPED: [List; LISTS] = [
+const DROPPED: [List; 3] = [
     list([0, 0, 0, 0, OUT], [4, 0, 0], 0, 0b00011),
     list([0, 0, 0, OUT, OUT], [4, 0, 0], 0, 0b00011),
     list([0, OUT, 0, OUT, OUT], [4, 0, 0], 0, 0b00101),
 ];
 
+/// The same with a node added first: a, b and c, then d, then a is taken out, then b.
+const GROWN: [List; LISTS] = [
+    list([0, 0, 0, OUT, OUT], [4, 0, 0], 0, 0b00011),
+    list([0, 0, 0, 0, OUT], [4, 0, 0], 0, 0b00011),
+    list([OUT, 0, 0, 0, OUT], [4, 0, 0], 0, 0b00110),
+    list([OUT, OUT, 0, 0, OUT], [4, 0, 0], 0, 0b01100),
+];
+
 /// As a node settles and looks today, by every node of its lists, with groups or none, while the
 /// controller takes out one node after another.
-fn plain(lists: [List; LISTS], latest: u8) -> GroupMove {
+fn plain<const N: usize>(lists: [List; N], latest: u8) -> GroupMove {
     GroupMove {
         scoped: false,
         controller: true,
@@ -1068,9 +1085,9 @@ fn plain(lists: [List; LISTS], latest: u8) -> GroupMove {
     }
 }
 
-fn moves(lists: [List; LISTS], latest: u8, apart: Option<usize>) -> GroupMove {
+fn moves<const N: usize>(lists: [List; N], latest: u8, apart: Option<usize>) -> GroupMove {
     GroupMove {
-        lists,
+        lists: std::array::from_fn(|v| lists[v.min(N - 1)]),
         latest,
         apart,
         scoped: true,
@@ -1082,6 +1099,7 @@ fn moves(lists: [List; LISTS], latest: u8, apart: Option<usize>) -> GroupMove {
         look_group: true,
         look_alone: true,
         look_half: true,
+        look_taken: true,
     }
 }
 
@@ -1209,6 +1227,15 @@ pub fn cases() -> Vec<Case> {
             check_safety(&GroupMove {
                 look_half: false,
                 ..plain(DROPPED, 2)
+            })
+        }),
+        mv("groups/MC_move_look_grown", None, || {
+            check_safety(&plain(GROWN, 3))
+        }),
+        mv("groups/MC_move_look_before", Some("EndCoversAcked"), || {
+            check_safety(&GroupMove {
+                look_taken: false,
+                ..plain(GROWN, 3)
             })
         }),
         mv(
@@ -1361,8 +1388,10 @@ mod tests {
             ("groups/MC_group_move_forced", 0),
             ("groups/MC_group_move_look_alone", 0),
             ("groups/MC_group_move_look_any", 0),
-            ("groups/MC_move_look", 348_903),
+            ("groups/MC_move_look", 346_743),
             ("groups/MC_move_look_one", 0),
+            ("groups/MC_move_look_grown", 3_391_695),
+            ("groups/MC_move_look_before", 0),
         ]);
     }
 

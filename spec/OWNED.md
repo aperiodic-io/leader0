@@ -273,8 +273,8 @@ the stream's nodes by each list before go by it too, and each node of the list l
 going by that list or a newer one that owns the stream, kept while it is down). A node wiped and back on a config
 without the class takes no plain write before it goes by the newest list its peers do
 (`restart_looks`, Placement's rule), a node that starts empty among them: a node whose
-config names peers asks them for their lists before its first acknowledgement, and with no
-peer answering acknowledges nothing yet (`fresh` in `Node::open` only for a node with no
+config names peers asks them for their lists before its first acknowledgement, and with fewer
+than half answering acknowledges nothing yet (`fresh` in `Node::open` only for a node with no
 peers). `MC_owned_writer_class_wiped` (333,827 states) holds; the counterexample stays,
 `MC_owned_writer_class_wiped_fresh` (`restart_looks` off for a node that starts empty, as the
 code was) fails `ExclusiveMode`: such a node, wiped and back on a config without the class,

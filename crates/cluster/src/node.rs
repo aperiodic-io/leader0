@@ -1060,8 +1060,8 @@ impl<T: Tenancy> NodeOf<T> {
         // A node whose config names peers asks them all the same, before its first
         // acknowledgement: an operator's list may make a class owned that its config does not,
         // and one wiped and back would take a plain write of it by its config's list (OwnedWriter
-        // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). No peer answering, it
-        // acknowledges nothing yet.
+        // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). Till enough of them answer
+        // (`heard_half`) it acknowledges nothing.
         let unlisted = local.store.db().placement()?.is_none();
         let began_empty = unlisted && holds_nothing(&local);
         let fresh =
@@ -3132,7 +3132,7 @@ impl<T: Tenancy> NodeOf<T> {
             // (an answer that is not a list is none, as a peer that did not answer)
             let said = self.ask_list(p).await;
             self.heard_list(p.cfg.id, said.as_ref().map(|l| (l.key(), l.rules())));
-            said
+            Some((p.cfg.id, said?))
         });
         // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
         // list a majority already goes by)
@@ -3144,21 +3144,25 @@ impl<T: Tenancy> NodeOf<T> {
                 break;
             }
         }
-        // (more than half of its list, itself among them if it is on it: one peer may be as far
-        // behind as the node, GroupMove rule `look_half`, `MC_move_look_one`)
-        let mut looked = was || heard_half(heard.len(), m.member, m.nodes.len());
         // (a peer's config's list, version 0, is never adopted: no newer list to take)
+        let ids: Vec<u32> = heard.iter().map(|(id, _)| *id).collect();
         let newest = (heard.iter())
+            .map(|(_, l)| l)
             .filter(|l| l.version() != 0)
             .map(|l| l.rank())
             .max();
-        for (version, nodes, rules, before) in heard.into_iter().filter_map(|l| l.sent()) {
+        for (version, nodes, rules, before) in heard.into_iter().filter_map(|(_, l)| l.sent()) {
             let _ = self.adopt_after(version, nodes, rules, before).await;
         }
         // (and it goes by the newest list it heard: one it could not take, a list over a plain
         // batch of a class it makes owned among them, leaves it on its own, by which it
         // acknowledges nothing, rule `restart_looks`; the refusal says why in its log)
         let now = self.members();
+        // (more than half of the list it goes by now, itself among them if it is on it: one peer
+        // may be as far behind as the node, GroupMove rules `look_half`, `MC_move_look_one`, and
+        // `look_taken`, `MC_move_look_before`. Short of it, the next look asks that list's nodes)
+        let on = now.nodes.iter().filter(|n| ids.contains(&n.id)).count();
+        let mut looked = was || heard_half(on, now.member, now.nodes.len());
         if !was && newest.is_some_and(|r| r > rank(now.version, &now.nodes, &now.rules)) {
             looked = false;
         }

@@ -276,13 +276,17 @@ node).
 
 Once open, a node whose config names peers acknowledges no append until more than half of the
 nodes of its list, itself among them, have said which list they go by, and goes by the newest it
-hears (`Node::look`; `leader0_looked` is 1 once it has). One other node is enough of a list of two
-or three; of five, two are. A peer that was down as long as the node may be as far behind.
+hears (`Node::look`; `leader0_looked` is 1 once it has). If that list is another, more than half of
+its nodes have to be heard too. One other node is enough of a list of two or three, two of four or
+five, and a node its list leaves out does not count itself. A peer that was down as long as the node may be as far behind.
 That holds for every start, a new or wiped node's first included: such a node may be on a
 config older than its cluster's list, which can make a class of streams owned. With fewer
 answering it acknowledges nothing (`Unknown`, which a client sends again) and keeps asking
 under the peer timeouts; it does not fall back to its config's list. A new cluster's first
 appends wait one list round trip for this. A node with no peers is not held.
+**Limitation:** half of a cluster that restarts does not serve: of four nodes started again, two that
+are up refuse writes, and reads that find nothing more, till a third is. Two that have not
+restarted since go on.
 
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 

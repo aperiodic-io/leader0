@@ -3403,6 +3403,12 @@ mod model_wiped_fence {
         }
     }
 
+    /// Whether node `i` has heard enough of its list since it started (`Node::look`).
+    fn looked(nodes: &Nodes, i: usize) -> bool {
+        let m = nodes[i].as_ref().unwrap().local.metrics();
+        m.lines().any(|l| l == "leader0_looked 1")
+    }
+
     /// A stream that node `on` holds, and none of `off` does.
     async fn placed(c: &Cluster, on: usize, off: &[usize]) -> String {
         for i in 0.. {
@@ -3521,6 +3527,10 @@ mod model_wiped_fence {
         assert!(joins.adopt_list(1, list.collect(), rules).await.unwrap());
         start(&c, &mut nodes, 2).await;
         assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        assert!(
+            looked(&nodes, 2),
+            "it is refused for its fence, not for its look"
+        );
         start(&c, &mut nodes, 1).await;
         // (node 1 is asked once its link is back)
         let mut said = AckStatus::Unknown;
@@ -3565,6 +3575,10 @@ mod model_wiped_fence {
         let wiped = nodes[2].as_ref().unwrap();
         assert!(wiped.adopt_list(1, list, rules).await.unwrap());
         assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        assert!(
+            looked(&nodes, 2),
+            "it is refused for its fence, not for its look"
+        );
     }
 
     /// The nodes `up` go by list `version`, of the nodes `on`, a stream on `copies` of them.
@@ -3622,12 +3636,13 @@ mod model_wiped_fence {
     /// nodes of the list before it may hold its fence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wiped_node_alone_with_a_stream_asks_the_nodes_of_the_list_before() {
-        let mut c = cluster_of(4, 3).await;
+        // (nodes 3 and 4 stay up, more than half with node 2, and hold none of `s`)
+        let mut c = cluster_of(5, 3).await;
         let mut s = String::new();
         for i in 0.. {
             s = format!("wiped/{i}");
             let ids = c.mc.nodes_of(&s, 0).await.unwrap();
-            if ids[0].1 == 2 && ids.iter().all(|x| x.1 != 3) {
+            if ids[0].1 == 2 && ids.iter().all(|x| x.1 < 3) {
                 break;
             }
         }
@@ -3636,9 +3651,13 @@ mod model_wiped_fence {
         wipe(&c, &mut nodes, 2).await;
         stop(&mut nodes, 0).await;
         stop(&mut nodes, 1).await;
-        list(&c, &nodes, &[3], 1, &[0, 1, 2, 3], 1).await;
+        list(&c, &nodes, &[3, 4], 1, &[0, 1, 2, 3, 4], 1).await;
         start(&c, &mut nodes, 2).await;
         assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        assert!(
+            looked(&nodes, 2),
+            "it is refused for its fence, not for its look"
+        );
         start(&c, &mut nodes, 0).await;
         start(&c, &mut nodes, 1).await;
         let mut said = AckStatus::Unknown;

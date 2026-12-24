@@ -159,7 +159,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
 
   # The list a node adopted (crates/models/src/mesh_b.rs, the reader across a move): a node of
   # this release reads the previous release's record of it (placement format 4), and a node
-  # restarted with what it held answers no read with nothing more till it heard a peer. Reads
+  # restarted with what it held answers no read with nothing more till it heard its peers. Reads
   # stay whole through the upgrade, and the node is caught up again soon.
   @cluster
   Scenario: A node upgraded in a cluster that adopted a list reads whole, and is caught up again within seconds

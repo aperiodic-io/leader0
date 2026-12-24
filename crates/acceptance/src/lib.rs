@@ -1681,7 +1681,7 @@ pub async fn its_node_is(w: &mut Mesh, k: String, stream: String, how: String) {
     match how.as_str() {
         "stopped" => stop(w, i).await,
         "started" => start(w, i).await,
-        // (a node with peers acknowledges nothing till one answered it, `restart_looks`)
+        // (a node with peers acknowledges nothing till enough answered it, `restart_looks`)
         "started and has heard its peers" => {
             start(w, i).await;
             looked_within(w, i, 10).await;
@@ -8197,7 +8197,7 @@ pub async fn place_owned(w: &mut Mesh, n: usize, class: String) {
     tokio::time::sleep(Duration::from_secs(3)).await;
 }
 
-/// A node restarted with what it held says nothing more of a stream till it heard a peer
+/// A node restarted with what it held says nothing more of a stream till it heard half its list
 /// (Placement rule `restart_looks`): it has, within the bound (`leader0_looked`).
 /// A read of a stream it holds nothing of has a node that has not looked ask (an append does
 /// too): a node whose repair passes do not run looks at a client's first request.
@@ -8209,7 +8209,7 @@ pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     while metric(w, node, "leader0_looked").await != 1 {
         assert!(
             Instant::now() < deadline,
-            "node {node} has not heard a peer"
+            "node {node} has not heard enough of its list"
         );
         let read = Control::ReadCursor {
             stream: "nothing-yet".into(),
