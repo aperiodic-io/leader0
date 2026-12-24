@@ -3606,6 +3606,86 @@ mod props_placement {
         );
     }
 
+    /// Why (Caching rule `follows`, `caching_restart/MC_caching_restart_unfollowed`): with write
+    /// caching a power loss takes what a node had not fsynced, batches it confirmed among them. A
+    /// reader that asks it and an empty node, while the one that holds the batch does not answer,
+    /// is not told that it has all of the stream: the node says so again once it followed its peers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_caching_node_back_from_a_power_cut_tells_no_reader_it_is_caught_up() {
+        for cut in [false, true] {
+            let mut c = cluster(3, &DOMAINS[..3]);
+            for cfg in &mut c.cfgs {
+                (cfg.flush_delay_ms, cfg.flush_bytes) = (60_000, 1 << 30);
+            }
+            let mc = client(&c).await;
+            let mut nodes: Vec<Option<Arc<Node>>> = vec![];
+            for i in 0..3 {
+                nodes.push(Some(start(&c, i).await));
+            }
+            for (i, n) in nodes.iter().enumerate() {
+                looked(&mc, i, n.as_ref().unwrap()).await;
+            }
+            // (node 0's disk as it is before the append: what a power cut leaves of it)
+            nodes[0].take().unwrap().shutdown().await;
+            let dir = c.cfgs[0].data_dir.clone();
+            let kept = dir.with_extension("kept");
+            let cp = |from: &std::path::Path, to: &std::path::Path| {
+                let ok = std::process::Command::new("cp")
+                    .arg("-a")
+                    .arg(from)
+                    .arg(to)
+                    .status();
+                assert!(ok.unwrap().success());
+            };
+            cp(&dir, &kept);
+            nodes[0] = Some(start(&c, 0).await);
+            looked(&mc, 0, nodes[0].as_ref().unwrap()).await;
+            nodes[2].take().unwrap().shutdown().await;
+            let log = LogId {
+                stream: "feed".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode_keyed(&log, 0, &[(1, b"k", b"x")]).unwrap();
+            let f = mc.call(0, Kind::Append, encode_append(2, &b)).await;
+            let ack = leader0_cluster::node::parse_frame_ack(&f.unwrap()).unwrap();
+            assert_eq!((ack.status, ack.nodes), (AckStatus::Ok, vec![0, 1]));
+            nodes[0].take().unwrap().shutdown().await;
+            if cut {
+                std::fs::remove_dir_all(&dir).unwrap();
+                cp(&kept, &dir);
+            }
+            for i in [0, 2] {
+                nodes[i] = Some(start(&c, i).await);
+                looked(&mc, i, nodes[i].as_ref().unwrap()).await;
+            }
+            // (the one node that holds it does not answer for a while)
+            nodes[1].take().unwrap().shutdown().await;
+            let addrs: Vec<String> = c.addrs.iter().map(|a| a.to_string()).collect();
+            let sdk = leader0_client::Client::connect(&addrs, "secret-token").unwrap();
+            let mut r = sdk.consumer_at("feed", leader0_client::Cursor::new());
+            let got = r.poll(1 << 20).await.map(|e| e.len());
+            match cut {
+                false => assert_eq!(got.unwrap(), 1, "node 0 holds it"),
+                true => assert!(got.is_err(), "told it has all: {got:?}"),
+            }
+            // (it answers again, and node 0 follows both others)
+            nodes[1] = Some(start(&c, 1).await);
+            let n0 = nodes[0].as_ref().unwrap();
+            // (a peer that stopped is marked down for a while)
+            let mut errors = vec![];
+            for _ in 0..200 {
+                errors = n0.repair_pass().await.1;
+                if errors.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(events(&mc, 0, "feed").await, 1, "cut: {cut}");
+        }
+    }
+
     /// The events of the stream a node serves from the start (a dropped one is not one).
     async fn events(mc: &MeshClient, node: usize, stream: &str) -> usize {
         let (mut cursor, mut total): (WireCursor, usize) = (vec![], 0);

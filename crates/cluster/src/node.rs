@@ -26,6 +26,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod catch_up;
 mod fences;
 mod follow;
 mod list_streams;
@@ -885,6 +886,8 @@ pub struct NodeOf<T: Tenancy> {
     /// The list it was under (`Members::key`): a pass that ends as another list is adopted
     /// says nothing of that one.
     filled: parking_lot::Mutex<Option<(u64, u64)>>,
+    /// What it follows after a run with write caching before it says that it has all of a stream.
+    catch_up: catch_up::CatchUp,
     /// The lists the node went by since it last settled, before the one it goes by
     /// (`PlacementFile::since`).
     since: parking_lot::Mutex<Vec<Listed>>,
@@ -1170,6 +1173,7 @@ impl<T: Tenancy> NodeOf<T> {
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             filled: Default::default(),
+            catch_up: catch_up::CatchUp::new((local.wal.stats.was_caching).load(Ordering::Relaxed)),
             looked: std::sync::atomic::AtomicBool::new(fresh),
             unfenced: std::sync::atomic::AtomicBool::new(unfenced),
             fences_from: Default::default(),
@@ -1214,6 +1218,12 @@ impl<T: Tenancy> NodeOf<T> {
         });
         let ext: std::sync::Weak<dyn ext::Ext> = Arc::downgrade(&node) as _;
         let _ = node.local.ext.set(ext);
+        if node.catch_up.behind() {
+            tracing::warn!(
+                "its last run wrote with write caching (flush_delay_ms): it tells no reader that \
+                 it has all of a stream till it followed the stream's other nodes"
+            );
+        }
         // a list adopted and not yet followed to the end (the node stopped on the way): its
         // peers' logs are followed from their start again, as when it was adopted
         if !handed_off {
@@ -2392,6 +2402,14 @@ impl<T: Tenancy> NodeOf<T> {
             .collect();
         lists.iter_mut().for_each(|l| l.sort_unstable());
         lists
+    }
+
+    /// The stream's nodes but this one, by each of `owner_lists`.
+    fn others(&self, stream: &str) -> Ids {
+        let me = self.local.cfg.id;
+        (self.owner_lists(stream).into_iter().flatten())
+            .filter(|&id| id != me)
+            .collect()
     }
 
     /// The stream's nodes by each list since the node last settled, and how many of
@@ -4079,8 +4097,24 @@ impl<T: Tenancy> NodeOf<T> {
             tracing::warn!("the peers' fences: {e:#}");
         }
         let m = self.members();
-        let (more, follow_errors, waits) = self.follow_peers(&m).await;
-        fetched += more;
+        // (after a run with write caching the first only tells them of this start: the second counts,
+        // for the streams on none that did not answer too)
+        let (mut follow_errors, mut waits) = Default::default();
+        for _ in 0..=usize::from(self.catch_up.behind()) {
+            let more;
+            (more, follow_errors, waits) = self.follow_peers(&m).await;
+            fetched += more;
+        }
+        if self.since.lock().is_empty()
+            && self
+                .catch_up
+                .end(&m.peers.iter().map(|p| p.cfg.id).collect())
+        {
+            tracing::info!(
+                "it followed every other node since its run with write caching: it counts toward \
+                 the end of every stream again"
+            );
+        }
         errors.extend(follow_errors);
         self.settle_contested().await;
         // (what it heard of its config's list, recorded once it agrees: `agreed`)
@@ -4605,6 +4639,8 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             // (ListChange rule `fewer_silent`)
             || !self.fewer(stream).is_empty()
             || !self.config_agrees()
+            // (Caching rule `follows`)
+            || (self.catch_up.behind() && self.catch_up.lacks(&self.others(stream)))
     }
 
     fn list_key(&self) -> (u64, u64) {

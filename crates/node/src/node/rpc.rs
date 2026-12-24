@@ -872,7 +872,8 @@ impl<A: Addon> LocalNode<A> {
             "this node {says} stream {stream:?}: it is new to it since it last settled, or the \
              stream was on more nodes then; or it has not heard more than half of its list's nodes \
              since it started, or goes by its config's list and has not heard a majority of that \
-             list go by it"
+             list go by it; or it ran with write caching (flush_delay_ms) and has not followed \
+             each other node of the stream since it started"
         );
         // (a list taken since the request came, by that look or meanwhile: ListChange rule `still_on`)
         ensure!(

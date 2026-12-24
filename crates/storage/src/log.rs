@@ -204,6 +204,9 @@ pub struct Stats {
     /// counted, and reads as nothing once its header is gone).
     pub recovery_truncated_records: u64,
     pub recovery_truncated_bytes: u64,
+    /// The run before this open wrote with write caching (`Manifest::caching`): what it had
+    /// acknowledged and not fsynced may be lost.
+    pub was_caching: bool,
     pub spare_hits: u64,
     pub roll_stalls: u64,
     pub recycled: u64,
@@ -2514,6 +2517,7 @@ impl Log {
                 bound: Log::unsynced_bound(&log.cfg),
             });
             let was = std::mem::replace(&mut manifest.caching, run);
+            log.stats.was_caching = was.is_some();
             // (a log filled without caching has no room to say that it is written with it: it
             // is written without for this run, an fsync per group, which promises more)
             if !manifest.fits() {
