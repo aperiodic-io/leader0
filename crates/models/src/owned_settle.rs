@@ -951,6 +951,35 @@ mod tests {
         assert_eq!(config.asks(0), (ABC, 0b11111));
     }
 
+    /// Why (`asks_owned`): a node that was away hears of the stream from one with an owner's log
+    /// of it, the older or the newest, and from one with its batch; not from one that was away
+    /// too, nor one that gave the stream up. Off, from the batch alone.
+    #[test]
+    fn a_node_that_was_away_hears_of_the_stream_from_one_with_a_log_of_it() {
+        let learns = |r, change: fn(&mut State), from| {
+            let m = OwnedSettle {
+                r,
+                ckpts: false,
+                dies: false,
+                old: ABC,
+                new: 0b11001,
+                away: 0b00011,
+                trims: true,
+            };
+            let mut s = State::default();
+            change(&mut s);
+            m.learns(&s, 0, from)
+        };
+        let off = off(|r| r.asks_owned = false);
+        let log = |s: &mut State| s.nodes[1].log = true;
+        let batch = |s: &mut State| s.nodes[1].batch = true;
+        assert!(learns(ALL, |_| {}, 0b00100) && !learns(off, |_| {}, 0b00100));
+        assert!(!learns(ALL, |_| {}, 0b11010));
+        assert!(!learns(ALL, |s| s.nodes[2].released = true, 0b11110));
+        assert!(learns(ALL, log, 0b00010) && !learns(off, log, 0b00010));
+        assert!(learns(ALL, batch, 0b00010) && learns(off, batch, 0b00010));
+    }
+
     /// Why (`keeps_ckpt`): a copy brings its checkpoint, and one without drops none; off, it is
     /// dropped whatever either had.
     #[test]
