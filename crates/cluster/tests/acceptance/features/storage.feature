@@ -25,7 +25,7 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
 
   @node
   Scenario: A producer that compresses its batches with zstd is read by every reader, across a node's restart
-    Expected: a producer set to zstd (`Producer::set_batch_codec`) stores its batches as PCZ3, which the
+    Expected: a producer set to zstd (`Producer::set_batch_codec`) stores its batches as PCZ7, which the
     node takes and serves as it does lz4's; one whose zstd block does not decompress is refused.
     Given a 1-node cluster with 1 MiB segments
     When the SDK sends events of 300, 40, 1 KiB to stream "zstd-1" as a chunked producer that compresses its batches with zstd

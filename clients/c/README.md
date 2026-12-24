@@ -19,7 +19,7 @@ the same build from the tarball's directory (`cmake -S leader0-client-c-<version
 | CMake option | Default | |
 |---|---|---|
 | `LEADER0_TLS` | `AUTO` | `tls://` nodes, by OpenSSL. `ON` requires it, `OFF` leaves it out (a `tls://` node is `L0_UNSUPPORTED`) |
-| `LEADER0_ZSTD` | `AUTO` | PCZ3 and PCZ5 batches (every Go and Rust producer's default), by libzstd. Without it a zstd batch read is `L0_UNSUPPORTED`; a producer writes PCB3 |
+| `LEADER0_ZSTD` | `AUTO` | PCZ7 batches (every Go and Rust producer's default), by libzstd. Without it a zstd batch read is `L0_UNSUPPORTED`; a producer writes PCB4 |
 | `LEADER0_SANITIZE` | `OFF` | ASan and UBSan |
 | `LEADER0_FUZZ` | `OFF` | the libFuzzer targets (clang) |
 
@@ -93,7 +93,7 @@ whole programs. The header documents every call.
   thread its own client: a node serves many connections.
 - **Not here (yet)**, which the Go and Rust SDKs have: a producer's coalescing of flushes into
   one batch while acks are out, a reader's dedup window of ids it delivered, the fold of a cursor
-  of more than 1024 writer logs (past 4096 a poll is refused), and a producer's lz4 (PCZ4
+  of more than 1024 writer logs (past 4096 a poll is refused), and a producer's lz4 (PCZ6
   batches read).
 
 ## Tests

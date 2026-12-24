@@ -2150,6 +2150,12 @@ func (s *seen) admit(key []byte, now uint64) bool {
 	return fresh
 }
 
+// holds says whether it holds the id by a copy within the window of now.
+func (s *seen) holds(id, now uint64) bool {
+	at, ok := s.ids[id]
+	return ok && max(now, at)-min(now, at) < uint64(s.window.Milliseconds())
+}
+
 // index is admit that counts no copy: a rebuild's, which indexes what it reads back. Rule window
 // gap (crates/models/src/dedup_read.rs): a copy is one within the window of the one held,
 // whichever came first (a node's batches past the cursor may be older than ones read back before
@@ -2165,7 +2171,7 @@ func (s *seen) index(key []byte, now uint64) bool {
 	}
 	s.order = s.order[n:]
 	id := idDigest(key)
-	if at, ok := s.ids[id]; ok && max(now, at)-min(now, at) < w {
+	if s.holds(id, now) {
 		return false
 	}
 	s.ids[id] = now
@@ -2179,6 +2185,24 @@ func (s *seen) index(key []byte, now uint64) bool {
 		s.overflowed += uint64(n)
 	}
 	return true
+}
+
+// indexBack indexes the ids of b's events before to, a batch a rebuild reads back, but for those
+// the position says were missed (rules missed and jumped, crates/models/src/chunked_read.rs). One
+// this node had dropped is indexed too (rule indexed): the consumer is past it, and was delivered
+// it elsewhere if its position says nothing.
+func (s *seen) indexBack(b *batch, to, now uint64, missed Missed) {
+	l := Log{b.log.Writer, b.log.Epoch}
+	for i, e := range b.events {
+		if k := b.keys[i]; len(k) > 0 && e.Seq < to && !missed.says(l, e.Seq) {
+			s.index(k, now)
+		}
+	}
+	for _, g := range b.gone {
+		if len(g.key) > 0 && g.seq < to && !missed.says(l, g.seq) {
+			s.index(g.key, now)
+		}
+	}
 }
 
 // forget lets the id go if it holds it by that entry still (not by a later copy it kept).
@@ -2446,15 +2470,19 @@ func (c *Consumer) take(body []byte, times []uint64) ([]Event, int, error) {
 		}
 		// (retention took what is between: rule jumped, crates/models/src/chunked_read.rs)
 		if b.first > from {
-			if c.missed == nil {
-				c.missed = Missed{}
-			}
-			c.missed.add(l, b.first)
+			c.miss(l, b.first)
 		}
 		for i, e := range b.events {
 			key := b.keys[i]
 			if e.Seq >= from && (c.seen == nil || len(key) == 0 || c.seen.admit(key, now)) {
 				out = append(out, e)
+			}
+		}
+		// (rule dropped: its node held it as a duplicate, and another may hold this batch whole;
+		// an event it had from another copy is not missed)
+		for _, g := range b.gone {
+			if g.seq >= from && c.seen != nil && !c.seen.holds(idDigest(g.key), now) {
+				c.miss(l, 0, g.seq)
 			}
 		}
 		c.cursor[l] = b.end
@@ -2623,13 +2651,7 @@ func (c *Consumer) readBackFrom(ctx context.Context, node int, at func(int, uint
 				past += len(b.events)
 			} else {
 				now := c.seen.at(times, nth-1)
-				for i, e := range b.events {
-					// (not one the position says was missed: rules missed and jumped,
-					// crates/models/src/chunked_read.rs)
-					if k := b.keys[i]; len(k) > 0 && e.Seq < to && !c.missed.says(l, e.Seq) {
-						c.seen.index(k, now)
-					}
-				}
+				c.seen.indexBack(b, to, now, c.missed)
 				if b.end >= to {
 					delete(backTo, l)
 				}
@@ -2651,6 +2673,14 @@ func (c *Consumer) Cursor() Cursor {
 		cur[l] = s
 	}
 	return cur
+}
+
+// miss adds to what the consumer missed.
+func (c *Consumer) miss(l Log, floor uint64, seqs ...uint64) {
+	if c.missed == nil {
+		c.missed = Missed{}
+	}
+	c.missed.add(l, floor, seqs...)
 }
 
 // Missed is what the consumer's position is past and it did not have (a copy): keep it beside a

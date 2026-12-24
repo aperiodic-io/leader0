@@ -2310,12 +2310,34 @@ impl Seen {
 
     /// Indexes the ids of `b`'s events before `to`, a batch a rebuild reads back, but for those
     /// the consumer's position says it missed (rule `missed`, crates/models/src/chunked_read.rs):
-    /// a copy of one is one it has yet to deliver.
+    /// a copy of one is one it has yet to deliver. One this node had dropped is indexed too (rule
+    /// `indexed`): the consumer is past it, and was delivered it elsewhere if its position says
+    /// nothing.
     fn index_back(&mut self, b: &Batch, to: u64, now: u64, missed: &cursor::Missed) {
         let log = &b.id.log;
-        for (seq, key) in (b.id.first_seq..to).zip(b.keys()) {
-            if let Some(k) = key.filter(|_| !missed.says(&log.writer, log.epoch, seq)) {
-                self.index(k, now);
+        let kept = (b.id.first_seq..).zip(b.keys());
+        let kept = kept.filter_map(|(seq, key)| Some((seq, key?)));
+        for (seq, key) in kept.chain(b.dropped()).filter(|e| e.0 < to) {
+            if !missed.says(&log.writer, log.epoch, seq) {
+                self.index(key, now);
+            }
+        }
+    }
+
+    /// Whether it holds the id by a copy within the window of `now`.
+    fn holds(&self, id: u64, now: u64) -> bool {
+        let w = self.window.as_millis() as u64;
+        self.ids.get(&id).is_some_and(|&at| now.abs_diff(at) < w)
+    }
+
+    /// Says in `missed` which events of `b` from `from` on the node held as duplicates dropped,
+    /// and the consumer has not delivered from another copy (rule `dropped`,
+    /// crates/models/src/chunked_read.rs): another node may hold this batch whole.
+    fn dropped(&self, b: &Batch, from: u64, now: u64, missed: &mut cursor::Missed) {
+        let log = &b.id.log;
+        for (seq, key) in b.dropped().filter(|e| e.0 >= from) {
+            if !self.holds(proto::id_digest(key), now) {
+                missed.add(&log.writer, log.epoch, seq);
             }
         }
     }
@@ -2340,7 +2362,7 @@ impl Seen {
             }
         }
         let id = proto::id_digest(key);
-        if self.ids.get(&id).is_some_and(|&at| now.abs_diff(at) < w) {
+        if self.holds(id, now) {
             return false;
         }
         self.ids.insert(id, now);
@@ -2869,6 +2891,7 @@ impl<R: Rebuild> Consumer<R> {
                         let now = seen.at(times, nth);
                         let key = |e: &Event| keys[(e.seq - b.id.first_seq) as usize];
                         out.extend(events.filter(|e| key(e).is_none_or(|k| seen.admit(k, now))));
+                        seen.dropped(&b, from, now, &mut self.missed);
                     }
                     None => out.extend(events),
                 }
@@ -2922,6 +2945,9 @@ impl<R: Rebuild> Consumer<R> {
                 }
                 out.extend(whole);
             }
+            if let Some((seen, _, now)) = &seen {
+                seen.dropped(&b, from, *now, &mut self.missed);
+            }
             out.extend(a.read_to(b.end_seq()));
             let at = a.boundary().unwrap_or(b.end_seq());
             self.resume.insert(b.id.log.clone(), at);
@@ -2938,8 +2964,8 @@ impl<R: Rebuild> Consumer<R> {
     }
 
     /// What is before `cursor` and the consumer did not have: events of several chunks it began
-    /// inside or read from a node that had lost their start, and what retention took before it
-    /// read it. `commit` stores it with the position; a caller that keeps `cursor` itself keeps
+    /// inside or read from a node that had lost their start, what retention took before it read
+    /// it, and what a node held as a duplicate dropped, of an event it had from no other copy. `commit` stores it with the position; a caller that keeps `cursor` itself keeps
     /// it beside that, both as of one moment.
     pub fn missed(&self) -> &cursor::Missed {
         &self.missed
@@ -3733,8 +3759,8 @@ mod props {
         );
     }
 
-    /// Why: a producer's batches go with the block it is set to (zstd by default: PCZ3, lz4:
-    /// PCZ2, none), and read back as sent: a producer set to zstd that wrote lz4 would store 1.5 times the
+    /// Why: a producer's batches go with the block it is set to (zstd by default: PCZ7, lz4:
+    /// PCZ6, none), and read back as sent: a producer set to zstd that wrote lz4 would store 1.5 times the
     /// bytes it was asked to save.
     #[tokio::test]
     async fn a_producer_compresses_its_batches_as_it_is_set_to() {
@@ -7378,6 +7404,37 @@ mod model_chunked_read {
         assert_eq!(got.len(), 1);
     }
 
+    /// Why (rule `dropped`, crates/models/src/chunked_read.rs): a mirrored feed drops most of one
+    /// producer's events, and a position names few it missed before it falls to a floor. An
+    /// event dropped whose other copy the reader delivered within the window is not missed; one
+    /// it has not, or had longer ago, or before where it reads from, is told apart.
+    #[test]
+    fn a_dropped_event_is_missed_only_if_no_other_copy_was_delivered() {
+        let plain = |w: &str, ids: &[&str]| {
+            let evs: Vec<_> = (ids.iter())
+                .map(|i| (i.as_bytes().to_vec(), b"p".to_vec()))
+                .collect();
+            batch(w, 0, &evs)
+        };
+        let b = Batch::parse(plain("b", &["x", "y", "z"])).unwrap();
+        let b = b.without(&[true, true, false]).unwrap();
+        for (from, apart, want) in [
+            (0, 0, vec![1]),
+            (0, 60_000, vec![0, 1]),
+            (2, 60_000, vec![]),
+        ] {
+            let mut c = reader(false);
+            c.set_chunked(false);
+            c.cursor
+                .insert(Batch::parse(b.clone()).unwrap().id.log, from);
+            let bs = [plain("a", &["x"]), b.clone()];
+            let evs = c.take(answer(&bs), Some(&[1, 1 + apart])).unwrap().unwrap();
+            assert_eq!(evs.len(), 2, "x of a, z of b");
+            let missed: Vec<u64> = (0..3).filter(|&s| c.missed().says("b", 1, s)).collect();
+            assert_eq!(missed, want, "from {from}, {apart} ms apart");
+        }
+    }
+
     /// Why: a position may be inside a batch. The events from it on are not delivered yet: one
     /// that claimed its id at the start would be skipped when it is read, and lost.
     #[test]
@@ -7502,6 +7559,100 @@ mod model_chunked_read {
             prop_assert!(c.refused().is_none());
             for (i, &n) in got.iter().enumerate().filter(|(i, _)| sizes[*i] > 0) {
                 prop_assert_eq!(n, whole[i] as usize, "event {}", i);
+            }
+        }
+
+        /// Why (rule `dropped`, crates/models/src/chunked_read.rs): nodes may hold one batch with
+        /// different events dropped, and one may drop a duplicate before it has the copy that
+        /// was kept. A reader of such a node that goes on at another, where the batch is whole,
+        /// delivers every event once, one it was served dropped too; and its position says it
+        /// missed none it had already delivered. The node its window is rebuilt from may have
+        /// dropped any of the events it is past.
+        #[test]
+        fn an_event_dropped_at_one_node_is_delivered_once_from_another(
+            sizes in prop::collection::vec(1usize..14, 1..5),
+            sent in prop::collection::vec(prop::collection::vec(any::<prop::sample::Index>(), 0..6), 2..4),
+            drops in prop::collection::vec(any::<bool>(), 18),
+            back in prop::collection::vec(any::<bool>(), 8),
+            read in prop::collection::vec(any::<prop::sample::Index>(), 3),
+            per_batch in 1usize..4,
+            chunked in any::<bool>(),
+        ) {
+            let payload = |i: usize| vec![i as u8; sizes[i]];
+            let sent: Vec<Vec<usize>> = (sent.iter())
+                .map(|l| l.iter().map(|e| e.index(sizes.len())).collect()).collect();
+            let reader = || {
+                let mut c = reader(false);
+                c.set_chunked(chunked);
+                c
+            };
+            // one copy of each event at least is dropped nowhere
+            let mut dropped: Vec<Vec<bool>> = (sent.iter().enumerate())
+                .map(|(w, l)| (0..l.len()).map(|n| drops[w * 6 + n]).collect()).collect();
+            for i in 0..sizes.len() {
+                let at: Vec<_> = (0..sent.len()).flat_map(|w| (0..sent[w].len()).map(move |n| (w, n)))
+                    .filter(|&(w, n)| sent[w][n] == i).collect();
+                if let Some(&(w, n)) = at.first().filter(|_| at.iter().all(|&(w, n)| dropped[w][n])) {
+                    dropped[w][n] = false;
+                }
+            }
+            let (mut whole, mut first) = (vec![], vec![]);
+            for (w, l) in sent.iter().enumerate() {
+                let (mut log, mut drop) = (vec![], vec![]);
+                for (n, &i) in l.iter().enumerate() {
+                    let id = format!("id{i}");
+                    match chunked {
+                        true => log.extend(cut(&id, &payload(i))),
+                        false => log.push((id.into_bytes(), payload(i))),
+                    }
+                    drop.resize(log.len(), false);
+                    drop[log.len() - 1] = dropped[w][n]; // (the event's last chunk)
+                }
+                let mut here = vec![];
+                for (n, (c, d)) in log.chunks(per_batch).zip(drop.chunks(per_batch)).enumerate() {
+                    let b = batch(&format!("w{w}"), n * per_batch, c);
+                    here.push(Batch::parse(b.clone()).unwrap().without(d).unwrap());
+                    whole.push(b);
+                }
+                here.truncate(read[w].index(here.len() + 1));
+                first.extend(here);
+            }
+            let mut got = vec![0; sizes.len()];
+            let count = |evs: Vec<Event>, got: &mut Vec<usize>| evs.iter().for_each(|e| {
+                let i = (0..sizes.len()).find(|&i| e.payload[..] == payload(i)[..]);
+                got[i.expect("never sent")] += 1;
+            });
+            let mut c = reader();
+            count(c.take(answer(&first), None).unwrap().unwrap_or_default(), &mut got);
+            // (sent once here and delivered: nothing of it is missed)
+            if first.iter().all(|b| Batch::parse(b.clone()).unwrap().dropped().next().is_none())
+                && !chunked
+            {
+                prop_assert_eq!(c.missed(), &cursor::Missed::default());
+            }
+            let (at, missed) = (c.cursor().clone(), c.missed().clone());
+            let mut c = reader();
+            c.set_missed(missed.clone());
+            let to = |b: &Batch| at.get(&b.id.log).copied().unwrap_or(0);
+            for b in &whole {
+                let b = Batch::parse(b.clone()).unwrap();
+                if b.id.first_seq < to(&b) {
+                    let n = b.count as usize;
+                    let gone: Vec<bool> = (0..n).map(|i| back[i % back.len()]).collect();
+                    let b = Batch::parse(b.without(&gone).unwrap()).unwrap();
+                    let seen = c.seen.as_mut().unwrap();
+                    seen.index_back(&b, to(&b).min(b.end_seq()), wall_ms(), &missed);
+                }
+            }
+            whole.retain(|b| {
+                let b = Batch::parse(b.clone()).unwrap();
+                b.end_seq() > to(&b)
+            });
+            (c.cursor, c.resume) = (at.clone(), at);
+            count(c.take(answer(&whole), None).unwrap().unwrap_or_default(), &mut got);
+            for (i, &n) in got.iter().enumerate() {
+                let any = sent.iter().flatten().any(|&x| x == i);
+                prop_assert_eq!(n, any as usize, "event {}", i);
             }
         }
     }

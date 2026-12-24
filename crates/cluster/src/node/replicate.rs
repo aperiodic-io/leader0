@@ -41,12 +41,6 @@ impl<T: Tenancy> NodeOf<T> {
             ack.status = AckStatus::Unknown;
             return ack;
         }
-        // (one it takes by an earlier list alone is one it hands off again, though it handed the
-        // stream off before: `hand_off` goes by `leaving`, and the model's Release by what the
-        // node holds, whenever)
-        if !self.holds(&batch.id.log.stream) {
-            self.leaving.lock().insert(batch.id.log.stream.to_string());
-        }
         ack.crc = ack_crc(batch.ident()); // the origin compares identities, not the rewritten bytes' CRC
         if self.local.orphan(&batch) {
             tracing::debug!(
@@ -132,6 +126,11 @@ impl<T: Tenancy> NodeOf<T> {
                 ack.status = AckStatus::Unknown;
                 return ack;
             }
+        }
+        // (a list may have come while it waited to be stored)
+        if !self.still_takes(&batch.id.log.stream) {
+            ack.status = AckStatus::Unknown;
+            return ack;
         }
         // the peer holds what it sent, in the incarnation its link's hello said (`Node::append`
         // writes before it fans out; RepairSkip's `from_b`): its repair need not be told of it.
@@ -320,6 +319,14 @@ impl<T: Tenancy> NodeOf<T> {
         bits.extend(also.iter().map(|_| 0));
         let (id, end) = (batch.id.clone(), batch.end_seq());
         let accept = batch.accept_ms.unwrap_or(0);
+        // with write caching, the start of each peer it goes to, and its domain: what a peer
+        // confirms and then loses to a power loss is no copy (`Fanout::restarted`)
+        let starts: Vec<(u32, u64, u64)> = match self.local.cfg.flush_delay_ms {
+            0 => vec![],
+            _ => (targets.iter().chain(&also).zip(&bits[1..]))
+                .map(|(p, &bit)| (p.cfg.id, bit, self.asker_of(p.cfg.id)))
+                .collect(),
+        };
         let mut peers: FuturesUnordered<BoxFuture<'static, (u32, u64, Result<Ack>)>> = targets
             .into_iter()
             .chain(also)
@@ -342,6 +349,7 @@ impl<T: Tenancy> NodeOf<T> {
             .collect();
         let fanned_out = !peers.is_empty();
         let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
+        fan.bit = bits[0];
         let by_lists = all.is_empty();
         fan.joint = match by_lists {
             true => self.joint(&batch.id.log.stream, copies),
@@ -377,8 +385,16 @@ impl<T: Tenancy> NodeOf<T> {
                         fan.on_remote(pid, bit, r)
                     }
                 };
-                // (acknowledged by the lists it goes by now too: one it took since the append began
-                // counts, Placement rule `list_at_ack`. A peer's later answer may meet it yet)
+                let said = said.filter(|_| reply.is_none()).and_then(|a| {
+                    // (Caching rule `by_start`; a refusal stands whoever started again)
+                    match a.is_success() && fan.restarted(&starts, |p| self.asker_of(p)) {
+                        true => fan.try_quorum(),
+                        false => Some(a),
+                    }
+                });
+                // (acknowledged by the lists it goes by now too, by the copies left: one it took
+                // since the append began counts, Placement rule `list_at_ack`. A peer's later
+                // answer may meet it yet)
                 let said = said.filter(|a| {
                     !(a.is_success() && by_lists)
                         || self.by_lists_now(&batch.id.log.stream, copies, &a.nodes)
@@ -712,6 +728,13 @@ pub(super) fn replicate_one(origin: u32, b: &Batch) -> (Kind, Bytes) {
     (Kind::ReplicateTimed, body)
 }
 
+/// Whether a peer whose identity was `was` and is `now` (`Node::asker_of`) has not started again:
+/// a start's is a random number, to which the streams it gives up since are added. One not heard
+/// before (0) may have.
+fn same_start(was: u64, now: u64) -> bool {
+    was == now || (was != 0 && now.wrapping_sub(was) < 1 << 32)
+}
+
 /// Each node's failure domain as a bit, the domains numbered as `domains` first names them: at
 /// most `MAX_DOMAINS`, as a stream is on no more (`Members::new`).
 fn domain_bits(domains: &[String]) -> Vec<u64> {
@@ -730,6 +753,8 @@ fn domain_bits(domains: &[String]) -> Vec<u64> {
 /// failure domain (`domain_bits`) and by node.
 struct Fanout {
     my_id: u32,
+    /// This node's domain (`restarted`).
+    bit: u64,
     copies: u8,
     /// The stream's nodes by each list since this node last settled, and how many of each
     /// must confirm too (Placement rule `joint_ack`: `Node::joint`).
@@ -749,6 +774,7 @@ impl Fanout {
     fn new(my_id: u32, copies: u8, crc: u64) -> Self {
         Self {
             my_id,
+            bit: 0,
             copies,
             joint: vec![],
             crc,
@@ -815,6 +841,22 @@ impl Fanout {
                 None
             }
         }
+    }
+
+    /// Counts no more what a peer confirmed that has started again since the append began, by
+    /// `starts` (each peer, its domain and its start then) and its start `now`: whether any had.
+    /// (Caching rule `by_start`, crates/models/src/caching_restart.rs)
+    fn restarted(&mut self, starts: &[(u32, u64, u64)], now: impl Fn(u32) -> u64) -> bool {
+        let again =
+            |&&(p, _, was): &&(u32, u64, u64)| self.nodes.contains(&p) && !same_start(was, now(p));
+        let gone: Vec<u32> = starts.iter().filter(again).map(|s| s.0).collect();
+        if gone.is_empty() {
+            return false;
+        }
+        self.nodes.retain(|id| !gone.contains(id));
+        let left = starts.iter().filter(|s| self.nodes.contains(&s.0));
+        self.domains = left.fold(if self.mine { self.bit } else { 0 }, |d, s| d | s.1);
+        true
     }
 
     fn try_quorum(&self) -> Option<Ack> {
@@ -1507,6 +1549,166 @@ mod props {
             u64::MAX,
             "acknowledged, still hidden while peer 3 is out"
         );
+    }
+
+    /// Why (Caching rule `by_start`, `caching_restart/MC_caching_restart_any_start`): with write
+    /// caching a peer may confirm a batch, lose it to a power loss and be back, all before this
+    /// node's own write is done. What it confirmed before its start is no copy: the append is
+    /// acknowledged only with another peer's. A peer whose identity moved on because it gave
+    /// streams up (`Node::asker`) did not start again. Without write caching nothing is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // (the held commit is the test: the WAL thread waits)
+    async fn what_a_peer_confirmed_before_it_started_again_is_no_copy_with_write_caching() {
+        let start = 7 << 40;
+        for (caching, heard, now, other, ok) in [
+            (true, None, None, false, true),
+            (true, Some(start), Some(start), false, true),
+            (true, Some(start), Some(start + 3), false, true),
+            (true, Some(start), Some(9 << 40), false, false),
+            (true, None, Some(start), false, false),
+            (true, Some(start), Some(9 << 40), true, true),
+            (false, Some(start), Some(9 << 40), false, true),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+            c.peers = vec![
+                peer(1, Some(true), 0).await,
+                peer(2, other.then_some(true), 0).await,
+            ];
+            (c.target_copies, c.segment_size, c.rpc_timeout_ms) = (3, 1 << 20, 20_000);
+            c.flush_delay_ms = if caching { 60_000 } else { 0 };
+            let node = Node::open(c).await.unwrap();
+            node.askers.lock().extend(heard.map(|h| (1, h)));
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let bytes = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+            // (its own write waits: written by the callers with write caching, else by the WAL
+            // thread)
+            let own = (caching.then(|| node.local.wal.hold()), {
+                let stats = &node.local.wal.stats;
+                (!caching).then(|| stats.commit.lock())
+            });
+            let n = node.clone();
+            let append = tokio::spawn(async move { n.append(2, bytes).await });
+            let want = 1 + other as usize;
+            let confirmed = || node.acked.lock().get(&log).map_or(0, |peers| peers.len()) == want;
+            for _ in 0..20_000 {
+                if confirmed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(confirmed(), "the peers did not confirm");
+            node.askers.lock().extend(now.map(|h| (1, h)));
+            drop(own);
+            let ack = append.await.unwrap();
+            let status = match ok {
+                true => AckStatus::Ok,
+                false => AckStatus::Unknown,
+            };
+            let case = (caching, heard, now, other);
+            assert_eq!(ack.status, status, "{case:?}: {ack:?}");
+            let lost = caching && now.is_some_and(|n| heard.is_none_or(|h| n - h > 3));
+            assert_eq!(ack.nodes.contains(&1), !lost, "{case:?}: {ack:?}");
+        }
+    }
+
+    /// Why (Caching rule `by_start` and Placement rule `list_at_ack` in one append): the lists its
+    /// node goes by at the ack count the copies left once a peer that started again counts no
+    /// more. By the copies before, the peer that lost the batch would stand for the new list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // (the held write is the test)
+    async fn the_lists_at_the_ack_count_no_copy_of_a_peer_that_started_again() {
+        for (again, ok) in [(false, true), (true, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+            c.peers = vec![peer(1, Some(true), 0).await, peer(2, Some(true), 0).await];
+            (c.target_copies, c.segment_size, c.rpc_timeout_ms) = (3, 1 << 20, 2000);
+            c.flush_delay_ms = 60_000;
+            let node = Node::open(c).await.unwrap();
+            node.askers.lock().insert(1, 7 << 40);
+            let third = peer(3, None, 0).await;
+            let mut list = node.members().nodes.clone();
+            list.retain(|m| m.id != 2);
+            list.push(Member {
+                id: 3,
+                domain: third.domain,
+                addr: third.addr.to_string(),
+                group: None,
+            });
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let bytes = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+            let own = node.local.wal.hold();
+            let n = node.clone();
+            let append = tokio::spawn(async move { n.append(2, bytes).await });
+            let confirmed = || node.acked.lock().get(&log).map_or(0, |peers| peers.len()) == 2;
+            for _ in 0..2000 {
+                if confirmed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(confirmed(), "the peers did not confirm");
+            // (peers 1 and 2 hold it: {0, 1, 3} has two copies while peer 1 has its own)
+            assert!(node.adopt(1, list).await.unwrap());
+            if again {
+                node.askers.lock().insert(1, 9 << 40);
+            }
+            drop(own);
+            let ack = append.await.unwrap();
+            let want = match ok {
+                true => AckStatus::Ok,
+                false => AckStatus::Unknown,
+            };
+            assert_eq!(ack.status, want, "peer 1 started again: {again}: {ack:?}");
+        }
+    }
+
+    /// Why (Caching rule `by_start`): a peer's identity moves on by one for each stream it gives
+    /// up, and is another number altogether once it starts again.
+    #[test]
+    fn a_peer_s_start_is_told_from_the_streams_it_gave_up() {
+        let start = 7 << 40;
+        for (was, now, same) in [
+            (start, start, true),
+            (start, start + 1, true),
+            (start, start + (1 << 32) - 1, true),
+            (start, start + (1 << 32), false),
+            (start, start - 1, false),
+            (u64::MAX, 0, true),
+            (0, 0, true),
+            (0, 1, false),
+        ] {
+            assert_eq!(same_start(was, now), same, "{was} {now}");
+        }
+    }
+
+    /// Why (Caching rule `by_start`): once a peer that started again counts no more, the domains
+    /// are of those left, two in one domain counted once.
+    #[test]
+    fn the_domains_left_are_those_of_the_nodes_that_did_not_start_again() {
+        let starts = [(1, 0b10, 5), (2, 0b10, 5), (3, 0b100, 5)];
+        for (gone, nodes, domains) in [
+            (0, vec![0, 1, 2, 3], 0b111u64),
+            (1, vec![0, 2, 3], 0b111),
+            (2, vec![0, 1, 3], 0b111),
+            (3, vec![0, 1, 2], 0b11),
+        ] {
+            let mut f = Fanout::new(0, 2, 0);
+            (f.bit, f.mine) = (1, true);
+            f.holds(0, 1);
+            starts.iter().for_each(|s| f.holds(s.0, s.1));
+            let any = f.restarted(&starts, |p| if p == gone { 9 << 40 } else { 5 });
+            assert_eq!(any, gone != 0);
+            assert_eq!((&f.nodes, f.domains), (&nodes, domains), "{gone}");
+        }
     }
 
     /// Why (Placement rule `list_at_ack`, `mesh/MC_move_in_flight`): a reader goes by any list of

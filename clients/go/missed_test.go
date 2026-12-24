@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
 	"slices"
 	"sync"
@@ -235,6 +236,82 @@ func TestARewindKeepsWhatWasMissedBefore(t *testing.T) {
 	for _, answers := range [][]placed{{{r: *n.kept}, old}, {old, {r: *n.kept}}} {
 		if b, _ := json.Marshal(newestPosition(answers).Missed); string(b) != want {
 			t.Fatalf("beside a position of the generation before: %s", b)
+		}
+	}
+}
+
+// Why (rule dropped, crates/models/src/chunked_read.rs): a mirrored feed drops most of one
+// producer's events, and a position names few it missed before it falls to a floor. An event
+// dropped whose other copy the reader delivered within the window is not missed; one it has not,
+// or had longer ago, or before where it reads from, is told apart. Compressed or not.
+func TestADroppedEventIsMissedOnlyIfNoOtherCopyWasDelivered(t *testing.T) {
+	for _, codec := range []BatchCodec{Uncompressed, LZ4} {
+		plain := func(w string, ids ...string) []byte {
+			var evs []pending
+			for _, id := range ids {
+				evs = append(evs, pending{time: 1, key: []byte(id), payload: []byte("p")})
+			}
+			b, err := encodeBatch(logID{"s", w, 1}, 0, evs, codec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		// x and y dropped, as a node rewrites the batch (Batch::without)
+		b := plain("b", "x", "y", "z")
+		le, out := binary.LittleEndian, slices.Clone(b[:4+2+1+2+1+28])
+		at := len(out)
+		if codec == LZ4 {
+			out = b[:len(b)-4]
+			for i := range 2 {
+				le.PutUint32(out[at+4+i*15+10:], 1|dropped)
+			}
+		} else {
+			for i := range 2 {
+				ev := slices.Clone(b[at+i*16 : at+i*16+15])
+				le.PutUint32(ev[10:], tombstone)
+				out = append(out, ev...)
+			}
+			out = append(out, b[at+32:len(b)-4]...)
+		}
+		b = le.AppendUint32(out, crc32.Checksum(out, castagnoli))
+		for _, c := range []struct {
+			from, apart uint64
+			want        []uint64
+		}{{0, 0, []uint64{1}}, {0, 60_000, []uint64{0, 1}}, {2, 60_000, nil}} {
+			l := Log{"b", 1}
+			r := &Consumer{stream: "s", cursor: Cursor{l: c.from}, seen: newSeen(60_000, 100)}
+			var body []byte
+			for _, x := range [][]byte{plain("a", "x"), b} {
+				body = append(le.AppendUint32(body, uint32(len(x))), x...)
+			}
+			evs, _, err := r.take(body, []uint64{1, 1 + c.apart})
+			if err != nil || len(evs) != 2 || evs[1].Seq != 2 {
+				t.Fatalf("%v %v", evs, err)
+			}
+			var missed []uint64
+			for seq := range uint64(3) {
+				if r.missed.says(l, seq) {
+					missed = append(missed, seq)
+				}
+			}
+			if !slices.Equal(missed, c.want) {
+				t.Errorf("codec %v from %d, %d ms apart: %v, want %v", codec, c.from, c.apart, missed, c.want)
+			}
+			// a window rebuilt from this node: past a dropped event, the position says it was
+			// missed or it was delivered, from here or not, and its other copy is skipped
+			p, err := parseBatch(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again := newSeen(60_000, 100)
+			again.indexBack(p, 2, 1, r.missed)
+			for seq, id := range []string{"x", "y", "z"} {
+				had := seq < 2 && !r.missed.says(l, uint64(seq))
+				if got := !again.index([]byte(id), 1); got != had {
+					t.Errorf("codec %v from %d: %s held after a rebuild %v, want %v", codec, c.from, id, got, had)
+				}
+			}
 		}
 	}
 }

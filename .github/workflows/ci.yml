@@ -43,6 +43,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo fmt --all --check
+      - run: scripts/locks.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # (`test = false` keeps the acceptance suites out of `--all-targets`)
       - run: cargo clippy -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings

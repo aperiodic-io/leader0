@@ -53,7 +53,7 @@ group** commits positions.
 | Lists of streams ask one peer after another, and two silent nodes fail them | confirmed | `streams_of_all`, `crates/cluster/src/node.rs:1131` |
 | A hand-off sends a batch per request | partly addressed: 64 at once, one stream at a time; #128 models several | `hand_off_stream`, `crates/cluster/src/node.rs:3076` |
 | Control-plane state of 12 MiB in one message | confirmed | `MAX_STATE_BYTES`, `crates/cluster/src/control.rs:63` |
-| Batches as JSON arrays | addressed for peers of protocol 11 on; protocols 9 and 10 still get JSON | `encode_owner`, `proto.rs:2062`; `Control::Own`, `proto.rs:1829` |
+| Batches as JSON arrays | addressed | `encode_owner`, `crates/wire/src/proto.rs` |
 | Control events recognised by their payload | confirmed for readers; no safety rule rests on it | `ControlEvent::parse`, `crates/wire/src/owned.rs` |
 | Large events rebuilt in the reader's memory | confirmed, up to 256 MiB for each writer log | `crates/wire/src/chunks.rs` |
 
@@ -462,7 +462,7 @@ two domains are down and it is refused.
   checkpoint (`Control::Own`'s `ckpt`), and a hand-off is advice that fences nothing. A node parses
   one event when it looks for the latest checkpoint or hand-off, not each event it stores. The fix
   is a flag in the batch. Add it at the next change of the batch format, not as a format change of
-  its own: `PCB3` allowed no rollback, and another would cost every operator the same. The event's
+  its own: `PCB4` reads nothing before it, and another would cost every operator the same. The event's
   key cannot carry it, since readers take a key as a dedup id.
 - **Large events.** A reader holds one whole event per writer log, up to 256 MiB. The Rust SDK can
   already hand over its parts as they arrive (`Consumer::set_parts`). Document that as the way to

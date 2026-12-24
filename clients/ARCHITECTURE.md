@@ -12,7 +12,7 @@ name or the class.
 
 | Layer | What it owns | Its rules |
 |---|---|---|
-| **codec** | frames ↔ bytes; batches (PCB1..3, PCZ2..5), control JSON, owner frames, xxh3, dedup keys | versioned by magic and peer protocol; every length a claim checked before anything is sized from it; damage refused with `Protocol`, nothing else (R14) |
+| **codec** | frames ↔ bytes; batches (PCB4, PCZ6, PCZ7), control JSON, owner frames, xxh3, dedup keys | versioned by magic and peer protocol; every length a claim checked before anything is sized from it; damage refused with `Protocol`, nothing else (R14) |
 | **connection** | one socket to one node: TCP or TLS, the hello (token, peer protocol), request ↔ answer by `req_id`, each request's deadline, live feeds on their request's id | a hello refused or unanswered, and an older protocol, fail the dial (R10); any failure closes the socket, and every request on it fails |
 | **mesh** | the client's nodes: routing a stream to `xxh3_64(stream) % n` (R17), discovering a stream's nodes (`nodes`), failover, backoff, quorums | a request that reached no node is `NotSent` (R5); one sent and not answered may have been applied (R6, R7); an append goes on to the next node with its very bytes (R1, R2) |
 | **producer** | one writer log (stream, writer, epoch): numbering, batching, the window of batches out, `flush` / `sync` | a batch's identity is (stream, writer, epoch, first_seq) (R1); outcomes oldest first (R9); a refusal ends the epoch, and the producer goes on in a new one from sequence 0 (R9), past the newest epoch of its writer a node names after a fence (R18) |
@@ -124,5 +124,5 @@ request that wrote this file.
 | G10 | C, TypeScript, Python | a group's position merges by the higher generation, then the furthest per log, not as Go's `newestPosition` does; the root cause is the missing cursor fold (`normalPosition`, its marks), which only Go and Rust have | #17 |
 | G12 | Go | an owner's append no node could be dialled for is `ErrOutcomeUnknown`, and stops the owner (R8: it was sent nothing) | #19 |
 | G13 | C | an owner's append no node could be dialled for is `L0_IO`, and stops the owner (R8) | #20 |
-| G14 | C, Python | no LZ4 writer (PCZ4 is read): conformance scenario C07 runs the codecs the client writes and names `lz4` skipped | #21 |
+| G14 | C, Python | no LZ4 writer (PCZ6 is read): conformance scenario C07 runs the codecs the client writes and names `lz4` skipped | #21 |
 | G11 | Rust, Go, C | no acceptance suite enumerating `conformance/scenarios.json` | #18 |

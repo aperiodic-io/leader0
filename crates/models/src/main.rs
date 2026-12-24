@@ -10,6 +10,7 @@
 mod append_many;
 mod archive;
 mod archive_pack;
+mod caching_restart;
 mod chunked_dedup;
 mod chunked_read;
 mod client;
@@ -117,6 +118,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(skips::cases());
     out.extend(start_time::cases());
     out.extend(chunked_read::cases());
+    out.extend(caching_restart::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
     out.extend(control::cases());
@@ -214,10 +216,11 @@ mod tests {
                 ("append_many", append_many::cases().len(), 7),
                 ("archive", archive::cases().len(), 21),
                 ("archive_pack", archive_pack::cases().len(), 21),
+                ("caching_restart", caching_restart::cases().len(), 9),
                 ("dedup_gap", dedup_gap::cases().len(), 9),
                 ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
-                ("chunked_read", chunked_read::cases().len(), 8),
+                ("chunked_read", chunked_read::cases().len(), 11),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
@@ -251,7 +254,7 @@ mod tests {
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("mesh_a", mesh_a::cases().len(), 65),
-                ("mesh_b", mesh_b::cases().len(), 65),
+                ("mesh_b", mesh_b::cases().len(), 72),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("labels", labels::cases().len(), 6),

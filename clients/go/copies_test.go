@@ -177,7 +177,7 @@ func BenchmarkProducerAndSubscriberPath(b *testing.B) {
 // header claimed 2^32-16 events was sized from that count before the header was checked, and
 // the client ran out of memory on 36 bytes (for every format: the compressed one's columns too).
 func TestABatchCutShortAfterItsCountIsRefusedWithoutSizingAnything(t *testing.T) {
-	for _, magic := range []string{"PCB3", "PCZ5"} {
+	for _, magic := range []string{"PCB4", "PCZ7"} {
 		b := []byte(magic)
 		for _, n := range []string{"s", "w"} {
 			b = binary.LittleEndian.AppendUint16(b, uint16(len(n)))

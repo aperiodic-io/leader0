@@ -10,11 +10,11 @@ Python 3.10 or later and is typed (`mypy --strict` clean).
 pip install "leader0-client[zstd]"   # (the extra: zstd batches before Python 3.14)
 ```
 
-zstd batches (PCZ3, PCZ5) are every Go and Rust producer's default. The client reads and writes
+zstd batches (PCZ7) are every Go and Rust producer's default. The client reads and writes
 them with the standard library's `compression.zstd` from Python 3.14, and with
 [`zstandard`](https://pypi.org/project/zstandard/) (the `zstd` extra) before it. Without either,
-a zstd batch read raises `Unsupported`, and a producer writes uncompressed batches (PCB3).
-`leader0_client.codec.HAS_ZSTD` says which one you have. LZ4 batches (PCZ2, PCZ4) are read in
+a zstd batch read raises `Unsupported`, and a producer writes uncompressed batches (PCB4).
+`leader0_client.codec.HAS_ZSTD` says which one you have. LZ4 batches (PCZ6) are read in
 pure Python.
 
 The package is `leader0-client`, imported as `leader0_client`: the name every Leader0 SDK has

@@ -373,6 +373,13 @@ impl<A: Addon> LocalNode<A> {
         let mut storage = cfg.storage();
         storage.progress = rec.steps.clone();
         let wal = open_wal(storage, cfg.commit_delay(), WAL_PATIENCE).await?;
+        oldest_batch_reads(&wal.reader).with_context(|| {
+            format!(
+                "{}: another release's batches (run that release on them, or start this one on \
+                 an empty data directory)",
+                cfg.data_dir.join("log").display()
+            )
+        })?;
         rec.phase("streams database", "databases", 1);
         let alone = cfg.alone;
         let mut dedup = cfg

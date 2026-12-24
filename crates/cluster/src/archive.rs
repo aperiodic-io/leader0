@@ -2400,6 +2400,12 @@ mod props {
             prop_assert_eq!(passed(object(), lossy).ok(), lossy.then_some(None));
             let store = || Err::<u8, _>(anyhow::Error::from(lost()));
             prop_assert!(passed(store(), lossy).is_err());
+            // (nor batches of another release: they are whole, and no damage to go on past)
+            let mut old = b"PCB3".to_vec();
+            old.resize(40, 0);
+            old.extend_from_slice(&crc32c::crc32c(&old).to_le_bytes());
+            let old = Batch::parse(old.into()).unwrap_err();
+            prop_assert!(passed(Err::<u8, _>(old.context("a chunk")), lossy).is_err());
         }
     }
 }

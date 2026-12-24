@@ -21,6 +21,12 @@
 //!   missed    the position says which events the consumer passed over without having them whole,
 //!             and the rebuild claims the ids of all but those. Off: Read
 //!   jumped    those include what a consumer behind retention's cut went on past, unread. Off: Read
+//!   dropped   and an event of one chunk the node it read held as a duplicate dropped, `B` being
+//!             stored (`Batch::without`): another node may hold that batch whole, and be the one
+//!             a start reads back from. Off: Read
+//!   indexed   a start that reads back `A` dropped claims its id as one read whole does
+//!             (`Seen::index_back`): the consumer is past it, and had it elsewhere if its
+//!             position says nothing. Off: Once
 //!
 //! Invariants:
 //!   Once  the consumer delivers the event from one copy at most, over what its commit covers and
@@ -49,6 +55,8 @@ struct State {
     inside: bool,
     missed: bool,
     said: bool,
+    /// Whether the consumer read `A` as dropped.
+    dropped: bool,
 }
 
 struct ChunkedRead {
@@ -59,6 +67,10 @@ struct ChunkedRead {
     rebuild: bool,
     missed: bool,
     jumped: bool,
+    dropped: bool,
+    indexed: bool,
+    /// Whether a node may hold `A` dropped.
+    drops: bool,
 }
 
 impl Model for ChunkedRead {
@@ -101,6 +113,14 @@ impl Model for ChunkedRead {
                 out.push(ns);
             }
         }
+        // the consumer reads `A` at a node that holds it as a duplicate of `B`, dropped
+        if self.drops && s.at[A] == s.cut && s.at[A] < s.stored[A] && s.stored[1] == self.chunks {
+            let mut ns = *s;
+            ns.at[A] += 1;
+            ns.dropped = true;
+            ns.missed |= self.dropped;
+            out.push(ns);
+        }
         // retention
         if s.cut < s.stored[A] {
             out.push(State {
@@ -124,24 +144,32 @@ impl Model for ChunkedRead {
         ns.said = s.missed;
         out.push(ns);
         // a start from it: what was delivered past it is delivered again, as ever
-        let mut ns = *s;
-        (ns.at, ns.head, ns.seen) = (s.committed, [false; 2], false);
-        ns.missed = s.said;
-        for c in 0..2 {
-            let past = s.committed[c] == self.chunks;
-            ns.delivered[c] &= past;
-            // (a tail claims, its head read back or not: the position says what was missed)
-            let said = self.missed && c == A && s.said;
-            ns.seen |= self.rebuild && past && !said;
+        // (read back from a node that holds `A` whole, or dropped as a duplicate of `B`)
+        for gone in [false, true] {
+            if gone && !(self.drops && s.stored == [self.chunks; 2]) {
+                continue;
+            }
+            let mut ns = *s;
+            (ns.at, ns.head, ns.seen) = (s.committed, [false; 2], false);
+            ns.missed = s.said;
+            for c in 0..2 {
+                let past = s.committed[c] == self.chunks;
+                ns.delivered[c] &= past;
+                // (a tail claims, its head read back or not: the position says what was missed)
+                let said = self.missed && c == A && s.said;
+                let read = c != A || !gone || self.indexed;
+                ns.seen |= self.rebuild && past && !said && read;
+            }
+            out.push(ns);
         }
-        out.push(ns);
     }
 
     fn check_inv(&self, s: &State, _: bool) -> Result<(), &'static str> {
         if s.delivered == [true; 2] {
             return Err("Once");
         }
-        let past = |c: usize| s.at[c] == self.chunks && !(c == A && (s.cut > 0 || s.inside));
+        let past =
+            |c: usize| s.at[c] == self.chunks && !(c == A && (s.cut > 0 || s.inside || s.dropped));
         if (past(0) || past(1)) && s.delivered == [false; 2] {
             return Err("Read");
         }
@@ -150,7 +178,7 @@ impl Model for ChunkedRead {
 }
 
 /// The rules, `off` turned off, over events of so many chunks.
-fn run(chunks: u8, off: &str) -> CheckResult {
+fn run(chunks: u8, drops: bool, off: &str) -> CheckResult {
     check_safety(&ChunkedRead {
         chunks,
         window: off != "window",
@@ -158,6 +186,9 @@ fn run(chunks: u8, off: &str) -> CheckResult {
         rebuild: off != "rebuild",
         missed: off != "missed",
         jumped: off != "jumped",
+        dropped: off != "dropped",
+        indexed: off != "indexed",
+        drops,
     })
 }
 
@@ -172,25 +203,32 @@ pub fn cases() -> Vec<Case> {
     };
     let (once, read) = (Some("Once"), Some("Read"));
     vec![
-        case("chunked/MC_chunked_read", None, || run(2, "")),
+        case("chunked/MC_chunked_read", None, || run(2, false, "")),
         case("chunked/MC_chunked_read_no_window", once, || {
-            run(2, "window")
+            run(2, false, "window")
         }),
         case("chunked/MC_chunked_read_tail_claims", read, || {
-            run(2, "complete")
+            run(2, false, "complete")
         }),
         case("chunked/MC_chunked_read_no_rebuild", once, || {
-            run(2, "rebuild")
+            run(2, false, "rebuild")
         }),
         case("chunked/MC_chunked_read_missed_unsaid", read, || {
-            run(2, "missed")
+            run(2, false, "missed")
         }),
         case("chunked/MC_chunked_read_jump_unsaid", read, || {
-            run(2, "jumped")
+            run(2, false, "jumped")
         }),
-        case("chunked/MC_chunked_read_one", None, || run(1, "")),
+        case("chunked/MC_chunked_read_one", None, || run(1, false, "")),
         case("chunked/MC_chunked_read_one_jump_unsaid", read, || {
-            run(1, "jumped")
+            run(1, false, "jumped")
+        }),
+        case("chunked/MC_chunked_read_dropped", None, || run(1, true, "")),
+        case("chunked/MC_chunked_read_drop_unsaid", read, || {
+            run(1, true, "dropped")
+        }),
+        case("chunked/MC_chunked_read_drop_unindexed", once, || {
+            run(1, true, "indexed")
         }),
     ]
 }
@@ -209,6 +247,9 @@ mod tests {
             rebuild: true,
             missed: true,
             jumped: true,
+            dropped: true,
+            indexed: true,
+            drops: false,
         };
         for at in [[2, 0], [0, 2]] {
             let s = State {
@@ -238,6 +279,9 @@ mod tests {
             ("chunked/MC_chunked_read_jump_unsaid", read, 330),
             ("chunked/MC_chunked_read_one", None, 40),
             ("chunked/MC_chunked_read_one_jump_unsaid", read, 40),
+            ("chunked/MC_chunked_read_dropped", None, 74),
+            ("chunked/MC_chunked_read_drop_unsaid", read, 69),
+            ("chunked/MC_chunked_read_drop_unindexed", once, 66),
         ];
         assert_eq!(got, want);
     }

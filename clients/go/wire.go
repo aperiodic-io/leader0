@@ -3,14 +3,15 @@ package leader0
 // Leader0's native wire formats, as leader0's crates/wire/src/proto.rs and rpc.rs define them (src/proto.rs and src/rpc.rs here).
 //
 //	frame := u32 len | u8 kind | u64 req_id | body           (len covers kind..body)
-//	batch := "PCB3" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
+//	batch := "PCB4" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
 //	       | u32 count | u64 ident | count * (u64 time | u16 key_len | u32 payload_len | key | payload)
 //	       | u32 crc32c(everything before)
-//	PCZ4:  header as PCB3 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
+//	PCZ6:  header as PCB4 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
 //	       | u32 block_len | lz4 block of every payload | u32 crc32c
-//	PCZ5:  PCZ4 with the block one zstd frame (a producer's `batch_codec: zstd`)
-//	PCB2, PCZ2, PCZ3: the same with a u32 ident (format 2, before an earlier change), still read; PCB1:
-//	no keys and no ident.
+//	PCZ7:  PCZ6 with the block one zstd frame (a producer's `batch_codec: zstd`)
+//	An event dropped as a duplicate keeps its key: in a PCB4, payload_len 2^32-1 and no payload;
+//	in a compressed batch, payload_len's top bit set, its bytes still in the block.
+//	The formats before (PCB1 to PCB3, PCZ2 to PCZ5) are refused, naming their version.
 //
 // All integers are little-endian. Control requests and responses are JSON.
 
@@ -54,11 +55,11 @@ const (
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
-	// (ackLen); 17, a position says the events its reader missed (Missed)
-	peerProtocol = 17
-	// the oldest it takes, the release before's: a node of 9 speaks every kind this client
-	// sends, as leader0's OLDEST_PEER_PROTOCOL; one of 8 or below is refused (ErrOldProtocol)
-	oldestPeerProtocol = 9
+	// (ackLen); 17, a position says the events a reader missed; 18, batch format 4
+	peerProtocol = 18
+	// the oldest it takes, the first whose batches it reads, as leader0's OLDEST_PEER_PROTOCOL;
+	// one below is refused (ErrOldProtocol)
+	oldestPeerProtocol = 18
 
 	// the most appends one AppendMany frame carries, as leader0's MAX_PARTS_PER_FRAME: a node
 	// refuses a frame of more
@@ -69,8 +70,8 @@ const (
 	maxEvents     = 65536
 	maxKey        = 1024
 	maxName       = 255
-	tombstone     = ^uint32(0) // PCB2: a dropped event
-	dropped       = 1 << 31    // PCZ2: a dropped event's payload length flag
+	tombstone     = ^uint32(0) // PCB4: a dropped event
+	dropped       = 1 << 31    // PCZ6: a dropped event's payload length flag
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -163,8 +164,8 @@ type pending struct {
 	key, payload []byte
 }
 
-// BatchCodec is how a producer compresses each batch's payloads: zstd (PCZ5) by default, lz4
-// (PCZ4), or not at all (PCB3).
+// BatchCodec is how a producer compresses each batch's payloads: zstd (PCZ7) by default, lz4
+// (PCZ6), or not at all (PCB4).
 type BatchCodec uint8
 
 const (
@@ -173,7 +174,7 @@ const (
 	Zstd
 )
 
-// zstdEnc writes PCZ5 blocks at zstd's default level (3).
+// zstdEnc writes PCZ7 blocks at zstd's default level (3).
 // (a frame that says its length, even of nothing: what the nodes take, `oneZstdFrame`)
 var zstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithSingleSegment(true), zstd.WithZeroFrames(true))
 
@@ -221,12 +222,12 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 	} else {
 		size += payloads
 	}
-	magic := "PCB3"
+	magic := "PCB4"
 	switch codec {
 	case LZ4:
-		magic = "PCZ4"
+		magic = "PCZ6"
 	case Zstd:
-		magic = "PCZ5"
+		magic = "PCZ7"
 	}
 	b := append(make([]byte, 0, size), magic...)
 	for _, n := range []string{log.Stream, log.Writer} {
@@ -268,7 +269,14 @@ type batch struct {
 	end      uint64 // one past the last sequence
 	events   []Event
 	keys     [][]byte // each event's dedup key (empty: none)
-	blockOff int      // PCZ2, PCZ3: where the compressed block starts
+	gone     []goneEvent
+	blockOff int // PCZ6, PCZ7: where the compressed block starts
+}
+
+// goneEvent is an event its node dropped as a duplicate: its sequence and dedup key.
+type goneEvent struct {
+	seq uint64
+	key []byte
 }
 
 // reader takes little-endian fields off a byte slice; a short read sets err and yields zeros
@@ -297,7 +305,7 @@ func (r *reader) u16() int    { return int(binary.LittleEndian.Uint16(r.take(2))
 func (r *reader) u32() uint32 { return binary.LittleEndian.Uint32(r.take(4)) }
 func (r *reader) u64() uint64 { return binary.LittleEndian.Uint64(r.take(8)) }
 
-// unzstd decodes PCZ3 blocks (DecodeAll is safe for concurrent use: as many at once as
+// unzstd decodes PCZ7 blocks (DecodeAll is safe for concurrent use: as many at once as
 // GOMAXPROCS); a frame inflating past what a batch may hold is refused.
 var unzstd, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(4*maxBatchBytes))
 
@@ -335,8 +343,11 @@ func oneZstdFrame(b []byte, rawLen uint32) bool {
 	return at == len(b)
 }
 
-// parseBatch verifies a batch (PCB3, PCZ4, PCZ5, or one of format 2 or 1) and returns its events,
-// without dropped ones.
+// batchFormats is the format of each magic before 4's: a batch of one is refused, by name.
+var batchFormats = map[string]int{"PCB1": 1, "PCB2": 2, "PCZ2": 2, "PCZ3": 2, "PCB3": 3, "PCZ4": 3, "PCZ5": 3}
+
+// parseBatch verifies a batch (PCB4, PCZ6 or PCZ7) and returns its events, and apart from them
+// (gone) those its node dropped as duplicates.
 func parseBatch(b []byte) (*batch, error) {
 	if len(b) < 32 || len(b) > maxBatchBytes {
 		return nil, errors.New("leader0: bad batch length")
@@ -346,10 +357,11 @@ func parseBatch(b []byte) (*batch, error) {
 		return nil, errors.New("leader0: batch checksum mismatch")
 	}
 	magic := string(body[:4])
-	v1, zst := magic == "PCB1", magic == "PCZ3" || magic == "PCZ5"
-	z := zst || magic == "PCZ2" || magic == "PCZ4"
-	wide := magic == "PCB3" || magic == "PCZ4" || magic == "PCZ5"
-	if !v1 && !z && !wide && magic != "PCB2" {
+	zst := magic == "PCZ7"
+	z := zst || magic == "PCZ6"
+	if v := batchFormats[magic]; v != 0 {
+		return nil, fmt.Errorf("leader0: batch format %d: this version reads format 4", v)
+	} else if !z && magic != "PCB4" {
 		return nil, fmt.Errorf("leader0: bad batch magic %q", magic)
 	}
 	r := &reader{b: body[4:]}
@@ -358,11 +370,7 @@ func parseBatch(b []byte) (*batch, error) {
 	p := &batch{log: logID{stream, writer, r.u64()}}
 	first := r.u64()
 	count := r.u32()
-	if wide {
-		r.u64() // ident
-	} else if !v1 {
-		r.u32() // ident
-	}
+	r.u64() // ident
 	// (refused before anything is sized from count: a batch cut short after it, from a node or the
 	// network, must not size 2^32 events)
 	if r.err != nil {
@@ -381,15 +389,12 @@ func parseBatch(b []byte) (*batch, error) {
 	}
 	if !z {
 		for i := range int(count) {
-			t, k := r.u64(), 0
-			if !v1 {
-				k = r.u16()
-			}
-			n := r.u32()
-			if n == tombstone && !v1 {
+			t, k, n := r.u64(), r.u16(), r.u32()
+			key := r.take(k)
+			if n == tombstone {
+				p.gone = append(p.gone, goneEvent{first + uint64(i), key})
 				continue
 			}
-			key := r.take(k)
 			payload := r.take(int(n))
 			if r.err != nil {
 				return nil, r.err
@@ -435,7 +440,9 @@ func parseBatch(b []byte) (*batch, error) {
 	}
 	at := 0
 	for i, c := range cols {
-		if !c.dropped {
+		if c.dropped {
+			p.gone = append(p.gone, goneEvent{first + uint64(i), c.key})
+		} else {
 			ev(i, c.t, c.key, raw[at:at+int(c.n)])
 		}
 		at += int(c.n)

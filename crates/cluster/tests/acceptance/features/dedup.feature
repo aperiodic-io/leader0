@@ -128,6 +128,36 @@ Feature: Key-based dedup is the operator's choice
     And repair has run on every node
     Then a chunked consumer of reader group "g" restarted on stream "raw" delivers the event of 3072 KiB, and one restarted after it nothing
 
+  # A node that drops an event as a duplicate keeps the event's dedup key in the batch, and a
+  # position says it did not have the event there (crates/models/src/chunked_read.rs, rule `dropped`).
+  @cluster
+  Scenario: A reader group that read a batch where one of its events was dropped as a duplicate is delivered that event's other copy
+    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_window_ms" to 300000 in node 1's config
+    And the operator sets "dedup_window_ms" to 300000 in node 2's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 0's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
+    And the operator sets "repair_interval_ms" to 3600000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And node 0 says it has heard its peers since it started, within 10 seconds
+    And node 1 says it has heard its peers since it started, within 10 seconds
+    And node 2 says it has heard its peers since it started, within 10 seconds
+    And the third node of stream "raw" is stopped
+    And the second node of stream "raw" is stopped
+    And writer "b" sends one batch of dedup keys "t1" and "t2" to stream "raw" through its first node, and it is not acknowledged
+    And the second node of stream "raw" is started and has heard its peers
+    And writer "a" appends an event with dedup key "t1" to stream "raw" for 2 copies through its second node
+    And the first node of stream "raw" is stopped
+    And the third node of stream "raw" is started and has heard its peers
+    And writer "b" sends one batch of dedup keys "t1" and "t2" to stream "raw" through its second node, and it is acknowledged
+    Then a consumer of reader group "g" that reads the third node of stream "raw" first delivers "t2 of b" alone, and commits
+    When the first node of stream "raw" is started and has heard its peers
+    Then a consumer of reader group "g" that reads the first node of stream "raw" first delivers "a" alone, and commits
+    And a consumer of reader group "g" that reads the first node of stream "raw" first delivers nothing, and commits
+
   @node
   Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
     Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window

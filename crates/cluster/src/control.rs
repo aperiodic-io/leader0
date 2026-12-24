@@ -703,8 +703,7 @@ pub fn audit_batch(p: &Pending) -> anyhow::Result<bytes::Bytes> {
         epoch: AUDIT_EPOCH,
     };
     let time = p.at_ms.saturating_mul(1000);
-    // (format 1, the bytes a leader of the release before 3 built: the Audit model, Same)
-    crate::proto::Batch::encode_v1(&log, p.seq, &[(time, p.record.as_bytes())])
+    crate::proto::Batch::encode(&log, p.seq, &[(time, p.record.as_bytes())])
 }
 
 /// A node's copy of the control plane's state, and the latest question to the leader that
@@ -1007,6 +1006,31 @@ mod props_core {
             before: None,
         }
     }
+    /// Why: whichever node leads builds a pending audit record's batch, and again after a
+    /// restart (the Audit model, Same): it is the same bytes, and says the record, its place and
+    /// its time under the tenant's audit stream.
+    #[test]
+    fn an_audit_record_s_batch_says_the_record_at_its_place() {
+        let p = Pending {
+            tenant: "acme".into(),
+            seq: 7,
+            at_ms: 1_700_000_000_123,
+            record: r#"{"op":"create"}"#.into(),
+        };
+        let bytes = audit_batch(&p).unwrap();
+        assert_eq!(bytes, audit_batch(&p.clone()).unwrap());
+        let b = crate::proto::Batch::parse(bytes).unwrap();
+        let log = &b.id.log;
+        assert_eq!(
+            (log.stream.as_str(), log.writer.as_str(), log.epoch),
+            (audit_stream("acme").as_str(), AUDIT_WRITER, AUDIT_EPOCH)
+        );
+        let events = b.keyed().unwrap();
+        let (seq, time, key, payload) = &events[0];
+        assert_eq!((events.len(), *seq, *time), (1, 7, 1_700_000_000_123_000));
+        assert_eq!((&key[..], &payload[..]), (&b""[..], p.record.as_bytes()));
+    }
+
     /// `replace(from, n)`, made from the list `replace(from - 1, was)` gives.
     fn after(from: u64, n: u32, was: u32) -> Command {
         let mut c = replace(from, n);

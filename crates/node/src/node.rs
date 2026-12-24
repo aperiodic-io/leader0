@@ -923,6 +923,20 @@ impl Drop for Stopping {
 /// How long a node's start waits for another to let go of its data directory's log.
 const WAL_PATIENCE: Duration = Duration::from_secs(10);
 
+/// Refuses a log whose oldest batch is of a format this version does not read, naming it: a
+/// release writes one batch format, so its oldest tells. The log's files keep their format where
+/// only the batches in them changed theirs, and a node that did not look would start and fail
+/// each read. A record that does not read (a disk's damage) is passed over: the next one tells,
+/// and a scrub looks after it.
+fn oldest_batch_reads(log: &leader0_storage::Reader) -> Result<()> {
+    for lsn in log.first_lsn()..log.next_lsn() {
+        if let Ok(Some(r)) = log.read(lsn) {
+            return Batch::parse(r.payload).map(drop);
+        }
+    }
+    Ok(())
+}
+
 /// The node's WAL, once its log's directory is the node's alone (`leader0_storage::LOCK`). A
 /// node opened again in one process waits up to `patience` for the one before to let go (its
 /// WAL thread ends after the node is dropped), as for the control plane's log

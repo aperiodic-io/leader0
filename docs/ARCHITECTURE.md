@@ -288,6 +288,23 @@ appends wait one list round trip for this. A node with no peers is not held.
 are up refuse writes, and reads that find nothing more, till a third is. Two that have not
 restarted since go on.
 
+**After a run with write caching** (`flush_delay_ms` > 0) a node may lack batches it confirmed: a
+power loss takes what was not fsynced. So a start whose log the run before wrote with caching (its
+manifest says so, `Stats::was_caching`) serves what it holds, and does not count toward a reader's
+end of a stream until it has followed the log of each other node of that stream
+(`CatchUp`; the Caching model, crates/models/src/caching_restart.rs). Each of them hears of the start
+first, and counts what the node confirmed before it for no append still in flight
+(`Fanout::restarted`): such an append needs another copy, or is answered `Unknown`.
+- **The cost:** after any restart of such a node, a planned one too, "caught up" comes only from the
+  stream's other nodes until it followed them: its first repair pass (`repair_interval_ms`, then the
+  pass), if they all answer. With one of the stream's nodes down as well, a reader of a stream on
+  three nodes is told that too few nodes answered, and a read of a compacted stream's newest
+  values is refused, until that node is back and followed, or the list leaves it out. The node's log
+  says when it begins to wait, and when it followed every other node.
+- **The limit:** a batch is lost if every node it was acknowledged on loses power within the flush
+  delay. And a node started with caching turned off, then again before it followed its peers, no
+  longer knows of the run with caching.
+
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 
 | Phase (as logged) | What it does | What it reads |
@@ -1431,9 +1448,11 @@ Limits.
   chunked or not, a floor where it went on past what retention took. A consumer that starts there
   takes every other event before it, in the window, for one delivered, and delivers a missed one
   from another copy (`ChunkedRead`, `crates/models/src/chunked_read.rs`, rules `missed` and
-  `jumped`). `commit` stores it; a caller that keeps `cursor` itself keeps `missed` beside it
+  `jumped`). An event the node it read had dropped as a duplicate is one of them, unless the
+  consumer delivered another copy of it: the stored batch keeps the event's key (rule `dropped`).
+  `commit` stores it; a caller that keeps `cursor` itself keeps `missed` beside it
   (`set_missed`), as an agent's `Checkpoint` does. The Go SDK's consumer, which puts no chunks
-  back together, says the floor and reads both (`Missed`, `SetMissed`). A position names 8 events a writer log
+  back together, says the floor and the dropped ones, and reads all of it (`Missed`, `SetMissed`). A position names 8 events a writer log
   (`MISSED_MAX`), past which the floor rises over the lowest: an event below the floor may be
   delivered twice.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
@@ -1799,6 +1818,9 @@ the nodes the list adds, and off the nodes it leaves out.
   holds it. With every one of them holding all of it, the node gives the stream up
   (`Store::release`): only if it still holds exactly what it handed off, and no write of it
   is in flight.
+  A peer's copy it stores after it took the list, whenever it was admitted, is handed off too
+  before it settles; one it stores once it settled is confirmed to no one
+  (`Node::still_takes`).
 - **An owned stream's copy goes with its batches**: after them, the node tells each of
   the stream's nodes the log it took and how far it holds it (`LocalNode::handed_copy`, a
   `Control::Own` at that log's epoch), so a node that got the stream by hand-off alone says it
@@ -2285,6 +2307,13 @@ Limits.
 
 ## Upgrading and rolling back
 
+**The release that brings batch format 4 (0.10.0) is not a rolling upgrade.** Its nodes and SDKs
+work only with each other: a node, a gateway and an SDK refuse a peer protocol below 18 by name at
+the hello, and a node refuses to start on an earlier release's batches (step 4). Stop the whole
+cluster, start it on empty data directories and an empty object-store prefix (a look at one that
+holds an earlier release's chunks fails, naming their format), and move every SDK with it. The rest of this section
+holds between releases that keep the formats and the protocol.
+
 A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
 until it answers and repair has brought it what it missed, then the next. Nodes of the
 release before and of this one serve one cluster together meanwhile. Rolling back is the same
@@ -2337,18 +2366,13 @@ The release rule:
 4. **Nodes before clients**, and every node before a feature of the new release is used
    (a config field, a request or a record the older nodes do not know: each is refused or
    ignored by them, and the section of each feature above says which).
-   Zstd batches (`PCZ3`, the SDKs' default from the release that brings them) are one:
-   nodes, then readers, then producers. A node before them refuses a zstd batch on an
-   append and on a replicate (`bad batch magic`), and a reader before them errors on one.
-   Once producers write them, a node rolled back to a release before them cannot read the
-   zstd batches it holds: roll back the producers first (`set_batch_codec(Lz4)`), and
-   the nodes only once retention has taken every zstd batch.
-   Batch format 3 (`PCB3`, `PCZ4`, `PCZ5`: a 64-bit identity) is one too, with no
-   rollback: a node before it refuses one (`bad batch magic`), and its log of segment format 3
-   (a record's 64-bit tag) is refused by a node before it, by name. Roll every node, then the
-   producers. A node of this release reads the batches and records of formats before it, each
-   named by its 32-bit identity as it was.
-   The SDKs of the same release send a dedup id as itself (up to 1 KiB; a longer one as its
+   Batch format 4 (`PCB4`, `PCZ6`, `PCZ7`) is not one: a node and an SDK read no format before
+   it, and refuse one by name (`batch format 3: this version reads format 4`). A node whose log
+   holds an earlier release's batches refuses to start, saying so, and writes nothing: start
+   it on an empty data directory. An event a node drops as a duplicate keeps its dedup key in
+   the stored batch (its key's bytes, no more: 16 for a 16-byte id), by which a reader knows which event it
+   passed over.
+   The SDKs since batch format 3 send a dedup id as itself (up to 1 KiB; a longer one as its
    16-byte xxh3), where those before sent its 8-byte xxh3: the two are other keys to a
    node, so an event an SDK before sent and one of this release sends again under the same id
    are both stored, and nothing says so. Switch a producer's SDK once nothing it sent is still

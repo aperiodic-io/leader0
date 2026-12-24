@@ -1674,16 +1674,17 @@ mod props {
 
     use proptest::prelude::*;
 
-    /// Why: a peer's answer names the batch it is about by its CRC (`Ack::crc`), a refusal
+    /// Why: a peer's answer names the batch it is about by its identity (`Ack::crc`), a refusal
     /// too: the origin goes by an answer only for the bytes it sent. Bytes that are no batch
-    /// are refused under their last four, and fewer than four under none, never a panic.
+    /// are refused under theirs, and fewer than a CRC's under none, never a panic.
     #[tokio::test]
     async fn a_replica_that_is_no_batch_is_refused_under_its_own_crc() {
         let d = tempfile::tempdir().unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.segment_size = 1 << 20;
         let node = Node::open(c).await.unwrap();
-        for (bytes, crc) in [(vec![], 0), (vec![1, 2, 3], 0), (vec![9; 40], 0x0909_0909)] {
+        let nines = crate::proto::ack_crc(crate::proto::batch_ident(&vec![9; 40].into()));
+        for (bytes, crc) in [(vec![], 0), (vec![1, 2, 3], 0), (vec![9; 40], nines)] {
             let ack = node
                 .replicate(Bytes::from(bytes.clone()), true, (1, 0), None)
                 .await;
@@ -2481,6 +2482,47 @@ mod model_fewer {
             if let Ok(named) = n.named("__a", false).await {
                 assert_eq!(named, (now.0.clone(), 0));
             }
+        }
+    }
+
+    /// Why (Caching rules `follows` and `every`): back from a run with write caching, a node says
+    /// it has all of a stream once it followed the stream's other nodes, whether or not a node the
+    /// stream is not on answers: one down for good would keep every reader of every stream waiting.
+    #[tokio::test]
+    async fn a_node_back_from_write_caching_waits_for_a_stream_s_own_nodes_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let member = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 1 + id),
+            group: None,
+        };
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.flush_delay_ms = 60_000;
+        cfg.target_copies = 3;
+        for behind in [false, true] {
+            let n = Node::open(cfg.clone()).await.unwrap();
+            assert_eq!(n.catch_up.behind(), behind);
+            n.looked.store(true, Ordering::Release);
+            let nodes = (0..4).map(member).collect();
+            let m = Members::new(&cfg, 2, nodes, cfg.rules(), &[]).unwrap();
+            *n.members.write() = Arc::new(m);
+            n.since.lock().clear();
+            // (nodes 1 and 2 followed after every other was told, node 3 told alone)
+            (1..4).for_each(|p| n.catch_up.followed(p, Ids::new()));
+            let told = n.catch_up.told();
+            (1..3).for_each(|p| n.catch_up.followed(p, told.clone()));
+            let (mut whole, mut waits) = (0, 0);
+            for stream in (0..200).map(|i| format!("s{i}")) {
+                let on = n.nodes_of(&stream);
+                if on.contains(&0) {
+                    let waited = behind && on.contains(&3);
+                    assert_eq!(n.unsettled(&stream), waited, "{stream} on {on:?}");
+                    *(if waited { &mut waits } else { &mut whole }) += 1;
+                }
+            }
+            assert!(whole > 0 && (waits > 0) == behind, "{whole} {waits}");
+            n.shutdown().await;
         }
     }
 
@@ -7671,6 +7713,41 @@ mod model_acked {
         );
     }
 
+    /// Why (Caching rules `follows` and `tells_first`): back from a run with write caching, a node
+    /// is done with following each peer twice by the first pass that reached them all, under a
+    /// list it settled. One that never was would ask its peers twice in every pass for good, and
+    /// wait for each node a later list adds.
+    #[tokio::test]
+    async fn the_pass_that_follows_every_peer_ends_the_catching_up() {
+        let d = tempfile::tempdir().unwrap();
+        let caching = |c: &mut NodeConfig| c.flush_delay_ms = 60_000;
+        for node in configured_pair(d.path(), Some(0), caching).await {
+            node.shutdown().await;
+        }
+        let nodes = configured_pair(d.path(), Some(0), caching).await;
+        let n = &nodes[1];
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let ack = nodes[0].append_timed(1, b, vec![]).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert!(n.catch_up.behind());
+        let before = Listed {
+            version: 0,
+            nodes: n.members().nodes.clone(),
+            rules: n.members().rules.clone(),
+        };
+        *n.since.lock() = vec![before];
+        assert_eq!(n.repair_pass().await, (1, vec![]));
+        assert!(n.catch_up.behind(), "a list it has not settled");
+        n.since.lock().clear();
+        assert_eq!(n.repair_pass().await, (0, vec![]));
+        assert!(!n.catch_up.behind(), "it followed every peer");
+    }
+
     /// Why: a pass follows a peer's log to its end a page at a time, saving the cursor after
     /// each (`repair_peer`). A pass that ended at its first saved page left the rest of a peer
     /// with more logs than a page names to later passes. Past `INVENTORY_FEW` streams a page
@@ -9024,9 +9101,61 @@ mod model_acked {
             let [_, last] = rules.clone();
             assert!(of.adopt_list(1, list.clone(), last).await.unwrap());
         }
+        let leaves = || n.leaving.lock().streams.contains("s");
+        n.leaving.lock().streams.insert("s".into());
         assert!(!n.hand_off_stream("s", &first).await.unwrap());
         assert!(n.local.store.held("s").is_some());
+        assert!(leaves());
         assert!(n.hand_off_stream("s", &n.members()).await.unwrap());
+        // (off as it is given up, not by the pass after: a copy stored since puts it back,
+        // Placement rule `forgets_at_once`)
+        assert!(!leaves());
+    }
+
+    /// Why (Placement rules `puts_back` and `refuses_settled`): a peer's copy waits to be written
+    /// as its node takes a list that leaves the stream elsewhere. Written before the node
+    /// settles, it is a copy, and one to hand off first; after, the node may be taken away, and
+    /// it is none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_written_after_its_node_settled_without_it_is_none() {
+        for settles in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = linked_pair(dir.path()).await;
+            let n = nodes[0].clone();
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+            let held_up = n.local.hold_plain_writes().await;
+            let mut copy = std::pin::pin!(n.replicate(b, true, (1, 0), None));
+            let waits = tokio::time::timeout(Duration::from_millis(100), &mut copy).await;
+            assert!(waits.is_err(), "{waits:?}");
+            let mut list = n.members().nodes.clone();
+            list.retain(|m| m.id == 1);
+            for of in &nodes {
+                assert!(of.adopt(1, list.clone()).await.unwrap());
+            }
+            for _ in 0..200 {
+                if !settles || n.handed_off.load(Ordering::Acquire) {
+                    break;
+                }
+                n.repair_pass().await;
+                n.hand_off().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(n.handed_off.load(Ordering::Acquire), settles);
+            drop(held_up);
+            let ack = copy.await;
+            assert_eq!(n.local.store.held("s").map(|h| h.0), Some(1), "written");
+            let leaves = n.leaving.lock().streams.contains("s");
+            let want = match settles {
+                true => (AckStatus::Unknown, 0, false),
+                false => (AckStatus::Ok, 1, true),
+            };
+            assert_eq!((ack.status, ack.copies, leaves), want);
+        }
     }
 
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node

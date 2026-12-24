@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { crc32c } from "../src/crc32c.ts";
 import { Codec, Cursor, ProtocolError, dedupKey, decodeBatch, encodeBatch, xxh3_64 } from "../src/index.ts";
 import { parseJson, type JsonObject, type JsonValue } from "../src/json.ts";
 import {
@@ -32,7 +33,7 @@ const enc = new TextEncoder();
 test("batch.json: every format and version a node has written reads as its entry says", () => {
   const corpus = fixture("batch.json");
   const names = Object.keys(corpus);
-  assert.ok(names.length > 10);
+  assert.ok(names.length >= 6);
   for (const name of names) {
     const e = corpus[name] as JsonObject;
     const r = e.reads as JsonObject;
@@ -55,11 +56,29 @@ test("batch.json: every format and version a node has written reads as its entry
       assert.equal(g.writer, got.writer);
       assert.equal(g.epoch, got.epoch);
     });
-    // today's encoder writes PCB3 exactly: an entry's bytes from its reading
-    if (name === "PCB3") {
+    // today's encoder writes PCB4 exactly: an entry's bytes from its reading
+    if (name === "PCB4") {
       const again = encodeBatch(got.stream, got.writer, got.epoch, got.firstSeq, got.events, Codec.None);
       assert.equal(toHex(again), e.hex);
     }
+  }
+});
+
+test("a batch of an earlier format is refused by name, not as damage", () => {
+  for (const [magic, said] of [
+    ["PCB1", "batch format 1: this version reads format 4"],
+    ["PCB2", "batch format 2: this version reads format 4"],
+    ["PCZ2", "batch format 2: this version reads format 4"],
+    ["PCZ3", "batch format 2: this version reads format 4"],
+    ["PCB3", "batch format 3: this version reads format 4"],
+    ["PCZ4", "batch format 3: this version reads format 4"],
+    ["PCZ5", "batch format 3: this version reads format 4"],
+    ["PCB9", 'bad batch magic "PCB9"'],
+  ]) {
+    const b = encodeBatch(STREAM, WRITER, EPOCH, 42n, small, Codec.None).slice();
+    b.set(enc.encode(magic));
+    new DataView(b.buffer).setUint32(b.length - 4, crc32c(b, 0, b.length - 4), true);
+    assert.throws(() => decodeBatch(b), { message: `leader0: ${said}` });
   }
 });
 
@@ -189,7 +208,7 @@ test("wire.json: frames, batches and control requests byte for byte; answers rea
   }
 });
 
-test("go_zstd.json: the Go producer's PCZ5 batches (klauspost's zstd) read here as in Rust", () => {
+test("go_zstd.json: the Go producer's PCZ7 batches (klauspost's zstd) read here as in Rust", () => {
   for (const [name, hex] of Object.entries(fixture("go_zstd.json"))) {
     const b = decodeBatch(fromHex(hex as string));
     assert.equal(b.stream, STREAM, name);
@@ -199,7 +218,7 @@ test("go_zstd.json: the Go producer's PCZ5 batches (klauspost's zstd) read here 
 test("today's zstd and lz4 encoders write batches every reader takes", () => {
   for (const codec of [Codec.Zstd, Codec.Lz4]) {
     const b = encodeBatch(STREAM, WRITER, EPOCH, 42n, small, codec);
-    assert.equal(new TextDecoder().decode(b.subarray(0, 4)), codec === Codec.Zstd ? "PCZ5" : "PCZ4");
+    assert.equal(new TextDecoder().decode(b.subarray(0, 4)), codec === Codec.Zstd ? "PCZ7" : "PCZ6");
     const got = decodeBatch(b);
     assert.deepEqual(
       got.events.map((e) => [e.seq, e.timeUs, toHex(e.key), toHex(e.payload)]),

@@ -425,8 +425,7 @@ impl Gateway {
             return;
         };
         // (its acks are of the protocol its hello says, as a node's: `acks_for`)
-        let speaks = serde_json::from_slice::<Hello>(&hello.body);
-        let speaks = speaks.ok().and_then(|h| h.protocol).unwrap_or(0);
+        let speaks = hello_protocol(&hello.body);
         let (tx, rx) = mpsc::channel::<Frame>(4096);
         let meter = Meter::new(CONN_OUT_BYTES);
         let tx = Out::metered(tx, meter.clone());
@@ -435,21 +434,22 @@ impl Gateway {
         });
         // a key no node takes is a bad token; one that no node could be asked about is told
         // so, and may come again
-        let first = match self.tenant(&who).await {
+        let first = match (self.tenant(&who).await, &speaks) {
+            (Ok(None), _) => return,
+            (Ok(_), Err(old)) => Frame::new(Kind::Error, hello.req_id, old.to_string().into()),
             // (the protocol the door speaks to a tenant's SDK: it takes `AppendMany`)
-            Ok(Some(_)) => Frame::new(
+            (Ok(Some(_)), Ok(_)) => Frame::new(
                 Kind::Ack,
                 hello.req_id,
                 PEER_PROTOCOL.to_le_bytes().to_vec().into(),
             ),
-            Ok(None) => return,
-            Err(e) => Frame::new(Kind::Error, hello.req_id, Bytes::from(format!("{e:#}"))),
+            (Err(e), _) => Frame::new(Kind::Error, hello.req_id, Bytes::from(format!("{e:#}"))),
         };
         let greeted = first.kind == Kind::Ack;
         let _ = tx.send(first, &mut None).await;
-        if !greeted {
+        let Some(speaks) = speaks.ok().filter(|_| greeted) else {
             return;
-        }
+        };
         let per_conn = Arc::new(Semaphore::new(4096));
         // a feed ends with its connection: its task is stopped when this returns, and the
         // feed's own connection to its node closes with it
@@ -1834,8 +1834,10 @@ mod model_append_many {
     }
 
     /// Why: a tenant's SDK upgrades on its own, after the door or before it. The door answers
-    /// each in the acks its hello says it reads, as a node does: one before peer protocol 12
+    /// each in the acks its hello says it reads, as a node does: one that says no protocol
     /// takes an ack of 10 bytes alone, and sends a batch it is told of otherwise again for good.
+    /// One that says a protocol older than the door takes is refused naming both, as a node
+    /// refuses it: none of its batches would be taken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_door_acks_in_the_layout_the_client_s_hello_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -1846,7 +1848,7 @@ mod model_append_many {
         node.spawn_listeners().await.unwrap();
         let t = Duration::from_secs(5);
         let parts = [append(0, 0, false, false), append(2, 0, false, false)];
-        for (protocol, len) in [(None, 10), (Some(11), 10), (Some(12), 12)] {
+        for (protocol, len) in [(None, 10), (Some(PEER_PROTOCOL), 12)] {
             let (c, _) = open_door_as(&format!("tcp://{at}"), protocol).await;
             let one = c.call(Kind::Append, parts[0].clone(), t).await.unwrap();
             assert_eq!(one.body.len(), len, "{protocol:?}");
@@ -1859,6 +1861,38 @@ mod model_append_many {
                 (acks[1].status, &acks[1].nodes[..]),
                 (AckStatus::Rejected, &[][..])
             );
+        }
+        let cfg = serde_json::json!({"nodes": [format!("tcp://{at}")], "node_token": "tok",
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}]});
+        let gw = open_gw(serde_json::from_value(cfg).unwrap()).unwrap();
+        for protocol in 0..leader0_wire::proto::OLDEST_PEER_PROTOCOL {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            let (sr, sw) = tokio::io::split(server);
+            tokio::spawn(gw.clone().serve_conn(Box::new(sr), Box::new(sw)));
+            let (mut cr, mut cw) = tokio::io::split(client);
+            let hello = Hello {
+                token: "acme".into(),
+                node_id: None,
+                incarnation: None,
+                protocol: Some(protocol),
+            };
+            let mut out = BytesMut::new();
+            let hello = serde_json::to_vec(&hello).unwrap();
+            Frame::new(Kind::Hello, 1, hello.into()).encode_into(&mut out);
+            tokio::io::AsyncWriteExt::write_all(&mut cw, &out)
+                .await
+                .unwrap();
+            let mut buf = BytesMut::new();
+            let f = leader0_wire::rpc::read_frame(&mut cr, &mut buf).await;
+            let f = f.unwrap().expect("an answer");
+            let said = String::from_utf8_lossy(&f.body).to_string();
+            assert_eq!(f.kind, Kind::Error, "{protocol}: {said}");
+            assert!(
+                said.contains(&format!("peer protocol {protocol}: ")),
+                "{said}"
+            );
+            let next = leader0_wire::rpc::read_frame(&mut cr, &mut buf).await;
+            assert!(matches!(next, Ok(None) | Err(_)), "{protocol}: still open");
         }
     }
 
