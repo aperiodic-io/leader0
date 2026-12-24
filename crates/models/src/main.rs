@@ -254,7 +254,7 @@ mod tests {
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("mesh_a", mesh_a::cases().len(), 65),
-                ("mesh_b", mesh_b::cases().len(), 65),
+                ("mesh_b", mesh_b::cases().len(), 72),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("labels", labels::cases().len(), 6),
