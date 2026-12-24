@@ -178,7 +178,9 @@ impl Store {
             tx.send_replace(State::Durable);
         }
         inner.index(&self.reader, lsn, ix, first, e, time);
-        inner.settle(&self.db, &self.reader, &id.log, lsn, || Some(b.clone()));
+        inner.settle(&self.db, &self.reader, &id.log, (time, first, lsn), || {
+            Some(b.clone())
+        });
         inner.advance_contiguous(&self.watchers, Some((lsn, b)));
     }
 
@@ -236,7 +238,13 @@ impl Store {
         inner.join(ix);
         inner.index(&self.reader, lsn, ix, first, e, time);
         // as any batch that becomes durable: its log may have been deleted since `replaceable`
-        inner.settle(&self.db, &self.reader, &b.id.log, lsn, || Some(b.clone()));
+        inner.settle(
+            &self.db,
+            &self.reader,
+            &b.id.log,
+            (time, first, lsn),
+            || Some(b.clone()),
+        );
         inner.advance_contiguous(&self.watchers, None);
     }
 

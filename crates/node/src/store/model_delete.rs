@@ -403,6 +403,30 @@ fn a_replacement_logged_across_a_delete_is_deleted_with_its_log() {
 }
 
 #[test]
+fn a_replaced_record_of_the_floors_deletes_what_it_names() {
+    // Why: repair replaces this node's record of a delete too, if its peers hold another under
+    // its identity. The delete they acknowledged is the one in the record that stays: it is
+    // applied as it becomes durable here, not first at the next restart.
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = leader0_storage::Config::new(dir.path().join("log"));
+    c.spares = 0;
+    let mut log = leader0_storage::Log::open(c).unwrap();
+    let s = Store::load(log.reader()).unwrap();
+    let (ours, theirs) = (floor_batch(0, "other", 2), floor_batch(0, "s", 2));
+    for b in [&batch("s", 1, 0), &batch("s", 2, 0), &ours] {
+        assert!(matches!(s.reserve(b), Reserve::New));
+        log_it(&mut log, &s, b);
+    }
+    assert_eq!(s.floor("s"), 0);
+    assert!(s.replaceable(&theirs));
+    let lsn = write(&mut log, &theirs, true).0;
+    s.replace(&theirs, lsn);
+    assert_eq!(s.floor("s"), 2);
+    assert!(s.get(&batch("s", 1, 0).id).is_none());
+    assert!(s.get(&batch("s", 2, 0).id).is_some());
+}
+
+#[test]
 fn repair_reads_a_dormant_stream_s_copied_batch_once() {
     // Why: the cleaner's copy of a batch takes its place, and the old record is
     // dead until its segment drops. Repair reads a dormant stream from its summary

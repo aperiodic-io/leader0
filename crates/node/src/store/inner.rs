@@ -1091,23 +1091,22 @@ impl Inner {
         db: &Db,
         r: &Reader,
         log: &LogId,
-        lsn: Lsn,
+        age: Age,
         batch: impl FnOnce() -> Option<Batch>,
     ) {
+        let lsn = age.2;
         // or older than what its stream's own retention already forgot (written before that
         // trim and durable after it, or after it with an older age): gone with them now, as
         // `kept` would hide it once absorbed (the Dormant model in crates/models/src/store.rs, Mark with
         // ForgetBelowFloor)
-        let old = self.order.get(&lsn).is_some_and(|&(ix, _, first)| {
-            let s = self.stream_of(ix);
-            (s.order.get(&lsn)).is_some_and(|&time| (time, first, lsn) < s.floor)
-        });
-        let deleted = log.epoch < self.epoch_floor(&log.stream);
+        let s = self.streams.get(&log.stream);
+        let old = s.is_some_and(|s| age < s.floor);
+        let deleted = s.is_some_and(|s| log.epoch < s.epoch_floor);
         if deleted {
             // (a batch of a deleted log durable after its delete: doomed from the delete's
             // time, or, the stream out of RAM since, from the oldest delete still doomed;
             // the Followed model, LateDeleteTime)
-            let at = (self.streams.get(&log.stream).map(|s| s.deleted_at))
+            let at = (s.map(|s| s.deleted_at))
                 .filter(|&t| t > 0)
                 .or(self.doomed.values().next().copied())
                 .unwrap_or_else(now_ms);

@@ -177,7 +177,8 @@ impl Store {
                     // applied once the replay is done, with those below the checkpoint:
                     // `reapply_floors`; what it deletes of the batches replayed after it goes
                     // then.)
-                    inner.settle(&s.db, r, &log, e.lsn, || None);
+                    let age = (e.meta.time_ms, first, e.lsn);
+                    inner.settle(&s.db, r, &log, age, || None);
                 }
                 rec.at(next);
             }

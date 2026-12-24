@@ -218,7 +218,7 @@ impl Log {
 
 /// The logs in RAM by index: an index is free again once its stream is dormant (`Inner::put`).
 #[derive(Default)]
-struct Logs(HashMap<u32, Log>);
+struct Logs(HashMap<u32, Log, std::hash::BuildHasherDefault<IdHash>>);
 
 impl std::ops::Index<usize> for Logs {
     type Output = Log;
@@ -241,7 +241,7 @@ impl Logs {
 }
 
 impl std::ops::Deref for Logs {
-    type Target = HashMap<u32, Log>;
+    type Target = HashMap<u32, Log, std::hash::BuildHasherDefault<IdHash>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -255,11 +255,14 @@ impl std::ops::DerefMut for Logs {
 
 /// A log id's hash, for `Inner::fast`. (Tests keep 2 bits of it: their logs clash often.)
 fn log_hash(id: &LogId) -> u64 {
-    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let seed =
-        *SEED.get_or_init(|| std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0u8));
-    let h = log_hash_with(seed, id);
+    let h = log_hash_with(hash_seed(), id);
     if cfg!(test) { h % 4 } else { h }
+}
+
+/// The process's own seed of the hashes of what clients name, drawn once.
+fn hash_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0u8))
 }
 
 /// `log_hash` under `seed`, the process's own (drawn at its start): a client names its
@@ -275,7 +278,7 @@ fn log_hash_with(seed: u64, id: &LogId) -> u64 {
     )
 }
 
-/// A hasher of a hash (`log_hash`): `fast` hashes nothing again.
+/// A hasher of a hash (`log_hash`), which `fast` does not hash again, or of a log's index.
 #[derive(Default)]
 struct IdHash(u64);
 
@@ -289,6 +292,33 @@ impl std::hash::Hasher for IdHash {
             self.0 = self.0.rotate_left(8) ^ x as u64;
         }
     }
+    // (a log's index, which this node gives out, low ones first: spread to the high bits, which
+    // the map tells the entries of a bucket apart by)
+    fn write_u32(&mut self, ix: u32) {
+        self.0 = (ix as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// The hasher of a stream's name (`Inner::streams`), seeded as `log_hash` is and for the same
+/// reason: a client names its streams, and must not be able to pick names that share a bucket.
+/// (The standard one resists that too, and was a tenth of the store's CPU with the index's.)
+struct NameHash(u64);
+
+impl Default for NameHash {
+    fn default() -> NameHash {
+        NameHash(hash_seed())
+    }
+}
+
+impl std::hash::Hasher for NameHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, b: &[u8]) {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(b, self.0);
+    }
+    // (the end of a `str`: a key is one name, with nothing after it to tell it from)
+    fn write_u8(&mut self, _: u8) {}
 }
 
 /// Writer logs are interned: a batch refers to its log by index, so no map holds a copy of its
@@ -317,7 +347,7 @@ struct Inner {
     /// while hashes clash, and a lookup that misses here asks it then (`Inner::ix_of`).
     fast: HashMap<u64, u32, std::hash::BuildHasherDefault<IdHash>>,
     /// The streams in RAM; the others are dormant, summaries in the database.
-    streams: HashMap<String, StreamLog>,
+    streams: HashMap<String, StreamLog, std::hash::BuildHasherDefault<NameHash>>,
     /// Durable batches in RAM by LSN: (log, len, first seq).
     order: BTreeMap<Lsn, (u32, u32, u64)>,
     /// The batches not yet durable, each with what waits on it (a concurrent duplicate), made
@@ -1697,6 +1727,7 @@ pub(crate) mod model_shuttle;
 mod props_log_hash {
     use super::*;
     use proptest::prelude::*;
+    use std::hash::{Hash, Hasher};
 
     proptest! {
         #[test]
@@ -1709,6 +1740,44 @@ mod props_log_hash {
             prop_assert_eq!(log_hash_with(a, &id), log_hash_with(a, &id));
             prop_assert_ne!(log_hash_with(a, &id), log_hash_with(b, &id));
             prop_assert_eq!(log_hash(&id), log_hash(&id));
+        }
+
+        /// Why: a client names its streams. Unseeded, names that share a bucket of
+        /// `Inner::streams` could be worked out in advance, for every node at once.
+        #[test]
+        fn a_stream_s_hash_depends_on_the_process_s_seed(
+            name in "[a-z/]{1,40}", a in any::<u64>(), b in any::<u64>(),
+        ) {
+            prop_assume!(a != b);
+            let under = |seed| {
+                let mut h = NameHash(seed);
+                name.hash(&mut h);
+                h.finish()
+            };
+            prop_assert_ne!(under(a), under(b));
+            let of = |k: &dyn Fn(&mut NameHash)| {
+                let mut h = NameHash::default();
+                k(&mut h);
+                h.finish()
+            };
+            prop_assert_eq!(of(&|h| name.hash(h)), under(hash_seed()), "the process's own seed");
+            prop_assert_eq!(of(&|h| name.hash(h)), of(&|h| name.as_str().hash(h)), "found by a &str");
+        }
+
+        /// Why: the map picks a bucket by a hash's low bits and tells its entries apart by the
+        /// high seven. Indexes are small and dense: as they are, their high bits are all zero,
+        /// and a lookup compares every entry it passes.
+        #[test]
+        fn indexes_in_a_row_share_no_bucket_and_few_tags(first in 0..u32::MAX - 128) {
+            let hash = |ix: u32| {
+                let mut h = IdHash::default();
+                ix.hash(&mut h);
+                h.finish()
+            };
+            let low: BTreeSet<u64> = (first..first + 128).map(|i| hash(i) % 128).collect();
+            let high: BTreeSet<u64> = (first..first + 128).map(|i| hash(i) >> 57).collect();
+            prop_assert_eq!(low.len(), 128);
+            prop_assert!(high.len() > 64, "{} tags", high.len());
         }
     }
 }
