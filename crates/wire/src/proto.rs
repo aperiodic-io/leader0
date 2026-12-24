@@ -2310,6 +2310,13 @@ pub enum ControlResp {
         /// it, and of a stream never deleted.
         #[serde(default, skip_serializing_if = "is_zero")]
         floor: u64,
+        /// To a peer's look (`Control::Owned`), the list of nodes the node went by before it read
+        /// its fence (`ControlResp::Fences`' `list`): a claim it promises after is by that list
+        /// or a newer one. None if its fence, or that it has none, is no word of what the stream's
+        /// nodes promised: it may have lost one with its disk and did not hear its peers' yet, or
+        /// it is new to the stream, has not settled and holds none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<(u64, u64)>,
     },
 }
 
@@ -2453,7 +2460,7 @@ impl Rules {
 /// it is sent with (`Control::Place`, `ControlResp::Placement`):
 /// a node that was down for it goes from an older list straight to the newer, and does not settle
 /// without this one's nodes, which may hold what it was given since (OwnedConfig rule
-/// `skip_learns`: crates/models/src/owned_config.rs). A node of a version without it ignores it.
+/// `skip_learns`: crates/models/src/owned_config.rs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListBefore {
     /// 0: a node's config's, which an operator's list never was (no list is sent with one).
@@ -3028,27 +3035,6 @@ mod props {
         assert!(past.is_err(), "a frame past MAX_FRAME_BYTES was written");
     }
 
-    /// The list and its answer as a version before `before` reads and writes them.
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    #[serde(tag = "op", rename_all = "snake_case")]
-    enum NoBefore {
-        Place {
-            version: u64,
-            nodes: Vec<Member>,
-            #[serde(flatten)]
-            rules: Rules,
-        },
-        Placement {
-            version: u64,
-            nodes: Vec<Member>,
-            #[serde(flatten)]
-            rules: Rules,
-            settled: bool,
-            #[serde(default)]
-            waits: Vec<u32>,
-        },
-    }
-
     fn a_list() -> impl Strategy<Value = ListBefore> {
         let ids = proptest::collection::vec(any::<u32>(), 0..5);
         let copies = proptest::collection::btree_map("[a-z]{1,4}", any::<u8>(), 0..3);
@@ -3080,10 +3066,9 @@ mod props {
     proptest! {
         /// Why: a list that lost the one before it on the way has a node that skipped that one
         /// settle without its nodes (OwnedConfig rule `skip_learns`). The two lists' fields have
-        /// one set of names: neither may read as the other's. And while a cluster is upgraded, a
-        /// node of the version before must read this one's list and answer, and be read.
+        /// one set of names: neither may read as the other's.
         #[test]
-        fn a_list_carries_the_one_before_it_and_the_version_before_reads_it(
+        fn a_list_carries_the_one_before_it(
             list in a_list(),
             before in proptest::option::of(a_list().prop_map(Box::new)),
             (settled, waits) in (any::<bool>(), proptest::collection::vec(any::<u32>(), 0..3)),
@@ -3098,11 +3083,6 @@ mod props {
                 r => panic!("{r:?}"),
             };
             prop_assert_eq!(read, (version, nodes.clone(), rules.clone(), before.clone()));
-            let old = NoBefore::Place { version, nodes: nodes.clone(), rules: rules.clone() };
-            prop_assert_eq!(&serde_json::from_slice::<NoBefore>(&bytes).unwrap(), &old);
-            let read = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
-            let none = matches!(read, Control::Place { before: None, version: v, .. } if v == version);
-            prop_assert!(none, "a list with none before it read as another");
 
             let said = ControlResp::Placement {
                 version, nodes: nodes.clone(), rules: rules.clone(), settled,
@@ -3110,15 +3090,10 @@ mod props {
             };
             let bytes = serde_json::to_vec(&said).unwrap();
             let read = match serde_json::from_slice(&bytes).unwrap() {
-                ControlResp::Placement { version: v, nodes: n, rules: r, before: b, .. } => (v, n, r, b),
+                ControlResp::Placement { version: v, nodes: n, rules: r, settled: s, waits: w, before: b, .. } => (v, n, r, s, w, b),
                 r => panic!("{r:?}"),
             };
-            prop_assert_eq!(read, (version, nodes.clone(), rules.clone(), before));
-            let old = NoBefore::Placement { version, nodes, rules, settled, waits };
-            prop_assert_eq!(&serde_json::from_slice::<NoBefore>(&bytes).unwrap(), &old);
-            let read = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
-            let none = matches!(read, ControlResp::Placement { before: None, .. });
-            prop_assert!(none, "an answer with none before it read as another");
+            prop_assert_eq!(read, (version, nodes, rules, settled, waits, before));
         }
     }
 
@@ -3481,7 +3456,7 @@ mod props {
         /// reads back as sent, is left out when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_says_what_was_acknowledged_only_when_it_is_not_0(acked in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("acked"), acked != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3547,7 +3522,7 @@ mod props {
         /// when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_s_floor_reads_back_and_is_left_out_when_0(floor in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("floor"), floor != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3583,7 +3558,7 @@ mod props {
                 #[serde(default)]
                 lists: Vec<u32>,
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("lists"), !lists.is_empty());
             let old = serde_json::from_str::<Old>(&json).ok().map(|o| o.lists);
@@ -3591,6 +3566,20 @@ mod props {
             prop_assert_eq!(old, lists.iter().map(mask).collect::<Option<Vec<u32>>>());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
                 ControlResp::Copy { lists: back, .. } => prop_assert_eq!(back, lists),
+                r => prop_assert!(false, "{r:?}"),
+            }
+        }
+
+        /// Why (OwnedConfig rule `ask_by_list`): a node new to a stream goes by a peer's word that it
+        /// promised no claim only if the peer names the list it went by. One that names none must
+        /// not read as naming one, nor a list as another.
+        #[test]
+        fn a_copy_names_the_list_its_node_went_by_or_none(under in any::<Option<(u64, u64)>>()) {
+            let r = ControlResp::Copy { fence: 0, log: vec![], held: 0, refused: None, ckpt: None, acked: 0, lists: vec![], floor: 0, under };
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("under"), under.is_some());
+            match serde_json::from_str::<ControlResp>(&json).unwrap() {
+                ControlResp::Copy { under: back, .. } => prop_assert_eq!(back, under),
                 r => prop_assert!(false, "{r:?}"),
             }
         }
@@ -3661,7 +3650,7 @@ mod props {
                 Control::Own { ckpt: back, .. } => prop_assert_eq!(back, ckpt),
                 c => prop_assert!(false, "{c:?}"),
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {

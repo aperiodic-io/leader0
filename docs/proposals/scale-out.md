@@ -31,8 +31,7 @@ An ask for a peer's list names the list the asker goes by: its version and a has
 addresses included (a config's own list, version 0, is named without addresses: each node's names
 itself with none, and no node ever takes another's). A peer that goes by that very list answers `PlacementSame`, with whether it
 has settled and what it waits for, and no list. An asker that has not settled also names the last
-list it went by: if the list before the peer's is another, the answer brings that one. A peer of the release before does not know the
-field, ignores it and sends its list. No protocol version is needed.
+list it went by: if the list before the peer's is another, the answer brings that one.
 
 Rules (`ListPull`, `crates/models/src/list_pull.rs`; each has a config that turns it off and
 fails): the key holds the version and not only the hash, or a newer list of the same nodes is

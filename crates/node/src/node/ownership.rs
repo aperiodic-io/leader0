@@ -168,6 +168,7 @@ impl<A: Addon> LocalNode<A> {
             // (the cluster's node names its lists: `Node::owned_control`)
             lists: vec![],
             floor,
+            under: None,
         })
     }
 

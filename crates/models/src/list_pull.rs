@@ -1,8 +1,7 @@
 //! How a list of nodes spreads (`NodeOf::ask_list`, `crates/cluster/src/node/lists.rs`): each node asks
 //! each peer, every repair pass, for the list it goes by, and goes by the newest it hears. The
 //! ask names the list the asker goes by (`Control::Placement`'s `have`), and a peer that goes by
-//! that very list says so (`ControlResp::PlacementSame`) in place of sending it back. A node of
-//! the release before names none, and answers every ask with its list.
+//! that very list says so (`ControlResp::PlacementSame`) in place of sending it back.
 //!
 //! What a node does with an answer is three things, and each has an invariant:
 //! - it goes by the peer's list if it is newer. `Missed`: after an answer, the asker goes by a
@@ -32,8 +31,8 @@
 //!   leaves): what a peer that skipped one says stands in for it (`Mislaid`).
 //!
 //! One node asks two peers, an ask to each in flight at once; whatever else moves a node's list
-//! forward (the operator, a peer's own asks) is Place, with the list before or, from a node or a
-//! command of the release before, without. Abstracted: whether a peer settled and whom it waits for
+//! forward (the operator, a peer's own asks) is Place, with the list before or, from a peer or a
+//! command that knows of none, without. Abstracted: whether a peer settled and whom it waits for
 //! ride on both answers alike; that a peer leaves out a list before that the asker has (`last`),
 //! or any once the asker settled; and one that an empty asker did not miss (`Node::missed`).
 
@@ -50,11 +49,11 @@ const LISTS: [(u8, u8, u8); 4] = [(1, 0, 0), (2, 0, 0), (2, 0, 1), (3, 1, 1)];
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Ask {
     Idle,
-    /// On its way, naming a list (None: a node of the release before).
-    Sent(Option<u8>),
+    /// On its way, naming a list.
+    Sent(u8),
     /// Answered: the list named, the one the peer had, whether it said "the same", and the list
     /// before that the peer knew of.
-    Said(Option<u8>, u8, bool, Option<u8>),
+    Said(u8, u8, bool, Option<u8>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -74,8 +73,6 @@ struct ListPull {
     asked: bool,
     before: bool,
     newest: bool,
-    /// Nodes of the release before (a bit each).
-    old: u8,
 }
 
 /// Whether list `b` may be the one before `l`: of an older version.
@@ -84,8 +81,7 @@ fn is_before(b: u8, l: u8) -> bool {
 }
 
 impl ListPull {
-    /// Node `n` goes by the newer list `l`, given with the list before (`Node::adopt_after`). A
-    /// node of the release before keeps none.
+    /// Node `n` goes by the newer list `l`, given with the list before (`Node::adopt_after`).
     fn take(&self, s: &mut State, n: usize, l: u8, before: Option<u8>) {
         let known = match self.newest {
             true => s.before[n].max(before),
@@ -93,7 +89,7 @@ impl ListPull {
         };
         let left = (self.newest || before.is_none()).then_some(s.list[n]);
         let known = [known, left].map(|b| b.filter(|&b| is_before(b, l)));
-        s.before[n] = (known[0].max(known[1])).filter(|_| self.old & (1 << n) == 0);
+        s.before[n] = known[0].max(known[1]);
         s.list[n] = l;
     }
 
@@ -103,13 +99,11 @@ impl ListPull {
     }
 
     /// The list an answer stands for, to an asker that goes by `mine` as it comes.
-    fn read(&self, have: Option<u8>, theirs: u8, same: bool, mine: u8) -> u8 {
-        match have {
-            Some(have) if same => match self.asked {
-                true => have,
-                false => mine,
-            },
-            _ => theirs,
+    fn read(&self, have: u8, theirs: u8, same: bool, mine: u8) -> u8 {
+        match (same, self.asked) {
+            (true, true) => have,
+            (true, false) => mine,
+            (false, _) => theirs,
         }
     }
 }
@@ -143,15 +137,13 @@ impl Model for ListPull {
             match s.ask[p] {
                 // Ask(p): `ask_list`
                 Ask::Idle => {
-                    let have = (self.old & 1 == 0).then_some(s.list[0]);
-                    ns.ask[p] = Ask::Sent(have);
+                    ns.ask[p] = Ask::Sent(s.list[0]);
                     out.push(ns);
                 }
                 // Answer(p): `control_cluster`'s Placement, by the list it goes by now
                 Ask::Sent(have) => {
                     let theirs = s.list[p + 1];
-                    let knows = self.old & (2 << p) == 0;
-                    let same = knows && have.is_some_and(|h| self.same(h, theirs));
+                    let same = self.same(have, theirs);
                     ns.ask[p] = Ask::Said(have, theirs, same, s.before[p + 1]);
                     out.push(ns);
                     // Lost(p): no answer in time (`heard_list` forgets what it heard)
@@ -166,7 +158,7 @@ impl Model for ListPull {
                     ns.heard[p] = Some(it);
                     if it > s.list[0] {
                         self.take(&mut ns, 0, it, before);
-                    } else if it == s.list[0] && self.old & 1 == 0 {
+                    } else if it == s.list[0] {
                         // (`Node::learn_before`)
                         ns.before[0] = s.before[0].max(before.filter(|&b| is_before(b, it)));
                     }
@@ -194,11 +186,11 @@ impl Model for ListPull {
                 return Err("Missed");
             }
             let before = before.filter(|&b| is_before(b, theirs));
-            if self.old & 1 == 0 && next.list[0] == theirs && next.before[0] < before {
+            if next.list[0] == theirs && next.before[0] < before {
                 return Err("Unlearned");
             }
         }
-        for n in (0..NODES).filter(|n| self.old & (1 << n) == 0) {
+        for n in 0..NODES {
             let (left, l) = (prev.list[n], next.list[n]);
             if is_before(left, l) && next.before[n] < Some(left) {
                 return Err("Mislaid");
@@ -215,7 +207,6 @@ const ALL: ListPull = ListPull {
     asked: true,
     before: true,
     newest: true,
-    old: 0,
 };
 
 fn run(m: ListPull) -> CheckResult {
@@ -233,13 +224,6 @@ pub fn cases() -> Vec<Case> {
     };
     vec![
         case("list_pull/MC_list_pull", None, || run(ALL)),
-        // a rolling upgrade: a peer of the release before, then the asker
-        case("list_pull/MC_list_pull_mixed", None, || {
-            run(ListPull { old: 0b100, ..ALL })
-        }),
-        case("list_pull/MC_list_pull_old_asker", None, || {
-            run(ListPull { old: 0b001, ..ALL })
-        }),
         case("list_pull/MC_list_pull_hash_alone", Some("Missed"), || {
             run(ListPull {
                 version: false,
@@ -295,23 +279,20 @@ mod tests {
             r.distinct
         };
         let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
-        assert_eq!(
-            distinct,
-            [150_395, 103_490, 21_141, 952, 1_635, 3_762, 2_288, 2_081]
-        );
+        assert_eq!(distinct, [150_395, 952, 1_635, 3_762, 2_288, 2_081]);
     }
 
-    /// A peer of the release before sends its list to an ask that names the very one it has.
+    /// A peer says "the same" to an ask that names the very list it goes by, and to no other.
     #[test]
-    fn an_old_peer_never_says_the_same() {
-        for (old, p, same) in [(0b010, 0, false), (0b100, 1, false), (0, 1, true)] {
-            let m = ListPull { old, ..ALL };
-            let mut s = m.init()[0];
-            s.ask[p] = Ask::Sent(Some(0));
+    fn a_peer_says_the_same_of_its_very_list_alone() {
+        for (p, theirs, same) in [(0, 0, true), (1, 0, true), (0, 1, false), (1, 1, false)] {
+            let mut s = ALL.init()[0];
+            s.list[p + 1] = theirs;
+            s.ask[p] = Ask::Sent(0);
             let (mut want, mut next) = (s, vec![]);
-            want.ask[p] = Ask::Said(Some(0), 0, same, None);
-            m.next(&s, &mut next);
-            assert!(next.contains(&want), "old {old:#b}, peer {p}");
+            want.ask[p] = Ask::Said(0, theirs, same, None);
+            ALL.next(&s, &mut next);
+            assert!(next.contains(&want), "peer {p}, its list {theirs}");
         }
     }
 }

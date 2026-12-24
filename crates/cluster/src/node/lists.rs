@@ -263,8 +263,8 @@ mod model_list_pull {
         assert!(keys.is_sorted_by(|a, b| a < b), "{keys:?}");
     }
 
-    /// Why: a peer of the release before answers its list to any ask, and one that answers
-    /// something else says nothing of its list (`heard_list` must not keep what it said last).
+    /// Why: a peer on another list answers with it, and one that answers something else says
+    /// nothing of its list (`heard_list` must not keep what it said last).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_whole_list_is_read_as_one_and_another_answer_as_none() {
         let d = tempfile::tempdir().unwrap();

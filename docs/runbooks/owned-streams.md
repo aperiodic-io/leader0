@@ -46,3 +46,12 @@ node's config the same nodes and rules (a node that joins waits so till the list
 
 Start a node on a new disk with its peers in its config. With none it takes itself for a cluster of
 one, and acknowledges plain batches of streams that owners have.
+
+## A node a list added to a stream answers "outcome unknown"
+
+Till a node has settled under a new list, it acknowledges no plain batch of a stream the list gave
+it, unless one of the nodes that had the stream before says that no owner has it, and goes by the new
+list. It logs `a plain batch of "orders" waits for the stream's nodes by the list before`. Give every
+node the list (`leader0-node place`), and bring one of the stream's earlier nodes up. Where an owner has
+the stream, plain writers are refused once the node settled or the owner wrote to it, as on the
+stream's other nodes.

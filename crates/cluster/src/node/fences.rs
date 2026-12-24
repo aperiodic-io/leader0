@@ -2,12 +2,19 @@
 //! no more of its plain writers' batches (`Copy::fence`), lost its disk and came back forgot the
 //! promise, and acknowledged such a batch beside the owner (crates/models/src/owned_writer.rs,
 //! `MC_owned_writer_wiped_promised_unasked`). It asks its peers for theirs first (rule
-//! `empty_asks`): a claim was promised by every one of the stream's nodes.
+//! `empty_asks`): a claim was promised by every one of the stream's nodes. And those of a stream a
+//! list of nodes gave the node, which knows nothing of the claims the nodes before it promised
+//! (crates/models/src/owned_config.rs, `MC_owned_config_plain_gained_takes`).
 
 use super::*;
 
 /// Records a node looks at for a page of `Control::Fences`.
 const FENCES_PAGE: u32 = 4096;
+
+/// How long a plain writer's batch waits for the earlier nodes of a stream new to this one
+/// (`hears_unclaimed`): one that hangs holds up each batch of the stream till it settled, and the
+/// room of the node's other appends with it (`inflight`).
+const ASK_WAIT: Duration = Duration::from_secs(1);
 
 /// Fences the node stores at once: they share the copies' group commits.
 const FENCES_AT_ONCE: usize = 256;
@@ -28,11 +35,47 @@ fn fence_of(heard: &[Fence], all: bool) -> u64 {
     }
 }
 
-/// What a fence says of the stream there is now, which was deleted below `floor`: a log or a
-/// promise of a deleted generation is none, and a fence of none is left out.
+/// Whether a node that goes by `list` (its `Members::key`) goes by the list `by` or a newer one.
+/// Two lists of one version are the configs' of two nodes, or two operators'.
+fn goes_by(list: (u64, u64), by: (u64, u64)) -> bool {
+    list == by || list.0 > by.0
+}
+
+/// The newest claim that may own a stream no owner's log is held of, by a list of its nodes `on`,
+/// from the fences of those that answered (`heard`, a node with none as 0): each of them promised
+/// it, and one that did not answer may have (OwnedConfig `could_own`). None if none may, or none
+/// of them answered.
+fn newest_claim(on: &[u32], heard: &BTreeMap<u32, u64>) -> Option<u64> {
+    let fence = on.iter().filter_map(|id| heard.get(id).copied()).min();
+    fence.filter(|&f| f > 0)
+}
+
+/// What an epoch promised or owned says of the stream there is now, which was deleted below
+/// `floor`: one of a deleted generation is none (0).
+pub(super) fn since_delete(epoch: u64, floor: u64) -> u64 {
+    if epoch < floor { 0 } else { epoch }
+}
+
+/// What a fence says of the stream there is now (`since_delete`): a fence of none is left out.
 fn live(mut f: Fence, floor: u64) -> Option<Fence> {
-    f.owner = if f.owner < floor { 0 } else { f.owner };
-    (f.fence > 0 && f.fence >= floor).then_some(f)
+    f.owner = since_delete(f.owner, floor);
+    f.fence = since_delete(f.fence, floor);
+    (f.fence > 0).then_some(f)
+}
+
+/// The streams a node heard are unclaimed (`hears_unclaimed`), and the list it asked by: another
+/// list's answers are its own.
+pub(super) type Unclaimed<M> = (Weak<M>, HashSet<String>);
+
+fn heard_by<M>(of: &Unclaimed<M>, list: &Arc<M>, stream: &str) -> bool {
+    std::ptr::eq(of.0.as_ptr(), Arc::as_ptr(list)) && of.1.contains(stream)
+}
+
+fn hear_by<M>(of: &mut Unclaimed<M>, list: &Arc<M>, stream: &str) {
+    if !std::ptr::eq(of.0.as_ptr(), Arc::as_ptr(list)) {
+        *of = (Arc::downgrade(list), HashSet::new());
+    }
+    of.1.insert(stream.into());
 }
 
 /// The peers whose fences a node took, each with the nodes its lists since it settled name.
@@ -104,20 +147,100 @@ impl<T: Tenancy> NodeOf<T> {
         if now { from.1.clone() } else { BTreeMap::new() }
     }
 
-    /// `fence_known`, once the node asked its peers if it did not: a plain writer's batch of a
-    /// stream is taken only then. And once it asked for their lists (`Node::look`, rule
-    /// `restart_looks`): which nodes to hear is by the newest, and a peer's batch may come first.
+    /// The fence a node that settles takes of `stream`, of which none that answered (`heard`, by
+    /// node) holds an owner's log: of the newest claim that may own it by a list by which this
+    /// node was not one of its nodes (`new_by`).
+    pub(super) fn fence_pulled(&self, stream: &str, heard: &BTreeMap<u32, u64>) -> Option<u64> {
+        let by = self.new_by(stream).into_iter();
+        let by = by.filter_map(|(_, on)| newest_claim(&on, heard));
+        by.max()
+    }
+
+    /// What a plain writer's batch, a client's or a peer's, is answered before anything is stored,
+    /// or None to go on: refused if an owner fenced the stream here and the node does not hold
+    /// the batch, else "unknown" while the node does not know if one did elsewhere.
+    pub(super) async fn plain_refused(&self, batch: &Batch) -> Option<AckStatus> {
+        let stream = &batch.id.log.stream;
+        // (looked at first: an answer that it holds the batch waits for what the others know)
+        let held = self.local.store.has(&batch.id, batch.ident());
+        if !held && self.local.plain_write_refused(stream) {
+            return Some(AckStatus::Rejected);
+        }
+        let knows = self.knows_fence(stream).await;
+        (!knows).then_some(AckStatus::Unknown)
+    }
+
+    /// Whether the node knows if an owner fenced `stream`, once it asked its peers if it did not:
+    /// a plain writer's batch of a stream is taken only then, or answered for as one it holds.
+    /// And once it asked for their lists (`Node::look`, rule `restart_looks`): which nodes to
+    /// hear is by the newest, and a peer's batch may come first.
     pub(super) async fn knows_fence(&self, stream: &str) -> bool {
         if self.unfenced.load(Ordering::Acquire) && !self.look(false).await {
             return false;
         }
-        if self.fence_known(stream) {
+        if !self.fence_known(stream) {
+            if let Err(e) = self.take_fences(Some(stream)).await {
+                tracing::warn!("a plain batch of {stream:?} waits for the peers' fences: {e:#}");
+            }
+            if !self.fence_known(stream) {
+                return false;
+            }
+        }
+        self.hears_unclaimed(stream).await
+    }
+
+    /// Whether no claim of `stream` that this node knows nothing of may own it (OwnedConfig rule
+    /// `gained_waits`): by each list by which it was not one of the stream's nodes (`new_by`),
+    /// one of that list's nodes, not new to the stream itself, says it promised none, and went by this node's list or a newer one
+    /// before it looked (`ControlResp::Copy`'s `under`; rule `ask_by_list`), so any claim it
+    /// promises from then on needs this node's promise. Else the
+    /// node waits till it settled, and took the stream's fence (`pull_copies`). Asked once a
+    /// stream and list.
+    async fn hears_unclaimed(&self, stream: &str) -> bool {
+        // (the list first: a newer one adopted meanwhile has its own answers)
+        let m = self.members();
+        let mut by = self.new_by(stream);
+        if by.is_empty() {
             return true;
         }
-        if let Err(e) = self.take_fences(Some(stream)).await {
-            tracing::warn!("a plain batch of {stream:?} waits for the peers' fences: {e:#}");
+        if heard_by(&self.unclaimed.lock(), &m, stream) {
+            return true;
         }
-        self.fence_known(stream)
+        let mut peers = BTreeMap::new();
+        for (l, on) in &by {
+            let on = on.iter().filter_map(|&id| self.listed_peer(&m, l, id));
+            peers.extend(on.map(|p| (p.cfg.id, p)));
+        }
+        let look = Control::Owned {
+            stream: stream.into(),
+        };
+        let mut asked: FuturesUnordered<_> = (peers.values())
+            .map(|p| async { (p.cfg.id, self.peer_control(p, &look).await) })
+            .collect();
+        let here = self.local.store.floor(stream);
+        let end = crate::clock::tokio_now() + ASK_WAIT;
+        while let Ok(Some((id, answer))) = tokio::time::timeout_at(end, asked.next()).await {
+            let answer = answer.and_then(|f| Ok(serde_json::from_slice(&f.body)?));
+            if let Ok(ControlResp::Copy {
+                fence,
+                floor,
+                under: Some(under),
+                ..
+            }) = answer
+                && since_delete(fence, floor.max(here)) == 0
+                && goes_by(under, m.key)
+            {
+                by.retain(|(_, on)| !on.contains(&id));
+            }
+            if by.is_empty() {
+                hear_by(&mut self.unclaimed.lock(), &m, stream);
+                return Arc::ptr_eq(&m, &self.members());
+            }
+        }
+        tracing::warn!(
+            "a plain batch of {stream:?} waits for the stream's nodes by the list before"
+        );
+        false
     }
 
     /// Takes the peers' fences, if the node started with nothing and has not: each stored as a
@@ -239,7 +362,7 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Every fence of the peer's, by stream, and the nodes of its lists since it settled, and
     /// whether it went by the list `by` (its `Members::key`) or a newer one with every page.
-    async fn peer_fences(
+    pub(super) async fn peer_fences(
         &self,
         p: &Peer,
         by: (u64, u64),
@@ -261,8 +384,7 @@ impl<T: Tenancy> NodeOf<T> {
             else {
                 bail!("not an answer to its fences");
             };
-            // (two lists of one version are the configs' of two nodes, or two operators')
-            goes &= list == by || list.0 > by.0;
+            goes &= goes_by(list, by);
             on.extend(since);
             out.extend(fences.into_iter().map(|f| (f.stream.clone(), f)));
             match next {
@@ -297,6 +419,23 @@ mod props_fences {
         }
     }
 
+    /// Why: a node that a list gave many streams asks of each once, not at each plain batch; and
+    /// what it heard by one list says nothing by the next, which may add a list to ask of.
+    #[test]
+    fn a_stream_heard_unclaimed_is_known_so_by_that_list_alone() {
+        let (one, two) = (Arc::new(1), Arc::new(2));
+        let mut of = Unclaimed::default();
+        assert!(!heard_by(&of, &one, "a"));
+        hear_by(&mut of, &one, "a");
+        hear_by(&mut of, &one, "b");
+        let heard = |of: &Unclaimed<i32>, list| ["a", "b", "c"].map(|s| heard_by(of, list, s));
+        assert_eq!(heard(&of, &one), [true, true, false]);
+        assert_eq!(heard(&of, &two), [false; 3]);
+        hear_by(&mut of, &two, "c");
+        assert_eq!(heard(&of, &two), [false, false, true]);
+        assert_eq!(heard(&of, &one), [false; 3]);
+    }
+
     proptest! {
         /// Why (OwnedWriter `AskAll`, `Ask`): the fence taken is what stands between a plain
         /// writer's batch and an owner's log. The owner's whose log a node took always is, never
@@ -327,6 +466,23 @@ mod props_fences {
                 prop_assert_eq!(got > 0, heard.iter().any(|f| f.fence > 0));
                 prop_assert!(heard.iter().all(|f| f.fence == 0 || got <= f.fence));
             }
+        }
+
+        /// Why (OwnedConfig `could_own`, rule `fence_judged`): with no owner's log a claim has the
+        /// stream only if every node of a list promised it. The fence a node takes for the claims it
+        /// knows nothing of is the newest of those, one that did not answer taken to have
+        /// promised: an older one lets a plain write in beside the owner, a
+        /// newer one shuts the plain writers out for an owner there is not.
+        #[test]
+        fn the_fence_a_settle_takes_is_the_newest_claim_every_node_may_have_promised(
+            said in prop::collection::btree_map(0u32..6, 0u64..5, 0..6),
+            on in prop::collection::btree_set(0u32..6, 1..5),
+        ) {
+            let on: Vec<u32> = on.into_iter().collect();
+            let may = |e: u64| on.iter().all(|id| said.get(id).is_none_or(|&f| f >= e));
+            let heard = |e: u64| on.iter().any(|id| said.get(id).is_some_and(|&f| f >= e));
+            let newest = (1..6).rev().find(|&e| may(e) && heard(e));
+            prop_assert_eq!(newest_claim(&on, &said), newest);
         }
     }
 }

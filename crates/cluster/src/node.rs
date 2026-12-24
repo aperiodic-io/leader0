@@ -914,6 +914,9 @@ pub struct NodeOf<T: Tenancy> {
     /// The peers whose fences it took since, while it is so, each with the nodes its lists since
     /// it settled name (`ControlResp::Fences`), and the list this node went by.
     fences_from: parking_lot::Mutex<(Weak<Members>, fences::Heard)>,
+    /// The streams it is new to by the list it goes by that no owner had claimed
+    /// (`Node::hears_unclaimed`).
+    unclaimed: parking_lot::Mutex<fences::Unclaimed<Members>>,
     /// Held while the node takes its peers' fences: one at a time.
     fencing: tokio::sync::Mutex<()>,
     /// The times it asked for them.
@@ -1187,6 +1190,7 @@ impl<T: Tenancy> NodeOf<T> {
             looked: std::sync::atomic::AtomicBool::new(fresh),
             unfenced: std::sync::atomic::AtomicBool::new(unfenced),
             fences_from: Default::default(),
+            unclaimed: Default::default(),
             fencing: Default::default(),
             fence_rounds: Default::default(),
             began_empty,
@@ -2333,8 +2337,24 @@ impl<T: Tenancy> NodeOf<T> {
         if promise {
             self.forgot_none_of(&stream).await?;
         }
+        // (what a look's fence is as of, before it is read: read first, it would miss a claim
+        // promised since by the list before alone, `Node::hears_unclaimed`)
+        let knows = look && !self.unfenced.load(Ordering::Acquire);
+        let now = knows.then(|| self.members().key);
+        let new = look && !self.new_by(&stream).is_empty();
         let mut answer = self.local.owned_asked(c, look).await?;
-        if let ControlResp::Copy { lists: l, .. } = &mut answer {
+        if let ControlResp::Copy {
+            fence,
+            floor,
+            lists: l,
+            under,
+            ..
+        } = &mut answer
+        {
+            // (new to the stream itself, with no fence it says nothing of the claims promised
+            // before it came: OwnedConfig rule `new_unsaid`)
+            let fenced = fences::since_delete(*fence, *floor) > 0;
+            *under = now.filter(|_| fenced || !new);
             // (named after the durable step: if the node adopted a newer list while an old
             // owner's request was being stored, the reply names it, so that owner's
             // acknowledgement needs its majority too; if the reply still names the old list,
@@ -2453,6 +2473,22 @@ impl<T: Tenancy> NodeOf<T> {
         self.holds(stream) && self.since.lock().iter().any(new)
     }
 
+    /// The lists since the node last settled by which it was not one of `stream`'s nodes, each
+    /// with its nodes by it: a claim they alone promised is one it knows nothing of (OwnedConfig
+    /// rules `gained_waits`, `pull_fence`: crates/models/src/owned_config.rs). None of a stream no
+    /// owner may take. (Its config's list goes by its word: a node that was none of the
+    /// cluster's by it began on a new disk, and asks for every fence: `Node::fence_known`.)
+    fn new_by(&self, stream: &str) -> Vec<(Listed, Vec<u32>)> {
+        let since = self.since.lock();
+        if since.is_empty() || stream.starts_with("__") || self.local.no_owner(stream) {
+            return vec![];
+        }
+        (since.iter())
+            .map(|l| (l.clone(), placed_by(stream, &l.nodes, &l.rules)))
+            .filter(|(_, on)| !on.contains(&self.local.cfg.id))
+            .collect()
+    }
+
     /// The lists since the node last settled by which `stream` was on more nodes than now: its
     /// nodes by each (ListChange, crates/models/src/lists.rs). A batch acknowledged by one of
     /// them may be missing from more of the stream's nodes than a reader by the list now allows
@@ -2559,6 +2595,10 @@ impl<T: Tenancy> NodeOf<T> {
     /// answered (OwnedSettle rules `fresh_pull`, `sources_go_by`). An error: a list of which
     /// fewer than half answered (`pull_meets`), or a source that did not (it just did: the next
     /// pass asks again).
+    ///
+    /// And the fence of a stream it is new to of which no owner's log is anywhere: one promised
+    /// before any owner took it (OwnedConfig rule `pull_fence`), if that claim may own the
+    /// stream (`fences::newest_claim`, rule `fence_judged`).
     async fn pull_copies(&self, sources: &[Arc<Peer>]) -> Result<Vec<Control>> {
         let since = self.since.lock().clone();
         // (no list since it settled, its config's included: no stream's nodes changed, `moved`,
@@ -2578,12 +2618,29 @@ impl<T: Tenancy> NodeOf<T> {
         let fences = self.local.owned.fences()?.into_iter();
         let promised: HashSet<String> = fences.map(|f| f.0).collect();
         streams.extend(promised.iter().cloned());
+        let here: HashSet<String> = streams.iter().cloned().collect();
+        // (and those its peers did, of which it may know nothing: those of a list before that
+        // places streams otherwise)
+        let m = self.members();
+        let other = |l: &&Listed| l.nodes != m.nodes || l.rules != m.rules;
+        let of: Ids = (since.iter().filter(other))
+            .flat_map(|l| l.nodes.iter().map(|n| n.id))
+            .collect();
+        for p in sources.iter().filter(|p| of.contains(&p.cfg.id)) {
+            let fences = self.peer_fences(p, m.key).await;
+            let fences = fences.with_context(|| format!("peer {}'s fences", p.cfg.id))?;
+            streams.extend(fences.0.into_keys());
+        }
         streams.sort();
         streams.dedup();
         // Limitation: one stream at a time; several at once if a list that moves many owned
         // streams is slow to settle
         // (one of a class no owner may write is claimed by none, and takes no copy)
-        let moved = |s: &&String| self.moved(s) && !self.local.no_owner(s);
+        // (nor does one its list leaves out, but the fence of a stream it came to by a list since
+        // and lost by a later one: asked as an earlier node of it once it settled, it says what
+        // was promised before it came. OwnedConfig rule `left_pulls`)
+        let passed = |s: &str| !self.holds(s) && self.takes(s) && !self.new_by(s).is_empty();
+        let moved = |s: &&String| (self.moved(s) || passed(s)) && !self.local.no_owner(s);
         // (its config's list may place a stream where it never was: then every source is asked)
         let config = since.iter().any(|l| l.version == 0);
         for stream in streams.iter().filter(moved) {
@@ -2601,7 +2658,7 @@ impl<T: Tenancy> NodeOf<T> {
             let of: Ids = earlier.chain(self.nodes_of(stream)).collect();
             let new = self.gained(stream);
             let mut answered = Ids::new();
-            let (mut named, mut copies) = (vec![], vec![]);
+            let (mut named, mut copies, mut fences) = (vec![], vec![], BTreeMap::new());
             for p in sources {
                 if !config && !of.contains(&p.cfg.id) {
                     continue;
@@ -2615,8 +2672,16 @@ impl<T: Tenancy> NodeOf<T> {
                         acked,
                         ckpt,
                         lists,
+                        fence,
+                        floor,
+                        under,
                         ..
                     }) => {
+                        let floor = floor.max(self.local.store.floor(stream));
+                        // (one that may have lost its fence did not say what it promised)
+                        if under.is_some() {
+                            fences.insert(p.cfg.id, fences::since_delete(fence, floor));
+                        }
                         // (one that stays goes by its own lists: a peer back from a list of lost
                         // nodes does not have it wait for them; one that skipped a list that
                         // left it out is new here, as one that went by it)
@@ -2634,14 +2699,30 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 answered.insert(p.cfg.id);
             }
-            if let Some((n, of)) = unmet(
-                &to_meet(&own, took, promised, &named),
-                &answered,
-                self.local.cfg.id,
-            ) {
+            // (of one it knows by its peers' promises alone, no owner's log anywhere, nothing was
+            // acknowledged by a majority: lost nodes that may have promised it too hold up no
+            // settle for it, and `fence_pulled` counts them so)
+            let owned = here.contains(stream) || copies.iter().any(|c| !c.log.is_empty());
+            let passed = passed(stream);
+            if owned
+                && !passed
+                && let Some((n, of)) = unmet(
+                    &to_meet(&own, took, promised, &named),
+                    &answered,
+                    self.local.cfg.id,
+                )
+            {
                 anyhow::bail!("{n} of {stream:?}'s {of} earlier nodes answered");
             }
-            if let Some(c) = pulled(&copies) {
+            let log = pulled(&copies);
+            if passed {
+                let owner = log.and_then(|c| c.log.last().map(|r| r.0));
+                let epoch = owner.or_else(|| self.fence_pulled(stream, &fences));
+                best.extend(epoch.map(|epoch| Control::Promise {
+                    stream: stream.clone(),
+                    epoch,
+                }));
+            } else if let Some(c) = log {
                 best.push(Control::Own {
                     stream: stream.clone(),
                     epoch: c.log.last().map_or(0, |r| r.0),
@@ -2651,6 +2732,11 @@ impl<T: Tenancy> NodeOf<T> {
                     acked: c.acked,
                     ckpt: c.ckpt,
                     handed: true,
+                });
+            } else if let Some(epoch) = self.fence_pulled(stream, &fences) {
+                best.push(Control::Promise {
+                    stream: stream.clone(),
+                    epoch,
                 });
             }
         }
@@ -2669,9 +2755,10 @@ impl<T: Tenancy> NodeOf<T> {
                 return Ok(());
             }
             // (refused as fenced: this node's own log is newer, and does not go on from it, else
-            // it takes its marks: OwnedSettle rule `older_marks`)
+            // it takes its marks: OwnedSettle rule `older_marks`. And a fence alone, where it holds
+            // a plain writer's batch: the node that took that first promised no claim after)
             let answer = self.local.owned_control(own).await?;
-            let keeps = |r: &Refused| matches!(r, Refused::Fenced(_) | Refused::Deleted(_));
+            let keeps = |r: &Refused| !matches!(r, Refused::Malformed);
             let took = matches!(&answer, ControlResp::Copy { refused, .. } if refused.as_ref().is_none_or(keeps));
             anyhow::ensure!(took, "an owned stream's copy refused: {answer:?}");
         }

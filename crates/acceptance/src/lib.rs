@@ -5400,6 +5400,13 @@ pub async fn new_writer_refused(w: &mut Mesh, stream: String, i: usize) {
     assert_eq!(ack.status, AckStatus::Rejected, "node {i}");
 }
 
+#[then(regex = r#"^a new writer of stream "([\w/-]+)" is refused by every node$"#)]
+pub async fn new_writer_refused_everywhere(w: &mut Mesh, stream: String) {
+    for i in 0..w.n {
+        new_writer_refused(w, stream.clone(), i).await;
+    }
+}
+
 #[then(regex = r#"^node (\d+) still serves (\d+) batches of stream "([\w/-]+)"$"#)]
 pub async fn still_serves(w: &mut Mesh, node: usize, n: usize, stream: String) {
     let held = tenant_read(&w.client(), node, &stream).await.unwrap();

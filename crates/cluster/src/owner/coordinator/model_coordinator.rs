@@ -94,6 +94,7 @@ impl SimNode {
             acked: self.acked,
             lists: self.lists.clone(),
             floor: self.floor,
+            under: None,
         }
     }
 
@@ -1327,6 +1328,7 @@ mod engine {
             acked: 0,
             lists: vec![],
             floor: 0,
+            under: None,
         };
         let reply = Ok(Answer::Resp(copy));
         let acts = co.step(Event::Answered { call: *call, reply });
@@ -1353,6 +1355,7 @@ mod engine {
                 acked: 0,
                 lists: vec![],
                 floor: 0,
+                under: None,
             }))
         };
         let call = |acts: &[Action]| match acts {
@@ -1397,6 +1400,7 @@ mod engine {
                 acked: 0,
                 lists: vec![],
                 floor: 0,
+                under: None,
             }))
         };
         let call = |acts: &[Action]| match acts {
@@ -1598,6 +1602,7 @@ mod engine {
                 acked: 0,
                 lists: vec![],
                 floor: 0,
+                under: None,
             }))
         };
         let call = |acts: &[Action]| match acts {
