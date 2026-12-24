@@ -1837,6 +1837,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-db"
+version = "0.9.0"
+dependencies = [
+ "crc32c",
+ "leader0-storage",
+ "proptest",
+ "rand 0.9.5",
+ "rustix",
+ "shuttle",
+ "tempfile",
+ "turmoil",
+]
+
+[[package]]
 name = "leader0-durable"
 version = "0.9.0"
 dependencies = [
