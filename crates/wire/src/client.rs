@@ -3135,6 +3135,7 @@ mod model_nodes {
             id,
             domain: String::new(),
             addr: addr.into(),
+            group: None,
         }
     }
 
