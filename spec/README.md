@@ -483,7 +483,10 @@ meets first.
 A state stands for those alike by its canonical form (`Model::canonicalize`), but the search goes
 on from the state as it was made: a rule kept in `canonicalize` alone is not kept. `AUDIT=1` has a
 run compare every state with the ones of its form, and panic where they differ. It takes many
-times a check's time and memory, so it is run by hand.
+times a check's time and memory, so it is run by hand: of the 167 PR configs that hold and whose
+model has a form of its own, 109 pass it; `MC_owned_lists` is refused, for its two forms (below); 57
+ran out of memory (3.4 GB each) or time (10 min), every one of `archive_pack.rs`'s among them. Those
+reach as many states from the state as from its form.
 A liveness check knows no forms alike, and searches every state (`MC_cursorbound_clock_ahead`:
 2,670,983 states, 452,970 by their forms). Where two states alike have two canonical forms, the
 count of states depends on which is made first (`MC_owned_lists`: 1,887,274, and 1,940,537 going
@@ -496,7 +499,7 @@ second taken as seen and what follows it not
 explored; with n states the chance is about n²/2^129 (1e-24 at 33.5M). The liveness check does
 the same. Cases run at once
 on a thread a CPU, no more than the memory available holds at the biggest case's peak
-(`jobs` in `main.rs`): two on the runner, where a cold full run peaks at 4.1 GB. Not
+(`jobs` in `main.rs`): two on the runner, where a cold full run stays under 4.4 GB. Not
 verified: the bound is the PR suite's biggest case; the nightly bounds' cases are not measured
 against it, and a nightly shard holding two bigger ones at once may run out of memory (the
 `Limitation:` in `jobs`: each case's own peak). A case's pass
