@@ -5784,13 +5784,20 @@ pub async fn control_commit_wait(w: &mut Mesh) {
 
 #[then(regex = r"^the number of series in node (\d+)'s metrics is noted$")]
 pub async fn note_series(w: &mut Mesh, node: usize) {
-    w.noted = series_of(&scrape(w, node).await).len();
+    w.noted = standing_series(&scrape(w, node).await);
 }
 
 #[then(regex = r"^node (\d+)'s metrics have as many series as noted$")]
 pub async fn same_series(w: &mut Mesh, node: usize) {
     let m = scrape(w, node).await;
-    assert_eq!(series_of(&m).len(), w.noted, "{m}");
+    assert_eq!(standing_series(&m), w.noted, "{m}");
+}
+
+/// The series of every scrape: not the long holds of a lock since the last one, which are one a
+/// place in the code that had any (`leader0_lock_hold_max_seconds`).
+fn standing_series(m: &str) -> usize {
+    let held = |l: &&str| l.starts_with("leader0_lock_hold_max_seconds{");
+    series_of(m).into_iter().filter(|l| !held(l)).count()
 }
 
 #[then(
@@ -8532,6 +8539,37 @@ pub async fn index_counts(w: &mut Mesh, node: usize, logs: u64, batches: u64) {
     for kind in ["log_segment", "stream_segment", "pending", "dead"] {
         assert_eq!(index_entries(w, node, kind).await, 0, "{kind}");
     }
+}
+
+#[then(
+    regex = r"^node (\d+)'s metrics count the waits for its store's lock and name what held it longest$"
+)]
+pub async fn lock_waits(w: &mut Mesh, node: usize) {
+    let m = scrape(w, node).await;
+    let of = |name: &str| -> Vec<(String, f64)> {
+        (series_of(&m).into_iter())
+            .filter(|l| l.starts_with(name))
+            .map(|l| l.rsplit_once(' ').unwrap())
+            .map(|(k, v)| (k.to_string(), v.parse().unwrap()))
+            .collect()
+    };
+    // (an append takes it twice: to reserve its batch and once it is durable)
+    let waits = of("leader0_lock_wait_seconds_count{lock=\"store\"}");
+    assert!(waits[0].1 >= 20_000.0, "{waits:?}");
+    let holds = of("leader0_lock_hold_max_seconds{lock=\"store\",caller=\"node/src/store/");
+    assert!(!holds.is_empty(), "no hold is named:\n{m}");
+    assert!(
+        holds.iter().all(|h| (0.001..10.0).contains(&h.1)),
+        "{holds:?}"
+    );
+}
+
+#[then(
+    regex = r"^node (\d+)'s metrics count no wait for a dedup lock, which it was not configured for$"
+)]
+pub async fn no_dedup_lock(w: &mut Mesh, node: usize) {
+    let m = scrape(w, node).await;
+    assert!(!m.contains("lock=\"dedup\""), "{m}");
 }
 
 /// Node `i`'s batches in RAM (`leader0_index_entries{kind="batch"}`) are `n` within `secs`: a

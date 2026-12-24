@@ -35,7 +35,7 @@ impl Store {
         let cp = db.checkpoint().map_err(anyhow::Error::msg)?;
         let known = AtomicU64::new(0);
         let s = Store {
-            inner: Mutex::default(),
+            inner: Timed::default(),
             peers: Mutex::default(),
             watchers: Mutex::default(),
             reader,

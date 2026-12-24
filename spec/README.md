@@ -2487,11 +2487,12 @@ quantum and a batch of each other), and
 first on the writer that filled its groups in arrival order: the batch was logged after the
 neighbour's whole backlog).
 
-### The real threads under shuttle: `wal::model_shuttle`, `log::model_shuttle`
+### The real threads under shuttle: `wal::model_shuttle`, `log::model_shuttle`, `node::model_shuttle`
 
 **Checks the code, not a model of it.** Under `--cfg shuttle` (ci.yml's `shuttle` job; the
 nightly's) the WAL's mutexes, channel and thread, and the storage log's `RwLock`s and LSN bounds,
-are shuttle's (one `use` each, `crates/node/src/wal.rs` and `crates/storage/src/log.rs`); the
+are shuttle's (one `use` each, `crates/node/src/wal.rs` and `crates/storage/src/log.rs`; the
+store's and the dedup window's in `crates/node/src/timed.rs`); the
 tests run the real `Wal` and `Log` in a temporary directory under shuttle's random and PCT
 (depth 3) schedulers. `wal::model_shuttle`: three writers, each its own tenant, pipelining four
 batches of 100 to 1,700 bytes into 4 KiB of segment room (rolls every few batches), a caller
@@ -2501,11 +2502,15 @@ order), `Complete` (every batch acknowledged once, at its own LSN, and read back
 bytes), and a reader finds every record below the end it saw. `log::model_shuttle`: an
 appender's two groups against a reader (`read`, `read_payload_many`) and a `clear_cache`, the
 cache holding every record, one, or cleared under the read: a record below the end a reader
-saw is read back, the same.
+saw is read back, the same. `node::model_shuttle`: two threads each `begin_local` two batches on a
+real node (its dedup window's, store's and WAL's locks shuttle's). With dedup off, when no lock is
+held from the look at a batch to its write, a batch sent on both is logged once; with a window, a
+copy begun after the first was acknowledged is dropped, no event is dropped of both, and two
+streams drop nothing of each other. A fifth of the schedules of the others: each opens a node.
 
 | Bound | Result |
 |---|---|
-| 1,000 schedules a scheduler and test (PR), 20,000 (nightly) | all hold |
+| 1,000 schedules a scheduler and test (PR), 20,000 (nightly); a fifth of them for `node::model_shuttle` | all hold |
 | `**g = true` taken out of `Wal::submit_as` (a rolling batch that does not raise the gate) | `InOrder` fails: writer 0 at `[0, 7, 4, 8]` |
 | `*g &= first.is_some()` as `*g = false` in `writer` (`MC_gate_clear_held`) | `InOrder` fails: writer 0 at `[0, 11, 3, 6]` |
 | `next_lsn` published before the group's index entries and cache inserts (`Log::append_with`) | a reader finds lsn 0 gone below the end 1 |
