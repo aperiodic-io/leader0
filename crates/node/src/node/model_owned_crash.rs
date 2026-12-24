@@ -255,6 +255,38 @@ async fn execute_replica_covers_its_refusals_and_fence() {
     node.shutdown().await;
 }
 
+/// Why: how far a node says it holds the log is counted off the copies' lock, batch or none in
+/// the request. The owner counts the node by that word, so one a newer owner was promised to
+/// since gives none; a look, which no owner counts, is answered.
+#[tokio::test]
+async fn an_owner_superseded_before_its_answer_is_told_nothing_held() {
+    use crate::owned::replica::{Action, Answer, Replica};
+    let d = tempfile::tempdir().unwrap();
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    let promise = Control::Promise {
+        stream: "s".into(),
+        epoch: 5,
+    };
+    node.owned_control(promise).await.unwrap();
+    for (fence, own, answered) in [(4, true, false), (5, true, true), (4, false, true)] {
+        let answer = Answer::Copy {
+            fence,
+            log: vec![(fence, 0)],
+            held: 1,
+            acked: 0,
+            refused: None,
+            ckpt: None,
+            gone: 0,
+        };
+        let engine = Replica::new(node.incarnation, crate::owned::Copy::default());
+        let id = node.owned.next_id();
+        let reply = vec![Action::Reply { id, answer }];
+        let r = node.execute_replica("s", engine, reply, own).await;
+        assert_eq!(r.is_ok(), answered, "fence {fence}, own {own}: {r:?}");
+    }
+    node.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_refused_reply_reads_the_copy_as_it_is_now() {
     let d = tempfile::tempdir().unwrap();

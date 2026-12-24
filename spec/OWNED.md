@@ -773,7 +773,7 @@ engine emits `FenceNode` and ignores all later events.
 | Action | Meaning | Host execution |
 |---|---|---|
 | `Persist { id, record }` | write the staged `Copy` and make it durable before answering | `Copies::drive`: one redb transaction, `Db::durable`, then `Event::Persisted` or `PersistFailed` |
-| `Reply { id, answer }` | release the `ControlResp::Copy` fields or `Released`, only after the required persistence (or no persistence needed) | `execute_replica` builds `ControlResp::Copy` (the cluster node adds `lists` after the durable step as before) |
+| `Reply { id, answer }` | release the `ControlResp::Copy` fields or `Released`, only after the required persistence (or no persistence needed) | `execute_replica` builds `ControlResp::Copy` (the cluster node adds `lists` after the durable step as before); an accepted `Own` is answered only while the durable copy's fence is not above the answer's (`LocalNode::execute_replica`, rule `answer_fenced`: `MC_owned_split_store`); else the request ends in an error, an outcome its owner does not know |
 | `Observe(Floor)` | read the delete floor | `Store::floor` before the gate |
 | `Observe(Pin { k, log })` | the told checkpoint's held/pin look | `pin(&store, stream, log, k)` under the copies write lock, in the same look as the write |
 | `Observe(Held { id })` | read the reply copy's held prefix and RAM mark (`Replica::awaiting_copy`) | `held_copy` and `acked_of` after the durable step and batch/gone actions |

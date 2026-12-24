@@ -241,6 +241,23 @@ impl<A: Addon> LocalNode<A> {
                         id.incarnation == self.owned.incarnation(),
                         "owned stream {stream:?}: a reply of another incarnation"
                     );
+                    // (an owner counts this node by what it says it holds, counted off the
+                    // copies' lock: `Owned`'s rule `answer_fenced`. An error, an outcome the
+                    // owner does not know: a refusal would say that the newer one has none of it)
+                    if let crate::owned::replica::Answer::Copy {
+                        fence,
+                        refused: None,
+                        ..
+                    } = &answer
+                        && own
+                    {
+                        let now = self.owned.get(stream)?.fence;
+                        anyhow::ensure!(
+                            now <= *fence,
+                            "owned stream {stream:?}: owner {now} was promised before this \
+                             request of an older one was answered: its outcome is unknown"
+                        );
+                    }
                     // (the old adapter re-read the stored copy after an error answer: an
                     // `Own`'s refused batch or a refused promise/accept answers with the
                     // copy as it is now, and the held look and mark of that copy)

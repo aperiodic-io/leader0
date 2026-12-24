@@ -236,7 +236,7 @@ mod tests {
                 ("multirelay", multirelay::cases().len(), 5),
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
-                ("owned", owned::cases().len(), 68),
+                ("owned", owned::cases().len(), 72),
                 ("owned_config", owned_config::cases().len(), 51),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),

@@ -164,6 +164,14 @@
 //!   brought up only by an append that finds no majority without it, and the mark is told
 //!   once, `MC_owned_idle_no_catch_up`).
 //!
+//! A node looks at its fence, stores the batch and answers in steps of their own
+//! (`split_store`, with `split_adopt`): `Fill(o, n)` is then `Take(o, n)` (`Copies::drive`: the
+//! request passes the fence), `Store(o, n)` (`LocalNode::own_batch`, off the copies' lock) and
+//! `Answer(o, n)` (the end of `LocalNode::execute_replica`), with any other step between. Its rule:
+//! - `answer_fenced`: a node promised to a newer owner since `Take` says nothing of the batch
+//!   it stored: the owner that sent it gets an error, an outcome unknown (off: it says the batch
+//!   is held, `MC_owned_split_store_unfenced`).
+//!
 //! A handoff is advisory (the design notes, decision 6): `Claimable`, a majority of
 //! the nodes promises a new owner whoever was named. Its rule, a design guard:
 //! - `handoff_advisory`: a handoff fences no one (off: a node holding a handoff promises only
@@ -231,6 +239,23 @@ struct Owner {
     stale: u8,
     /// With `ckpts`: one past the latest checkpoint it was handed at its takeover.
     ckpt: u8,
+    /// With `split_store`: each node's batch of it under way, a digit of `IN_FLIGHT` a node (0:
+    /// none; `k + 1`: entry `k` taken; `LEN + k + 1`: stored, not answered).
+    in_flight: u8,
+}
+
+/// The values of a node's digit in `Owner::in_flight`.
+const IN_FLIGHT: u8 = 2 * LEN as u8 + 1;
+
+impl Owner {
+    fn at(&self, n: usize) -> u8 {
+        self.in_flight / IN_FLIGHT.pow(n as u32) % IN_FLIGHT
+    }
+
+    fn set_at(&mut self, n: usize, to: u8) {
+        let unit = IN_FLIGHT.pow(n as u32);
+        self.in_flight = self.in_flight - self.at(n) * unit + to * unit;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -303,6 +328,10 @@ struct Owned {
     /// then fills, one at a time (`Fill`, each batch of `Owner::sync` or `Owner::append`): a
     /// source lost mid-catch-up is a `Fill` never taken.
     split_adopt: bool,
+    /// A node's look at its fence, its store of the batch and its answer are steps of their
+    /// own (`Take`, `Store`, `Answer`, in place of `Fill`).
+    split_store: bool,
+    answer_fenced: bool,
     /// The newest owner goes idle (`Quiet`): `IdleReadsEverywhere`.
     idle: bool,
     catch_up_idle: bool,
@@ -529,6 +558,11 @@ impl Model for Owned {
                     if (r, c.len) > (w.rank, w.len) {
                         (w.log, w.len, w.rank) = (c.log, c.len, r);
                     }
+                    if self.split_store {
+                        // (its log is that copy's cut where it held it, `decide::adopt`: a batch
+                        // stored late past there is on no log the owner hands on)
+                        w.log[w.len as usize..].fill(0);
+                    }
                     if self.ckpt_on_log {
                         // (a checkpoint, the one kept or the copy's, where its log agrees with
                         // the best's at its number)
@@ -741,6 +775,9 @@ impl Model for Owned {
                     {
                         continue;
                     }
+                    if ow.at(n) != 0 {
+                        continue; // (its batch before is under way there)
+                    }
                     let agrees = |m: &Replica, j: usize| {
                         !m.deleted && m.len as usize >= j && m.log[..j] == ow.log[..j]
                     };
@@ -760,6 +797,12 @@ impl Model for Owned {
                             .iter()
                             .any(|m| m.trimmed <= c.len && agrees(m, k + 1))
                     {
+                        if self.split_store {
+                            // Take(o, n)
+                            ns.owners[o].set_at(n, c.len + 1);
+                            out.push(ns);
+                            continue;
+                        }
                         d.len += 1;
                     } else if let Some(t) = skip {
                         (d.len, d.trimmed) = (t, t);
@@ -776,6 +819,31 @@ impl Model for Owned {
                     self.acks(&mut ns, o);
                     out.push(ns);
                 }
+            }
+            for n in 0..NODES {
+                let c = s.copies[n];
+                let (at, len) = (ow.at(n), LEN as u8);
+                let mut ns = *s;
+                if at == 0 {
+                    continue;
+                } else if at <= len {
+                    // Store(o, n): on the copy's log where that log (a newer owner's, by now)
+                    // holds the entry at its number, next to what the node holds
+                    let k = at as usize - 1;
+                    if !c.deleted && c.len as usize == k && c.log[k] == ow.log[k] {
+                        ns.copies[n].len += 1;
+                    }
+                    ns.owners[o].set_at(n, at + len);
+                } else {
+                    // Answer(o, n)
+                    if !self.answer_fenced || c.fence <= e {
+                        let w = &mut ns.owners[o];
+                        w.adopted[n] = w.adopted[n].max(at - len);
+                        self.acks(&mut ns, o);
+                    }
+                    ns.owners[o].set_at(n, 0);
+                }
+                out.push(ns);
             }
         }
         if s.quiet {
@@ -951,6 +1019,7 @@ struct Rules {
     rank_held: bool,
     catch_up_idle: bool,
     refuse_unheld: bool,
+    answer_fenced: bool,
 }
 
 const ALL: Rules = Rules {
@@ -973,6 +1042,7 @@ const ALL: Rules = Rules {
     rank_held: true,
     catch_up_idle: true,
     refuse_unheld: true,
+    answer_fenced: true,
 };
 
 /// `owners` take over in turn, giving out at most `len` sequence numbers.
@@ -1084,6 +1154,8 @@ fn owned(
         handoffs: false,
         handoff_advisory: r.handoff_advisory,
         split_adopt: false,
+        split_store: false,
+        answer_fenced: r.answer_fenced,
         idle: false,
         catch_up_idle: r.catch_up_idle,
         rank_held: r.rank_held,
@@ -2361,6 +2433,26 @@ pub fn cases() -> Vec<Case> {
             Some("NoLostAck"),
             false,
             || run_split(off(|r| r.rank_held = false), false, 3, 1),
+        ),
+        // the fence looked at, the batch stored and the answer given apart (`split_store`)
+        case("owned/MC_owned_split_store", None, false, || {
+            run_split_with(ALL, 2, 1, |m| m.split_store = true)
+        }),
+        case("owned/MC_owned_split_store_large", None, true, || {
+            run_split_with(ALL, 3, 1, |m| m.split_store = true)
+        }),
+        case("owned/MC_owned_split_store_two", None, true, || {
+            run_split_with(ALL, 2, 2, |m| m.split_store = true)
+        }),
+        case(
+            "owned/MC_owned_split_store_unfenced",
+            Some("NoLostAck"),
+            false,
+            || {
+                run_split_with(off(|r| r.answer_fenced = false), 2, 1, |m| {
+                    m.split_store = true
+                })
+            },
         ),
         // and with what else changes a fill: a delete (a deleted copy takes none and is no
         // source), retention (a fill past a source's trim), restarts (the gap a fill took as
