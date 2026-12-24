@@ -41,7 +41,7 @@ export const K = {
 } as const;
 
 /** The peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go). */
-export const PEER_PROTOCOL = 13;
+export const PEER_PROTOCOL = 16;
 export const OLDEST_PEER_PROTOCOL = 9;
 export const MAX_FRAME_BYTES = 16 << 20;
 export const MAX_BATCH_BYTES = 8 << 20;
@@ -509,6 +509,41 @@ function orderCmp(a: Order, b: Order): number {
   if (a.epoch !== b.epoch) return a.epoch < b.epoch ? -1 : 1;
   if (a.seq !== b.seq) return a.seq < b.seq ? -1 : 1;
   return 0;
+}
+
+/**
+ * A node's answer to a time: its position; the first sequence it lacks of each log it lacks the one
+ * just before that of; and the logs whose batch before either place its retention took.
+ */
+export interface StartAnswer {
+  at: Cursor;
+  gaps: Cursor;
+  taken: Cursor;
+}
+
+/**
+ * The start from several nodes' answers to a time (Rust's `start_at`, the StartTime model in
+ * crates/models/src/start_time.rs). Per writer log the furthest a node vouches for: all up to its
+ * position was sent before that time, or up to the first of the gap that ends there (rules
+ * `furthest`, `gaps`); nothing, if retention took the batch before it, logged whenever (rule
+ * `taken`). But no less than the least position answered, which an acknowledged batch logged since
+ * is at or past, on the node asked that holds it (rule `held`: a gap retention made everywhere never
+ * fills).
+ */
+export function startAt(answers: readonly StartAnswer[]): Cursor {
+  const [far, least] = [new Cursor(), new Cursor()];
+  const max = (c: Cursor, w: string, e: bigint, seq: bigint) => {
+    if (seq >= (c.get(w, e) ?? 0n)) c.set(w, e, seq);
+  };
+  for (const { at, gaps, taken } of answers) {
+    for (const { writer: w, epoch: e, seq } of at) {
+      const gap = taken.get(w, e) === undefined ? (gaps.get(w, e) ?? seq) : 0n;
+      max(far, w, e, gap < seq ? gap : seq);
+      if (seq <= (least.get(w, e) ?? seq)) least.set(w, e, seq);
+    }
+  }
+  for (const { writer: w, epoch: e, seq } of least) max(far, w, e, seq);
+  return far;
 }
 
 /**

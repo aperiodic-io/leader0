@@ -762,7 +762,13 @@ static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uin
     } else if (!strcmp(op, "latest")) {
         buf_str(out, "{\"op\":\"latest\",\"entries\":[],\"order\":[],\"floor\":0}");
     } else if (!strcmp(op, "cursor_at")) {
-        buf_str(out, "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,3]]}");
+        /* (3: a node behind; 4: an answer that does not read; 5: one that lacks what the others
+         * logged since; 6: one whose retention took it) */
+        buf_str(out, f->state == 3   ? "{\"op\":\"cursor\",\"cursor\":[]}"
+                     : f->state == 5 ? "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,9]],\"gaps\":[[\"w\",1,3]]}"
+                     : f->state == 6 ? "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,9]],\"taken\":[[\"w\",1,9]]}"
+                     : f->state == 4 ? "{\"op\":\"cursor\",\"cursor\":7}"
+                                     : "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,3]]}");
     } else if (!strcmp(op, "position")) {
         buf_str(out, f->state == 2 ? "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,2]],\"generation\":4}"
                                    : "{\"op\":\"cursor\",\"cursor\":null}");
@@ -908,6 +914,36 @@ static void consumers(void) {
     REQUIRE(l0_consumer_open(c, "s", "g", L0_START_COMMITTED_OR_END, 0, &r) == L0_OK);
     CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
     l0_consumer_free(r);
+    /* Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+     * stream answers a time with less than the others, and a reader that asked it alone read events
+     * logged before that time. Enough of the stream's nodes are asked and the furthest taken,
+     * wherever the node behind is, for the end too; with too few that answer, opening fails. */
+    for (int i = 0; i < 3; i++) {
+        fs[i]->state = 3;
+        REQUIRE(l0_consumer_open(c, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+        CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+        l0_consumer_free(r);
+        REQUIRE(l0_consumer_open(c, "s", "g", L0_START_END, 0, &r) == L0_OK);
+        CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+        l0_consumer_free(r);
+        for (int odd = 5; odd <= 6; odd++) {
+            fs[i]->state = odd;
+            REQUIRE(l0_consumer_open(c, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+            CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+            l0_consumer_free(r);
+        }
+        /* (a client given two of the stream's three nodes asks both) */
+        fs[i]->state = 3;
+        l0_client *two = client_of(fs, 2, 300, 1000);
+        REQUIRE(l0_consumer_open(two, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+        CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+        l0_consumer_free(r);
+        l0_close(two);
+        fs[i]->state = 4;
+        fs[(i + 1) % 3]->state = 9;
+        CHECK(l0_consumer_open(c, "s", "g", L0_START_TIME, 5, &r) != L0_OK && !r);
+        fs[i]->state = fs[(i + 1) % 3]->state = 0;
+    }
     for (int i = 0; i < 3; i++) fs[i]->state = 2;
     REQUIRE(l0_consumer_open(c, "s", "g", L0_START_COMMITTED_OR_BEGINNING, 0, &r) == L0_OK);
     CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 2);

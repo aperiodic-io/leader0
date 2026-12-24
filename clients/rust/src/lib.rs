@@ -19,6 +19,7 @@
 
 mod clock;
 pub mod owned;
+mod start;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
@@ -558,26 +559,15 @@ impl Client {
     }
 
     async fn resolve(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Cursor> {
-        let at = |time_ms| Control::CursorAt {
-            stream: stream.into(),
-            time_ms,
-            settled: false,
-        };
-        let c = match start {
-            Start::Beginning => return Ok(Cursor::new()),
-            // (a start before an acknowledged event delivers it)
-            Start::End => return self.end_(stream, false).await,
-            Start::Time(t) => at(t),
+        // (from nodes settled or not: a start before an acknowledged event delivers it)
+        match start {
+            Start::Beginning => Ok(Cursor::new()),
+            Start::End => self.cursor_at_(stream, u64::MAX, false).await,
+            Start::Time(t) => self.cursor_at_(stream, t, false).await,
             Start::Committed { or } => match self.position_(group, stream).await?.0 {
-                Some(w) => return Ok(cursor_from_wire(w, stream)),
-                None => return Box::pin(self.resolve(stream, group, *or)).await,
+                Some(w) => Ok(cursor_from_wire(w, stream)),
+                None => Box::pin(self.resolve(stream, group, *or)).await,
             },
-        };
-        match self.control(self.preferred(stream), &c).await?.1 {
-            ControlResp::Cursor {
-                cursor: Some(w), ..
-            } => Ok(cursor_from_wire(w, stream)),
-            r => bail!("unexpected {r:?}"),
         }
     }
 
@@ -713,17 +703,32 @@ impl Client {
     /// a reader starting there then reads a few acked events again (crates/models/src/mesh_b.rs, EndCoversAcked).
     /// While a list of nodes changes the stream's, an error until enough of them have settled.
     pub async fn end(&self, stream: &str) -> Result<Cursor> {
-        self.end_(stream, true).await.map_err(Error)
+        self.cursor_at(stream, u64::MAX, true).await
     }
 
     /// `end`, from nodes that have settled or not: it may lack an acknowledged batch. For what
     /// that does not harm: a door's check of the writer logs a commit names.
     #[cfg(feature = "wire")]
     pub async fn end_unsettled(&self, stream: &str) -> Result<Cursor> {
-        self.end_(stream, false).await.map_err(Error)
+        self.cursor_at(stream, u64::MAX, false).await
     }
 
-    async fn end_(&self, stream: &str, settled: bool) -> anyhow::Result<Cursor> {
+    /// Where a reader of `stream` that starts at `time_ms` starts (`Start::Time`; `u64::MAX`: the
+    /// end, as `end` if `settled`, else as `end_unsettled`): what a door that is one node to its
+    /// clients answers them (the gateway's frames door). From as many of the stream's nodes as
+    /// `end` asks: one node behind, or that holds nothing of the stream yet, answers a start
+    /// before events logged long before that time (the StartTime model in
+    /// crates/models/src/start_time.rs, rule `quorum`; `start_at`).
+    pub async fn cursor_at(&self, stream: &str, time_ms: u64, settled: bool) -> Result<Cursor> {
+        (self.cursor_at_(stream, time_ms, settled).await).map_err(Error)
+    }
+
+    async fn cursor_at_(
+        &self,
+        stream: &str,
+        time_ms: u64,
+        settled: bool,
+    ) -> anyhow::Result<Cursor> {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
         // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
@@ -731,24 +736,28 @@ impl Client {
         let its: Vec<usize> = its.into_iter().map(|n| n.0).collect();
         let n = its.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
-        let q = Control::CursorAt {
+        let c = Control::CursorAt {
             stream: stream.into(),
-            time_ms: u64::MAX,
+            time_ms,
             settled,
         };
-        let answers = self.ask_quorum(its, (need, need), &q, |r| match r {
-            ControlResp::Cursor { cursor, .. } => cursor,
-            _ => None,
-        });
-        let answers = (answers.await).with_context(|| format!("the end of {stream}"))?;
-        let mut end = Cursor::new();
-        for (_, w) in answers {
-            for (log, seq) in cursor_from_wire(w, stream) {
-                let e = end.entry(log).or_insert(0);
-                *e = (*e).max(seq);
+        let answers = (self.ask_quorum(its, (need, need), &c, |r| match r {
+            ControlResp::Cursor {
+                cursor: Some(w),
+                gaps,
+                taken,
+                ..
+            } => {
+                let read = |c| cursor_from_wire(c, stream);
+                Some((read(w), read(gaps), read(taken)))
             }
-        }
-        Ok(end)
+            _ => None,
+        }))
+        .await
+        .with_context(|| format!("where a reader of {stream} starts"))?;
+        Ok(start::start_at(
+            answers.into_iter().map(|(_, a)| a).collect(),
+        ))
     }
 
     /// What a fold of a cursor of `stream` goes by (`Control::Ends`): the answer of each of the
@@ -3055,6 +3064,7 @@ mod props {
                                     Control::Position { .. } => {
                                         let kept = kept.lock().unwrap();
                                         ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: kept.as_ref().map(|k| k.1.clone()),
                                             generation: kept.as_ref().map_or(0, |k| k.0),
@@ -3103,6 +3113,7 @@ mod props {
         use crate::proto::{Frame, Member};
         use tokio::io::AsyncWriteExt;
         let none = ControlResp::Cursor {
+            taken: vec![],
             cursor: None,
             order: vec![],
             generation: 0,
@@ -3180,6 +3191,7 @@ mod props {
                                 earlier: 0,
                             },
                             Control::CursorAt { .. } => ControlResp::Cursor {
+                                taken: vec![],
                                 order: vec![],
                                 cursor: Some(end.clone()),
                                 generation: 0,
@@ -3190,6 +3202,7 @@ mod props {
                                 ControlResp::Committed
                             }
                             Control::Position { .. } => ControlResp::Cursor {
+                                taken: vec![],
                                 order: vec![],
                                 cursor: kept.clone(),
                                 generation: 0,
@@ -4812,6 +4825,7 @@ mod model_rebuild {
                                     match (time_ms == u64::MAX, back) {
                                         (true, _) if matches!(read, Read::Lacks) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
                                                 generation: 0,
@@ -4820,6 +4834,7 @@ mod model_rebuild {
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 3),
@@ -4831,6 +4846,7 @@ mod model_rebuild {
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
                                             generation: 0,
@@ -4840,6 +4856,7 @@ mod model_rebuild {
                                             let by =
                                                 |w: &str| at(w, (timed_at(w) < time_ms) as u64);
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
                                                 generation: 0,
@@ -4848,6 +4865,7 @@ mod model_rebuild {
                                         }
                                         (false, true) if let Read::Gap(from) = read => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 1),
@@ -4862,6 +4880,7 @@ mod model_rebuild {
                                         (false, _) if time_ms == 0 => panic!("a window from 0"),
                                         (false, true) if matches!(read, Read::Old) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 1),
@@ -4873,12 +4892,14 @@ mod model_rebuild {
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
                                             generation: 0,
                                             gaps: vec![],
                                         }),
                                         (false, false) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
@@ -4968,6 +4989,7 @@ mod model_rebuild {
                                         }
                                         Read::Gone => return,
                                         Read::Unexpected => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
@@ -5466,7 +5488,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest`, `Position` and `CursorAt`.
+    /// `answer` to `Latest` and `Position`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -5495,9 +5517,7 @@ mod props_latest {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice(&f.body).unwrap() {
-                                Control::Latest { .. }
-                                | Control::Position { .. }
-                                | Control::CursorAt { .. } => {
+                                Control::Latest { .. } | Control::Position { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
@@ -5703,29 +5723,12 @@ mod props_latest {
     /// when `time` is some.
     fn at(seq: u64, time: Option<u64>) -> ControlResp {
         ControlResp::Cursor {
+            taken: vec![],
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
             generation: 0,
             gaps: vec![],
         }
-    }
-
-    /// Why: a consumer opened at a time starts at the cursor its node answers for that time
-    /// (`CursorAt`), and an answer of no cursor fails rather than starting anywhere.
-    #[tokio::test]
-    async fn a_consumer_opened_at_a_time_starts_at_the_cursor_answered_for_it() {
-        let node = latest_node(at(7, None)).await;
-        let client = Client::connect(&[node], "tok").unwrap();
-        let c = client.consumer("s", "g", Start::Time(5)).await.unwrap();
-        assert_eq!(c.cursor().values().copied().collect::<Vec<_>>(), [7]);
-        let node = latest_node(ControlResp::Committed).await;
-        let client = Client::connect(&[node], "tok").unwrap();
-        let e = client
-            .consumer("s", "g", Start::Time(5))
-            .await
-            .err()
-            .unwrap();
-        assert!(format!("{e:#}").contains("unexpected"), "{e:#}");
     }
 
     /// Why: a commit is acknowledged on two of three nodes, and the third, just restarted and
@@ -5746,6 +5749,7 @@ mod props_latest {
             latest_node(at(18, Some(2))).await,
         );
         let nothing = latest_node(ControlResp::Cursor {
+            taken: vec![],
             cursor: None,
             order: vec![],
             generation: 0,
