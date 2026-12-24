@@ -6254,7 +6254,11 @@ other than two; partitions (`MC_move_end_cut`, above).
   Every entry read from an index file is checked (`Seg::check_span`: its header and key up to
   `MAX_RECORD`, `offset + len` without overflow) and refused as `Error::Corrupt` before
   allocating (`log::props_bounds::corrupted_index_length_is_refused_before_alloc`). Not proved
-  under Kani (the read needs a `File`).
+  under Kani (the read needs a `File`). Bytes of the file that change after the open, zeros
+  included, are refused by the checksum of their page (`IdxFile`): the property
+  `an_index_damaged_under_an_open_log_answers_the_truth_or_an_error` damages the file of an open
+  log and compares every read with the one before, and with the reads after the node has rebuilt
+  the file.
 
 ## The agents: context extents, forks and their protocols
 
