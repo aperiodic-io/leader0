@@ -20,6 +20,7 @@ pub mod keys;
 pub mod manifest;
 pub mod metrics;
 pub mod node;
+pub mod node_key;
 pub mod obj;
 pub mod owned;
 pub mod owner;
@@ -34,6 +35,7 @@ pub mod summary;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tier;
+pub mod timed;
 mod to_end;
 pub use leader0_wire::transport;
 pub mod wal;

@@ -26,12 +26,14 @@ mod emptiest;
 mod export;
 mod export_compactor;
 mod export_iceberg;
+mod frozen;
 mod gate;
 mod groups;
 mod holders;
 mod identity;
 mod import;
 mod kafka;
+mod labels;
 mod latest;
 mod list_pull;
 mod list_streams;
@@ -42,6 +44,7 @@ mod mesh_a;
 mod mesh_b;
 mod multifeed;
 mod multirelay;
+mod node_keys;
 mod owned;
 mod owned_config;
 mod owned_coordinator;
@@ -61,6 +64,7 @@ mod restore;
 mod scrub;
 mod seed;
 mod skips;
+mod start_time;
 mod storage;
 mod store;
 mod suspend;
@@ -98,6 +102,7 @@ use std::process::ExitCode;
 fn all_cases() -> Vec<Case> {
     let mut out = Vec::new();
     out.extend(append_many::cases());
+    out.extend(labels::cases());
     out.extend(latest::cases());
     out.extend(archive::cases());
     out.extend(archive_pack::cases());
@@ -109,6 +114,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(seed::cases());
     out.extend(chunked_dedup::cases());
     out.extend(skips::cases());
+    out.extend(start_time::cases());
     out.extend(chunked_read::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
@@ -152,6 +158,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
+    out.extend(node_keys::cases());
     out.extend(peer_answers::cases());
     out.extend(peer_link::cases());
     out.extend(rebalance::cases());
@@ -164,6 +171,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(emptiest::cases());
     out.extend(import::cases());
     out.extend(suspend::cases());
+    out.extend(frozen::cases());
     out.extend(sync::cases());
     out.extend(tiered::cases());
     out.extend(wal::cases());
@@ -228,7 +236,7 @@ mod tests {
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("early_ack", early_ack::cases().len(), 26),
                 ("gate", gate::cases().len(), 9),
-                ("groups", groups::cases().len(), 32),
+                ("groups", groups::cases().len(), 36),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
@@ -240,9 +248,10 @@ mod tests {
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("mesh_a", mesh_a::cases().len(), 65),
-                ("mesh_b", mesh_b::cases().len(), 60),
+                ("mesh_b", mesh_b::cases().len(), 63),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
+                ("labels", labels::cases().len(), 6),
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),
@@ -255,6 +264,7 @@ mod tests {
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 40),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
+                ("node_keys", node_keys::cases().len(), 8),
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),
@@ -264,10 +274,12 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("skips", skips::cases().len(), 7),
+                ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
                 ("import", import::cases().len(), 10),
                 ("suspend", suspend::cases().len(), 11),
+                ("frozen", frozen::cases().len(), 5),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
                 ("wal", wal::cases().len(), 9),

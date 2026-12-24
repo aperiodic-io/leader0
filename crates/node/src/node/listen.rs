@@ -6,7 +6,7 @@ use crate::addon::Addon;
 impl<A: Addon> LocalNode<A> {
     /// Whether `stream` is compacted: its keys are what it keeps a newest value of, not dedup ids.
     pub fn compacts(&self, stream: &str) -> bool {
-        self.compact.lock().contains_key(stream)
+        self.compact.contains_key(stream)
     }
 
     /// What `ControlResp::Nodes` says of `stream`'s dedup window: its length and its cap. A
@@ -193,6 +193,7 @@ impl<A: Addon> LocalNode<A> {
             Ok(Ok(Some(f))) if f.kind == Kind::Hello => f,
             _ => return,
         };
+        let rekeyed = self.rekeyed.subscribe(); // (before the look at the list's keys)
         let ident = match self.authenticate(&hello.body) {
             Ok(i) => i,
             Err(e) => {
@@ -208,7 +209,9 @@ impl<A: Addon> LocalNode<A> {
         // (a client that takes none of its answers is dropped: `write_timeout_ms`)
         let after = Duration::from_millis(self.cfg.write_timeout_ms.max(1));
         let w = Box::new(crate::stalled::Stalled::new(w, after));
-        self.clone().serve_frames(r, buf, w, hello, ident).await;
+        (self.clone())
+            .serve_frames(r, buf, w, hello, ident, rekeyed)
+            .await;
         self.connections[role].fetch_sub(1, Ordering::Relaxed);
     }
 
@@ -220,7 +223,9 @@ impl<A: Addon> LocalNode<A> {
         w: BoxWrite,
         hello: Frame,
         ident: Ident,
+        mut rekeyed: tokio::sync::watch::Receiver<()>,
     ) {
+        let peer = matches!(ident, Ident::Peer(..));
         let (tx, rx) = mpsc::channel::<Frame>(4096);
         let meter = Meter::new(CONN_OUT_BYTES);
         let tx = Out::metered(tx, meter.clone());
@@ -252,13 +257,24 @@ impl<A: Addon> LocalNode<A> {
         loop {
             // (room for a frame's bytes before they are read: its sender waits for it, and the
             // next frame is not read until then; a drain takes none after it began)
-            let read = tokio::select! {
-                biased;
-                _ = draining.wait_for(|d| *d) => break,
-                // (its writer ended: the client took nothing for `write_timeout_ms`, or left)
-                () = tx.closed() => break,
-                read = read_frame_admitted(&mut r, &mut buf, admitted) => read,
+            let mut next = std::pin::pin!(read_frame_admitted(&mut r, &mut buf, admitted));
+            let read = loop {
+                tokio::select! {
+                    biased;
+                    _ = draining.wait_for(|d| *d) => break None,
+                    // (its writer ended: the client took nothing for `write_timeout_ms`, or left)
+                    () = tx.closed() => break None,
+                    // (a peer whose key the list took away; the read goes on otherwise)
+                    _ = rekeyed.changed(), if peer => {
+                        if let Err(e) = self.authenticate(&hello.body) {
+                            tracing::warn!("closed a peer's connection: {e}");
+                            break None;
+                        }
+                    }
+                    read = &mut next => break Some(read),
+                }
             };
+            let Some(read) = read else { break };
             let (f, body) = match read {
                 Ok(Some(f)) => f,
                 _ => break,

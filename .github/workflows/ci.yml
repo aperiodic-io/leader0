@@ -7,20 +7,30 @@
 # (measured: 30 to 144 minutes, after the 24 to 140 the first had waited). So a long job is split
 # into jobs side by side, each building what it runs from the cache. What a pull request does not touch is left out by `paths`, which take no
 # runner: documentation (as scripts/docs-only.sh has it) runs pr.yml alone, the protocol models
-# models.yml, the perf gate's inputs perf-gate.yml. A push to main runs ci.yml and models.yml whole.
+# models.yml, the perf gate's inputs perf-gate.yml.
+# A push to main runs ci.yml and models.yml whole. A draft pull request runs `lint` alone, in every
+# workflow but pr.yml, and everything once it is marked ready and on each push after; by hand,
+# whole: `gh workflow run ci.yml --ref <branch>`. (The run's name says which it was: skipped jobs
+# leave a draft's run green.)
 name: ci
+run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
-    # (the last pattern that matches a file decides; docs/integrations/ is run as printed by the
+    # (the last pattern that matches a file decides; no job here runs the four before the last, and
+    # pr.yml, which every change runs, checks them; docs/integrations/ is run as printed by the
     # config suite. scripts/ci-paths.py holds these to docs-only.sh's answers)
-    paths: ["**", "!docs/**", "!**.md", "!LICENSE", "!NOTICE", "!crates/models/src/**", "!crates/models/tests/**", "docs/integrations/**"]
+    paths: ["**", "!docs/**", "!**.md", "!LICENSE", "!NOTICE", "!crates/models/src/**", "!crates/models/tests/**", "!.github/workflows/pr.yml", "!scripts/train-check.sh", "!scripts/green-since.sh", "!scripts/ci-local.sh", "docs/integrations/**"]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  # (a newer push to the branch, main's too, ends the older run: its change holds the older one's)
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # (a newer push to a branch ends the older run: its change holds the older one's. Main's run is
+  # finished, and of the pushes since only the newest waits: ended, 57 of 59 of main's said nothing)
+  # (a draft's runs are a group of their own: one run again would end the whole run of the same
+  # head, once it is ready)
+  group: ci-${{ github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
@@ -34,6 +44,8 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # (`test = false` keeps the acceptance suites out of `--all-targets`)
+      - run: cargo clippy -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings
       - run: scripts/shipped-features.sh
       - if: ${{ !cancelled() }}
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
@@ -52,6 +64,7 @@ jobs:
   # the node's database, what times fsyncs, what `du`, `statvfs` and /sys say). Those, every
   # test that is not formal and every acceptance scenario keep the disk and its fsync.
   test:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -125,6 +138,7 @@ jobs:
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -137,6 +151,7 @@ jobs:
   # Kani's proofs, a crate's harnesses two at a time (two have taken 10.7 GB
   # of the runner's 16), in three jobs
   kani:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -164,6 +179,7 @@ jobs:
           [ -z "$failed" ]
 
   fuzz:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env: { FUZZ_SECONDS: 20 }
@@ -212,6 +228,7 @@ jobs:
   # - clients/go: `go test -race ./...`, its integration tests against the node among them (beside
   #   Python's, the shorter job).
   clients:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -272,75 +289,35 @@ jobs:
   # by hand, runs leader0-cluster's. Nor `@lostwrites`, `@disk`, `@upgrade` and the agents' one
   # `@nightly`, which no job runs (there is no rolling upgrade to keep before v1.0).
   acceptance:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix: { suite: [node, cluster, agents] }
-    env:
-      LEADER0_ACCEPTANCE_PORT_BASE: "16100"
-      SKIP: "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       # (one cache of debug dependencies for the three suites and `config-suite`, saved by
       # one job, which builds what the others do too, on main alone: a repository has 10 GB)
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' && matrix.suite == 'agents' }}", shared-key: acceptance }
-      - run: cargo build --locked
-      - if: matrix.suite == 'node'
-        run: cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor
-      - if: matrix.suite == 'agents'
-        run: cargo build --locked -p leader0-cluster --features agents --bin leader0-node-core-agents
-      - run: cargo test --locked -p ${{ matrix.suite == 'agents' && 'leader0-acceptance-agents' || 'leader0-cluster' }} --test acceptance --no-run
-      - if: github.ref == 'refs/heads/main' && matrix.suite == 'agents'
-        run: |
-          cargo build --locked -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor
-          cargo test --locked -p leader0-cluster --test acceptance --no-run
       # (the S3 stand-in, a workspace of its own the suites build where they find none: 35 s)
       - id: s3
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: target/debug/packs-s3-server, key: "s3-server-${{ hashFiles('crates/acceptance/s3-server/**', 'rust-toolchain.toml') }}" }
-      - if: steps.s3.outputs.cache-hit != 'true'
-        run: |
-          (cd crates/acceptance/s3-server && cargo build --release --locked --target-dir "$GITHUB_WORKSPACE/target/s3-server")
-          cp target/s3-server/release/packs-s3-server target/debug/
+      # (on main, what the other suites build too, for the cache)
+      - run: scripts/acceptance.py --build ${{ !(github.ref == 'refs/heads/main' && matrix.suite == 'agents') && matrix.suite || '' }}
       - if: steps.s3.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && matrix.suite == 'agents'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: target/debug/packs-s3-server, key: "${{ steps.s3.outputs.cache-primary-key }}" }
-      - run: scripts/duckdb.sh
-      - if: matrix.suite == 'node'
-        run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node-single cargo test --locked -p leader0-cluster --test acceptance -- --tags "(@community or @node) and not @community_build and $SKIP"
-      - if: matrix.suite == 'cluster'
-        run: LEADER0_NODE_BIN=$PWD/target/debug/leader0-node cargo test --locked -p leader0-cluster --test acceptance -- --tags "(@core or @cluster) and not @node and $SKIP"
-      # (the agents' scenarios run the SDKs and other tools' clients against the gateway: the SDKs'
-      # codec, node, and python3 with the OpenTelemetry SDK, what docs/QUERY-TRACES.md's examples
-      # import, the A2A SDK, the OpenAI and Claude Agent SDKs, LangGraph, and docs/OTLP.md's
-      # LangSmith and OpenInference, all pinned and hashed whole)
-      - if: matrix.suite == 'agents'
-        run: clients/codec/build.sh
-      - if: matrix.suite == 'agents'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/agents" && export PATH="$RUNNER_TEMP/agents/bin:$PATH"
-          echo "$RUNNER_TEMP/agents/bin" >> "$GITHUB_PATH"
-          python3 -m pip install opentelemetry-sdk==1.45.3 opentelemetry-exporter-otlp-proto-http==1.45.3 \
-            polars==2.2.0 deltalake==1.7.0 pyarrow==27.0.0
-          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/a2a-requirements.txt
-          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/agents-requirements.txt
-          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/otlp-requirements.txt
-          python3 -m pip install --require-hashes -r crates/acceptance-agents/tests/acceptance/langgraph-requirements.txt
-      # (both, whatever the first says)
-      - if: matrix.suite == 'agents'
-        run: |
-          suite() { LEADER0_NODE_BIN=$PWD/target/debug/$1 LEADER0_GATEWAY_BIN=$PWD/target/debug/leader0-gateway-community cargo test --locked -p leader0-acceptance-agents --test acceptance -- --tags "$2 and not @nightly"; }
-          failed=
-          suite leader0-node-single-agents "not @cluster" || failed=1
-          suite leader0-node-core-agents "@cluster" || failed=1
-          [ -z "$failed" ]
+      # (the suites' binaries, tags and Python packages are the script's: a run by hand is this one)
+      - run: scripts/acceptance.py ${{ matrix.suite }}
 
   # The tools that need configuration only (integrations/config-suite): each at a pinned
   # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and
   # what it sent read back.
   config-suite:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

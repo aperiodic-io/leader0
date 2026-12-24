@@ -47,6 +47,7 @@ use crate::store::{
     Cursor, FLOORS, Kept, Recovery, Reserve, State, Store, encode_floor, floors_in,
 };
 
+use crate::timed::{Timed, Waits};
 use crate::wal::Wal;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -352,6 +353,10 @@ pub mod ext {
         fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
             Box::pin(async { true })
         }
+        /// The public key the list of nodes gives node `id` (`Rules::keys`).
+        fn peer_key(&self, _id: u32) -> Option<[u8; 32]> {
+            None
+        }
         /// Whether peer `peer` is one of the stream's nodes.
         fn peer_holds(&self, peer: u32, stream: &str) -> bool;
         /// A request one of the stream's nodes answers (`Node::forward`); `once`: one that
@@ -559,6 +564,9 @@ pub struct LocalNode<A: Addon = NoAddon> {
     pub stopped: Arc<AtomicBool>,
     /// Whether the node drains (`drain`): its listeners and connections take no more.
     pub draining: tokio::sync::watch::Sender<bool>,
+    /// The list's keys changed: each peer's connection has its hello checked again, and is closed
+    /// if it is refused now (crates/models/src/node_keys.rs, rule `closes`).
+    pub rekeyed: tokio::sync::watch::Sender<()>,
     pub inflight: Semaphore,
     /// The admin reads under way (`ADMIN_READS`): `Control::Status` and `/metrics`, which walk
     /// every stream under the store's lock, each on a blocking thread. A client that floods
@@ -573,14 +581,17 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// Held while a client batch is deduplicated and queued to the log, so ids are claimed in
     /// log order: a batch whose duplicates were dropped is durable only after the batches that
     /// claimed them (the log commits in order and fences on any write error).
-    pub dedup: parking_lot::Mutex<Option<Streams>>,
+    /// None: no `dedup_window_ms`, and an append takes no lock for it.
+    pub dedup: Option<Timed<Streams>>,
     pub dedup_dropped: AtomicU64,
     /// Each log held at a gap, and when this node first saw it so (`leader0_logs_held_at_gap`).
     gaps: parking_lot::Mutex<HashMap<LogId, u64>>,
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
-    /// Compacted streams: key -> its newest event (see `Compacted`).
-    pub compact: parking_lot::Mutex<HashMap<String, Compact>>,
+    /// Compacted streams: key -> its newest event (see `Compacted`), each behind a lock of its
+    /// own. Which they are is the config's, fixed at the start: whether a stream is one is asked
+    /// without a lock, so an append to any other waits for no walk of the readers' positions.
+    pub compact: HashMap<String, Timed<Compact>>,
     /// This node's writer log for consumer-position commits (a new epoch per boot).
     pub pos_log: LogId,
     pub pos_seq: AtomicU64,
@@ -1956,6 +1967,11 @@ mod model_append_many;
 
 #[cfg(test)]
 mod props_private;
+
+/// Two threads appending at once, under shuttle's schedules: the dedup window's lock, the store's
+/// and the log's.
+#[cfg(all(test, shuttle))]
+mod model_shuttle;
 
 /// A standby collector's hash-only append (frame kind 15), removed in peer protocol 4.
 #[cfg(test)]

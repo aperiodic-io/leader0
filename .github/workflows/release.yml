@@ -22,10 +22,12 @@
 # job's OIDC token). PyPI takes no secret: trusted publishing (a publisher on pypi.org for this
 # repository, workflow `release.yml`, environment `release`). The images push with GITHUB_TOKEN.
 name: release
+run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # by hand: a dry run of the ref, or with `tag`, that tag's release (a tag already pushed whose
   # release did not run, or failed before publishing: docs/RELEASING.md)
   workflow_dispatch:
@@ -41,7 +43,7 @@ on:
         type: string
         required: true
 concurrency:
-  group: release-${{ inputs.tag || github.ref }}
+  group: release-${{ inputs.tag || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions: { contents: read }
 env:
@@ -56,6 +58,7 @@ jobs:
   # The version (the tag's, or the workspace's on a dry run), every manifest at it, and on a tag:
   # the tag on main, the Go module's tag beside it, the Python client there, the secrets set.
   check:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}

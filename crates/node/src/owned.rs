@@ -303,7 +303,7 @@ const GROUP_MAX: usize = 256;
 
 /// The copies' group commit (`Copies::drive`; crates/models/src/owned_group.rs, `OwnedGroup`):
 /// the requests of several streams that wait together insert their records into one redb
-/// write transaction, and one durable commit (`Db::durable`, one fsync) covers them all. A
+/// write transaction, and one durable commit (`Db::durable_in_runs`, one fsync) covers them all. A
 /// request is answered only after its group's commit (rule `reply_after_commit`), a group
 /// takes one write of a stream (rule `one_per_stream`: a second request of it waits for the
 /// first's commit and `Keep`, and then reads what is durable), and a failed commit fails every
@@ -697,13 +697,13 @@ impl Copies {
         }
     }
 
-    /// The open group made durable (one `Db::durable`), or failed: either way done, and its
+    /// The open group made durable (one `Db::durable_in_runs`), or failed: either way done, and its
     /// requests told.
     fn commit(&self, g: &mut Group) {
         // (a group commits only with a write in it: its transaction is open)
         let r = (g.tx.take())
             .context("the open group's transaction")
-            .and_then(|tx| Ok(self.db.durable(tx)?));
+            .and_then(|tx| Ok(self.db.durable_in_runs(tx)?));
         match r {
             Ok(()) => {
                 g.staged = 0;

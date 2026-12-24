@@ -50,6 +50,18 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And node 0 says it has heard its peers since it started, within 10 seconds
     Then an SDK reader of stream "s" that asks node 0 first reads both of its events
 
+  # (GroupMove rule look_half, crates/models/src/groups.rs, MC_move_look_one)
+  @cluster
+  Scenario: Two nodes of five that start together say nothing by each other's word, and do once a third is back
+    Given a 5-node cluster with 4 MiB segments
+    When a writer appends 2 batches of 2000 bytes to stream "s" with 2 copies
+    And nodes 0, 1, 2, 3 and 4 are killed
+    And nodes 0 and 1 are started
+    Then an SDK reader of stream "s" that asks node 0 first is told no node says where the stream is
+    When nodes 2, 3 and 4 are started
+    And node 0 says it has heard its peers since it started, within 10 seconds
+    Then an SDK reader of stream "s" that asks node 0 first reads both of its events
+
   # A put is acknowledged on 2 copies too, and a node that missed it answers the newest values
   # without it: the SDK merges as many of the stream's nodes as meet every 2, each key's newest
   # by its order (crates/models/src/latest.rs). It asked one node, the stream's preferred, and

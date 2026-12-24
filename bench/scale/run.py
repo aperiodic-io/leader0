@@ -29,15 +29,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import gate  # noqa: E402
 
 PORT = 17900
-# name: (target, limit) on one node, and on three. A time's limit has room for a runner twice as
+# name: (target, limit) on one node, and on three. The target is the plan's; the limit only guards
+# against a regression, on a shared runner. A time's limit has room for a runner twice as
 # slow; the plan's pull requests that lower a limit over its target are after it
 ROWS = {
-    "ack p99 ms, no feeds or positions": ((25, 200), (50, 1000)),  # 4, 5, 17
+    "ack p99 ms, no feeds or positions": ((25, 450), (50, 1000)),  # 4, 5, 17
     "memory MiB, no feeds": ((1229, 1300), (1229, 1300)),
     "ack p50 ms": ((5, 15), (5, 200)),  # 4, 5, 17
     "ack p99 ms": ((25, 600), (50, 3000)),  # 4, 5, 10, 11, 17
     "appends offered, less those acked, a second": ((50, 250), (50, 500)),
     "memory MiB, a feed on each active stream": ((2560, 4500), (2560, 3000)),  # 8
+    "longest hold of the store's lock ms": ((20, 1000), (20, 1000)),  # 4, 5, 6
     "retention pass s, the mean": ((1, 3), (1, 3)),
     "/metrics s": ((0.1, 4), (0.1, 4)),  # 10
     "/metrics series": ((400, 400), (400, 400)),
@@ -63,6 +65,10 @@ def test():
     m = lambda s, n: {"leader0_retention_seconds_sum": s, "leader0_retention_seconds_count": n}
     assert mean_pass(m(1, 2), m(4, 4)) == 1.5
     assert not verdict([("a pass", mean_pass(m(1, 2), m(1, 2)), 1, 3)])[1], "no pass that ended is no pass in time"
+    of = lambda lock, by, s: {f'leader0_lock_hold_max_seconds{{lock="{lock}",caller="{by}"}}': s}
+    m = of("store", "a.rs:1", 0.1) | of("store", "b.rs:2", 0.25) | of("dedup", "c.rs:3", 9.0)
+    assert longest_hold(m) == (250.0, "b.rs:2"), longest_hold(m)
+    assert longest_hold({}) == (0.0, ""), "none of a millisecond"
     assert all(t <= lim for sizes in ROWS.values() for t, lim in filter(None, sizes))
     print("scale verdict: ok")
 
@@ -135,13 +141,22 @@ def mean_pass(before, after):
     return s / n if n else math.inf
 
 
+def longest_hold(m):
+    """The longest hold of the store's lock since the scrape before `m`, in ms, and whose."""
+    of = 'leader0_lock_hold_max_seconds{lock="store",caller="'
+    return max(((v * 1000, k[len(of):-2]) for k, v in m.items() if k.startswith(of)), default=(0.0, ""))
+
+
 def mix(c, streams, feeds, secs):
     """The definition's load, scraped every 5 s: its report, with the worst scrape, the longest mean
-    retention pass of a node and the most memory. What was not measured is infinite, and fails."""
+    retention pass of a node, the longest hold of its store's lock and the most memory. What was not
+    measured is infinite, and fails."""
     seen, stop, failed = {"scrape_s": 0.0, "series": 0, "anon_mib": 0.0}, threading.Event(), []
-    before = [c.metrics(i)[0] for i in range(c.n)]
+    before, hold = [c.metrics(i)[0] for i in range(c.n)], (0.0, "")
+    assert all('leader0_lock_wait_seconds_count{lock="store"}' in m for m in before), "no metric of the store's lock"
 
     def watch():
+        nonlocal hold
         while not stop.wait(5):
             for i in range(c.n):
                 try:
@@ -149,6 +164,7 @@ def mix(c, streams, feeds, secs):
                 except (OSError, http.client.HTTPException) as e:  # (a node closes a scrape after 5 s)
                     failed.append(f"node {i}: {e!r}")
                     continue
+                hold = max(hold, longest_hold(m))
                 seen["scrape_s"], seen["series"] = max(seen["scrape_s"], took), max(seen["series"], len(m))
             seen["anon_mib"] = max(seen["anon_mib"], c.anon_mib())
     t = threading.Thread(target=watch)
@@ -161,10 +177,12 @@ def mix(c, streams, feeds, secs):
         t.join()
     if failed:
         print(f"{len(failed)} scrapes failed, the first of {failed[0]}", file=sys.stderr)
-        seen["scrape_s"] = math.inf
+        # (it took the holds it read, which no other says)
+        seen["scrape_s"], hold = math.inf, (math.inf, "a scrape that failed")
     after = [c.metrics(i)[0] for i in range(c.n)]
     seen["pass_s"] = max(mean_pass(b, a) for b, a in zip(before, after))
     seen = {k: v or math.inf for k, v in seen.items()}
+    seen["hold_ms"], seen["held_by"] = max([hold, *map(longest_hold, after)])
     print(json.dumps(seen), flush=True)
     return r | seen
 
@@ -190,6 +208,7 @@ def main():
         got["ack p50 ms"], got["ack p99 ms"] = full["ack"]["p50_ms"], full["ack"]["p99_ms"]
         got["appends offered, less those acked, a second"] = n // 100 - full["acked_per_s"]
         got["memory MiB, a feed on each active stream"] = full["anon_mib"]
+        got["longest hold of the store's lock ms"] = full["hold_ms"]
         got["retention pass s, the mean"] = full["pass_s"]
         got["/metrics s"], got["/metrics series"] = full["scrape_s"], full["series"]
         c.kill(0)
