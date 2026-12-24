@@ -1236,6 +1236,41 @@ mod tests {
         );
     }
 
+    /// Why: a model whose good step is gone still holds, and says nothing of it. Past a page that
+    /// failed, B stores what a later one names and keeps its position, unless A skips the log;
+    /// and A's record is then of the incarnation that asked.
+    #[test]
+    fn a_pass_past_a_page_that_failed_stores_the_log_and_keeps_its_place() {
+        for write_caching in [true, false] {
+            let m = RepairSkip {
+                write_caching,
+                ..RepairSkip::base()
+            };
+            let start = St {
+                end: 4,
+                inc: 1,
+                ..m.init()[0]
+            };
+            let next = |s: St| {
+                let mut out = Vec::new();
+                m.next(&s, &mut out);
+                out
+            };
+            let stored = St {
+                has: 0b1111,
+                durable: if write_caching { 0 } else { 0b1111 },
+                acked: (1, 0),
+                ..start
+            };
+            assert!(next(start).contains(&stored), "caching {write_caching}");
+            let skipped = St {
+                acked: (1, 0b1111),
+                ..start
+            };
+            assert!(next(skipped).iter().all(|n| n.pos > 0 || n.has == 0));
+        }
+    }
+
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
         for c in cases().into_iter().filter(|c| !c.nightly) {

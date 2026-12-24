@@ -7574,9 +7574,10 @@ mod model_acked {
             assert_eq!(pages(&nodes[0]) - was, 1, "{damage}: the peer's log again");
             assert_eq!(held(), 0, "{damage}");
             nodes[0].past_unread.lock().clear();
+            let from = crate::clock::now();
             assert!(!nodes[0].repair_pass().await.1.is_empty());
             assert!(pages(&nodes[0]) - was > 2, "{damage}: never past it");
-            assert!(nodes[0].past_unread.lock().contains_key(&peer));
+            assert!(nodes[0].past_unread.lock()[&peer] > from, "due at once");
             let wait = |s| past_unread_wait(Duration::from_secs(s)).as_secs();
             assert_eq!([wait(0), wait(2), wait(3600)], [0, 20, 60]);
             nodes[1].local.store.set_failpoint(None);
