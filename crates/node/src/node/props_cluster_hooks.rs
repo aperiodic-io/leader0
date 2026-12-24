@@ -473,7 +473,6 @@ async fn batches_for_a_peer_hold_the_peers_budget_until_they_are_written_and_not
         log,
         from_seq: 0,
         max_bytes: 1 << 10,
-        times: false,
         end: None,
     };
     let (tx, _rx) = mpsc::channel(1);
