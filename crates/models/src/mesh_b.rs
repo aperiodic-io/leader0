@@ -82,7 +82,7 @@ struct Placement {
     /// "nothing more" can be one node's (as `MC_end_passed_on`).
     own_end: bool,
     /// Rule `joint_ack`: a node acknowledges at `copies` of the stream's nodes by its list and
-    /// by each list since it last settled (`Node::append_timed`). Off: a write quorum by the
+    /// by each list since it last settled (`Node::append_waiting`). Off: a write quorum by the
     /// new list misses a reader's quorum by the old one.
     joint_ack: bool,
     /// Rule `settle_waits`: a node settles only once every node goes by its list or a newer
@@ -287,7 +287,7 @@ impl Placement {
                 && (s.base[n]..s.ver[n]).any(|v| self.list_of(n, v) & (1 << n) != 0)
     }
 
-    /// Whether node `n` acknowledges batch `b` in `s` (`Node::append_timed`): it holds the
+    /// Whether node `n` acknowledges batch `b` in `s` (`Node::append_waiting`): it holds the
     /// stream, looked, and `b` is on `copies` of the stream's nodes by its list and, rule
     /// `joint_ack`, by each list since it last settled.
     fn acks(&self, s: &PlacementState, n: usize, b: usize) -> bool {
@@ -3877,7 +3877,7 @@ mod tests {
         }
     }
 
-    /// Why: a node acknowledges a batch (`Placement::acks`, `Node::append_timed`'s count) only
+    /// Why: a node acknowledges a batch (`Placement::acks`, `Node::append_waiting`'s count) only
     /// with its own copy among `copies` of the stream's nodes by its list, by each list since it
     /// settled too (`joint_ack`), and once it looked (`restart_looks`). The configs that turn
     /// each off reach states these rules alone tell apart; here each is a state of its own.

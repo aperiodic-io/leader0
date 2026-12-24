@@ -884,7 +884,7 @@ pub struct NodeOf<T: Tenancy> {
     /// Limitation: an entry a batch while a peer is down (~50 bytes); a count per log if long
     /// outages at high batch rates make that matter
     under: parking_lot::Mutex<BTreeMap<LogId, Unconfirmed>>,
-    /// Bytes of the batches whose copies go on after their ack (`append_timed`), at most
+    /// Bytes of the batches whose copies go on after their ack (`append_waiting`), at most
     /// `inflight_bytes`: with no room, an append waits for its copies before its ack.
     tail: Arc<tokio::sync::Semaphore>,
     /// What each peer acknowledged of a log, by replicate (`Acked`): what a peer's repair

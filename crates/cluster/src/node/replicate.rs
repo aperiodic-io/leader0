@@ -176,8 +176,7 @@ impl<T: Tenancy> NodeOf<T> {
         self.askers.lock().get(&peer).copied().unwrap_or(0)
     }
 
-    /// `append_to`, untimed. `Duplicate`, not `Ok`, if a node it counts held the batch
-    /// already (a retry).
+    /// `append_waiting` as most tests call it: unparsed, and waiting for no list's nodes.
     #[cfg(test)]
     pub(super) async fn append_timed(
         self: &Arc<Self>,
@@ -189,7 +188,8 @@ impl<T: Tenancy> NodeOf<T> {
             .await
     }
 
-    /// `append_timed`, acknowledged once each node of `all` holds it, if it names any, in place of
+    /// The append of a client's batch: `Duplicate`, not `Ok`, if a node it counts held it already
+    /// (a retry). Acknowledged once each node of `all` holds it, if it names any, in place of
     /// as many by each list (`joint`). `leaving`: nodes it goes to as well, whose copies are none of
     /// `copies`.
     pub(super) async fn append_waiting(
@@ -709,7 +709,7 @@ fn domain_bits(domains: &[String]) -> Vec<u64> {
     domains.iter().map(&mut bit).collect()
 }
 
-/// Quorum state machine of an append's fan-out (`append_timed`): its copies counted by
+/// Quorum state machine of an append's fan-out (`append_waiting`): its copies counted by
 /// failure domain (`domain_bits`) and by node.
 struct Fanout {
     my_id: u32,

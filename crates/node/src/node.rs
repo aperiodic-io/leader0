@@ -750,7 +750,7 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// The gate a plain writer batch holds across its local admission and durable storage
-    /// (`LocalNode::append`, `Node::append_timed`, `store_local`): None when the stream has a
+    /// (`LocalNode::append`, `Node::append_waiting`, `store_local`): None when the stream has a
     /// live owner promise (`owned_fences`). The returned guard keeps an owner's first promise
     /// or `Own` waiting until the batch is durable, so no admitted batch lands after it.
     /// `held`: the batch is one this node already holds, so a byte-identical retry of it is

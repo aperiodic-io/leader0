@@ -136,7 +136,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// Whether a client's `batch` would open one writer log too many in its stream
     /// (`max_writer_logs_per_stream`): refused before any side effect, and logged. Only the
-    /// accepting node's client append asks (`append_here`, the cluster's `append_timed`), not a
+    /// accepting node's client append asks (`append_here`, the cluster's `append_waiting`), not a
     /// peer's copy or repair, which carry what a node accepted. Limitation: asked before
     /// `begin_local`, not under its lock, so appends that open logs at once may pass it
     /// together, a few over the cap (as many as are in flight); ask as it is reserved if exact.
@@ -350,7 +350,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// One node's append: the batch logged here (`begin_local`, then `finish_local`), `Duplicate`
     /// if the node held it already. A cluster's append runs the same pair beside the peers'
-    /// copies (`Node::append_timed`).
+    /// copies (`Node::append_waiting`).
     async fn append_here(&self, copies: u8, bytes: Bytes, parsed: Option<Batch>) -> Ack {
         let rejected = |crc| Ack {
             status: AckStatus::Rejected,

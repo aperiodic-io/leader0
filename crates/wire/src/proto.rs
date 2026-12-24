@@ -243,7 +243,7 @@ impl Batch {
     pub fn names_another(&self) -> bool {
         match (self.head, self.wide) {
             (0, true) => false,
-            (h, _) => h != batch_ident(&self.bytes),
+            (h, _) => h != self.sent_ident(),
         }
     }
 

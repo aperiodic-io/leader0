@@ -240,14 +240,14 @@ mod replication {
         /// batch is on this node's disk.
         Durable,
         /// Rule `drop_acked_only`: a batch this node accepted from a client and whose fan-out
-        /// it saw acknowledged (`Dedup::confirm` on the ack in `Node::append_timed`). A replica,
+        /// it saw acknowledged (`Dedup::confirm` on the ack in `Node::append_waiting`). A replica,
         /// a restart's rebuild and repair record keys that never drop anything.
         Acked,
     }
 
     /// What a node does about other bytes a peer holds under an identity it holds (the
     /// Jepsen suite's `dedup` under a partition: a hedged twin of a conflicting batch stored by
-    /// a node that lacked the identity, `Node::append_timed`), and what readers are served.
+    /// a node that lacked the identity, `Node::append_waiting`), and what readers are served.
     /// Off (`yields` false): the configs before it, none of this modelled.
     #[derive(Clone, Copy)]
     pub struct Contest {
@@ -371,7 +371,7 @@ mod replication {
         pub end_need: u8,
         pub repair_records: bool,
         pub record_refused: bool,
-        /// Rule `conflict_stops` (`Node::append_timed`'s answer to a batch whose identity
+        /// Rule `conflict_stops` (`Node::append_waiting`'s answer to a batch whose identity
         /// it holds with other bytes): a node that answers Conflict sends the batch to no peer.
         /// Off, as the code was before the Jepsen suite found it: the node answered Conflict
         /// and fanned the batch out all the same, and a peer that lacked the identity stored

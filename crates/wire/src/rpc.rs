@@ -1646,6 +1646,84 @@ mod props {
             });
         }
 
+        /// Why: a request whose body is several buffers (a batch written to a peer from its own
+        /// bytes) is one frame on the wire, whichever way the socket is written: with empty
+        /// parts, more parts than one `writev` takes, and writes that stop anywhere.
+        #[test]
+        fn a_body_of_parts_is_written_as_the_one_buffer_it_makes(
+            requests in prop::collection::vec(
+                prop::collection::vec(prop::collection::vec(any::<u8>(), 0..4), 0..6), 1..6),
+            many in prop::sample::select(vec![0usize, 1100, 2100]),
+            cap in 1usize..5000,
+            vectored in any::<bool>(),
+        ) {
+            struct Sink {
+                out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+                cap: usize,
+                vectored: bool,
+            }
+            impl tokio::io::AsyncWrite for Sink {
+                fn poll_write(
+                    self: std::pin::Pin<&mut Self>,
+                    _: &mut std::task::Context<'_>,
+                    buf: &[u8],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    let n = buf.len().min(self.cap);
+                    self.out.lock().unwrap().extend_from_slice(&buf[..n]);
+                    std::task::Poll::Ready(Ok(n))
+                }
+                fn poll_write_vectored(
+                    self: std::pin::Pin<&mut Self>,
+                    _: &mut std::task::Context<'_>,
+                    bufs: &[std::io::IoSlice<'_>],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    assert!(bufs.len() <= 1024, "more than a writev takes");
+                    let mut out = self.out.lock().unwrap();
+                    let mut left = self.cap;
+                    for b in bufs {
+                        let n = b.len().min(left);
+                        out.extend_from_slice(&b[..n]);
+                        left -= n;
+                    }
+                    std::task::Poll::Ready(Ok(self.cap - left))
+                }
+                fn is_write_vectored(&self) -> bool {
+                    self.vectored
+                }
+                fn poll_flush(
+                    self: std::pin::Pin<&mut Self>,
+                    _: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::task::Poll::Ready(Ok(()))
+                }
+                fn poll_shutdown(
+                    self: std::pin::Pin<&mut Self>,
+                    _: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+            let mut want = BytesMut::new();
+            let (tx, rx) = mpsc::channel(requests.len());
+            for (id, parts) in requests.into_iter().enumerate() {
+                let mut parts: Vec<Bytes> = parts.into_iter().map(Bytes::from).collect();
+                parts.extend((0..many).map(|i| Bytes::from(vec![i as u8])));
+                let whole = Bytes::from(parts.concat());
+                Frame::new(Kind::Replicate, id as u64, whole.clone()).encode_into(&mut want);
+                let r = request(Kind::Replicate, id as u64, parts);
+                prop_assert_eq!(r.body.size(), whole.len());
+                prop_assert!(tx.try_send(r).is_ok());
+            }
+            drop(tx);
+            let out = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+            // (a small cap over thousands of parts is a long test for nothing)
+            let cap = if many > 0 { cap.max(500) } else { cap };
+            let sink = Sink { out: out.clone(), cap, vectored };
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(write_loop(sink, rx)).unwrap();
+            prop_assert_eq!(&out.lock().unwrap()[..], &want[..]);
+        }
+
         /// Why: vectored writes must put the exact same bytes on the wire as `Frame::encode_into`,
         /// even when the socket accepts partial slices or returns `WriteZero`.
         #[test]

@@ -50,7 +50,7 @@ pub enum Outcome {
     /// first node asked.
     Refused,
     /// Not known: an error, a timeout, `Unknown`; `Conflict` (the node that answers it has
-    /// sent the batch to its peers, `Node::append_timed`, and one that lacks the identity
+    /// sent the batch to its peers, `Node::append_waiting`, and one that lacks the identity
     /// stores it); a refusal after another node was asked (that node may hold it).
     Unknown,
 }

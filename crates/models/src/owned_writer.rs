@@ -187,7 +187,7 @@ struct Rules {
     /// list counting only if it owns the stream). Off, once its promisers do.
     class_settled: bool,
     /// A node that starts acknowledges nothing before it has asked its peers' lists and goes by
-    /// the newest (Placement rule `restart_looks`, `Node::look` in `append_timed`): a node wiped
+    /// the newest (Placement rule `restart_looks`, `Node::look` in `append_waiting`): a node wiped
     /// and back on a config without the class takes the class again, its store empty, before it
     /// takes a plain write. Off, it takes plain writes by its config's list: the code today for
     /// a node that starts empty (`fresh`, which counts as looked), an open finding
@@ -237,7 +237,7 @@ struct OwnedWriter {
     lifecycle: bool,
     /// Admission, pending delivery, replication and repair (the extended writer model).
     extended: bool,
-    /// The nodes a plain writer's batch is acknowledged on (`Node::append_timed`'s `copies`,
+    /// The nodes a plain writer's batch is acknowledged on (`Node::append_waiting`'s `copies`,
     /// from 1 to the stream's `NODES`).
     k: u32,
     /// A claim that found an owner's log needs a majority (`owned_log`): off, every claim needs
