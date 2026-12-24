@@ -10,7 +10,8 @@
 #
 # It checks the committed HEAD, so it refuses a tree with changes, and against the merge base with
 # origin/main: CI checks the merge with main's newest commit, so merge main first if it moved.
-# Each job's output: target/ci-local/<job>.log. Needs cargo-nextest and cargo-llvm-cov.
+# Each job's output: target/ci-local/<job>.log. Needs cargo-nextest and cargo-llvm-cov,
+# and up to 50 GB of disk (the tests' coverage builds are half of it: `cargo llvm-cov clean`).
 #
 # The differences from CI: `tests` runs the crates whose build holds a change (the crate, and what
 # depends on it), and fsync is a no-op in the formal tests that are not of the disk (CI has them on
@@ -96,7 +97,7 @@ models() {
 }
 
 main() {
-  local jobs=() j rc failed=0 t0 rows=()
+  local jobs=() j rc failed=0 t0 rows=() alone=
   full=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -105,13 +106,17 @@ main() {
     esac
     shift
   done
+  if [ "${#jobs[@]}" -gt 0 ]; then alone=" (\`${jobs[*]}\` alone)"; fi
   cd "$(dirname "$self")/.."
   [ -z "$(git status --porcelain)" ] || die "the tree has changes: commit them, the summary is of a commit"
   for j in nextest llvm-cov; do command -v "cargo-$j" > /dev/null || die "needs cargo-$j"; done
   git fetch -q origin main || echo "ci-local: could not fetch origin/main, comparing with what is here" >&2
   head=$(git rev-parse HEAD) base=$(git merge-base HEAD origin/main) out=$PWD/target/ci-local
-  mkdir -p "$out"
-  rm -f "$out"/*.lcov
+  # (killed tests leave gigabytes in it)
+  rm -rf "$out"/*.lcov "$out/tmp"
+  mkdir -p "$out/tmp"
+  export TMPDIR=$out/tmp
+  trap 'rm -rf "$out/tmp"' EXIT
   export RUSTFLAGS="-D warnings"
   needs=$(scripts/ci-paths.py needs "$base...HEAD")
   if [ "${#jobs[@]}" -eq 0 ]; then
@@ -128,7 +133,7 @@ main() {
     ("$j") > "$out/$j.log" 2>&1 || rc=$?
     if [ "$rc" != 0 ]; then
       failed=1
-      rows+=("| $j | **failed** | $((SECONDS - t0)) s |")
+      rows+=("| $j | **failed**$(if grep -qF 'No space left on device' "$out/$j.log"; then echo ": the disk was full"; fi) | $((SECONDS - t0)) s |")
       grep -E '^(error|::error)|^ +(FAIL|TIMEOUT|SIG[A-Z]+) \[|^ +Defined: |^not run by any|^  crates/' "$out/$j.log" | awk '!s[$0]++' | head -n 20 >&2 || true
       # (what does not compile fails every job after it)
       if [ "$j" = lint ] && grep -q '^error: could not compile' "$out/$j.log" && grep -qE '^error\[E' "$out/$j.log"; then
@@ -140,7 +145,7 @@ main() {
   done
   rows+=("| kani, fuzz, clients, config-suite, perf-gate | CI's | |")
   {
-    echo "**scripts/ci-local.sh$(if [ "$full" = 1 ]; then echo " --full"; fi)**: $([ "$failed" = 0 ] && echo passed || echo FAILED) on \`$head\`, merge base \`$base\`"
+    echo "**scripts/ci-local.sh$(if [ "$full" = 1 ]; then echo " --full"; fi)**: $([ "$failed" = 0 ] && echo passed || echo FAILED)$alone on \`$head\`, merge base \`$base\`"
     behind=$(git rev-list --count "$base..origin/main")
     [ "$behind" = 0 ] || echo "($behind commits behind main)"
     printf '\n| job | result | time |\n|---|---|---|\n'
@@ -160,7 +165,7 @@ test_() {
   # A cargo that writes a report, and fails as $STUB/fail says; scripts that say what they were given
   cat > "$t/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
-echo "cargo $* ${LD_PRELOAD:+nosync}" >> "$STUB/ran"
+echo "cargo $* ${LD_PRELOAD:+nosync} TMPDIR=$TMPDIR" >> "$STUB/ran"
 while read -r word; do if [ -n "$word" ] && [[ "$*" == *"$word"* ]]; then cat "$STUB/says"; exit 101; fi; done < "$STUB/fail"
 while [ $# -gt 0 ]; do [ "$1" = --output-path ] && echo SF: > "$2"; shift; done
 exit 0
@@ -195,6 +200,8 @@ STUB
   has "$out_" "| tests | ok |"; has "$out_" "| gates | ok |"
   has "$out_" "| models | not needed: nothing of the models changed |"
   has "$out_" "| shuttle | not needed"
+  # (what the tests leave in their temp directory goes with the run)
+  has "$(cat "$t/ran")" "TMPDIR=$t/w/target/ci-local/tmp"; [ ! -e "$t/w/target/ci-local/tmp" ] || { echo "FAIL the temp directory stayed"; exit 1; }
   has "$(cat "$t/ran")" "nextest --locked -p leader0-a"
   has "$(cat "$t/ran")" "acceptance.py x.feature"
   has "$(cat "$t/ran")" "clippy --locked -p leader0-cluster -p leader0-acceptance-agents --test acceptance"
@@ -209,6 +216,9 @@ STUB
   echo "--no-report" > "$t/fail"; echo "        FAIL [   0.1s] (1/2) leader0-a a::t" > "$t/says"
   run 1
   has "$out_" "FAILED on"; has "$out_" "| tests | **failed** |"; has "$out_" "| acceptance | ok |"; has "$(cat "$t/err")" "a::t"
+  # a full disk is said to be the cause
+  echo "error: io: No space left on device (os error 28)" > "$t/says"
+  run 1; has "$out_" "| tests | **failed**: the disk was full |"
   # what does not compile stops it
   echo clippy > "$t/fail"; printf 'error[E0063]: missing field\nerror: could not compile `leader0-a`\n' > "$t/says"
   run 1
@@ -217,7 +227,7 @@ STUB
   : > "$t/fail"; : > "$t/ci-paths.py.needs"
   run 0; has "$out_" "| lint | not run |"; hasnt "$(cat "$t/ran")" cargo
   echo ci > "$t/ci-paths.py.needs"
-  run 0 lint; has "$out_" "| lint | ok |"; has "$out_" "| tests | not run |"
+  run 0 lint; has "$out_" "passed (\`lint\` alone) on"; has "$out_" "| lint | ok |"; has "$out_" "| tests | not run |"
   # a commit without its sign-off, and a tree with changes
   echo 2 > "$t/w/crates/a/lib.rs"
   run 2 names; has "$(cat "$t/err")" "the tree has changes"
