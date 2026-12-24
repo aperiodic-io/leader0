@@ -86,7 +86,9 @@ pub fn parse_head(b: &[u8]) -> Option<Head> {
     let mut lines = text.split("\r\n");
     let status = lines.next()?.strip_prefix("HTTP/1.1 ")?;
     let code = status.get(..3)?;
-    if !code.bytes().all(|b| b.is_ascii_digit()) || !matches!(status.get(3..4), Some(" ") | None | Some("")) {
+    if !code.bytes().all(|b| b.is_ascii_digit())
+        || !matches!(status.get(3..4), Some(" ") | None | Some(""))
+    {
         return None;
     }
     let mut headers = vec![];
@@ -231,7 +233,8 @@ impl Response {
         let body = read
             .unwrap_or_else(|_| Err("timed out".into()))
             .map_err(Fail::Unknown)?;
-        let close = (self.head.header("connection")).is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        let close =
+            (self.head.header("connection")).is_some_and(|v| v.eq_ignore_ascii_case("close"));
         if !close && self.conn.buf.is_empty() {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < MAX_IDLE {

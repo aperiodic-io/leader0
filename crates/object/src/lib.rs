@@ -29,14 +29,30 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug)]
 pub enum Error {
     /// Anything else, an outcome not known among them.
-    Generic { store: &'static str, source: Source },
-    NotFound { path: String, source: Source },
+    Generic {
+        store: &'static str,
+        source: Source,
+    },
+    NotFound {
+        path: String,
+        source: Source,
+    },
     /// A create-only PUT of a name that is taken.
-    AlreadyExists { path: String, source: Source },
+    AlreadyExists {
+        path: String,
+        source: Source,
+    },
     /// A conditional PUT whose object is not the one named.
-    Precondition { path: String, source: Source },
-    NotImplemented { operation: String },
-    InvalidPath { path: String },
+    Precondition {
+        path: String,
+        source: Source,
+    },
+    NotImplemented {
+        operation: String,
+    },
+    InvalidPath {
+        path: String,
+    },
 }
 
 impl Error {
@@ -141,8 +157,7 @@ pub trait ObjectStore: std::fmt::Debug + std::fmt::Display + Send + Sync + 'stat
     fn get<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<GetResult>>;
 
     /// The bytes of `range`, cut at the object's end; a range that starts past it is refused.
-    fn get_range<'a>(&'a self, path: &'a Path, range: Range<u64>)
-    -> BoxFuture<'a, Result<Bytes>>;
+    fn get_range<'a>(&'a self, path: &'a Path, range: Range<u64>) -> BoxFuture<'a, Result<Bytes>>;
 
     fn delete<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<()>>;
 

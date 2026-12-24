@@ -38,7 +38,8 @@ fn staged(name: &str) -> bool {
 fn failed(path: &std::path::Path, e: std::io::Error) -> Error {
     let source = std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
     match e.kind() {
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Error::NotFound {
+        // (not `NotADirectory`: a store that is no directory is out of reach, not empty)
+        std::io::ErrorKind::NotFound => Error::NotFound {
             path: path.display().to_string(),
             source: source.into(),
         },
@@ -46,9 +47,7 @@ fn failed(path: &std::path::Path, e: std::io::Error) -> Error {
     }
 }
 
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     (tokio::task::spawn_blocking(f).await).unwrap_or_else(|e| Err(Error::generic(STORE, e)))
 }
 
@@ -156,10 +155,7 @@ fn put_file(at: &std::path::Path, bytes: &[u8], mode: PutMode, fsync: bool) -> R
                     path: at.display().to_string(),
                     source: e.into(),
                 }),
-                _ => Err(Error::generic(
-                    STORE,
-                    format!("{}: {e}", at.display()),
-                )),
+                _ => Err(Error::generic(STORE, format!("{}: {e}", at.display()))),
             }
         }
     }
@@ -281,11 +277,7 @@ impl ObjectStore for LocalFileSystem {
         .boxed()
     }
 
-    fn get_range<'a>(
-        &'a self,
-        path: &'a Path,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes>> {
+    fn get_range<'a>(&'a self, path: &'a Path, range: Range<u64>) -> BoxFuture<'a, Result<Bytes>> {
         async move {
             let at = self.at(path)?;
             blocking(move || read_range(&at, range)).await
@@ -322,5 +314,34 @@ impl ObjectStore for LocalFileSystem {
         offset: &Path,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
         self.walk(prefix, Some(offset.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why: a store that cannot be reached is not an empty one. A node that lists nothing
+    /// takes a stream for one the store holds nothing of, and lets its delete through.
+    #[tokio::test]
+    async fn a_directory_that_became_a_file_fails_every_call_and_is_never_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("store");
+        std::fs::write(&root, b"not a directory").unwrap();
+        let store = LocalFileSystem::new().with_fsync(true);
+        let dir = Path::from_url_path(root.to_str().unwrap()).unwrap();
+        let name = dir.clone().join("x");
+        for prefix in [dir.clone(), name.clone()] {
+            let listed: Result<Vec<_>> = store.list(Some(&prefix)).try_collect().await;
+            assert!(matches!(listed, Err(Error::Generic { .. })), "{listed:?}");
+        }
+        let got = store.get(&name).await.map(|g| g.meta);
+        assert!(matches!(got, Err(Error::Generic { .. })), "{got:?}");
+        let deleted = store.delete(&name).await;
+        assert!(matches!(deleted, Err(Error::Generic { .. })), "{deleted:?}");
+        let put = store
+            .put_opts(&name, Bytes::new(), Default::default())
+            .await;
+        assert!(matches!(put, Err(Error::Generic { .. })), "{put:?}");
     }
 }

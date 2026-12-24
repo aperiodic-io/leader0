@@ -113,17 +113,16 @@ impl ObjectStore for InMemory {
         .boxed()
     }
 
-    fn get_range<'a>(
-        &'a self,
-        path: &'a Path,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes>> {
+    fn get_range<'a>(&'a self, path: &'a Path, range: Range<u64>) -> BoxFuture<'a, Result<Bytes>> {
         async move {
             let s = self.state();
             let o = s.objects.get(path).ok_or_else(|| Self::missing(path))?;
             let len = o.0.len() as u64;
             if range.start >= len || range.start >= range.end {
-                return Err(Error::generic("memory", format!("no bytes {range:?} of {len}")));
+                return Err(Error::generic(
+                    "memory",
+                    format!("no bytes {range:?} of {len}"),
+                ));
             }
             Ok(o.0.slice(range.start as usize..range.end.min(len) as usize))
         }

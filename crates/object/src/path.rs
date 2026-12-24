@@ -78,7 +78,10 @@ impl Path {
         }
         let s = s.strip_suffix('/').unwrap_or(s);
         let bad = |part: &str| {
-            part.is_empty() || part == "." || part == ".." || part.chars().any(|c| c.is_ascii_control())
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.chars().any(|c| c.is_ascii_control())
         };
         if s.split('/').any(bad) {
             return Err(crate::Error::InvalidPath { path: p.into() });

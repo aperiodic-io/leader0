@@ -18,7 +18,9 @@ pub fn sha256_hex(b: &[u8]) -> String {
 pub fn uri_encode(s: &str, slash: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for &c in s.as_bytes() {
-        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~') || (c == b'/' && slash)
+        if c.is_ascii_alphanumeric()
+            || matches!(c, b'-' | b'.' | b'_' | b'~')
+            || (c == b'/' && slash)
         {
             out.push(c as char);
         } else {
@@ -108,7 +110,8 @@ mod tests {
 
     fn signature(r: &Request) -> String {
         let a = authorization(r, DATE, "us-east-1", "s3", ID, SECRET);
-        a.rsplit_once("Signature=").map_or(a.clone(), |x| x.1.into())
+        a.rsplit_once("Signature=")
+            .map_or(a.clone(), |x| x.1.into())
     }
 
     /// Why: a signature off by one byte stops every call to the store. These are the four
@@ -149,7 +152,11 @@ mod tests {
             signature(&put),
             "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
         );
-        let plain = [("host", HOST), ("x-amz-content-sha256", EMPTY), ("x-amz-date", DATE)];
+        let plain = [
+            ("host", HOST),
+            ("x-amz-content-sha256", EMPTY),
+            ("x-amz-date", DATE),
+        ];
         for (query, want) in [
             (
                 query_string(&[("lifecycle", "")]),

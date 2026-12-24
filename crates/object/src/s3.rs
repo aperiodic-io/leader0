@@ -112,7 +112,10 @@ impl S3 {
         let region = (set.get("region").or(set.get("default_region")))
             .cloned()
             .unwrap_or_else(|| "us-east-1".into());
-        let virtual_hosted = truth("aws_virtual_hosted_style_request", set.get("virtual_hosted"))?;
+        let virtual_hosted = truth(
+            "aws_virtual_hosted_style_request",
+            set.get("virtual_hosted"),
+        )?;
         let endpoint = match set.get("endpoint") {
             Some(e) => e.clone(),
             None if virtual_hosted => format!("https://{bucket}.s3.{region}.amazonaws.com"),
@@ -127,7 +130,9 @@ impl S3 {
         };
         let (host, port) = match u.authority.rsplit_once(':') {
             Some((h, p)) if !p.contains(']') => {
-                let p = p.parse().map_err(|_| refuse(format!("endpoint: {endpoint}")))?;
+                let p = p
+                    .parse()
+                    .map_err(|_| refuse(format!("endpoint: {endpoint}")))?;
                 (h, p)
             }
             _ => (u.authority, if https { 443 } else { 80 }),
@@ -261,7 +266,10 @@ impl S3 {
             PutMode::Overwrite => {}
             PutMode::Create => headers.push(("if-none-match", "*".to_string())),
             PutMode::Update(v) => {
-                let tag = v.e_tag.clone().ok_or_else(|| refuse("no ETag to PUT over"))?;
+                let tag = v
+                    .e_tag
+                    .clone()
+                    .ok_or_else(|| refuse("no ETag to PUT over"))?;
                 headers.push(("if-match", tag));
             }
         }
@@ -340,10 +348,16 @@ impl S3 {
             .and_then(|v| v.split_once('/'))
             .and_then(|(r, n)| {
                 let (a, b) = r.split_once('-')?;
-                Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?, n.parse::<u64>().ok()?))
+                Some((
+                    a.parse::<u64>().ok()?,
+                    b.parse::<u64>().ok()?,
+                    n.parse::<u64>().ok()?,
+                ))
             });
         let (first, end) = match (r.head.status, told) {
-            (206, Some((a, b, n))) if a == range.start && b.checked_add(1) == Some(range.end.min(n)) => {
+            (206, Some((a, b, n)))
+                if a == range.start && b.checked_add(1) == Some(range.end.min(n)) =>
+            {
                 (a, b + 1)
             }
             (status, told) => {
@@ -352,7 +366,10 @@ impl S3 {
                 )));
             }
         };
-        let body = r.body(end - first).await.map_err(|e| refuse(e.to_string()))?;
+        let body = r
+            .body(end - first)
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
         match body.len() as u64 == end - first {
             true => Ok(body),
             false => Err(refuse("a GET cut short")),
@@ -514,11 +531,7 @@ impl ObjectStore for S3 {
         self.get_now(path).boxed()
     }
 
-    fn get_range<'a>(
-        &'a self,
-        path: &'a Path,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes>> {
+    fn get_range<'a>(&'a self, path: &'a Path, range: Range<u64>) -> BoxFuture<'a, Result<Bytes>> {
         self.range_now(path, range).boxed()
     }
 
