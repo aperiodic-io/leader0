@@ -1052,6 +1052,13 @@ answers "ask again later" until then. The Suspend model (`crates/models/src/susp
   other request with an error, "is suspended: ask again later". A reader's commit of its position
   and an owner's claim are writes. A tenant's audit records, the nodes' repair, retention and the
   upload to the object store go on.
+- **A tenant that is suspended whole stands still, its keys and class too.** While a suspension
+  holds the prefix `<tenant>/`, the control plane refuses every command about that tenant, or one
+  revoked after an operator read its keys to take them to another cluster would be good there. The
+  run that suspended it changes it with `Command::Under { token, command }`, taken under that run's
+  suspension only (the Frozen model, `crates/models/src/frozen.rs`). It is recorded in no audit
+  stream: the tenant's own is brought with it, whose numbers a record written here would take, and
+  `Command::Audited` says how far that goes. Audit records already on their way are still written. (Core has no tenants: an edition's.)
 - **A run has a number**, `--token` (the time in milliseconds unless given): a command of a lower
   one than a prefix has seen is refused, so one that an operator's lost command line sent and
   that arrives late lifts nothing. Within a run a prefix goes only onward, writes, reads,
@@ -1137,7 +1144,8 @@ the machine the command runs on.
 Off until configured (`audit: true`, with `control: true`, on every node). Each command of
 the control plane about a tenant (`create_tenant`, `issue_key`, `revoke_key`, `set_class`
 (its retention and other rules, rate and quota), `delete_tenant`) and each delete of one of its
-streams (`stream_deleted`) is recorded once in the stream `<tenant>/_audit`, in the order the
+streams (`stream_deleted`) is recorded once, unless it is a run's that has the tenant suspended
+(`Command::Under`, above), in the stream `<tenant>/_audit`, in the order the
 cluster took them. The tenant reads it with its keys like any of its streams. Nobody writes or
 deletes it but the cluster: an append to it from a client, a scoped token, a key or the
 unscoped token is rejected, a delete is `forbidden`. A record is one event, JSON: the command
@@ -1188,7 +1196,8 @@ What it does not see. Operators' access to production as far as a node sees it i
 control-plane commands and deletes above: the node cannot tell an operator's unscoped token
 from a gateway's, which carries every tenant's reads and appends, so neither's reads or
 appends are recorded. Naming operators (a token each, recorded by name) and recording their
-reads is not built. A client cannot send `Logged`, `Drained` or `StreamDeleted` itself (`not a
+reads is not built. Nor is what an operator does to a tenant under a suspension of their own
+(`Command::Under`: the cluster's unscoped token alone may send it). A client cannot send `Logged`, `Drained` or `StreamDeleted` itself (`not a
 command about a tenant`). Upgrading: turn `audit` on only once every node runs a release that
 has it (an older node does not know the new commands, and stops applying the log). The
 control plane's snapshot formats are cumulative (a reader of one reads every one before it)

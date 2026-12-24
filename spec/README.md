@@ -3660,6 +3660,30 @@ Not verified: a batch acknowledged by one node alone (a writer that asks for one
 the stream's other nodes took for gone, which the target refuses (the copy counts it); and an owned stream copied while its owner writes: the last copy is
 under a suspension.
 
+## A suspended tenant stands still: `Frozen` (`crates/models/src/frozen.rs`)
+
+**Model.** The control plane's log taking commands one at a time: a run suspends a tenant's prefix,
+reads the tenant, gives it commands of its own and lifts the suspension, while somebody else's
+command about the tenant is on its way; the run may die with one of its own on its way, and another
+begins. **Invariants** `Still` (from the read to the lift nobody else changes the tenant) and `Own`
+(a run's command changes it under that run's suspension only). `MC_frozen`: 135 states.
+
+**Rules, each a switch with a config that turns it off and fails:**
+
+| Rule | Fails | Code |
+|---|---|---|
+| `frozen`: a command about a suspended tenant is refused | `Still` | `StateOf::thawed` |
+| `applied`: as the log takes it, not as it is sent | `Still` | `StateOf::apply` calls it |
+| `under`: a run's command is taken under a suspension only | `Own` | `Command::Under` in `StateOf::thawed` |
+| `by_token`: under its own run's | `Own` | the same |
+
+**The code against it.** `control::props_core`
+(`a_suspended_tenant_changes_by_its_run_s_commands_alone`: random suspensions, prefixes that hold
+several tenants, commands and runs, against an edition's part that is asked only what the rules let
+through). Core has no tenant, so no scenario of its suite can see it.
+
+Not verified: that a reader of the tenant asks after its suspension is committed (whoever copies does).
+
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 
 **Models.** Raft's log with a voter set in its entries, as openraft 0.10.1 runs it for

@@ -16,6 +16,7 @@ pub use leader0_storage::record;
 pub use leader0_wire::client::{MeshClient, Writer};
 pub use leader0_wire::proto::*;
 pub use leader0_wire::transport::Addr;
+use std::collections::HashMap;
 pub use std::path::{Path, PathBuf};
 pub use std::process::{Child, Command, Stdio};
 pub use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -1162,46 +1163,71 @@ pub async fn append_frames(w: &mut Mesh, node: usize) {
     );
 }
 
+/// The batches `node` gives a reader of `stream` from its start: each writer log's, in the order
+/// they came.
+async fn read_whole(w: &Mesh, node: usize, stream: &str) -> HashMap<(String, u64), Vec<u64>> {
+    // (and where the cursor stands in each)
+    let (mut seqs, mut at) = (HashMap::<_, Vec<u64>>::new(), HashMap::new());
+    loop {
+        let req = Control::ReadCursor {
+            stream: stream.into(),
+            cursor: (at.iter())
+                .map(|((w, e), n): (&(String, u64), &u64)| (w.clone(), *e, *n))
+                .collect(),
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let body = Bytes::from(serde_json::to_vec(&req).unwrap());
+        let f = w.client().call(node, Kind::Control, body).await.unwrap();
+        assert_eq!(f.kind, Kind::Batches);
+        if f.body.is_empty() {
+            return seqs;
+        }
+        let mut b = &f.body[..];
+        while b.len() >= 4 {
+            let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+            let x = Batch::parse(f.body.slice_ref(&b[4..4 + n])).unwrap();
+            b = &b[4 + n..];
+            let log = (x.id.log.writer.clone(), x.id.log.epoch);
+            seqs.entry(log.clone()).or_default().push(x.id.first_seq);
+            at.insert(log, x.end_seq());
+        }
+    }
+}
+
 /// Each writer's stream read from its start on every node: each writer's acknowledged batches,
-/// each once, in order (an append sent again is stored once).
+/// each once, in order (an append sent again is stored once). A batch acknowledged on two nodes
+/// may still be on its way to the third's disk, which is read again until it is whole; one read
+/// twice or out of its order fails at once.
 #[then(regex = r"^every writer's acknowledged batches are read once each from every node$")]
 pub async fn read_once(w: &mut Mesh) {
     let streams: std::collections::BTreeSet<String> =
         w.writers.iter().map(|ws| ws.stream.clone()).collect();
     for stream in streams {
         for node in 0..w.n {
-            // (each writer log's batches, and where the cursor stands in it)
-            let mut seqs: std::collections::HashMap<(String, u64), Vec<u64>> = Default::default();
-            let mut at: std::collections::HashMap<(String, u64), u64> = Default::default();
+            let end = Instant::now() + Duration::from_secs(10);
             loop {
-                let req = Control::ReadCursor {
-                    stream: stream.clone(),
-                    cursor: (at.iter()).map(|((w, e), n)| (w.clone(), *e, *n)).collect(),
-                    max_bytes: 1 << 20,
-                    times: false,
-                };
-                let body = Bytes::from(serde_json::to_vec(&req).unwrap());
-                let f = w.client().call(node, Kind::Control, body).await.unwrap();
-                assert_eq!(f.kind, Kind::Batches);
-                if f.body.is_empty() {
-                    break;
-                }
-                let mut b = &f.body[..];
-                while b.len() >= 4 {
-                    let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
-                    let x = Batch::parse(f.body.slice_ref(&b[4..4 + n])).unwrap();
-                    b = &b[4 + n..];
-                    let log = (x.id.log.writer.clone(), x.id.log.epoch);
-                    seqs.entry(log.clone()).or_default().push(x.id.first_seq);
-                    at.insert(log, x.end_seq());
-                }
-            }
-            for ws in w.writers.iter().filter(|ws| ws.stream == stream) {
-                let got = seqs
-                    .remove(&(ws.name.clone(), ws.epoch))
-                    .unwrap_or_default();
-                let want: Vec<u64> = (0..ws.acked).collect();
-                assert_eq!(got, want, "writer {} on node {node}", ws.name);
+                let seqs = read_whole(w, node, &stream).await;
+                let short = w
+                    .writers
+                    .iter()
+                    .filter(|ws| ws.stream == stream)
+                    .find(|ws| {
+                        let got = seqs.get(&(ws.name.clone(), ws.epoch));
+                        let got = got.map_or(&[][..], |g| g);
+                        let once = got.windows(2).all(|p| p[0] < p[1]);
+                        assert!(once, "writer {} on node {node}: {got:?}", ws.name);
+                        !got.iter().copied().eq(0..ws.acked)
+                    });
+                let Some(ws) = short else { break };
+                let got = seqs.get(&(ws.name.clone(), ws.epoch));
+                assert!(
+                    Instant::now() < end,
+                    "writer {} on node {node}: {got:?} of {}",
+                    ws.name,
+                    ws.acked
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
     }
