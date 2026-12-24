@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::node::NodeConfig;
+use crate::addon::Addon;
+use crate::node::{LocalNode, NodeConfig};
+use crate::proto::{Batch, LogId};
 
 /// Where a test's log lines go.
 #[derive(Clone, Default)]
@@ -48,6 +50,48 @@ pub fn field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
         Some(quoted) => quoted.split('"').next()?,
         None => rest.split(' ').next()?,
     })
+}
+
+/// Writer `w`'s log of `stream`, at epoch 1.
+pub fn log(stream: &str) -> LogId {
+    LogId {
+        stream: stream.into(),
+        writer: "w".into(),
+        epoch: 1,
+    }
+}
+
+/// Appends an event at `seq` of `log(stream)`.
+pub async fn put(node: &Arc<LocalNode>, stream: &str, seq: u64) {
+    let b = Batch::encode(&log(stream), seq, &[(seq, &b"x"[..])]).unwrap();
+    let ack = node.append(1, b).await;
+    assert!(ack.is_success(), "{ack:?}");
+}
+
+/// Every stream out of RAM: its summary alone says what the node holds of it.
+pub async fn dormant<A: Addon>(node: &LocalNode<A>) {
+    node.wal.seal_when_ready().await.unwrap();
+    let idle = crate::store::Dormancy {
+        idle_ms: 0,
+        budget: 0,
+    };
+    for _ in 0..100 {
+        node.store.absorb();
+        node.checkpoint().await.unwrap();
+        node.store.evict(idle, 0);
+        if node.store.hot_stats().hot == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{:?}", node.store.hot_stats());
+}
+
+/// `dormant`, and `stream`'s summary one that never reads again.
+pub async fn unreadable<A: Addon>(node: &LocalNode<A>, stream: &str) {
+    dormant(node).await;
+    node.store.db().put_raw(stream, b"damaged");
+    assert!(node.store.reads(stream).is_err());
 }
 
 /// `NodeConfig::single` with the write gate open (`disk_reserve_bytes` and

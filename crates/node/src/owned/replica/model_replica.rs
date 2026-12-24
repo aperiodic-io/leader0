@@ -829,7 +829,7 @@ impl NewHost {
                 ckpt: *ckpt,
                 handed: *handed,
             },
-            Req::Owned => Event::Owned { id },
+            Req::Owned => Event::Owned { id, whole: false },
             Req::Release => Event::Release { id },
         };
         let floor = match &req {
@@ -952,7 +952,7 @@ impl NewHost {
 fn the_engine_moves_a_pointer_not_its_request_at_each_step() {
     let mut r = Replica::new(1, Copy::default());
     let id = Id::new(1, 0);
-    r.step(Event::Owned { id });
+    r.step(Event::Owned { id, whole: false });
     // (the field the engine holds is one pointer wide)
     assert_eq!(
         std::mem::size_of_val(&r.pending),
@@ -1068,7 +1068,7 @@ fn stale_events_fence_and_restart_cover_every_shape() {
             ckpt: None,
             handed: false,
         },
-        Event::Owned { id },
+        Event::Owned { id, whole: false },
         Event::Release { id },
     ] {
         let mut r = Replica::new(2, copy.clone());
@@ -1102,7 +1102,13 @@ fn stale_events_fence_and_restart_cover_every_shape() {
         })
         .is_empty()
     );
-    assert!(r.step(Event::Owned { id: other }).is_empty());
+    assert!(
+        r.step(Event::Owned {
+            id: other,
+            whole: false
+        })
+        .is_empty()
+    );
     assert!(r.step(Event::Release { id: other }).is_empty());
     assert!(
         r.step(Event::Floor {
@@ -1324,7 +1330,13 @@ fn completions_only_match_a_waiting_persist() {
     // WaitHeld (and a duplicate Persisted after its reply)
     let mut r = Replica::new(1, empty.clone());
     let held_id = Id::new(1, 3);
-    assert!(!r.step(Event::Owned { id: held_id }).is_empty());
+    assert!(
+        !r.step(Event::Owned {
+            id: held_id,
+            whole: false
+        })
+        .is_empty()
+    );
     assert!(r.step(Event::Persisted { id: held_id }).is_empty());
     assert!(
         !r.step(Event::Held {
@@ -1339,7 +1351,13 @@ fn completions_only_match_a_waiting_persist() {
         r.step(Event::PersistFailed { id: Id::new(1, 99) })
             .is_empty()
     );
-    assert!(!r.step(Event::Owned { id: Id::new(1, 4) }).is_empty());
+    assert!(
+        !r.step(Event::Owned {
+            id: Id::new(1, 4),
+            whole: false
+        })
+        .is_empty()
+    );
     // duplicate Persisted after a Promise reply
     let mut r = Replica::new(1, empty);
     let p = Id::new(1, 5);
@@ -1362,7 +1380,13 @@ fn completions_only_match_a_waiting_persist() {
         .is_empty()
     );
     assert!(r.step(Event::Persisted { id: p }).is_empty());
-    assert!(!r.step(Event::Owned { id: Id::new(1, 6) }).is_empty());
+    assert!(
+        !r.step(Event::Owned {
+            id: Id::new(1, 6),
+            whole: false
+        })
+        .is_empty()
+    );
 }
 
 #[test]
