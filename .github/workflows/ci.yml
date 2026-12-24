@@ -358,4 +358,9 @@ jobs:
         with: { node-version: "22" }
       - run: pipx install uv==0.11.32
       - run: python3 integrations/config-suite/test_run.py
+      # (the tools check a protocol, not a disk: on a busy one a `PUT` is answered 503 after 1.5 s,
+      # and durable-conformance, which looks at no `PUT`'s status, then reads a 404. 244 MiB seen)
+      - run: scripts/tmpdir.sh set config-suite 1024
       - run: integrations/config-suite/run.py
+      - if: always()
+        run: scripts/tmpdir.sh clean config-suite
