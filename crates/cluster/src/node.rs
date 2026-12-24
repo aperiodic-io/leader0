@@ -3919,14 +3919,13 @@ impl<T: Tenancy> NodeOf<T> {
             tracing::warn!("the peers' fences: {e:#}");
         }
         let m = self.members();
-        let (more, mut follow_errors, mut waits) = self.follow_peers(&m).await;
-        fetched += more;
-        // (after a run with write caching the first only told them of this start: the second counts,
+        // (after a run with write caching the first only tells them of this start: the second counts,
         // for the streams on none that did not answer too)
-        if self.catch_up.behind() {
-            let (more, errors, still) = self.follow_peers(&m).await;
+        let (mut follow_errors, mut waits) = Default::default();
+        for _ in 0..=usize::from(self.catch_up.behind()) {
+            let more;
+            (more, follow_errors, waits) = self.follow_peers(&m).await;
             fetched += more;
-            (follow_errors, waits) = (errors, still);
         }
         if self.since.lock().is_empty()
             && self

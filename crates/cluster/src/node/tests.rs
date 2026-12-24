@@ -7614,6 +7614,41 @@ mod model_acked {
         );
     }
 
+    /// Why (Caching rules `follows` and `tells_first`): back from a run with write caching, a node
+    /// is done with following each peer twice by the first pass that reached them all, under a
+    /// list it settled. One that never was would ask its peers twice in every pass for good, and
+    /// wait for each node a later list adds.
+    #[tokio::test]
+    async fn the_pass_that_follows_every_peer_ends_the_catching_up() {
+        let d = tempfile::tempdir().unwrap();
+        let caching = |c: &mut NodeConfig| c.flush_delay_ms = 60_000;
+        for node in configured_pair(d.path(), Some(0), caching).await {
+            node.shutdown().await;
+        }
+        let nodes = configured_pair(d.path(), Some(0), caching).await;
+        let n = &nodes[1];
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let ack = nodes[0].append_timed(1, b, vec![]).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert!(n.catch_up.behind());
+        let before = Listed {
+            version: 0,
+            nodes: n.members().nodes.clone(),
+            rules: n.members().rules.clone(),
+        };
+        *n.since.lock() = vec![before];
+        assert_eq!(n.repair_pass().await, (1, vec![]));
+        assert!(n.catch_up.behind(), "a list it has not settled");
+        n.since.lock().clear();
+        assert_eq!(n.repair_pass().await, (0, vec![]));
+        assert!(!n.catch_up.behind(), "it followed every peer");
+    }
+
     /// Why: a pass follows a peer's log to its end a page at a time, saving the cursor after
     /// each (`repair_peer`). A pass that ended at its first saved page left the rest of a peer
     /// with more logs than a page names to later passes. Past `INVENTORY_FEW` streams a page
