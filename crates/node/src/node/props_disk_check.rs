@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::disk_check::{
-    Checked, DiskCheck, Flushes, Reading, at_start, check_dir, render, synced_writes, verdict,
+    Checked, DiskCheck, Flushes, Reading, at_start, check_dir, median, render, spent,
+    synced_writes, verdict,
 };
 use proptest::prelude::*;
 use std::io;
@@ -423,5 +424,83 @@ fn each_verdict_is_named_in_the_metrics_and_a_sound_disk_in_the_log() {
     assert!(line.contains(" INFO "), "{line}");
     let field = |name| crate::test_util::field(line, name);
     assert_eq!(field("flushes"), Some("no_volatile_cache"), "{line}");
-    assert!(field("sync_ms").is_some(), "{line}");
+    let sync_ms: f64 = field("sync_ms").unwrap().parse().unwrap();
+    let got = crate::test_util::logged(|| at_start(DiskCheck::Warn, root.path(), &data));
+    let (found, said) = (got.0.unwrap(), got.1);
+    let line = said.lines().find(|l| l.contains("disk check")).unwrap();
+    let logged: f64 = crate::test_util::field(line, "sync_ms")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(logged, found[0].sync.unwrap().as_secs_f64() * 1e3, "{line}");
+    assert!(sync_ms > 0.0 && sync_ms < 60_000.0, "{sync_ms}");
+}
+
+/// Why: a slow disk must not hold a start up: no write begins once the time is up, and one is
+/// made however late it is. The latency reported is the median, which one slow sync leaves be.
+#[test]
+fn the_writes_stop_at_their_time_and_the_middle_one_is_reported() {
+    let ms = Duration::from_millis;
+    assert!(!spent(0, ms(10_000)));
+    assert!(!spent(1, ms(249)));
+    assert!(spent(1, ms(250)));
+    assert!(!spent(99, ms(0)));
+    assert_eq!(median(vec![ms(9), ms(1), ms(2)]), ms(2));
+    assert_eq!(median(vec![ms(4), ms(1), ms(9), ms(2)]), ms(4));
+    assert_eq!(median(vec![ms(7)]), ms(7));
+}
+
+/// Why: the latency an operator reads is of a hundred writes of their own blocks, one after
+/// another: each written past the last, none over it.
+#[test]
+fn the_probe_writes_its_blocks_one_after_another() {
+    // (a file in memory, so a hundred writes are well within their time)
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = memory.path().join("probe");
+    symlink(&target, dir.path().join(".disk-check")).unwrap();
+    synced_writes(dir.path()).unwrap();
+    assert_eq!(std::fs::metadata(&target).unwrap().len(), 100 * 4096);
+    assert!(!dir.path().join(".disk-check").is_symlink());
+}
+
+/// Why: a sysfs whose devices point round, or a stack absurdly deep, must not hang or
+/// overflow a start: past eight levels, the device reached is judged by its own count.
+#[test]
+fn a_stack_is_followed_eight_levels_down_and_no_further() {
+    let healthy = Disk {
+        cache: Some(true),
+        counts: true,
+        moved: 0,
+        partition: false,
+    };
+    // levels 0..=9, each resting on the next; `parts`: levels that are a partition of it
+    for (parts, judged) in [(vec![], 8), (vec![8], 8), (vec![0], 8)] {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let level = |i: usize| match parts.contains(&i) {
+            true => root.path().join(format!("devices/{}/part", i + 1)),
+            false => root.path().join(format!("devices/{i}")),
+        };
+        let all: Vec<_> = (0..10).map(level).collect();
+        for (i, d) in all.iter().enumerate() {
+            put(d, &healthy, 5);
+            if parts.contains(&i) {
+                std::fs::write(d.join("partition"), "1\n").unwrap();
+                put(d.parent().unwrap(), &healthy, 5);
+            }
+        }
+        for i in 0..9 {
+            // (a partition rests on its disk, which is the next level)
+            if !parts.contains(&i) {
+                std::fs::create_dir_all(all[i].join("slaves")).unwrap();
+                symlink(&all[i + 1], all[i].join("slaves/below")).unwrap();
+            }
+        }
+        let at = entry(root.path(), data.path());
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(&all[0], at).unwrap();
+        let got = said(root.path(), data.path(), &[&all[judged]]);
+        assert_eq!(got, Flushes::Seen, "{parts:?}");
+    }
 }

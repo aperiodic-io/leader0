@@ -186,6 +186,17 @@ const WRITES: u32 = 100;
 /// ... and no more of them once this long has gone by (one slow sync is not cut short).
 const BUDGET: Duration = Duration::from_millis(250);
 
+/// Whether the writes have had their time: the first is always made.
+pub fn spent(made: u32, elapsed: Duration) -> bool {
+    made > 0 && elapsed >= BUDGET
+}
+
+/// The middle one of the times `took` (the upper of two), which is not empty.
+pub fn median(mut took: Vec<Duration>) -> Duration {
+    took.sort();
+    took[took.len() / 2]
+}
+
 /// The median of a few synced writes to a file in `dir`, removed after.
 pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
     let path = dir.join(".disk-check");
@@ -193,7 +204,7 @@ pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
     let block = [0x5a; 4096];
     let (start, mut took) = (clock::now(), vec![]);
     let wrote = (0..WRITES).try_for_each(|i| {
-        if i > 0 && clock::now() - start >= BUDGET {
+        if spent(i, clock::now() - start) {
             return Ok(());
         }
         file.write_all_at(&block, u64::from(i) * block.len() as u64)?;
@@ -207,8 +218,7 @@ pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
     let gone = |e: io::Error| (e.kind() == io::ErrorKind::NotFound).then_some(()).ok_or(e);
     let removed = std::fs::remove_file(&path).or_else(gone);
     wrote.and(removed)?;
-    took.sort();
-    Ok(took[took.len() / 2])
+    Ok(median(took))
 }
 
 /// The check of a node's data directory `data_dir` (and its log's, where that is a volume of
