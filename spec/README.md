@@ -5070,7 +5070,7 @@ from one copy at most) and `Read` (a consumer past a whole copy delivered the ev
 | `chunked/MC_chunked_read_no_rebuild` (expect) | `rebuild` off: a start indexes nothing | `Once` fails |
 | `chunked/MC_chunked_read_rebuild_tail_claims` (expect) | `rebuild_complete` off: a start indexes a tail with no head | `Read` fails |
 | `chunked/MC_chunked_read_cut_late` (expect) | every rule, retention cutting an event after it was delivered | `Once` fails: the design's bound |
-| `chunked/MC_chunked_read_inside` (expect) | every rule, a consumer that began inside the first copy | `Read` fails: the design's bound |
+| `chunked/MC_chunked_read_inside` (expect) | every rule, a consumer that began inside the first copy (or read it from a node that had lost a part, and starts again from one that has it whole) | `Read` fails: the design's bound |
 
 The code: `leader0-client`'s `model_chunked_read` (any copies of any events, logs cut anywhere and
 read in any order, by a reader started again anywhere, against what is whole in some copy) and

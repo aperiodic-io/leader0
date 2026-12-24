@@ -7179,6 +7179,18 @@ mod model_chunked_read {
         assert_eq!(got.len(), 1);
     }
 
+    /// Why: a position may be inside a batch. The events from it on are not delivered yet: one
+    /// that claimed its id at the start would be skipped when it is read, and lost.
+    #[test]
+    fn an_event_past_the_position_claims_nothing_at_a_start() {
+        let two = [cut("x", b"1"), cut("y", b"2")].concat();
+        let b = Batch::parse(batch("a", 0, &two)).unwrap();
+        let mut seen = Seen::new(60_000, 10);
+        (seen.index_back(&b, 1, 1, Some(&mut Default::default()))).unwrap();
+        assert!(!seen.admit(&dedup_key(b"x"), 1));
+        assert!(seen.admit(&dedup_key(b"y"), 1));
+    }
+
     /// Why: an SDK of 0.9.0 and before puts the id on an event's first chunk. A reader looks an id
     /// up at the event's end only: one that did at its first chunk would leave a reader of parts
     /// with parts of an event it never saw begin.

@@ -1309,13 +1309,15 @@ Limits.
   payloads, one of a single chunk and one of several. An id that ends in `\0chunked` may be
   another event's key: do not end ids so.
 - **A chunked consumer skips an event it delivered**, as any consumer does: by its dedup id,
-  within the window, at the event's last chunk. Only an event it has whole claims its id: one
-  whose start retention took hides no whole copy. A consumer of parts (`set_parts`) gets a
-  second copy's parts as they come, then an abort in place of the last. A consumer that resumes
-  where retention has since cut an event it delivered may get another copy of it. One that began
-  inside an event, resumes past its end and then reads another copy skips that copy: its position
-  does not say that it missed the first's start. Events keyed as an SDK of 0.9.0 keys them (the
-  id on the first of several chunks) are not looked up: each copy is delivered.
+  within the window, at the event's last chunk. Only an event it has whole claims its id. A
+  consumer of parts (`set_parts`) gets a second copy's parts as they come, then an abort in
+  place of the last. Events keyed as an SDK of 0.9.0 keys them (the id on the first of several
+  chunks) are not looked up: each copy is delivered.
+- **A chunked consumer that resumes goes by what it can read back**, not by what it delivered. An
+  event it delivered whose start it cannot read back (retention took it, or it is older than the
+  window) may be delivered again from another copy. An event it passed over without its start (it
+  began inside it, or the node it read had lost a part) and now reads back whole hides another
+  copy it has yet to read: the event is not delivered.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
