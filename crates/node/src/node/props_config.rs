@@ -38,7 +38,8 @@ fn the_memory_plan_takes_its_parts_of_the_limit_and_says_when_they_pass_it() {
     let (said, over) = c.plan_said(Some(gib));
     assert!(!over, "{said}");
     assert!(
-        said.contains("limit 1024 MiB; tail cache 64, requests in flight 192"),
+        said.contains("limit 1024 MiB; tail cache 64, requests in flight 192")
+            && said.contains("batches queued for peers 0,"),
         "{said}"
     );
     assert!(
@@ -50,6 +51,20 @@ fn the_memory_plan_takes_its_parts_of_the_limit_and_says_when_they_pass_it() {
     assert!(!c.plan_said(None).1);
     c.say_plan();
     c.say_plan_at(Some(gib / 2));
+    // (a node with no peers queues nothing for one: their budget is no part of its plan, or a
+    // small one warns at every start of a budget it never fills)
+    let sum = |said: &str| -> u64 {
+        let all = said.rsplit("reserve ").next().unwrap();
+        all.split(' ').nth(1).unwrap().parse().unwrap()
+    };
+    let alone = sum(&c.plan_said(Some(gib)).0);
+    c.peers = vec![peer(1)];
+    let (said, over) = c.plan_said(Some(gib));
+    assert!(
+        !over && said.contains("batches queued for peers 128,"),
+        "{said}"
+    );
+    assert_eq!(sum(&said), alone + 128);
 }
 
 fn peer(id: u32) -> PeerConfig {
