@@ -1284,11 +1284,11 @@ impl Store {
     }
 
     /// The log's durable batches from sequence `from`, at most `max`: (first sequence, events,
-    /// identity), in sequence order. An error: its index did not read, and what it holds is
+    /// identity), in sequence order. An error: its index or its stream's summary did not read, and what it holds is
     /// not known (a node that hands the stream off must not take a part for the whole).
     pub fn ids(&self, log: &LogId, from: u64, max: usize) -> Result<Vec<(u64, u32, u64)>, String> {
         let mut g = self.inner.lock();
-        self.wake_log(&mut g, log, false);
+        self.wake_or(&mut g, log)?;
         let mut out = vec![];
         let Some((ix, _)) = g.log(log) else {
             return Ok(out);

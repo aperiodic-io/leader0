@@ -54,6 +54,7 @@ async fn cluster() -> Cluster {
                     id: j,
                     domain: ["a", "b", "c"][j as usize].into(),
                     addr: addrs[j as usize].clone(),
+                    group: None,
                 })
                 .collect();
             c.rpc_timeout_ms = PATIENCE.as_millis() as u64;

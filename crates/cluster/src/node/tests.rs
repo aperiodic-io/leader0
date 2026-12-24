@@ -24,6 +24,7 @@ impl Node {
 #[cfg(test)]
 mod props_lists {
     use super::*;
+    use crate::proto::Group;
     use proptest::prelude::*;
 
     fn members() -> impl Strategy<Value = Vec<Member>> {
@@ -32,6 +33,7 @@ mod props_lists {
                 id,
                 domain: format!("d{d}"),
                 addr: format!("tcp://h{id}:1"),
+                group: None,
             };
             m.into_iter().map(member).collect()
         })
@@ -46,6 +48,7 @@ mod props_lists {
                 .into_iter()
                 .collect(),
             owned: Default::default(),
+            groups: vec![],
         })
     }
 
@@ -109,6 +112,76 @@ mod props_lists {
             }
         }
 
+        /// Why (GroupMove `flows`, crates/models/src/groups.rs): the same judgement in a list of
+        /// groups. A node that comes to a group, a group added, or one that weighs more or less
+        /// can give a node of another group a stream only as the weights say; and a node need
+        /// not go through every peer's log when a group is added beside its own, which is how a
+        /// cluster grows.
+        #[test]
+        fn a_node_told_a_list_of_groups_gives_it_nothing_holds_no_stream_it_did_not(
+            weights in prop::collection::vec(1u32..5, 1..4), at in any::<prop::sample::Index>(),
+            to in 1u32..5, join in 0u32..4, me in 0u32..9, how in 0u8..5,
+        ) {
+            let list = |weights: &[u32]| {
+                let node = |g: usize, i: u32| Member {
+                    id: g as u32 * 3 + i,
+                    domain: format!("d{i}"),
+                    addr: format!("tcp://h{g}-{i}:1"),
+                    group: Some(g as u32),
+                };
+                let nodes: Vec<Member> =
+                    (0..weights.len()).flat_map(|g| (0..3).map(move |i| node(g, i))).collect();
+                let group = |(id, w): (usize, &u32)| Group { id: id as u32, weight: *w };
+                let mut rules = Rules { target_copies: 2, ..NodeConfig::single(0, "d", "/n".into(), "t".into()).rules() };
+                rules.groups = weights.iter().enumerate().map(group).collect();
+                rules.scheme = rules.scheme_of();
+                (nodes, rules)
+            };
+            let (old, by) = list(&weights);
+            let at = at.index(weights.len());
+            let (new, other) = match how {
+                // a node more, in any group
+                0 => {
+                    let mut nodes = old.clone();
+                    nodes.push(Member { id: 20, domain: format!("d{join}"), addr: "tcp://new:1".into(), group: Some(at as u32) });
+                    (nodes, by.clone())
+                }
+                // a group more
+                1 => list(&[&weights[..], &[to]].concat()),
+                // a group of another weight
+                2 => {
+                    let mut w = weights.clone();
+                    w[at] = to;
+                    list(&w)
+                }
+                // a node in another group than it was
+                3 => {
+                    let mut nodes = old.clone();
+                    let i = me as usize % nodes.len();
+                    nodes[i].group = Some(at as u32);
+                    (nodes, by.clone())
+                }
+                // other copies
+                _ => (old.clone(), Rules { target_copies: 3, ..by.clone() }),
+            };
+            let none = gains_none(me, (&old, &by), (&new, &other));
+            let mine = old.iter().any(|n| n.id == me);
+            prop_assert!(!mine || none || how > 1, "nodes or a group added: {how}");
+            for s in 0..150 {
+                let stream = format!("session-{s}");
+                let gained = placed_by(&stream, &new, &other).contains(&me)
+                    && !placed_by(&stream, &old, &by).contains(&me);
+                prop_assert!(!(none && gained), "{stream}: {how} {weights:?} -> {other:?}");
+            }
+            // (and two lists that place a stream apart are two lists to whoever compares them,
+            // `config_agrees` and `Control::Inventory`)
+            let apart = (0..150).any(|s| {
+                let stream = format!("session-{s}");
+                placed_by(&stream, &new, &other) != placed_by(&stream, &old, &by)
+            });
+            prop_assert!(!apart || list_key(1, &old, &by) != list_key(1, &new, &other));
+        }
+
         /// Why: `Members::all_hold` skips per-stream rendezvous hashing in `holds` and `holders`.
         /// If it ever returns true when some stream is not held by every member, a node would
         /// store or replicate streams it should not; if it always returned false, the fast path
@@ -156,6 +229,7 @@ mod props_lists {
                 id,
                 domain: format!("d{id}"),
                 addr: format!("tcp://h{id}:1"),
+                group: None,
             })
             .collect();
         for (copies, want) in [(1, false), (2, false), (3, true), (4, true)] {
@@ -164,6 +238,7 @@ mod props_lists {
                 target_copies: 3,
                 copies: [("scratch/*".to_string(), copies)].into_iter().collect(),
                 owned: Default::default(),
+                groups: vec![],
             };
             assert_eq!(all_hold(true, &nodes, &r), want, "class copies={copies}");
         }
@@ -196,6 +271,7 @@ mod props_tokens {
             id: 1,
             domain: "b".into(),
             addr: "tcp://127.0.0.1:1".parse().unwrap(),
+            group: None,
         }];
         c.rpc_timeout_ms = 50; // nobody listens there
         c
@@ -1388,6 +1464,7 @@ mod model_limiter {
                     id: j,
                     domain: domains[j as usize].into(),
                     addr: format!("tcp://{}", addrs[j as usize]).parse().unwrap(),
+                    group: None,
                 })
                 .collect();
             c.rpc_timeout_ms = 2000;
@@ -1406,6 +1483,7 @@ mod model_limiter {
                 id: i,
                 domain: domains[i as usize].into(),
                 addr: String::new(),
+                group: None,
             })
             .collect();
         // keys that start at each node of the list
@@ -1439,6 +1517,7 @@ mod model_limiter {
                 id,
                 domain: format!("d{id}"),
                 addr: String::new(),
+                group: None,
             };
             ids.iter().map(member).collect()
         };
@@ -1890,6 +1969,7 @@ mod props_since {
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://127.0.0.1:{}", 1 + id),
+            group: None,
         }
     }
 
@@ -1941,6 +2021,88 @@ mod props_since {
             prop_assert!(decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).is_err());
         }
 
+        /// Why: a release before groups reads a list's nodes and rules and leaves out what it
+        /// does not know, so it would place the streams of an earlier list of groups (`since`)
+        /// over every node. A record that names a group anywhere is of the format it refuses,
+        /// and not of the one an id past 31 is written in, which a release that knows no group
+        /// reads; any other is written as it always was. It reads back whole here. A record of
+        /// the format between, which this release does not know, is refused by name.
+        #[test]
+        fn a_placement_that_names_groups_is_of_the_format_the_release_before_refuses(
+            now: bool, since: bool, forgot: bool, past: bool,
+        ) {
+            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+            let listed = |grouped: bool| {
+                let group = grouped.then_some(4);
+                let last = if past { 40 } else { 2 };
+                let nodes = [0, 1, last].map(|id| Member { group, ..member(id) }).into();
+                let mut rules = Rules { target_copies: 2, ..cfg.rules() };
+                rules.groups = group.map(|id| crate::proto::Group { id, weight: 3 }).into_iter().collect();
+                rules.scheme = rules.scheme_of();
+                Listed { version: 6, nodes, rules }
+            };
+            let mut lost = Forgot::default();
+            lost.add(&[if past { 40 } else { 2 }], &[listed(forgot)]);
+            let list = listed(now);
+            let f = |forgot: Forgot| PlacementFile {
+                before: Some(Box::new(listed(since))),
+                format: placement_format(&list.nodes, &list.rules, &[listed(since)], &forgot),
+                version: 7,
+                nodes: list.nodes.clone(),
+                rules: list.rules.clone(),
+                handed_off: false,
+                since: vec![listed(since)],
+                forgot,
+            };
+            let bytes = serde_json::to_vec(&f(lost.clone())).unwrap();
+            let (m, _, got, back) = decode_placement(&cfg, &bytes).unwrap();
+            prop_assert_eq!((&m.nodes, &m.rules), (&list.nodes, &list.rules));
+            prop_assert_eq!(&got[..], &[listed(since)][..]);
+            prop_assert_eq!(back, lost.clone());
+            prop_assert_eq!(m.before.as_deref(), Some(&listed(since)));
+            let other = |fits| if past { 6 } else { fits };
+            prop_assert_eq!(f(lost).format, if now || since || forgot { 8 } else { other(5) });
+            prop_assert_eq!(f(Forgot::default()).format, if now || since { 8 } else { other(4) });
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            v["format"] = 7.into();
+            let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
+            let e = e.map(|e| format!("{e:#}")).unwrap_or_default();
+            prop_assert!(e.contains("format 7: this node reads 3 to 6, and 8"), "{e:?}");
+            // a scheme to come, in any of its lists: read, it would lose what the scheme adds
+            for at in ["/scheme", "/since/0/scheme", "/forgot/lists/0/scheme", "/before/scheme"] {
+                let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                *v.pointer_mut(at).unwrap() = 9.into();
+                let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
+                let e = e.map(|e| format!("{e:#}")).unwrap_or_default();
+                prop_assert!(e.contains("placement scheme 9"), "{at}: {e:?}");
+            }
+        }
+
+        /// Why (GroupPlace rule `spans`): a list of a scheme the node does not know, or one whose
+        /// groups would leave a stream short of copies, must stop it by name: placed another way
+        /// than its peers place it, a stream's batches are where no reader looks.
+        #[test]
+        fn a_list_of_an_unknown_scheme_or_of_groups_that_do_not_hold_is_refused_by_name(scheme in 0u8..9, copies in 1u8..6) {
+            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+            let nodes: Vec<Member> = (0..3).map(|id| Member { group: Some(0), ..member(id) }).collect();
+            let mut rules = Rules { target_copies: copies, ..cfg.rules() };
+            rules.groups = vec![crate::proto::Group { id: 0, weight: 3 }];
+            rules.scheme = scheme;
+            let got = Members::new(&cfg, 1, nodes.clone(), rules.clone(), &[]);
+            let why = got.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let want = match (scheme, copies) {
+                (3, ..=3) => String::new(),
+                (3, _) => "group 0 has nodes in 3 failure domains".into(),
+                _ => format!("placement scheme {scheme}"),
+            };
+            prop_assert!(why.contains(&want) && why.is_empty() == want.is_empty(), "{why:?}: {want:?}");
+            // (nor is a list that says scheme 3 and names no group one of scheme 3)
+            rules.groups.clear();
+            let plain: Vec<Member> = (0..3).map(member).collect();
+            let got = Members::new(&cfg, 1, plain, rules, &[]);
+            prop_assert_eq!(got.is_ok(), scheme == 1);
+        }
+
         /// Why (OwnedConfig rule `forget_refuses`): a node that settled without another says so
         /// across a restart, or it would promise a claim of a stream that node may hold a batch
         /// of. Along settles that forget nodes and nodes heard again, what it keeps names a
@@ -1966,6 +2128,7 @@ mod props_since {
                     if classed {
                         rules.owned.insert("o/*".into(), true);
                     }
+                    rules.scheme = rules.scheme_of();
                     let l = Listed { version, nodes: on.iter().copied().map(member).collect(), rules };
                     let gone: Vec<u32> = some.into_iter().filter(|id| on.contains(id)).collect();
                     forgot.add(&gone, std::slice::from_ref(&l));
@@ -2028,7 +2191,7 @@ mod props_since {
                 (_, Some(_)) => 5,
                 _ => 4,
             };
-            prop_assert_eq!(placement_format(&listed[0].nodes, &listed[1..], &forgot), want);
+            prop_assert_eq!(placement_format(&listed[0].nodes, &rules, &listed[1..], &forgot), want);
         }
 
         /// Why: a node asks an earlier list for a stream's nodes (`pull_copies`), and decides by
@@ -2068,6 +2231,7 @@ mod model_forgot {
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://{at}"),
+            group: None,
         };
         let mut c = single(1, "d1", dir.join("1"), "tok".into());
         c.listen_tcp = Some(at);
@@ -2163,12 +2327,14 @@ mod model_fewer {
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://127.0.0.1:{}", 1 + id),
+            group: None,
         };
         let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
         cfg.peers = vec![PeerConfig {
             id: 1,
             domain: "d1".into(),
             addr: format!("tcp://{gone}"),
+            group: None,
         }];
         let n = Node::open(cfg.clone()).await.unwrap();
         // (`look_names`: its one peer does not answer)
@@ -2243,6 +2409,7 @@ mod model_fewer {
             id,
             domain: format!("d{id}"),
             addr: addr.into(),
+            group: None,
         };
         let other = member(2, "tcp://127.0.0.1:2");
         let says = Arc::new(parking_lot::Mutex::new(ControlResp::Nodes {
@@ -2279,6 +2446,7 @@ mod model_fewer {
             id: 1,
             domain: "d1".into(),
             addr: at.clone(),
+            group: None,
         }];
         let n = Node::open(cfg.clone()).await.unwrap();
         n.looked.store(true, Ordering::Release);
@@ -2343,6 +2511,7 @@ mod model_settle_order {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (at, (_held, own_at)) = (l.local_addr().unwrap(), reserve());
         let peer = |id: u32, at: std::net::SocketAddr| PeerConfig {
+            group: None,
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://{at}"),
@@ -2521,6 +2690,7 @@ mod model_settle_order {
         let me: Vec<Member> = nodes.into_iter().filter(|m| m.id == 0).collect();
         assert!(n.adopt(2, me.clone()).await.unwrap());
         let six = Member {
+            group: None,
             id: 6,
             domain: "d6".into(),
             addr: "tcp://127.0.0.1:6".into(),
@@ -2545,6 +2715,7 @@ mod model_settle_order {
         assert!(errors.is_empty(), "{errors:?}");
         // (the list before: node 0, and two nodes gone for good)
         let lost = |id: u32| Member {
+            group: None,
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://127.0.0.1:{id}"),
@@ -2733,6 +2904,7 @@ mod model_settle_order {
             let restarts = holds == "a batch before it started";
             if holds == "a peer's batch" || restarts {
                 cfg.peers = vec![PeerConfig {
+                    group: None,
                     id: 1,
                     domain: "d1".into(),
                     addr: "tcp://127.0.0.1:1".into(),
@@ -2888,6 +3060,7 @@ mod model_settle_order {
         let (n, peer) = two(&d.path().join("two")).await;
         let mut c = single(0, "d0", d.path().join("new"), "tok".into());
         let other = |m: &Member| PeerConfig {
+            group: None,
             id: m.id,
             domain: m.domain.clone(),
             addr: m.addr.clone(),
@@ -2896,6 +3069,7 @@ mod model_settle_order {
         let by = |n: &Arc<Node>, id| n.members().nodes.iter().find(|m| m.id == id).cloned();
         let (me, one) = (by(&peer.node, 0).unwrap(), by(&n, 1).unwrap());
         let lost = Member {
+            group: None,
             id: 2,
             domain: "d2".into(),
             addr: format!("tcp://{}", dead.1),
@@ -2993,6 +3167,7 @@ mod model_settle_order {
         let d = tempfile::tempdir().unwrap();
         let (n, peer) = two(d.path()).await;
         let gone = |id: u32| Member {
+            group: None,
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://127.0.0.1:{id}"),
@@ -3107,6 +3282,7 @@ mod model_archive {
             id: 1 - id,
             domain: ["a", "b"][1 - id as usize].into(),
             addr: "tcp://127.0.0.1:1".parse().unwrap(),
+            group: None,
         }];
         (c.rpc_timeout_ms, c.segment_size, c.retention_bytes) = (50, 64 << 10, Some(192 << 10));
         let own = StreamConfig {
@@ -5859,6 +6035,7 @@ mod model_archive {
                     id: p,
                     domain: names[p as usize].into(),
                     addr: "tcp://127.0.0.1:1".parse().unwrap(),
+                    group: None,
                 })
                 .collect();
             (c.rpc_timeout_ms, c.segment_size, c.target_copies) = (50, 64 << 10, 3);
@@ -6335,12 +6512,14 @@ mod props_audit {
                 id: 0,
                 domain: "a".into(),
                 addr: "tcp://n0:7000".into(),
+                group: None,
             }],
             rules: Rules {
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
                 owned: Default::default(),
+                groups: vec![],
             },
         };
         assert!(
@@ -6407,6 +6586,7 @@ mod model_replace {
             id,
             domain: format!("d{id}"),
             addr: format!("tcp://127.0.0.1:{}", 7000 + id),
+            group: None,
         }
     }
 
@@ -6464,6 +6644,7 @@ mod model_replace {
             target_copies: 3,
             copies: Default::default(),
             owned: Default::default(),
+            groups: vec![],
         }
     }
 
@@ -6784,6 +6965,44 @@ mod model_replace {
         );
         assert_eq!(got, None);
     }
+
+    /// Why (GroupReplace rule `floor`, crates/models/src/groups.rs): a stream's copies are all in
+    /// one group, so a dead node is taken out only if its own group still spans as many failure
+    /// domains as a stream is on. Counted over the cluster, the other group's domains would hide
+    /// a group cut to two, a list every node refuses (`placement::check`).
+    #[test]
+    fn a_node_is_replaced_only_if_its_own_group_keeps_a_stream_s_domains() {
+        let start = Instant::now();
+        // group 0: nodes 0 to 3 in d0 to d3; group 1: nodes 4 to 6 in d0 to d2
+        let nodes: Vec<Member> = (0..7)
+            .map(|id| Member {
+                domain: format!("d{}", id % 4),
+                group: Some(id / 4),
+                ..member(id)
+            })
+            .collect();
+        let group = |id| crate::proto::Group { id, weight: 4 };
+        let mut by = rules();
+        by.groups = vec![group(0), group(1)];
+        by.scheme = by.scheme_of();
+        let list = rank(1, &nodes, &by);
+        let decide = |dead: u32| {
+            let missed = |id| if id == dead { MISSES } else { 0 };
+            let heard = (1..7)
+                .map(|id| (id, answered(start, list, missed(id))))
+                .collect();
+            let now = start + Duration::from_millis(3_500);
+            replacement(0, &nodes, &by, list, &heard, start, now, GRACE)
+        };
+        assert_eq!(decide(3), Some(3), "three domains are left in group 0");
+        for dead in 4..7 {
+            assert_eq!(
+                decide(dead),
+                None,
+                "two are left in group 1 without node {dead}"
+            );
+        }
+    }
 }
 
 // (a control plane needs the Enterprise edition)
@@ -6881,6 +7100,7 @@ mod props_delete {
             id,
             domain: domain.into(),
             addr: "tcp://127.0.0.1:1".parse().unwrap(),
+            group: None,
         };
         for (peers, want) in [
             (vec![], 1),
@@ -6967,6 +7187,7 @@ mod props_delete {
                 id: j,
                 domain: domain(j).into(),
                 addr: format!("tcp://{}", addrs[j as usize]).parse().unwrap(),
+                group: None,
             }];
             let node = Node::open(c).await.unwrap();
             node.spawn_listeners().await.unwrap();
@@ -7473,6 +7694,7 @@ mod model_acked {
             id: 0,
             domain: "a".into(),
             addr: nodes[1].local.cfg.peers[0].addr.to_string(),
+            group: None,
         };
         for n in &nodes {
             assert!(n.adopt(1, vec![member.clone()]).await.unwrap());
@@ -7529,6 +7751,7 @@ mod model_acked {
                     id: 0,
                     domain: "a".into(),
                     addr: nodes[1].local.cfg.peers[0].addr.to_string(),
+                    group: None,
                 };
                 for n in &nodes {
                     assert!(n.adopt(1, vec![member.clone()]).await.unwrap());
@@ -7559,6 +7782,100 @@ mod model_acked {
     /// Two nodes, each the other's peer, listening.
     async fn linked_pair(dir: &std::path::Path) -> Vec<Arc<Node>> {
         reserving_pair(dir, Some(0)).await
+    }
+
+    /// Why (the RepairSkip model, `whole_answers`): repair moves its position in a peer's log
+    /// past what the peer answered for. A peer that could not read its index, or a dormant
+    /// stream's summary, answered with nothing, and the position went past batches this node
+    /// lacks: nothing named them again. The peer answers an error, the position stays, and
+    /// repair brings them once the peer reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_does_not_pass_what_its_peer_could_not_read() {
+        for damage in ["index", "summary"] {
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = linked_pair(dir.path()).await;
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            for seq in 0..3 {
+                let b = Batch::parse(Batch::encode(&log, seq, &[(1, b"x")]).unwrap()).unwrap();
+                assert_eq!(nodes[1].local.take(&[b]).await.unwrap(), [Ok(true)]);
+            }
+            nodes[1].local.wal.seal_when_ready().await.unwrap();
+            let sealed = nodes[1].local.wal.reader.next_lsn() as usize;
+            // (other streams' past them, more than a page names: what does not read is not in
+            // their way)
+            let other = |i: usize| LogId {
+                stream: format!("t{i}"),
+                ..log.clone()
+            };
+            let others = INVENTORY_FEW + 1;
+            let b = |i| Batch::encode(&other(i), 0, &[(1, b"x")]).unwrap();
+            let b: Vec<_> = (0..others).map(|i| Batch::parse(b(i)).unwrap()).collect();
+            let took = nodes[1].local.take(&b).await.unwrap();
+            assert!(took.iter().all(|r| *r == Ok(true)));
+            nodes[1].local.store.absorb(); // (out of RAM: a fetch walks the segment's index)
+            nodes[1].local.checkpoint().await.unwrap();
+            // (its index is written behind the seal, under another name until it is whole)
+            let written = || {
+                (std::fs::read_dir(dir.path().join("n1/log")).unwrap())
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.to_string_lossy().ends_with(".idx"))
+            };
+            for _ in 0..2000 {
+                if written().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let idx = written().expect("the sealed segment's index");
+            let whole = std::fs::read(&idx).unwrap();
+            if damage == "index" {
+                // its entries by key: each names a record the segment does not have. Those by
+                // LSN, which the inventory reads, are whole (the header, 40 bytes; 52 an entry)
+                let n = sealed;
+                let mut b = whole.clone();
+                b[40 + n * 52..40 + 2 * n * 52].fill(0xff);
+                std::fs::write(&idx, b).unwrap();
+            } else {
+                let idle = leader0_node::store::Dormancy {
+                    idle_ms: 0,
+                    budget: 0,
+                };
+                nodes[1].local.store.evict(idle, 0);
+                (nodes[1].local.store).set_failpoint(Some("summary:read"));
+            }
+            let held = || nodes[0].local.store.frontier(&log).contiguous;
+            let (_, errors) = nodes[0].repair_pass().await;
+            assert_eq!(held(), 0, "{damage}: the peer read none");
+            assert!(!errors.is_empty(), "{damage}: a pass that missed batches");
+            let lacks = |i: &usize| nodes[0].local.store.frontier(&other(*i)).contiguous == 0;
+            let lacks: Vec<_> = (0..others).filter(lacks).collect();
+            assert!(lacks.is_empty(), "{damage}: not repaired: {lacks:?}");
+            // (a pass soon after asks for the page that failed, not for the peer's whole log
+            // again; once its time has come it asks for all of it)
+            let pages = |n: &Node| n.inventory_requests.load(Ordering::Relaxed);
+            let peer = nodes[0].members().peers[0].cfg.id;
+            let soon = crate::clock::now() + Duration::from_secs(3600);
+            nodes[0].past_unread.lock().insert(peer, soon);
+            let was = pages(&nodes[0]);
+            assert!(!nodes[0].repair_pass().await.1.is_empty());
+            assert_eq!(pages(&nodes[0]) - was, 1, "{damage}: the peer's log again");
+            assert_eq!(held(), 0, "{damage}");
+            nodes[0].past_unread.lock().clear();
+            let from = crate::clock::now();
+            assert!(!nodes[0].repair_pass().await.1.is_empty());
+            assert!(pages(&nodes[0]) - was > 2, "{damage}: never past it");
+            assert!(nodes[0].past_unread.lock()[&peer] > from, "due at once");
+            let wait = |s| past_unread_wait(Duration::from_secs(s)).as_secs();
+            assert_eq!([wait(0), wait(2), wait(3600)], [0, 20, 60]);
+            nodes[1].local.store.set_failpoint(None);
+            std::fs::write(&idx, &whole).unwrap();
+            assert_eq!(nodes[0].repair_pass().await.1, Vec::<String>::new());
+            assert_eq!(held(), 3, "{damage}: passed for good");
+        }
     }
 
     /// Why (review of the export's list of ids): a node on an empty disk has no list to hand
@@ -7624,6 +7941,7 @@ mod model_acked {
                 id: 1 - i,
                 domain: ["a", "b"][1 - i as usize].into(),
                 addr: format!("tcp://{}", addrs[1 - i as usize]).parse().unwrap(),
+                group: None,
             }];
             (c.rpc_timeout_ms, c.disk_reserve_bytes) = (2000, disk_reserve_bytes);
             f(&mut c);
@@ -8047,6 +8365,7 @@ mod model_acked {
                 addr: format!("tcp://{}", answering_peer_by(1, answer).await.0)
                     .parse()
                     .unwrap(),
+                group: None,
             }];
             let node = Node::open(c).await.unwrap();
             let peer = node.members().peers[0].clone();
@@ -8139,6 +8458,7 @@ mod model_acked {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         let peer = node.members().peers[0].clone();
@@ -8174,6 +8494,7 @@ mod model_acked {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         let peer = node.members().peers[0].clone();
@@ -8213,6 +8534,7 @@ mod model_acked {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         let peer = node.members().peers[0].clone();
@@ -8336,6 +8658,7 @@ mod model_acked {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         let peer = node.members().peers[0].clone();
@@ -8643,11 +8966,13 @@ mod model_acked {
                 id: 1,
                 domain: "b".into(),
                 addr: format!("tcp://{gone}").parse().unwrap(),
+                group: None,
             },
             PeerConfig {
                 id: 2,
                 domain: "c".into(),
                 addr: format!("tcp://{lists}").parse().unwrap(),
+                group: None,
             },
         ];
         c.rpc_timeout_ms = 500;
@@ -9132,6 +9457,7 @@ mod model_replicate_many {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         (c.target_copies, c.segment_size) = (2, 1 << 20);
         let node = Node::open(c).await.unwrap();
@@ -9161,6 +9487,16 @@ mod model_replicate_many {
                 None,
                 "nothing logged"
             );
+        }
+        // (an answer this node does not take, as none at all, ends it: a peer that hangs would
+        // be waited for once a log; one that answers an error is asked for the next)
+        for (kind, asked) in [(Kind::Ack, 1), (Kind::Error, 2)] {
+            *answer.lock() = (kind, a.clone(), 0);
+            let before = node.fetch_requests.load(Ordering::Relaxed);
+            let both = vec![frontier(&a), frontier(&b)];
+            assert!(node.fetch_missing(&p, both).await.is_err());
+            let after = node.fetch_requests.load(Ordering::Relaxed);
+            assert_eq!(after - before, asked, "{kind:?}");
         }
         // with its time: logged with it; with 0, as accepted now
         let before = crate::store::now_ms();
@@ -9204,7 +9540,7 @@ mod props_export {
                 .map(|id| Member {
                     id,
                     domain: format!("d{id}"),
-                    addr: format!("tcp://127.0.0.1:{}", 1 + id),
+                    addr: format!("tcp://127.0.0.1:{}", 1 + id), group: None,
                 })
                 .collect();
             let said = rt.block_on(async {
@@ -9242,6 +9578,7 @@ mod props_export {
                 id,
                 domain: format!("d{id}"),
                 addr: format!("tcp://127.0.0.1:{}", 1 + id),
+                group: None,
             })
             .collect();
         let f = PlacementFile {
@@ -9323,6 +9660,7 @@ mod props_limits {
     /// of it at `copies`.
     fn said(n: usize, first: u32, apart: u32, copies: u8) -> Result<Members> {
         let member = |i: u32| Member {
+            group: None,
             id: first + i * apart,
             domain: format!("d{i}"),
             addr: format!("tcp://127.0.0.1:{}", 7000 + i),
@@ -9440,6 +9778,7 @@ mod props_relay {
                 id: 1 - i,
                 domain: domains[1 - i as usize].into(),
                 addr: format!("tcp://{}", addrs[1 - i as usize]).parse().unwrap(),
+                group: None,
             }];
             let one = StreamConfig {
                 copies: Some(1),
@@ -9574,6 +9913,7 @@ mod props_reask {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         // a peer on its config's list of itself alone (this node does not agree with it), that
@@ -9637,6 +9977,7 @@ mod props_reask {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         tokio::spawn(async move {
@@ -9682,6 +10023,7 @@ mod props_reask {
                 id,
                 domain: ["b", "c", "d"][id as usize - 1].into(),
                 addr: format!("tcp://127.0.0.1:{}", 1 + id).parse().unwrap(),
+                group: None,
             })
             .collect();
         let node = Node::open(c).await.unwrap();
@@ -9726,6 +10068,7 @@ mod props_reask {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         // (a fresh node with peers has not looked: it asks them before its first
@@ -9931,6 +10274,7 @@ mod model_settle_follow {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         c.target_copies = 2;
         let node = Node::open(c).await.unwrap();
@@ -9939,11 +10283,13 @@ mod model_settle_follow {
                 id: 0,
                 domain: "a".into(),
                 addr: "tcp://127.0.0.1:1".into(),
+                group: None,
             },
             Member {
                 id: 1,
                 domain: "b".into(),
                 addr: format!("tcp://{at}"),
+                group: None,
             },
         ];
         let rules = Rules {
@@ -9951,6 +10297,7 @@ mod model_settle_follow {
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
+            groups: vec![],
         };
         assert!(
             node.adopt_list(1, nodes.clone(), rules.clone())
@@ -10187,6 +10534,7 @@ mod model_owned_class {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         let m = node.members();
@@ -10325,6 +10673,7 @@ mod model_owned_class {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         let node = Node::open(c).await.unwrap();
         // (a plain batch it holds, as repair copied it)
@@ -10441,6 +10790,7 @@ pub(crate) fn list_answer() -> Bytes {
             target_copies: 1,
             copies: Default::default(),
             owned: Default::default(),
+            groups: vec![],
         },
         settled: true,
         waits: vec![],
@@ -10583,6 +10933,7 @@ mod props_counted {
         let mut c = NodeConfig::single(0, "d0", d.path().join("n0"), "tok".into());
         c.peers = (1..3)
             .map(|id| PeerConfig {
+                group: None,
                 id,
                 domain: format!("d{id}"),
                 addr: peers[id as usize - 1].parse().unwrap(),
@@ -10595,6 +10946,7 @@ mod props_counted {
         let d = tempfile::tempdir().unwrap();
         let mut c = NodeConfig::single(0, "d0", d.path().join("n0"), "tok".into());
         c.peers = vec![PeerConfig {
+            group: None,
             id: 1,
             domain: "d1".into(),
             addr: at.parse().unwrap(),
@@ -10621,6 +10973,7 @@ mod props_counted {
         let m = n.members();
         let mut before: Vec<Member> = m.nodes.iter().filter(|x| x.id != 1).cloned().collect();
         before.push(Member {
+            group: None,
             id: 6,
             domain: "d6".into(),
             addr: DOWN.into(),
@@ -10649,6 +11002,7 @@ mod props_counted {
             let m = n.members();
             let mut before: Vec<Member> = m.nodes.iter().filter(|x| x.id != 1).cloned().collect();
             before.push(Member {
+                group: None,
                 id: 6,
                 domain: "d6".into(),
                 addr: leaves,
@@ -10683,6 +11037,7 @@ mod props_counted {
         let m = n.members();
         let mut nodes = m.nodes.clone();
         nodes.push(Member {
+            group: None,
             id: 6,
             domain: "d6".into(),
             addr: leaves,
@@ -10809,6 +11164,7 @@ mod props_counted {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_at_an_address_this_one_cannot_dial_is_silent_and_ends_no_list() {
         let node = |id: u32, addr: &str| Member {
+            group: None,
             id,
             domain: format!("d{id}"),
             addr: addr.into(),
@@ -10817,6 +11173,7 @@ mod props_counted {
             let mut nodes = vec![node(0, ""), node(1, "")];
             nodes.extend((8..8 + cannot).map(|id| node(id, "tls://127.0.0.1:1")));
             let rules = Rules {
+                groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 2,
                 copies: Default::default(),
@@ -10883,6 +11240,7 @@ mod props_counted {
         let m = n.members();
         let mut nodes = m.nodes.clone();
         nodes.extend((3..12).map(|id| Member {
+            group: None,
             id,
             domain: format!("d{id}"),
             addr: DOWN.into(),
