@@ -2157,8 +2157,10 @@ nodes. Two contents written by a client are the writer's responsibility
   chose to collide are one id, and the second event is dropped as its duplicate. A producer
   can only drop its own events this way (the window is the stream's, and a key it shares with
   another writer's events is a key it can write already).
-- `log_hash` (a writer log's place in `Inner::fast`) is seeded per process: names chosen to
-  collide there would make every lookup a walk of them (`store::props_log_hash`).
+- `log_hash` (a writer log's place in `Inner::fast`) and `NameHash` (a stream's in
+  `Inner::streams`) are xxh3 seeded per process: names chosen to collide there would make every
+  lookup a walk of them (`store::props_log_hash`). xxh3 is no keyed hash with a proof: the seed
+  keeps collisions from being worked out in advance, not from one who can time a node's lookups.
 
 **Found and fixed: dedup could lose an acknowledged event.** Batch `a` keeps event key `k`;
 batch `b` (the other producer replica) arrives at the same node, its `k` is dropped as a

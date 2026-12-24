@@ -1079,7 +1079,8 @@ impl Inner {
         true
     }
 
-    /// A batch of `log` just indexed at `lsn` (it became durable, or a restart replayed it).
+    /// A batch of `log` just indexed (it became durable, or a restart replayed it); `age`: its
+    /// time, first sequence and LSN, as `index` was given them.
     /// One of a deleted log (reserved before its stream's floor arrived) is deleted with it,
     /// as if it had been durable when the floor came (the Delete model in crates/models/src/mesh_a.rs, Recheck); its
     /// record is never served (`run`, `live`, `tail`). So is one older than its stream's own

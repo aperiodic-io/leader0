@@ -86,6 +86,33 @@ fn a_batch_logged_at_its_streams_retention_floor_is_kept() {
     assert!(t.s.get(&y.id).is_some());
 }
 
+#[test]
+fn a_replacement_above_its_streams_retention_floor_is_kept() {
+    // Why: a replacement is judged against the floor by its own age, as the batch it replaces
+    // was. By another (its sequence for its time) repair would forget a batch the stream still
+    // serves, in place of mending it.
+    let mut t = store();
+    let (x, y) = (b("w", 1, 0, &[(1, b"x")]), b("w", 1, 1, &[(1, b"y")]));
+    for (b, time) in [(&x, 5), (&y, 9)] {
+        assert!(matches!(t.s.reserve(b), Reserve::New));
+        t.durable_at(b, time);
+    }
+    assert_eq!(t.s.trim_stream("s", Some(y.bytes.len() as u64), None, 0), 1);
+    let theirs = b("w", 1, 1, &[(1, b"z")]);
+    assert!(t.s.replaceable(&theirs));
+    let m = Meta {
+        key: crate::proto::encode_replacing_key(&theirs.id.log),
+        first_seq: 1,
+        count: 1,
+        tag: theirs.ident(),
+        time_ms: 9,
+        accept_ms: 9,
+    };
+    let lsn = t.log.append(&[(m, &theirs.bytes[..])]).unwrap();
+    t.s.replace(&theirs, lsn);
+    assert_eq!(t.s.get(&y.id).map(|b| b.bytes), Some(theirs.bytes));
+}
+
 /// Why (an earlier change's review): the archive's dedup window goes by when this node took each
 /// batch (its record's stamp), by LSN as an archive pass reads it and by identity as a
 /// takeover's rebuild does; a batch it holds no record of has none (and is held not).

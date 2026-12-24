@@ -292,16 +292,19 @@ impl std::hash::Hasher for IdHash {
             self.0 = self.0.rotate_left(8) ^ x as u64;
         }
     }
-    // (a log's index, which this node gives out, low ones first: spread to the high bits, which
-    // the map tells the entries of a bucket apart by)
+    // (a log's index, which this node gives out in a row: no client picks it, so it takes no seed.
+    // Folded: a product's low bits are its factor's alone, and the logs an eviction leaves may
+    // be every 1,024th, all in one bucket)
     fn write_u32(&mut self, ix: u32) {
-        self.0 = (ix as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h = (ix as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ (h >> 32);
     }
 }
 
 /// The hasher of a stream's name (`Inner::streams`), seeded as `log_hash` is and for the same
 /// reason: a client names its streams, and must not be able to pick names that share a bucket.
-/// (The standard one resists that too, and was a tenth of the store's CPU with the index's.)
+/// (The standard hasher is a stronger defence: SipHash is built to be one, where a seed only keeps
+/// clashes from being worked out in advance. It and the index's were a tenth of the store's CPU.)
 struct NameHash(u64);
 
 impl Default for NameHash {
@@ -1765,19 +1768,20 @@ mod props_log_hash {
         }
 
         /// Why: the map picks a bucket by a hash's low bits and tells its entries apart by the
-        /// high seven. Indexes are small and dense: as they are, their high bits are all zero,
-        /// and a lookup compares every entry it passes.
+        /// high seven. Indexes come in a row, and the logs an eviction leaves may be evenly
+        /// apart: in few buckets or under few tags, a lookup would compare many entries. (Of 128
+        /// each, at random, about 81 differ; the fewest in 30,000 draws were 68 and 41.)
         #[test]
-        fn indexes_in_a_row_share_no_bucket_and_few_tags(first in 0..u32::MAX - 128) {
-            let hash = |ix: u32| {
+        fn indexes_evenly_apart_spread_over_buckets_and_tags(first in 0..1u32 << 30, apart in 0..21u32) {
+            let hash = |i: u32| {
                 let mut h = IdHash::default();
-                ix.hash(&mut h);
+                (first + (i << apart)).hash(&mut h);
                 h.finish()
             };
-            let low: BTreeSet<u64> = (first..first + 128).map(|i| hash(i) % 128).collect();
-            let high: BTreeSet<u64> = (first..first + 128).map(|i| hash(i) >> 57).collect();
-            prop_assert_eq!(low.len(), 128);
-            prop_assert!(high.len() > 64, "{} tags", high.len());
+            let low: BTreeSet<u64> = (0..128).map(|i| hash(i) % 128).collect();
+            let high: BTreeSet<u64> = (0..128).map(|i| hash(i) >> 57).collect();
+            prop_assert!(low.len() > 32, "{} buckets", low.len());
+            prop_assert!(high.len() > 32, "{} tags", high.len());
         }
     }
 }
