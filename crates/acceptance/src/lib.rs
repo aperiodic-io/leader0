@@ -4933,7 +4933,7 @@ pub async fn no_client_peer(w: &mut Mesh, node: usize) {
             token: token.clone(),
             node_id: Some(((node + 1) % w.n) as u32),
             incarnation: None,
-            protocol: None,
+            protocol: Some(leader0_wire::proto::PEER_PROTOCOL),
         };
         let r = conn
             .call(Kind::Hello, serde_json::to_vec(&hello).unwrap().into(), t)

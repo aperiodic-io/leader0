@@ -98,7 +98,13 @@ Its config must name the cluster as it is now: if the list changed since the con
 (`leader0-node place`), bring its `peers` up to date first, the nodes added in and the nodes gone for
 good out. A node missing from it may be the leader the empty one voted for; one that is gone is waited
 for. With four voters, one gone and another emptied, the control plane has no majority until the one
-gone is back, with its data and in the list.
+gone is back, with its data and in the list. Nor may its config name no peer, as one of a cluster grown
+from one node does: it takes itself for a cluster of its own, and owners' requests with it.
+
+Where streams have owners, the cluster must have been given its list once (`leader0-node place`; one
+that names the nodes of the configs will do), and have settled under it, before a disk of it is
+replaced. Replace one disk at a time: start the next node empty once `leader0_settle_waits_for` is gone
+from every node and `leader0_streams_leaving` is 0 on each.
 
 ## 5. A claim is refused after a node was taken out
 
@@ -132,14 +138,16 @@ claiming it, and a plain append may be acknowledged beside that owner.
 ## 6. A node does not settle after the list changed a stream's nodes
 
 A node of an owned stream whose nodes the list changed (its copies lowered or raised, or a node
-replaced) settles once half of the stream's earlier nodes or more, itself counted if it was one, have answered. With
+replaced) settles once half of the stream's earlier nodes or more, itself counted if it was one, have answered,
+a node started on an empty disk since not counted; or once every one of them has, empty ones included. With
 fewer than that up it waits, and its log says "N of the stream's M earlier nodes answered". Till
 then it acknowledges nothing the nodes of the earlier list lack. So lower a stream's copies with its
 nodes up. If it waits:
 
 - The nodes the list left out still have their disks: start them again, till every node has settled.
 - Their disks are lost, and with them what they alone held: say so by starting empty nodes in their
-  place, as in 5, till every node has settled.
+  place, as in 5, till every node has settled. If fewer than half of the earlier nodes still have
+  their data, that takes an empty node in the place of each lost one.
 - It was down while a list came and went: it waits for that list's nodes too, one of which may hold
   what the stream's owner wrote meanwhile. Start them, or start empty nodes in their place, as above.
 - It was down while the other nodes of its list were replaced for good, and a list took it back: stop

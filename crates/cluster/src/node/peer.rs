@@ -23,9 +23,6 @@ pub(super) struct Peer {
     /// Replicates waiting for its next `ReplicateTimed` frame, and how many senders have a frame
     /// out (`replicate_to`, at most `replicate_frames_in_flight`).
     pub(super) waiting: parking_lot::Mutex<(Vec<Waiting>, usize)>,
-    /// The peer protocol its last hello answer said (`dial`; 0: none yet): from 11, an owner's
-    /// `Control::Own` with its batch goes as `Kind::Owner` (`OWNER_PROTOCOL`).
-    pub(super) speaks: std::sync::atomic::AtomicU32,
 }
 
 /// A replicate waiting for its frame: its batch, when it was accepted, and where its ack goes.
@@ -271,7 +268,7 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// A connection to the peer, as this node; refused if its hello answer says a peer protocol
-    /// below this one's (`peer_protocol`).
+    /// below `OLDEST_NODE_PROTOCOL` (`node_protocol`).
     pub(super) async fn dial(&self, p: &Peer) -> Result<RpcClient> {
         let timeout = Duration::from_millis(self.local.cfg.rpc_timeout_ms);
         let c = crate::transport::connect(&p.addr, timeout).await?;
@@ -283,8 +280,7 @@ impl<T: Tenancy> NodeOf<T> {
         };
         let hello = Bytes::from(serde_json::to_vec(&hello)?);
         let speaks = c.call(Kind::Hello, hello, timeout).await?;
-        let speaks = peer_protocol(&speaks.body).with_context(|| format!("peer {}", p.cfg.id))?;
-        p.speaks.store(speaks, std::sync::atomic::Ordering::Relaxed);
+        node_protocol(&speaks.body).with_context(|| format!("peer {}", p.cfg.id))?;
         Ok(c)
     }
 
@@ -763,7 +759,7 @@ mod model_replicate_many {
     /// one this node speaks, before anything is sent on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_peer_whose_hello_says_an_older_protocol_is_refused_naming_it() {
-        for old in 0..OLDEST_PEER_PROTOCOL {
+        for old in 0..OLDEST_NODE_PROTOCOL {
             let (gate, seen) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::default());
             let at = peer(old, Fault::None, Arc::default(), 0, gate, Arc::clone(&seen)).await;
             let d = tempfile::tempdir().unwrap();

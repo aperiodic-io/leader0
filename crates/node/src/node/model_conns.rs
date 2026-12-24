@@ -138,7 +138,7 @@ async fn a_peer_gives_its_place_back_and_clients_keep_the_cap() {
             token: if peer { "peers" } else { "tok" }.into(),
             node_id: peer.then_some(1),
             incarnation: peer.then_some(7),
-            protocol: None,
+            protocol: peer.then_some(crate::proto::PEER_PROTOCOL),
         };
         let hello = serde_json::to_vec(&hello).unwrap().into();
         s.write_all(&frame(Kind::Hello, 1, hello)).await.unwrap();

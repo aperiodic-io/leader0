@@ -1682,7 +1682,7 @@ the nodes the list adds, and off the nodes it leaves out.
   goes by that one says so in place of sending it, with the list before for a node that has not
   settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
-  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 9, the one a node
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 10, the one a node
   reads; another release's is refused by name;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
@@ -2141,10 +2141,11 @@ Not built, in the order they are worth building:
 
 ## Upgrading and rolling back
 
-A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
-until it answers and repair has brought it what it missed, then the next. Nodes of the
-release before and of this one serve one cluster together meanwhile. Rolling back is the same
-steps with the older binary.
+Before v1.0 a cluster is upgraded with every node stopped: stop them all, replace the binary, start
+them all. Nodes that speak another peer protocol refuse each other, each naming the protocol of the
+other (`OLDEST_NODE_PROTOCOL`), so one upgraded alone waits, and acknowledges nothing with the rest.
+Clients of the release before go on (`OLDEST_PEER_PROTOCOL`). Rolling back is the same steps with the
+older binary, where the formats below let it.
 
 The release rule:
 
@@ -2172,7 +2173,7 @@ The release rule:
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
    name.
-   **The placement (in `streams.redb`) is of format 9 alone**: a node that a release with another
+   **The placement (in `streams.redb`) is of format 10 alone**: a node that a release with another
    format gave an operator's list does not start on this one, nor the other way round. It says so,
    naming the format.
    **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
@@ -2237,17 +2238,9 @@ Config defaults that changed (a config that names the field keeps what it says):
   perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
   ack p99 up to 2x); a roll still never stalls on them.
 
-Tests: `features/upgrade.feature`, on real processes of both releases (no CI job runs it: before
-v1.0 there is no rolling upgrade to keep):
-a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
-`scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
-turn under a writer, with every acknowledged batch served by a node that is up while one is
-down and by every node after repair, then one rolled back; and a node that wrote with write
-caching, whose rollback the previous release refuses (MANIFEST 3); and clients of both releases
-reading each other's acks (peer protocol 12). Not tested: an upgrade that
-skips a release, the
-control plane and the gateway across versions, and
-a rollback with streams out of RAM at scale.
+Tests: `features/upgrade.feature`, on real processes of both releases (no CI job runs it): a node of
+this release and nodes of the previous one refuse each other by name. Not tested: an upgrade that
+skips a release, the gateway across versions, and a rollback with streams out of RAM at scale.
 
 ## A reader's cursor across writer starts
 

@@ -196,7 +196,7 @@ impl<A: Addon> LocalNode<A> {
         let ident = match self.authenticate(&hello.body) {
             Ok(i) => i,
             Err(e) => {
-                tracing::warn!("rejected connection: {e}");
+                tracing::warn!("rejected connection: {e:#}");
                 self.requests[HELLO][3].fetch_add(1, Ordering::Relaxed);
                 return;
             }

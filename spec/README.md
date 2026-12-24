@@ -359,8 +359,8 @@ is 280 hours here; the first nightly of this run names them, and they are given 
 ## Format versions read
 
 A node reads the formats written since main before peer protocol 10 (an earlier change), which
-includes those of the release `features/upgrade.feature` starts a cluster from: on disk (its data directory) and on the wire (its peers, and this release's clients to
-it). Older versions are refused, naming the format found and the ones read:
+includes those of the release before: on disk (its data directory) and on the wire (this release's clients to
+it; its nodes refuse this one's, `OLDEST_NODE_PROTOCOL`). Older versions are refused, naming the format found and the ones read:
 
 | Format | Read | Refused | Test |
 |---|---|---|---|
@@ -392,11 +392,11 @@ block by its reading), so a format change without a new version fails. After an 
 bump the last version's entries may read as refused, naming their version, and nowhere else
 (`an_old_entry_may_read_as_refused_only_where_its_test_allows`).
 
-A node or a client says peer protocol 13 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`) and
-takes 9 to 12, 9 the stand-in release's (`OLDEST_PEER_PROTOCOL` 9; a peer of 9 or 10 is sent an owner's `Control::Own` in JSON,
-`OWNER_PROTOCOL`; until 1.0 each format and protocol keeps its current version and the one
-before, for the upgrade test): a node of 9 speaks every kind this release sends (each replicate
-with its batch's accept time, `Kind::ReplicateTimed`,
+A node or a client says peer protocol 14 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`; 14: an
+owned copy says of whose nodes its node is no witness). A node takes another of 14 alone, as it dials it and
+as it is dialled (`OLDEST_NODE_PROTOCOL`; `props_tokens::a_connection_is_who_its_token_says_and_only_the_peers_token_makes_a_peer`,
+failed first: one of 12 was a peer). A client takes a node of 9 or later (`OLDEST_PEER_PROTOCOL`): one of 9
+speaks every kind a client sends (each replicate with its batch's accept time, `Kind::ReplicateTimed`,
 `proto::props::timed_replicates_come_back_as_sent_and_damaged_ones_are_refused`) and answers a
 status without its total, read as 0. A hello answer below 9 is refused naming it
 (`proto::props::a_hello_answer_older_than_the_release_before_is_refused_naming_it`, failed first:
@@ -449,7 +449,6 @@ manifests' targets, no live ingestion):
 
 | Criterion | Scenario | What it asserts |
 |---|---|---|
-| Rolling upgrade under traffic, and back | `features/upgrade.feature`: every node rolled to this release under writes and reads, one rolled back (`@nightly`); a node of this release beside the previous release's, rolled back; and "A retried batch stays a duplicate and a saved position holds, through an upgrade and a rollback" | every acknowledged batch read byte for byte by a cursor from every node, each once; a producer's retry of a batch it sent before the upgrade is acknowledged after it and after the rollback and stored once; other bytes under its identity refused; a reader group's position committed on the previous release reads back on this one, and one committed on this one on the previous, and a reader resuming from it reads exactly the batches after it |
 | Standalone to cluster import, authorized export back | `features/import.feature` | a Community node's data directory served by the clustered node, taken to three copies on three nodes by a new list, then a stopped node exported (`leader0-node backup`, the operator's, with the node's config) and restored into an empty Community node: the same three assertions each way. The export is refused unless the list gives the node every stream and no log it holds has a gap repair has not filled (`short_export`, `node::props_export`, failed first; `--partial` exports what it holds), and a backup or export of a directory with no log or no stream is refused (`backup::props::a_backup_of_a_directory_with_no_log_or_no_stream_is_refused`, failed first: an empty file was written) |
 | Licence expiry | `features/entitlement.feature`: "An expired entitlement keeps serving and refuses a new tenant", "... refuses a node joining and the cluster keeps its data", and "A node killed and restarted after the entitlement expired loses no acknowledged batch" | expiry refuses a new tenant and a node joining, nothing else: a node restarted under an expired entitlement starts, and every batch acknowledged before and after the expiry is held by every node |
 | A node rejects unsupported formats before writing | `features/formats.feature`, above | |
@@ -2268,7 +2267,7 @@ take the Go producer's frames (`the_go_producer_s_zstd_batches_read_here`). The 
 for encoded events, which encodes a batch again on each retry, writes lz4, whose bytes do not
 change with a libzstd upgrade (`an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry`,
 failed first). An upgrade goes nodes, readers, producers: a node of the previous release
-refuses a zstd batch and stores nothing of it (`features/upgrade.feature`).
+refuses a zstd batch and stores nothing of it.
 Not verified: a Kani proof of the zstd decode (libzstd is C, outside Kani; its
 header is PCZ2's, and batches are beyond Kani, above).
 Repair's inventory answer (`Inventory::encode`/`decode`, format PCI1, asked for by
@@ -2277,8 +2276,8 @@ refused, it is refused cut short, with bytes after it or of another version (by 
 byte), a damaged byte is refused or read as exactly the bytes it now is, and any bytes after
 its magic, or none, never panic (`an_inventory_reads_back_in_binary_and_json_or_damage_is_refused`).
 That a node answers in binary and refuses an ask for another format is
-`node::tests::props::an_inventory_is_answered_in_binary_and_an_ask_for_another_format_is_refused`,
-and nodes of both releases repairing each other is `features/upgrade.feature`. Not verified: a
+`node::tests::props::an_inventory_is_answered_in_binary_and_an_ask_for_another_format_is_refused`.
+Not verified: a
 Kani proof of `Inventory::decode` (not attempted: it builds `String`s and a `Vec`, returns
 anyhow errors and falls back to serde_json, what keeps Kani from finishing the other codecs
 here). The encoding is no step of `Inventory`: it adds no message, retry or state.
@@ -2938,7 +2937,6 @@ the millisecond the nodes log at, and reads from that cursor as from one a clien
 | The SDKs' reads and tails start from a time, and a tail that drops resumes from its page | `test/client.test.js`, `tests/test_client.py` (each SDK's fake door) | by example |
 | With real processes: from a noted time with a node killed; a refusal; a stream whose head retention dropped (from 0 and from before the head: the first event kept; from a time after it: only what came since) | `features/from-time.feature` | 15 and 18 requests |
 | The node's seek (`Store::cursor_at`) over random writer logs, some stopped, at every time: per log the first batch logged at or after it, else the log's end, as a scan of everything says, as written and after a restart (each log's newest time rebuilt from its segments' in the summary, `summary::rebuilt_newest`); as written, no absorbed segment read past the one holding the last log's first such batch (a log whose newest batch is older, `Log::newest`, is not waited for) | `store::tests::props_seek` | 64 cases of up to 48 batches in 3 logs |
-| A stream one of whose two writers stopped, read from every node after one is rolled back to the release before | `features/upgrade.feature` | 1,240 batches |
 
 No protocol model, and why: nothing new passes between processes. The seek is the node's
 `CursorAt`, already the SDKs', and what follows is a read from a cursor (`Positions`, `crates/models/src/consumers.rs`).
@@ -3739,8 +3737,8 @@ On real nodes: `features/control-voters.feature`.
 - Liveness: a promotion needs the learner up and caught up (`heard` within the election range's
   end, a lease); a learner killed within a lease of the promotion is promoted and is a dead voter
   until replaced (`VoterSwap`, below, or an operator). A first start waits for every node of the list, learners too, as before.
-- A rollback to the release before across format 4 is refused by that release's format check;
-  `features/upgrade.feature`'s previous-release scenarios do not run the control plane.
+- A rollback to the release before across format 4 is refused by that release's format check
+  (not tested).
 
 ## A voter replaced with no operator: `VoterSwap` (`crates/models/src/voter_swap.rs`)
 
@@ -3982,26 +3980,14 @@ reaches the bound (it takes 1,000 segments), and `leader0_streams_crowded` is re
 What this stage adds is mostly tests of the product as it is, so most of it is acceptance
 scenarios and a checker, not models. Each part says what it checks and what it does not.
 
-### Upgrade and rollback: `features/upgrade.feature`
+### Nodes of two releases: `features/upgrade.feature`
 
-Real `leader0-node` processes of two releases in one cluster (`docs/ARCHITECTURE.md`,
-"Upgrading and rolling back"). No model: nothing in the product changed, and what is tested
-is two builds' agreement on formats, which only the two builds can show. The scenarios
-could fail: against the release before the summaries' format 4 the rollback step failed
-(`node 1 exited during startup: streams database: the checkpoint does not decode`); that
-pin (`0203dd9`) and its scenario are gone with the formats before the parent of an earlier change, the
-oldest release pinned then. Not checked: any pair of releases but the previous one and this
-one; the pin to the release before frames (`3d6b411`) and its two scenarios are gone with
-protocol 0. "The previous one" is the newest `vX.Y.Z` tag before the commit under test
-(`scripts/previous-node.sh`, whose `test` checks that choice); before v0.9.0 was tagged it was a
-pinned commit, which is no longer served. A rollback to it is taken and read back, except of a
-node that wrote with write caching, whose MANIFEST 3 it refuses (that scenario starts from
-v0.9.0, the release that reads no MANIFEST 3). A release that writes another format by default
-fails the rollback steps, to be decided then. The placement is such a one: its record is of format 9
-alone, so a cluster whose operator gave a list neither upgrades from v0.9.0 nor rolls back to it, and
-the scenario of its upgrade is gone. Not run: the control plane across releases. No CI job runs the `@upgrade`
-scenarios: there is no backward compatibility or rolling upgrade before v1.0 (the owner's
-decision), so they are not a gate, and go with the old-version code.
+Real `leader0-node` processes of this release and of the previous one, the newest `vX.Y.Z` tag before
+the commit under test (`scripts/previous-node.sh`, whose `test` checks that choice), in one cluster:
+they refuse each other by name. There is no backward compatibility or rolling upgrade before v1.0 (the
+owner's decision), so no CI job runs it, and the scenarios of a cluster rolled node by node are gone
+with peer protocol 14. The placement's record is of format 10 alone, so a cluster whose operator gave a
+list neither upgrades from v0.9.0 nor rolls back to it.
 
 ### Power cuts: `features/lostwrites.feature`
 
@@ -4092,8 +4078,7 @@ beside 0 to 2 good records; failed first: the damaged record read). No protocol 
 that refuses to start is a node down, which the `OwnedStreams` model has.
 
 Not checked here: damage while a node runs (the scrub scenarios, `features/scrub.feature`, and
-the storage tests); redb's own pages damaged (redb's checksums, and `features/upgrade.feature`'s
-refusals); every node of three damaged on the same batch (`features/scrub.feature`'s
+the storage tests); redb's own pages damaged (redb's checksums); every node of three damaged on the same batch (`features/scrub.feature`'s
 one-node scrub says what no peer holds).
 
 ### A crash cut at any byte: `props_torn_bytes` in `crates/storage/tests/log.rs`
@@ -5617,9 +5602,14 @@ config's verdict and states, and what the code has of the design.
 | A node down as a list leaves it out, and one that leaves before it hands off: a plain batch acknowledged on it alone, and a claim by the list's nodes | `OwnedConfig` (`forget_refuses`, `meet_waits`, `follow_dropped`; the code as it was fails `ExclusiveMode`: `MC_owned_config_down_forgotten`, `MC_owned_config_dropped_unfollowed`), proptest, cluster tests, acceptance | The settle follows a leaving node that answers and records one that does not; while it is recorded no claim of a stream it may hold is promised without an owner's log; it is struck off once it goes by the list, settled, and is followed. The record round-trips, and names a stream's node exactly when the reference does | `model_owner_dropped` (crates/cluster/tests/owned.rs), `node::tests::props_since` (crates/cluster), `crates/cluster/tests/acceptance/features/owned.feature` |
 | A list a node was down for: it goes from the one before to the one after, whose only node it may be | `OwnedConfig` (`skip_learns`; without it `NoLostAck` fails: `MC_owned_config_skip_unlearned`, `_three`; `settle_hears` and `meet_settled`, which the code had, `_skip_settled_unheard`, `_skip_met_unsettled`), proptest, cluster tests, acceptance | It settles only with the nodes of the list it skipped, which the list it is given or a peer names. The field reads by the version before, and it reads that one's | `Node::adopt_after`, `Node::learn_before` (crates/cluster/src/node.rs); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `owned.feature` |
 | What a reader is told by a node that was down for one list or more, of a plain stream | `leader0-models` (`SkippedLists`; states pinned), cluster tests | `EndCoversAcked`: no node says "nothing more" without an acknowledged batch, over all 224 sequences (up to the nodes' names) of four lists of two or three of three nodes, the stream on two. A list that carries the one before it does as well as one that carries every one (`MC_skips_every`, `_every_all`), as `place` gives none while two nodes have not settled. With none carried, or with `--force`, it fails: `MC_skips_one_unlearned`, `_two_unlearned`, `_back_ungated` | `crates/models/src/skips.rs`; `Node::adopt_after`, `Node::unsettled`; `props_move::a_node_taken_out_while_down_and_put_back_says_no_end`, `a_node_taken_out_by_two_lists_while_down_and_put_back_says_no_end` (crates/cluster/tests/cluster.rs) |
-| An owner's log on the nodes a list leaves out, as a stream's copies go from 5 to 3 (or 3 to 1): which copies a node takes as it settles, of which nodes, when, and under which fence | `leader0-models` (`OwnedConfig`'s `pull_copies`, by the rules the code has; `OwnedSettle`, each config's states pinned in its tests), proptest, cluster tests, acceptance | `NoLostAck`, `ExclusiveMode` and `AckHeld`, all in `pr`. The code as it was fails `NoLostAck` (`MC_owned_config_copies_unpulled`, `MC_owned_settle_gained_only`, `_early_pull`, `_fenced`); `ExclusiveMode` held (`MC_owned_config_copies_unpulled_writer`). Every node of a stream whose nodes changed takes the best copy of enough of its earlier nodes to meet every majority of them, once each goes by the list, under a newer fence too, what it lacks of it is retention's alone (`HeldStored`), and a checkpoint is neither dropped nor left behind (`CkptKept`), nor kept from a node an owner died at in its takeover (`older_marks`, `MC_owned_settle_dies_older_refused`). A node that was down for the claim of nodes it then settled without promises none till half of the stream's are back (`forgot_most`, `MC_owned_settle_away_forgot`), each settle counted alone (`Forgot::most_of` agrees with a reference: `props_since`). `decide::accept` and the replica engine agree with a reference on handed copies | `crates/models/src/owned_config.rs`, `crates/models/src/owned_settle.rs`; `owned::decide::model_decide`, `owned::replica::model_replica` (crates/node); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `node::tests::model_settle_order` (crates/cluster); `owned.feature` |
+| An owner's log on the nodes a list leaves out, as a stream's copies go from 5 to 3 (or 3 to 1): which copies a node takes as it settles, of which nodes, when, and under which fence | `leader0-models` (`OwnedConfig`'s `pull_copies`, by the rules the code has; `OwnedSettle`, each config's states pinned in its tests), proptest, cluster tests, acceptance | `NoLostAck`, `ExclusiveMode` and `AckHeld`, all in `pr`. The code as it was fails `NoLostAck` (`MC_owned_config_copies_unpulled`, `MC_owned_settle_gained_only`, `_early_pull`, `_fenced`); `ExclusiveMode` held (`MC_owned_config_copies_unpulled_writer`). Every node of a stream whose nodes changed takes the best copy of enough of its earlier nodes to meet every majority of them, once each goes by the list, under a newer fence too, what it lacks of it is retention's alone (`HeldStored`), and a checkpoint is neither dropped nor left behind (`CkptKept`), nor kept from a node an owner died at in its takeover (`older_marks`, `MC_owned_settle_dies_older_refused`). A node that came to the cluster's lists with nothing, and has not settled, is no witness of what a list's nodes held (`emptied_waits`), takes no owner's request before it heard its peers' lists (`emptied_looks`), names no list of its config's (`config_unnamed`; `Settles`), and goes by the list before it came no more once enough of the stream's others settled (`before_ends`; `Serves`); it asks the others which streams there are, and so takes the log of one retention emptied (`asks_streams`, with retention: `trims`, `classed`): `MC_owned_settle_emptied_*`, `_late_*`, `_lost_*`, `_trims_*`, `_classed_*`. A node that was down for the claim of nodes it then settled without promises none till half of the stream's are back (`forgot_most`, `MC_owned_settle_away_forgot`), each settle counted alone (`Forgot::most_of` agrees with a reference: `props_since`). `decide::accept` and the replica engine agree with a reference on handed copies | `crates/models/src/owned_config.rs`, `crates/models/src/owned_settle.rs`; `owned::decide::model_decide`, `owned::replica::model_replica` (crates/node); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `node::tests::model_settle_order` (crates/cluster); `owned.feature` |
 
-Not verified: in `OwnedSettle`, several list changes at once, retention and more than one entry;
+Not verified: in `OwnedSettle`, several list changes at once (which of them an emptied node is a witness of:
+`props_a_node_that_came_with_nothing_is_no_witness_of_what_it_never_had`, and
+`a_node_that_settled_off_a_stream_is_no_word_of_what_it_held` on real nodes), more than one entry, retention with an
+owner that died, a mark or an emptied node (`trims` is alone), two emptied nodes at once; two owners at once beside nodes that came with nothing, why
+`Node::before_ended` asks that every majority has a node that settled; that a claim before the
+first `place` takes an emptied node for one that held nothing (a usage rule: docs/runbooks/replace-a-node.md, 4);
 the five-node skip ABC to ABCDE to ABC (past 13.5 GB); an owned stream's node that skips two
 lists at once (a plain one's: `SkippedLists`), a skipped list no node says, and a node on an empty
 disk, which counts none as skipped (`Node::missed`: tests alone); more than one node down at a

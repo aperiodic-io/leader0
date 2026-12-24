@@ -108,7 +108,13 @@ impl<T: Tenancy> NodeOf<T> {
         let r = serde_json::from_slice(&f.body).ok()?;
         let whole = matches!(r, ControlResp::Placement { .. });
         self.lists_pulled.fetch_add(whole as u64, Ordering::Relaxed);
-        Said::of(r, asked)
+        let said = Said::of(r, asked)?;
+        // (`before_ended`)
+        match said.settled {
+            true => self.settled_by.lock().insert(p.cfg.id, said.key()),
+            false => self.settled_by.lock().remove(&p.cfg.id),
+        };
+        Some(said)
     }
 }
 

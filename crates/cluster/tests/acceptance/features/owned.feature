@@ -145,6 +145,31 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session-8" over
     Then owner "second" reads every acknowledged event of stream "session-8" at its number, 10 of them
 
+  # (crates/models/src/owned_settle.rs, OwnedSettle rule emptied_waits)
+  @cluster
+  Scenario: A node started again on an empty disk is not counted for the events it held, as a list drops the last node that has them
+    The owner's last events are on two of the stream's three nodes. One of those loses its disk, and the
+    other goes down and is taken out of the list. The two nodes left cannot tell what the owner had
+    acknowledged: they wait for the one taken out, and the stream has no new owner till it is back.
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes
+    And the cluster has settled
+    And owner "first" takes stream "session-witness" over through node 1
+    And owner "first" appends 5 events to stream "session-witness"
+    And node 0 is stopped
+    And owner "first" appends 5 events to stream "session-witness"
+    And owner "first" is done with stream "session-witness"
+    And nodes 1 and 2 are killed
+    And node 0 is started
+    And node 1 is replaced by an empty one
+    And the operator forces the list of nodes 0 and 1
+    Then node 0's log says "3 earlier nodes answered" within 30 seconds
+    And owner "second" taking stream "session-witness" over is refused, as its new nodes have not settled
+    When node 2 is started
+    And no node waits for another to settle, within 60 seconds
+    And owner "second" takes stream "session-witness" over through node 0
+    Then owner "second" reads every acknowledged event of stream "session-witness" at its number, 10 of them
+
   # (crates/models/src/owned_config.rs, MC_owned_config_copies_unpulled)
   @cluster
   Scenario: A stream's copies go from 5 to 3, and no event acknowledged on the nodes that leave is lost

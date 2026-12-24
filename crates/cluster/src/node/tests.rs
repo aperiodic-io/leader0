@@ -294,14 +294,17 @@ mod props_tokens {
             "admin", "peers", "acme", "reader", "other", "", "acm", "acmee",
         ];
         let ids = prop_oneof![0u32..3, 30u32..34];
-        proptest!(|(t in 0..pool.len(), node_id in prop::option::of(ids))| {
+        let speaks = prop::option::weighted(0.9, OLDEST_NODE_PROTOCOL - 2..PEER_PROTOCOL + 2);
+        proptest!(|(t in 0..pool.len(), node_id in prop::option::of(ids), protocol in speaks)| {
             let token = pool[t];
-            let hello = serde_json::to_vec(&Hello { token: token.into(), node_id, incarnation: None, protocol: None }).unwrap();
+            let hello = serde_json::to_vec(&Hello { token: token.into(), node_id, incarnation: None, protocol }).unwrap();
             for (node, peers) in [(&own, "peers"), (&shared, "admin")] {
                 let scoped = !node.local.cfg.tokens.is_empty();
                 let want = match (node_id, token) {
                     // any node's id but its own: a node its list does not have (yet, or
                     // any more) is a peer by the peers' token all the same
+                    // (of this release: `OLDEST_NODE_PROTOCOL`)
+                    (Some(_), _) if protocol.is_none_or(|p| p < OLDEST_NODE_PROTOCOL) => None,
                     (Some(id), t) if t == peers && id != 0 && id < HANDOFF => Some(Ident::Peer(id, 0)),
                     (Some(_), _) => None,
                     (None, "admin") => Some(Ident::Client),
@@ -1974,219 +1977,227 @@ mod props_since {
     }
 
     proptest! {
-        /// Why: a node new to an owned stream refuses a promise until it has settled, across a
-        /// restart too; a record that forgot the lists before it settled would let it promise
-        /// a copy short of what the stream's earlier nodes acknowledged. It keeps them as they
-        /// were, with their versions. One of any other format, a release's before or after, is
-        /// refused by name: never read short.
-        #[test]
-        fn a_placement_keeps_the_lists_since_the_node_last_settled(
-            lists in prop::collection::vec((0u64..9, prop::collection::btree_set(0u32..6, 1..6)), 0..4),
-            copies in 1u8..4,
-            other in any::<u8>().prop_filter("another", |f| *f != PLACEMENT_FORMAT),
-        ) {
-            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
-            let rules = Rules { target_copies: copies, ..cfg.rules() };
-            let since: Vec<Listed> = (lists.iter())
-                .map(|(v, l)| Listed { version: *v, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
-                .collect();
-            let f = PlacementFile {
-                before: since.last().cloned().map(Box::new),
-                format: PLACEMENT_FORMAT,
-                version: 7,
-                nodes: (0..3).map(member).collect(),
-                rules: rules.clone(),
-                handed_off: since.is_empty(),
-                since: since.clone(),
-                forgot: Forgot::default(),
-            };
-            let mut v = serde_json::to_value(&f).unwrap();
-            let (m, handed_off, got, _) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
-            prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
-            prop_assert_eq!(&got, &since);
-            prop_assert_eq!(m.before.as_deref(), since.last(), "the list it passes on");
-            v["format"] = other.into();
-            let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
-            let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
-            prop_assert!(why.contains(&format!("format {other}:")) && why.contains("reads 9 alone"), "{}", why);
-        }
+           /// Why: a node new to an owned stream refuses a promise until it has settled, across a
+           /// restart too; a record that forgot the lists before it settled would let it promise
+           /// a copy short of what the stream's earlier nodes acknowledged. It keeps them as they
+           /// were, with their versions. One of any other format, a release's before or after, is
+           /// refused by name: never read short.
+           #[test]
+           fn a_placement_keeps_the_lists_since_the_node_last_settled(
+               lists in prop::collection::vec((0u64..9, prop::collection::btree_set(0u32..6, 1..6)), 0..4),
+               copies in 1u8..4,
+               other in any::<u8>().prop_filter("another", |f| *f != PLACEMENT_FORMAT),
+           ) {
+               let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+               let rules = Rules { target_copies: copies, ..cfg.rules() };
+               let since: Vec<Listed> = (lists.iter())
+                   .map(|(v, l)| Listed { version: *v, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
+                   .collect();
+               let came = since.first().map(|l| Came {
+                   before: Some(l.clone()),
+                   settled: since.last().cloned(),
+               });
+               let f = PlacementFile {
+                   came: came.clone(),
+                   before: since.last().cloned().map(Box::new),
+                   format: PLACEMENT_FORMAT,
+                   version: 7,
+                   nodes: (0..3).map(member).collect(),
+                   rules: rules.clone(),
+                   handed_off: since.is_empty(),
+                   since: since.clone(),
+                   forgot: Forgot::default(),
+               };
+               let mut v = serde_json::to_value(&f).unwrap();
+               let (m, handed_off, got, _, kept) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+               prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
+               prop_assert_eq!(&got, &since);
+               prop_assert_eq!(m.before.as_deref(), since.last(), "the list it passes on");
+               prop_assert_eq!(&kept, &came, "how it came");
+               v["format"] = other.into();
+               let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
+               let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
+               prop_assert!(why.contains(&format!("format {other}:")) && why.contains("reads 10 alone"), "{}", why);
+           }
 
-        /// Why: a list's groups say where its streams are: lost from any list a record keeps, the
-        /// node would look for them on the wrong nodes. And a scheme to come, in any of them, is
-        /// refused by name: read, the record would lose what the scheme adds.
-        #[test]
-        fn a_placement_keeps_the_groups_of_each_of_its_lists_and_refuses_an_unknown_scheme(
-            now: bool, since: bool, forgot: bool,
-        ) {
-            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
-            let listed = |grouped: bool| {
-                let group = grouped.then_some(4);
-                let nodes = [0, 1, 40].map(|id| Member { group, ..member(id) }).into();
-                let mut rules = Rules { target_copies: 2, ..cfg.rules() };
-                rules.groups = group.map(|id| crate::proto::Group { id, weight: 3 }).into_iter().collect();
-                rules.scheme = rules.scheme_of();
-                Listed { version: 6, nodes, rules }
-            };
-            let mut lost = Forgot::default();
-            lost.add(&[40], &[listed(forgot)]);
-            let list = listed(now);
-            let f = PlacementFile {
-                before: Some(Box::new(listed(since))),
-                format: PLACEMENT_FORMAT,
-                version: 7,
-                nodes: list.nodes.clone(),
-                rules: list.rules.clone(),
-                handed_off: false,
-                since: vec![listed(since)],
-                forgot: lost.clone(),
-            };
-            let bytes = serde_json::to_vec(&f).unwrap();
-            let (m, _, got, back) = decode_placement(&cfg, &bytes).unwrap();
-            prop_assert_eq!((&m.nodes, &m.rules), (&list.nodes, &list.rules));
-            prop_assert_eq!(&got[..], &[listed(since)][..]);
-            prop_assert_eq!(back, lost);
-            prop_assert_eq!(m.before.as_deref(), Some(&listed(since)));
-            for at in ["/scheme", "/since/0/scheme", "/forgot/lists/0/0/scheme", "/before/scheme"] {
-                let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                *v.pointer_mut(at).unwrap() = 9.into();
-                let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
-                let e = e.map(|e| format!("{e:#}")).unwrap_or_default();
-                prop_assert!(e.contains("placement scheme 9"), "{at}: {e:?}");
-            }
-        }
+           /// Why: a list's groups say where its streams are: lost from any list a record keeps, the
+           /// node would look for them on the wrong nodes. And a scheme to come, in any of them, is
+           /// refused by name: read, the record would lose what the scheme adds.
+           #[test]
+           fn a_placement_keeps_the_groups_of_each_of_its_lists_and_refuses_an_unknown_scheme(
+               now: bool, since: bool, forgot: bool,
+           ) {
+               let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+               let listed = |grouped: bool| {
+                   let group = grouped.then_some(4);
+                   let nodes = [0, 1, 40].map(|id| Member { group, ..member(id) }).into();
+                   let mut rules = Rules { target_copies: 2, ..cfg.rules() };
+                   rules.groups = group.map(|id| crate::proto::Group { id, weight: 3 }).into_iter().collect();
+                   rules.scheme = rules.scheme_of();
+                   Listed { version: 6, nodes, rules }
+               };
+               let mut lost = Forgot::default();
+               lost.add(&[40], &[listed(forgot)]);
+               let list = listed(now);
+               let f = PlacementFile {
+    came: None,
+                   before: Some(Box::new(listed(since))),
+                   format: PLACEMENT_FORMAT,
+                   version: 7,
+                   nodes: list.nodes.clone(),
+                   rules: list.rules.clone(),
+                   handed_off: false,
+                   since: vec![listed(since)],
+                   forgot: lost.clone(),
+               };
+               let bytes = serde_json::to_vec(&f).unwrap();
+               let (m, _, got, back, _) = decode_placement(&cfg, &bytes).unwrap();
+               prop_assert_eq!((&m.nodes, &m.rules), (&list.nodes, &list.rules));
+               prop_assert_eq!(&got[..], &[listed(since)][..]);
+               prop_assert_eq!(back, lost);
+               prop_assert_eq!(m.before.as_deref(), Some(&listed(since)));
+               for at in ["/scheme", "/since/0/scheme", "/forgot/lists/0/0/scheme", "/before/scheme"] {
+                   let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                   *v.pointer_mut(at).unwrap() = 9.into();
+                   let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
+                   let e = e.map(|e| format!("{e:#}")).unwrap_or_default();
+                   prop_assert!(e.contains("placement scheme 9"), "{at}: {e:?}");
+               }
+           }
 
-        /// Why (GroupPlace rule `spans`): a list of a scheme the node does not know, or one whose
-        /// groups would leave a stream short of copies, must stop it by name: placed another way
-        /// than its peers place it, a stream's batches are where no reader looks.
-        #[test]
-        fn a_list_of_an_unknown_scheme_or_of_groups_that_do_not_hold_is_refused_by_name(scheme in 0u8..9, copies in 1u8..6) {
-            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
-            let nodes: Vec<Member> = (0..3).map(|id| Member { group: Some(0), ..member(id) }).collect();
-            let mut rules = Rules { target_copies: copies, ..cfg.rules() };
-            rules.groups = vec![crate::proto::Group { id: 0, weight: 3 }];
-            rules.scheme = scheme;
-            let got = Members::new(&cfg, 1, nodes.clone(), rules.clone(), &[]);
-            let why = got.err().map(|e| format!("{e:#}")).unwrap_or_default();
-            let want = match (scheme, copies) {
-                (3, ..=3) => String::new(),
-                (3, _) => "group 0 has nodes in 3 failure domains".into(),
-                _ => format!("placement scheme {scheme}"),
-            };
-            prop_assert!(why.contains(&want) && why.is_empty() == want.is_empty(), "{why:?}: {want:?}");
-            // (nor is a list that says scheme 3 and names no group one of scheme 3)
-            rules.groups.clear();
-            let plain: Vec<Member> = (0..3).map(member).collect();
-            let got = Members::new(&cfg, 1, plain, rules, &[]);
-            prop_assert_eq!(got.is_ok(), scheme == 1);
-        }
+           /// Why (GroupPlace rule `spans`): a list of a scheme the node does not know, or one whose
+           /// groups would leave a stream short of copies, must stop it by name: placed another way
+           /// than its peers place it, a stream's batches are where no reader looks.
+           #[test]
+           fn a_list_of_an_unknown_scheme_or_of_groups_that_do_not_hold_is_refused_by_name(scheme in 0u8..9, copies in 1u8..6) {
+               let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+               let nodes: Vec<Member> = (0..3).map(|id| Member { group: Some(0), ..member(id) }).collect();
+               let mut rules = Rules { target_copies: copies, ..cfg.rules() };
+               rules.groups = vec![crate::proto::Group { id: 0, weight: 3 }];
+               rules.scheme = scheme;
+               let got = Members::new(&cfg, 1, nodes.clone(), rules.clone(), &[]);
+               let why = got.err().map(|e| format!("{e:#}")).unwrap_or_default();
+               let want = match (scheme, copies) {
+                   (3, ..=3) => String::new(),
+                   (3, _) => "group 0 has nodes in 3 failure domains".into(),
+                   _ => format!("placement scheme {scheme}"),
+               };
+               prop_assert!(why.contains(&want) && why.is_empty() == want.is_empty(), "{why:?}: {want:?}");
+               // (nor is a list that says scheme 3 and names no group one of scheme 3)
+               rules.groups.clear();
+               let plain: Vec<Member> = (0..3).map(member).collect();
+               let got = Members::new(&cfg, 1, plain, rules, &[]);
+               prop_assert_eq!(got.is_ok(), scheme == 1);
+           }
 
-        /// Why (OwnedConfig rule `forget_refuses`): a node that settled without another says so
-        /// across a restart, or it would promise a claim of a stream that node may hold a batch
-        /// of. Along settles that forget nodes and nodes heard again, what it keeps names a
-        /// node of a stream exactly while a list it settled from placed the stream there, that
-        /// node silent then or since, not heard again, and the list did not own the stream (a
-        /// config's list, version 0, says nothing by its classes).
-        #[test]
-        fn a_node_keeps_which_nodes_it_settled_without_till_it_hears_them(
-            steps in prop::collection::vec(
-                // (a settle's lists, one or two; the nodes silent, or met)
-                (prop::collection::vec((0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>()), 1..3), 0u32..64, any::<bool>()),
-                1..8,
-            ),
-        ) {
-            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
-            let mut forgot = Forgot::default();
-            // (the reference: each list settled from with a silent node of it, and the silent)
-            let (mut kept, mut silent) = (Vec::<Listed>::new(), BTreeSet::<u32>::new());
-            // (and each settle's own: its list, and which of its silent are not heard since)
-            let mut each = Vec::<(Listed, BTreeSet<u32>)>::new();
-            for (lists, bits, settles) in steps {
-                let some: Vec<u32> = (0..6).filter(|i| bits >> i & 1 == 1).collect();
-                if settles {
-                    let since: Vec<Listed> = lists.iter().map(|(version, on, classed)| {
-                        let copies = 2 + (version % 2) as u8;
-                        let mut rules = Rules { target_copies: copies, ..cfg.rules() };
-                        if *classed {
-                            rules.owned.insert("o/*".into(), true);
-                        }
-                        rules.scheme = rules.scheme_of();
-                        Listed { version: *version, nodes: on.iter().copied().map(member).collect(), rules }
-                    }).collect();
-                    // (a node asks only those its lists name)
-                    let named = |id: &u32| lists.iter().any(|l| l.1.contains(id));
-                    let some: Vec<u32> = some.into_iter().filter(named).collect();
-                    forgot.add(&some, &since);
-                    for (l, (_, on, _)) in since.into_iter().zip(&lists) {
-                        let gone: BTreeSet<u32> = some.iter().copied().filter(|id| on.contains(id)).collect();
-                        if gone.is_empty() {
-                            continue;
-                        }
-                        match each.iter_mut().find(|(k, _)| *k == l) {
-                            Some((_, of)) => of.extend(&gone),
-                            None => each.push((l.clone(), gone)),
-                        }
-                        kept.push(l);
-                    }
-                    silent.extend(some);
-                } else {
-                    forgot.strike(&some);
-                    silent.retain(|id| !some.contains(id));
-                    kept.retain(|l| l.nodes.iter().any(|n| silent.contains(&n.id)));
-                    each.iter_mut().for_each(|(_, of)| of.retain(|id| !some.contains(id)));
-                }
-                prop_assert_eq!(forgot.nodes.iter().copied().collect::<BTreeSet<_>>(), silent.clone());
-                prop_assert_eq!(forgot.lists.is_empty(), silent.is_empty(), "lists kept for no node");
-                for stream in ["o/a", "o/b", "p/a", "p/b", "p/c"] {
-                    let on = |l: &&Listed| placed_by(stream, &l.nodes, &l.rules).iter().any(|id| silent.contains(id));
-                    let owns = |l: &&Listed| l.version > 0 && stream.starts_with("o/") && !l.rules.owned.is_empty();
-                    let want = kept.iter().any(|l| on(&l) && !owns(&l));
-                    let got = forgot.one_of(stream);
-                    prop_assert_eq!(got.is_some(), want, "{}", stream);
-                    prop_assert!(got.is_none_or(|id| silent.contains(&id)));
-                    // (OwnedSettle rule `forgot_most`: whatever the list owns, and of one settle's
-                    // silent nodes alone)
-                    let most = each.iter().find(|(l, of)| {
-                        let on = placed_by(stream, &l.nodes, &l.rules);
-                        let gone = on.iter().filter(|id| of.contains(id)).count();
-                        gone > on.len() - gone
-                    });
-                    prop_assert_eq!(forgot.most_of(stream).is_some(), most.is_some(), "{}", stream);
-                }
-            }
-            let f = PlacementFile {
-                before: None,
-                format: PLACEMENT_FORMAT,
-                version: 7,
-                nodes: (0..3).map(member).collect(),
-                rules: cfg.rules(),
-                handed_off: true,
-                since: vec![],
-                forgot: forgot.clone(),
-            };
-            let (_, _, _, got) = decode_placement(&cfg, &serde_json::to_vec(&f).unwrap()).unwrap();
-            prop_assert_eq!(got, forgot);
-        }
+           /// Why (OwnedConfig rule `forget_refuses`): a node that settled without another says so
+           /// across a restart, or it would promise a claim of a stream that node may hold a batch
+           /// of. Along settles that forget nodes and nodes heard again, what it keeps names a
+           /// node of a stream exactly while a list it settled from placed the stream there, that
+           /// node silent then or since, not heard again, and the list did not own the stream (a
+           /// config's list, version 0, says nothing by its classes).
+           #[test]
+           fn a_node_keeps_which_nodes_it_settled_without_till_it_hears_them(
+               steps in prop::collection::vec(
+                   // (a settle's lists, one or two; the nodes silent, or met)
+                   (prop::collection::vec((0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>()), 1..3), 0u32..64, any::<bool>()),
+                   1..8,
+               ),
+           ) {
+               let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+               let mut forgot = Forgot::default();
+               // (the reference: each list settled from with a silent node of it, and the silent)
+               let (mut kept, mut silent) = (Vec::<Listed>::new(), BTreeSet::<u32>::new());
+               // (and each settle's own: its list, and which of its silent are not heard since)
+               let mut each = Vec::<(Listed, BTreeSet<u32>)>::new();
+               for (lists, bits, settles) in steps {
+                   let some: Vec<u32> = (0..6).filter(|i| bits >> i & 1 == 1).collect();
+                   if settles {
+                       let since: Vec<Listed> = lists.iter().map(|(version, on, classed)| {
+                           let copies = 2 + (version % 2) as u8;
+                           let mut rules = Rules { target_copies: copies, ..cfg.rules() };
+                           if *classed {
+                               rules.owned.insert("o/*".into(), true);
+                           }
+                           rules.scheme = rules.scheme_of();
+                           Listed { version: *version, nodes: on.iter().copied().map(member).collect(), rules }
+                       }).collect();
+                       // (a node asks only those its lists name)
+                       let named = |id: &u32| lists.iter().any(|l| l.1.contains(id));
+                       let some: Vec<u32> = some.into_iter().filter(named).collect();
+                       forgot.add(&some, &since);
+                       for (l, (_, on, _)) in since.into_iter().zip(&lists) {
+                           let gone: BTreeSet<u32> = some.iter().copied().filter(|id| on.contains(id)).collect();
+                           if gone.is_empty() {
+                               continue;
+                           }
+                           match each.iter_mut().find(|(k, _)| *k == l) {
+                               Some((_, of)) => of.extend(&gone),
+                               None => each.push((l.clone(), gone)),
+                           }
+                           kept.push(l);
+                       }
+                       silent.extend(some);
+                   } else {
+                       forgot.strike(&some);
+                       silent.retain(|id| !some.contains(id));
+                       kept.retain(|l| l.nodes.iter().any(|n| silent.contains(&n.id)));
+                       each.iter_mut().for_each(|(_, of)| of.retain(|id| !some.contains(id)));
+                   }
+                   prop_assert_eq!(forgot.nodes.iter().copied().collect::<BTreeSet<_>>(), silent.clone());
+                   prop_assert_eq!(forgot.lists.is_empty(), silent.is_empty(), "lists kept for no node");
+                   for stream in ["o/a", "o/b", "p/a", "p/b", "p/c"] {
+                       let on = |l: &&Listed| placed_by(stream, &l.nodes, &l.rules).iter().any(|id| silent.contains(id));
+                       let owns = |l: &&Listed| l.version > 0 && stream.starts_with("o/") && !l.rules.owned.is_empty();
+                       let want = kept.iter().any(|l| on(&l) && !owns(&l));
+                       let got = forgot.one_of(stream);
+                       prop_assert_eq!(got.is_some(), want, "{}", stream);
+                       prop_assert!(got.is_none_or(|id| silent.contains(&id)));
+                       // (OwnedSettle rule `forgot_most`: whatever the list owns, and of one settle's
+                       // silent nodes alone)
+                       let most = each.iter().find(|(l, of)| {
+                           let on = placed_by(stream, &l.nodes, &l.rules);
+                           let gone = on.iter().filter(|id| of.contains(id)).count();
+                           gone > on.len() - gone
+                       });
+                       prop_assert_eq!(forgot.most_of(stream).is_some(), most.is_some(), "{}", stream);
+                   }
+               }
+               let f = PlacementFile {
+                   came: None,
+                   before: None,
+                   format: PLACEMENT_FORMAT,
+                   version: 7,
+                   nodes: (0..3).map(member).collect(),
+                   rules: cfg.rules(),
+                   handed_off: true,
+                   since: vec![],
+                   forgot: forgot.clone(),
+               };
+               let (_, _, _, got, _) = decode_placement(&cfg, &serde_json::to_vec(&f).unwrap()).unwrap();
+               prop_assert_eq!(got, forgot);
+           }
 
-        /// Why: a node asks an earlier list for a stream's nodes (`pull_copies`), and decides by
-        /// it whether it is new to the stream (`gained`): the nodes of a stream by a list are
-        /// as many as its copies, in distinct failure domains, of the list alone, and the same
-        /// whatever order the list names them in.
-        #[test]
-        fn a_list_places_a_stream_on_as_many_of_its_nodes_whatever_their_order(
-            ids in prop::collection::btree_set(0u32..8, 1..8),
-            copies in 1u8..4,
-            stream in "[a-z]{1,6}",
-        ) {
-            let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
-            let rules = Rules { target_copies: copies, ..cfg.rules() };
-            let nodes: Vec<Member> = ids.iter().copied().map(member).collect();
-            let on = placed_by(&stream, &nodes, &rules);
-            prop_assert_eq!(on.len(), nodes.len().min(copies as usize));
-            prop_assert!(on.iter().all(|i| ids.contains(i)));
-            let back: Vec<Member> = nodes.iter().rev().cloned().collect();
-            prop_assert_eq!(placed_by(&stream, &back, &rules), on);
-        }
-    }
+           /// Why: a node asks an earlier list for a stream's nodes (`pull_copies`), and decides by
+           /// it whether it is new to the stream (`gained`): the nodes of a stream by a list are
+           /// as many as its copies, in distinct failure domains, of the list alone, and the same
+           /// whatever order the list names them in.
+           #[test]
+           fn a_list_places_a_stream_on_as_many_of_its_nodes_whatever_their_order(
+               ids in prop::collection::btree_set(0u32..8, 1..8),
+               copies in 1u8..4,
+               stream in "[a-z]{1,6}",
+           ) {
+               let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
+               let rules = Rules { target_copies: copies, ..cfg.rules() };
+               let nodes: Vec<Member> = ids.iter().copied().map(member).collect();
+               let on = placed_by(&stream, &nodes, &rules);
+               prop_assert_eq!(on.len(), nodes.len().min(copies as usize));
+               prop_assert!(on.iter().all(|i| ids.contains(i)));
+               let back: Vec<Member> = nodes.iter().rev().cloned().collect();
+               prop_assert_eq!(placed_by(&stream, &back, &rules), on);
+           }
+       }
 }
 
 /// The nodes a node settled without, met one by one (OwnedConfig `Settle`, `Meet`:
@@ -2474,6 +2485,8 @@ mod model_settle_order {
         gone: Arc<AtomicBool>,
         /// Node 1 is gone once it answered what it is next asked for its copy.
         last: Arc<AtomicBool>,
+        /// Node 1 closes on what asks it for its copy, and answers the rest.
+        mute: Arc<AtomicBool>,
         /// What node 0 adopts as node 1 is next asked for its copy: a list, and its copies.
         newer: Arc<parking_lot::Mutex<Newer>>,
     }
@@ -2509,6 +2522,8 @@ mod model_settle_order {
         let by = |n: &Arc<Node>, id| n.members().nodes.iter().find(|m| m.id == id).cloned();
         let list = vec![by(&front, 0).unwrap(), by(&n, 1).unwrap()];
         for n in &nodes {
+            // (it heard its peer before it took an owner's write, `owned_control`)
+            n.looked.store(true, Ordering::Release);
             n.local.owned_control(own(Some(0), 0)).await.unwrap();
             assert!(n.adopt(1, list.clone()).await.unwrap());
         }
@@ -2518,13 +2533,14 @@ mod model_settle_order {
         let newer = Arc::new(parking_lot::Mutex::new(None));
         let (asker, adopts) = (n.clone(), newer.clone());
         let last = Arc::new(AtomicBool::new(false));
-        let goes = last.clone();
+        let (goes, mute) = (last.clone(), Arc::new(AtomicBool::new(false)));
+        let hides = mute.clone();
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 let (node, down) = (serves.clone(), down.clone());
                 let (asker, adopts) = (asker.clone(), adopts.clone());
-                let goes = goes.clone();
+                let (goes, hides) = (goes.clone(), hides.clone());
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
@@ -2533,6 +2549,9 @@ mod model_settle_order {
                         }
                         let asks = serde_json::from_slice::<Control>(&f.body);
                         if f.kind == Kind::Control && matches!(asks, Ok(Control::Owned { .. })) {
+                            if hides.load(Ordering::Acquire) {
+                                return;
+                            }
                             node.local.owned_control(own(Some(1), 0)).await.unwrap();
                             node.local.owned_control(own(None, 2)).await.unwrap();
                             // (this answer is sent, and none after)
@@ -2568,6 +2587,7 @@ mod model_settle_order {
             node,
             gone,
             last,
+            mute,
             newer,
         };
         (n, peer)
@@ -2611,9 +2631,13 @@ mod model_settle_order {
         let d = tempfile::tempdir().unwrap();
         let (n, peer) = two(d.path()).await;
         let sources = n.members().peers.clone();
-        peer.gone.store(true, Ordering::Release);
+        peer.mute.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (nor passed over as it is asked which streams it knows of: OwnedSettle rule `asks_streams`)
+        peer.gone.store(true, Ordering::Release);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(e.contains("peer 1's owned streams"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
@@ -2638,15 +2662,16 @@ mod model_settle_order {
         assert!(!n.handed_off.load(Ordering::Acquire));
     }
 
-    /// Why: a node that settles asks only of a stream whose nodes changed, and only those a list
-    /// names for it: any other, slow or down, would hold up its settle for nothing. Its config's
+    /// Why: a node that settles asks for the copies only of a stream whose nodes changed, and only
+    /// those a list names for it: a round trip a stream, for nothing of any other. Its config's
     /// list may place a stream where it never was: by it, every node is asked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settle_asks_only_the_nodes_the_lists_name_of_a_stream_that_moved() {
         let d = tempfile::tempdir().unwrap();
         let (n, peer) = two(d.path()).await;
         let sources = n.members().peers.clone();
-        peer.gone.store(true, Ordering::Release);
+        // (gone once it was asked for a copy)
+        peer.last.store(true, Ordering::Release);
         let (nodes, rules) = (n.members().nodes.clone(), n.members().rules.clone());
         let listed = |version, nodes: Vec<Member>| {
             let rules = rules.clone();
@@ -2671,9 +2696,10 @@ mod model_settle_order {
         let before: Vec<Member> = me.into_iter().chain([six]).collect();
         *n.since.lock() = listed(1, before.clone());
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        assert!(!peer.gone.load(Ordering::Acquire), "asked for a copy");
         *n.since.lock() = listed(0, before);
-        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
-        assert!(e.contains("peer 1's copy"), "{e}");
+        let _ = n.pull_copies(&sources).await;
+        assert!(peer.gone.load(Ordering::Acquire), "not asked for its copy");
     }
 
     /// Why: an operator reads what a settle waits for in `leader0_settle_waits_for`: a node whose
@@ -2964,6 +2990,61 @@ mod model_settle_order {
         }
     }
 
+    /// Why (OwnedSettle rules `emptied_waits`, `config_unnamed`): a node that came to a list with
+    /// nothing, given it by one that knew of none before it, is no witness of any all the same, a
+    /// restart included, and names the list before in its config's place once a peer says it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_given_a_list_alone_hears_which_came_before_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
+        cfg.repair_interval_ms = 0;
+        // (a peer that does not answer: gone, as the list says that leaves it out)
+        (cfg.target_copies, cfg.rpc_timeout_ms) = (2, 500);
+        cfg.peers = vec![PeerConfig {
+            id: 1,
+            domain: "d1".into(),
+            addr: "tcp://127.0.0.1:1".into(),
+            group: None,
+        }];
+        let n = Node::open(cfg.clone()).await.unwrap();
+        assert_eq!(n.blank("s"), u64::MAX, "on its config's list, with nothing");
+        let (mut nodes, rules) = (n.members().nodes.clone(), n.members().rules.clone());
+        nodes.retain(|n| n.id == 0);
+        let mut other = nodes.clone();
+        other[0].id = 7;
+        n.adopt_list(5, nodes.clone(), rules.clone()).await.unwrap();
+        let of = |n: &Arc<Node>| {
+            let of = n.earlier("s").into_iter();
+            of.map(|mut l| {
+                l.on.sort();
+                (l.config, l.version, l.on)
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (of(&n), n.blank("s")),
+            (vec![(true, 0, vec![0, 1])], u64::MAX)
+        );
+        for version in [4, 3] {
+            let before = Some(Box::new(Listed {
+                version,
+                nodes: other.clone(),
+                rules: rules.clone(),
+            }));
+            let took = n.adopt_after(5, nodes.clone(), rules.clone(), before);
+            assert!(!took.await.unwrap());
+            assert_eq!((of(&n), n.blank("s")), (vec![(true, 4, vec![7])], u64::MAX));
+        }
+        n.shutdown().await;
+        let n = Node::open(cfg).await.unwrap();
+        assert_eq!((of(&n), n.blank("s")), (vec![(true, 4, vec![7])], u64::MAX));
+        // (one it was given since: a list of the cluster's, in its config's place too)
+        n.repair_pass().await;
+        n.hand_off().await;
+        assert!(n.handed_off.load(Ordering::Acquire), "not settled");
+        assert_eq!(n.blank("s"), 0, "of what it holds, once settled");
+    }
+
     async fn copy_of(n: &Arc<Node>) -> (u64, Option<u64>) {
         let stream = STREAM.into();
         match n.local.owned_control(Control::Owned { stream }).await {
@@ -3085,11 +3166,16 @@ mod model_settle_order {
                         .filter(move |i| bits >> i & 1 == 1)
                         .map(move |i| first + i)
                 };
-                let own: Vec<_> = own.iter().map(|&(v, l)| (v, ids(l).collect())).collect();
-                let named: Vec<_> = named.iter().map(|&l| ids(l).collect()).collect();
+                let own = own.iter().map(|&(version, l)| super::Earlier {
+                    config: version == 0,
+                    version,
+                    on: ids(l).collect(),
+                });
+                let own: Vec<_> = own.collect();
+                let named: Vec<_> = named.iter().map(|&l| (1, ids(l).collect())).collect();
                 super::unmet(
-                    &super::to_meet(&own, took, promised, &named),
-                    &ids(answered).collect(),
+                    &super::to_meet(&own, (took, promised, false), &named),
+                    &ids(answered | 0b1000).map(|id| (id, 0)).collect(),
                     first + 3,
                 )
             });
@@ -3129,6 +3215,132 @@ mod model_settle_order {
             short(&[(0, 0b1001), (1, 0b0111)], false, &[0b1001], 0b001),
             Some((1, 3))
         );
+    }
+
+    /// Why (OwnedSettle rule `emptied_waits`): a node that came to a list with nothing is no witness of
+    /// what that list's nodes held, itself or another that says so. Half of the list are to answer
+    /// that are, or every other node of it: then no node has more to say.
+    #[test]
+    fn a_settle_counts_no_node_that_came_with_nothing() {
+        // (this node the fourth, with a log; what each answered: `Came::blank`)
+        let short = |(version, on): (u64, &[u32]), mine, named: &[(u64, Vec<u32>)], said: &[_]| {
+            let own = [super::Earlier {
+                config: version == 0,
+                version,
+                on: on.to_vec(),
+            }];
+            let lists = super::to_meet(&own, (true, false, mine == u64::MAX), named);
+            let said = said.iter().copied().chain([(3, mine)]).collect();
+            super::unmet(&lists, &said, 3)
+        };
+        let abd: (u64, &[u32]) = (5, &[0, 1, 3]);
+        // it counts itself, with one more, unless it came with nothing
+        assert_eq!(short(abd, 0, &[], &[(0, 0)]), None);
+        assert_eq!(short(abd, u64::MAX, &[], &[(0, 0)]), Some((1, 3)));
+        // both others answered: enough, whatever they are witnesses of
+        assert_eq!(short(abd, u64::MAX, &[], &[(0, 0), (1, u64::MAX)]), None);
+        // of a list of four, one that settled after it, or with it and off it, is no witness of
+        // it; one that did before it is: by a list it went by, and by one named
+        let four = [0, 1, 2, 3];
+        for (blank, said) in [(u64::MAX, Some(1)), (5, Some(1)), (4, None), (0, None)] {
+            let said = said.map(|n| (n, 4));
+            let got = short((5, &four), 0, &[], &[(0, blank)]);
+            assert_eq!(got, said, "one no witness up to {blank}");
+            let named = [(5, vec![0, 1, 2, 4])];
+            let got = short((6, &[3]), 0, &named, &[(0, 0), (1, blank)]);
+            assert_eq!(got, said, "of a list named, up to {blank}");
+        }
+        // its config's list says nothing to one that came with nothing, once a list is named
+        let config: (u64, &[u32]) = (0, &[3, 7, 8]);
+        let on = [(1, vec![0])];
+        assert_eq!(short(config, u64::MAX, &on, &[(0, 0)]), None);
+        assert_eq!(short(config, u64::MAX, &[], &[(0, 0)]), Some((0, 3)));
+        assert_eq!(
+            short(config, 0, &on, &[(0, 0)]),
+            Some((1, 3)),
+            "a log of its own"
+        );
+    }
+
+    proptest::proptest! {
+           /// Why (OwnedSettle rule `emptied_waits`): a node that says it is a witness of a list's nodes
+           /// of a stream was one of them with what it held, or took what they held as it settled: one
+           /// that said so wrongly would have others settle short of an acknowledged event. Along the
+           /// lists that follow the one an empty node came to, some of which it settles under.
+           #[test]
+           fn props_a_node_that_came_with_nothing_is_no_witness_of_what_it_never_had(
+               lists in proptest::collection::vec((proptest::collection::btree_set(0u32..4, 1..4), proptest::bool::ANY), 1..6),
+               came_to in 0usize..6,
+           ) {
+               let came_to = came_to.min(lists.len() - 1);
+               let listed = |i: usize| super::Listed {
+                   version: i as u64 + 1,
+                   nodes: lists[i].0.iter().map(|&id| Member {
+                       id,
+                       domain: format!("d{id}"),
+                       addr: format!("tcp://127.0.0.1:{}", 1 + id),
+    group: None,
+                   }).collect(),
+                   rules: NodeConfig::single(0, "d0", "/nowhere".into(), "t".into()).rules(),
+               };
+               let mut came = super::Came { before: None, settled: None };
+               // (the lists whose nodes of the stream, one copy a list, this node can speak for)
+               let mut speaks = std::collections::BTreeSet::new();
+               for (i, (_, settles)) in lists.iter().enumerate().skip(came_to) {
+                   let l = listed(i);
+                   let holds = placed_by("s", &l.nodes, &l.rules).contains(&0);
+                   if came.settled.is_some() {
+                       speaks.insert(l.version);
+                   } else if *settles {
+                       came.settled = Some(l.clone());
+                       // (it took what the nodes before held of what it holds, and no more)
+                       speaks.extend((0..=i).filter(|_| holds).map(|j| j as u64 + 1));
+                   }
+                   let blank = came.blank("s", 0);
+                   for v in 1..=l.version {
+                       let says = blank == 0 || blank < v;
+                       proptest::prop_assert_eq!(says, speaks.contains(&v), "list {} by {}", v, l.version);
+                   }
+               }
+           }
+       }
+
+    /// Why (OwnedSettle rule `before_ends`): a node that came with nothing goes by the list before till
+    /// every majority with it has a node that settled under its list or a newer one. Of fewer, a
+    /// majority of nodes that took nothing yet would acknowledge what the nodes before it refuse.
+    #[tokio::test]
+    async fn the_list_before_ends_once_every_majority_has_a_node_that_settled() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = single(0, "d0", d.path().into(), "tok".into());
+        c.target_copies = 3;
+        let n = Node::open(c).await.unwrap();
+        let of = |ids: &[u32]| -> Vec<Member> {
+            let of = ids.iter().map(|id| Member {
+                id: *id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://127.0.0.1:{}", 1 + id),
+                group: None,
+            });
+            of.collect()
+        };
+        for (version, nodes) in [(1, of(&[0, 1, 2])), (2, of(&[0, 1])), (3, of(&[0]))] {
+            assert!(n.adopt(version, nodes).await.unwrap());
+            let (key, others) = (n.members().key, n.members().nodes.len() - 1);
+            let ends = |of: &[(u64, u64)]| {
+                *n.settled_by.lock() = (1..).zip(of.iter().copied()).collect();
+                n.before_ended("s")
+            };
+            let (older, rival, newer) = ((version - 1, 9), (version, !key.1), (version + 1, 9));
+            for settled in 0..=others {
+                for by in [key, newer] {
+                    let of = vec![by; settled];
+                    assert_eq!(ends(&of), others > 0 && settled == others, "{of:?}");
+                }
+                for by in [older, rival] {
+                    assert!(!ends(&vec![by; settled]), "settled under another list");
+                }
+            }
+        }
     }
 
     /// Why: a node back after the others of its list were replaced for good cannot hear half of
@@ -3207,7 +3419,9 @@ mod model_settle_order {
         if let Control::Own { gone, handed, .. } = &mut newer {
             (*gone, *handed) = (1, true);
         }
-        n.take_copies(&other, vec![newer]).await.unwrap();
+        // (and says so: a node that leaves the stream would else hand on the copy it had)
+        let e = n.take_copies(&other, vec![newer]).await.unwrap_err();
+        assert!(e.to_string().contains("the list of nodes changed"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
         n.record_handed_off(&other, &[]).await.unwrap();
@@ -9555,6 +9769,7 @@ mod props_export {
             })
             .collect();
         let f = PlacementFile {
+            came: None,
             before: None,
             format: PLACEMENT_FORMAT,
             version: 1,
@@ -10884,6 +11099,8 @@ mod props_counted {
                                             acked: 0,
                                             lists: says.lists.clone(),
                                             floor: 0,
+                                            versions: vec![],
+                                            blank: 0,
                                         }),
                                     )
                                 }

@@ -239,7 +239,7 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Every fence of the peer's, by stream, and the nodes of its lists since it settled, and
     /// whether it went by the list `by` (its `Members::key`) or a newer one with every page.
-    async fn peer_fences(
+    pub(super) async fn peer_fences(
         &self,
         p: &Peer,
         by: (u64, u64),

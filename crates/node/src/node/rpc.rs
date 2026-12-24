@@ -116,6 +116,14 @@ impl<A: Addon> LocalNode<A> {
                 // that leaves hands its streams off after they do).
                 anyhow::ensure!(is(self.peer_token()), "bad token");
                 anyhow::ensure!(id < HANDOFF && id != self.cfg.id, "bad peer id {id}");
+                // (one of an older protocol would read this node's answers short, as it says too
+                // little itself: `OLDEST_NODE_PROTOCOL`)
+                let speaks = h.protocol.unwrap_or(0);
+                if speaks < OLDEST_NODE_PROTOCOL {
+                    return Err(
+                        anyhow::Error::new(OldProtocol(speaks)).context(format!("peer {id}"))
+                    );
+                }
                 Ok(Ident::Peer(id, h.incarnation.unwrap_or(0)))
             }
         }

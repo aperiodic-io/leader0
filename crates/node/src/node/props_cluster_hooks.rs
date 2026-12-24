@@ -395,7 +395,7 @@ async fn the_bytes_a_frame_on_its_way_holds_are_counted_by_whose_it_is() {
             token: token.into(),
             node_id,
             incarnation: node_id.map(|_| 7),
-            protocol: None,
+            protocol: Some(PEER_PROTOCOL),
         };
         let mut out = BytesMut::new();
         Frame::new(Kind::Hello, 1, serde_json::to_vec(&hello).unwrap().into())

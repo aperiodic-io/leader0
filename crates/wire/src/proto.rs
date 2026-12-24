@@ -955,7 +955,7 @@ pub enum Kind {
     /// the design notes, complexity audit S5; crates/models/src/owner_rpc.rs), and its
     /// answer (`OwnerResp`), each `encode_owner`'s body: a JSON head, then raw bytes (an
     /// append's batch, a read's batches). A coordinator's `Control::Own` with its batch to a
-    /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11 (`OWNER_PROTOCOL`): a node of
+    /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11: a node of
     /// a version before it refuses the frame (an unknown kind).
     Owner = 19,
     /// What a copy of a prefix's streams into another cluster asks of a node of either
@@ -1088,23 +1088,20 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// 10: `ControlResp::Status` names at most `STATUS_LOGS` logs and says how many there are
 /// (`logs_total`); a node of 9 names every log and says none, read as 0, so at 10 a hello answer
 /// of 9 (and of 6 to 8) is still taken.
-/// 11: `Kind::Owner`, an owned stream's owner on a node (`OWNER_PROTOCOL`); a coordinator
-/// sends a peer of 9 or 10 its `Control::Own` in JSON, as before, so at 11 a hello answer of 9
-/// or 10 is still taken.
+/// 11: `Kind::Owner`, an owned stream's owner on a node.
 /// 12: an ack names the nodes that hold its batch by their ids (`Ack::encode`,
 /// `HOLDERS_PROTOCOL`), not by a bit each of 32; a connection whose hello says less is answered
 /// the ack of before (`acks_for`), and an ack of 9 to 11 is still read (`Ack::decode`), so at 12
 /// a hello answer of 9 to 11 is still taken.
 /// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
 /// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
+/// 14: `ControlResp::Copy` says of whose nodes a node is no witness (`blank`), and which lists it
+/// names (`versions`). A node of 13 neither says nor reads them, so between nodes it is refused
+/// (`OLDEST_NODE_PROTOCOL`); a client, which asks for no copy, takes it as it did.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 13;
-
-/// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
-/// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
-pub const OWNER_PROTOCOL: u32 = 11;
+pub const PEER_PROTOCOL: u32 = 14;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
@@ -1114,14 +1111,16 @@ pub const TIMED_PROTOCOL: u32 = 7;
 /// one only on a connection whose hello says it (`acks_for`).
 pub const HOLDERS_PROTOCOL: u32 = 12;
 
-/// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
-/// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
-/// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
-/// a status of every log without its total, read as 0; so a cluster rolls from 9 or later to 13 a
-/// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
+/// The oldest peer protocol a client takes of a node (`peer_protocol`): a node of 9 speaks every
+/// kind a client sends it, and answers a status of every log without its total, read as 0. One of
+/// 8 or below is refused, naming its protocol.
 pub const OLDEST_PEER_PROTOCOL: u32 = 9;
 
-/// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
+/// The oldest peer protocol a node takes of another, as it dials it (`node_protocol`) and as it is
+/// dialled (`LocalNode::authenticate`): this one's. The nodes of a cluster are of one release.
+pub const OLDEST_NODE_PROTOCOL: u32 = 14;
+
+/// A node of a peer protocol below what is taken (`peer_protocol`, `node_protocol`).
 #[derive(Debug)]
 pub struct OldProtocol(pub u32);
 
@@ -1138,12 +1137,21 @@ impl std::fmt::Display for OldProtocol {
 
 impl std::error::Error for OldProtocol {}
 
-/// The peer protocol a hello's answer says (`PEER_PROTOCOL`; 0 for an empty one), refused
-/// below `OLDEST_PEER_PROTOCOL` (`OldProtocol`): such a node closes the connection on a kind it does not
-/// know, and no release kept is one (features/upgrade.feature).
+/// The peer protocol a hello's answer says to a client (`PEER_PROTOCOL`; 0 for an empty one),
+/// refused below `OLDEST_PEER_PROTOCOL` (`OldProtocol`): such a node closes the connection on a kind
+/// it does not know.
 pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
     let v = (answer.get(..4)).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
     match v >= OLDEST_PEER_PROTOCOL {
+        true => Ok(v),
+        false => Err(OldProtocol(v).into()),
+    }
+}
+
+/// `peer_protocol`, as a node says it to another, refused below `OLDEST_NODE_PROTOCOL`.
+pub fn node_protocol(answer: &[u8]) -> Result<u32> {
+    let v = peer_protocol(answer)?;
+    match v >= OLDEST_NODE_PROTOCOL {
         true => Ok(v),
         false => Err(OldProtocol(v).into()),
     }
@@ -2376,6 +2384,10 @@ pub enum ControlResp {
         /// release before it: an owner then needs the majority it read at its takeover.
         #[serde(default, skip_serializing_if = "Vec::is_empty", with = "node_lists")]
         lists: Vec<Vec<u32>>,
+        /// Each of `lists`' version: a node that settles counts for a list the nodes that are
+        /// witnesses of it (`blank`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        versions: Vec<u64>,
         /// The stream's delete floor at the node (`Store::floor`): a claim counts an owner's log
         /// as a sign the stream was claimed only if it is above the highest floor its promises
         /// name (crates/models/src/owned_writer.rs, rule `live_log`: a node that missed a
@@ -2383,6 +2395,11 @@ pub enum ControlResp {
         /// it, and of a stream never deleted.
         #[serde(default, skip_serializing_if = "is_zero")]
         floor: u64,
+        /// The newest list of nodes, by its version, of whose nodes of the stream this one is no
+        /// witness: it came to the cluster's lists with nothing, and settled since at the earliest
+        /// under that one (`Node::blank`; OwnedSettle rule `emptied_waits`). 0: it is one of each.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        blank: u64,
     },
 }
 
@@ -3558,7 +3575,7 @@ mod props {
         /// reads back as sent, is left out when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_says_what_was_acknowledged_only_when_it_is_not_0(acked in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0, versions: vec![], blank: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("acked"), acked != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3596,7 +3613,7 @@ mod props {
         /// when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_s_floor_reads_back_and_is_left_out_when_0(floor in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor, versions: vec![], blank: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("floor"), floor != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3625,21 +3642,23 @@ mod props {
         #[test]
         fn a_copy_s_lists_read_back_and_their_absence_is_none(
             lists in prop::collection::vec(prop::collection::btree_set(prop_oneof![0u32..32, 0u32..40], 0..5), 0..4),
+            blank in prop_oneof![Just(0u64), any::<u64>()],
         ) {
+            let versions: Vec<u64> = (0..lists.len() as u64).map(|v| v.wrapping_add(blank)).collect();
             let lists: Vec<Vec<u32>> = lists.into_iter().map(|l| l.into_iter().collect()).collect();
             #[derive(Deserialize)]
             struct Old {
                 #[serde(default)]
                 lists: Vec<u32>,
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0, versions: versions.clone(), blank };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("lists"), !lists.is_empty());
             let old = serde_json::from_str::<Old>(&json).ok().map(|o| o.lists);
             let mask = |l: &Vec<u32>| l.iter().try_fold(0u32, |m, &id| Some(m | 1u32.checked_shl(id)?));
             prop_assert_eq!(old, lists.iter().map(mask).collect::<Option<Vec<u32>>>());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
-                ControlResp::Copy { lists: back, .. } => prop_assert_eq!(back, lists),
+                ControlResp::Copy { lists: back, versions: v, blank: b, .. } => prop_assert_eq!((back, v, b), (lists, versions, blank)),
                 r => prop_assert!(false, "{r:?}"),
             }
         }
@@ -3710,7 +3729,7 @@ mod props {
                 Control::Own { ckpt: back, .. } => prop_assert_eq!(back, ckpt),
                 c => prop_assert!(false, "{c:?}"),
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0, versions: vec![], blank: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -4063,12 +4082,17 @@ mod props {
                     prop_assert!(e.to_string().contains(&format!("peer protocol {v} ")), "{}", e);
                 }
             }
+            let node = node_protocol(&v.to_le_bytes());
+            prop_assert_eq!(node.is_ok(), v >= OLDEST_NODE_PROTOCOL);
+            if let Err(e) = node {
+                prop_assert!(e.to_string().contains(&format!("peer protocol {v} ")), "{}", e);
+            }
             let e = peer_protocol(&[]).unwrap_err().to_string();
             prop_assert!(e.contains("peer protocol 0") && e.contains(&format!("speaks {PEER_PROTOCOL}")), "{}", e);
         }
     }
 
-    /// Why: a node keeps the peer protocol of the release before alone (9) beside its own:
+    /// Why: a client keeps taking a node of the release before (9):
     /// a hello answer of 8 or below is refused naming it, never spoken to with frames it
     /// cannot read (`OLDEST_PEER_PROTOCOL`).
     #[test]

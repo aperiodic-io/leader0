@@ -2535,7 +2535,7 @@ mod props_tokens {
                 token: token.into(),
                 node_id,
                 incarnation: None,
-                protocol: None,
+                protocol: Some(PEER_PROTOCOL),
             };
             let r = conn
                 .call(Kind::Hello, serde_json::to_vec(&hello).unwrap().into(), t)
@@ -3942,7 +3942,7 @@ mod props_placement {
             token: "secret-token".into(),
             node_id: Some(its[0] as u32),
             incarnation: None,
-            protocol: None,
+            protocol: Some(leader0_cluster::proto::PEER_PROTOCOL),
         };
         let t = Duration::from_secs(2);
         conn.call(Kind::Hello, serde_json::to_vec(&hello).unwrap().into(), t)
@@ -6965,9 +6965,9 @@ mod props_move {
         // node must not start on its config's list)
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
-        assert!(text.contains("\"format\": 9"), "{text}");
-        for other in [1, 6, 10] {
-            let other_text = text.replace("\"format\": 9", &format!("\"format\": {other}"));
+        assert!(text.contains("\"format\": 10"), "{text}");
+        for other in [1, 6, 9, 11] {
+            let other_text = text.replace("\"format\": 10", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;
             let e = format!("{:#}", Node::open(cfg.clone()).await.err().unwrap());
@@ -7437,8 +7437,11 @@ mod props_move {
                         (version, newest) = (version + 1, LISTS[l]);
                         for (i, n) in nodes.iter().enumerate() {
                             if to & (1 << i) != 0 {
-                                let took = n.adopt(version, list(&c, newest));
-                                prop_assert!(took.await.unwrap(), "node {} at {}", i, version);
+                                // (or a peer said it first: an append's copies still under way
+                                // have a node ask its peers for their list)
+                                let took = n.adopt(version, list(&c, newest)).await.unwrap();
+                                let goes = took || n.placement().0 == version;
+                                prop_assert!(goes, "node {} at {}", i, version);
                             }
                         }
                     }

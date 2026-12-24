@@ -290,7 +290,7 @@ none. For a machine
 lost for good, an empty node started in its place (its id and address) is heard and struck off:
 the operator's word that what it held is given up (docs/runbooks/replace-a-node.md).
 
-**Record.** The placement's record (`PlacementFile`, format 9) names the nodes, and of each settle's list
+**Record.** The placement's record (`PlacementFile`, format 10) names the nodes, and of each settle's list
 those silent then. A node reads and writes that format alone: another release's record is refused by
 name, so neither an upgrade nor a rollback forgets silently.
 
@@ -310,7 +310,7 @@ The record and which streams it covers, against a reference:
 **Not covered.** A node that joins, or is wiped, after the others settled knows of no node they
 settled without: a claim whose every node is such a one misses the batch. Closing it needs the
 record in a peer's answer (`ControlResp::Placement`, a wire change). And a node wiped and back
-under its id is taken as having held nothing, as it is anywhere here: nor does it count the list
+under its id is taken as having held no plain batch: nor does it count the list
 before the one it is given (below), whose nodes may be gone for good
 (`a_node_emptied_after_a_move_waits_for_no_node_of_the_list_before`). Nor does one that began empty
 and has not heard a peer's list yet, whatever peers sent it since. So one that peers reach, and that
@@ -350,8 +350,8 @@ Five ways, the first four with a config above:
   a newer copy", and gives up the stream.
 - **A fence refused how far the log is held**, by reading the code: a node so fenced that had the
   newest log, but missed events retention then took everywhere, refused the word of how far that
-  log goes (`Own`'s `gone`), and said it held it only to where it missed. No config shows it:
-  `OwnedSettle` has no retention. The test below does.
+  log goes (`Own`'s `gone`), and said it held it only to where it missed. No config shows it: the
+  test below does.
 
 Taking copies at every node brought four more, found by the reviews of it:
 
@@ -394,8 +394,41 @@ but its config's, by which the stream may have been elsewhere: a claim whose eve
 such nodes still misses the events (`MC_owned_settle_away_joiner`). And a config's list counts as any
 other (`Forgot::most_of`), though it may be older than the cluster's: before the first `place` it is
 the cluster's, and a node cannot tell. An empty node started on a config that names nodes replaced
-since refuses their streams till it hears them, or empty ones in their place. `OwnedSettle` has no
-retention.
+since refuses their streams till it hears them, or empty ones in their place.
+
+What a node that settles goes by, and what it says to others that do, has five more rules of
+`OwnedSettle`, each with a config that fails without it:
+
+- **A node that came with nothing is no witness** (`emptied_waits`, `MC_owned_settle_emptied_counts`). A
+  node that joins, or starts again on an empty disk, adopts its first list holding nothing. It records the
+  list before it (`PlacementFile::came`), and says with its copy of whose nodes it is no witness
+  (`ControlResp::Copy`'s `blank`, `Came::blank`): of every list till it settles, then of those up to the
+  one it settled under, but of a stream that one placed on it, whose copies it took
+  (`props_a_node_that_came_with_nothing_is_no_witness_of_what_it_never_had`). One that settles needs half of an earlier list from
+  the others (`unmet`), or an answer of every node of that list: then no other has more to say.
+  The lists the others name carry their versions, by which it counts who is a witness of them.
+- **It takes no owner's request before it has heard which list its peers go by** (`emptied_looks`,
+  `MC_owned_settle_emptied_serves`; `Node::owned_control`), as it takes no plain batch. So does every node
+  that starts, back with its data too: till one peer answers it refuses owners' requests.
+- **It names no list of its config's to the others** (`config_unnamed`, `MC_owned_settle_lost_config_named`):
+  in its place, the list before the first it was given (`Node::earlier`). Only one given the cluster's
+  first list, as far as it knows, names its config's: it was the cluster's too.
+- **It goes by the list before no more once enough settled** (`before_ends`,
+  `MC_owned_settle_late_before_named`; `Node::before_ended`): as many of the stream's other nodes as are
+  in every majority with it say they settled under the list. Each took what that list's nodes held, which
+  may be gone for good: an owner whose request it takes needs none of them, nor does its settle. A stream
+  of one copy has no other node to say so, and waits (`MC_owned_settle_late_single`): start empty nodes in
+  their place (docs/runbooks/replace-a-node.md, 6).
+- **It asks which streams there are** (`asks_streams`, `MC_owned_settle_classed_unasked`,
+  `_trims_older_handed`; `Node::pull_copies`): every other node that goes by the list names the owned
+  streams it knows of (`Control::Fences`). Repair brings a node new to a stream nothing of one whose every
+  event retention took. Its settle takes that stream's log all the same, so a claim of a majority of new
+  nodes, all a stream of an owned class needs, numbers on from it, and an older owner's log a node hands
+  on later is not the newest it has.
+
+Before the first `place` every list is a config's, and a node cannot tell the cluster's from its own. So
+give a cluster its list with `leader0-node place`, and let it settle, before a disk of it is replaced
+(docs/runbooks/replace-a-node.md, 4).
 
 Two gaps this section named are closed:
 

@@ -54,8 +54,8 @@ const (
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
-	// (ackLen)
-	peerProtocol = 13
+	// (ackLen); 14, between nodes alone (OLDEST_NODE_PROTOCOL)
+	peerProtocol = 14
 	// the oldest it takes, the release before's: a node of 9 speaks every kind this client
 	// sends, as leader0's OLDEST_PEER_PROTOCOL; one of 8 or below is refused (ErrOldProtocol)
 	oldestPeerProtocol = 9
