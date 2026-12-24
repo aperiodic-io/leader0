@@ -1,0 +1,40 @@
+# What is too large for every pull request, by hand only (Actions tab): the acceptance scenarios that
+# need a memory cgroup or minutes, and the table that docs/proposals/500k-streams.md defines a node
+# of 500,000 streams by, on one node and on three.
+name: scale
+on:
+  workflow_dispatch:
+permissions: { contents: read }
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+jobs:
+  # leader0-cluster's `@memory`, `@stress` and `@nightly`, which ci.yml's `acceptance` leaves out, as
+  # root: each node is in a memory cgroup of its own. Not `@upgrade` (no rolling upgrade is kept
+  # before v1.0), and not the agents' one `@nightly`, which no job runs.
+  scenarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: node-release }
+      - run: cargo test --release --locked -p leader0-cluster --test acceptance --no-run
+      - run: |
+          sudo --preserve-env=PATH,HOME,RUSTFLAGS,CARGO_HOME,RUSTUP_HOME LEADER0_MEMORY_CGROUP=require \
+            cargo test --release --locked -p leader0-cluster --test acceptance -- \
+            --tags "(@memory or @stress or @nightly) and not @upgrade"
+
+  definition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { nodes: [1, 3] }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: node-release }
+      - run: bench/scale/run.py test
+      - run: cargo build --release --locked -p leader0-cluster -p leader0-bench --bin leader0-node --bin leader0-bench
+      - run: bench/scale/run.py --nodes ${{ matrix.nodes }}

@@ -17,6 +17,7 @@ mod delete;
 mod feed;
 mod feeds;
 pub use feeds::Feeds;
+mod import;
 mod listen;
 mod metrics;
 mod ownership;
@@ -138,6 +139,7 @@ pub fn kind_edition(k: Kind) -> Edition {
         | Kind::AppendMany
         | Kind::HashOnly
         | Kind::Owner
+        | Kind::Import
         | Kind::Push => Edition::Community,
     }
 }
@@ -331,7 +333,7 @@ pub mod ext {
         fn class_unknown(&self, stream: &str) -> bool;
         /// What is suspended of the stream (`control::Command::Suspend`), as far as this node
         /// knows.
-        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Level> {
+        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Suspension> {
             None
         }
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.

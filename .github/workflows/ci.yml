@@ -268,9 +268,9 @@ jobs:
   # - cluster: the same features against the cluster's binary (`@cluster`, `@core`);
   # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`, and
   #   `leader0-node-core-agents` for the `@cluster` ones.
-  # Not the scenarios that need a cgroup, root, a previous release's build or hours (`@memory`,
-  # `@lostwrites`, `@disk`, `@nightly`, `@stress`): those are the dispatched `nightly` workflow's to
-  # add. Nor `@upgrade` ones: there is no rolling upgrade to keep before v1.0, and no job runs them.
+  # Not the scenarios that need a cgroup or minutes (`@memory`, `@nightly`, `@stress`): scale.yml,
+  # by hand, runs leader0-cluster's. Nor `@lostwrites`, `@disk`, `@upgrade` and the agents' one
+  # `@nightly`, which no job runs (there is no rolling upgrade to keep before v1.0).
   acceptance:
     runs-on: ubuntu-latest
     timeout-minutes: 60

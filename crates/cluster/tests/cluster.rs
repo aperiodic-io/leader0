@@ -8318,6 +8318,75 @@ mod props_list {
         }
     }
 
+    /// Why: a tenant waits 1.5 s for a delete or a list, through a gateway that may have spent
+    /// a third of that on a frozen node already. The node that takes the request asks every
+    /// other: with two of them frozen (their links open, nothing answered) it asked one after
+    /// another, a timeout for each question. Asked at once, they cost one timeout, and from
+    /// then on, their links let go, the third of one a dial is given. The delete holds: it is
+    /// on the nodes that answered, and the frozen ones have it once they run again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn frozen_peers_cost_a_list_and_a_delete_one_timeout_and_later_ones_a_third() {
+        let mut c = cluster(5, &DOMAINS);
+        let mut frozen = vec![];
+        for p in [3, 4] {
+            let at = c.cfgs[p].listen_tcp.unwrap();
+            let (addr, f) = super::props_placement::freezing_proxy(at).await;
+            for peer in c.cfgs[0].peers.iter_mut().filter(|x| x.id as usize == p) {
+                peer.addr = addr.clone();
+            }
+            frozen.push(f);
+        }
+        let t = Duration::from_millis(1500);
+        for cfg in &mut c.cfgs {
+            (cfg.rpc_timeout_ms, cfg.target_copies) = (t.as_millis() as u64, 3);
+        }
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        // a stream on node 0, one frozen node and one that is not
+        let names = (0..).map(|i| format!("s{i}"));
+        let on = |s: &str, i: u32| nodes[0].archive_list(s).contains(&i);
+        let mut names =
+            names.filter(|s| on(s, 0) && [1, 2].iter().filter(|&&i| on(s, i)).count() == 1);
+        for ask in ["list", "delete"] {
+            // (its links are up: node 0 asks every peer)
+            page(&mc, 0, "", "", 10).await.unwrap();
+            for most in [t * 13 / 10, t * 6 / 10] {
+                let s = names.next().unwrap();
+                mc.append(0, &batch(&s, 0), 3).await.unwrap();
+                frozen.iter().for_each(|f| f.store(true, Ordering::Relaxed));
+                let from = std::time::Instant::now();
+                match ask {
+                    "list" => {
+                        // (two silent: a stream may be on them alone, and it is refused)
+                        let e = page(&mc, 0, "s", "", 10).await.unwrap_err().to_string();
+                        assert!(e.contains("2 did not answer"), "{e}");
+                    }
+                    _ => assert!(nodes[0].delete_stream(&s).await.unwrap() > 0),
+                }
+                let took = from.elapsed();
+                assert!(took < most, "{ask} took {took:?}, not {most:?}");
+                if most < t {
+                    frozen
+                        .iter()
+                        .for_each(|f| f.store(false, Ordering::Relaxed));
+                    tokio::time::sleep(t).await;
+                    let gone = || {
+                        (1..5).all(|i| ask == "list" || nodes[i].local.store.stream_bytes(&s) == 0)
+                    };
+                    while !gone() {
+                        assert!(from.elapsed() < PATIENCE, "a node still has {s}");
+                        for n in &nodes {
+                            let _ = pass(n).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Five nodes settled under list 1, two copies a stream, `acme/1` acknowledged on both its
     /// nodes, which are returned.
     async fn placed_on_two() -> (Cluster, Vec<Arc<Node>>, Arc<MeshClient>, Vec<u32>) {
@@ -9407,6 +9476,54 @@ mod model_accept {
             );
         }
     }
+}
+
+/// Why (the Import model, `agreed`): retention runs on each node by itself, and one that drops the
+/// batches around a gap forgets the gap with them. Its word alone taken for the stream's, the
+/// target refused as gone a batch that the others still took, and that was acknowledged: the
+/// last copy left it behind and said it was done. But a gap that only one node still has (it was
+/// replaced empty, say) can be acknowledged by no two: readers in the target do not wait at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_that_a_batch_may_still_fill_is_not_copied_as_gone() {
+    let (source, target) = (cluster(3, &["a", "b", "c"]), cluster(1, &["a"]));
+    let nodes = start_all(&source).await;
+    let to = start(&target, 0).await;
+    let (a, b) = (client(&source).await, client(&target).await);
+    let batch = |s: &str, seq: u64| {
+        let (stream, writer) = (s.to_string(), "w".to_string());
+        let log = LogId {
+            stream,
+            writer,
+            epoch: 1,
+        };
+        Batch::encode(&log, seq, &[(1, b"e")]).unwrap()
+    };
+    let log = |s: &str| Batch::parse(batch(s, 0)).unwrap().id.log;
+    let trim = |n: &Arc<Node>, s: &str| n.local.store.trim_stream(s, Some(0), None, 0);
+    for (s, trimmed) in [("a/one", 1), ("a/two", 2)] {
+        for (i, n) in nodes.iter().enumerate() {
+            for seq in [1, 2] {
+                assert!(n.local.append(1, batch(s, seq)).await.is_success());
+            }
+            if i < trimmed {
+                trim(n, s);
+            }
+        }
+    }
+    leader0_cluster::import::copy(&a, &b, "a/", None)
+        .await
+        .unwrap();
+    let whole = |s: &str| to.local.store.frontier(&log(s)).contiguous;
+    assert_eq!((whole("a/one"), whole("a/two")), (0, 3));
+    for (i, n) in nodes.iter().enumerate() {
+        let taken = n.local.append(1, batch("a/one", 0)).await.is_success();
+        assert_eq!(taken, i > 0, "node {i}");
+    }
+    leader0_cluster::import::copy(&a, &b, "a/", None)
+        .await
+        .unwrap();
+    let held = to.local.store.ids(&log("a/one"), 0, 9).unwrap();
+    assert_eq!(held.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 1, 2]);
 }
 
 /// Why: which voter is replaced is `Consensus::replace_voter`'s; that a node asks for it, with the

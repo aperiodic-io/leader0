@@ -28,6 +28,7 @@ mod gate;
 mod groups;
 mod holders;
 mod identity;
+mod import;
 mod kafka;
 mod latest;
 mod list_pull;
@@ -157,6 +158,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(storage::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
+    out.extend(import::cases());
     out.extend(suspend::cases());
     out.extend(sync::cases());
     out.extend(tiered::cases());
@@ -182,7 +184,7 @@ fn all_cases() -> Vec<Case> {
 }
 
 fn main() -> ExitCode {
-    leader0_models::run(all_cases())
+    leader0_models::run(&leader0_models::repo_root(), all_cases())
 }
 
 #[cfg(test)]
@@ -208,7 +210,7 @@ mod tests {
                 ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
                 ("db_log", db_log::cases().len(), 19),
-                ("deletes", deletes::cases().len(), 19),
+                ("deletes", deletes::cases().len(), 25),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
                 ("export", export::cases().len(), 22),
@@ -242,7 +244,7 @@ mod tests {
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
-                ("owned_replica", owned_replica::cases().len(), 9),
+                ("owned_replica", owned_replica::cases().len(), 10),
                 ("owned_settle", owned_settle::cases().len(), 38),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
@@ -258,6 +260,7 @@ mod tests {
                 ("skips", skips::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
+                ("import", import::cases().len(), 10),
                 ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),

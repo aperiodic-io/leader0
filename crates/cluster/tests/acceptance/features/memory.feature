@@ -178,6 +178,21 @@ Feature: A node stays within its memory, whatever is asked of it
     And no node was killed or exited, every node answers, and no node's memory passed 640 MiB
 
   @stress @community
+  Scenario: 500,000 streams, a tenth of them written, killed under a class
+    Expected: the node of docs/proposals/500k-streams.md, without its feeds: more streams than its
+    budget keeps in RAM, 50,000 of them each written about every 10 s and quiet ones that wake. A
+    kill loses no acknowledged append of any of them, and neither the load nor the restart takes
+    it past its memory.
+    Given a 1-node cluster of nodes limited to 2048 MiB of memory each, with 64 MiB segments and:
+      | streams | {"m/*": {"retention_ms": 604800000}} |
+    When 500000 streams named "m/" each get a batch of 200 bytes with 1 copy, 1024 in flight
+    And 50000 of those streams get 5000 batches a second between them for 30 seconds, 1 in 100 to a quiet one
+    And node 0 is killed and restarted
+    Then every one of those streams ends on node 0 where its last append was acknowledged
+    And 50000 of those streams, read in random order from node 0, each hold every batch acknowledged
+    And no node was killed or exited, every node answers, and no node's memory passed 1024 MiB
+
+  @stress @community
   Scenario: One stream of very many writer logs
     Expected (not a bound: docs/MEMORY.md, finding 8): a stream is in RAM whole, so this costs
     ~1.7 KB a writer log whatever the budget; the node survives it at this size, a restart

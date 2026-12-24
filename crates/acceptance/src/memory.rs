@@ -4,9 +4,9 @@
 //! exited, that every node answers, and that no node's resident memory peaked over a stated
 //! bound (`VmHWM`, the kernel's own high-water mark: not a sample).
 //!
-//! The cgroup needs root (the nightly job runs the suite under sudo with
+//! The cgroup needs root (`scale.yml` runs the suite under sudo with
 //! `LEADER0_MEMORY_CGROUP=require`). Without it the scenarios still run and still check the
-//! peak, which is what the fast subset on every pull request does.
+//! peak.
 
 use super::*;
 use cucumber::gherkin::Step;
@@ -80,6 +80,8 @@ pub struct Limits {
     pub peaks: Mutex<Vec<u64>>,
     /// Streams the scenario wrote, for the steps that read them back: (prefix, count, bytes).
     pub wrote: Option<(String, usize, usize)>,
+    /// How many batches of each of those streams were acknowledged.
+    pub ends: Vec<AtomicU64>,
     /// Requests a hostile step sent, and how many the node refused (answered with an error).
     pub refused: (usize, usize),
     /// Connections a step holds open (stalled readers).
@@ -317,6 +319,26 @@ pub fn log_of(stream: &str, writer: &str) -> LogId {
     }
 }
 
+/// Sends an append over `c`: whether it was stored.
+async fn append(c: &RpcClient, body: Bytes) -> bool {
+    // a node under pressure answers late or `Unknown`: the same bytes again, as a client does
+    for _ in 0..20 {
+        let f = c
+            .call(Kind::Append, body.clone(), Duration::from_secs(60))
+            .await;
+        if let Ok(a) = f.and_then(|f| Ack::decode(f.body)) {
+            if a.is_success() {
+                return true;
+            }
+            if a.status != AckStatus::Unknown {
+                return false;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
 /// Sends `n` appends over `c`, `window` in flight, and returns how each was answered:
 /// (stored, refused or unknown).
 pub async fn pipeline(
@@ -329,23 +351,9 @@ pub async fn pipeline(
     let make = &make;
     let acks = futures::stream::iter(0..n)
         .map(|j| async move {
+            // (the batch is freed here: thousands of large ones are in flight)
             let body = encode_append(copies, &make(j));
-            // a node under pressure answers late or `Unknown`: the same bytes again, as a client does
-            for _ in 0..20 {
-                let f = c
-                    .call(Kind::Append, body.clone(), Duration::from_secs(60))
-                    .await;
-                if let Ok(a) = f.and_then(|f| Ack::decode(f.body)) {
-                    if a.is_success() {
-                        return true;
-                    }
-                    if a.status != AckStatus::Unknown {
-                        return false;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            false
+            append(c, body).await
         })
         .buffer_unordered(window);
     let ok = acks.filter(|ok| std::future::ready(*ok)).count().await;
@@ -386,6 +394,100 @@ pub async fn streams(
     .await;
     assert_eq!(ok, n, "every append is acknowledged");
     w.mem.wrote = Some((prefix, n, size));
+    w.mem.ends = (0..n).map(|_| AtomicU64::new(1)).collect();
+}
+
+/// An open loop: append `j` is sent when it is due, whatever the ones before it wait for. The
+/// active streams are spread over the names, and each quiet one that wakes does so once.
+#[when(
+    regex = r"^(\d+) of those streams get (\d+) batches a second between them for (\d+) seconds, 1 in (\d+) to a quiet one$"
+)]
+pub async fn a_part_written(w: &mut Mesh, active: usize, rate: usize, secs: usize, cold: usize) {
+    let (prefix, n, size) = w.mem.wrote.clone().expect("streams written");
+    let step = n / active;
+    let quiet = shuffled(n).filter(|i| i % step != 0);
+    let mut quiet = quiet.take(rate * secs / cold + 1);
+    let to: Vec<usize> = (0..rate * secs)
+        .map(|j| match j % cold {
+            0 => quiet.next().expect("fewer wake than are quiet"),
+            // (the active ones in turn, whatever turns the quiet ones took)
+            _ => (j - j / cold - 1) % active * step,
+        })
+        .collect();
+    let (c, start) = (conn(w, 0).await, tokio::time::Instant::now());
+    let (c, ends, prefix) = (&c, &w.mem.ends, &prefix);
+    let refused = futures::stream::iter(to.into_iter().enumerate())
+        .map(|(j, i)| async move {
+            tokio::time::sleep_until(start + Duration::from_secs_f64(j as f64 / rate as f64)).await;
+            // (a stream's next append is due `active / rate` seconds after this one: a node that
+            // stalls for longer is sent two of one sequence, and the step fails)
+            let seq = ends[i].load(Ordering::Relaxed);
+            let log = log_of(&format!("{prefix}{i:08}"), "w");
+            let event = payload("w", i as u64 + seq, size);
+            let b = Batch::encode(&log, seq, &[(j as u64, &event[..])]).unwrap();
+            let ok = append(c, encode_append(1, &b)).await;
+            ends[i].fetch_add(ok as u64, Ordering::Relaxed);
+            (!ok) as usize
+        })
+        .buffer_unordered(8 * rate)
+        .fold(0, |a, x| std::future::ready(a + x))
+        .await;
+    assert_eq!(refused, 0, "every append is acknowledged");
+}
+
+#[then(
+    regex = r"^every one of those streams ends on node (\d+) where its last append was acknowledged$"
+)]
+pub async fn every_end(w: &mut Mesh, i: usize) {
+    let (prefix, n, _) = w.mem.wrote.clone().expect("streams written");
+    let c = conn(w, i).await;
+    let (c, ends, prefix) = (&c, &w.mem.ends, &prefix);
+    let wrong = futures::stream::iter(0..n)
+        .map(|j| async move {
+            let q = Control::CursorAt {
+                stream: format!("{prefix}{j:08}"),
+                time_ms: u64::MAX,
+            };
+            let body = Bytes::from(serde_json::to_vec(&q).unwrap());
+            let f = c.call(Kind::Control, body, Duration::from_secs(60)).await;
+            let r: ControlResp = serde_json::from_slice(&f.expect("an answer").body).unwrap();
+            let at = r.cursor().and_then(|c| Some(c.first()?.2));
+            (at != Some(ends[j].load(Ordering::Relaxed))) as usize
+        })
+        .buffer_unordered(256)
+        .fold(0, |a, x| std::future::ready(a + x))
+        .await;
+    assert_eq!(
+        wrong, 0,
+        "streams that do not end where they were acknowledged"
+    );
+}
+
+/// Every batch acknowledged is read, not only counted by the stream's end: each sequence once, with
+/// the event that was sent.
+#[then(
+    regex = r"^(\d+) of those streams, read in random order from node (\d+), each hold every batch acknowledged$"
+)]
+pub async fn read_whole(w: &mut Mesh, k: usize, i: usize) {
+    let (prefix, n, size) = w.mem.wrote.clone().expect("streams written");
+    let c = conn(w, i).await;
+    let (c, ends, prefix) = (&c, &w.mem.ends, &prefix);
+    let (batches, wrong) = futures::stream::iter(shuffled(n).take(k))
+        .map(|j| async move {
+            let got = read_all(c, &format!("{prefix}{j:08}")).await;
+            let whole = got.iter().enumerate().all(|(seq, b)| {
+                let want = payload("w", (j + seq) as u64, size);
+                b.id.first_seq == seq as u64
+                    && b.events().next().is_some_and(|e| e.payload[..] == want[..])
+            });
+            let ok = whole && got.len() as u64 == ends[j].load(Ordering::Relaxed);
+            (got.len(), (!ok) as usize)
+        })
+        .buffer_unordered(64)
+        .fold((0, 0), |a, x| std::future::ready((a.0 + x.0, a.1 + x.1)))
+        .await;
+    assert_eq!(wrong, 0, "streams that did not read back as acknowledged");
+    assert!(batches > k, "none of them was one of the active streams");
 }
 
 /// Reads a stream from its start through node `i`: its batches.
