@@ -61,7 +61,7 @@ tracing = "0.1"
 # The object store (results/packs.md): the object-store client, TLS and signing on rustls and ring
 # as the rest of the node (`fs`: a mounted filesystem as the store, `file:///dir`; its reqwest's
 # TLS features and the pack's compression come with `leader0-node`).
-object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring", "fs"] }
+object_store = { package = "leader0-object", path = "../object" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # (the `sim` feature's: the simulation drives its hosts)
 turmoil = { version = "0.7.2", optional = true }
