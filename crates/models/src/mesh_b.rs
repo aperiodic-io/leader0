@@ -434,13 +434,7 @@ impl Model for Placement {
         }]
     }
 
-    fn canonicalize(&self, mut state: PlacementState) -> PlacementState {
-        // (`agreed` says something only on version 0: a node that took a list drops it)
-        for n in 0..self.n_nodes {
-            if state.ver[n] != 0 {
-                state.agreed &= !(1 << n);
-            }
-        }
+    fn canonicalize(&self, state: PlacementState) -> PlacementState {
         if self.sym_perms.is_empty() {
             return state;
         }
@@ -582,6 +576,8 @@ impl Model for Placement {
                     let mut ns = *s;
                     ns.ver[n] = w;
                     ns.vouched[n] = 0;
+                    // (`agreed` is of version 0's list, the config's)
+                    ns.agreed &= !(1 << n);
                     // (the lists since it last settled: kept where a reader's end is checked)
                     if !self.invs.end_moved {
                         ns.base[n] = w;
@@ -646,6 +642,7 @@ impl Model for Placement {
             ns.ver[n] = s.ver[n].max(newest);
             if ns.ver[n] != s.ver[n] {
                 ns.vouched[n] = 0;
+                ns.agreed &= !(1 << n);
             }
             ns.looked |= 1 << n;
             out.push(ns);
@@ -3594,6 +3591,27 @@ mod tests {
             let (r, want) = run(off);
             let fails = Some("EndCoversAckedMoved");
             assert_eq!((r.violated, want), (fails, fails), "{off}");
+        }
+    }
+
+    /// Why: what a node heard its config's list agree on (`agreed`) is of that list alone, and a
+    /// node that takes another drops it in that step, by itself (Learn) or from its peers (Look):
+    /// else one that loses its disk, back on its config's list, would have it still, in a search
+    /// that goes on from the state as made.
+    #[test]
+    fn a_node_that_takes_a_list_drops_what_it_heard_agree_on_its_config_s() {
+        let m = move_fanout(1);
+        let mut s = m.init()[0];
+        s.latest = 1;
+        s.ver[0] = 1;
+        s.agreed = 0b1110;
+        s.looked = 0b1101; // (b has not looked since it started)
+        let mut out = Vec::new();
+        m.next(&s, &mut out);
+        let took = |t: &&PlacementState| t.ver[1] == 1;
+        assert!(out.iter().filter(took).count() == 2, "Learn and Look");
+        for t in out.iter().filter(took) {
+            assert_eq!(t.agreed, 0b1100, "{t:?}");
         }
     }
 

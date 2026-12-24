@@ -455,9 +455,6 @@ impl OwnedConfig {
     /// (the chains and owner's logs once the last claim owns the stream) only to be copied
     /// into another field cleared alike.
     fn forget_dead(&self, mut s: State) -> State {
-        if !self.r.configs {
-            (s.chain, s.heard) = ([0; N], [0; CLAIMS]);
-        }
         // (X on the copy's log: its batch is held too)
         s.loose &= !s.x;
         for c in 0..CLAIMS {
@@ -491,10 +488,9 @@ impl OwnedConfig {
     }
 }
 
-impl Model for OwnedConfig {
-    type State = State;
-
-    fn init(&self) -> Vec<State> {
+impl OwnedConfig {
+    /// The initial states, each of a promise set and an adoption majority (`Start::Claimed`).
+    fn starts(&self) -> Vec<State> {
         let mut s = State::default();
         // (configuration 0, the one an owner held the stream under before, on each of its
         // nodes; a stream no owner has held has none registered anywhere)
@@ -552,62 +548,15 @@ impl Model for OwnedConfig {
         out
     }
 
-    /// Nodes alike in a group are sorted by their state, and every mask and per-node field
-    /// permuted to match.
-    fn canonicalize(&self, s: State) -> State {
-        let s = self.forget_dead(s);
-        let key = |n: usize| {
-            let b = |m: u8| m & 1 << n != 0;
-            (
-                (s.list[n], s.since[n], s.fence[n], s.chain[n], s.retired[n]),
-                (b(s.x), b(s.loose), b(s.olog), b(s.wev), b(s.released)),
-                (
-                    b(s.promised[0]),
-                    b(s.promised[1]),
-                    b(s.adopted[0]),
-                    b(s.adopted[1]),
-                ),
-                (
-                    b(s.peeked[1]),
-                    b(s.peek_x[1]),
-                    b(s.peeked[0]),
-                    b(s.peek_x[0]),
-                ),
-                (b(s.checked), b(s.took_x), b(s.down), s.forgot[n]),
-            )
-        };
-        let mut order: [usize; N] = std::array::from_fn(|n| n);
-        for &g in self.groups {
-            let mut members: Vec<usize> = (0..N).filter(|&n| g & 1 << n != 0).collect();
-            let slots = members.clone();
-            members.sort_by_key(|&n| key(n));
-            for (slot, n) in slots.into_iter().zip(members) {
-                order[slot] = n;
-            }
+    /// Rule `configs` off: no configuration is kept, at a node or by a claim.
+    fn keep_configs(&self, s: &mut State) {
+        if !self.r.configs {
+            (s.chain, s.heard) = ([0; N], [0; CLAIMS]);
         }
-        let p = |m: u8| {
-            (0..N)
-                .filter(|&j| m & 1 << order[j] != 0)
-                .fold(0u8, |a, j| a | 1 << j)
-        };
-        let mut t = s;
-        for (j, &i) in order.iter().enumerate() {
-            (t.list[j], t.since[j], t.fence[j]) = (s.list[i], s.since[i], s.fence[i]);
-            (t.chain[j], t.retired[j]) = (s.chain[i], s.retired[i]);
-            t.forgot[j] = p(s.forgot[i]);
-        }
-        (t.x, t.olog, t.wev) = (p(s.x), p(s.olog), p(s.wev));
-        t.loose = p(s.loose);
-        (t.released, t.down) = (p(s.released), p(s.down));
-        (t.checked, t.took_x) = (p(s.checked), p(s.took_x));
-        for c in 0..CLAIMS {
-            (t.promised[c], t.adopted[c]) = (p(s.promised[c]), p(s.adopted[c]));
-            (t.peeked[c], t.peek_x[c]) = (p(s.peeked[c]), p(s.peek_x[c]));
-        }
-        t
     }
 
-    fn next(&self, s: &State, out: &mut Vec<State>) {
+    /// `Model::next`, before what rule `configs` drops.
+    fn steps(&self, s: &State, out: &mut Vec<State>) {
         // (the nodes that take a plain batch: no promise recorded there, `plain_write_refused`)
         let unfenced = (0..N)
             .filter(|&j| s.fence[j] == 0 && (s.released | s.down) & 1 << j == 0)
@@ -925,6 +874,77 @@ impl Model for OwnedConfig {
             t.y_acked = true;
             out.push(t);
         }
+    }
+}
+
+impl Model for OwnedConfig {
+    type State = State;
+
+    fn init(&self) -> Vec<State> {
+        let mut out = self.starts();
+        out.iter_mut().for_each(|s| self.keep_configs(s));
+        out
+    }
+
+    /// Nodes alike in a group are sorted by their state, and every mask and per-node field
+    /// permuted to match.
+    fn canonicalize(&self, s: State) -> State {
+        let s = self.forget_dead(s);
+        let key = |n: usize| {
+            let b = |m: u8| m & 1 << n != 0;
+            (
+                (s.list[n], s.since[n], s.fence[n], s.chain[n], s.retired[n]),
+                (b(s.x), b(s.loose), b(s.olog), b(s.wev), b(s.released)),
+                (
+                    b(s.promised[0]),
+                    b(s.promised[1]),
+                    b(s.adopted[0]),
+                    b(s.adopted[1]),
+                ),
+                (
+                    b(s.peeked[1]),
+                    b(s.peek_x[1]),
+                    b(s.peeked[0]),
+                    b(s.peek_x[0]),
+                ),
+                (b(s.checked), b(s.took_x), b(s.down), s.forgot[n]),
+            )
+        };
+        let mut order: [usize; N] = std::array::from_fn(|n| n);
+        for &g in self.groups {
+            let mut members: Vec<usize> = (0..N).filter(|&n| g & 1 << n != 0).collect();
+            let slots = members.clone();
+            members.sort_by_key(|&n| key(n));
+            for (slot, n) in slots.into_iter().zip(members) {
+                order[slot] = n;
+            }
+        }
+        let p = |m: u8| {
+            (0..N)
+                .filter(|&j| m & 1 << order[j] != 0)
+                .fold(0u8, |a, j| a | 1 << j)
+        };
+        let mut t = s;
+        for (j, &i) in order.iter().enumerate() {
+            (t.list[j], t.since[j], t.fence[j]) = (s.list[i], s.since[i], s.fence[i]);
+            (t.chain[j], t.retired[j]) = (s.chain[i], s.retired[i]);
+            t.forgot[j] = p(s.forgot[i]);
+        }
+        (t.x, t.olog, t.wev) = (p(s.x), p(s.olog), p(s.wev));
+        t.loose = p(s.loose);
+        (t.released, t.down) = (p(s.released), p(s.down));
+        (t.checked, t.took_x) = (p(s.checked), p(s.took_x));
+        for c in 0..CLAIMS {
+            (t.promised[c], t.adopted[c]) = (p(s.promised[c]), p(s.adopted[c]));
+            (t.peeked[c], t.peek_x[c]) = (p(s.peeked[c]), p(s.peek_x[c]));
+        }
+        t
+    }
+
+    fn next(&self, s: &State, out: &mut Vec<State>) {
+        let from = out.len();
+        self.steps(s, out);
+        out[from..].iter_mut().for_each(|t| self.keep_configs(t));
     }
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
@@ -1461,6 +1481,23 @@ mod tests {
         let mut out = vec![];
         m.next(s, &mut out);
         out
+    }
+
+    /// Why: with `configs` off, as in the code, no node keeps a configuration and no claim hears
+    /// of one: a rule of the steps, not of the key the checker matches states by. Kept by
+    /// `canonicalize` alone, it held only of a search that goes on from the canonical state:
+    /// one that goes on from the state as made heard of configurations the code does not keep,
+    /// and found no fault in four configs that must fail.
+    #[test]
+    fn a_step_keeps_no_configuration_the_code_does_not() {
+        let m = model(SHRINK_SINGLE_S, Start::Claimed, CODE);
+        let mut at = m.init();
+        for _ in 0..4 {
+            for s in &at {
+                assert_eq!((s.chain, s.heard), ([0; N], [0; CLAIMS]), "{s:?}");
+            }
+            at = at.iter().flat_map(|s| succ(&m, s)).collect();
+        }
     }
 
     /// Why: a node is new to the stream by a list it went by since it settled, not by one it did
