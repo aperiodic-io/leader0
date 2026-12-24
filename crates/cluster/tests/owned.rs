@@ -2418,6 +2418,57 @@ mod model_owner_dropped {
         assert_eq!(claim(&c, 0, "o/new", 3).await, Ok(()));
     }
 
+    /// Why (OwnedSettle rule `asks_owned`): one of a stream's three nodes is replaced, and of
+    /// those that stay one was down for the stream's owner and the other holds its log, but no
+    /// event: retention took them. The first, and the new node, follow no event of the stream. They
+    /// hear of it as they settle, so a claim they alone promise goes on past the events, and is
+    /// handed the checkpoint, which retention keeps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_settles_hears_of_a_stream_whose_events_retention_took() {
+        for ckpt in [false, true] {
+            let mut c = cluster_of(4, 3).await;
+            let stream = "o/trimmed";
+            for i in 0..4 {
+                adopt_owning(&c, i, 1, &[0, 1, 2]).await;
+            }
+            settle(&c, &[0, 1, 2, 3]).await;
+            c.nodes[0].shutdown().await;
+            let o = Owner::takeover_on(c.mc.clone(), 1, stream, 1).await;
+            let mut o = o.unwrap();
+            for _ in 0..3 {
+                o.append(&[(0, b"x")]).await.unwrap();
+            }
+            let state = serde_json::json!({ "step": 3 });
+            if ckpt {
+                assert_eq!(o.checkpoint(3, state.clone()).await.unwrap(), 3);
+            }
+            o.told().await;
+            drop(o);
+            // (the owner's node starts again: it brings no node up to date any more)
+            for i in [1, 2] {
+                c.nodes[i].shutdown().await;
+            }
+            reopen(&mut c, 1).await;
+            let store = &c.nodes[1].local.store;
+            assert!(store.trim_stream(stream, Some(0), None, 0) > 0);
+            reopen(&mut c, 0).await;
+            for i in [0, 1, 3] {
+                adopt_owning(&c, i, 2, &[0, 1, 3]).await;
+            }
+            settle(&c, &[0, 1, 3]).await;
+            c.nodes[1].shutdown().await;
+            let o = Owner::takeover_on(c.mc.clone(), 0, stream, 2).await;
+            let o = o.unwrap();
+            assert_eq!(
+                o.len(),
+                3 + ckpt as u64,
+                "numbered over events, ckpt {ckpt}"
+            );
+            let kept = o.read_checkpoint().await.unwrap();
+            assert_eq!(kept, ckpt.then_some((3, state)));
+        }
+    }
+
     /// Why (OwnedConfig rule `forget_refuses`): a node struck off in memory alone would be
     /// forgotten again by a restart. One whose placement does not write strikes none: it says
     /// so, still names it, and after its restart meets the node that is back and writes it.

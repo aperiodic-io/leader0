@@ -2477,6 +2477,13 @@ impl<T: Tenancy> NodeOf<T> {
         let fences = self.local.owned.fences()?.into_iter();
         let promised: HashSet<String> = fences.map(|f| f.0).collect();
         streams.extend(promised.iter().cloned());
+        // (and those a peer knows: one retention left no event of is followed from no log, and a
+        // node that was down for its owner has no word of it; OwnedSettle rule `asks_owned`)
+        for p in sources {
+            let known = self.peer_fences(p, self.members().key).await;
+            let known = known.with_context(|| format!("peer {}'s owned streams", p.cfg.id))?;
+            streams.extend(known.0.into_keys());
+        }
         streams.sort();
         streams.dedup();
         // Limitation: one stream at a time; several at once if a list that moves many owned

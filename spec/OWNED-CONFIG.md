@@ -206,9 +206,12 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_gained_only_single` | ABC → A | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_unheld` | ABC → A | `asks_unheld` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_away_single` | ABC → A, A down for the older claims | none | holds, 73,106 |
-| `MC_owned_settle_away_replace` | ABC → AD, A down for the older claims | none | holds, 785,000 |
+| `MC_owned_settle_away_replace` | ABC → AD, A down for the older claims | none | holds, 743,158 |
 | `MC_owned_settle_away_even` | ABCD → A, A down for the older claims | none | holds, 845,188 |
 | `MC_owned_settle_away_forgot` | ABC → A, A down for the older claims | `forgot_most` (the code as it was) | `NoLostAck` |
+| `MC_owned_settle_away_trimmed` | ABC → A, A down for the older claims, X taken by retention | none | holds, 191,098 |
+| `MC_owned_settle_away_trimmed_replace` | ABC → AD, A down for the older claims, X taken by retention | none | holds, 2,574,492 |
+| `MC_owned_settle_away_trimmed_unasked` | ABC → A, A down for the older claims, X taken by retention | `asks_owned` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_away_joiner` | ABC → D, A down for the older claims | none: a known limit (§4) | `NoLostAck` |
 | `MC_owned_settle_early_pull` | ABC → A | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_raise` | ABC → ABCDE | `fresh_pull` (the code as it was) | `NoLostAck` |
@@ -225,7 +228,7 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_ckpt_dropped` | ABC → A | `keeps_ckpt` | `CkptKept` |
 
 **Not verified.** In `OwnedSettle`: more than one list change at once (`OwnedLists`, `OwnedSkew`),
-retention, more than one entry, a node down for good with the others of its list (it waits, and is
+retention of a part of the log, more than one entry, a node down for good with the others of its list (it waits, and is
 started empty: docs/runbooks/replace-a-node.md, 6), a stream whose every node joined and hears none
 that was there before (it knows of no list that placed it), a mark that lags (`pulled` has a reference of its own,
 `owned::decide::model_decide`), and a node that joins and hears no node with an owner's log: it goes
@@ -350,8 +353,8 @@ Five ways, the first four with a config above:
   a newer copy", and gives up the stream.
 - **A fence refused how far the log is held**, by reading the code: a node so fenced that had the
   newest log, but missed events retention then took everywhere, refused the word of how far that
-  log goes (`Own`'s `gone`), and said it held it only to where it missed. No config shows it:
-  `OwnedSettle` has no retention. The test below does.
+  log goes (`Own`'s `gone`), and said it held it only to where it missed. No config shows it. The
+  test below does.
 
 Taking copies at every node brought four more, found by the reviews of it:
 
@@ -394,8 +397,17 @@ but its config's, by which the stream may have been elsewhere: a claim whose eve
 such nodes still misses the events (`MC_owned_settle_away_joiner`). And a config's list counts as any
 other (`Forgot::most_of`), though it may be older than the cluster's: before the first `place` it is
 the cluster's, and a node cannot tell. An empty node started on a config that names nodes replaced
-since refuses their streams till it hears them, or empty ones in their place. `OwnedSettle` has no
-retention.
+since refuses their streams till it hears them, or empty ones in their place.
+
+Such a node learns of a stream by following its events from the nodes it hears. **Of one whose every
+event retention took it follows none**, though the nodes that hold its log are up
+(`MC_owned_settle_away_trimmed_unasked`). So as it settles it asks each of them which owned streams it
+knows (`Control::Fences`, OwnedSettle's `asks_owned`), and takes copies of those as of its own. Like a
+node that knew the stream, it then waits for half of its earlier nodes. A stream with a checkpoint did
+not need it: retention keeps that. Tests, on real nodes: `model_owner_dropped`'s
+`a_node_that_settles_hears_of_a_stream_whose_events_retention_took` (with a checkpoint too), and "A
+node that settles knows of a stream whose every event retention took, and the next owner numbers on"
+(owned.feature).
 
 Two gaps this section named are closed:
 
@@ -449,8 +461,9 @@ the release before does not read it, and refuses the log as fenced, as it did, a
 does not say it, and lets go of a log a fenced node refused: while the releases are mixed, the gap is
 there. Upgrade every node before lowering a stream's copies.
 
-**What it costs.** A settle asks each earlier node of each owned stream whose nodes changed, one
-stream at a time, and follows them twice. And a node that stays, like one new to the stream, does not
+**What it costs.** A settle asks each node it hears for the owned streams it knows, 4,096 to a page,
+then each earlier node of each owned stream whose nodes changed, one stream at a time, and follows
+them twice. And a node that stays, like one new to the stream, does not
 settle while a majority of a stream's earlier nodes does not answer (one of two is enough;
 docs/runbooks/replace-a-node.md).
 
