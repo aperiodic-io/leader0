@@ -41,6 +41,7 @@ mod props_lists {
 
     fn rules() -> impl Strategy<Value = Rules> {
         (1u8..5, proptest::option::of(1u8..5)).prop_map(|(target, class)| Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: class
@@ -56,6 +57,44 @@ mod props_lists {
         let list: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, n.domain.as_str())).collect();
         let copies = class_of(&rules.copies, stream).map_or(rules.target_copies, |c| *c.1);
         crate::placement::nodes_of(stream, &list, copies as usize).contains(&id)
+    }
+
+    /// Why: two nodes of which one spreads streams over zones place them apart, so they must not
+    /// take each other to go by one list.
+    #[test]
+    fn a_list_that_turns_zones_on_is_another_list() {
+        let node = |id: u32, group| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://h{id}:1"),
+            group,
+        };
+        let mut by = NodeConfig::single(0, "d", "/n".into(), "t".into()).rules();
+        by.target_copies = 2;
+        by.groups = vec![Group { id: 0, weight: 2 }];
+        by.scheme = by.scheme_of();
+        let grouped = [node(1, Some(0)), node(0, Some(0))];
+        let flat = list_key(7, &grouped, &by);
+        by.zones = true;
+        assert_ne!(list_key(7, &grouped, &by), flat);
+        // Why (review): zones turned on give a node streams it did not have, which it looks for
+        // in its peers' logs. That the rules differ says so, whatever the scheme's number.
+        for (old, new) in [(false, true), (true, false)] {
+            let with = |zones| Rules {
+                zones,
+                ..by.clone()
+            };
+            assert!(gains_none(
+                0,
+                (&grouped, &with(old)),
+                (&grouped, &with(old))
+            ));
+            assert!(!gains_none(
+                0,
+                (&grouped, &with(old)),
+                (&grouped, &with(new))
+            ));
+        }
     }
 
     proptest! {
@@ -120,12 +159,12 @@ mod props_lists {
         #[test]
         fn a_node_told_a_list_of_groups_gives_it_nothing_holds_no_stream_it_did_not(
             weights in prop::collection::vec(1u32..5, 1..4), at in any::<prop::sample::Index>(),
-            to in 1u32..5, join in 0u32..4, me in 0u32..9, how in 0u8..5,
+            to in 1u32..5, join in 0u32..4, me in 0u32..9, how in 0u8..6, zones: bool,
         ) {
             let list = |weights: &[u32]| {
                 let node = |g: usize, i: u32| Member {
                     id: g as u32 * 3 + i,
-                    domain: format!("d{i}"),
+                    domain: format!("r/z{}/k{i}", i / 2),
                     addr: format!("tcp://h{g}-{i}:1"),
                     group: Some(g as u32),
                 };
@@ -134,6 +173,7 @@ mod props_lists {
                 let group = |(id, w): (usize, &u32)| Group { id: id as u32, weight: *w };
                 let mut rules = Rules { target_copies: 2, ..NodeConfig::single(0, "d", "/n".into(), "t".into()).rules() };
                 rules.groups = weights.iter().enumerate().map(group).collect();
+                rules.zones = zones;
                 rules.scheme = rules.scheme_of();
                 (nodes, rules)
             };
@@ -143,7 +183,7 @@ mod props_lists {
                 // a node more, in any group
                 0 => {
                     let mut nodes = old.clone();
-                    nodes.push(Member { id: 20, domain: format!("d{join}"), addr: "tcp://new:1".into(), group: Some(at as u32) });
+                    nodes.push(Member { id: 20, domain: format!("r/z{}/k{join}", join / 2), addr: "tcp://new:1".into(), group: Some(at as u32) });
                     (nodes, by.clone())
                 }
                 // a group more
@@ -162,7 +202,13 @@ mod props_lists {
                     (nodes, by.clone())
                 }
                 // other copies
-                _ => (old.clone(), Rules { target_copies: 3, ..by.clone() }),
+                4 => (old.clone(), Rules { target_copies: 3, ..by.clone() }),
+                // streams spread over zones where they were not, or no longer
+                _ => {
+                    let mut other = Rules { zones: !zones, ..by.clone() };
+                    other.scheme = other.scheme_of();
+                    (old.clone(), other)
+                }
             };
             let none = gains_none(me, (&old, &by), (&new, &other));
             let mine = old.iter().any(|n| n.id == me);
@@ -234,6 +280,7 @@ mod props_lists {
             .collect();
         for (copies, want) in [(1, false), (2, false), (3, true), (4, true)] {
             let r = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: [("scratch/*".to_string(), copies)].into_iter().collect(),
@@ -6515,6 +6562,7 @@ mod props_audit {
                 group: None,
             }],
             rules: Rules {
+                zones: false,
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
@@ -6640,6 +6688,7 @@ mod model_replace {
 
     fn rules() -> Rules {
         Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
             copies: Default::default(),
@@ -10293,6 +10342,7 @@ mod model_settle_follow {
             },
         ];
         let rules = Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 2,
             copies: Default::default(),
@@ -10786,6 +10836,7 @@ pub(crate) fn list_answer() -> Bytes {
         version: 0,
         nodes: vec![],
         rules: Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 1,
             copies: Default::default(),
@@ -11173,6 +11224,7 @@ mod props_counted {
             let mut nodes = vec![node(0, ""), node(1, "")];
             nodes.extend((8..8 + cannot).map(|id| node(id, "tls://127.0.0.1:1")));
             let rules = Rules {
+                zones: false,
                 groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 2,

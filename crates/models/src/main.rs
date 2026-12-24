@@ -32,6 +32,7 @@ mod holders;
 mod identity;
 mod import;
 mod kafka;
+mod labels;
 mod latest;
 mod list_pull;
 mod list_streams;
@@ -98,6 +99,7 @@ use std::process::ExitCode;
 fn all_cases() -> Vec<Case> {
     let mut out = Vec::new();
     out.extend(append_many::cases());
+    out.extend(labels::cases());
     out.extend(latest::cases());
     out.extend(archive::cases());
     out.extend(archive_pack::cases());
@@ -242,6 +244,7 @@ mod tests {
                 ("mesh_b", mesh_b::cases().len(), 55),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
+                ("labels", labels::cases().len(), 6),
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),

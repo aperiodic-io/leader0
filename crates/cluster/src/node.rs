@@ -405,7 +405,10 @@ fn gains_none(id: u32, old: (&[Member], &Rules), new: (&[Member], &Rules)) -> bo
     let same = |o: &Member, n: &Member| (n.id, &n.domain, n.group) == (o.id, &o.domain, o.group);
     let kept = |o: &Member| new.0.iter().any(|n| same(o, n));
     let was_in = old.0.iter().any(|n| n.id == id);
-    let alike = |r: &Rules| (r.scheme, r.target_copies, r.copies.clone(), r.owned.clone());
+    let alike = |r: &Rules| {
+        let copies = (r.target_copies, r.copies.clone());
+        (r.scheme, r.zones, copies, r.owned.clone())
+    };
     // (each group there was is there still: the node's own no heavier, no other lighter)
     let weighs = |o: &Group| {
         let now = new.1.groups.iter().find(|g| g.id == o.id);
@@ -544,7 +547,7 @@ fn unheard(lists: &[Vec<u32>], heard: &[u32]) -> Option<(usize, usize)> {
 /// (`Node::nodes_of`), and of a list it went by before (`pull_copies`).
 fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
     let copies = class_of(&rules.copies, stream).map_or(rules.target_copies, |(_, c)| *c);
-    crate::placement::nodes_among(stream, nodes, &rules.groups, copies as usize)
+    crate::placement::nodes_among(stream, nodes, rules, copies as usize)
 }
 
 /// How long after a pass that went on past a page that did not read, and took `took`, the next

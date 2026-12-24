@@ -2433,6 +2433,10 @@ pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
 /// would place its streams over every node.
 pub const PLACEMENT_SCHEME_GROUPS: u8 = 3;
 
+/// Placement groups whose streams are spread over zones too (`Rules::zones`). (4 is not used: a
+/// list of it is refused.)
+pub const PLACEMENT_SCHEME_ZONES: u8 = 5;
+
 /// How a list of nodes places streams: part of the list, so every node that goes by the list
 /// places a stream alike whatever its own config says, and a node that does not know the
 /// scheme refuses the list (`Node::adopt_list`) and does not place streams by another.
@@ -2457,6 +2461,11 @@ pub struct Rules {
     /// integer keys do not read.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
+    /// Each node's failure domain is `region/zone/rack`, and a stream's nodes in its group are
+    /// spread over the group's zones, one a rack (`placement::nodes_by_zone`). False, and left
+    /// out, where a domain is a name that says nothing of another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zones: bool,
 }
 
 /// A placement group: nodes that share streams with one another and with no other node
@@ -2475,6 +2484,7 @@ impl Rules {
     /// release that does not know it refuses the list.
     pub fn scheme_of(&self) -> u8 {
         match (self.groups.is_empty(), self.owned.is_empty()) {
+            _ if self.zones => PLACEMENT_SCHEME_ZONES,
             (false, _) => PLACEMENT_SCHEME_GROUPS,
             (true, false) => PLACEMENT_SCHEME_OWNED,
             (true, true) => PLACEMENT_SCHEME,
@@ -2489,8 +2499,8 @@ impl Rules {
         }
         Err(format!(
             "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, \
-             {PLACEMENT_SCHEME_OWNED} with owned classes, and {PLACEMENT_SCHEME_GROUPS} with \
-             placement groups",
+             {PLACEMENT_SCHEME_OWNED} with owned classes, {PLACEMENT_SCHEME_GROUPS} with \
+             placement groups, and {PLACEMENT_SCHEME_ZONES} with groups and zones",
             self.scheme
         ))
     }
@@ -3138,6 +3148,7 @@ mod props {
                     version,
                     nodes: ids.into_iter().map(member).collect(),
                     rules: Rules {
+                        zones: false,
                         groups: Default::default(),
                         scheme: PLACEMENT_SCHEME,
                         target_copies,
@@ -3572,7 +3583,7 @@ mod props {
         /// list of a release before reads with none.
         #[test]
         fn a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none(owned in prop::collection::btree_map("[a-z]{1,3}/\\*", any::<bool>(), 0..3)) {
-            let r = Rules { scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![] };
+            let r = Rules { zones: false, scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![] };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("owned"), !owned.is_empty());
             prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
@@ -4235,6 +4246,7 @@ mod props {
             }
         ));
         let rules = Rules {
+            zones: false,
             groups: Default::default(),
             scheme: 1,
             target_copies: 2,
@@ -4279,6 +4291,7 @@ mod props {
                 addr: "tcp://h:1".into(),
             }],
             rules: Rules {
+                zones: false,
                 groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 2,
