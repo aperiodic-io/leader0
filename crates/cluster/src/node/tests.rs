@@ -7563,6 +7563,22 @@ mod model_acked {
             let lacks = |i: &usize| nodes[0].local.store.frontier(&other(*i)).contiguous == 0;
             let lacks: Vec<_> = (0..others).filter(lacks).collect();
             assert!(lacks.is_empty(), "{damage}: not repaired: {lacks:?}");
+            // (a pass soon after asks for the page that failed, not for the peer's whole log
+            // again; once its time has come it asks for all of it)
+            let pages = |n: &Node| n.inventory_requests.load(Ordering::Relaxed);
+            let peer = nodes[0].members().peers[0].cfg.id;
+            let soon = crate::clock::now() + Duration::from_secs(3600);
+            nodes[0].past_unread.lock().insert(peer, soon);
+            let was = pages(&nodes[0]);
+            assert!(!nodes[0].repair_pass().await.1.is_empty());
+            assert_eq!(pages(&nodes[0]) - was, 1, "{damage}: the peer's log again");
+            assert_eq!(held(), 0, "{damage}");
+            nodes[0].past_unread.lock().clear();
+            assert!(!nodes[0].repair_pass().await.1.is_empty());
+            assert!(pages(&nodes[0]) - was > 2, "{damage}: never past it");
+            assert!(nodes[0].past_unread.lock().contains_key(&peer));
+            let wait = |s| past_unread_wait(Duration::from_secs(s)).as_secs();
+            assert_eq!([wait(0), wait(2), wait(3600)], [0, 20, 60]);
             nodes[1].local.store.set_failpoint(None);
             std::fs::write(&idx, &whole).unwrap();
             assert_eq!(nodes[0].repair_pass().await.1, Vec::<String>::new());

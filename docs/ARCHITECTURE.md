@@ -236,6 +236,10 @@ taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}`
 stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
 because this node does not hold the stream; an interrupted scan leaves some unexamined).
+While a peer cannot read a log this node lacks, the position in the peer's log stays before it, and
+a pass that goes on to the logs after it reads all of the peer's log from there: it does so again
+only after ten times as long as that took, at most a minute (`past_unread_wait`), and the passes
+between end at the page that failed.
 
 **Metrics**: `leader0_streams_hot`, `leader0_streams_dormant`, `leader0_stream_loads_total`,
 `leader0_stream_evictions_total`, `leader0_stream_load_microseconds_total` (its rate over the
