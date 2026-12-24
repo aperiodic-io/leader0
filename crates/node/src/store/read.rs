@@ -609,9 +609,13 @@ impl Store {
             out.push((x.lsn, l.id.clone(), x.first + x.e.count as u64));
             true
         });
-        let read = read.and(walk);
-        if let Err(e) = read {
-            tracing::error!("reading the index of stream {stream}: {e}");
+        // (as a batch that does not read: nothing read is an error, not the stream's end)
+        if let Err(e) = read.and(walk) {
+            let e = format!("reading the index of stream {stream}: {e}");
+            tracing::error!("{e}");
+            if out.is_empty() {
+                return Err(e);
+            }
         }
         #[cfg(test)]
         if let Some(f) = BEFORE_READ.with(|h| h.borrow_mut().take()) {

@@ -451,6 +451,18 @@ impl Drop for RpcClient {
     }
 }
 
+/// The error a node answered a request with (`Kind::Error`): it is up, and may answer the next.
+#[derive(Debug)]
+pub struct Remote(pub String);
+
+impl std::fmt::Display for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote error: {}", self.0)
+    }
+}
+
+impl std::error::Error for Remote {}
+
 impl RpcClient {
     pub fn start(r: BoxRead, w: BoxWrite) -> RpcClient {
         let (tx, rx) = mpsc::channel::<Frame>(4096);
@@ -625,7 +637,7 @@ impl RpcClient {
     /// A node's answer, or the error it answered with.
     pub fn answer(f: Frame) -> Result<Frame> {
         if f.kind == Kind::Error {
-            bail!("remote error: {}", String::from_utf8_lossy(&f.body));
+            return Err(Remote(String::from_utf8_lossy(&f.body).into()).into());
         }
         Ok(f)
     }
@@ -720,6 +732,17 @@ mod props {
             b.drain(..n);
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// Why: a caller goes on past a node's own error and stops at any other, and shows the
+    /// node's words to whoever asked: an answer of an error is told apart, and says them.
+    #[test]
+    fn an_error_a_node_answers_with_is_told_apart_and_says_what_it_said() {
+        let said = |kind| RpcClient::answer(Frame::new(kind, 1, bytes::Bytes::from("no disk")));
+        let e = said(Kind::Error).unwrap_err();
+        assert!(e.is::<Remote>());
+        assert_eq!(e.to_string(), "remote error: no disk");
+        assert_eq!(&said(Kind::Ack).unwrap().body[..], b"no disk");
     }
 
     /// Why: the shared budget (`Meter`) is what bounds the memory a node gives to requests
