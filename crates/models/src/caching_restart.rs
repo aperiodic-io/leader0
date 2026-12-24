@@ -274,4 +274,62 @@ mod tests {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
     }
+
+    /// Why: the configs of `pr` have one batch, and two of three nodes are as many as half and one.
+    /// Small spaces with a second batch, every node a copy, and a follow before its node told the
+    /// others: over as many states as they had.
+    #[test]
+    fn two_batches_on_two_nodes_and_a_follow_untold_reach_the_states_they_did() {
+        let two = Caching {
+            nodes: 2,
+            batches: 2,
+            ..CACHING
+        };
+        let untold = Caching {
+            tells_first: false,
+            max_cuts: 1,
+            ..CACHING
+        };
+        for (name, m, states) in [("two batches", two, 296_269), ("untold", untold, 24_329)] {
+            let r = check_safety(&m);
+            assert_eq!((r.violated, r.distinct), (None, states), "{name}");
+        }
+    }
+
+    /// Why (`EndCoversAcked`, `every`): more nodes than a reader can do without say that they have
+    /// all of the stream, each lacking an acknowledged batch: the reader is told an end too soon.
+    /// Without the rule a node says so with one peer left to follow, and no more.
+    #[test]
+    fn an_end_told_by_nodes_that_lack_a_batch_is_too_soon() {
+        for (nodes, copies) in [(2, 2), (3, 1), (3, 2), (4, 3)] {
+            let m = Caching {
+                nodes,
+                copies,
+                batches: 2,
+                ..CACHING
+            };
+            for lack in 0..=nodes {
+                let mut s = m.init()[0];
+                s.acked = 0b10;
+                (lack..nodes).for_each(|n| s.synced[n] = 0b10);
+                let want = match lack > nodes - copies as usize {
+                    true => Err("EndCoversAcked"),
+                    false => Ok(()),
+                };
+                assert_eq!(m.check_inv(&s, true), want, "{lack} of {nodes}, {copies}");
+            }
+        }
+        let short = Caching {
+            every: false,
+            ..CACHING
+        };
+        for (behind, every, one_short) in
+            [(0, true, true), (0b10, false, true), (0b110, false, false)]
+        {
+            let mut s = CACHING.init()[0];
+            s.behind[0] = behind;
+            assert_eq!(CACHING.says(&s, 0), every, "{behind:03b}");
+            assert_eq!(short.says(&s, 0), one_short, "{behind:03b}");
+        }
+    }
 }
