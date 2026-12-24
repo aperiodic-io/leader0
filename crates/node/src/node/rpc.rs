@@ -843,7 +843,9 @@ impl<A: Addon> LocalNode<A> {
             !x.unsettled(stream),
             "this node {says} stream {stream:?}: it is new to it since it last settled, or the \
              stream was on more nodes then; or it has heard no peer since it started, or goes by \
-             its config's list of nodes and has not heard a majority of that list go by it"
+             its config's list of nodes and has not heard a majority of that list go by it; or \
+             it ran with write caching (flush_delay_ms) and has not followed each other node of \
+             the stream since it started"
         );
         Ok(())
     }

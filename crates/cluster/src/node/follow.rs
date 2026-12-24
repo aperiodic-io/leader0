@@ -16,7 +16,12 @@ impl<T: Tenancy> NodeOf<T> {
     pub(super) async fn follow_peers(&self, m: &Members) -> (u64, Vec<String>, Ids) {
         let follows = m.peers.iter().cloned().map(|p| async move {
             self.resend_unconfirmed(&p).await;
-            (p.cfg.id, self.repair_peer(&p).await)
+            let told = self.catch_up.told();
+            let r = self.repair_peer(&p).await;
+            if r.is_ok() {
+                self.catch_up.followed(p.cfg.id, told);
+            }
+            (p.cfg.id, r)
         });
         let mut follows = stream::iter(follows).buffer_unordered(FOLLOWS);
         let (mut fetched, mut errors, mut waits) = (0, Vec::new(), Ids::new());

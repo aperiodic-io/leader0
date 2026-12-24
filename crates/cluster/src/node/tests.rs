@@ -2444,6 +2444,47 @@ mod model_fewer {
         }
     }
 
+    /// Why (Caching rules `follows` and `every`): back from a run with write caching, a node says
+    /// it has all of a stream once it followed the stream's other nodes, whether or not a node the
+    /// stream is not on answers: one down for good would keep every reader of every stream waiting.
+    #[tokio::test]
+    async fn a_node_back_from_write_caching_waits_for_a_stream_s_own_nodes_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let member = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 1 + id),
+            group: None,
+        };
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.flush_delay_ms = 60_000;
+        cfg.target_copies = 3;
+        for behind in [false, true] {
+            let n = Node::open(cfg.clone()).await.unwrap();
+            assert_eq!(n.catch_up.behind(), behind);
+            n.looked.store(true, Ordering::Release);
+            let nodes = (0..4).map(member).collect();
+            let m = Members::new(&cfg, 2, nodes, cfg.rules(), &[]).unwrap();
+            *n.members.write() = Arc::new(m);
+            n.since.lock().clear();
+            // (nodes 1 and 2 followed after every other was told, node 3 told alone)
+            (1..4).for_each(|p| n.catch_up.followed(p, Ids::new()));
+            let told = n.catch_up.told();
+            (1..3).for_each(|p| n.catch_up.followed(p, told.clone()));
+            let (mut whole, mut waits) = (0, 0);
+            for stream in (0..200).map(|i| format!("s{i}")) {
+                let on = n.nodes_of(&stream);
+                if on.contains(&0) {
+                    let waited = behind && on.contains(&3);
+                    assert_eq!(n.unsettled(&stream), waited, "{stream} on {on:?}");
+                    *(if waited { &mut waits } else { &mut whole }) += 1;
+                }
+            }
+            assert!(whole > 0 && (waits > 0) == behind, "{whole} {waits}");
+            n.shutdown().await;
+        }
+    }
+
     /// Why: a node its list leaves out sends a client on to where a node of the list says the
     /// stream is. One on its config's list names itself with no address: passed on so, the
     /// client could not reach it. Any other answer names no node, and a client told none of the

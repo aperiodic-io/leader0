@@ -282,6 +282,23 @@ answering it acknowledges nothing (`Unknown`, which a client sends again) and ke
 under the peer timeouts; it does not fall back to its config's list. A new cluster's first
 appends wait one list round trip for this. A node with no peers is not held.
 
+**After a run with write caching** (`flush_delay_ms` > 0) a node may lack batches it confirmed: a
+power loss takes what was not fsynced. So a start whose log the run before wrote with caching (its
+manifest says so, `Stats::was_caching`) serves what it holds, and does not count toward a reader's
+end of a stream until it has followed the log of each other node of that stream
+(`CatchUp`; the Caching model, crates/models/src/caching_restart.rs). Each of them hears of the start
+first, and counts what the node confirmed before it for no append still in flight
+(`Fanout::restarted`): such an append needs another copy, or is answered `Unknown`.
+- **The cost:** after any restart of such a node, a planned one too, "caught up" comes only from the
+  stream's other nodes until it followed them: its first repair pass (`repair_interval_ms`, then the
+  pass), if they all answer. With one of the stream's nodes down as well, a reader of a stream on
+  three nodes is told that too few nodes answered, and a read of a compacted stream's newest
+  values is refused, until that node is back and followed, or the list leaves it out. The node's log
+  says when it begins to wait, and when it followed every other node.
+- **The limit:** a batch is lost if every node it was acknowledged on loses power within the flush
+  delay. And a node started with caching turned off, then again before it followed its peers, no
+  longer knows of the run with caching.
+
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 
 | Phase (as logged) | What it does | What it reads |
