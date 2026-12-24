@@ -929,5 +929,17 @@ mod tests {
             name_fails: false,
         });
         assert_eq!(got.violated, None);
+        // (what a merge loses is seen as the store runs, not at the next open alone)
+        let keep_removals = false;
+        let got = run(
+            Rules {
+                keep_removals,
+                ..ALL
+            },
+            4,
+            0,
+            false,
+        );
+        assert_eq!(got.violated, Some("Durable"));
     }
 }
