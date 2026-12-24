@@ -2,11 +2,11 @@
 // node, from the stream's nodes, the one read last first; an empty poll is the end only when
 // enough of them say so (EndCoversAcked).
 
-import type { Client, Quorum } from "./client.ts";
+import { type Client, needOf, type Quorum } from "./client.ts";
 import { Cursor } from "./cursor.ts";
 import { ClosedError, InvalidArgumentError, Leader0Error, ProtocolError, TransportError } from "./errors.ts";
-import { asU64 } from "./json.ts";
-import { type Event, K, MAX_CURSOR_LOGS, MAX_NAME, ctlCursorAt, ctlReadCursor, cursorFromJson, takeBatches } from "./wire.ts";
+import { asU64, isObject, parseJson } from "./json.ts";
+import { type Event, K, MAX_CURSOR_LOGS, MAX_NAME, type StartAnswer, ctlCursorAt, ctlReadCursor, cursorFromJson, startAt, takeBatches } from "./wire.ts";
 
 /** Where a new consumer starts. */
 export type Start =
@@ -154,9 +154,32 @@ export class Consumer {
   }
 }
 
-/** The cursor at a time (`resolve`): the first batch logged at or after timeMs (2^64-1: the end). */
+/**
+ * Where a reader that starts at a time starts (2^64-1: the end; Rust's Client::cursor_at), from as
+ * many of the stream's nodes as meet every two that acknowledged a batch: one node behind, or that
+ * holds nothing of the stream yet, answers a start before events logged long before that time
+ * (crates/models/src/start_time.rs, rule `quorum`).
+ */
 async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Cursor> {
-  const { doc } = await c.control(c.preferred(stream), ctlCursorAt(stream, asU64(timeMs) ?? END));
-  if (doc.op !== "cursor") throw new ProtocolError("leader0: unexpected answer to cursor_at");
-  return cursorFromJson(doc.cursor);
+  const { its, total } = await c.readers(stream, c.preferred(stream));
+  // (of the stream's nodes, not of those of them this client was given; 0: no node said, and it is
+  // on as many as this client's)
+  const need = Math.min(needOf(total || its.length), its.length);
+  const req = ctlCursorAt(stream, asU64(timeMs) ?? END);
+  const answers: StartAnswer[] = [];
+  let last: unknown;
+  for (const i of its) {
+    try {
+      const f = await c.call(i, K.Control, req);
+      const doc = f.kind === K.ControlResp ? parseJson(f.body) : undefined;
+      if (!isObject(doc) || doc.op !== "cursor") throw new ProtocolError("leader0: unexpected answer to cursor_at");
+      const [at, gaps, taken] = [doc.cursor, doc.gaps ?? [], doc.taken ?? []].map(cursorFromJson);
+      answers.push({ at, gaps, taken });
+    } catch (e) {
+      if (e instanceof ClosedError) throw e;
+      last = e;
+    }
+    if (answers.length === need) return startAt(answers);
+  }
+  throw last; // (as it came: a caller tries again what did not answer, not a refusal)
 }
