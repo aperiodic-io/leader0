@@ -14,6 +14,13 @@ impl<A: Addon> LocalNode<A> {
     /// (`Copies::drive`), drops the gate, and executes the remaining actions (`Acked`,
     /// `GoneBelow`, `StoreBatch`, `Observe(Held)`, `Reply`) in order.
     pub async fn owned_control(&self, c: Control) -> Result<ControlResp> {
+        self.owned_asked(c, false).await
+    }
+
+    /// `owned_control`; a look (`Control::Owned`) with `whole` is answered the whole log the
+    /// copy names, not the runs it holds alone: its mark and its checkpoint may lie past those,
+    /// and are of the log's (what a settling node takes of them: `decide::pulled`).
+    pub async fn owned_asked(&self, c: Control, whole: bool) -> Result<ControlResp> {
         let (Control::Promise { stream, .. }
         | Control::Own { stream, .. }
         | Control::Owned { stream }) = &c
@@ -147,15 +154,7 @@ impl<A: Addon> LocalNode<A> {
                 };
                 self.execute_replica(&stream, engine, actions, own).await?
             }
-            _ => {
-                let id = self.owned.next_id();
-                let inc = self.owned.incarnation();
-                let copy = self.owned.get(&stream)?;
-                let mut engine = crate::owned::replica::Replica::new(inc, copy);
-                let actions = engine.step(crate::owned::replica::Event::Owned { id });
-                self.execute_replica(&stream, engine, actions, false)
-                    .await?
-            }
+            _ => self.copy_of(&stream, whole).await?,
         };
         let (fence, log, held, acked, refused, ckpt, _gone) =
             answer.copy_fields().context("not an owner's request")?;
@@ -170,6 +169,15 @@ impl<A: Addon> LocalNode<A> {
             lists: vec![],
             floor,
         })
+    }
+
+    /// This node's copy as a look reads it: the runs it holds, or with `whole` every run.
+    async fn copy_of(&self, stream: &str, whole: bool) -> Result<crate::owned::replica::Answer> {
+        let id = self.owned.next_id();
+        let copy = self.owned.get(stream)?;
+        let mut engine = crate::owned::replica::Replica::new(self.owned.incarnation(), copy);
+        let actions = engine.step(crate::owned::replica::Event::Owned { id, whole });
+        self.execute_replica(stream, engine, actions, whole).await
     }
 
     /// Whether no owner may write `stream`, by its class (`StreamConfig::no_owner`).

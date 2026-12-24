@@ -5735,6 +5735,11 @@ others settled without a node (they know of none: a known gap, `spec/OWNED-CONFI
 A known limit, kept as a config that fails (`MC_owned_config_holders_silent`, `ExclusiveMode`): every node
 that held a stream under an earlier list is silent as a node settles without it, and a claim they
 promised completes beside a plain batch it acknowledged.
+A known limit of liveness, not modelled: a claim that hears no owner's log needs every node of the
+stream. Nodes that settled with nothing of a stream name none, so while the one node of its list that
+holds the log is down a claim is refused, and goes through once it is back. Nothing is lost
+(`model_owner_shrunk::nodes_with_nothing_of_a_stream_claim_it_only_with_the_node_that_has_it`,
+crates/cluster/tests/owned.rs).
 
 ## What a reader is told while a list changes a stream's copies: `ListChange` (`crates/models/src/lists.rs`)
 

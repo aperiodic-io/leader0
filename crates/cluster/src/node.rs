@@ -2240,7 +2240,7 @@ impl<T: Tenancy> NodeOf<T> {
         if promise {
             self.forgot_none_of(&stream).await?;
         }
-        let mut answer = self.local.owned_control(c).await?;
+        let mut answer = self.local.owned_asked(c, look).await?;
         if let ControlResp::Copy { lists: l, .. } = &mut answer {
             // (named after the durable step: if the node adopted a newer list while an old
             // owner's request was being stored, the reply names it, so that owner's
