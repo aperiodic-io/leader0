@@ -379,12 +379,14 @@ mod model_list_pull {
     async fn a_node_names_the_newest_list_before_its_own_it_knows_of() {
         let d = tempfile::tempdir().unwrap();
         let (node, nodes, _asked) = scripted(d.path()).await;
-        let of = |version| Listed {
-            version,
-            nodes: nodes.clone(),
-            rules: rules(),
-        };
         let named = || node.members().before.as_deref().map(|b| b.version);
+        // (two lists of version 7, in the order the node takes them: by a hash of them, which
+        // the peer's port is in)
+        let mut other = nodes.clone();
+        other[1].domain = "other".into();
+        let mut both = [nodes.clone(), other];
+        both.sort_by_key(|n| rank(7, n, &rules()));
+        let [nodes, newer] = both;
         for (version, before, want) in [
             // (from its config's list, which is before none)
             (1, None, None),
@@ -392,19 +394,17 @@ mod model_list_pull {
             (4, Some(2), Some(3)),
             (7, Some(6), Some(6)),
         ] {
+            let of = |version| Listed {
+                version,
+                nodes: nodes.clone(),
+                rules: rules(),
+            };
             let before = before.map(|v| Box::new(of(v)));
             let took = node.adopt_after(version, nodes.clone(), rules(), before);
             assert!(took.await.unwrap());
             assert_eq!(named(), want, "on list {version}");
         }
         // (another list of version 7 was not before this one: what was before that was)
-        let other = (0..99).map(|i| {
-            let mut other = nodes.clone();
-            other[1].domain = format!("b{i}");
-            other
-        });
-        let mut newer = other.filter(|o| rank(7, o, &rules()) > rank(7, &nodes, &rules()));
-        let newer = newer.next().unwrap();
         assert!(node.adopt_list(7, newer, rules()).await.unwrap());
         assert_eq!(named(), Some(6));
     }

@@ -25,6 +25,7 @@ pub use std::time::{Duration, Instant};
 pub mod archive;
 pub mod churn;
 pub mod conns;
+pub mod copy;
 pub mod damage;
 pub mod drain;
 pub mod export;
@@ -239,6 +240,9 @@ pub struct Mesh {
     pub old_cert: Vec<u8>,
     /// The sizes of the large events a scenario sent.
     pub large: Vec<usize>,
+    /// Another cluster, and the token its prefix is suspended under (features/copy.feature).
+    pub other: Option<Box<Mesh>>,
+    pub token_there: Option<String>,
     /// The batch a writer appended, which a scenario sends again or forges against.
     pub appended: Option<Bytes>,
     /// The node a scenario killed, to start again.
@@ -5724,6 +5728,24 @@ pub async fn gauge(w: &Mesh, node: usize, name: &str) -> f64 {
         .find(|l| l.starts_with(&format!("{name} ")));
     let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
     line[name.len() + 1..].parse().unwrap()
+}
+
+#[then(
+    regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) open connections to peers and (\d+) peers up$"
+)]
+pub async fn peer_links(w: &mut Mesh, secs: u64, i: usize, open: f64, up: usize) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let links = gauge(w, i, "leader0_peer_links").await;
+        let m = scrape(w, i).await;
+        let ups = m.lines().filter(|l| l.starts_with("leader0_peer_up{"));
+        let ups = ups.filter(|l| l.ends_with(" 1")).count();
+        if (links, ups) == (open, up) {
+            return;
+        }
+        assert!(Instant::now() < end, "{links} open connections, {ups} up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// `leader0_control_stopped`: this node's part of the control plane stopped for good.
