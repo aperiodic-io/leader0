@@ -533,6 +533,20 @@ volume is about what streams retain beyond the newest segments per cap's worth w
 RAM: the copies of a pass stay in RAM as the active segment's batches do, until absorbed; the
 old records' LSNs are held until their segment is dropped (the same pass).
 
+**One event's read.** Nodes trim one by one, each by its own clock and bytes, so what one has let go
+another may still hold. `MeshClient::read_event` (`ClientExt::event`, and `Control::ReadEvent`
+through the gateway) asks the nodes in turn and gives the event if one answers with it in time. If
+none does, the answer is the one that says most: a refusal (the event is damaged or larger than a
+frame, or the node cannot say: an error the reader can retry), then "gone", then that a node lacks
+it. "Gone" means that a node's retention took it and no node that answered holds it.
+
+"In time" is the client's timeout, and through the gateway two thirds of it (the tenant's own client
+is waiting), from the start of the read. With nothing said by then, the first answer after it is
+taken. So a node that is down, slower than that, or not asked yet behind such nodes is not told
+apart from one that trimmed: if it alone still holds the event, the reader hears "gone" where
+another node trimmed it, an error where the others lack it, and gets the event once that node
+answers in time.
+
 ## Stream classes: retention for streams no config names
 
 A stream per session cannot be named in a node's config. A `streams` key ending in `*` is a
