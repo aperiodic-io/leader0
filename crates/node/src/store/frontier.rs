@@ -338,6 +338,27 @@ impl Store {
         g.lags.set(reader, under, || ends, at);
     }
 
+    /// Follows the logs of each dormant stream `under` names a count for, their ends from one
+    /// walk of the summaries: a start's, whose positions come next (`read_to`), a read each
+    /// otherwise. A stream it leaves out (in RAM, with retired logs) is read there.
+    pub fn read_all(&self, under: impl Fn(&str) -> Option<crate::lag::Under>) {
+        let mut g = self.inner.lock();
+        let Inner { lags, streams, .. } = &mut *g;
+        let read = self.db.each(|name, s| {
+            if s.retired || streams.contains_key(name) {
+                return;
+            }
+            if let Some(under) = under(name) {
+                let ends = s.logs.into_iter().map(|l| log_of(name, l));
+                let ends = ends.map(|l| (l.id.clone(), Self::frontier_of(&l).high));
+                lags.open(name, under, ends.collect());
+            }
+        });
+        if let Err(e) = read {
+            tracing::error!("{e}");
+        }
+    }
+
     /// The group has no position in the stream any more.
     pub fn unread(&self, group: &str, stream: &str) {
         self.inner.lock().lags.drop(group, stream);

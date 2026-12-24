@@ -438,8 +438,15 @@ impl<A: Addon> LocalNode<A> {
                 rec.at(replayed);
             }
         }
-        if let Some(m) = compact.get(POSITIONS) {
-            for key in m.keys() {
+        if let Some(m) = compact.get(POSITIONS).filter(|m| !m.is_empty()) {
+            rec.phase("reader positions", "positions", m.len() as u64);
+            let read: HashSet<&str> = m.keys().filter_map(|k| Some(position_of(k)?.1)).collect();
+            store.read_all(|stream| {
+                let key = || cfg.stream(stream).map(|(k, _)| k);
+                (read.contains(stream)).then(|| crate::lag::Under::of(stream, key()))
+            });
+            for (key, n) in m.keys().zip(1..) {
+                rec.at(n);
                 count_position(&store, &cfg, m, key);
             }
         }

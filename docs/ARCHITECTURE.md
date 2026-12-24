@@ -287,6 +287,7 @@ A node serves once `Node::open` is done. Its phases, in order, each single-threa
 | `index replay` | `Store::open`: the log's index from the checkpoint's `cold_end` on (the unabsorbed segments); without a checkpoint, all of it | 40 B a record and its key; a segment's by-key run for a log once to learn its sequences (and once more when a writer's frontier walks through it), and only for a log whose batches arrived out of sequence |
 | `deletes` | Applies the deletes the log still holds, again | Their records |
 | `compacted replay` | Each compacted stream's batches the log holds (and the positions') | Those batches |
+| `reader positions` | The end of each stream a reader group has a position in, from one walk of the summaries, and each position's lag (only where there are positions) | Those positions |
 | `dedup window` | The batches appended within `dedup_window_ms`: their dedup ids (none with dedup off, the default) | Those batches |
 
 The checkpoint is written at the end of each retention pass and at the end of a start. A node
@@ -1154,12 +1155,17 @@ group and stream, and nothing said who wrote how much.
 
 **Readers, per class** (`Node::metrics`). A position on a class's stream is counted under the
 class: `leader0_class_positions{stream="acme/*"}` and `leader0_class_lag_events{stream="acme/*"}`,
-one series each however many streams and groups the class has. The lag is that of the class's
-streams in RAM: a scrape loads no stream from disk, and an idle stream's readers are either
-caught up or will show when it is next written or read. A stream the config names keeps
+one series each however many streams and groups the class has. A stream the config names has
 `leader0_group_lag_events{group,stream}` and `leader0_group_commit_age_seconds`, as
-a Kafka deployment's alerts expect, and so does a stream no config covers: a deployment with
+a Kafka deployment's alerts expect, and so does a stream no config covers, up to 1,000 positions
+in all: the config's own streams first, then by name. The positions past those are counted
+together, `leader0_unnamed_positions` and `leader0_unnamed_lag_events`: a deployment with
 sessions gives them a class (`"*"` covers every stream).
+
+The counts are kept, not taken: a position moves them as it is committed, expires or is deleted,
+and a batch as it lands, under the store's lock (`crates/node/src/lag.rs`). A scrape walks no
+position and wakes no stream, and the lag it says is that of streams out of RAM too: their ends
+are read from their summaries once, at a stream's first position and at the node's start.
 
 **Traffic, per token.** `leader0_token_{appends,append_bytes,requests,sent_bytes,refused}_total`,
 labelled with the token's prefixes (`token="acme/"`; the unscoped token is `token="*"`), never
@@ -1182,14 +1188,12 @@ expired position from the log, and the next pass drops it again. Kept: positions
 without an age limit, and positions from a snapshot of the format before commit times.
 
 Limits.
-- A scrape still visits every position the node holds (a prefix match each); the series are
-  bounded, the work is by positions (`Limitation:` in the code).
-- A stream no class covers and no config names keeps a series per group, and its positions do
-  not expire.
+- The positions of a stream no class covers and no config names do not expire.
 - The counters are since the node started, per node. A cluster-wide total, and a bill, are the
   gateway's (plan item C4).
 
-Tests: `node::props_metrics` (the series of a scrape against the rule spelled out, as a
+Tests: `lag::model` and `node::model_lag` (the counts against a walk of every position, after every
+step of a node), `node::props_metrics` (the series of a scrape against the rule spelled out, as a
 property; position expiry against a reference through restarts; a scrape that loads no stream;
 each token's counters; trims and deletes) and `features/metrics.feature` (real node processes:
 as many series at 25 sessions as at 5, a tenant's traffic under its prefix on each node, a

@@ -5653,6 +5653,31 @@ pub async fn sessions(w: &mut Mesh, n: usize, batches: u64, prefix: String, node
     }
 }
 
+/// The streams the node read back from disk so far, by a scrape: that one's own are in the next.
+fn loads(m: &str) -> u64 {
+    (m.lines())
+        .find_map(|l| l.strip_prefix("leader0_stream_loads_total ")?.parse().ok())
+        .expect("the loads")
+}
+
+#[then(
+    regex = r"^a scrape of node (\d+) names (\d+) readers' lag, counts (\d+) more and wakes no stream$"
+)]
+pub async fn named_readers(w: &mut Mesh, node: usize, named: usize, more: u64) {
+    let m = scrape(w, node).await;
+    let lags: Vec<&str> = (series_of(&m).into_iter())
+        .filter(|l| l.starts_with("leader0_group_lag_events{"))
+        .collect();
+    assert_eq!(lags.len(), named, "readers named");
+    let line = format!("leader0_unnamed_positions {more}");
+    assert!(
+        series_of(&m).contains(&line.as_str()),
+        "no {line:?} in\n{m}"
+    );
+    let again = scrape(w, node).await;
+    assert_eq!(loads(&again), loads(&m), "streams a scrape read back");
+}
+
 #[then(regex = r#"^node (\d+)'s metrics count (\d+) positions under class "([\w/*-]+)"$"#)]
 pub async fn class_positions(w: &mut Mesh, node: usize, n: usize, class: String) {
     let m = scrape(w, node).await;

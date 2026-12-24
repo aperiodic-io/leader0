@@ -1,6 +1,6 @@
 # Proposal: 500,000 streams on one node
 
-Status: approved, 2026-12-23 ([Decisions](#decisions)). PRs 1, 2 and 15 are built. Lines are of `95ba370`. Every number is
+Status: approved, 2026-12-23 ([Decisions](#decisions)). PRs 1, 2, 10 and 15 are built. Lines are of `95ba370`. Every number is
 measured, with its command [below](#how-it-was-measured), unless marked *code* (read, not run) or
 *estimate*.
 
@@ -202,7 +202,7 @@ walk is.
 | | **Metrics and positions** | | | |
 | 7 | Every append takes the compaction lock, which 8 and 9 hold while they walk every position | positions | `node/append.rs:30` | 2 |
 | 8 | Every retention pass encodes all positions into one value and writes it, changed or not | positions | `write_snapshots`, `node/read.rs:176` | 11 |
-| 9 | A scrape copies every position; on a stream no class covers it also wakes the stream, for two series of its own | positions | `node/metrics.rs:210` | 10 |
+| 9 | (Fixed by PR 10.) A scrape copies every position; on a stream no class covers it also wakes the stream, for two series of its own | positions | `node/metrics.rs:210` | 10 |
 | | **Moving streams** | | | |
 | 10 | A hand-off is one stream at a time, one peer at a time, and stops repair | streams that move | `hand_off_stream`, `cluster/src/node.rs:3176` | 12 |
 | 11 | A replaced node follows one log a request | streams | `follow_peers`; scale-out's section 10 | none |
@@ -385,6 +385,10 @@ outside a class are named up to 1,000 series, and past that counted together, as
 will say. *Property test:* the counts equal a walk's after any commits, expiries and deletes.
 *Scenario:* `metrics.feature`, 1,001 streams with a position and no class: dormant ones stay dormant
 across a scrape. *Proof:* 1.6 s to under 0.1, and a scrape no longer moves the ack.
+*Built:* a scrape of 500,000 streams with a position each takes 0.03 s where it took 1.0 to 1.4 on the
+same machine; the ack, 143 to 271 ms p99 before and after, is held by other costs. The counts take about 100
+MiB at 500,000 positions, and a start reads those streams' ends, 5.2 s where it took 3.7. The two
+walks of cost 21 stay: the whole scrape is under its target with them, and each hold under its own.
 
 **11. Positions.** A row a key in `streams.redb`, written for the keys that changed since the last
 pass, in place of one value with all of them, 52 MB each pass at 500,000 positions. "Only if

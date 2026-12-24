@@ -4,7 +4,8 @@
 //! of a log and what its readers lag by change in one hold.
 
 use crate::proto::LogId;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// What a stream's positions are counted under. In the order they are named in.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,28 +44,66 @@ struct Bucket {
     streams: BTreeSet<Box<str>>,
 }
 
-/// A stream that has a position.
+/// A stream that has a position: under 300 bytes with one log and one group, of which a node
+/// may hold 500,000, so each list is one allocation of the size it needs.
 struct Read {
-    under: Under,
-    /// Its writer logs, each with the end of what the node holds of it.
-    logs: Vec<(Box<str>, u64, u64)>,
-    /// Each group's position in those logs, in their order (0 past its end).
-    groups: BTreeMap<Box<str>, Vec<u64>>,
+    under: Arc<Under>,
+    /// Its writer logs, by writer and epoch.
+    logs: Vec<End>,
+    /// The groups with a position in it, by name.
+    groups: Vec<Arc<str>>,
+}
+
+/// A writer log: the end of what the node holds of it, and the position in it of each group
+/// that has one there, by name (0 for the others). A batch moves its own log's end alone, so
+/// what it costs is by that log's readers, not the stream's logs.
+struct End {
+    writer: Box<str>,
+    epoch: u64,
+    end: u64,
+    at: Vec<(Arc<str>, u64)>,
+}
+
+impl End {
+    fn of(&self, group: &str) -> Result<usize, usize> {
+        self.at.binary_search_by(|(g, _)| (**g).cmp(group))
+    }
+
+    fn lag(&self, group: &str) -> u64 {
+        let at = self.of(group).map_or(0, |i| self.at[i].1);
+        self.end.saturating_sub(at)
+    }
+
+    /// What `groups` groups lag by here, all together.
+    fn lags(&self, groups: usize) -> u64 {
+        let read = self.at.iter().map(|(_, at)| self.end.saturating_sub(*at));
+        read.sum::<u64>() + self.end * (groups - self.at.len()) as u64
+    }
 }
 
 impl Read {
+    /// Where the log is, put there if it is new.
     fn log(&mut self, writer: &str, epoch: u64) -> usize {
-        let at = (self.logs.iter()).position(|(w, e, _)| **w == *writer && *e == epoch);
-        at.unwrap_or_else(|| {
-            self.logs.push((writer.into(), epoch, 0));
-            self.logs.len() - 1
+        let key = |l: &End| (*l.writer).cmp(writer).then(l.epoch.cmp(&epoch));
+        self.logs.binary_search_by(key).unwrap_or_else(|i| {
+            self.logs.reserve_exact(1);
+            let (end, at) = (0, vec![]);
+            let writer = writer.into();
+            self.logs.insert(
+                i,
+                End {
+                    writer,
+                    epoch,
+                    end,
+                    at,
+                },
+            );
+            i
         })
     }
 
-    fn lag(&self, at: &[u64]) -> u64 {
-        let at = at.iter().chain(std::iter::repeat(&0));
-        let behind = self.logs.iter().zip(at);
-        behind.map(|((.., end), at)| end.saturating_sub(*at)).sum()
+    fn lag(&self, group: &str) -> u64 {
+        self.logs.iter().map(|l| l.lag(group)).sum()
     }
 }
 
@@ -74,7 +113,9 @@ pub type Named = (String, String, u64);
 #[derive(Default)]
 pub struct Lags {
     streams: HashMap<Box<str>, Read>,
-    under: BTreeMap<Under, Bucket>,
+    under: BTreeMap<Arc<Under>, Bucket>,
+    /// The groups' names, one of each however many streams a group reads.
+    names: HashSet<Arc<str>>,
 }
 
 impl Lags {
@@ -93,32 +134,58 @@ impl Lags {
         at: &[(String, u64, u64)],
     ) {
         if !self.has(stream) {
-            let mut r = Read {
-                under: under(),
-                logs: vec![],
-                groups: BTreeMap::new(),
-            };
-            for (l, end) in ends() {
-                r.logs.push((l.writer.into(), l.epoch, end));
-            }
-            let b = self.under.entry(r.under.clone()).or_default();
-            if !matches!(r.under, Under::Class(_)) {
-                b.streams.insert(stream.into());
-            }
-            self.streams.insert(stream.into(), r);
+            self.open(stream, under(), ends());
         }
         self.unset(group, stream, false);
+        let group = match self.names.get(group) {
+            Some(g) => g.clone(),
+            None => {
+                let g: Arc<str> = group.into();
+                self.names.insert(g.clone());
+                g
+            }
+        };
         let r = self.streams.get_mut(stream).expect("just put there");
-        let mut v = vec![];
         for (w, e, s) in at {
             let i = r.log(w, *e);
-            v.resize(v.len().max(i + 1), 0);
-            v[i] = *s;
+            let l = &mut r.logs[i];
+            match l.of(&group) {
+                Ok(i) => l.at[i].1 = *s,
+                Err(i) => {
+                    l.at.reserve_exact(1);
+                    l.at.insert(i, (group.clone(), *s));
+                }
+            }
         }
-        let lag = r.lag(&v);
-        r.groups.insert(group.into(), v);
+        let lag = r.lag(&group);
+        let i = r.groups.partition_point(|g| *g < group);
+        r.groups.reserve_exact(1);
+        r.groups.insert(i, group);
         let c = &mut self.under.get_mut(&r.under).expect("its bucket").count;
         (c.positions, c.lag) = (c.positions + 1, c.lag + lag);
+    }
+
+    /// Follows the stream's logs, whose ends are `ends`, for the positions `set` next.
+    pub fn open(&mut self, stream: &str, under: Under, ends: Vec<(LogId, u64)>) {
+        let under = Arc::new(under);
+        let under = match self.under.get_key_value(&under) {
+            Some((k, _)) => k.clone(),
+            None => under,
+        };
+        let b = self.under.entry(under.clone()).or_default();
+        if !matches!(*under, Under::Class(_)) {
+            b.streams.insert(stream.into());
+        }
+        let mut r = Read {
+            under,
+            logs: vec![],
+            groups: vec![],
+        };
+        for (l, end) in ends {
+            let i = r.log(&l.writer, l.epoch);
+            r.logs[i].end = end;
+        }
+        self.streams.insert(stream.into(), r);
     }
 
     /// The group has no position in the stream any more (it expired, or was deleted).
@@ -131,9 +198,15 @@ impl Lags {
             return;
         };
         let b = self.under.get_mut(&r.under).expect("its bucket");
-        if let Some(at) = r.groups.remove(group) {
+        if let Ok(i) = r.groups.binary_search_by(|g| (**g).cmp(group)) {
             b.count.positions -= 1;
-            b.count.lag -= r.lag(&at);
+            b.count.lag -= r.lag(group);
+            r.groups.remove(i);
+            for l in &mut r.logs {
+                if let Ok(i) = l.of(group) {
+                    l.at.remove(i);
+                }
+            }
         }
         if last && r.groups.is_empty() {
             b.streams.remove(stream);
@@ -141,6 +214,10 @@ impl Lags {
                 self.under.remove(&r.under);
             }
             self.streams.remove(stream);
+        }
+        // (its name, once it has a position nowhere)
+        if last && (self.names.get(group)).is_some_and(|g| Arc::strong_count(g) == 1) {
+            self.names.remove(group);
         }
     }
 
@@ -150,12 +227,11 @@ impl Lags {
             return;
         };
         let i = r.log(&log.writer, log.epoch);
-        let was = std::mem::replace(&mut r.logs[i].2, end);
+        let was = r.logs[i].lags(r.groups.len());
+        r.logs[i].end = end;
+        let is = r.logs[i].lags(r.groups.len());
         let c = &mut self.under.get_mut(&r.under).expect("its bucket").count;
-        for at in r.groups.values() {
-            let at = at.get(i).copied().unwrap_or(0);
-            c.lag = c.lag + end.saturating_sub(at) - was.saturating_sub(at);
-        }
+        c.lag = c.lag + is - was;
     }
 
     /// Each class's count (`tenant`: whether the tenant of a name has a class, counted under
@@ -169,7 +245,7 @@ impl Lags {
     ) -> (BTreeMap<String, Count>, Vec<Named>, Count) {
         let (mut classes, mut named, mut rest) = (BTreeMap::new(), vec![], Count::default());
         for (under, b) in &self.under {
-            match under {
+            match &**under {
                 Under::Class(k) => _ = classes.insert(k.clone(), b.count),
                 Under::Tenant(t) if !t.is_empty() && tenant(t) => {
                     classes.insert(format!("{t}*"), b.count);
@@ -182,8 +258,8 @@ impl Lags {
                             break;
                         }
                         let r = &self.streams[stream];
-                        for (group, at) in r.groups.iter().take(max - named.len()) {
-                            let lag = r.lag(at);
+                        for group in r.groups.iter().take(max - named.len()) {
+                            let lag = r.lag(group);
                             (rest.positions, rest.lag) = (rest.positions - 1, rest.lag - lag);
                             named.push((group.to_string(), stream.to_string(), lag));
                         }
@@ -297,6 +373,8 @@ mod model {
                 prop_assert_eq!(got, (classes, others, rest));
                 let streams: BTreeSet<_> = at.keys().map(|k| k.0).collect();
                 prop_assert_eq!(lags.streams.len(), streams.len(), "no stream is kept for none");
+                let groups: BTreeSet<_> = at.keys().map(|k| k.1).collect();
+                prop_assert_eq!(lags.names.len(), groups.len(), "nor a group's name");
             }
         }
     }

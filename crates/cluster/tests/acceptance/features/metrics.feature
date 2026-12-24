@@ -31,6 +31,20 @@ Feature: A node's metrics and its readers' positions do not grow with the number
     And node 0's metrics count no wait for a dedup lock, which it was not configured for
 
   @community
+  Scenario: A scrape names a thousand readers of streams no class covers, counts the rest and wakes no idle stream
+    Each had two series of its own, and each scrape woke all of their streams to count their
+    lag, under the lock appends wait for. The lag of an idle stream's readers is said all the
+    same, from the node's start on.
+    Given a 1-node cluster of nodes limited to 512 MiB of memory each, with 1 MiB segments and:
+      | hot_streams_bytes | 262144 |
+    When 1003 sessions of 3 batches are written under "free/" and a reader group commits a position in each through node 0
+    And 2000 streams named "m/" each get a batch of 1000 bytes with 1 copy, 512 in flight
+    Then node 0 holds at least 1500 streams only on disk
+    And a scrape of node 0 names 1000 readers' lag, counts 3 more and wakes no stream
+    When node 0 is killed and restarted
+    Then a scrape of node 0 names 1000 readers' lag, counts 3 more and wakes no stream
+
+  @community
   Scenario: Clients that connect to the metrics port and send nothing do not hold it
     The metrics port takes no token. A client that connected and sent nothing held a task of
     the node for good, and as many as it opened.
