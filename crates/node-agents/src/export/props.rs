@@ -7,6 +7,7 @@ use leader0_node::node::NodeConfig;
 use leader0_node::store::now_ms;
 use leader0_wire_agents::extents::{Encoder, Extents};
 use proptest::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// The agents' node, whose exporter is `Exporter<Traces>`.
@@ -692,7 +693,7 @@ async fn spans_export_as_an_otel_traces_table() {
     let of = |i: u8, at: Option<i64>, name: &str| {
         let (_, r) = (rows.iter())
             .find(|(_, r)| {
-                r.cols[trace] == id(i) && r.cols[start].clone().and_then(Val::long) == at
+                r.cols[trace] == id(i) && r.cols[start].as_ref().and_then(Val::long) == at
             })
             .unwrap();
         r.cols[col(name)].clone()
@@ -759,7 +760,7 @@ async fn spans_export_as_an_otel_traces_table() {
             .map(|r| r.cols[start].clone())
             .collect();
         let mut sorted = starts.clone();
-        sorted.sort_by_key(|v| v.clone().and_then(Val::long));
+        sorted.sort_by_key(|v| v.as_ref().and_then(Val::long));
         assert_eq!(starts, sorted, "{f}");
         let r = SerializedFileReader::new(bytes).unwrap();
         let schema = r.metadata().file_metadata().schema_descr();
@@ -1824,7 +1825,7 @@ async fn the_trace_tables_are_sorted_and_filtered_for_their_queries() {
                 .map(|r| r.cols[start].clone())
                 .collect();
             let mut sorted = starts.clone();
-            sorted.sort_by_key(|v| v.clone().and_then(Val::long));
+            sorted.sort_by_key(|v| v.as_ref().and_then(Val::long));
             assert_eq!(starts, sorted);
         }
     }

@@ -1982,6 +1982,7 @@ dependencies = [
  "futures",
  "leader0-object",
  "leader0-storage",
+ "leader0-tables",
  "leader0-wire",
  "libc",
  "litemap",
@@ -2019,6 +2020,7 @@ dependencies = [
  "leader0-node",
  "leader0-object",
  "leader0-storage",
+ "leader0-tables",
  "leader0-wire",
  "leader0-wire-agents",
  "parquet",
@@ -2137,6 +2139,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "turmoil",
+]
+
+[[package]]
+name = "leader0-tables"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "parquet",
+ "proptest",
+ "xxhash-rust",
+ "zstd 0.14.4",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ a new prefix and a fresh export.
 - **Delta stays the default.** It has the full lifecycle (deletes, retention, compaction,
   checkpoints, shared writers, `Ext` hooks) and the longest acceptance and model history.
 - **Choose Iceberg when engines or catalog tooling want Iceberg.** The native v2 writer uses the
-  node's own Parquet writer and `apache-avro` (no Arrow or Iceberg runtime in the node). It
+  node's own Parquet writer (`crates/tables`) and `apache-avro` (no Arrow or Iceberg runtime in the node). It
   writes identity partitions (topic, key, day, hour), typed scalar columns, dedup, stream
   deletes, remote retention and compaction. DuckDB's `iceberg_scan` and the Apache Iceberg Rust
   0.10.1 reader both read the result.

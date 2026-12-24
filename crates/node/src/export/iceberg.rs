@@ -1121,13 +1121,7 @@ impl<X: Ext> Exporter<X> {
         rows: &[Row],
     ) -> Result<IceFile> {
         let layout = self.cfg.layout();
-        let bytes = write_parquet(
-            rows,
-            &self.cfg.columns,
-            self.level(),
-            None,
-            Some((part, &layout)),
-        );
+        let bytes = write_parquet(rows, &self.cfg.columns, self.level(), Some((part, &layout)));
         let bytes = bytes?;
         let max_epoch = rows.iter().map(|r| r.epoch).max().unwrap_or(0);
         let max_accept_ms = rows.iter().map(|r| r.accept_ms).max().unwrap_or(0);
@@ -2990,13 +2984,7 @@ pub(super) mod model_iceberg {
             "columns": [{"name": "m", "from": {"json": "/m"}, "type": "map"}]
         }))?;
         let layout = mapcfg.layout();
-        let p0 = Part {
-            topic: "t".into(),
-            key: None,
-            dt: "2020-01-01".into(),
-            hr: None,
-        };
-        assert!(iceberg_parquet_schema(&mapcfg.columns, &p0, &layout).is_err());
+        assert!(iceberg_fields(&mapcfg.columns, &layout).is_err());
 
         // Schema, metadata and Avro manifest round trips; damaged bytes are refused.
         let cfg: ExportConfig = serde_json::from_value(serde_json::json!({
@@ -4086,18 +4074,8 @@ mod props_iceberg_mutants {
             ],
         }))
         .unwrap();
-        let p = Part {
-            topic: "t".into(),
-            key: None,
-            dt: "d".into(),
-            hr: Some(1),
-        };
-        let t = iceberg_parquet_schema(&cfg.columns, &p, &cfg.layout()).unwrap();
-        let ids: Vec<i32> = t
-            .get_fields()
-            .iter()
-            .map(|f| f.get_basic_info().id())
-            .collect();
+        let t = iceberg_fields(&cfg.columns, &cfg.layout()).unwrap();
+        let ids: Vec<i32> = t.iter().filter_map(|f| f.id).collect();
         assert_eq!(ids, (1..=ids.len() as i32).collect::<Vec<_>>());
         assert_eq!(ids.len(), 8 + 2 + cfg.layout().columns().len());
     }
@@ -4404,11 +4382,9 @@ mod model_iceberg_review {
         let fields = ice_fields(&cfg).unwrap();
         let ids: Vec<i32> = fields.iter().map(|f| f.id).collect();
         assert_eq!(ids, (1..=fields.len() as i32).collect::<Vec<_>>());
-        let t = iceberg_parquet_schema(&cfg.columns, &part("d", Some("v")), &cfg.layout()).unwrap();
-        let pq: Vec<(i32, String)> = t
-            .get_fields()
-            .iter()
-            .map(|f| (f.get_basic_info().id(), f.name().to_string()))
+        let t = iceberg_fields(&cfg.columns, &cfg.layout()).unwrap();
+        let pq: Vec<(i32, String)> = (t.iter())
+            .map(|f| (f.id.unwrap(), f.name.clone()))
             .collect();
         let ice: Vec<(i32, String)> = fields.iter().map(|f| (f.id, f.name.clone())).collect();
         assert_eq!(pq, ice);

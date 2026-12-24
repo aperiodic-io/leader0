@@ -1,0 +1,24 @@
+[package]
+name = "leader0-tables"
+description = "The files of the export's tables, written with nothing a table of Leader0's does not use: Parquet"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow = "1"
+# (a page's compression)
+zstd = { version = "0.14.4", default-features = false }
+# (xxh64: a Bloom filter's hash, as Parquet says it; xxh3: a dictionary's, in memory alone)
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
+
+[dev-dependencies]
+bytes = "1"
+# (the reference: what this crate writes, it reads)
+parquet = { version = "60.2.0", default-features = false, features = ["zstd"] }
+proptest = "1"
+
+[lints]
+workspace = true

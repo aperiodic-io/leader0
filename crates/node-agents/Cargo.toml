@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 leader0-node = { path = "../node", default-features = false, features = ["export"] }
+leader0-tables = { path = "../tables" }
 leader0-wire = { path = "../wire", default-features = false }
 leader0-wire-agents = { path = "../wire-agents" }
 anyhow = "1"

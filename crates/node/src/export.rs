@@ -56,6 +56,8 @@ use crate::obj::Bucket;
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+use leader0_tables::schema::{Field, Kind as Parquet, Schema};
+use leader0_tables::writer::{Cell, Options, PAGE_BYTES, Writer};
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode};
 use serde::{Deserialize, Serialize};
@@ -377,17 +379,17 @@ pub enum Val {
 
 impl Val {
     /// Its value as a column of its kind holds it (`Kind::of` makes it of that kind).
-    fn text(self) -> Option<parquet::data_type::ByteArray> {
+    fn text(&self) -> Option<&[u8]> {
         let Val::Str(s) = self else { return None };
-        Some(s.into_bytes().into())
+        Some(s.as_bytes())
     }
-    pub fn long(self) -> Option<i64> {
+    pub fn long(&self) -> Option<i64> {
         let Val::Long(l) = self else { return None };
-        Some(l)
+        Some(*l)
     }
-    fn double(self) -> Option<f64> {
+    fn double(&self) -> Option<f64> {
         let Val::Double(d) = self else { return None };
-        Some(d)
+        Some(*d)
     }
 }
 
@@ -1421,12 +1423,12 @@ const CHECKPOINT: &str = "message spark_schema {
 /// repetition levels.
 #[derive(Default)]
 struct Leaf {
-    vals: Vec<Cell>,
+    vals: Vec<Scalar>,
     defs: Vec<i16>,
     reps: Vec<i16>,
 }
 
-enum Cell {
+enum Scalar {
     Str(String),
     Long(i64),
     Int(i32),
@@ -1435,7 +1437,7 @@ enum Cell {
 
 impl Leaf {
     /// A scalar `d` deep (its groups and itself optional), of an action present or not.
-    fn scalar(&mut self, present: bool, v: Option<Cell>, d: i16) {
+    fn scalar(&mut self, present: bool, v: Option<Scalar>, d: i16) {
         let def = match (present, &v) {
             (false, _) => 0,
             (true, Some(_)) => d,
@@ -1458,7 +1460,7 @@ impl Leaf {
         for (j, v) in items.into_iter().enumerate() {
             self.defs.push(d + 1 + i16::from(opt && v.is_some()));
             self.reps.push(i16::from(j > 0));
-            self.vals.extend(v.map(Cell::Str));
+            self.vals.extend(v.map(Scalar::Str));
         }
     }
 }
@@ -1527,8 +1529,8 @@ fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
     use parquet::file::writer::SerializedFileWriter;
     let schema = Arc::new(parquet::schema::parser::parse_message_type(CHECKPOINT)?);
     let mut leaf: Vec<Leaf> = (0..27).map(|_| Leaf::default()).collect();
-    let s = |v: &str| Some(Cell::Str(v.to_string()));
-    let l = |v: u64| Some(Cell::Long(v as i64));
+    let s = |v: &str| Some(Scalar::Str(v.to_string()));
+    let l = |v: u64| Some(Scalar::Long(v as i64));
     let keys = |m: &BTreeMap<String, Option<String>>| m.keys().cloned().map(Some).collect();
     let vals = |m: &BTreeMap<String, Option<String>>| m.values().cloned().collect();
     let some = |m: &BTreeMap<String, String>| -> BTreeMap<String, Option<String>> {
@@ -1551,13 +1553,13 @@ fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
         leaf[5].items(ad_, vals(&pv), 2, true);
         leaf[6].scalar(ad_, ad.as_ref().and_then(|x| l(x.size)), 2);
         leaf[7].scalar(ad_, ad.as_ref().and_then(|x| l(x.modification_time)), 2);
-        leaf[8].scalar(ad_, ad.as_ref().map(|x| Cell::Bool(x.data_change)), 2);
+        leaf[8].scalar(ad_, ad.as_ref().map(|x| Scalar::Bool(x.data_change)), 2);
         let tags = ad.as_ref().map(|x| some(&x.tags)).unwrap_or_default();
         leaf[9].items(ad_, keys(&tags), 2, false);
         leaf[10].items(ad_, vals(&tags), 2, true);
         leaf[11].scalar(r_, r.as_ref().and_then(|x| s(&x.path)), 2);
         leaf[12].scalar(r_, r.as_ref().and_then(|x| l(x.deletion_timestamp)), 2);
-        leaf[13].scalar(r_, r.as_ref().map(|x| Cell::Bool(x.data_change)), 2);
+        leaf[13].scalar(r_, r.as_ref().map(|x| Scalar::Bool(x.data_change)), 2);
         leaf[14].scalar(m_, m.as_ref().and_then(|x| s(&x.id)), 2);
         leaf[15].scalar(m_, m.as_ref().and_then(|x| s(&x.format.provider)), 3);
         let opts = m
@@ -1590,7 +1592,7 @@ fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
                 .and_then(|x| x.description.as_ref().and_then(|v| s(v))),
             2,
         );
-        let pr = |f: fn(&Protocol) -> u32| p.as_ref().map(|x| Cell::Int(f(x) as i32));
+        let pr = |f: fn(&Protocol) -> u32| p.as_ref().map(|x| Scalar::Int(f(x) as i32));
         leaf[25].scalar(p.is_some(), pr(|x| x.min_reader_version), 2);
         leaf[26].scalar(p.is_some(), pr(|x| x.min_writer_version), 2);
     }
@@ -1613,11 +1615,11 @@ fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
         use parquet::column::writer::ColumnWriter as W;
         match col.untyped() {
             W::ByteArrayColumnWriter(_) => {
-                put!(ByteArrayType, Cell::Str(v) => ByteArray::from(v.into_bytes()))
+                put!(ByteArrayType, Scalar::Str(v) => ByteArray::from(v.into_bytes()))
             }
-            W::Int64ColumnWriter(_) => put!(Int64Type, Cell::Long(v) => v),
-            W::Int32ColumnWriter(_) => put!(Int32Type, Cell::Int(v) => v),
-            _ => put!(BoolType, Cell::Bool(v) => v),
+            W::Int64ColumnWriter(_) => put!(Int64Type, Scalar::Long(v) => v),
+            W::Int32ColumnWriter(_) => put!(Int32Type, Scalar::Int(v) => v),
+            _ => put!(BoolType, Scalar::Bool(v) => v),
         }
         col.close()?;
     }
@@ -3201,408 +3203,147 @@ fn row(log: &LogId, seq: u64, t: u64, accept: u64, key: Vec<u8>, payload: Vec<u8
     }
 }
 
-/// The Parquet schema of a file: the envelope (Delta's `long` is a signed 64-bit integer),
-/// then the promoted columns, optional.
-fn schema(cols: &[Column]) -> String {
-    let mut s = String::from(
-        "message leader0 {
-    REQUIRED BYTE_ARRAY stream (UTF8);
-    REQUIRED BYTE_ARRAY writer (UTF8);
-    REQUIRED INT64 epoch;
-    REQUIRED INT64 seq;
-    REQUIRED INT64 event_time_us;
-    REQUIRED INT64 accept_ms;
-    REQUIRED BYTE_ARRAY key;
-    REQUIRED BYTE_ARRAY payload;
-",
-    );
-    for c in cols {
-        let t = match c.kind {
-            Kind::String => "BYTE_ARRAY",
-            Kind::Long => "INT64",
-            Kind::Double => "DOUBLE",
-            Kind::Map => {
-                s.push_str(&format!(
-                    "    OPTIONAL group {} (MAP) {{\n      REPEATED group key_value {{\n        \
-                     REQUIRED BYTE_ARRAY key (UTF8);\n        OPTIONAL BYTE_ARRAY value (UTF8);\n      \
-                     }}\n    }}\n",
-                    c.name
-                ));
-                continue;
-            }
-            Kind::List => {
-                s.push_str(&format!(
-                    "    OPTIONAL group {} (LIST) {{\n      REPEATED group list {{\n        \
-                     REQUIRED BYTE_ARRAY element (UTF8);\n      }}\n    }}\n",
-                    c.name
-                ));
-                continue;
-            }
-        };
-        let utf8 = if c.kind == Kind::String {
-            " (UTF8)"
-        } else {
-            ""
-        };
-        s.push_str(&format!("    OPTIONAL {t} {}{utf8};\n", c.name));
-    }
-    s.push('}');
-    s
-}
-
 /// The columns a table's files hold a Bloom filter of, where it has them: a query by one value
 /// skips the files without it.
 const BLOOMS: [&str; 3] = ["trace_id", "conversation_id", "hash"];
 
-/// A file's writer properties: zstd at `level`, a Bloom filter on each of `BLOOMS` the file
-/// has, sized to its `rows` (the default, a million values, is most of a megabyte a filter), no
-/// dictionary for the columns of a value a row (`unique`: a dictionary of them only costs).
-pub fn props(
-    names: &[&str],
-    rows: usize,
-    level: i32,
-    unique: &[&str],
-) -> Result<parquet::file::properties::WriterPropertiesBuilder> {
-    use parquet::basic::{Compression, ZstdLevel};
-    use parquet::schema::types::ColumnPath;
-    // (min and max a column chunk, no page index: a file of a few rows pays for every column's
-    // index in its footer, and the ids a query looks up have their Bloom filters)
-    let mut p = parquet::file::properties::WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(level)?))
-        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Chunk);
-    for &b in BLOOMS.iter().filter(|b| names.contains(b)) {
-        p = p
-            .set_column_bloom_filter_enabled(ColumnPath::from(b), true)
-            .set_column_bloom_filter_max_ndv(ColumnPath::from(b), rows.max(1) as u64);
+/// How a table's column `name` is written, zstd at `level`: with a Bloom filter if it is one of
+/// `BLOOMS`. No dictionary for the ids of a value a row (one of them only costs).
+pub fn options(name: &str, level: i32) -> Options {
+    Options {
+        zstd: Some(level),
+        page: PAGE_BYTES,
+        dictionary: !matches!(name, "seq" | "span_id"),
+        bloom: BLOOMS.contains(&name),
     }
-    for &u in unique.iter().filter(|u| names.contains(u)) {
-        p = p.set_column_dictionary_enabled(ColumnPath::from(u), false);
-    }
-    Ok(p)
 }
 
 /// `rows` as one Parquet file (one row group, zstd at `level`), their promoted columns
 /// `cols`' each.
 pub fn write_rows(rows: &[Row], cols: &[Column], level: i32) -> Result<Vec<u8>> {
-    write_with_metadata(rows, cols, level, None)
+    write_parquet(rows, cols, level, None)
 }
 
-fn write_with_metadata(
-    rows: &[Row],
-    cols: &[Column],
-    level: i32,
-    metadata: Option<Vec<parquet::file::metadata::KeyValue>>,
-) -> Result<Vec<u8>> {
-    write_parquet(rows, cols, level, metadata, None)
-}
-
+/// `write_rows`, and for an Iceberg table its partition's columns too, constant for the file.
 fn write_parquet(
     rows: &[Row],
     cols: &[Column],
     level: i32,
-    metadata: Option<Vec<parquet::file::metadata::KeyValue>>,
     iceberg: Option<(&Part, &Layout)>,
 ) -> Result<Vec<u8>> {
-    use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int64Type};
-    use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
-    let schema = Arc::new(match iceberg {
-        Some((part, layout)) => iceberg_parquet_schema(cols, part, layout)?,
-        None => parquet::schema::parser::parse_message_type(&schema(cols))?,
-    });
-    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
-    let props = props(&names, rows.len(), level, &["seq", "span_id"])?
-        .set_key_value_metadata(metadata)
-        .build();
-    let mut w = SerializedFileWriter::new(vec![], schema, Arc::new(props))?;
-    let mut g = w.next_row_group()?;
-    let bytes = |f: fn(&Row) -> &[u8]| -> Vec<ByteArray> {
-        rows.iter()
-            .map(|r| ByteArray::from(f(r).to_vec()))
-            .collect()
+    let fields = match iceberg {
+        Some((_, layout)) => iceberg_fields(cols, layout)?,
+        None => fields(cols),
     };
-    let longs = |f: fn(&Row) -> u64| -> Vec<i64> { rows.iter().map(|r| f(r) as i64).collect() };
-    let text = |c: &mut SerializedColumnWriter<'_>, v: Vec<ByteArray>, d: Option<&[i16]>| {
-        c.typed::<ByteArrayType>()
-            .write_batch(&v, d, None)
-            .map(drop)
-    };
-    let long = |c: &mut SerializedColumnWriter<'_>, v: Vec<i64>, d: Option<&[i16]>| {
-        c.typed::<Int64Type>().write_batch(&v, d, None).map(drop)
-    };
-    // (each leaf after the envelope's: its promoted column, and which of a map's two it is)
-    let leaves: Vec<(usize, bool)> = (cols.iter().enumerate())
-        .flat_map(|(i, c)| {
-            [(i, false)]
-                .into_iter()
-                .chain((c.kind == Kind::Map).then_some((i, true)))
-        })
-        .collect();
-    let mut n = 0;
-    while let Some(mut col) = g.next_column()? {
-        let c = &mut col;
-        match n {
-            0 => text(c, bytes(|r| r.stream.as_bytes()), None)?,
-            1 => text(c, bytes(|r| r.writer.as_bytes()), None)?,
-            2 => long(c, longs(|r| r.epoch), None)?,
-            3 => long(c, longs(|r| r.seq), None)?,
-            4 => long(c, longs(|r| r.event_time_us), None)?,
-            5 => long(c, longs(|r| r.accept_ms), None)?,
-            6 => text(c, bytes(|r| &r.key), None)?,
-            7 => text(c, bytes(|r| &r.payload), None)?,
-            leaf if leaf < 8 + leaves.len() => {
-                // (a promoted column: its values where a row has one, and each row's level)
-                let (i, values) = leaves[leaf - 8];
-                let vals = rows.iter().map(|r| r.cols.get(i).cloned().flatten());
-                let defs: Vec<i16> = vals.clone().map(|v| i16::from(v.is_some())).collect();
-                let d = Some(&defs[..]);
-                match cols[i].kind {
-                    Kind::String => text(c, vals.flatten().filter_map(Val::text).collect(), d)?,
-                    Kind::Long => long(c, vals.flatten().filter_map(Val::long).collect(), d)?,
-                    Kind::Double => {
-                        let v: Vec<f64> = vals.flatten().filter_map(Val::double).collect();
-                        c.typed::<DoubleType>().write_batch(&v, d, None)?;
-                    }
-                    Kind::Map => map_leaf(c, vals, values)?,
-                    Kind::List => list_leaf(c, vals)?,
-                }
+    let mut w = Writer::new(Schema::new("leader0", &fields), rows.len())?;
+    let text = |f: fn(&Row) -> &[u8]| rows.iter().map(move |r| Cell::of(f(r)));
+    let long = |f: fn(&Row) -> u64| rows.iter().map(move |r| Cell::of(f(r) as i64));
+    let o = |name| options(name, level);
+    w.column(o("stream"), text(|r| r.stream.as_bytes()))?;
+    w.column(o("writer"), text(|r| r.writer.as_bytes()))?;
+    w.column(o("epoch"), long(|r| r.epoch))?;
+    w.column(o("seq"), long(|r| r.seq))?;
+    w.column(o("event_time_us"), long(|r| r.event_time_us))?;
+    w.column(o("accept_ms"), long(|r| r.accept_ms))?;
+    w.column(o("key"), text(|r| &r.key))?;
+    w.column(o("payload"), text(|r| &r.payload))?;
+    for (i, c) in cols.iter().enumerate() {
+        let o = o(&c.name);
+        let vals = rows.iter().map(|r| r.cols.get(i).and_then(Option::as_ref));
+        // (a value of another kind than its column's is there and none, which `column` refuses)
+        fn cell<'a, V>(v: Option<&'a Val>, of: fn(&'a Val) -> Option<V>) -> Cell<V> {
+            Cell {
+                rep: 0,
+                def: u8::from(v.is_some()),
+                value: v.and_then(of),
             }
-            leaf => {
-                // (an Iceberg file's partition column: constant for the file)
-                let (part, layout) = iceberg.expect("partition column in an iceberg file");
-                let cols = layout.columns();
-                let v = part.value(&cols[leaf - 8 - leaves.len()]);
-                let optional =
-                    layout.key.as_deref() == Some(cols[leaf - 8 - leaves.len()].as_str());
-                if v.is_some() {
-                    let bytes: Vec<ByteArray> = rows
-                        .iter()
-                        .map(|_| ByteArray::from(v.clone().unwrap_or_default().into_bytes()))
-                        .collect();
-                    if optional {
-                        let defs = vec![1i16; rows.len()];
-                        text(c, bytes, Some(&defs))?;
-                    } else {
-                        text(c, bytes, None)?;
-                    }
-                } else {
-                    let defs = vec![0i16; rows.len()];
-                    text(c, vec![], Some(&defs))?;
-                }
-            }
-        };
-        col.close()?;
-        n += 1;
-    }
-    ensure!(
-        iceberg.is_none() || n == 8 + leaves.len() + cols_count(iceberg),
-        "the Parquet file wrote {n} columns, not its schema's"
-    );
-    g.close()?;
-    Ok(w.into_inner()?)
-}
-
-fn cols_count(iceberg: Option<(&Part, &Layout)>) -> usize {
-    iceberg.map_or(0, |(_, l)| l.columns().len())
-}
-
-/// The Parquet schema of an Iceberg data file: the Iceberg field ids, the envelope required, the
-/// promoted columns optional, and each partition column (constant for the file).
-fn iceberg_parquet_schema(
-    cols: &[Column],
-    _part: &Part,
-    layout: &Layout,
-) -> Result<parquet::schema::types::Type> {
-    use parquet::basic::{ConvertedType, Repetition, Type as Physical};
-    use parquet::schema::types::{GroupTypeBuilder, Type};
-    let mut fields: Vec<Result<Arc<Type>, parquet::errors::ParquetError>> = vec![];
-    let add = |fields: &mut Vec<Result<Arc<Type>, parquet::errors::ParquetError>>,
-               name: &str,
-               physical: Physical,
-               rep: Repetition,
-               converted: ConvertedType,
-               id: i32| {
-        let mut b = Type::primitive_type_builder(name, physical)
-            .with_repetition(rep)
-            .with_id(Some(id));
-        if converted != ConvertedType::NONE {
-            b = b
-                .with_converted_type(converted)
-                .with_logical_type(Some(parquet::basic::LogicalType::String));
         }
-        fields.push(b.build().map(Arc::new));
-    };
-    add(
-        &mut fields,
-        "stream",
-        Physical::BYTE_ARRAY,
-        Repetition::REQUIRED,
-        ConvertedType::UTF8,
-        1,
-    );
-    add(
-        &mut fields,
-        "writer",
-        Physical::BYTE_ARRAY,
-        Repetition::REQUIRED,
-        ConvertedType::UTF8,
-        2,
-    );
-    add(
-        &mut fields,
-        "epoch",
-        Physical::INT64,
-        Repetition::REQUIRED,
-        ConvertedType::NONE,
-        3,
-    );
-    add(
-        &mut fields,
-        "seq",
-        Physical::INT64,
-        Repetition::REQUIRED,
-        ConvertedType::NONE,
-        4,
-    );
-    add(
-        &mut fields,
-        "event_time_us",
-        Physical::INT64,
-        Repetition::REQUIRED,
-        ConvertedType::NONE,
-        5,
-    );
-    add(
-        &mut fields,
-        "accept_ms",
-        Physical::INT64,
-        Repetition::REQUIRED,
-        ConvertedType::NONE,
-        6,
-    );
-    add(
-        &mut fields,
-        "key",
-        Physical::BYTE_ARRAY,
-        Repetition::REQUIRED,
-        ConvertedType::NONE,
-        7,
-    );
-    add(
-        &mut fields,
-        "payload",
-        Physical::BYTE_ARRAY,
-        Repetition::REQUIRED,
-        ConvertedType::NONE,
-        8,
-    );
-    let mut id = 9;
-    for c in cols {
-        let (physical, converted) = match c.kind {
-            Kind::String => (Physical::BYTE_ARRAY, ConvertedType::UTF8),
-            Kind::Long => (Physical::INT64, ConvertedType::NONE),
-            Kind::Double => (Physical::DOUBLE, ConvertedType::NONE),
-            Kind::Map | Kind::List => {
-                bail!("export.format iceberg: map and list columns are not supported")
+        match c.kind {
+            Kind::String => w.column(o, vals.map(|v| cell(v, Val::text)))?,
+            Kind::Long => w.column(o, vals.map(|v| cell(v, Val::long)))?,
+            Kind::Double => w.column(o, vals.map(|v| cell(v, Val::double)))?,
+            Kind::Map => {
+                let maps = vals.map(|v| match v {
+                    Some(Val::Map(m)) => Some(m.iter()),
+                    _ => None,
+                });
+                let keys = maps.clone().flat_map(|m| {
+                    Cell::items(m.map(|m| m.map(|(k, _)| Some(k.as_bytes()))), 1, false)
+                });
+                w.column(o, keys)?;
+                let values = maps.flat_map(|m| {
+                    let v = m.map(|m| m.map(|(_, v)| v.as_deref().map(str::as_bytes)));
+                    Cell::items(v, 1, true)
+                });
+                w.column(o, values)?;
             }
-        };
-        add(
-            &mut fields,
-            &c.name,
-            physical,
-            Repetition::OPTIONAL,
-            converted,
-            id,
-        );
-        id += 1;
-    }
-    for name in layout.columns() {
-        let optional = layout.key.as_deref() == Some(name.as_str());
-        add(
-            &mut fields,
-            &name,
-            Physical::BYTE_ARRAY,
-            if optional {
-                Repetition::OPTIONAL
-            } else {
-                Repetition::REQUIRED
-            },
-            ConvertedType::UTF8,
-            id,
-        );
-        id += 1;
-    }
-    let fields = fields.into_iter().collect::<Result<Vec<_>, _>>()?;
-    Ok(GroupTypeBuilder::new("leader0")
-        .with_fields(fields)
-        .build()?)
-}
-
-/// A map column's leaf, its keys' or its `values`': a row's members repeat (level 1 after its
-/// first), defined to 0 for a null map, 1 an empty one, 2 a key (or a null value), 3 a value.
-fn map_leaf(
-    c: &mut parquet::file::writer::SerializedColumnWriter<'_>,
-    vals: impl Iterator<Item = Option<Val>>,
-    values: bool,
-) -> Result<()> {
-    use parquet::data_type::{ByteArray, ByteArrayType};
-    let (mut out, mut defs, mut reps) = (Vec::<ByteArray>::new(), vec![], vec![]);
-    for v in vals {
-        let m = match v {
-            Some(Val::Map(m)) => Some(m),
-            _ => None,
-        };
-        match m.as_deref() {
-            None | Some([]) => {
-                defs.push(i16::from(m.is_some()));
-                reps.push(0);
-            }
-            Some(m) => {
-                for (j, (k, v)) in m.iter().enumerate() {
-                    reps.push(i16::from(j > 0));
-                    match (values, v) {
-                        (false, _) => (out.push(k.as_bytes().into()), defs.push(2)),
-                        (true, Some(v)) => (out.push(v.as_bytes().into()), defs.push(3)),
-                        (true, None) => ((), defs.push(2)),
+            Kind::List => w.column(
+                o,
+                vals.flat_map(|v| {
+                    let l = match v {
+                        Some(Val::List(l)) => Some(l.iter().map(|e| Some(e.as_bytes()))),
+                        _ => None,
                     };
-                }
-            }
+                    Cell::items(l, 1, false)
+                }),
+            )?,
         }
     }
-    c.typed::<ByteArrayType>()
-        .write_batch(&out, Some(&defs), Some(&reps))?;
-    Ok(())
+    if let Some((part, layout)) = iceberg {
+        for name in layout.columns() {
+            let v = part.value(&name);
+            let v = v.as_deref().map(str::as_bytes);
+            let cell = match layout.key.as_deref() == Some(name.as_str()) {
+                true => Cell::maybe(v),
+                false => Cell::of(v.context("a partition of no value")?),
+            };
+            w.column(options(&name, level), rows.iter().map(|_| cell))?;
+        }
+    }
+    w.finish()
 }
 
-/// A list column's leaf: a row's elements repeat (level 1 after its first), defined to 0 for
-/// a null list, 1 an empty one, 2 an element.
-fn list_leaf(
-    c: &mut parquet::file::writer::SerializedColumnWriter<'_>,
-    vals: impl Iterator<Item = Option<Val>>,
-) -> Result<()> {
-    use parquet::data_type::{ByteArray, ByteArrayType};
-    let (mut out, mut defs, mut reps) = (Vec::<ByteArray>::new(), vec![], vec![]);
-    for v in vals {
-        let l = match v {
-            Some(Val::List(l)) => Some(l),
-            _ => None,
+/// The Parquet fields of a table's files: the envelope, required, and `cols`, optional.
+fn fields(cols: &[Column]) -> Vec<Field> {
+    let envelope = [
+        ("stream", Parquet::Text),
+        ("writer", Parquet::Text),
+        ("epoch", Parquet::Long),
+        ("seq", Parquet::Long),
+        ("event_time_us", Parquet::Long),
+        ("accept_ms", Parquet::Long),
+        ("key", Parquet::Bytes),
+        ("payload", Parquet::Bytes),
+    ];
+    let envelope = envelope.map(|(name, kind)| Field::required(name, kind));
+    let promoted = cols.iter().map(|c| {
+        let kind = match c.kind {
+            Kind::String => Parquet::Text,
+            Kind::Long => Parquet::Long,
+            Kind::Double => Parquet::Double,
+            Kind::Map => Parquet::Map,
+            Kind::List => Parquet::List { nulls: false },
         };
-        match l.as_deref() {
-            None | Some([]) => {
-                defs.push(i16::from(l.is_some()));
-                reps.push(0);
-            }
-            Some(l) => {
-                for (j, e) in l.iter().enumerate() {
-                    out.push(e.as_bytes().into());
-                    defs.push(2);
-                    reps.push(i16::from(j > 0));
-                }
-            }
-        }
-    }
-    c.typed::<ByteArrayType>()
-        .write_batch(&out, Some(&defs), Some(&reps))?;
-    Ok(())
+        Field::optional(&c.name, kind)
+    });
+    envelope.into_iter().chain(promoted).collect()
+}
+
+/// An Iceberg data file's: `fields`, then each partition column (the key's optional), each with
+/// its Iceberg field id, 1 the first.
+fn iceberg_fields(cols: &[Column], layout: &Layout) -> Result<Vec<Field>> {
+    ensure!(
+        !cols
+            .iter()
+            .any(|c| matches!(c.kind, Kind::Map | Kind::List)),
+        "export.format iceberg: map and list columns are not supported"
+    );
+    let partitions = layout.columns().into_iter().map(|name| Field {
+        optional: layout.key.as_deref() == Some(name.as_str()),
+        ..Field::required(&name, Parquet::Text)
+    });
+    let fields = fields(cols).into_iter().chain(partitions);
+    Ok((1..).zip(fields).map(|(id, f)| f.id(id)).collect())
 }
 
 /// Each row of a Parquet file read from the store, as `each` takes it, or why it is none.
@@ -3969,6 +3710,32 @@ mod props {
             let chunk = r.metadata().row_group(0).column(i.unwrap());
             assert_eq!(chunk.bloom_filter_offset().is_some(), bloom, "{name}");
         }
+    }
+
+    /// Why: `seq` is a value a row, so a dictionary of it is a second copy of the column: it
+    /// had one (a megabyte of a file's writing, 100 KB of the file, at 50,000 rows), as only a
+    /// promoted column was ever told to have none. A column that repeats has its own.
+    #[test]
+    fn a_column_of_a_value_a_row_has_no_dictionary() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let row = |seq| Row {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+            seq,
+            event_time_us: 7,
+            accept_ms: 7,
+            key: vec![],
+            payload: vec![],
+            cols: vec![],
+            messages: vec![],
+        };
+        let rows: Vec<Row> = (0..100).map(row).collect();
+        let bytes = Bytes::from(write_rows(&rows, &[], 1).unwrap());
+        let r = SerializedFileReader::new(bytes).unwrap();
+        let columns = r.metadata().row_group(0).columns();
+        let has = |i: usize| columns[i].dictionary_page_offset().is_some();
+        assert_eq!([0, 3, 4].map(has), [true, false, true]);
     }
 
     /// A key's partition value: any value as `key_value` says it, the overflow's, or null.
