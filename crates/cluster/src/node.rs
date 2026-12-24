@@ -84,8 +84,7 @@ struct PlacementFile {
     /// From format 5 (`Forgot`).
     #[serde(default, skip_serializing_if = "Forgot::is_empty")]
     forgot: Forgot,
-    /// `Members::before`. Of no format of its own: a release before it reads the record without
-    /// it, and passes the list on without, as it did.
+    /// `Members::before`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<Box<Listed>>,
 }

@@ -310,9 +310,7 @@ before the one it is given (below), whose nodes may be gone for good
 (`a_node_emptied_after_a_move_waits_for_no_node_of_the_list_before`). Nor does one that began empty
 and has not heard a peer's list yet, whatever peers sent it since. So one that peers reach, and that
 reaches none of them, while one list takes it out and the next puts it back, can settle without the
-nodes of the first. And one that a node of the release before gave its list, without the one before,
-counts that one once it holds data and a peer says it: if its nodes are gone for good, it settles
-without them, and refuses the claims they may have held a plain batch of, as for any node lost.
+nodes of the first.
 
 Two more, by reading the code; neither has a test, and both were there before:
 
@@ -391,8 +389,8 @@ Two gaps this section named are closed:
   node that skipped several: `place` gives none while two nodes have not settled, and the others
   settle under a list only once each of its nodes goes by it, so every list the node skipped left it
   out, and what the older ones moved is on the last one's nodes (`SkippedLists`,
-  crates/models/src/skips.rs). With `--force` (`MC_skips_back_ungated`), or from nodes of the release
-  before alone, a skipped list may still go unheard: a node still on that list, asked by one given
+  crates/models/src/skips.rs). With `--force` (`MC_skips_back_ungated`)
+  a skipped list may still go unheard: a node still on that list, asked by one given
   the next without it, sends it, but as its own, and is waited for, not taken to say what was before.
   If it stops for good then, the list is lost with it.
   Where copies are not lowered the skipper meets a node that knows better, and two rules the code

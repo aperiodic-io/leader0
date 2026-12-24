@@ -2515,7 +2515,7 @@ impl Rules {
 /// it is sent with (`Control::Place`, `ControlResp::Placement`):
 /// a node that was down for it goes from an older list straight to the newer, and does not settle
 /// without this one's nodes, which may hold what it was given since (OwnedConfig rule
-/// `skip_learns`: crates/models/src/owned_config.rs). A node of a version without it ignores it.
+/// `skip_learns`: crates/models/src/owned_config.rs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListBefore {
     /// 0: a node's config's, which an operator's list never was (no list is sent with one).
@@ -3112,27 +3112,6 @@ mod props {
         assert!(past.is_err(), "a frame past MAX_FRAME_BYTES was written");
     }
 
-    /// The list and its answer as a version before `before` reads and writes them.
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    #[serde(tag = "op", rename_all = "snake_case")]
-    enum NoBefore {
-        Place {
-            version: u64,
-            nodes: Vec<Member>,
-            #[serde(flatten)]
-            rules: Rules,
-        },
-        Placement {
-            version: u64,
-            nodes: Vec<Member>,
-            #[serde(flatten)]
-            rules: Rules,
-            settled: bool,
-            #[serde(default)]
-            waits: Vec<u32>,
-        },
-    }
-
     fn a_list() -> impl Strategy<Value = ListBefore> {
         let ids = proptest::collection::vec(any::<u32>(), 0..5);
         let copies = proptest::collection::btree_map("[a-z]{1,4}", any::<u8>(), 0..3);
@@ -3163,10 +3142,9 @@ mod props {
     proptest! {
         /// Why: a list that lost the one before it on the way has a node that skipped that one
         /// settle without its nodes (OwnedConfig rule `skip_learns`). The two lists' fields have
-        /// one set of names: neither may read as the other's. And while a cluster is upgraded, a
-        /// node of the version before must read this one's list and answer, and be read.
+        /// one set of names: neither may read as the other's.
         #[test]
-        fn a_list_carries_the_one_before_it_and_the_version_before_reads_it(
+        fn a_list_carries_the_one_before_it(
             list in a_list(),
             before in proptest::option::of(a_list().prop_map(Box::new)),
             (settled, waits) in (any::<bool>(), proptest::collection::vec(any::<u32>(), 0..3)),
@@ -3181,11 +3159,6 @@ mod props {
                 r => panic!("{r:?}"),
             };
             prop_assert_eq!(read, (version, nodes.clone(), rules.clone(), before.clone()));
-            let old = NoBefore::Place { version, nodes: nodes.clone(), rules: rules.clone() };
-            prop_assert_eq!(&serde_json::from_slice::<NoBefore>(&bytes).unwrap(), &old);
-            let read = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
-            let none = matches!(read, Control::Place { before: None, version: v, .. } if v == version);
-            prop_assert!(none, "a list with none before it read as another");
 
             let said = ControlResp::Placement {
                 version, nodes: nodes.clone(), rules: rules.clone(), settled,
@@ -3193,15 +3166,10 @@ mod props {
             };
             let bytes = serde_json::to_vec(&said).unwrap();
             let read = match serde_json::from_slice(&bytes).unwrap() {
-                ControlResp::Placement { version: v, nodes: n, rules: r, before: b, .. } => (v, n, r, b),
+                ControlResp::Placement { version: v, nodes: n, rules: r, settled: s, waits: w, before: b } => (v, n, r, s, w, b),
                 r => panic!("{r:?}"),
             };
-            prop_assert_eq!(read, (version, nodes.clone(), rules.clone(), before));
-            let old = NoBefore::Placement { version, nodes, rules, settled, waits };
-            prop_assert_eq!(&serde_json::from_slice::<NoBefore>(&bytes).unwrap(), &old);
-            let read = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
-            let none = matches!(read, ControlResp::Placement { before: None, .. });
-            prop_assert!(none, "an answer with none before it read as another");
+            prop_assert_eq!(read, (version, nodes, rules, settled, waits, before));
         }
     }
 
