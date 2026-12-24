@@ -2014,7 +2014,7 @@ Storing at a replica and replying are one step; a power loss between them is a l
   (`MC_contested_stalls`, kept as the record). With the rules built the third repairs one and
   it settles, a power loss and a lost disk included (`MC_contested_shared_settles`;
   `MC_contested` checks `Settles` too). A reader by log, the export and the archive still stop
-  at a hidden batch (`LocalNode::log_batches_shared`); a peer's `FetchLog` does not, unless the
+  at a hidden batch (`LocalNode::log_batches_shared`); a peer's fetch for its repair does not, unless the
   peer is not one of the stream's nodes: then it is a client's read the peer passed on as it
   came, and stops there too (`LocalNode::peer_own`; `Fetch` is never passed on). A kept batch stays unconfirmed where it was (`settle` leaves `under`): with
   `replica_learns`, `MC_contested_not_resent` and `MC_contested_answers_lost` hold. `ack_shown` (a node yields to bytes a peer's Conflict answer shows
@@ -2084,7 +2084,7 @@ Storing at a replica and replying are one step; a power loss between them is a l
   a majority settles it (keeping it); the newest values of a key whose newest put is contested
   read as none meanwhile (the put before it is not kept); the lost
   disk above (open: a node back empty repairs a hidden batch from its peer and can make its
-  majority, the review's M1); while two nodes' lists differ, a peer's `FetchLog` is told from a
+  majority, the review's M1); while two nodes' lists differ, a peer's `FetchLog` or `FetchLogs` is told from a
   client's a node passed on by the answering node's list alone (`LocalNode::peer_own`).
 - `OneCopyPerKey`: two producer replicas whose batches all reach one node (the stream's
   preferred node) store each key once.

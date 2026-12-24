@@ -228,7 +228,7 @@ every follow has: such a peer costs it a timeout for its list and one for its lo
 same logs: one follow fetches a log at a time, and one that meets a log being fetched
 goes on with the others of its page, then takes whichever is let go of first and fetches what is
 still missing (the other's peer may have failed). One request names up to 1,024 logs (`Control::FetchLogs`), twice as many as the last answer held, so that a
-follow holds no more of them than an answer of 4 MiB brings; the logs an answer did not get to are asked for
+follow holds no more than twice those an answer of 4 MiB brings (a smaller page where the log has little room); the logs an answer did not get to are asked for
 again, and what it brought is committed together. It waits a quarter of `rpc_timeout_ms` at most,
 then fetches the log too. Repair holds at most 8 pages of 4 MiB, plus a batch each, at a time. A
 node's first pass after a start still hears every peer, or its timeout, before it follows any

@@ -989,6 +989,7 @@ fn bulk(c: &Control) -> bool {
     matches!(
         c,
         Control::FetchLog { .. }
+            | Control::FetchLogs { .. }
             | Control::ReadCursor { .. }
             | Control::Fetch { .. }
             | Control::Read { .. }

@@ -470,10 +470,14 @@ async fn batches_for_a_peer_hold_the_peers_budget_until_they_are_written_and_not
     let peer = Ident::Peer(1, 7);
     let log = Batch::parse(batch("s", 0)).unwrap().id.log;
     let fetch = Control::FetchLog {
-        log,
+        log: log.clone(),
         from_seq: 0,
         max_bytes: 1 << 10,
         end: None,
+    };
+    let repair = Control::FetchLogs {
+        logs: vec![(log, 0)],
+        max_bytes: 1 << 10,
     };
     let (tx, _rx) = mpsc::channel(1);
     let conn = Meter::new(CONN_OUT_BYTES);
@@ -493,6 +497,8 @@ async fn batches_for_a_peer_hold_the_peers_budget_until_they_are_written_and_not
     let mut waits = Box::pin(ask(&fetch, peer));
     let early = tokio::time::timeout(Duration::from_millis(200), &mut waits).await;
     assert!(early.is_err(), "no room for its batches");
+    let early = tokio::time::timeout(Duration::from_millis(200), ask(&repair, peer)).await;
+    assert!(early.is_err(), "no room for its repair's");
     assert_eq!(conn.held(), 0, "its peer's acks do not wait with it");
     // (nor is there for a stream's newest values, which may take a whole frame)
     let latest = Control::Latest { stream: "s".into() };

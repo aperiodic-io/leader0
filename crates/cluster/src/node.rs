@@ -4122,18 +4122,25 @@ impl<T: Tenancy> NodeOf<T> {
         }
         let (mut fetched, mut failed) = (0, None);
         loop {
+            // (nothing left to fetch, so no budget to wait for)
+            let next = |t: &Frontier| self.local.store.frontier(&t.log).contiguous;
+            todo.retain(|(t, from)| next(t).max(*from) < t.high);
+            if todo.is_empty() {
+                return failed.map_or(Ok(fetched), Err);
+            }
             // (before a log is held: another follow would wait for this one's budget)
             self.pace.take(0, None).await;
             let let_go = self.fetching.let_go();
             let (page, wait) = self.claim(&mut todo, *most);
             if page.logs.is_empty() {
-                if todo.is_empty() {
-                    return failed.map_or(Ok(fetched), Err);
+                // (none: another follow brought them as this one waited for the budget)
+                if !todo.is_empty() {
+                    let _ = tokio::time::timeout(wait, let_go).await;
                 }
-                let _ = tokio::time::timeout(wait, let_go).await;
                 continue;
             }
-            let (n, reached, left) = match self.fetch_page(p, &page.logs, 4 << 20).await {
+            let max = self.pace.page(self.local.gate.repair_page(4 << 20));
+            let (n, reached, left) = match self.fetch_page(p, &page.logs, max).await {
                 Err(e) if e.is::<crate::rpc::Remote>() => {
                     // (the error does not say which of them did not read: one at a time does)
                     match page.logs.len() {
@@ -4199,7 +4206,9 @@ impl<T: Tenancy> NodeOf<T> {
         // counted whole as it is written, must leave what retention needs to free any)
         let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
         let Some(_taken) = self.local.gate.repair(bytes) else {
-            anyhow::bail!("the disk is under the write gate's floor: repair waits for room");
+            anyhow::bail!(
+                "the disk or the log is under the write gate's floor: repair waits for room"
+            );
         };
         // the page's batches go to the log together: one group commit, not one each.
         // Every batch that was stored has its dedup ids recorded, whichever failed

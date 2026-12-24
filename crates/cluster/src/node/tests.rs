@@ -9540,11 +9540,14 @@ mod model_replicate_many {
         }
         // (an answer this node does not take, as none at all, ends it: a peer that hangs would
         // be waited for once a log; one that answers an error is asked for the next)
-        for (kind, asked) in [(Kind::Ack, 1), (Kind::Error, 2)] {
+        // (one request for both that is answered an error does not say which did not read: each is
+        // then asked for by itself)
+        let asks = [(Kind::Ack, 1, 1), (Kind::Error, 1, 2), (Kind::Error, 8, 3)];
+        for (kind, mut most, asked) in asks {
             *answer.lock() = (kind, a.clone(), 0);
             let before = node.fetch_requests.load(Ordering::Relaxed);
             let both = vec![frontier(&a), frontier(&b)];
-            assert!(node.fetch_missing(&p, both).await.is_err());
+            assert!(node.fetch_missing(&p, both, &mut most).await.is_err());
             let after = node.fetch_requests.load(Ordering::Relaxed);
             assert_eq!(after - before, asked, "{kind:?}");
         }

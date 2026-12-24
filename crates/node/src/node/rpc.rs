@@ -4,11 +4,15 @@ use super::*;
 use crate::addon::Addon;
 use leader0_wire::control::Level;
 
-/// How long a node reads for one `Control::FetchLogs`: from a slow disk, the peer's timeout would
-/// pass before a thousand small logs were read.
-const FETCH_FOR: Duration = Duration::from_millis(250);
-
 impl<A: Addon> LocalNode<A> {
+    /// How long a node reads for one `Control::FetchLogs`: from a slow disk, the peer's timeout would
+    /// pass before a thousand small logs were read, and before it, the time a follow may hold
+    /// them (the cluster's `Node::patience`, a quarter of `rpc_timeout_ms`: twice this).
+    #[doc(hidden)] // (the cluster's tests)
+    pub fn fetch_for(&self) -> Duration {
+        Duration::from_millis(self.cfg.rpc_timeout_ms / 8)
+    }
+
     /// A live feed's batches in log order: `b` if it is due, and the batches it releases, by id
     /// (held ones, and ones durable before the feed began that follow it); nothing while its
     /// predecessor is missing. A batch below where the feed joined its log was never due.
@@ -779,7 +783,7 @@ impl<A: Addon> LocalNode<A> {
         }
         if let Control::FetchLogs { logs, max_bytes } = c {
             let (node, max) = (self.clone(), max_bytes as usize);
-            let body = blocking(move || node.fetch_logs(ident, logs, max, FETCH_FOR));
+            let body = blocking(move || node.fetch_logs(ident, logs, max, node.fetch_for()));
             return Ok(Frame::new(Kind::TimedBatches, id, body.await??));
         }
         if let Control::ReadEvent { log, seq } = &c {

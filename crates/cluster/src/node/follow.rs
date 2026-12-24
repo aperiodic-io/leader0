@@ -119,7 +119,6 @@ impl Drop for Claims<'_> {
     }
 }
 
-/// Several follows at once against scripted and real peers, as the ParallelRepair model's steps.
 /// How many logs the next request for logs names, the last having named `asked` of the `most` it
 /// might, and its answer got to `reached` of them: twice as many if it had room for them all, else
 /// as many as it had room for. A follow holds the logs it asks for, and one that held more than an
@@ -131,6 +130,7 @@ pub(super) fn next_most(most: usize, asked: usize, reached: usize) -> usize {
     }
 }
 
+/// Several follows at once against scripted and real peers, as the ParallelRepair model's steps.
 #[cfg(test)]
 pub(super) mod model_follow {
     use super::*;
@@ -286,7 +286,7 @@ pub(super) mod model_follow {
                     })
                 }
                 // (no answer to a fetch: this node's own error, as a broken connection's is)
-                Control::FetchLog { .. } => {
+                Control::FetchLogs { .. } => {
                     fetches += 1;
                     ControlResp::Committed
                 }
@@ -525,6 +525,73 @@ pub(super) mod model_follow {
         assert!(asked <= 7 + 2 + 1, "{asked} requests");
         for n in up {
             n.shutdown().await;
+        }
+    }
+
+    /// Why (Gate `repair_floor`): a page the log has no room for is refused once it came, and asked
+    /// for again by every pass: a node whose log is nearly full of small segments must ask for
+    /// less, or it repairs nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_log_has_little_room_repairs_in_pages_it_takes() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, up) = mesh(d.path(), &[vec![]]).await;
+        for seq in 0..16 {
+            let b = Batch::encode(&log(0), seq, &[(seq, &vec![seq as u8; 200_000][..])]);
+            let took = up[0].local.take(&[Batch::parse(b.unwrap()).unwrap()]).await;
+            assert_eq!(took.unwrap(), [Ok(true)]);
+        }
+        let stats = &node.local.wal.stats;
+        let less = stats.room.load(Ordering::Relaxed) - 24;
+        stats.room_less.store(less, Ordering::Relaxed);
+        assert!(
+            node.local.gate.repair(16 * 200_000).is_none(),
+            "not all of it at once"
+        );
+        let (fetched, errors, _) = node.follow_peers(&node.members()).await;
+        assert_eq!((fetched, errors), (16, vec![]));
+        // (and with none it says that it may be the log's)
+        stats.room_less.store(u64::MAX, Ordering::Relaxed);
+        give(&up[0], 20, 1).await;
+        let (_, errors, _) = node.follow_peers(&node.members()).await;
+        assert!(errors[0].contains("the disk or the log"), "{errors:?}");
+        up[0].shutdown().await;
+    }
+
+    /// Why: a follow with nothing to fetch, or whose last page just came, waits for no budget: the
+    /// pass would end, and its place in the peer's log be kept, only once the bytes others took
+    /// have had their time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_follow_with_nothing_left_to_fetch_waits_for_no_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, up) = mesh_of(d.path(), &[vec![1]], |c| c.repair_bytes_per_sec = 1).await;
+        let all = node.members();
+        let pass = tokio::time::timeout(Duration::from_secs(20), node.follow_peers(&all));
+        assert_eq!(pass.await.expect("its last page waits").0, 1);
+        let peer = all.peers[0].clone();
+        let held = Frontier {
+            log: log(0),
+            contiguous: 1,
+            high: 1,
+        };
+        let mut most = 1;
+        let none = node.fetch_missing(&peer, vec![held], &mut most);
+        let none = tokio::time::timeout(Duration::from_secs(20), none).await;
+        assert_eq!(none.expect("it waits for nothing").unwrap(), 0);
+        up[0].shutdown().await;
+    }
+
+    /// Why (rule `patience`): a peer that reads for as long as a follow may hold its logs has its
+    /// answer still on the way when another follow takes the logs over and fetches them too.
+    #[tokio::test]
+    async fn a_node_reads_for_a_fetch_for_less_than_its_asker_may_hold_the_logs() {
+        for ms in [100, 1_000, 30_000] {
+            let d = tempfile::tempdir().unwrap();
+            let (node, _) = mesh_of(d.path(), &[], |c| c.rpc_timeout_ms = ms).await;
+            let long = node.local.fetch_for();
+            assert!(
+                long > Duration::ZERO && 2 * long <= node.patience(),
+                "{long:?}"
+            );
         }
     }
 
