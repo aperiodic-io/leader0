@@ -1106,6 +1106,8 @@ up (`Store::release`).
 | `MC_move_lostdisk` | the move with one disk lost (the node returns empty, on its config's list) | `AckedDurable` |
 | `Nightly_move` | 5 nodes, {a, b, c} becomes {c, d, e}, 2 batches; the nodes in the same placements ({a, b}, {d, e}) taken as alike (`SYMMETRY Alike`) | `AckedDurable`, `Settled`: 208,980,916 distinct states, 28 min on one core, 7.5 GB |
 | `MC_move_novouch` | a node gives the stream up as soon as it is not its own | expects `AckedDurable` to fail: the two leaving nodes held the only copies |
+| `MC_move_retire` | {a, b} becomes {c, d}, and a node that says it settled under a list that leaves it out is taken away with its disk (`Retire`); rule `whole_look`: it says so only once it holds nothing of the stream | `AckedDurable`: 475,235 distinct states |
+| `MC_move_retire_unread` | rule `whole_look` off: a look at what the node holds that did not read passes for one that found nothing | expects `AckedDurable` to fail: a settles holding a batch, and is taken away with it |
 | `MC_move_end` | 4 nodes, {a, b, c} becomes {b, c, d}, 1 batch, copies 2, crashes; the reader's end (`EndCoversAckedMoved`: a reader asking the stream's nodes by the list some up node goes by finds every acknowledged batch in any `n - copies + 1` of the nodes that answer for themselves) and `QuiesceSettles` (once faults stop, every up node settles under the newest list), with `AckedDurable`, `Settled` | 5,412,124 distinct states |
 | `MC_move_end_heard` | rule `gained_unheard` off | expects `EndCoversAckedMoved` to fail: d, new and empty, and c, not yet repaired, say they hold nothing more |
 | `MC_move_end_passed_on` | rule `own_end` off | expects it to fail: d, still on the list before, passes the read to c, and c's answer counts for both |
@@ -5733,6 +5735,11 @@ others settled without a node (they know of none: a known gap, `spec/OWNED-CONFI
 A known limit, kept as a config that fails (`MC_owned_config_holders_silent`, `ExclusiveMode`): every node
 that held a stream under an earlier list is silent as a node settles without it, and a claim they
 promised completes beside a plain batch it acknowledged.
+A known limit of liveness, not modelled: a claim that hears no owner's log needs every node of the
+stream. Nodes that settled with nothing of a stream name none, so while the one node of its list that
+holds the log is down a claim is refused, and goes through once it is back. Nothing is lost
+(`model_owner_shrunk::nodes_with_nothing_of_a_stream_claim_it_only_with_the_node_that_has_it`,
+crates/cluster/tests/owned.rs).
 
 ## What a reader is told while a list changes a stream's copies: `ListChange` (`crates/models/src/lists.rs`)
 

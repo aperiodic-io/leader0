@@ -346,10 +346,15 @@ fn rank(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
     (version, xxhash_rust::xxh3::xxh3_64(&bytes))
 }
 
+/// Whether the node holds no batch. One that cannot read what it holds holds something.
+fn no_batch<A: Addon>(local: &LocalNode<A>) -> bool {
+    (local.store.frontiers(None)).is_ok_and(|f| f.is_empty())
+}
+
 /// Whether the node holds no batch and no owner's promise or log.
 fn holds_nothing<A: Addon>(local: &LocalNode<A>) -> bool {
     let copies = local.owned.all();
-    local.store.frontiers(None).is_empty() && copies.is_ok_and(|c| c.is_empty())
+    no_batch(local) && copies.is_ok_and(|c| c.is_empty())
 }
 
 /// Whether a node that went by the lists `since`, oldest first, before the one of version `now`
@@ -598,7 +603,7 @@ pub fn short_export<A: Addon>(local: &LocalNode<A>) -> Result<Option<String>> {
                 .into(),
         ));
     }
-    let frontiers = local.store.frontiers(None).into_iter();
+    let frontiers = local.store.frontiers(None)?.into_iter();
     let gaps: Vec<_> = frontiers.filter(|f| f.contiguous < f.high).collect();
     Ok(gaps.first().map(|f| {
         format!(
@@ -818,6 +823,8 @@ pub struct NodeOf<T: Tenancy> {
     /// them off, and its streams are looked through for them.
     leaving: parking_lot::Mutex<BTreeSet<String>>,
     look: std::sync::atomic::AtomicBool,
+    /// The last such look, if it did not read every stream.
+    unread: parking_lot::Mutex<crate::store::Unread>,
     /// The placement says every stream the list took from the node is handed off.
     handed_off: std::sync::atomic::AtomicBool,
     /// A repair pass has followed every peer's log under this list with no error: what the
@@ -1077,8 +1084,7 @@ impl<T: Tenancy> NodeOf<T> {
         // (`heard_half`) it acknowledges nothing.
         let unlisted = local.store.db().placement()?.is_none();
         let began_empty = unlisted && holds_nothing(&local);
-        let fresh =
-            unlisted && local.store.frontiers(None).is_empty() && local.cfg.peers.is_empty();
+        let fresh = unlisted && no_batch(&local) && local.cfg.peers.is_empty();
         // (one on a new disk may have held a stream's fence and lost it with the disk before)
         // (with no peer to ask, it waits for none while it runs, nor once a list gives it some.
         // Its mark stays: started again with peers in its config, it asks them)
@@ -1110,6 +1116,7 @@ impl<T: Tenancy> NodeOf<T> {
             adopting: Default::default(),
             leaving: Default::default(),
             look: std::sync::atomic::AtomicBool::new(!handed_off),
+            unread: Default::default(),
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             filled: Default::default(),
@@ -1362,7 +1369,7 @@ impl<T: Tenancy> NodeOf<T> {
         }
         // (again, after the answers: a node leaving the stream may have handed this one what it
         // held, and answered once it let go of it: rule Again)
-        let held = self.local.store.cursor_at(stream, u64::MAX);
+        let held = self.local.store.cursor_at(stream, u64::MAX)?;
         epochs.extend(held.keys().map(|l| l.epoch));
         let fence = self.local.owned_fence(stream)?;
         epochs.extend((fence > 0).then_some(fence));
@@ -2233,7 +2240,7 @@ impl<T: Tenancy> NodeOf<T> {
         if promise {
             self.forgot_none_of(&stream).await?;
         }
-        let mut answer = self.local.owned_control(c).await?;
+        let mut answer = self.local.owned_asked(c, look).await?;
         if let ControlResp::Copy { lists: l, .. } = &mut answer {
             // (named after the durable step: if the node adopted a newer list while an old
             // owner's request was being stored, the reply names it, so that owner's
@@ -2462,7 +2469,7 @@ impl<T: Tenancy> NodeOf<T> {
         if since.is_empty() {
             return Ok(best);
         }
-        let mut streams: Vec<String> = (self.local.store.frontiers(None).into_iter())
+        let mut streams: Vec<String> = (self.local.store.frontiers(None)?.into_iter())
             .filter(|f| f.log.writer == OWNER)
             .map(|f| f.log.stream)
             .collect();
@@ -3304,23 +3311,31 @@ impl<T: Tenancy> NodeOf<T> {
         }
         // which they are: every stream is looked at once after the list changed (a read of
         // every dormant stream's summary), not by every pass
+        let mut errors = vec![];
         let (under, looks) = {
             let _list = self.hand_off_waits.lock();
-            (self.members(), self.look.swap(false, Ordering::AcqRel))
+            let due = !self.unread.lock().waits();
+            let looks = due && self.look.swap(false, Ordering::AcqRel);
+            (self.members(), looks)
         };
         let version = under.version;
         if looks {
-            let held = self
-                .local
-                .store
-                .frontiers(None)
-                .into_iter()
-                .map(|f| f.log.stream);
+            // (a stream that does not read says nothing of whether it is leaving: those that do
+            // go, a later pass looks again, and nothing is settled till a look read them all:
+            // the Placement model, `whole_look`)
+            let (held, unread) = self.unread.lock().look(&self.local.store);
+            let held = held.into_iter().map(|f| f.log.stream);
             let held: BTreeSet<String> = held.filter(|s| !self.holds(s)).collect();
             self.leaving.lock().extend(held);
+            if let Some(e) = unread {
+                self.look.store(true, Ordering::Release);
+                let e = format!("looking for the streams to hand off: {e}");
+                tracing::warn!("{e}");
+                errors.push(e);
+            }
         }
         let leaving: Vec<String> = self.leaving.lock().iter().cloned().collect();
-        let (mut gave, mut errors, mut waits) = (0, vec![], Ids::new());
+        let (mut gave, mut waits) = (0, Ids::new());
         for stream in leaving {
             // (a newer list may have made the stream this node's again)
             let done = match self.holds(&stream) {
@@ -3338,6 +3353,9 @@ impl<T: Tenancy> NodeOf<T> {
                 }
                 Err(e) => errors.push(format!("handing off stream {stream:?}: {e:#}")),
             }
+        }
+        if self.look.load(Ordering::Acquire) {
+            waits.insert(self.local.cfg.id);
         }
         self.waited(&under, &self.hand_off_waits, waits);
         self.released.fetch_add(gave, Ordering::Relaxed);
@@ -3549,7 +3567,7 @@ impl<T: Tenancy> NodeOf<T> {
         };
         let peers = self.holders(stream);
         anyhow::ensure!(!peers.is_empty() || found.0 == 0, "it has no node");
-        for f in self.local.store.frontiers(Some(stream)) {
+        for f in self.local.store.frontiers(Some(stream))? {
             let mut from = 0;
             loop {
                 let page = self.local.store.ids(&f.log, from, HAND_OFF_PAGE);

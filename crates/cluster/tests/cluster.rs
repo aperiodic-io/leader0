@@ -440,7 +440,7 @@ async fn restart_recovers_from_wal() {
     tokio::time::sleep(Duration::from_millis(100)).await; // WAL thread releases lock
     let node = Node::open(cfg).await.unwrap();
     assert_eq!(node.local.store.totals().1, 5);
-    assert_eq!(node.local.store.frontiers(None)[0].contiguous, 5);
+    assert_eq!(node.local.store.frontiers(None).unwrap()[0].contiguous, 5);
 }
 
 /// A live feed starts when `subscribe` returns, not whenever the node gets round to it: the
@@ -1104,8 +1104,8 @@ async fn a_batch_copied_forward_is_not_new_to_feeds_or_peers() {
         21
     );
     assert_eq!(
-        n0.local.store.frontiers(Some("low")),
-        n1.local.store.frontiers(Some("low"))
+        n0.local.store.frontiers(Some("low")).unwrap(),
+        n1.local.store.frontiers(Some("low")).unwrap()
     );
 }
 
@@ -6389,7 +6389,7 @@ mod props_move {
         // (the Jepsen suite's reads were a consumer's, through one node)
         let held = |n: &Node| {
             let store = &n.local.store;
-            (store.frontiers(Some(stream)).iter())
+            (store.frontiers(Some(stream)).unwrap().iter())
                 .map(|f| store.ids(&f.log, 0, usize::MAX).unwrap().len() as u64)
                 .sum::<u64>()
         };
@@ -6406,7 +6406,7 @@ mod props_move {
             // (the batches of every owner log: each one's run starts where its owner took
             // over, which a cursor read from 0 takes for a gap)
             let store = &n.local.store;
-            let h: u64 = (store.frontiers(Some(stream)).iter())
+            let h: u64 = (store.frontiers(Some(stream)).unwrap().iter())
                 .map(|f| store.ids(&f.log, 0, usize::MAX).unwrap().len() as u64)
                 .sum();
             let r = read(&mc, i, stream).await as u64;
@@ -7203,6 +7203,86 @@ mod props_move {
             let o = &others[rest.iter().position(|&r| r as usize == i).unwrap()];
             assert_eq!(held(o, stream), 3, "node {i}");
         }
+    }
+
+    /// Why (Placement rule `whole_look`, `mesh/MC_move_retire_unread`): once a node says its
+    /// list is handed off, an operator may take it away with its disk. One whose look at what
+    /// it holds failed listed no stream, handed none off and said so, with a stream on it. It
+    /// says what failed, and looks again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_cannot_read_what_it_holds_does_not_say_it_handed_it_off() {
+        let c = cluster(5, &DOMAINS);
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let stream = "session-1";
+        let out = placed(stream, &[0, 1, 2, 3, 4])[0];
+        for seq in 0..3 {
+            mc.append(out, &batch(stream, seq), 3).await.unwrap();
+        }
+        let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &rest)).await.unwrap());
+        }
+        let n = &nodes[out];
+        assert_eq!(n.repair_pass().await.1, Vec::<String>::new());
+        leader0_node::test_util::dormant(&n.local).await;
+        let settled = || placement_of(&c.cfgs[out]).contains("\"handed_off\": true");
+        n.local.store.set_failpoint(Some("summary:read"));
+        let (gave, errors) = n.hand_off().await;
+        n.local.store.set_failpoint(None);
+        assert!(!settled(), "it holds {stream} still");
+        assert!(gave == 0 && !errors.is_empty(), "{gave} {errors:?}");
+        // (once 50 times what that look took is out)
+        let mut gave = 0;
+        for _ in 0..200 {
+            let (n, errors) = n.hand_off().await;
+            assert_eq!(errors, Vec::<String>::new());
+            gave += n;
+            if settled() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gave == 1 && settled(), "it looks again");
+        assert_eq!(held(n, stream), 0);
+    }
+
+    /// Why: a node being drained gives its streams to others. One whose summary never reads
+    /// again must not keep every other on it: they go, and the node says it is not done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_that_never_reads_again_keeps_no_other_on_a_node_that_leaves() {
+        let c = cluster(5, &DOMAINS);
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let out = placed("session-1", &[0, 1, 2, 3, 4])[0];
+        let of = |s: &String| placed(s, &[0, 1, 2, 3, 4]).contains(&out);
+        let mut streams = (1..).map(|i| format!("session-{i}")).filter(of);
+        let (bad, good) = (streams.next().unwrap(), streams.next().unwrap());
+        for s in [&bad, &good] {
+            mc.append(out, &batch(s, 0), 3).await.unwrap();
+        }
+        let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &rest)).await.unwrap());
+        }
+        let n = &nodes[out];
+        assert_eq!(n.repair_pass().await.1, Vec::<String>::new());
+        leader0_node::test_util::unreadable(&n.local, &bad).await;
+        let (gave, errors) = n.hand_off().await;
+        assert_eq!(gave, 1, "{good} went: {errors:?}");
+        assert!(errors.concat().contains(&bad), "{errors:?}");
+        assert_eq!(held(n, &good), 0);
+        for _ in 0..3 {
+            n.hand_off().await;
+        }
+        let placement = placement_of(&c.cfgs[out]);
+        assert!(!placement.contains("\"handed_off\": true"), "{placement}");
     }
 
     /// Why: the placement saying a list is handed off lets a restart skip following its

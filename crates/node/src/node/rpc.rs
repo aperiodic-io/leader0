@@ -1004,9 +1004,10 @@ impl<A: Addon> LocalNode<A> {
                 self.expire(&stream, crate::store::now_ms());
                 let mut gaps = match time_ms {
                     u64::MAX => vec![],
-                    _ => self.store.frontiers(Some(&stream)),
+                    _ => self.store.frontiers(Some(&stream))?,
                 };
                 let c = self.store.cursor_at(&stream, time_ms);
+                let c = c.with_context(|| format!("reading the index of stream {stream:?}"))?;
                 // (rule `named` of crates/models/src/dedup_read.rs: a gap up to the position. One
                 // that ends before it is none of what is read from there, and one that fills as
                 // this looks is named, as the position is past it. Limitation: not one that fills
@@ -1051,7 +1052,7 @@ impl<A: Addon> LocalNode<A> {
                     // (positions are on every node, so any node takes the commit; the
                     // stream's writers are known to its nodes)
                     let has: HashSet<(String, u64)> = if self.holds(&stream) {
-                        (self.store.frontiers(Some(&stream)).into_iter())
+                        (self.store.frontiers(Some(&stream))?.into_iter())
                             .map(|f| (f.log.writer, f.log.epoch))
                             .collect()
                     } else {
