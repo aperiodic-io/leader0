@@ -5582,6 +5582,8 @@ mod model_export {
                 append(5, seq).await;
                 node.export_pass_at(crate::store::now_ms()).await.unwrap();
             }
+            let x = node.exporter.as_ref().unwrap();
+            assert_eq!(x.unread.lock().len(), 1, "{format} {how} {compact}");
             std::fs::write(&bad, whole).unwrap();
             let want = [vec![1], vec![5; 10]].concat();
             assert_eq!(epochs(dir, format).await, want, "{format} {how} {compact}");
@@ -5634,6 +5636,8 @@ mod model_export {
             source: "down".into(),
         };
         let e = anyhow::Error::from(store).context("a read");
+        assert!(of_the_file::<()>(Err(anyhow::anyhow!("cut"))).is_ok_and(|r| r.is_err()));
+        let e = of_the_file::<()>(Err(e)).unwrap_err();
         assert!(x.read_alone("a", Err(e)).is_err());
         assert!(x.or_left("a", Err(anyhow::anyhow!("down"))).is_err());
         assert!(x.read_alone("b", Err(anyhow::anyhow!("cut"))).is_err());
