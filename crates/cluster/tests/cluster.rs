@@ -9559,9 +9559,9 @@ mod model_place_logged {
         all_go_by(&mc, &[2], (2, 2)).await;
     }
 
-    /// Why (OwnedConfig rule `skip_learns`): the log does not say which list was before the one it
-    /// gave. A node down for that one has the newer from the log, and still settles under it only
-    /// once it heard of the one it skipped, whose nodes may hold what it was given since.
+    /// Why (OwnedConfig rule `skip_learns`): a node down for a list has the newer one from the log,
+    /// and settles under it only once it knows the one it skipped, whose nodes may hold what it was
+    /// given since.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_that_has_a_list_from_the_log_hears_of_the_one_it_skipped_before_it_settles() {
         let c = control_cluster();

@@ -3637,6 +3637,7 @@ mod model {
                     copies: Default::default(),
                     owned: Default::default(),
                 },
+                before: None,
             };
             // (formed: every node has confirmed its copy)
             for n in [&ent[0], &ent[1]] {

@@ -1,7 +1,7 @@
 //! Wire types of the control plane (`Command`, `Class`, `Scope`), shared by `leader0-cluster`
 //! and `leader0-client`.
 
-use crate::proto::{Member, Rules};
+use crate::proto::{ListBefore, Member, Rules};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,11 @@ pub enum Command {
         from: u64,
         nodes: Vec<Member>,
         rules: Rules,
+        /// The list it was made from, if an operator or a leader gave that one: a node that was
+        /// down for it goes by this list from the log as it would from a peer (`Node::adopt_after`;
+        /// SkippedLists rule `log_says`, crates/models/src/skips.rs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Box<ListBefore>>,
     },
     /// Suspends what clients may do to every stream whose name starts with one of `prefixes`, or
     /// with None lifts it, for all of them or none. `token`: the operator's run's, one for each

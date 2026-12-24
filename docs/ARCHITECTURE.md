@@ -1606,12 +1606,17 @@ the nodes the list adds, and off the nodes it leaves out.
   of two lists given one version, by two operators or by one and the leader, one is the
   cluster's and the other is refused everywhere. A list asked for again is answered as given.
   Every node goes by the list its copy of the log holds, looked at after each confirmation
-  (2.5 s): a node that was down has it once it is back, whichever nodes are up.
+  (2.5 s): a node that was down has it once it is back, whichever nodes are up. The log says which
+  list each was made from, the leader's replacements too, so that node counts one it skipped as it would by
+  a peer's answer (SkippedLists rule `log_says`); a state that holds one is snapshot format 11.
   A leader that stops meanwhile costs an election: the node asks again for up to 15 s. A node that knows
   of no list as new as the one before the list asked for declines, and learns that one first.
   - **It needs a majority of the voters.** Without one no node takes the list, forced or not, nor
     before the control plane's first start (it takes every node of the config). A cluster that lost its
     majority for good is given one with `control` off (docs/runbooks/replace-a-node.md, step 3).
+  - **A voter that the list leaves out does not count towards that majority for long.** A node dials its
+    list's nodes alone, so of three voters with one left out, the other two must be up: the third, back, is not
+    asked for its vote. So the voters change before the list does (docs/runbooks/replace-a-node.md, step 2).
   - **It is on at every node or at none.** A node with it off takes a list
     handed to it that the log may have refused, so while the nodes that answer differ (the `logged` of a
     `Placement` answer) `place` names them and gives nothing, forced or not. It is turned on or off by a
@@ -1627,7 +1632,8 @@ the nodes the list adds, and off the nodes it leaves out.
     and says until then that it settled under the one before. So the `logged` of the answers counts as the
     newest list where `place` looks who has settled (`unsettled`, ListLog rule `gate`): a list that no node
     goes by yet stands in the way of the next.
-  - A list is at most 16 KiB in the log (`control::LIST_BYTES`).
+  - A list is at most 16 KiB in the log for each 32 of its nodes (`control::list_bound`), and so is the one
+    before it.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no
   longer come from each node's config once a list is given. `place` takes the nodes alone

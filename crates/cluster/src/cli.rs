@@ -425,7 +425,7 @@ enum PlaceFile {
 /// down since an older one skipped it (`Control::Place`'s `before`).
 fn list_before(has: Vec<ListBefore>) -> Option<ListBefore> {
     let given = has.into_iter().filter(|l| l.version > 0);
-    given.max_by_key(|l| l.version)
+    given.max_by_key(|l| crate::node::rank(l.version, &l.nodes, &l.rules))
 }
 
 /// A node's answer `has` (`Control::Placement`) is the list `place` gives: the same version,

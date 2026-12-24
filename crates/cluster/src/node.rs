@@ -357,6 +357,14 @@ fn owned_since(m: &Members) -> Rules {
     }
 }
 
+/// The list before one of version `version`, as the log is to say it: the newer of the one its giver
+/// names and the one the node goes by (`own`). None: no list was given before it.
+fn newest_before(version: u64, named: Option<Box<Listed>>, own: Listed) -> Option<Box<Listed>> {
+    let lists = named.into_iter().chain([Box::new(own)]);
+    let given = lists.filter(|l| l.version > 0 && l.version < version);
+    given.max_by_key(|l| rank(l.version, &l.nodes, &l.rules))
+}
+
 /// How long a node asked to give a list tries for the control plane's answer: an election, and
 /// an attempt before and after it (`consensus::PATIENCE` each). `leader0-node place` waits longer.
 pub(crate) const GIVE: Duration = Duration::from_secs(15);
@@ -598,6 +606,15 @@ fn all_hold(me: bool, nodes: &[Member], rules: &Rules) -> bool {
 }
 
 impl Members {
+    /// The list alone, as one that comes after it names it.
+    fn listed(&self) -> Listed {
+        Listed {
+            version: self.version,
+            nodes: self.nodes.clone(),
+            rules: self.rules.clone(),
+        }
+    }
+
     fn new(
         cfg: &NodeConfig,
         version: u64,
@@ -2638,11 +2655,7 @@ impl<T: Tenancy> NodeOf<T> {
         clean.inspect_err(|e| tracing::error!("a list of nodes it cannot go by: {e:#}"))?;
         // (the list it went by, kept till it settles under this one: OwnedLists `List`)
         let mut since = self.since.lock().clone();
-        let left = Listed {
-            version: old.version,
-            nodes: old.nodes.clone(),
-            rules: old.rules.clone(),
-        };
+        let left = old.listed();
         since.push(left.clone());
         let missed = before
             .as_deref()
@@ -2717,13 +2730,13 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// Goes by the list the control plane's log gave last, if it is newer than the node's own
     /// (ListLog rule `applied`, crates/models/src/list_log.rs; the Replace model's Publish: the
-    /// node that gave it may stop before any peer had it to pass on). The log does not say which list
-    /// was before it: a node that skipped that one hears of it from the peers it settles by, all of
-    /// which went by it, as no list is given while a second node has not settled (`adopt_after`).
+    /// node that gave it may stop before any peer had it to pass on). The log says which list
+    /// was before it, as a peer does (SkippedLists rule `log_says`, crates/models/src/skips.rs).
     async fn go_by_log(&self) {
         if let Some(l) = self.plane.state().list() {
             // (one it cannot go by: logged there)
-            let _ = (self.adopt_list(l.version, l.nodes.clone(), l.rules.clone())).await;
+            let (nodes, rules, before) = (l.nodes.clone(), l.rules.clone(), l.before.clone());
+            let _ = self.adopt_after(l.version, nodes, rules, before).await;
         }
     }
 
@@ -2747,7 +2760,7 @@ impl<T: Tenancy> NodeOf<T> {
         self.members_of(&self.members(), version, nodes.clone(), rules.clone())?;
         let until = crate::clock::tokio_now() + GIVE;
         let given = loop {
-            match self.give(c, version, &nodes, &rules).await {
+            match self.give(c, version, &nodes, &rules, before.clone()).await {
                 Ok(given) => break given.map_err(|why| anyhow::anyhow!("refused: {why}"))?,
                 // (a leader that stopped: whether it committed the list, the next one's log says)
                 Err(e) if crate::clock::tokio_now() >= until => {
@@ -2774,6 +2787,7 @@ impl<T: Tenancy> NodeOf<T> {
         version: u64,
         nodes: &[Member],
         rules: &Rules,
+        before: Option<Box<Listed>>,
     ) -> Result<Result<bool, String>> {
         let mine = rank(version, nodes, rules);
         // the log's last list, from a copy as new as the leader's: None if it is older than
@@ -2812,6 +2826,7 @@ impl<T: Tenancy> NodeOf<T> {
             from: version - 1,
             nodes: nodes.to_vec(),
             rules: rules.clone(),
+            before: newest_before(version, before, own.listed()),
         };
         match c.propose(command).await? {
             Ok(()) => Ok(Ok(true)),
@@ -3474,6 +3489,7 @@ impl<T: Tenancy> NodeOf<T> {
             from: m.version,
             nodes: nodes.clone(),
             rules: m.rules.clone(),
+            before: newest_before(m.version + 1, None, m.listed()),
         };
         // refused (a list was given from a newer one), or no leader took it in time
         let took = c.propose(command).await;

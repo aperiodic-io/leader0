@@ -2663,6 +2663,49 @@ mod model_settle_order {
         );
     }
 
+    /// Why (SkippedLists rule `log_says`): a node back from the time of an older list takes the
+    /// newest from the control plane's log, before it heard any peer. It knows the one it skipped
+    /// from then on, so it speaks for no stream's end by its own log alone; the log is told of the
+    /// newer of what the giver names and the giver's own.
+    #[tokio::test]
+    async fn the_log_s_list_says_the_one_a_node_skipped() {
+        use crate::control::{Command, State};
+        let dir = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(dir.path()).await;
+        let (nodes, v) = (n.members().nodes.clone(), n.members().version);
+        let of = |version| {
+            Box::new(Listed {
+                version,
+                nodes: nodes.clone(),
+                rules: n.members().rules.clone(),
+            })
+        };
+        assert!(n.adopt(v + 1, nodes.clone()).await.unwrap());
+        let mut state = State::default();
+        let c = Command::Replace {
+            from: v + 2,
+            nodes: nodes.clone(),
+            rules: n.members().rules.clone(),
+            before: Some(of(v + 2)),
+        };
+        state.apply(&c).unwrap();
+        n.plane
+            .confirmed(crate::clock::tokio_now(), Arc::new(state));
+        n.go_by_log().await;
+        assert_eq!(n.members().version, v + 3);
+        assert_eq!(n.members().before, Some(of(v + 2)));
+        let since: Vec<u64> = n.since.lock().iter().map(|l| l.version).collect();
+        assert_eq!(since[since.len() - 2..], [v + 1, v + 2], "{since:?}");
+
+        let said =
+            |named: Option<u64>, own| newest_before(4, named.map(of), *of(own)).map(|l| l.version);
+        assert_eq!(said(None, 0), None, "a config's list");
+        assert_eq!(said(None, 3), Some(3));
+        assert_eq!(said(Some(3), 2), Some(3));
+        assert_eq!(said(Some(2), 3), Some(3));
+        assert_eq!(said(Some(4), 5), None, "not before it");
+    }
+
     /// Why (Replace rule `waits_anew`): a node that learns of a list it skipped has that list's nodes
     /// to hear too. What its last pass waited for is not all it waits for.
     #[tokio::test]
@@ -2720,13 +2763,15 @@ mod model_settle_order {
     /// peer has it learn that one later, once it fetched something.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_on_its_config_s_list_learns_the_one_it_skipped_unless_empty() {
-        for holds in [
+        let holds = [
             "nothing",
             "a peer's batch",
             "a batch",
             "a batch before it started",
             "an owner's log",
-        ] {
+        ];
+        // (whether a peer or the control plane's log brings the list first)
+        for (holds, by_log) in holds.into_iter().flat_map(|h| [(h, false), (h, true)]) {
             let d = tempfile::tempdir().unwrap();
             let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
             cfg.repair_interval_ms = 0;
@@ -2775,11 +2820,26 @@ mod model_settle_order {
                 let before = Some(Box::new(before.clone()));
                 n.adopt_after(5, nodes, rules, before).await.unwrap()
             };
-            assert!(hear().await);
+            if by_log {
+                let mut state = crate::control::State::default();
+                let c = crate::control::Command::Replace {
+                    from: 4,
+                    nodes: m.nodes.clone(),
+                    rules: m.rules.clone(),
+                    before: Some(Box::new(before.clone())),
+                };
+                state.apply(&c).unwrap();
+                n.plane
+                    .confirmed(crate::clock::tokio_now(), Arc::new(state));
+                n.go_by_log().await;
+                assert_eq!(n.members().version, 5);
+            } else {
+                assert!(hear().await);
+            }
             let lists = || n.since.lock().iter().map(|l| l.version).collect::<Vec<_>>();
             let empty = ["a peer's batch", "nothing"].contains(&holds);
             let learns: &[u64] = if empty { &[0] } else { &[0, 4] };
-            assert_eq!(lists(), learns, "{holds}");
+            assert_eq!(lists(), learns, "{holds}, by the log: {by_log}");
             write(&n).await;
             assert!(!hear().await);
             assert_eq!(lists(), learns, "{holds}, named again");
@@ -6336,6 +6396,7 @@ mod props_audit {
                 copies: Default::default(),
                 owned: Default::default(),
             },
+            before: None,
         };
         assert!(
             matches!(on.logged(tenant()), Command::Logged { command, .. } if *command == tenant())
@@ -6565,7 +6626,7 @@ mod model_replace {
                         prop_assert!(s.now.duration_since(last) > GRACE);
                         prop_assert!(!s.always_up[x as usize], "node {} answered every probe", x);
                         let left: Vec<Member> = nodes.into_iter().filter(|m| m.id != x).collect();
-                        let c = Command::Replace { from: v, nodes: left.clone(), rules: rules() };
+                        let c = Command::Replace { from: v, nodes: left.clone(), rules: rules(), before: None };
                         let newest = s.log.list().map_or(0, |l| l.version);
                         let took = s.log.apply(&c);
                         // Commit: refused exactly when a list was given from a newer one

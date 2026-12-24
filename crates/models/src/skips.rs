@@ -54,6 +54,10 @@ enum Learns {
 ///   each of its nodes goes by it (`Settle`), so the next is given only if the one a node skipped
 ///   left it out, and any list that did says all that the others it skipped would. Off
 ///   (`--force`), a list that names the node can come between.
+/// - `log_says`: the control plane's log gives the newest list with the one before it
+///   (`Command::Replace`'s `before`), so going by it (`Node::go_by_log`) is a `Learn` as any. Off, a
+///   node back goes by the newest list and does not know it skipped one, and the peer it hears
+///   first may not have the newest yet.
 ///
 /// Fault bound: of the nodes the newest list takes out, no two that went down after it was given
 /// are down at once (spec/README.md, Not verified).
@@ -61,6 +65,7 @@ struct SkippedLists {
     lists: [List; LISTS],
     learns: Learns,
     gate: bool,
+    log_says: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -217,11 +222,22 @@ impl Model for SkippedLists {
                 self.learn(&mut ns, n, v);
                 out.push(ns);
             }
-            // Look: one peer's list, of those it knows
+            // Learn, from a log that does not say which list was before
+            if !self.log_says && s.given > s.ver[n] {
+                let mut ns = *s;
+                ns.since[n] |= 1 << s.ver[n];
+                ns.ver[n] = s.given;
+                out.push(ns);
+            }
+            // Look: one peer's list, of those it knows; one on the node's own list says the one
+            // before (`Node::learn_before`)
             if !has(s.looked, n) {
                 for p in members(self.list(s, n).nodes & s.up & !bit) {
                     let mut ns = *s;
                     self.learn(&mut ns, n, s.ver[p]);
+                    if !self.log_says && s.ver[p] == s.ver[n] && s.since[n] != 0 {
+                        ns.since[n] |= 1 << s.ver[n] >> 1;
+                    }
                     ns.looked |= bit;
                     out.push(ns);
                 }
@@ -273,6 +289,17 @@ fn go(lists: [List; LISTS], learns: Learns, gate: bool) -> CheckResult {
         lists,
         learns,
         gate,
+        log_says: true,
+    })
+}
+
+/// `ONE`, by a log that gives the newest list alone.
+fn log_says_nothing() -> CheckResult {
+    check_safety(&SkippedLists {
+        lists: ONE,
+        learns: Learns::Before,
+        gate: true,
+        log_says: false,
     })
 }
 
@@ -340,6 +367,7 @@ pub fn cases() -> Vec<Case> {
         fails("skips/MC_skips_back_ungated", || {
             go(BACK, Learns::Before, false)
         }),
+        fails("skips/MC_skips_log_says_nothing", log_says_nothing),
     ]
 }
 
@@ -352,7 +380,9 @@ mod tests {
     /// fails without it.
     #[test]
     fn the_configs_give_their_outcomes() {
-        let states = [8_898_885, 8_863_110, 45_756, 9_344, 27_128, 39_987, 43_476];
+        let states = [
+            8_898_885, 8_863_110, 45_756, 9_344, 27_128, 39_987, 43_476, 9_294,
+        ];
         assert_eq!(cases().len(), states.len());
         for (c, states) in cases().iter().zip(states) {
             let r = (c.run)();

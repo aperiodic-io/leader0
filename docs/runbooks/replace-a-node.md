@@ -62,7 +62,8 @@ the list, or that the control plane does not answer, nothing was given or it may
 what the nodes go by (`leader0_placement_version`), and run it again.
 
 **Most of the voters are gone for good**, or the control plane never had its first start as a node died
-before it, with `place_through_log` set: no list can be committed. The streams need not wait. Restart each
+before it, with `place_through_log` set: no list can be committed. Nor can one be while the voters that are
+up include a node the list leaves out, if the others are no majority: the nodes of the list do not dial it. The streams need not wait. Restart each
 node that is up with `control` off (and `place_through_log`, `replace_after_ms`,
 `replace_voters_after_ms`, `audit` out of its config),
 give the list, `--force` if more than one node is down, and it is handed to each node with no log.
