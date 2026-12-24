@@ -22,13 +22,14 @@ set -euo pipefail
 self=$(realpath "$0")
 repo=${GITHUB_REPOSITORY:-aperiodic-io/leader0}
 
-# The heads in `runs` (newest first: head, workflow, status, conclusion) that are green, newest
+# The heads in `runs` (newest first: head, workflow, status, conclusion, name) that are green, newest
 # first. A workflow's newest run decides; one that skipped every job (perf-gate.yml's, where the
-# label's own workflow runs the gate) is as good as green.
+# label's own workflow runs the gate) is as good as green; one of a draft (its name says so:
+# `run-name` in the workflows) ran lint alone, and is not.
 greens() { # <workflows that must have run>
   awk -F'\t' -v need="$1" '
     !($1 in seen) { seen[$1] = 1; order[++n] = $1 }
-    !(($1, $2) in ran) { ran[$1, $2] = 1; if ($3 != "completed" || $4 !~ /^(success|skipped)$/) bad[$1] = 1 }
+    !(($1, $2) in ran) { ran[$1, $2] = 1; if ($3 != "completed" || $4 !~ /^(success|skipped)$/ || $5 ~ /^draft: /) bad[$1] = 1 }
     END {
       k = split(need, w, " ")
       for (i = 1; i <= n; i++) {
@@ -68,7 +69,7 @@ main() { # <pr> [--diff]
   # the head's repository is asked too, and an old change's green head differs in its tree)
   green=$(for p in 1 2 3; do
     gh api -X GET "repos/$repo/actions/runs?per_page=100&page=$p" -f branch="$ref" \
-      --jq ".workflow_runs[] | select(.head_repository.full_name == \"$from\") | [.head_sha, (.path | split(\"/\")[-1] | rtrimstr(\".yml\")), .status, .conclusion // \"\"] | @tsv"
+      --jq ".workflow_runs[] | select(.head_repository.full_name == \"$from\") | [.head_sha, (.path | split(\"/\")[-1] | rtrimstr(\".yml\")), .status, .conclusion // \"\", .display_title] | @tsv"
   done | greens "pr $("$(dirname "$self")/ci-paths.py" needs "$base...$head")" | sed -n 1p)
   echo "green ${green:-none}"
   [ -n "$green" ] || return 1
@@ -90,7 +91,7 @@ test_() {
 #!/usr/bin/env bash
 case "$*" in
   *"/pulls/1 "*) printf '%s\tfeat\to/r\n' "$(git -C "$STUB/w" rev-parse feat)" ;;
-  *"&page=1 "*) awk -F'\t' '{print $1 "\t" $2 "\tcompleted\t" $3}' "$STUB/runs" ;;
+  *"&page=1 "*) awk -F'\t' '{print $1 "\t" $2 "\tcompleted\t" $3 "\t" $4}' "$STUB/runs" ;;
 esac
 STUB
   chmod +x "$bin/gh"
@@ -140,6 +141,15 @@ STUB
   expect "a cancelled run" 0 "green GREEN delta merge-only conflict both"
   sed -i 2d "$t/runs"
   expect "a workflow that did not run" 0 "green GREEN delta merge-only conflict both"
+  # a draft's run skipped all but lint: it succeeded, and says nothing of the rest. Marked ready,
+  # the same head runs whole, and that run decides
+  h=$(g rev-parse feat); green
+  { for w in pr ci release; do printf '%s\t%s\tsuccess\tdraft: lint alone\n' "$h" "$w"; done; cat "$t/runs"; } > "$t/runs2"
+  sed -i '1s/draft: lint alone$/feat: a title/' "$t/runs2"
+  sed "s/^$h/$r/" "$t/runs2" | head -n 3 > "$t/runs"
+  expect "a draft's run" 1 "green none"
+  { for w in ci release; do printf '%s\t%s\tsuccess\tfeat: a title\n' "$r" "$w"; done; cat "$t/runs"; } > "$t/runs3"; cp "$t/runs3" "$t/runs"
+  expect "a draft made ready" 0 "green GREEN delta none"
   # a workflow's newest run decides, whatever an older one of the same head said
   green; { printf '%s\tci\tfailure\n' "$r"; cat "$t/runs"; } > "$t/runs2"; cp "$t/runs2" "$t/runs"
   expect "a failed run again" 1 "green none"
