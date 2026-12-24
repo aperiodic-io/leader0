@@ -118,6 +118,7 @@ impl SimNode {
                         id,
                         domain: String::new(),
                         addr: String::new(),
+                        group: None,
                     })
                     .collect(),
                 dedup: None,

@@ -1125,6 +1125,7 @@ mod props {
                         id: j,
                         domain: domains[j as usize].into(),
                         addr: format!("tcp://{}", addrs[j as usize]).parse().unwrap(),
+                        group: None,
                     })
                     .collect();
                 c.rpc_timeout_ms = 5000;
@@ -1221,6 +1222,7 @@ mod props {
                         id: j,
                         domain: ["b", "c"][j as usize - 1].into(),
                         addr: format!("tcp://{}", silent().await).parse().unwrap(),
+                        group: None,
                     });
                 }
                 (c.rpc_timeout_ms, c.inflight_bytes) = (1000, room);
@@ -1364,6 +1366,7 @@ mod props {
                 id: 1,
                 domain: "b".into(),
                 addr: format!("tcp://{at}").parse().unwrap(),
+                group: None,
             }];
             (c.target_copies, c.segment_size) = (2, 1 << 20);
             let node = Node::open(c).await.unwrap();
@@ -1541,6 +1544,7 @@ mod props {
                 id,
                 domain: ["", "b", "c", "d"][id as usize].into(),
                 addr: format!("tcp://{at}").parse().unwrap(),
+                group: None,
             }
         }
     }

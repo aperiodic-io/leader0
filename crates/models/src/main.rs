@@ -15,6 +15,7 @@ mod client;
 mod consumers;
 mod control;
 mod cursor;
+mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
@@ -113,6 +114,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(voter_swap::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
+    out.extend(db_log::cases());
     out.extend(deletes::cases());
     out.extend(export::cases());
     out.extend(export::parts_cases());
@@ -207,6 +209,7 @@ mod tests {
                 ("voters", voters::cases().len(), 13),
                 ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
+                ("db_log", db_log::cases().len(), 19),
                 ("deletes", deletes::cases().len(), 25),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
@@ -223,7 +226,7 @@ mod tests {
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
-                ("lists", lists::cases().len(), 14),
+                ("lists", lists::cases().len(), 15),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("list_streams", list_streams::cases().len(), 11),
@@ -249,7 +252,7 @@ mod tests {
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),
-                ("repairskip", repairskip::cases().len(), 39),
+                ("repairskip", repairskip::cases().len(), 41),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),

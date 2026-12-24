@@ -104,6 +104,7 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
             Control::CursorAt {
                 stream: s.clone(),
                 time_ms: 0,
+                settled: false,
             },
             read,
         ),
@@ -285,6 +286,7 @@ fn config(dir: &std::path::Path, peer_token: Option<&str>) -> NodeConfig {
         id: 1,
         domain: "b".into(),
         addr: "tcp://127.0.0.1:1".parse().unwrap(),
+        group: None,
     }];
     c.rpc_timeout_ms = 50; // nobody listens there
     c

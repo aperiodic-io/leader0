@@ -47,6 +47,7 @@ fn main() {
                 id: j as u32,
                 domain: format!("d{j}"),
                 addr: addr(j),
+                group: None,
             })
             .collect();
         (c.segment_size, c.peer_token) = (256 << 20, Some("peers".into()));

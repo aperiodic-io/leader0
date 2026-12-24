@@ -184,6 +184,8 @@ pub struct Mesh {
     pub client: Option<Arc<MeshClient>>,
     /// A reader's SDK client that resumed its group before the group was rewound.
     pub before_rewind: Option<leader0_client::Client>,
+    /// A consumer that read its stream's first event, and keeps where the stream is.
+    pub reading: Option<(String, leader0_client::Consumer)>,
     pub writers: Vec<WriterState>,
     pub subs: Vec<(SubLog, Arc<AtomicBool>)>,
     /// A reader reading a stream from its start over and over (catch-up.feature): what stops
@@ -4197,6 +4199,7 @@ pub async fn key_commit(
     let end = Control::CursorAt {
         stream: stream.into(),
         time_ms: u64::MAX,
+        settled: false,
     };
     let cursor = mc.control(i, &end).await?.cursor().unwrap_or_default();
     let commit = Control::Commit {
@@ -6279,6 +6282,42 @@ pub async fn sdk_newest(w: &mut Mesh, tenant: String, stream: String, want: Stri
     assert_eq!(got, want);
 }
 
+/// While the stream's nodes have not settled.
+#[then(
+    regex = r#"^the SDK is told neither the newest values nor the end of stream "([\w/-]+)", as its nodes have not settled$"#
+)]
+pub async fn sdk_no_newest(w: &mut Mesh, stream: String) {
+    let sdk = sdk(w);
+    let said = [
+        sdk.latest(&stream).await.map(|v| v.len()),
+        sdk.end(&stream).await.map(|v| v.len()),
+    ];
+    for r in said {
+        let e = r.expect_err("an answer of nodes that have not settled");
+        // (the last node asked: one of the stream's, or one it has left)
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("last settled") || e.contains("does not hold"),
+            "{e}"
+        );
+    }
+}
+
+#[then(
+    regex = r#"^within (\d+) seconds the SDK is told the newest values and the end of stream "([\w/-]+)" again$"#
+)]
+pub async fn sdk_newest_again(w: &mut Mesh, secs: u64, stream: String) {
+    let (sdk, until) = (sdk(w), Instant::now() + Duration::from_secs(secs));
+    loop {
+        let said = (sdk.latest(&stream).await, sdk.end(&stream).await);
+        if said.0.is_ok() && said.1.is_ok() {
+            return;
+        }
+        assert!(Instant::now() < until, "{said:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Every event a chunked reader gets from `cursor` on, and where it then stands.
 pub async fn sdk_read(
     w: &Mesh,
@@ -8182,7 +8221,27 @@ pub async fn consumer_while_settling(w: &mut Mesh, stream: String) {
     let want: u64 = (w.writers.iter().filter(|x| x.stream == stream))
         .map(|x| x.acked)
         .sum();
+    let r = sdk(w).consumer_at(&stream, Default::default());
+    delivers_all(r, want).await;
+}
+
+/// A consumer open while what follows happens.
+#[when(regex = r#"^a consumer of stream "([\w/-]+)" reads its first event$"#)]
+pub async fn consumer_reads_first(w: &mut Mesh, stream: String) {
     let mut r = sdk(w).consumer_at(&stream, Default::default());
+    assert_eq!(r.poll(1 << 20).await.unwrap().len(), 1);
+    w.reading = Some((stream, r));
+}
+
+#[then("that consumer is caught up only once it delivered every acknowledged batch")]
+pub async fn consumer_reads_all(w: &mut Mesh) {
+    let (stream, r) = w.reading.take().unwrap();
+    let want = (w.writers.iter().filter(|x| x.stream == stream)).map(|x| x.acked);
+    delivers_all(r, want.sum::<u64>() - 1).await;
+}
+
+/// `r`, polled till a poll says it is caught up, has then delivered `want` events.
+async fn delivers_all(mut r: leader0_client::Consumer, want: u64) {
     let (mut got, deadline) = (0u64, Instant::now() + Duration::from_secs(120));
     loop {
         assert!(
@@ -8252,6 +8311,11 @@ pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
 /// Runs `leader0-node place` with `list`, `--force` if `force`: whether it succeeded, and what
 /// it printed and printed as errors.
 pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, String, String) {
+    place_with(w, list, if force { &["--force"] } else { &[] })
+}
+
+/// `try_place` with the flags `extra`.
+pub fn place_with(w: &Mesh, list: serde_json::Value, extra: &[&str]) -> (bool, String, String) {
     let file = w.root().join("nodes.json");
     std::fs::write(&file, serde_json::to_vec_pretty(&list).unwrap()).unwrap();
     let out = Command::new(node_bin())
@@ -8259,7 +8323,7 @@ pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, Strin
         .arg(w.root().join("cluster.json"))
         .arg("--nodes")
         .arg(&file)
-        .args(force.then_some("--force"))
+        .args(extra)
         .output()
         .unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();

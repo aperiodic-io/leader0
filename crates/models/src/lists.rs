@@ -64,6 +64,10 @@ struct List {
 /// - `out_names`: nor does one its own list leaves out (`Members::member`); in the code it asks a
 ///   node of its list, whose answer is among those checked. Off: up and settled
 ///   on the list that took it out, it is told of no later one, and names the nodes by its own.
+/// - `asks_again`: a reader told "nothing more" by nodes it was told of before asks which they are
+///   now before it is caught up (`Consumer::poll_batches`, in every SDK). Off: copies raised since,
+///   it needs one answer by the nodes it kept (`State::kept`), and has it from one that lacks the
+///   batch.
 struct ListChange {
     lists: [List; LISTS],
     latest: u8,
@@ -78,6 +82,7 @@ struct Rules {
     fewer_names: bool,
     look_names: bool,
     out_names: bool,
+    asks_again: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -96,6 +101,8 @@ struct State {
     looked: u8,
     /// The nodes the newest list took out that went down since it was given, and are down.
     fell: u8,
+    /// The nodes a reader was told of and goes by still; 0: none (always, by rule `asks_again`).
+    kept: u8,
 }
 
 impl ListChange {
@@ -143,6 +150,10 @@ impl ListChange {
             && has(self.stream(s, n), n)
             && self.since(s, n).all(|l| has(l.stream, n))
             && (!self.rules.fewer_silent || self.fewer(s, n) == 0)
+    }
+
+    fn keeps(&self, s: &State) -> bool {
+        !self.rules.asks_again && s.kept == 0
     }
 
     fn acks(&self, s: &State, n: usize) -> bool {
@@ -237,6 +248,7 @@ impl Model for ListChange {
             up: self.nodes(),
             looked: self.nodes(),
             fell: 0,
+            kept: 0,
         }]
     }
 
@@ -289,6 +301,10 @@ impl Model for ListChange {
                 Self::learn(&mut ns, n, v);
                 out.push(ns);
             }
+            // Keep: a reader is told
+            if let Some(named) = self.named(s, n).filter(|_| self.keeps(s)) {
+                out.push(State { kept: named, ..*s });
+            }
             // Look: one peer's list, of those it knows
             if !has(s.looked, n) {
                 for p in members(self.list(s.ver[n]).nodes & s.up & !bit) {
@@ -316,7 +332,8 @@ impl Model for ListChange {
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
         if s.acked {
-            for named in members(self.nodes()).filter_map(|n| self.named(s, n)) {
+            let kept = Some(s.kept).filter(|&k| k != 0);
+            for named in (members(self.nodes()).filter_map(|n| self.named(s, n))).chain(kept) {
                 // (any so many of them that answer make the reader caught up)
                 let lack = members(named).filter(|&n| self.ends(s, n)).count();
                 if lack as u32 > slack(named) {
@@ -394,6 +411,7 @@ const ALL: Rules = Rules {
     fewer_names: true,
     look_names: true,
     out_names: true,
+    asks_again: true,
 };
 
 fn go(lists: [List; LISTS], latest: u8, rules: Rules) -> CheckResult {
@@ -465,6 +483,16 @@ pub fn cases() -> Vec<Case> {
                 2,
                 Rules {
                     out_names: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_raised_kept", || {
+            go(
+                RAISED,
+                1,
+                Rules {
+                    asks_again: false,
                     ..ALL
                 },
             )

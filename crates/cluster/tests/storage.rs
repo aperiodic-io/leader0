@@ -307,6 +307,7 @@ fn one_cluster_config_serves_every_statefulset_member() {
             id: i,
             domain: format!("zone-{i}"),
             addr: format!("tcp://leader0-{i}.leader0:7000"),
+            group: None,
         })
         .collect();
     let m = c.clone().for_member(1).unwrap();

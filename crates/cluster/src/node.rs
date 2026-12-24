@@ -162,8 +162,8 @@ impl Forgot {
 type Listed = crate::proto::ListBefore;
 
 /// The one format a node writes and reads of its placement (`PlacementFile`): any other release's
-/// is refused by name, never read short. 9: of each settle, the nodes it was without (`Forgot`).
-/// 7 and 8 are others'.
+/// is refused by name, never read short. 9: of each settle, the nodes it was without (`Forgot`),
+/// and a list's placement groups (`Rules::groups`). 7 is another's.
 const PLACEMENT_FORMAT: u8 = 9;
 
 /// A hand-off's peer that did not answer (`Node::waits`).
@@ -281,7 +281,9 @@ struct Heard {
 ///   peer and handed off), so no node of the next list learns of two nodes leaving at once.
 ///   Or it waits only for the node gone (rule `waits`, `MC_replace_dies_unsettled`): one killed
 ///   before the others settled holds them unsettled until it is replaced.
-/// - Floor: the nodes left are in as many failure domains as a stream is on.
+/// - Floor: the nodes left are in as many failure domains as a stream is on; in a list of
+///   placement groups, those left in the node's own group are (GroupReplace rule `floor`,
+///   crates/models/src/groups.rs).
 #[allow(clippy::too_many_arguments)]
 fn replacement(
     me: u32,
@@ -307,13 +309,13 @@ fn replacement(
             .get(&id)
             .is_some_and(|h| h.missed == 0 && settles(h, list, x))
     };
-    let need = rules.copies.values().chain([&rules.target_copies]).max();
+    let group = nodes.iter().find(|n| n.id == x)?.group;
     let left: BTreeSet<&str> = nodes
         .iter()
-        .filter(|n| n.id != x)
+        .filter(|n| n.id != x && n.group == group)
         .map(|n| &*n.domain)
         .collect();
-    let floor = left.len() >= *need.unwrap_or(&0) as usize;
+    let floor = left.len() >= rules.most_copies() as usize;
     (others().filter(|&id| id != x).all(ready) && floor).then_some(x)
 }
 
@@ -365,11 +367,11 @@ fn key_of(l: &Listed) -> (u64, u64) {
     list_key(l.version, &l.nodes, &l.rules)
 }
 
-/// Which list a node goes by, as `config_agrees` compares two: its version, and its nodes' ids
-/// and failure domains and its rules. Not their addresses: a node's config list names itself
+/// Which list a node goes by, as `config_agrees` compares two: its version, and its nodes' ids,
+/// failure domains and groups and its rules. Not their addresses: a node's config list names itself
 /// with none, and two nodes of one config list must compare the same.
 fn list_key(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
-    let mut ids: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, &*n.domain)).collect();
+    let mut ids: Vec<_> = nodes.iter().map(|n| (n.id, &n.domain, n.group)).collect();
     ids.sort();
     let bytes = serde_json::to_vec(&(ids, rules)).unwrap_or_default();
     (version, xxhash_rust::xxh3::xxh3_64(&bytes))
@@ -386,13 +388,28 @@ fn list_agrees(mine: (u64, u64), heard: &[(u64, u64)], nodes: usize) -> bool {
 /// A node `id` that goes from the list `old` to `new` (nodes, rules) is given no stream it
 /// did not hold: it need not look through its peers' logs for one (`Node::adopt_list`).
 /// True when the new list leaves the node out (it holds no stream), and when it only adds
-/// nodes to a list the node was in and places streams the same way: a node added takes
-/// streams and moves none between the others (`placement::props`). False whenever unsure.
+/// nodes or groups to a list the node was in and places streams the same way: a node added takes
+/// streams and moves none between the others (`placement::props`), and a stream comes to the
+/// node's group only if that weighs more than it did, or another less (GroupMove's `flows`,
+/// crates/models/src/groups.rs). False whenever unsure.
 fn gains_none(id: u32, old: (&[Member], &Rules), new: (&[Member], &Rules)) -> bool {
-    let kept = |o: &Member| new.0.iter().any(|n| n.id == o.id && n.domain == o.domain);
+    let Some(me) = new.0.iter().find(|n| n.id == id) else {
+        return true;
+    };
+    let same = |o: &Member, n: &Member| (n.id, &n.domain, n.group) == (o.id, &o.domain, o.group);
+    let kept = |o: &Member| new.0.iter().any(|n| same(o, n));
     let was_in = old.0.iter().any(|n| n.id == id);
-    let grown = old.1 == new.1 && was_in && old.0.iter().all(kept);
-    !new.0.iter().any(|n| n.id == id) || grown
+    let alike = |r: &Rules| (r.scheme, r.target_copies, r.copies.clone(), r.owned.clone());
+    // (each group there was is there still: the node's own no heavier, no other lighter)
+    let weighs = |o: &Group| {
+        let now = new.1.groups.iter().find(|g| g.id == o.id);
+        now.is_some_and(|g| match Some(g.id) == me.group {
+            true => g.weight <= o.weight,
+            false => g.weight >= o.weight,
+        })
+    };
+    let grown = alike(old.1) == alike(new.1) && old.1.groups.iter().all(weighs);
+    was_in && grown && old.0.iter().all(kept)
 }
 
 /// The node's peers in a list of nodes (itself left out), dialled as its config says: TLS is
@@ -484,6 +501,14 @@ fn decode_placement(cfg: &NodeConfig, b: &[u8]) -> Result<Placed> {
         f.format
     );
     let f: PlacementFile = serde_json::from_slice(b)?;
+    for l in f
+        .since
+        .iter()
+        .chain(f.forgot.lists.iter().map(|(l, _)| l))
+        .chain(f.before.as_deref())
+    {
+        l.rules.known().map_err(anyhow::Error::msg)?;
+    }
     let mut m = Members::new(cfg, f.version, f.nodes, f.rules, &[])?;
     m.before = f.before;
     Ok((m, f.handed_off, f.since, f.forgot))
@@ -502,17 +527,19 @@ fn unheard(lists: &[Vec<u32>], heard: &[u32]) -> Option<(usize, usize)> {
 }
 
 /// The nodes of `stream` by a list of `nodes` placing streams by `rules`, in the order a request
-/// for it tries them (`placement::nodes_of`; the Placement model in crates/models/src/mesh_b.rs):
-/// as many as its class's `copies`, else `target_copies`. Of the list a node goes by
+/// for it tries them (`placement::nodes_among`; the Placement model in crates/models/src/mesh_b.rs,
+/// and GroupPlace in groups.rs): as many as its class's `copies`, else `target_copies`. Of the list a node goes by
 /// (`Node::nodes_of`), and of a list it went by before (`pull_copies`).
 fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
-    let nodes: Vec<(u32, &str)> = (nodes.iter()).map(|n| (n.id, n.domain.as_str())).collect();
-    let copies = class_of(&rules.copies, stream).map(|(_, c)| *c);
-    crate::placement::nodes_of(
-        stream,
-        &nodes,
-        copies.unwrap_or(rules.target_copies) as usize,
-    )
+    let copies = class_of(&rules.copies, stream).map_or(rules.target_copies, |(_, c)| *c);
+    crate::placement::nodes_among(stream, nodes, &rules.groups, copies as usize)
+}
+
+/// How long after a pass that went on past a page that did not read, and took `took`, the next
+/// goes on past it: ten times as long, at most a minute (a pass that fetched for an hour does
+/// not keep the logs after that page waiting for ten).
+fn past_unread_wait(took: Duration) -> Duration {
+    (took * 10).min(Duration::from_secs(60))
 }
 
 /// `placed_by`, as the list's members.
@@ -536,6 +563,7 @@ fn members_of<A: Addon>(local: &LocalNode<A>) -> Result<Placed> {
         id: cfg.id,
         domain: cfg.domain.clone(),
         addr: String::new(),
+        group: None,
     };
     let nodes = std::iter::once(me)
         .chain(cfg.peers.iter().cloned())
@@ -596,17 +624,9 @@ impl Members {
         rules: Rules,
         have: &[Arc<Peer>],
     ) -> Result<Members> {
-        // (scheme 2 is scheme 1 with owned classes, which a list of scheme 1 names none of)
-        let scheme = match rules.owned.is_empty() {
-            true => PLACEMENT_SCHEME,
-            false => PLACEMENT_SCHEME_OWNED,
-        };
-        anyhow::ensure!(
-            rules.scheme == scheme,
-            "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, and \
-             {PLACEMENT_SCHEME_OWNED} with owned classes",
-            rules.scheme
-        );
+        // (a list says the scheme its rules are of, or it is not one this node can read)
+        rules.known().map_err(anyhow::Error::msg)?;
+        crate::placement::check(&nodes, &rules).map_err(anyhow::Error::msg)?;
         let none = rules.target_copies == 0 || rules.copies.values().any(|&c| c == 0);
         anyhow::ensure!(!none, "a stream on no node: 0 copies");
         // (as many domains as the list has, at most: copies past them ask for them all)
@@ -840,6 +860,9 @@ pub struct NodeOf<T: Tenancy> {
     inventory_frontiers: AtomicU64,
     dropped_frontiers: AtomicU64,
     repair_lock: tokio::sync::Mutex<()>,
+    /// By peer: when a pass next goes on past a page of its log that did not read
+    /// (`repair_peer`).
+    past_unread: parking_lot::Mutex<HashMap<u32, std::time::Instant>>,
     /// Held while a follow fetches a writer log (`fetch_missing`), by a hash of the log.
     fetching: [tokio::sync::Mutex<()>; 64],
     /// Batches this node accepted that a peer it sent them to has not confirmed, by log and
@@ -1085,6 +1108,7 @@ impl<T: Tenancy> NodeOf<T> {
             inventory_frontiers: Default::default(),
             dropped_frontiers: Default::default(),
             repair_lock: Default::default(),
+            past_unread: Default::default(),
             fetching: std::array::from_fn(|_| Default::default()),
             under: Default::default(),
             tail: Arc::new(tokio::sync::Semaphore::new(
@@ -1266,6 +1290,7 @@ impl<T: Tenancy> NodeOf<T> {
         let end = |stream: &str| Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled: false,
         };
         // (a client's delete is served by one of the stream's nodes: `serve`)
         let peers = self.holders(stream);
@@ -3867,12 +3892,21 @@ impl<T: Tenancy> NodeOf<T> {
         }
         let id = p.cfg.id;
         let mut fetched = 0;
+        // A log the peer could not read keeps the position kept (`save_cursor`) where it is, so
+        // that the next pass asks again (the RepairSkip model, `whole_answers`), and not this
+        // pass from the logs after it: the error, and where the pass goes on in the peer's log
+        let mut failed: Option<(anyhow::Error, (u64, u64))> = None;
+        // (all of the peer's log after it, at every pass for as long as it does not read: not
+        // again before its time, until which a pass ends at the page that failed)
+        let started = crate::clock::now();
+        let go_on = (self.past_unread.lock().get(&id)).is_none_or(|at| started >= *at);
         loop {
             // Adoption can rewind every peer. Read the cursor and list as one snapshot,
             // then release the lock before any network or fetch work.
             let (snapshot, incarnation, from, lists) = {
                 let _g = self.adopting.lock().await;
-                let (boot, from) = self.local.store.peer(id).unwrap_or((0, 0));
+                let kept = self.local.store.peer(id).unwrap_or((0, 0));
+                let (boot, from) = failed.as_ref().map_or(kept, |f| f.1);
                 let m = self.members();
                 let mut lists = vec![m.key];
                 lists.extend(
@@ -3899,7 +3933,27 @@ impl<T: Tenancy> NodeOf<T> {
             self.inventory_frontiers
                 .fetch_add(inv.logs.len() as u64, Ordering::Relaxed);
             self.confirm(id, &inv.logs);
-            fetched += self.fetch_missing(p, inv.logs).await?;
+            let unread = match self.fetch_missing(p, inv.logs).await {
+                Ok(n) => {
+                    fetched += n;
+                    None
+                }
+                Err(e) if e.is::<crate::rpc::Remote>() => Some(e),
+                Err(e) => return Err(e),
+            };
+            if let Some(e) = failed.take().map(|f| f.0).or(unread) {
+                if !go_on || !Arc::ptr_eq(&self.members(), &snapshot) {
+                    return Err(e);
+                }
+                if inv.next >= inv.end {
+                    let now = crate::clock::now();
+                    let next = now + past_unread_wait(now - started);
+                    self.past_unread.lock().insert(id, next);
+                    return Err(e);
+                }
+                failed = Some((e, (inv.incarnation, inv.next)));
+                continue;
+            }
             if self
                 .save_cursor(&snapshot, id, inv.incarnation, inv.next)
                 .await
@@ -3916,8 +3970,18 @@ impl<T: Tenancy> NodeOf<T> {
     /// for, and looked at again, as the other's peer may fail (the ParallelRepair model,
     /// crates/models/src/parallel_repair.rs, rules `wait`, `release`); the first let go of goes
     /// first, and one not let go of in time is fetched all the same (rule `patience`).
+    /// A log the peer answers with an error is not in the others' way: the first such error
+    /// comes at the end. Any other (no answer, this node's own) ends it at once.
     async fn fetch_missing(&self, p: &Peer, theirs: Vec<Frontier>) -> Result<u64> {
-        let (mut fetched, mut later) = (0, Vec::new());
+        let (mut fetched, mut later, mut failed) = (0, Vec::new(), None);
+        let mut done = |r: Result<u64>| {
+            match r {
+                Ok(n) => fetched += n,
+                Err(e) if e.is::<crate::rpc::Remote>() => _ = failed.get_or_insert(e),
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        };
         for t in theirs {
             // (the Placement model in crates/models/src/mesh_b.rs, Confine: a peer's log holds streams this node does not)
             if !self.holds(&t.log.stream) {
@@ -3928,7 +3992,7 @@ impl<T: Tenancy> NodeOf<T> {
                 continue; // (nothing to fetch, so none to wait for)
             }
             match self.fetching_of(&t.log).try_lock() {
-                Ok(held) => fetched += self.fetch_log(p, t, Some(held)).await?,
+                Ok(held) => done(self.fetch_log(p, t, Some(held)).await)?,
                 Err(_) => later.push(t),
             }
         }
@@ -3940,9 +4004,9 @@ impl<T: Tenancy> NodeOf<T> {
                 Err(_) => (0, None),
             };
             let t = later.remove(i);
-            fetched += self.fetch_log(p, t, held).await?;
+            done(self.fetch_log(p, t, held).await)?;
         }
-        Ok(fetched)
+        failed.map_or(Ok(fetched), Err)
     }
 
     /// Fetches from the peer what it holds of one log (its frontier `t`) that this node lacks,

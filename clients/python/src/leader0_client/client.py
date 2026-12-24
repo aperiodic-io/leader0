@@ -23,7 +23,7 @@ from .errors import (
     RemoteError,
     TransportError,
 )
-from .mesh import Mesh, Tries, need_of
+from .mesh import Mesh, Tries
 from .owner import Owner
 from .producer import Producer
 from .reader import Consumer, Follow, Start, Tail
@@ -209,8 +209,8 @@ class Client(Mesh):
 
     async def latest(self, stream: str) -> list[tuple[bytes, bytes]]:
         """A compacted stream's newest value of every key, by key, merged from enough of its nodes."""
-        its, _, _, _ = await self._readers(stream, self.preferred(stream))
-        need = need_of(len(its))
+        its, total, _, _ = await self._readers(stream, self.preferred(stream))
+        its, need, short = self._quorum(its, total)
         req = _codec.ctl_stream("latest", stream)
         docs: list[dict[str, Any]] = []
         for i in its:
@@ -226,7 +226,9 @@ class Client(Mesh):
             if isinstance(d, dict) and d.get("op") == "latest":
                 docs.append(d)
         if len(docs) < need:
-            raise TransportError(f"leader0: {len(docs)} of the {need} nodes needed answered for latest of {stream}")
+            raise TransportError(
+                f"leader0: {len(docs)} of the {need} nodes needed answered for latest of {stream}{short}"
+            )
         return _codec.merge_latest(docs)
 
     async def streams(self, prefix: str = "") -> list[str]:

@@ -39,6 +39,7 @@ use leader0_node::node::{
     constant_time_eq, names_its_writers, need,
 };
 use leader0_wire::client::MeshClient;
+use leader0_wire::cursor::cursor_to_wire;
 use leader0_wire::proto::*;
 use leader0_wire::rpc::{
     BoxRead, BoxWrite, Meter, Out, RpcClient, read_frame_admitted, read_frame_max,
@@ -568,6 +569,7 @@ impl Gateway {
                         id: 0,
                         domain: String::new(),
                         addr: String::new(),
+                        group: None,
                     };
                     let first = preferred(stream, self.mc.node_count());
                     let body = Bytes::from(serde_json::to_vec(&c)?);
@@ -596,6 +598,7 @@ impl Gateway {
                     let end = Control::CursorAt {
                         stream: stream.clone(),
                         time_ms: u64::MAX,
+                        settled: false,
                     };
                     let body = Bytes::from(serde_json::to_vec(&end)?);
                     let f = self.forward(first, body, id, true).await?;
@@ -645,6 +648,21 @@ impl Gateway {
                             cursor,
                             order,
                             generation,
+                            gaps: vec![],
+                        };
+                        Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
+                    }
+                    // (and the end every acknowledged batch is before, of the stream's nodes: the
+                    // one asked first may hold none of it, or not have settled)
+                    Control::CursorAt {
+                        ref stream,
+                        time_ms: u64::MAX,
+                        settled: true,
+                    } => {
+                        let r = ControlResp::Cursor {
+                            cursor: Some(cursor_to_wire(&self.client.end(stream).await?, stream)),
+                            order: vec![],
+                            generation: 0,
                             gaps: vec![],
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
@@ -1387,13 +1405,41 @@ mod model_latest {
         answer: ControlResp,
         nodes: Arc<parking_lot::Mutex<Vec<String>>>,
     ) -> String {
+        node_that(move |c| match c {
+            Control::Latest { .. }
+            | Control::Position { .. }
+            | Control::ReadEvent { .. }
+            | Control::CursorAt { settled: true, .. } => Some(answer.clone()),
+            Control::Nodes { .. } if !nodes.lock().is_empty() => {
+                let nodes = (0..).zip(nodes.lock().clone());
+                let nodes = nodes.map(|(id, addr)| Member {
+                    group: None,
+                    id,
+                    domain: format!("d{id}"),
+                    addr,
+                });
+                Some(ControlResp::Nodes {
+                    nodes: nodes.collect(),
+                    dedup: None,
+                    earlier: 0,
+                })
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// A stand-in node: what `answer` says to a request, a refusal where it says none.
+    async fn node_that(
+        answer: impl Fn(Control) -> Option<ControlResp> + Send + Sync + 'static,
+    ) -> String {
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
-        let body = Bytes::from(serde_json::to_vec(&answer).unwrap());
+        let answer = Arc::new(answer);
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
-                let (body, nodes) = (body.clone(), nodes.clone());
+                let answer = answer.clone();
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut c, &mut buf).await {
@@ -1402,28 +1448,15 @@ mod model_latest {
                                 let p = PEER_PROTOCOL.to_le_bytes().to_vec();
                                 Frame::new(Kind::Ack, f.req_id, p.into())
                             }
-                            _ => match serde_json::from_slice(&f.body) {
-                                Ok(
-                                    Control::Latest { .. }
-                                    | Control::Position { .. }
-                                    | Control::ReadEvent { .. },
-                                ) => Frame::new(Kind::ControlResp, f.req_id, body.clone()),
-                                Ok(Control::Nodes { .. }) if !nodes.lock().is_empty() => {
-                                    let nodes = (0..).zip(nodes.lock().clone());
-                                    let nodes = nodes.map(|(id, addr)| Member {
-                                        id,
-                                        domain: format!("d{id}"),
-                                        addr,
-                                    });
-                                    let said = ControlResp::Nodes {
-                                        nodes: nodes.collect(),
-                                        dedup: None,
-                                        earlier: 0,
-                                    };
-                                    let said = serde_json::to_vec(&said).unwrap();
-                                    Frame::new(Kind::ControlResp, f.req_id, said.into())
+                            _ => match serde_json::from_slice(&f.body).ok().and_then(|c| answer(c))
+                            {
+                                Some(r) => {
+                                    let body = serde_json::to_vec(&r).unwrap();
+                                    Frame::new(Kind::ControlResp, f.req_id, body.into())
                                 }
-                                _ => Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no")),
+                                None => {
+                                    Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no"))
+                                }
                             },
                         };
                         let mut b = bytes::BytesMut::new();
@@ -1481,9 +1514,65 @@ mod model_latest {
         }
     }
 
+    /// Why: a tenant's SDK asks the gateway as one node where a stream ends, and the gateway asked
+    /// the one node it sends the stream's requests to first: one that does not hold it, or has
+    /// not settled, gives no end as its own, and the SDK had none however many others could say.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_end_through_the_door_is_the_stream_s_nodes_whichever_is_asked_first() {
+        let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+        let node = |end: Option<u64>| {
+            let its = its.clone();
+            node_that(move |c| match c {
+                Control::Nodes { .. } => Some(ControlResp::Nodes {
+                    nodes: its.get()?.clone(),
+                    dedup: None,
+                    earlier: 0,
+                }),
+                Control::CursorAt { settled: true, .. } => Some(ControlResp::Cursor {
+                    cursor: Some(vec![("w".into(), 1, end?)]),
+                    order: vec![],
+                    generation: 0,
+                    gaps: vec![],
+                }),
+                _ => None,
+            })
+        };
+        // one that holds none of it, one not settled, one behind, one with every batch
+        let (none, unsettled) = (node(None).await, node(None).await);
+        let (behind, whole) = (node(Some(1)).await, node(Some(2)).await);
+        let on = [&unsettled, &behind, &whole].into_iter().zip(1..);
+        let member = |(addr, id): (&String, u32)| Member {
+            group: None,
+            id,
+            domain: String::new(),
+            addr: addr.clone(),
+        };
+        its.set(on.map(member).collect()).unwrap();
+        let mut nodes = [&none, &unsettled, &behind, &whole];
+        for _ in 0..4 {
+            nodes.rotate_left(1);
+            let config = format!(
+                r#"{{"nodes": {}, "node_token": "tok",
+                    "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#,
+                serde_json::to_string(&nodes).unwrap()
+            );
+            let cfg: Config = serde_json::from_str(&config).unwrap();
+            let admit = Counted::new();
+            let shared = Shared::open(&cfg, move |_| admit as Arc<dyn Admit>).unwrap();
+            let gw = Gateway::open_with(cfg, shared);
+            let door = gw
+                .spawn_listener("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let sdk = leader0_client::Client::connect(&[format!("tcp://{door}")], "acme").unwrap();
+            let end = sdk.end("acme/s").await.unwrap();
+            assert_eq!(end.values().copied().collect::<Vec<_>>(), [2], "{nodes:?}");
+        }
+    }
+
     /// Why: as an append and a read (`model_append_many`): a tenant's SDK gives the door the
     /// `rpc_timeout` the door gives a node, and what the door asks of several nodes (a stream's
-    /// newest values, a group's position, which every reopened consumer asks, one event) waited all of it
+    /// newest values, a group's position, which every reopened consumer asks, a stream's end, one event) waited all of it
     /// for a frozen one before it asked another. Three nodes, any one of them frozen, two that
     /// answer: enough of them, and each request is answered within the SDK's timeout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1495,6 +1584,12 @@ mod model_latest {
         };
         let cursor = ControlResp::Cursor {
             cursor: None,
+            order: vec![],
+            generation: 0,
+            gaps: vec![],
+        };
+        let end = ControlResp::Cursor {
+            cursor: Some(vec![]),
             order: vec![],
             generation: 0,
             gaps: vec![],
@@ -1528,7 +1623,15 @@ mod model_latest {
                 cursor,
                 Control::Position {
                     group: "g".into(),
+                    stream: stream.clone(),
+                },
+            ),
+            (
+                end,
+                Control::CursorAt {
                     stream,
+                    time_ms: u64::MAX,
+                    settled: true,
                 },
             ),
         ];
@@ -1855,6 +1958,7 @@ mod model_append_many {
                         "read" => Control::CursorAt {
                             stream,
                             time_ms: u64::MAX,
+                            settled: false,
                         },
                         _ => Control::Commit {
                             group: "g".into(),
@@ -1931,6 +2035,7 @@ mod model_append_many {
         let read = || Control::CursorAt {
             stream: log.stream.clone(),
             time_ms: u64::MAX,
+            settled: false,
         };
         let commit = Control::Commit {
             group: "g".into(),
