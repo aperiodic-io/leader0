@@ -742,10 +742,13 @@ def test_a_reader_starts_past_what_a_node_behind_missed(behind: dict[str, Any] |
 
     async def go() -> None:
         ns: list[FakeNode] = []
+        said = True
 
         def on(at: dict[str, Any] | None) -> Callable[[FakeNode, int, bytes], Reply]:
             def answer(_n: FakeNode, _kind: int, body: bytes) -> Reply:
                 if json.loads(body)["op"] == "nodes":
+                    if not said:
+                        return [(codec.K_ERROR, b"no")]
                     return [
                         ctl(
                             {
@@ -764,6 +767,12 @@ def test_a_reader_starts_past_what_a_node_behind_missed(behind: dict[str, Any] |
                 for start in (Start.TIME, Start.END):
                     r = await c.consumer("s", None, start, time_ms=5)
                     assert r.cursor.to_json() == held, f"node {i} behind"
+            # (no node says which are the stream's: it is on as many as the client's)
+            said = False
+            async with client(ns) as c:
+                r = await c.consumer("s", None, Start.TIME, time_ms=5)
+                assert r.cursor.to_json() == held, f"node {i} behind, no node said"
+            said = True
             # (a client given two of the stream's three nodes asks both)
             async with client(ns[:2]) as c:
                 if behind is None and i < 2:

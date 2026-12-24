@@ -419,8 +419,9 @@ class Mesh:
         behind, or that holds nothing of the stream yet, answers a start before events logged long
         before that time (crates/models/src/start_time.rs, rule ``quorum``)."""
         its, total, _, _ = await self._readers(stream, self.preferred(stream))
-        # (of the stream's nodes, not of those of them this client was given)
-        need = min(need_of(total), len(its))
+        # (of the stream's nodes, not of those of them this client was given; 0: no node said, and it
+        # is on as many as this client's)
+        need = min(need_of(total or len(its)), len(its))
         req = codec.ctl_cursor_at(stream, time_ms)
         answers: list[tuple[Cursor, Cursor, Cursor]] = []
         last: Leader0Error = TransportError(f"leader0: no node answered where a start in {stream} is")

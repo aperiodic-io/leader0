@@ -2,7 +2,7 @@
 // node, from the stream's nodes, the one read last first; an empty poll is the end only when
 // enough of them say so (EndCoversAcked).
 
-import type { Client, Quorum } from "./client.ts";
+import { type Client, needOf, type Quorum } from "./client.ts";
 import { Cursor } from "./cursor.ts";
 import { ClosedError, InvalidArgumentError, Leader0Error, ProtocolError, TransportError } from "./errors.ts";
 import { asU64, isObject, parseJson } from "./json.ts";
@@ -162,8 +162,9 @@ export class Consumer {
  */
 async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Cursor> {
   const { its, total } = await c.readers(stream, c.preferred(stream));
-  // (of the stream's nodes, not of those of them this client was given)
-  const need = Math.min(needOf(total), its.length);
+  // (of the stream's nodes, not of those of them this client was given; 0: no node said, and it is
+  // on as many as this client's)
+  const need = Math.min(needOf(total || its.length), its.length);
   const req = ctlCursorAt(stream, asU64(timeMs) ?? END);
   const answers: StartAnswer[] = [];
   let last: unknown;

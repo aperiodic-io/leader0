@@ -778,12 +778,12 @@ describe("reads", () => {
   test("a reader starts at a time past what a node behind missed", async () => {
     const held = { cursor: [["a", 1, 7], ["b", 1, 3]] };
     const none = { cursor: [] };
-    const open = async (answers: (object | null)[], given = 3) => {
+    const open = async (answers: (object | null)[], given = 3, said = true) => {
       const ns = await cluster(3);
       ns.forEach((n, i) => {
         n.handler = (r) => {
-          if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
-          return answers[i] === null ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
+          if (r.json?.op === "nodes" && said) return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
+          return answers[i] === null || r.json?.op === "nodes" ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
         };
       });
       const c = client(ns.slice(0, given));
@@ -797,6 +797,12 @@ describe("reads", () => {
         for (const r of await open([0, 1, 2].map((k) => (k === i ? behind : held)))) {
           assert.deepEqual([r.cursor.get("a", 1n), r.cursor.get("b", 1n)], [7n, 3n], `node ${i} behind`);
         }
+      }
+    }
+    // (no node says which are the stream's: it is on as many as the client's)
+    for (let i = 0; i < 3; i++) {
+      for (const r of await open([0, 1, 2].map((k) => (k === i ? none : held)), 3, false)) {
+        assert.equal(r.cursor.get("a", 1n), 7n, `node ${i} behind, no node said`);
       }
     }
     // (a client given two of the stream's three nodes asks both)
