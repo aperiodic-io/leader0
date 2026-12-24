@@ -365,6 +365,21 @@ fn newest_before(version: u64, named: Option<Box<Listed>>, own: Listed) -> Optio
     given.max_by_key(|l| rank(l.version, &l.nodes, &l.rules))
 }
 
+/// The nodes of a list but `gone`.
+fn without(nodes: &[Member], gone: u32) -> Vec<Member> {
+    nodes.iter().filter(|n| n.id != gone).cloned().collect()
+}
+
+/// The command by which the leader has `nodes` for the list `m` it goes by (`Node::replace`).
+fn replaces(m: &Members, nodes: Vec<Member>) -> crate::control::Command {
+    crate::control::Command::Replace {
+        from: m.version,
+        nodes,
+        rules: m.rules.clone(),
+        before: newest_before(m.version + 1, None, m.listed()),
+    }
+}
+
 /// How long a node asked to give a list tries for the control plane's answer: an election, and
 /// an attempt before and after it (`consensus::PATIENCE` each). `leader0-node place` waits longer.
 pub(crate) const GIVE: Duration = Duration::from_secs(15);
@@ -3484,13 +3499,8 @@ impl<T: Tenancy> NodeOf<T> {
         let Some(gone) = gone.filter(|&x| settles(&mine, list, x)) else {
             return;
         };
-        let nodes: Vec<Member> = m.nodes.iter().filter(|n| n.id != gone).cloned().collect();
-        let command = crate::control::Command::Replace {
-            from: m.version,
-            nodes: nodes.clone(),
-            rules: m.rules.clone(),
-            before: newest_before(m.version + 1, None, m.listed()),
-        };
+        let nodes = without(&m.nodes, gone);
+        let command = replaces(&m, nodes.clone());
         // refused (a list was given from a newer one), or no leader took it in time
         let took = c.propose(command).await;
         let took = took.unwrap_or_else(|e| Err(format!("no leader took it: {e:#}")));

@@ -2704,6 +2704,16 @@ mod model_settle_order {
         assert_eq!(said(Some(3), 2), Some(3));
         assert_eq!(said(Some(2), 3), Some(3));
         assert_eq!(said(Some(4), 5), None, "not before it");
+
+        // (the leader's own list, without the node it replaces)
+        let m = n.members();
+        let left = without(&m.nodes, 1);
+        assert_eq!(left.iter().map(|n| n.id).collect::<Vec<_>>(), [0]);
+        let mut state = State::default();
+        state.apply(&replaces(&m, left.clone())).unwrap();
+        let given = state.list().unwrap();
+        assert_eq!((given.version, &given.nodes), (m.version + 1, &left));
+        assert_eq!(given.before, Some(of(m.version)));
     }
 
     /// Why (Replace rule `waits_anew`): a node that learns of a list it skipped has that list's nodes
