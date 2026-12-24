@@ -23,6 +23,17 @@ pub(crate) struct Fake {
     pub relay_ends: Option<String>,
     /// Appends are stored on this node (`store_local`), else acknowledged and dropped.
     pub stores_on: parking_lot::Mutex<Option<std::sync::Weak<LocalNode>>>,
+    /// The node has not settled, and does in its next `look`, once this batch is repaired
+    /// (`unsettled`; its store is `stores_on`).
+    pub settles_with: parking_lot::Mutex<Option<Bytes>>,
+    /// It had settled, and takes a list in that `look`, by which it settles.
+    pub relists: bool,
+    /// The node takes in its next `look` a list by which it holds no stream (`holds`).
+    pub drops: bool,
+    /// New to every stream (`unsettled`), and takes such a list after that `look`, once it was asked
+    /// one of the two.
+    pub drops_late: bool,
+    pub asked: std::sync::atomic::AtomicBool,
     /// How often the node asked its peers' lists (`look`).
     pub looks: std::sync::atomic::AtomicUsize,
     /// The cluster runs the owners (`owner`): each request answered with this, as encoded.
@@ -32,6 +43,11 @@ pub(crate) struct Fake {
 }
 
 impl Fake {
+    /// Whether it took the list of `drops_late`.
+    fn dropped_late(&self) -> bool {
+        self.looks.load(Ordering::Relaxed) > 0 && self.asked.swap(true, Ordering::Relaxed)
+    }
+
     /// `self` as the node's cluster, which it holds as long as the returned handle.
     pub(crate) fn attach(self, node: &LocalNode) -> Arc<Fake> {
         let f = Arc::new(self);
@@ -53,13 +69,32 @@ fn ok() -> Ack {
 impl ext::Ext for Fake {
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
         self.looks.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { true })
+        Box::pin(async move {
+            let repaired = self.settles_with.lock().clone();
+            if let Some(b) = repaired {
+                self.clone().append(1, b).await;
+                *self.settles_with.lock() = None;
+            }
+            true
+        })
+    }
+    fn unsettled(&self, _: &str) -> bool {
+        match self.drops_late {
+            true => !self.dropped_late(),
+            false => !self.relists && self.settles_with.lock().is_some(),
+        }
+    }
+    fn list_key(&self) -> (u64, u64) {
+        (self.settles_with.lock().is_none() as u64, 0)
     }
     fn domain(&self) -> String {
         "a".into()
     }
     fn holds(&self, _: &str) -> bool {
-        true
+        match self.drops_late {
+            true => !self.dropped_late(),
+            false => !self.drops || self.looks.load(Ordering::Relaxed) == 0,
+        }
     }
     fn owner(self: Arc<Self>, _: &OwnerReq, _: &Bytes) -> Option<BoxFuture<'static, Bytes>> {
         let answer = self.owner.clone()?;

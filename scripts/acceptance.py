@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 CORE, AGENTS = "crates/cluster/tests/acceptance/features/", "crates/acceptance-agents/features/"
-SKIP = "not @nightly and not @stress and not @memory and not @lostwrites and not @disk and not @upgrade"
+SKIP = "not @nightly and not @stress and not @memory and not @disk and not @upgrade"
 # suite: its features, its package, then each run: the node's binary, the scenarios' tags
 SUITES = {
     "node": (CORE, "leader0-cluster", [("leader0-node-single", f"(@community or @node) and not @community_build and {SKIP}")]),
@@ -183,6 +183,10 @@ def test():
     # a suite's run of some files is of those that hold its tags
     assert tags(SUITES["node"][2][0][1], [CORE + "single-node.feature", CORE + "archive.feature"]) == [CORE + "single-node.feature"]
     assert len(tags(SUITES["agents"][2][0][1], [AGENTS + "otlp.feature"])) == 1
+    # the power cuts run in both suites, and for a change of the log before CI's
+    cuts = CORE + "lostwrites.feature"
+    assert not any("not @lostwrites" in tags for s in SUITES.values() for _, tags in s[2])
+    assert cuts in reached(["crates/storage/src/log.rs"], {cuts: Path(cuts).read_text()})
     print("scripts/acceptance.py: ok")
 
 
