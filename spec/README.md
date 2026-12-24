@@ -1105,6 +1105,8 @@ up (`Store::release`).
 | `MC_move_fanout_newest_only` | rule `joint_fanout` off (a node takes a batch by its newest list only: the code before it) | expects `AcksDuringMove` to fail: a and b take no batch, and `joint_ack`'s count by {a, b} waits for the settle |
 | `MC_move_fanout_norecompare` | `joint_fanout` with `recompare` off | expects `AckedDurable` to fail: a leaving node gives up, on its earlier vouches, a batch fanned out to it after them |
 | `MC_move_end_settle_early` | rule `settle_waits` off | expects it to fail: d settles while a, b, c go by the old list, then acknowledges by the new one alone |
+| `MC_move_end_one_version` | {a, b, c}, then two lists the operator gave one version, {a, b, c} and {b, c, d}; rule `by_rank` off (a settle compares the lists by that version, not by their `rank`: `Said::as_new_as`) | expects `EndCoversAckedMoved` to fail |
+| `MC_move_end_one_version_ranked` (nightly) | the same lists, rule `by_rank` on | `EndCoversAckedMoved`: 38,036,220 distinct states |
 | `MC_move_end_forget_any` | rule `forget_dropped` off (any node down is forgotten) | expects it to fail: a node still on a list is forgotten, and a settle no longer waits for it |
 | `MC_move_end_no_look` | rule `restart_looks` off | expects it to fail: a node forgotten when the list dropped it comes back on its old list and answers by it |
 | `MC_move_end_cut` | partitions (a node cut off is up and answers readers on its side, heard by no other node), and forgetting | expects `EndCoversAckedMoved` to fail: the partition case below |
@@ -1304,6 +1306,8 @@ the newest list is down: one at a time still.
 | `MC_replace_heals_unsettled` | the same with Waits on | `Heals`: 357,358 distinct states, 0.4 s |
 | `MC_replace_unsettled` | Waits on, 4 nodes, copies 2, acks at 2, a death at any time, a stop and a cut-off | `AckedKept`, `FloorKept`, `OneAtATime`, `NoReAdd`, `VersionUp`, `SettledHandedOff` (a node that settled holds nothing its list takes from it), `GivenSettled` (a list is given only once each node that stays has settled under the one before, or waits only for the node gone): 12,090,090 distinct states, 25 s. The node dropped while the others waited for it (its log not yet followed, a hand-off to it not done) takes no acknowledged batch with it: one of `Ack` of them still holds it |
 | `MC_replace_clears_after` | ClearsFirst off (a node clears its settled flag after it takes a list, not before: `Node::adopt_list`), the bounds of `MC_replace_unsettled` | expects `GivenSettled` to fail |
+| `MC_replace_waits_kept` | WaitsAnew off (a node that takes a list says it waits for whom it waited under the one before, till a pass under this one: `Node::adopt_list`, `Node::waited`), and the operator may give the newest list again; the bounds of `MC_replace_unsettled` | expects `GivenSettled` to fail |
+| `MC_replace_given_again` | the same with WaitsAnew on and no cut-off | the invariants of `MC_replace_unsettled`: 1,409,342 distinct states |
 | `MC_replace_unlooked` | Looks off (a node settles with streams in hand that its list takes from it), the bounds of `MC_replace_unsettled` | expects `SettledHandedOff` to fail |
 
 What the model settled before the code:
@@ -1320,6 +1324,9 @@ What the model settled before the code:
   holds as it settles; the code looks once a list, in the first hand-off pass after the node took it, and
   `Node::record_handed_off` records no settle before that look
   (`a_node_settles_only_once_it_looked_at_what_it_holds`).
+- **What a node says it waits for is of its last passes (rule `waits_anew`).** The model reads the state as
+  the leader looks; the code says whom its last repair and hand-off pass under this list waited for, and
+  itself before them (a list just taken, a start). A batch written since that pass is in neither.
 - **Settle is "settled, or waits only for the node gone" (rule `waits`).** A node settles once
   it followed every peer and handed off to each, so one killed before its peers settled
   holds them unsettled until it is replaced, and Settle held its replacement until they
@@ -5552,6 +5559,14 @@ Not modelled: two logs whose hashes share a lock (a follow holds one at a time, 
 circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
 in which order a follow takes the logs it waited for (the code's tests have these).
 
+## The batches queued for peers: `PeerAnswers` (`crates/models/src/peer_answers.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| Three peers of two connections each that ask for batches, any of which may take none of them, against each connection's room, each peer's share and one budget for all | `leader0-models` (`PeerAnswers`, `pr`) | `Bound`: the budget is never passed. `OneTakesAll`: a peer holds no more of it than its share, over all its connections. `AcksWaitForOwn`: a request that waits for the budget holds none of its connection's room. `Stuck`: while peers read, every request is answered. Rules off that fail: `all`, `share`, `by_peer`, `room_last`, `back` | `crates/models/src/peer_answers.rs` |
+| The same, in the code | node tests, proptest | A peer's request for batches waits for the budget, holds what its answer takes until its last copy is gone, and nothing else waits for it; more requests than fit are all answered; peers that take nothing hold their shares at most | `node::peer_answers::model`, `node::props_cluster_hooks` |
+| A link closed for being idle | `leader0-models` (`PeerLink`, rule `unheld`), a cluster test against a scripted peer, acceptance | No request holds a link that is closed for being idle; the peer reads as up, and the next request dials | `crates/models/src/peer_link.rs`, `node::peer::model_idle`, `features/metrics.feature` |
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
 
 `spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each
@@ -5915,6 +5930,7 @@ refuses what needs them by name (`crates/acceptance-agents/features/no-agents.fe
 | The codec's C ABI, for SDKs in other languages | proptest, a fixture | its bytes are the encoder's for any session; what C allows (a NULL handle, NULL bytes with a length, a length over the bound) is refused or a no-op; `clients/fixtures/codec.json` decodes back | `props` in `clients/codec/src/abi.rs` |
 | The reader that starts anywhere | proptest model-based, libFuzzer | below | `extents::model` in `crates/wire-agents`; `reader` in `fuzz` |
 | One event of an extents stream rebuilt by a node, against retention at any time and a node that holds part of the log | `leader0-models` (`ExtentsRead`), proptest | a read is several reads of the store, and a trim runs between any two; what one rebuild decodes is bounded before it is decoded | `crates/models/src/extents.rs`; `props_event`, `props_damage` in `crates/node-agents/src/extents.rs` |
+| One event asked of a stream's nodes (`MeshClient::read_event`), by the SDK and by the gateway's door: the event if a node gives it in time, else the answer that says most (a refusal, gone, lacking); a slow node that holds it is waited for as long as the caller can wait, and a frozen one keeps no tenant of the door's from an answer within its timeout | proptest against a reference, cluster test, acceptance | up to 4 fake nodes, each holding it, trimmed, lacking it, refusing or down, in any order; a holder that takes 4/5 of the timeout, and two frozen nodes asked first; every pair of answers through the door; three real nodes trimmed one after another, one down or not | `model_event` in `clients/rust-agents/src/lib.rs`; `a_door_answers_an_event_from_any_node_that_holds_it`; `what_several_nodes_answer_comes_within_the_tenant_s_timeout_with_one_frozen`; `an_event_one_node_trimmed_is_read_from_another`; `features/cluster/extents.feature` |
 | Retention on an extents class: a log is trimmed at a chain's root alone, an idle log is closed, and an event whose root is trimmed is not taken | `leader0-models` (`ExtentsTrim`), proptest model-based | the model's steps on a real store (appends, trims at any age, absorbed segments, evictions, restarts) against a reference after each | `crates/models/src/extents.rs`; `model_arenas`, `props_class_refuses`, `props_bound`, `model_tier_events` in `crates/node-agents/src/extents.rs`; `crates/node-agents/tests/agents/extents.rs` |
 | An extents producer after a failed append, with batches in flight | `leader0-models` (`Extents`) | acks, failures and stores in any order against what a reader can rebuild | `crates/models/src/client_agents.rs` |
 | `fork(A, at, B)` by copy: cut short and asked again, A's owner writing meanwhile, another client claiming B | `leader0-models` (`Forks`), proptest model-based | `CommittedOnly`, `NoSuperseded`, `PrefixIntact`, `Provenance`, `Fenced` | `crates/models/src/fork.rs`; `props_fork` in `crates/node-agents/src/fork.rs`; `model_fork` in `crates/node-agents/tests/agents/fork.rs`; `props` in `crates/wire-agents/src/fork.rs` |

@@ -20,6 +20,7 @@ pub use feeds::Feeds;
 mod listen;
 mod metrics;
 mod ownership;
+mod peer_answers;
 mod read;
 mod repair;
 mod retention;
@@ -221,6 +222,9 @@ fn repair_ms() -> u64 {
     1000
 }
 
+fn peer_idle_ms() -> u64 {
+    60_000
+}
 fn drain_ms() -> u64 {
     10_000
 }
@@ -559,6 +563,9 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// The requests held in memory, in bytes: clients', and peers' (`NodeConfig::inflight_bytes`
     /// each: a peer's replicate never waits behind the clients' appends that wait for it).
     pub admitted: [Meter; 2],
+    /// The batches queued for peers' sockets, of all of them, in bytes, beside each connection's
+    /// own bound. Not the live feeds it relays to a peer, each a page ahead at most.
+    pub peer_answers: peer_answers::PeerAnswers,
     /// Held while a client batch is deduplicated and queued to the log, so ids are claimed in
     /// log order: a batch whose duplicates were dropped is durable only after the batches that
     /// claimed them (the log commits in order and fences on any write error).
@@ -965,6 +972,21 @@ pub fn answer_bound(c: &Control) -> usize {
         | Control::Repair => 0,
         _ => MAX_FRAME_BYTES,
     }
+}
+
+/// Whether a request is answered with batches, or a stream's newest values: what a peer's takes
+/// `LocalNode::peer_answers` for. The rest are lines or a page, and the control plane's messages among them wait for no peer
+/// that takes nothing.
+fn bulk(c: &Control) -> bool {
+    matches!(
+        c,
+        Control::FetchLog { .. }
+            | Control::ReadCursor { .. }
+            | Control::Fetch { .. }
+            | Control::Read { .. }
+            | Control::ReadEvent { .. }
+            | Control::Latest { .. }
+    )
 }
 
 /// Applies a stream's own retention now: how many batches it forgot.

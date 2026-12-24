@@ -28,6 +28,9 @@ mod model {
     /// slowest step was a failure of the machine, not of the cluster.
     const PATIENCE: Duration = Duration::from_secs(120);
 
+    /// How long an `aged/*` stream keeps an event.
+    const AGED_MS: u64 = 3_600_000;
+
     /// A client of the cluster that waits `PATIENCE` for an answer, and tries an append for
     /// as long.
     fn client(addrs: &[String]) -> Client {
@@ -120,6 +123,14 @@ mod model {
                         "short/*".into(),
                         StreamConfig {
                             retention_bytes: Some(150_000),
+                            ..Default::default()
+                        },
+                    );
+                    // a class whose streams keep an hour
+                    c.streams.insert(
+                        "aged/*".into(),
+                        StreamConfig {
+                            retention_ms: Some(AGED_MS),
                             ..Default::default()
                         },
                     );
@@ -745,6 +756,55 @@ mod model {
         plain.sync().await.unwrap();
         let e = client.event("acme/plain", "agent", 0, 0).await.unwrap_err();
         assert!(format!("{e:#}").contains("acme/plain/agent seq 0"), "{e:#}");
+    }
+
+    /// Why: each node trims by its own clock and its own bytes, so one may be past an event its
+    /// peers still hold. Whichever node a reader asks first, it gets the event while any node
+    /// that answers holds it, and is told it is gone once none does, a node down or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_event_one_node_trimmed_is_read_from_another() {
+        for down in [None, Some(0), Some(1), Some(2)] {
+            let dir = tempdir();
+            let c = Cluster::new(dir.path(), down).await;
+            let client = client(&c.addrs);
+            // (eight streams: every node is the first asked of some)
+            let mut logs = vec![];
+            for i in 0..8 {
+                let name = format!("aged/{i}");
+                let mut p = client
+                    .producer(&name, "agent")
+                    .with_hook(ExtentsWriter::default());
+                p.set_extents(Some(Default::default()));
+                p.send(0, b"", name.as_bytes());
+                p.sync().await.unwrap();
+                logs.push(p.position().0.clone());
+            }
+            // (every node holds them: the third copy may land after the ack)
+            for (node, log) in c
+                .nodes
+                .iter()
+                .flat_map(|n| logs.iter().map(move |l| (n, l)))
+            {
+                again(|| async {
+                    let held = node.local.store.ids(log, 0, 1).map_err(|e| e.to_string())?;
+                    (!held.is_empty())
+                        .then_some(())
+                        .ok_or("not here yet".to_string())
+                })
+                .await;
+            }
+            for (n, node) in c.nodes.iter().enumerate() {
+                let ahead = leader0_node::store::now_ms() + 2 * AGED_MS;
+                node.local.apply_retention_at(ahead).await.unwrap();
+                for log in &logs {
+                    assert!(node.local.store.trimmed(log, 0), "{log:?} on {n}");
+                    let got = client.event(&log.stream, &log.writer, log.epoch, 0).await;
+                    let want = (n + 1 < c.nodes.len()).then_some(log.stream.as_bytes());
+                    let got = got.unwrap();
+                    assert_eq!(got.as_deref(), want, "{log:?}, {n} trimmed, down: {down:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
