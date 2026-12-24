@@ -6,7 +6,7 @@ use crate::addon::Addon;
 impl<A: Addon> LocalNode<A> {
     /// Whether `stream` is compacted: its keys are what it keeps a newest value of, not dedup ids.
     pub fn compacts(&self, stream: &str) -> bool {
-        self.compact.lock().contains_key(stream)
+        self.compact.contains_key(stream)
     }
 
     /// What `ControlResp::Nodes` says of `stream`'s dedup window: its length and its cap. A

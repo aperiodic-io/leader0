@@ -175,6 +175,7 @@ async fn a_scrape_cut_short_holds_its_place_until_its_walk_ends() {
     let mut c = config(d.path());
     let (held, addr) = crate::test_util::reserve();
     c.listen_metrics = Some(addr);
+    c.dedup_window_ms = Some(300_000);
     let node = Node::open(c).await.unwrap();
     drop(held);
     node.spawn_listeners().await.unwrap();
@@ -182,7 +183,7 @@ async fn a_scrape_cut_short_holds_its_place_until_its_walk_ends() {
     let (locked, unlock) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
     let n = node.clone();
     let holder = std::thread::spawn(move || {
-        let _g = n.dedup.lock();
+        let _g = n.dedup.as_ref().map(|d| d.lock());
         locked.0.send(()).unwrap();
         let _ = unlock.1.recv();
     });

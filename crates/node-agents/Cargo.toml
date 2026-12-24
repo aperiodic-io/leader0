@@ -17,7 +17,8 @@ bytes = "1"
 futures = "0.3"
 tracing = "0.1"
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
-object_store = { version = "0.14.2", default-features = false }
+# (the object store by the names the code calls it: crates/object)
+object_store = { package = "leader0-object", path = "../object" }
 parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"] }
 rand = "0.9"
 serde_json = "1"
