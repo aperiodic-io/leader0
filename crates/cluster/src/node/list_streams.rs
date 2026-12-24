@@ -226,6 +226,7 @@ mod model_list_streams {
 
     fn list(version: u64, ids: &[u32], copies: u8) -> Listed {
         let node = |&id: &u32| Member {
+            group: None,
             id,
             domain: DOMAINS[id as usize].into(),
             addr: format!("tcp://10.0.0.{id}:1"),
@@ -234,6 +235,7 @@ mod model_list_streams {
             version,
             nodes: ids.iter().map(node).collect(),
             rules: Rules {
+                groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: copies,
                 copies: Default::default(),

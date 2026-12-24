@@ -56,6 +56,7 @@ fn cluster(n: u32, domains: &[&str]) -> Cluster {
                     id: j,
                     domain: domains[j as usize].into(),
                     addr: addrs[j as usize].clone(),
+                    group: None,
                 })
                 .collect();
             c.rpc_timeout_ms = 500;

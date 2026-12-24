@@ -9,3 +9,4 @@ cc 0ceaf61bd6e2a4c7acc660b89360944556beac8d8786c7ab34b0325ae84a5d6a # shrinks to
 cc 9fd073609c989873c779f74d4f0e6e1a6b83446f1bd4d66db3f7ff86d9617de0 # shrinks to steps = [Append(1, 1), Pass, Append(1, 1), Append(0, 1), FailCommit, Append(0, 1)]
 cc c893de0e3125f72aea38be1602db582a7ae9754f0faafb06ff9ee9039df2c2f4 # shrinks to a = "", b = ".", n = 1
 cc d7a1b4acb49128c7bbb88cd9d47f2f931b8bf0912cb402e1ee8beb6e0bca5de7 # shrinks to steps = [Append(1, 1), Append(0, 1)]
+cc f10a94aa910f64372acbac429d6818583d4b2dc50fda3f688cec4e63cb8bc1b2 # shrinks to steps = [Append(2, 1), Append(0, 1), LateDelete]

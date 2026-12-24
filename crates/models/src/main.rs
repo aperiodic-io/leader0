@@ -11,10 +11,12 @@ mod append_many;
 mod archive;
 mod archive_pack;
 mod chunked_dedup;
+mod chunked_read;
 mod client;
 mod consumers;
 mod control;
 mod cursor;
+mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
@@ -106,6 +108,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(seed::cases());
     out.extend(chunked_dedup::cases());
     out.extend(skips::cases());
+    out.extend(chunked_read::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
     out.extend(control::cases());
@@ -113,6 +116,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(voter_swap::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
+    out.extend(db_log::cases());
     out.extend(deletes::cases());
     out.extend(export::cases());
     out.extend(export::parts_cases());
@@ -201,12 +205,14 @@ mod tests {
                 ("dedup_gap", dedup_gap::cases().len(), 9),
                 ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
+                ("chunked_read", chunked_read::cases().len(), 7),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),
                 ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
+                ("db_log", db_log::cases().len(), 19),
                 ("deletes", deletes::cases().len(), 25),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
@@ -215,15 +221,15 @@ mod tests {
                 ("export window", export::window_cases().len(), 5),
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 8),
-                ("export compact", export::compact_cases().len(), 11),
-                ("export compactor", export_compactor::cases().len(), 10),
+                ("export compact", export::compact_cases().len(), 13),
+                ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("groups", groups::cases().len(), 32),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
-                ("lists", lists::cases().len(), 14),
+                ("lists", lists::cases().len(), 15),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("list_streams", list_streams::cases().len(), 11),
@@ -249,7 +255,7 @@ mod tests {
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),
-                ("repairskip", repairskip::cases().len(), 39),
+                ("repairskip", repairskip::cases().len(), 41),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),

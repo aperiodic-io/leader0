@@ -84,6 +84,30 @@ Feature: Key-based dedup is the operator's choice
     When the cluster is lost, and its streams are restored into an empty one from the archive
     Then stream "raw" holds 1 event on node 0
 
+  # crates/models/src/chunked_read.rs: the same for an event the SDK cut in chunks, or could have.
+  @cluster
+  Scenario Outline: An event of <size> KiB of a chunked producer, stored twice by a failover, is delivered once
+    Given a 3-node cluster with 4 MiB segments
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_window_ms" to 300000 in node 1's config
+    And the operator sets "dedup_window_ms" to 300000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And the second node of stream "raw" is stopped
+    And a chunked producer of writer "a" sends an event of <size> KiB with dedup id "t1" to stream "raw" through its first node
+    And the second node of stream "raw" is started
+    And the first node of stream "raw" is frozen
+    And a chunked producer of writer "b" sends an event of <size> KiB with dedup id "t1" to stream "raw" through its second node
+    And the frozen nodes run again
+    And repair has run on every node
+    Then a chunked consumer of stream "raw" delivers the event of <size> KiB once and skips its other copy, and so does one restarted after it
+
+    Examples:
+      | size |
+      | 4    |
+      | 3072 |
+
   @node
   Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
     Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window

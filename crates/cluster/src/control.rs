@@ -28,10 +28,11 @@ use tokio::time::Instant;
 /// names, `Command::SetArchive`; 6: a tenant's quota of streams, `Class::streams`; 7: how long
 /// the object store keeps a tier class's streams, `Class::remote_retention_ms`; 8: the reader
 /// groups a tenant may commit under, `Class::position_groups_max`; 9: the prefixes suspended,
-/// `Command::Suspend`. Cumulative: a reader
+/// `Command::Suspend`; 10: the placement groups of the list of nodes, `Rules::groups`.
+/// Cumulative: a reader
 /// of a format reads every one before it, and `encode` writes the lowest that holds the state.
 /// A snapshot of an older format has none of the later fields and reads as it is.)
-pub const VERSION: u8 = 9;
+pub const VERSION: u8 = 10;
 
 pub use leader0_node::keys::{
     CONFIRM_MS, LEASE_MS, Presented, SAY_NO_MS, audit_stream, constant_time_eq, digest, is_audit,
@@ -495,9 +496,11 @@ impl<T: Tenancy> StateOf<T> {
     /// formats of its release and the one before: a state is written as format 7 (the release
     /// before reads it, so a cluster rolls back to it) unless it holds what a later one added.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![match self.suspended.is_empty() {
-            true => self.ext.format(),
-            false => 9,
+        let grouped = |l: &List| !l.rules.groups.is_empty();
+        let mut out = vec![match self.list.as_ref().is_some_and(grouped) {
+            true => VERSION,
+            false if !self.suspended.is_empty() => 9,
+            false => self.ext.format(),
         }];
         serde_json::to_writer(&mut out, self).expect("a state is JSON");
         out
@@ -541,6 +544,9 @@ impl<T: Tenancy> StateOf<T> {
             ));
         }
         let mut state: Self = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if let Some(l) = &state.list {
+            l.rules.known()?;
+        }
         state.ext.recount();
         Ok(state)
     }
@@ -907,6 +913,7 @@ mod props_core {
                     id,
                     domain: format!("d{id}"),
                     addr: format!("tcp://n{id}:7000"),
+                    group: None,
                 })
                 .collect(),
             rules: Rules {
@@ -914,6 +921,7 @@ mod props_core {
                 target_copies: 3,
                 copies: Default::default(),
                 owned: Default::default(),
+                groups: vec![],
             },
         }
     }
@@ -1082,6 +1090,48 @@ mod props_core {
         let key = Presented::of("acme", "k", [0; 32]).unwrap();
         assert_eq!(node.plane.said(&key, None, 0), Some(None));
     }
+    proptest::proptest! {
+        /// Why: a node of the release before reads a list and leaves out what it does not know:
+        /// handed a snapshot whose list has placement groups, it would keep, and hand on, one
+        /// that says scheme 3 and names no group, which no node can go by. The format says so,
+        /// and it refuses the snapshot, with a prefix suspended (format 9) or none; a state with no
+        /// groups is the format it always was.
+        #[test]
+        fn a_snapshot_whose_list_has_groups_is_of_a_format_the_release_before_refuses(
+            weights in proptest::collection::vec(1u32..20, 0..4), from in 0u64..9, suspended: bool,
+        ) {
+            let Command::Replace { mut nodes, mut rules, .. } = replace(from, 9) else { unreachable!() };
+            rules.groups = (0..).zip(&weights).map(|(id, w)| crate::proto::Group { id, weight: *w }).collect();
+            rules.scheme = rules.scheme_of();
+            for n in &mut nodes {
+                n.group = (!weights.is_empty()).then(|| n.id % weights.len() as u32);
+            }
+            let mut state = Core::default();
+            state.apply(&Command::Replace { from, nodes, rules }).unwrap();
+            if suspended {
+                state.apply(&suspend(&["a/"], Some(Level::Writes), 1)).unwrap();
+            }
+            let bytes = state.encode();
+            let format = match (weights.is_empty(), suspended) {
+                (false, _) => 10,
+                (true, true) => 9,
+                (true, false) => 7,
+            };
+            proptest::prop_assert_eq!(bytes[0], format);
+            proptest::prop_assert_eq!(Core::load(&bytes), Ok(state));
+            for newest in 7..=10 {
+                let read = Core::decode_as(&bytes, newest);
+                proptest::prop_assert_eq!(read.is_ok(), format <= newest);
+            }
+            // (nor does this one read a list of a scheme to come without what that adds)
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
+            v["list"]["rules"]["scheme"] = 9.into();
+            let later = [&bytes[..1], &serde_json::to_vec(&v).unwrap()].concat();
+            let e = Core::load(&later).unwrap_err();
+            proptest::prop_assert!(e.contains("placement scheme 9"), "{e}");
+        }
+    }
+
     /// Why: a later edition's field (a grant, a role) that Core read without would leave it
     /// running on a state that lacks it: refused, as a tenant is.
     #[test]

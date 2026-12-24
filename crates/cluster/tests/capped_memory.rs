@@ -245,6 +245,7 @@ async fn a_capped_cluster_with_a_reader_holds_its_heap() {
                 id: j as u32,
                 domain: format!("d{j}"),
                 addr: addr(j),
+                group: None,
             })
             .collect();
         (c.segment_size, c.retention_bytes) = (128 << 10, Some(8 * (128 << 10)));
