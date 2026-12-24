@@ -63,7 +63,10 @@ tests() {
   cargo llvm-cov clean --workspace
   run -E "($formal) and ($disk)" || rc=1
   LD_PRELOAD=$nosync run -E "($formal) and not ($disk)" || rc=1
-  cargo llvm-cov report --lcov --output-path "$out/formal.lcov" || rc=1
+  # (none of these crates has a test but its scenarios: no coverage to report, and none missed
+  # unless a source line changed)
+  cargo llvm-cov report --lcov --output-path "$out/formal.lcov" ||
+    if touches 'crates/*/src/*' 'clients/*/src/*' || compgen -G 'target/llvm-cov-target/*.profraw' > /dev/null; then rc=1; fi
   run -E "not ($formal)" || rc=1
   if [ "$full" = 1 ]; then cargo llvm-cov report --lcov --output-path "$out/all.lcov" || rc=1; fi
   return "$rc"
@@ -220,6 +223,16 @@ STUB
   # a full disk is said to be the cause
   echo "error: io: No space left on device (os error 28)" > "$t/says"
   run 1; has "$out_" "| tests | **failed**: the disk was full |"
+  # crates with no test but scenarios leave no coverage to report: no failure, unless a source line
+  # changed (its gate would be left out unseen) or a test did run
+  echo "llvm-cov report" > "$t/fail"; echo "error: failed to merge profile data: not found *.profraw files" > "$t/says"
+  run 0; has "$out_" "| tests | ok |"; has "$out_" "| gates | not needed"
+  mkdir -p "$t/w/target/llvm-cov-target"; touch "$t/w/target/llvm-cov-target/a.profraw"
+  run 1; has "$out_" "| tests | **failed** |"
+  rm "$t/w/target/llvm-cov-target/a.profraw"
+  mkdir "$t/w/crates/a/src"; echo 1 > "$t/w/crates/a/src/lib.rs"; g add -A; g commit -qsm src
+  run 1; has "$out_" "| tests | **failed** |"
+  g reset -q --hard HEAD~1
   # what does not compile stops it
   echo clippy > "$t/fail"; printf 'error[E0063]: missing field\nerror: could not compile `leader0-a`\n' > "$t/says"
   run 1
