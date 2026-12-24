@@ -147,7 +147,8 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
 | `crates/acceptance-agents` | the agents' acceptance scenarios (`features/cluster`: the ones of several nodes), on that World and its steps |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
-| `crates/bench`, `bench/perf-gate` | `leader0-bench`, the mesh driver of the wall-clock perf gate, and the gate that compares a pull request with its merge base |
+| `crates/bench`, `bench/perf-gate` | `leader0-bench`, the driver of the wall-clock perf gate and of many streams, and the gate that compares a pull request with its merge base |
+| `bench/scale` | what a node of 500,000 streams is defined by, measured on one node or three (`scale.yml`, by hand) |
 | `bench/session`, `bench/agentflow`, `bench/traces-export` | benches run by hand: a session's requests stored as extents and a small writer beside large ones, an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
 | `integrations/config-suite` | the tools that need configuration only, each run as `docs/integrations/` prints it and read back (its README) |

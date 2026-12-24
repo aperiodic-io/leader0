@@ -807,6 +807,12 @@ engine emits `FenceNode` and ignores all later events.
 - **Same look for pin, kept in write order.** The checkpoint pin is taken in the same locked
   look as the record decision and write; `Keep` is executed under the write lock after the
   durable write (or the no-write look), in the order the writes happen.
+- **Batches before a gone point.** For an `Own` with a gone point and no batch the host syncs the
+  log (`Wal::sync`) before it reads the delete floor and drives the engine: under write caching
+  the batches stored before the request are on disk before the record counts them as held. A
+  failed sync fences the node and answers nothing (`sync_before_gone`). Not modelled: a batch of
+  another request stored while this one's record is written, and the failed sync, which
+  `a_handed_copy_whose_batches_do_not_sync_is_not_taken` covers.
 - **Persistence before reply.** `Persist` is written to `streams.redb` and passed through
   `Db::durable` before `Persisted` advances the engine to `Reply`. The engine answers a
   no-write request with the staged copy (including a mark that grew without a write when
@@ -824,7 +830,8 @@ engine emits `FenceNode` and ignores all later events.
 
 `crates/models/src/owned_replica.rs` (`OwnedReplica`) models one replica and its host through
 `Receive`, `Decide`, `PersistStart`, `PersistDone`, `PersistFail`, `Reply`, `Crash`, `Recover`,
-`StaleCompletion` and `Cancel` (the engine action names in the host's table above). It checks:
+`StaleCompletion`, `Sync` and `Cancel` (the engine action names in the host's table
+above, and `Sync`, the log's, §9.2). It checks:
 
 - `ReplyAfterPersist`: no reply before its required persistence completes.
 - `RecoveredFence`: after recovery the effective fence is never below any fence a reply
@@ -835,18 +842,21 @@ engine emits `FenceNode` and ignores all later events.
 - `CancelledFence`: a cancelled request leaves the fence raised in RAM before the durable step.
 - `CancelledNoReply`: a cancelled request releases no reply.
 - `NoWriteAnswer`: an answer that stores nothing is identical to the persisting path's answer.
+- `GoneHeld`: a record that says its log is held (a handed copy's `gone`) is of a node that has the
+  batches, after a power cut too: under write caching the log syncs before the record is written.
 
 Each rule is a switch, and each off configuration fails its named invariant:
-`MC_owned_replica` holds with every rule on (25,192 states); `MC_owned_replica_reply_first`
+`MC_owned_replica` holds with every rule on (87,613 states); `MC_owned_replica_reply_first`
 (`ReplyAfterPersist`), `MC_owned_replica_forgot_fence` (`RecoveredFence`),
 `MC_owned_replica_old_append` (`OlderAppendRefused`),
 `MC_owned_replica_stale_completion` (`StaleNoReply`),
 `MC_owned_replica_failed_answers` (`FailedFences`),
 `MC_owned_replica_late_fence` (`CancelledFence`),
-`MC_owned_replica_cancelled_reply` (`CancelledNoReply`) and
-`MC_owned_replica_no_write_stale` (`NoWriteAnswer`) each violate it. All run in `leader0-models
-pr` in under a second, and a model test pins each config's verdict and state count (25,192
-with every rule on; 90, 557, 2,617, 1,605, 178, 44, 94 and 1,201 for the rule-off configs).
+`MC_owned_replica_cancelled_reply` (`CancelledNoReply`),
+`MC_owned_replica_no_write_stale` (`NoWriteAnswer`) and
+`MC_owned_replica_gone_unsynced` (`GoneHeld`) each violate it. All run in `leader0-models
+pr` in under a second, and a model test pins each config's verdict and state count (87,613
+with every rule on; 113, 838, 4,728, 2,633, 244, 51, 108, 1,842 and 404 for the rule-off configs).
 
 At the code, `owned::replica::model_replica` differentially runs random traces through the new
 engine/adapter action sequence and an independent reference of the previous inline path (its

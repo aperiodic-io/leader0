@@ -606,6 +606,7 @@ impl<A: Addon> LocalNode<A> {
             trimmed: Default::default(),
             deletes: AtomicU64::new(0),
             admitted: [(); 2].map(|()| Meter::new(cfg.inflight_bytes)),
+            peer_answers: peer_answers::PeerAnswers::new(cfg.peer_answer_bytes()),
             cfg,
             store,
             wal,

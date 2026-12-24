@@ -437,6 +437,8 @@ fn peers_of(cfg: &NodeConfig, nodes: &[Member], have: &[Arc<Peer>]) -> Result<Ve
                 addr,
                 link: Default::default(),
                 connecting: Default::default(),
+                used: Default::default(),
+                idle: Default::default(),
                 down_until: Default::default(),
                 speaks: Default::default(),
                 replicate: Histogram::new(SECONDS),
@@ -3983,6 +3985,7 @@ impl<T: Tenancy> NodeOf<T> {
         if self.local.cfg.control {
             self.open_control().await?;
         }
+        self.spawn_close_idle();
         // the off-site archive: passes of their own, which nothing waits for (a node opened
         // without its listeners, as a restore's, archives nothing)
         if let Some(every) = self.archive.as_ref().map(|a| a.interval) {
@@ -4460,9 +4463,15 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         }
         out.push_str("# TYPE leader0_peer_up gauge\n");
         for p in &self.members().peers {
-            let up = (p.link.lock().as_ref()).is_some_and(|c| !c.is_closed()) as u8;
+            let up = Self::is_up(p) as u8;
             let _ = writeln!(out, "leader0_peer_up{{peer=\"{}\"}} {up}", p.cfg.id);
         }
+        let open = |p: &&Arc<Peer>| p.link.lock().as_ref().is_some_and(|c| !c.is_closed());
+        let links = self.members().peers.iter().filter(open).count();
+        let _ = writeln!(
+            out,
+            "# TYPE leader0_peer_links gauge\nleader0_peer_links {links}"
+        );
     }
 
     fn oldest_deleted(&self) -> Option<u64> {
