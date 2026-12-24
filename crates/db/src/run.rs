@@ -197,7 +197,6 @@ impl Run {
         let Some(i) = self.find(key) else {
             return Ok(None);
         };
-        thread_local!(static READ: std::cell::RefCell<Block> = Default::default());
         READ.with_borrow_mut(|b| {
             self.read(i, b)?;
             let n = partition(b.len(), |i| b.key(i) < key);
@@ -210,6 +209,17 @@ impl Run {
             Ok(got)
         })
     }
+}
+
+thread_local!(
+    /// The block `Run::get` read last on this thread, for its room.
+    static READ: std::cell::RefCell<Block> = Default::default()
+);
+
+/// The room `Run::get` keeps on this thread.
+#[cfg(test)]
+pub fn kept() -> usize {
+    READ.with_borrow(|b| b.raw.capacity())
 }
 
 /// The first of `0..n` for which `below` is false (all before it are true).

@@ -218,9 +218,10 @@ fn a_bit_flipped_is_refused_or_changes_nothing() {
         last = want.clone();
         put(&db, i, &value(i)).unwrap();
         want.insert((0, key(i)), value(i));
-        // (a file there is, and commits after it in a log)
-        if i == 8 {
+        // (the ninth finds the log full: a file there is, and commits after it in a log)
+        if i == 9 {
             flushed(&db);
+            assert_eq!(db.s.state.read().unwrap().runs.len(), 1);
         }
     }
     drop(db);
@@ -282,6 +283,7 @@ fn a_commit_of_many_rows_is_a_layer_of_its_own() {
     assert_eq!((s.active.len(), s.frozen.len()), (OWN_LAYER - 1, 0));
     s.apply(rows(OWN_LAYER));
     assert_eq!((s.active.len(), s.frozen.len()), (0, 2));
+    assert_eq!(s.bytes, (2 * OWN_LAYER - 1) * cost(&key(0), None));
 }
 
 /// Why: a row written over and over takes its last value's room: counted each time, it would turn
@@ -294,6 +296,53 @@ fn a_row_written_again_takes_the_room_of_its_last_value() {
         s.apply(one(v));
         assert_eq!(s.bytes, cost(&key(1), v));
     }
+}
+
+/// Why: a read takes a block, so blocks of other sizes cost reads or index; a file synced only at
+/// its end floods the disk the segment log is on, and one synced by the block takes for ever; and
+/// a huge row's room, kept, is held by every thread that ever read one.
+#[test]
+fn a_file_is_of_small_blocks_synced_by_the_megabyte() {
+    let d = tempfile::tempdir().unwrap();
+    let syncs = Syncs::default();
+    let mut w = run::Writer::new(&syncs, d.path(), 1).unwrap();
+    // (a block's rows: 40 of 100 bytes and their keys, 4,680 bytes at most)
+    for i in 0..25_000 {
+        w.push(&key(i), Some(&[1; 100])).unwrap();
+    }
+    w.push(b"t", Some(&[2; 300 << 10])).unwrap();
+    let run = w.finish().unwrap();
+    assert!((560..700).contains(&run.blocks()), "{}", run.blocks());
+    // (2.6 MB of small rows and the large one: three, the end's and the directory's)
+    let n = u64::MAX - syncs.0.load(SeqCst);
+    assert_eq!(n, 4, "syncs of {} bytes", run.len);
+    assert_eq!(run.get(b"t").unwrap().unwrap().unwrap().len(), 300 << 10);
+    assert_eq!(run::kept(), 0);
+    assert_eq!(run.get(&key(7)).unwrap().unwrap().unwrap(), [1; 100]);
+    assert!((4096..64 << 10).contains(&run::kept()), "{}", run::kept());
+}
+
+/// Why: a range of one key is how a caller asks for one row with others beside it.
+#[test]
+fn a_range_of_one_key_has_that_key_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let db = Db::open(d.path(), opts()).unwrap();
+    (0..4).for_each(|i| put(&db, i, b"1").unwrap());
+    let (a, b) = (key(1), key(2));
+    let n = |lo, hi| {
+        let mut n = 0;
+        let count = |_: &[u8], _: &[u8]| {
+            n += 1;
+            Ok(true)
+        };
+        db.snapshot().scan(0, (lo, hi), false, count).unwrap();
+        n
+    };
+    assert_eq!(n(Included(&a[..]), Included(&a[..])), 1);
+    assert_eq!(n(Included(&a[..]), Excluded(&a[..])), 0);
+    assert_eq!(n(Excluded(&a[..]), Included(&a[..])), 0);
+    assert_eq!(n(Excluded(&a[..]), Excluded(&b[..])), 0);
+    assert_eq!(n(Included(&b[..]), Included(&a[..])), 0);
 }
 
 /// Why: an empty log sealed is a file of no rows, which ends the store at every start.
