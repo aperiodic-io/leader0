@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::disk_check::{
-    Checked, DiskCheck, Flushes, Reading, at_start, check_dir, median, render, spent,
+    Checked, DiskCheck, Flushes, Reading, at_start, check_dir, gone, median, render, spent,
     synced_writes, verdict,
 };
 use proptest::prelude::*;
@@ -503,4 +503,13 @@ fn a_stack_is_followed_eight_levels_down_and_no_further() {
         let got = said(root.path(), data.path(), &[&all[judged]]);
         assert_eq!(got, Flushes::Seen, "{parts:?}");
     }
+}
+
+/// Why: a probe file another process removed first is no failed disk; a removal that fails for
+/// any other reason is told.
+#[test]
+fn only_a_probe_file_already_gone_is_no_failure() {
+    assert!(gone(io::ErrorKind::NotFound.into()).is_ok());
+    let e = gone(io::ErrorKind::PermissionDenied.into()).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
 }

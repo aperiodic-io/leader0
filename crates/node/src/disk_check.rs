@@ -197,6 +197,11 @@ pub fn median(mut took: Vec<Duration>) -> Duration {
     took[took.len() / 2]
 }
 
+/// A file to be removed that is not there is removed; any other failure is one.
+pub fn gone(e: io::Error) -> io::Result<()> {
+    (e.kind() == io::ErrorKind::NotFound).then_some(()).ok_or(e)
+}
+
 /// The median of a few synced writes to a file in `dir`, removed after.
 pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
     let path = dir.join(".disk-check");
@@ -215,7 +220,6 @@ pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
     });
     // (another process starting on this directory, before either has its lock, may have
     // removed it first)
-    let gone = |e: io::Error| (e.kind() == io::ErrorKind::NotFound).then_some(()).ok_or(e);
     let removed = std::fs::remove_file(&path).or_else(gone);
     wrote.and(removed)?;
     Ok(median(took))
