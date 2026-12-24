@@ -5,4 +5,5 @@
 
 mod archive;
 mod followed;
+mod groups;
 mod settled;
