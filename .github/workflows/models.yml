@@ -11,9 +11,9 @@ on:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  # (a newer push to the branch, main's too, ends the older run: its change holds the older one's)
+  # (as ci.yml's)
   group: models-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always

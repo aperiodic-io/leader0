@@ -205,7 +205,11 @@ def main():
         print(f"::error file={f}::{f} is documentation (scripts/docs-only.sh), and ci.yml runs for it")
     for w, j in drafts:
         print(f"::error::{w}.yml: `{j}`: a draft pull request runs ci.yml's lint alone, and everything once it is ready")
-    if left or idle or slow or drafts:
+    # (merges come faster than runs end: a run of main that the next push ends never says anything)
+    ended = [w for w in ("ci", "models") if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
+    for w in ended:
+        print(f"::error::{w}.yml: a push to main ends the run of the one before it")
+    if left or idle or slow or drafts or ended:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 

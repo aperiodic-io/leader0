@@ -25,9 +25,10 @@ on:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  # (a newer push to the branch, main's too, ends the older run: its change holds the older one's)
+  # (a newer push to a branch ends the older run: its change holds the older one's. Main's run is
+  # finished, and of the pushes since only the newest waits: ended, 57 of 59 of main's said nothing)
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
