@@ -6184,6 +6184,62 @@ pub async fn sdk_sends(w: &mut Mesh, sizes: String, stream: String, zstd: String
     p.sync().await.unwrap();
 }
 
+/// Sent to that node alone, as a producer's that failed over there is.
+#[when(
+    regex = r#"^a chunked producer of writer "(\w+)" sends an event of (\d+) KiB with dedup id "(\w+)" to stream "([\w/-]+)" through its (first|second) node$"#
+)]
+pub async fn chunked_through(
+    w: &mut Mesh,
+    writer: String,
+    kib: usize,
+    id: String,
+    stream: String,
+    k: String,
+) {
+    let node = its_node(w, &stream, &k).await;
+    let client = leader0_client::Client::connect(&[w.addrs[node].to_string()], &w.token).unwrap();
+    let mut p = client.producer(&stream, &writer);
+    p.set_chunked(true);
+    p.send(0, id.as_bytes(), &large_event(0, kib << 10));
+    p.sync().await.unwrap();
+}
+
+/// One consumer, then another that goes on from the first's cursor after its first event: the
+/// event of `chunked_through` whole, once, and its other copy skipped, by each.
+#[then(
+    regex = r#"^a chunked consumer of stream "([\w/-]+)" delivers the event of (\d+) KiB once and skips its other copy, and so does one restarted after it$"#
+)]
+pub async fn chunked_once(w: &mut Mesh, stream: String, kib: usize) {
+    for restarted in [false, true] {
+        let mut c = sdk(w).consumer_at(&stream, Default::default());
+        c.set_chunked(true);
+        let mut got = vec![];
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline, "not caught up");
+            // (as little as a poll takes: the first copy's end is one poll, the second's another)
+            let evs = c.poll(1).await.unwrap();
+            let (first, idle) = (got.is_empty() && !evs.is_empty(), evs.is_empty());
+            got.extend(evs);
+            if first && restarted {
+                c = sdk(w).consumer_at(&stream, c.cursor().clone());
+                c.set_chunked(true);
+            } else if idle && !got.is_empty() && c.cursor() == c.read_position() {
+                break;
+            }
+        }
+        assert_eq!(
+            (got.len(), c.duplicates_skipped()),
+            (1, 1),
+            "restarted: {restarted}"
+        );
+        assert!(
+            got[0].payload[..] == large_event(0, kib << 10)[..],
+            "not the event sent"
+        );
+    }
+}
+
 /// A chunked producer that is gone once the first stored event of a large one, as the SDK cut it,
 /// is acknowledged: event 0 of `sdk_sends`, under its id.
 #[when(
@@ -8334,6 +8390,11 @@ pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
 /// Runs `leader0-node place` with `list`, `--force` if `force`: whether it succeeded, and what
 /// it printed and printed as errors.
 pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, String, String) {
+    place_with(w, list, if force { &["--force"] } else { &[] })
+}
+
+/// `try_place` with the flags `extra`.
+pub fn place_with(w: &Mesh, list: serde_json::Value, extra: &[&str]) -> (bool, String, String) {
     let file = w.root().join("nodes.json");
     std::fs::write(&file, serde_json::to_vec_pretty(&list).unwrap()).unwrap();
     let out = Command::new(node_bin())
@@ -8341,7 +8402,7 @@ pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, Strin
         .arg(w.root().join("cluster.json"))
         .arg("--nodes")
         .arg(&file)
-        .args(force.then_some("--force"))
+        .args(extra)
         .output()
         .unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();

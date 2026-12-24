@@ -569,6 +569,7 @@ impl Gateway {
                         id: 0,
                         domain: String::new(),
                         addr: String::new(),
+                        group: None,
                     };
                     let first = preferred(stream, self.mc.node_count());
                     let body = Bytes::from(serde_json::to_vec(&c)?);
@@ -1408,6 +1409,7 @@ mod model_latest {
             Control::Nodes { .. } if !nodes.lock().is_empty() => {
                 let nodes = (0..).zip(nodes.lock().clone());
                 let nodes = nodes.map(|(id, addr)| Member {
+                    group: None,
                     id,
                     domain: format!("d{id}"),
                     addr,
@@ -1548,6 +1550,7 @@ mod model_latest {
         let (behind, whole) = (node(Some(1)).await, node(Some(2)).await);
         let on = [&unsettled, &behind, &whole].into_iter().zip(1..);
         let member = |(addr, id): (&String, u32)| Member {
+            group: None,
             id,
             domain: String::new(),
             addr: addr.clone(),

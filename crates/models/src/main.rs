@@ -11,6 +11,7 @@ mod append_many;
 mod archive;
 mod archive_pack;
 mod chunked_dedup;
+mod chunked_read;
 mod client;
 mod consumers;
 mod control;
@@ -109,6 +110,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(chunked_dedup::cases());
     out.extend(skips::cases());
     out.extend(start_time::cases());
+    out.extend(chunked_read::cases());
     out.extend(client::cases());
     out.extend(consumers::cases());
     out.extend(control::cases());
@@ -205,6 +207,7 @@ mod tests {
                 ("dedup_gap", dedup_gap::cases().len(), 9),
                 ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
+                ("chunked_read", chunked_read::cases().len(), 7),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
@@ -254,7 +257,7 @@ mod tests {
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),
-                ("repairskip", repairskip::cases().len(), 39),
+                ("repairskip", repairskip::cases().len(), 41),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),

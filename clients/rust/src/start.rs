@@ -56,6 +56,7 @@ mod model_start {
             nodes: (0..)
                 .zip(addrs.clone())
                 .map(|(id, addr)| Member {
+                    group: None,
                     id,
                     domain: format!("d{id}"),
                     addr,

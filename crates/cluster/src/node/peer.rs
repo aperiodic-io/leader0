@@ -447,6 +447,7 @@ mod props {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         // (the timeout a silent link is dialled again after, and a dial's too: at 200 ms a
         // loaded runner's dial and hello over loopback ran past it, "connect to ... timed
@@ -552,6 +553,7 @@ mod props {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         (c.rpc_timeout_ms, c.segment_size) = (5_000, 1 << 20);
         let node = Node::open(c).await.unwrap();
@@ -733,6 +735,7 @@ mod model_replicate_many {
                 id: j,
                 domain: ["a", "b"][j as usize].into(),
                 addr: format!("tcp://{}", addrs[j as usize]).parse().unwrap(),
+                group: None,
             }];
             c.rpc_timeout_ms = 5000;
             let node = Node::open(c).await.unwrap();
@@ -769,6 +772,7 @@ mod model_replicate_many {
                 id: 1,
                 domain: "b".into(),
                 addr: format!("tcp://{at}").parse().unwrap(),
+                group: None,
             }];
             let node = Node::open(c).await.unwrap();
             let p = node.members().peers[0].clone();
@@ -819,6 +823,7 @@ mod model_replicate_many {
                 id: 1,
                 domain: "b".into(),
                 addr: format!("tcp://{at}").parse().unwrap(),
+                group: None,
             }];
             (c.rpc_timeout_ms, c.replicate_frames_in_flight) = (10_000, k);
             let node = Node::open(c).await.unwrap();
@@ -867,6 +872,7 @@ mod model_replicate_many {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         (c.rpc_timeout_ms, c.replicate_frames_in_flight) = (10_000, window);
         let node = Node::open(c).await.unwrap();
@@ -1213,6 +1219,7 @@ mod model_replicate_many {
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
+            group: None,
         }];
         (c.rpc_timeout_ms, c.segment_size) = (10_000, 64 << 20);
         c.replicate_frames_in_flight = 1; // (what waits for the frame out goes in the next)
@@ -1276,7 +1283,7 @@ mod model_replicate_many {
                 let at = peer(PEER_PROTOCOL, fault, Arc::new(script), 1, gate.clone(), Arc::clone(&seen)).await;
                 let d = tempfile::tempdir().unwrap();
                 let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
-                c.peers = vec![PeerConfig { id: 1, domain: "b".into(), addr: format!("tcp://{at}").parse().unwrap() }];
+                c.peers = vec![PeerConfig { id: 1, domain: "b".into(), addr: format!("tcp://{at}").parse().unwrap(), group: None }];
                 (c.rpc_timeout_ms, c.segment_size) = (10_000, 1 << 20);
                 c.replicate_frames_in_flight = 1; // (what waits for the frame out goes in the next)
                 let node = Node::open(c).await.unwrap();
@@ -1385,6 +1392,7 @@ mod model_idle {
         let d = tempfile::tempdir().unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.peers = vec![PeerConfig {
+            group: None,
             id: 1,
             domain: "b".into(),
             addr: format!("tcp://{at}").parse().unwrap(),
@@ -1445,6 +1453,7 @@ mod model_idle {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let peer = |id: u32, addr: String| PeerConfig {
+            group: None,
             id,
             domain: format!("d{id}"),
             addr: addr.parse().unwrap(),
