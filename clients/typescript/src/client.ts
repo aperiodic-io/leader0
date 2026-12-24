@@ -140,12 +140,24 @@ export const needOf = (n: number): number => n - Math.min(n, 2) + 1;
 /** The stream's nodes as a node has them (`nodesOf`): indexes of this client's. */
 export interface Readers {
   its: number[];
-  /** how many the stream has */
+  /** how many the stream has (0: no node said) */
   total: number;
   /** whether they keep a dedup window */
   dedup: boolean;
-  /** whether a node answered (else every node of the client's, from start) */
+  /** whether a node named one this client has (else every node of the client's, from start) */
   answered: boolean;
+}
+
+/** What a quorum of a stream's nodes is asked by (`Client.quorum`). */
+export interface Quorum {
+  /** the nodes to ask, in order */
+  its: number[];
+  /** how many of them, the first, the stream's nodes name */
+  known: number;
+  /** how many must answer */
+  need: number;
+  /** what an error says of nodes this client was not given */
+  short: string;
 }
 
 export class Client {
@@ -446,13 +458,27 @@ export class Client {
   // ---- the stream's nodes ----
 
   /**
+   * The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
+   * stream's nodes, all but one (as many as the client's, if no node said). Those this client knows first; its others too, if the stream has
+   * more nodes than those (one this client was not given, or knows by another name): one that does
+   * not hold the stream passes a read on, and gives no "nothing more" and no newest values. Then an
+   * error says so too (`short`).
+   */
+  quorum({ its, total: said, answered }: Readers): Quorum {
+    const total = said || its.length;
+    const others = its.length < total ? this.#addrs.map((_, i) => i).filter((i) => !its.includes(i)) : [];
+    const short = its.length < total ? ` (the stream has ${total} nodes, and this client was given the addresses of ${its.length})` : "";
+    return { its: [...its, ...others], known: answered ? its.length : 0, need: needOf(total), short };
+  }
+
+  /**
    * The stream's nodes as the first node that answers from `start` has them (`nodesOf`), the one
-   * asked first, first. Without an answer, every node of the client's from start.
+   * asked first, first. If none names one this client has, every node of the client's from start.
    */
   async readers(stream: string, start: number): Promise<Readers> {
     const n = this.#addrs.length;
     const its: number[] = [];
-    let total = n;
+    let total = 0;
     let dedup = false;
     try {
       const { node: asked, doc } = await this.control(start, ctlStream("nodes", stream));
@@ -470,7 +496,7 @@ export class Client {
       if (e instanceof ClosedError) throw e;
     }
     if (its.length === 0) {
-      return { its: Array.from({ length: n }, (_, k) => (start + k) % n), total: n, dedup: false, answered: false };
+      return { its: Array.from({ length: n }, (_, k) => (start + k) % n), total, dedup: false, answered: false };
     }
     const k = its.indexOf(start);
     if (k > 0) [its[0], its[k]] = [its[k], its[0]];
@@ -596,8 +622,7 @@ export class Client {
 
   /** A compacted stream's newest value of every key, by key, merged from enough of its nodes. */
   async latest(stream: string): Promise<Entry[]> {
-    const { its } = await this.readers(stream, this.preferred(stream));
-    const need = needOf(its.length);
+    const { its, need, short } = this.quorum(await this.readers(stream, this.preferred(stream)));
     const answers: JsonValue[] = [];
     const req = ctlStream("latest", stream);
     let last: unknown;
@@ -613,7 +638,7 @@ export class Client {
       }
     }
     if (answers.length < need) {
-      throw new TransportError(`leader0: ${answers.length} of the ${need} nodes needed answered for latest of ${stream}: ${(last as Error)?.message}`, { cause: last });
+      throw new TransportError(`leader0: ${answers.length} of the ${need} nodes needed answered for latest of ${stream}${short}: ${(last as Error)?.message}`, { cause: last });
     }
     return mergeLatest(answers);
   }

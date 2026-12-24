@@ -592,7 +592,7 @@ mod props_tokens {
             let controls = [
                 Control::Read { stream: s(), from_time_us: 0, limit: 1 },
                 Control::ReadCursor { stream: s(), cursor: vec![], max_bytes: 1 << 10, times: false },
-                Control::CursorAt { stream: s(), time_ms: 0 },
+                Control::CursorAt { stream: s(), time_ms: 0, settled: false },
                 Control::Commit { group: "g".into(), stream: s(), cursor: vec![("w".into(), 1, 1)], generation: 0 },
                 Control::Position { group: "g".into(), stream: s() },
                 Control::Latest { stream: s() },

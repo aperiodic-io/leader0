@@ -787,6 +787,8 @@ enum Call {
     FailCommit,
     FailCompact,
     Delete,
+    /// A delete of the calls before one whose span is in the tables, merged with theirs
+    LateDelete,
 }
 
 fn call() -> impl Strategy<Value = Call> {
@@ -798,6 +800,7 @@ fn call() -> impl Strategy<Value = Call> {
         1 => Just(Call::FailCommit),
         1 => Just(Call::FailCompact),
         1 => Just(Call::Delete),
+        1 => Just(Call::LateDelete),
     ]
 }
 
@@ -924,6 +927,24 @@ async fn run_traces(steps: Vec<Call>) {
     let stream = "acme/c-1";
     for s in steps {
         match s {
+            Call::LateDelete => {
+                (n, epoch) = (n + 1, epoch + 1);
+                history = vec![
+                    serde_json::json!({ "role": "user", "parts": [{ "type": "text", "content": format!("late {n}") }] }),
+                ];
+                let log = LogId {
+                    stream: stream.into(),
+                    writer: format!("w{n}"),
+                    epoch,
+                };
+                append_spans(&node, &log, 0, &[call_span(n, &history, &[])]).await;
+                sent.push((epoch, format!("{n:016x}"), history.clone()));
+                node.export_pass_at(now()).await.unwrap();
+                let (f, at, b) = node.delete_record(stream, &[epoch - 1]).unwrap().unwrap();
+                assert!(node.append(1, b).await.is_success());
+                node.deleted(stream, f, at);
+                floor = f;
+            }
             Call::Span(k) => {
                 n += 1;
                 for i in 0..k {
@@ -990,6 +1011,10 @@ async fn run_traces(steps: Vec<Call>) {
         got.iter().map(|g| &g.0).collect::<Vec<_>>(),
         want.iter().map(|w| &w.0).collect::<Vec<_>>()
     );
+    // (and no message that deleted calls alone named: the model's `MsgGone`)
+    let url = format!("file://{}/messages", table.path().display());
+    let held = scan_messages(&url).await.unwrap().len();
+    assert_eq!(held, all.len(), "messages no call names");
     // (each call's conversation rebuilt by its hashes, in order)
     for ((_, hashes), (_, input)) in got.iter().zip(&want) {
         let rebuilt: Vec<serde_json::Value> = hashes
@@ -1070,6 +1095,154 @@ fn two_nodes_exporting_two_conversations_keep_each_span_and_message_once() {
             }
         });
     });
+}
+
+/// The spans of conversation `c-1` at epochs 1 and 5, in one spans file and their messages in
+/// one, exported by `nodes[0]`; then its delete below 5, known to each node.
+async fn both_sides(nodes: &[Arc<N>]) {
+    let m = |t: &str| serde_json::json!({ "role": "user", "content": t });
+    for (n, epoch, own) in [(1, 1, "old"), (2, 5, "new")] {
+        let log = LogId {
+            stream: "acme/c-1".into(),
+            writer: format!("w{epoch}"),
+            epoch,
+        };
+        let span = call_span_of("c-1", n, &[m(own), m("shared")], &[]);
+        for node in nodes {
+            append_spans(node, &log, 0, std::slice::from_ref(&span)).await;
+        }
+    }
+    for node in nodes {
+        node.export_pass_at(now_ms()).await.unwrap();
+    }
+    for node in nodes {
+        node.deleted("acme/c-1", 5, now_ms());
+    }
+}
+
+/// Why (the ExportCompact model's `topic_check`): two nodes that both export a conversation,
+/// as at a takeover, both find a messages file to replace. The second, whose table is older,
+/// goes: what live spans name is written again once.
+#[tokio::test(flavor = "current_thread")]
+async fn two_nodes_replace_a_messages_file_once() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = [
+        open_traces(dirs[0].path(), dirs[2].path()).await,
+        open_traces(dirs[1].path(), dirs[2].path()).await,
+    ];
+    both_sides(&nodes).await;
+    // (at once, then each in turn)
+    let _ = tokio::join!(
+        nodes[0].export_pass_at(now_ms()),
+        nodes[1].export_pass_at(now_ms())
+    );
+    for _ in 0..2 {
+        for node in &nodes {
+            node.export_pass_at(now_ms()).await.unwrap();
+        }
+    }
+    // (`trace_tables`: no message twice, none a span names missing)
+    let (got, all) = trace_tables(dirs[2].path()).await;
+    assert_eq!((got.len(), all.len()), (1, 2));
+    let url = format!("file://{}/messages", dirs[2].path().display());
+    assert_eq!(scan_messages(&url).await.unwrap().len(), 2);
+}
+
+/// Why: a spans file, or a messages file, of both sides of a delete that does not read is left,
+/// and stops no pass: the scope's other conversations are exported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_of_both_sides_that_does_not_read_stops_no_pass() {
+    for kind in ["spans", "messages"] {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let more =
+            serde_json::json!({ "kind": "otel_traces", "compact_files": 0, "compact_grace_ms": 0 });
+        let class = StreamConfig {
+            export: true,
+            extents: true,
+            ..Default::default()
+        };
+        let node = open_with(data.path(), table.path(), None, &[("acme/*", class)], more).await;
+        both_sides(std::slice::from_ref(&node)).await;
+        let url = format!("file://{}/{kind}", table.path().display());
+        let x = X::open_as(&serde_json::from_value(serde_json::json!({ "url": url })).unwrap());
+        let x = x.unwrap();
+        let t = x.read_log_table(x.prefix()).await.unwrap();
+        assert_eq!(t.files.len(), 1, "{kind}");
+        let bad = un_uri(t.files.keys().next().unwrap()).unwrap();
+        std::fs::write(table.path().join(kind).join(bad), b"no Parquet").unwrap();
+        let m = serde_json::json!({ "role": "user", "content": "other" });
+        for n in 0..3 {
+            let log = LogId {
+                stream: "acme/c-9".into(),
+                writer: format!("w{n}"),
+                epoch: 1,
+            };
+            let span = call_span_of("c-9", 10 + n, std::slice::from_ref(&m), &[]);
+            append_spans(&node, &log, 0, &[span]).await;
+            node.export_pass_at(now_ms()).await.unwrap();
+        }
+        let url = format!("file://{}/spans", table.path().display());
+        let x = X::open_as(&serde_json::from_value(serde_json::json!({ "url": url })).unwrap());
+        let x = x.unwrap();
+        let t = x.read_log_table(x.prefix()).await.unwrap();
+        let others = t.files.values().filter(|f| f.topic == "acme/c-9").count();
+        assert_eq!(others, 3, "{kind}");
+    }
+}
+
+/// Why: a messages file that is gone is set aside by a merge as a damaged one is, and stops no
+/// pass: the node holds its hashes, and exports on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_sets_aside_a_messages_file_that_is_gone() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node = open_traces(data.path(), table.path()).await;
+    let url = format!("file://{}/messages", table.path().display());
+    let x = X::open_as(&serde_json::from_value(serde_json::json!({ "url": url })).unwrap());
+    let x = x.unwrap();
+    for n in 0..4 {
+        let log = LogId {
+            stream: "acme/c-9".into(),
+            writer: format!("w{n}"),
+            epoch: 1,
+        };
+        let m = serde_json::json!({ "role": "user", "content": format!("m{n}") });
+        append_spans(&node, &log, 0, &[call_span_of("c-9", n, &[m], &[])]).await;
+        node.export_pass_at(now_ms()).await.unwrap();
+        if n == 0 {
+            let t = x.read_log_table(x.prefix()).await.unwrap();
+            let first = un_uri(t.files.keys().next().unwrap()).unwrap();
+            std::fs::remove_file(table.path().join("messages").join(first)).unwrap();
+        }
+    }
+    let t = x.read_log_table(x.prefix()).await.unwrap();
+    assert_eq!(t.files.len(), 2, "the others merged");
+}
+
+/// Why: the messages table commits a pass of its own only for files it removes (`due`): spans
+/// that wait for `max_delay_ms` wait on, or every pass would write a small file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spans_wait_while_no_messages_file_is_due() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let more = serde_json::json!({ "kind": "otel_traces", "max_delay_ms": 3_600_000 });
+    let class = StreamConfig {
+        export: true,
+        extents: true,
+        ..Default::default()
+    };
+    let node = open_with(data.path(), table.path(), None, &[("acme/*", class)], more).await;
+    let log = LogId {
+        stream: "acme/c-9".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let m = serde_json::json!({ "role": "user", "content": "a" });
+    append_spans(&node, &log, 0, &[call_span_of("c-9", 1, &[m], &[])]).await;
+    let url = format!("file://{}/spans", table.path().display());
+    let now = now_ms();
+    for (at, spans) in [(now, 0), (now + 1, 0), (now + 3_600_000, 1)] {
+        node.export_pass_at(at).await.unwrap();
+        assert_eq!(scan(&url).await.unwrap().len(), spans);
+    }
 }
 
 /// Why (E5): `compact_files: 0` never compacts, `checkpoint_interval: 0` never checkpoints,
@@ -1242,6 +1415,8 @@ async fn a_delete_below_some_spans_keeps_the_messages_the_others_name() {
         !got.iter().any(|g| g.0 == format!("{:016x}", 1)),
         "the first deleted"
     );
+    // (nor the later one, in a file with spans that stay)
+    assert!(!got.iter().any(|g| g.0 == format!("{:016x}", 3)));
     let rebuilt: Vec<serde_json::Value> = (second.1.iter())
         .map(|h| {
             let mut v: serde_json::Value = serde_json::from_str(&all[h].content).unwrap();
@@ -1258,7 +1433,7 @@ async fn a_delete_below_some_spans_keeps_the_messages_the_others_name() {
         .map(|(_, m)| m.content)
         .collect();
     held.sort();
-    let mut want: Vec<String> = [m0, m1, m("late"), m("at the floor")]
+    let mut want: Vec<String> = [m0, m1, m("at the floor")]
         .iter()
         .map(|v| messages(&serde_json::json!([v]))[0].content.clone())
         .collect();
