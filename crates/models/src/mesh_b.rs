@@ -3981,6 +3981,22 @@ mod tests {
         }
     }
 
+    /// Why (Placement rule `list_at_ack`): an append acknowledged by the lists its node goes by
+    /// at the ack holds, over the space spec/README states, and by those it began with alone
+    /// fails (the `pr` run checks the same; here a mutant of the append in flight fails a test too).
+    #[test]
+    fn the_in_flight_configs_give_their_outcomes() {
+        let run = |name: &str| {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            ((c.run)(), c.expect)
+        };
+        let (on, want) = run("mesh/MC_move_in_flight");
+        assert_eq!((on.violated, on.distinct, want), (None, 3_083_000, None));
+        let (off, want) = run("mesh/MC_move_in_flight_as_begun");
+        let fails = Some("EndCoversAckedMoved");
+        assert_eq!((off.violated, want), (fails, fails));
+    }
+
     /// Why (Placement rule `config_agree`): a joiner on its config's list holds, over
     /// the space spec/README states, while each rule's switch turned off fails
     /// `EndCoversAckedMoved` (the `pr` run checks the same; here a mutant of `agrees`, which
