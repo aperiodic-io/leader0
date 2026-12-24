@@ -627,6 +627,17 @@ struct Shared {
     reads: std::sync::atomic::AtomicU64,
     /// The node's fatal flag (its log's, `Wal::fatal`), which a failed write sets (`fence_with`).
     fence: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// The owned streams' copies (`owned::Copies`), a store of our own beside the database.
+    pub(crate) owned: Option<leader0_db::Db>,
+}
+
+/// The store of the owned streams' copies, beside the database at `path`.
+fn open_owned(path: &std::path::Path, disk: leader0_db::Disk) -> Result<Option<leader0_db::Db>> {
+    let opts = leader0_db::Options {
+        disk,
+        ..Default::default()
+    };
+    (leader0_db::Db::open(&path.with_extension("db"), opts).map(Some)).map_err(err)
 }
 
 /// The summaries of dormant streams and the checkpoint.
@@ -710,7 +721,8 @@ impl Db {
                 leader0_storage::log::drop_cached(path).map_err(err)?;
             }
             let mut b = redb::Database::builder();
-            let s = Db::shared(b.set_cache_size(cache).create(path).map_err(err)?)?;
+            let mut s = Db::shared(b.set_cache_size(cache).create(path).map_err(err)?)?;
+            s.owned = open_owned(path, Default::default())?;
             // (the file's directory entry, durable before a checkpoint is: Directory entries are
             // durable; lost, the next start rebuilds its summaries from the log, retention floors and
             // all, but not the owned streams' copies or a cluster's placement, 11 on: a rebuild
@@ -742,13 +754,14 @@ impl Db {
             tx.open_table(crate::export::ids::MARKS).map_err(err)?;
         }
         tx.commit().map_err(err)?;
-        let (table, fail_at, reads, fence) = Default::default();
+        let (table, fail_at, reads, fence, owned) = Default::default();
         Ok(Shared {
             db,
             table,
             fail_at,
             reads,
             fence,
+            owned,
         })
     }
 
@@ -806,10 +819,25 @@ impl Db {
         }
         let create = || {
             let b = redb::backends::InMemoryBackend::new();
+            let disk = leader0_db::Disk {
+                fail: fail.clone(),
+                syncs: syncs.clone(),
+                ..Default::default()
+            };
             let db = redb::Database::builder().create_with_backend(Failing(b, fail, syncs));
-            Db::shared(db.map_err(err)?)
+            let mut s = Db::shared(db.map_err(err)?)?;
+            s.owned = open_owned(path, disk)?;
+            Ok::<_, String>(s)
         };
         Db(Some(OPEN.open(path, create).unwrap()))
+    }
+
+    /// The owned streams' copies.
+    pub(crate) fn owned(&self) -> &leader0_db::Db {
+        self.s()
+            .owned
+            .as_ref()
+            .expect("a database on disk has them")
     }
 
     fn s(&self) -> &Shared {

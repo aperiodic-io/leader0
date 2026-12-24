@@ -31,6 +31,7 @@ required-features = ["export"]
 
 [dependencies]
 leader0-storage = { path = "../storage" }
+leader0-db = { path = "../db" }
 leader0-wire = { path = "../wire", default-features = false }
 anyhow = "1"
 bytes = "1"

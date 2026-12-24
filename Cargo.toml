@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/storage", "crates/wire", "crates/cluster", "crates/acceptance", "crates/node", "crates/models", "crates/kafka", "crates/bench", "crates/wire-agents", "crates/node-agents", "crates/gateway", "crates/gateway-community", "crates/otlp", "crates/proxy", "crates/durable", "crates/agents", "crates/cli", "crates/router", "crates/acceptance-agents", "clients/rust", "clients/codec", "clients/rust-agents"]
+members = ["crates/storage", "crates/db", "crates/wire", "crates/cluster", "crates/acceptance", "crates/node", "crates/models", "crates/kafka", "crates/bench", "crates/wire-agents", "crates/node-agents", "crates/gateway", "crates/gateway-community", "crates/otlp", "crates/proxy", "crates/durable", "crates/agents", "crates/cli", "crates/router", "crates/acceptance-agents", "clients/rust", "clients/codec", "clients/rust-agents"]
 # A build from the root without `-p` (release.yml's, by `--bin`): every member but the acceptance
 # suites' Worlds (the cluster's and the agents'), whose leader0-node has `test-util`, which feature
 # unification would lend the binaries that ship (scripts/shipped-features.sh).
-default-members = ["crates/storage", "crates/wire", "crates/cluster", "crates/node", "crates/models", "crates/kafka", "crates/bench", "crates/wire-agents", "crates/node-agents", "crates/gateway", "crates/gateway-community", "crates/otlp", "crates/proxy", "crates/durable", "crates/agents", "crates/cli", "crates/router", "clients/rust", "clients/codec", "clients/rust-agents"]
+default-members = ["crates/storage", "crates/db", "crates/db", "crates/wire", "crates/cluster", "crates/node", "crates/models", "crates/kafka", "crates/bench", "crates/wire-agents", "crates/node-agents", "crates/gateway", "crates/gateway-community", "crates/otlp", "crates/proxy", "crates/durable", "crates/agents", "crates/cli", "crates/router", "clients/rust", "clients/codec", "clients/rust-agents"]
 exclude = ["fuzz"]
 
 # Every member opts in (`[lints] workspace = true`). `unsafe_code` is denied here, and forbidden
