@@ -766,14 +766,20 @@ impl Gateway {
         }
         let its = self.mc.nodes_of(stream, node).await?;
         let need = its.len() - its.len().min(2) + 1; // the producers' copies: 2, or one node's
-        let mut asking = tokio::task::JoinSet::new();
+        // (a task each, which goes on when this returns: a node that never answers is found so)
+        let mut asking = futures_util::stream::FuturesUnordered::new();
         for (node, _) in its {
             let (mc, body) = (self.mc.clone(), body.clone());
-            asking.spawn(async move { mc.raw(node, Kind::Control, body).await });
+            asking.push(tokio::spawn(async move {
+                mc.raw(node, Kind::Control, body).await
+            }));
         }
         let (mut answered, mut refused) = (0, None);
-        while let Ok(Some(r)) =
-            tokio::time::timeout_at((began + within).into(), asking.join_next()).await
+        while let Ok(Some(r)) = tokio::time::timeout_at(
+            (began + within).into(),
+            futures_util::StreamExt::next(&mut asking),
+        )
+        .await
         {
             let Ok(mut f) = r.context("a read")? else {
                 continue;
@@ -1798,6 +1804,69 @@ mod model_latest {
         let mut c = sdk.consumer_at("acme/s", Default::default());
         let got = c.poll(1 << 20).await;
         assert!(got.as_ref().is_ok_and(|e| e.is_empty()), "{got:?}");
+    }
+
+    /// Why: a poll returns once enough nodes answered, or its time is up, and gave up on the others'
+    /// requests with it: a node whose host vanished was never found dead, and each poll left a
+    /// request on its dead connection. The third node takes a connection and answers nothing on it:
+    /// the door gives the connection up and dials the node again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_silent_to_polls_is_dialled_again() {
+        use tokio::io::AsyncWriteExt;
+        let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+        let mut nodes = vec![];
+        for _ in 0..2 {
+            let its = its.clone();
+            let node = node_of_frames(move |c| match c {
+                Control::Nodes { .. } => {
+                    let nodes = its.get()?.clone();
+                    let (dedup, earlier) = (None, 0);
+                    let r = ControlResp::Nodes {
+                        nodes,
+                        dedup,
+                        earlier,
+                    };
+                    Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
+                }
+                Control::ReadCursor { .. } => Some((Kind::Batches, Bytes::new())),
+                _ => None,
+            });
+            nodes.push(node.await);
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        nodes.push(format!("tcp://{}", l.local_addr().unwrap()));
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dialled = dials.clone();
+        tokio::spawn(async move {
+            let mut open = vec![];
+            while let Ok((mut c, _)) = l.accept().await {
+                let hello = leader0_wire::rpc::read_frame(&mut c, &mut BytesMut::new()).await;
+                let id = hello.unwrap().unwrap().req_id;
+                let mut b = BytesMut::new();
+                Frame::new(Kind::Ack, id, PEER_PROTOCOL.to_le_bytes().to_vec().into())
+                    .encode_into(&mut b);
+                c.write_all(&b).await.unwrap();
+                dialled.fetch_add(1, Ordering::Relaxed);
+                open.push(c);
+            }
+        });
+        let member = |(addr, id): (&String, u32)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.clone(),
+            group: None,
+        };
+        its.set(nodes.iter().zip(0..).map(member).collect())
+            .unwrap();
+        nodes.rotate_right(preferred("acme/s", 3));
+        let sdk = sdk_of(&nodes).await;
+        let mut c = sdk.consumer_at("acme/s", Default::default());
+        let until = crate::clock::now() + Duration::from_secs(10);
+        while dials.load(Ordering::Relaxed) < 2 {
+            assert!(crate::clock::now() < until, "never dialled again");
+            assert!(c.poll(1 << 20).await.unwrap().is_empty());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Why: one node has nothing more, one has not settled and one is frozen: too few can say, and
