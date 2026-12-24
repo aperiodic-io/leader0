@@ -3410,13 +3410,19 @@ mod model_wiped_fence {
         }
     }
 
-    /// A stream `on` of the nodes hold, and `off` does not.
-    async fn placed(c: &Cluster, on: usize, off: usize) -> String {
+    /// Whether node `i` has heard enough of its list since it started (`Node::look`).
+    fn looked(nodes: &Nodes, i: usize) -> bool {
+        let m = nodes[i].as_ref().unwrap().local.metrics();
+        m.lines().any(|l| l == "leader0_looked 1")
+    }
+
+    /// A stream that node `on` holds, and none of `off` does.
+    async fn placed(c: &Cluster, on: usize, off: &[usize]) -> String {
         for i in 0.. {
             let s = format!("wiped/{i}");
             let ids = c.mc.nodes_of(&s, 0).await.unwrap();
             let is = |n: usize| ids.iter().any(|x| x.1 as usize == n);
-            if is(on) && !is(off) {
+            if is(on) && !off.iter().any(|&n| is(n)) {
                 return s;
             }
         }
@@ -3448,8 +3454,9 @@ mod model_wiped_fence {
     /// record that it had lost its disk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wiped_node_takes_no_plain_batch_before_a_node_told_it_its_fences() {
-        let mut c = cluster_of(4, 3).await;
-        let (s, other) = (placed(&c, 2, 3).await, placed(&c, 3, 0).await);
+        // (nodes 3 and 4 stay up, more than half with node 2, and hold none of `s`)
+        let mut c = cluster_of(5, 3).await;
+        let (s, other) = (placed(&c, 2, &[3, 4]).await, placed(&c, 3, &[0, 4]).await);
         let mut nodes = nodes_of(&mut c);
         let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
         wipe(&c, &mut nodes, 2).await;
@@ -3502,7 +3509,7 @@ mod model_wiped_fence {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wiped_node_does_not_go_by_a_peer_new_to_the_stream() {
         let mut c = cluster_of(4, 3).await;
-        let s = placed(&c, 2, 3).await;
+        let s = placed(&c, 2, &[3]).await;
         let mut nodes = nodes_of(&mut c);
         let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
         // node 3 in the place of node 0
@@ -3528,6 +3535,10 @@ mod model_wiped_fence {
         assert!(joins.adopt_list(1, list.collect(), rules).await.unwrap());
         start(&c, &mut nodes, 2).await;
         assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        assert!(
+            looked(&nodes, 2),
+            "it is refused for its fence, not for its look"
+        );
         start(&c, &mut nodes, 1).await;
         // (node 1 is asked once its link is back)
         let mut said = AckStatus::Unknown;
@@ -3548,7 +3559,7 @@ mod model_wiped_fence {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wiped_node_does_not_go_by_a_peer_on_an_older_list() {
         let mut c = cluster_of(4, 3).await;
-        let s = placed(&c, 2, 3).await;
+        let s = placed(&c, 2, &[3]).await;
         let mut nodes = nodes_of(&mut c);
         let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
         let list = (1..4).map(|i| Member {
@@ -3573,6 +3584,10 @@ mod model_wiped_fence {
         let wiped = nodes[2].as_ref().unwrap();
         assert!(wiped.adopt_list(1, list, rules).await.unwrap());
         assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        assert!(
+            looked(&nodes, 2),
+            "it is refused for its fence, not for its look"
+        );
     }
 
     /// The nodes `up` go by list `version`, of the nodes `on`, a stream on `copies` of them.
@@ -3611,7 +3626,7 @@ mod model_wiped_fence {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wiped_node_the_list_leaves_out_takes_no_plain_batch_of_an_owned_stream() {
         let mut c = cluster_of(4, 3).await;
-        let s = placed(&c, 2, 3).await;
+        let s = placed(&c, 2, &[3]).await;
         let mut nodes = nodes_of(&mut c);
         let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
         // (node 3 knows the fences there are, and takes none after)
@@ -3631,12 +3646,13 @@ mod model_wiped_fence {
     /// nodes of the list before it may hold its fence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wiped_node_alone_with_a_stream_asks_the_nodes_of_the_list_before() {
-        let mut c = cluster_of(4, 3).await;
+        // (nodes 3 and 4 stay up, more than half with node 2, and hold none of `s`)
+        let mut c = cluster_of(5, 3).await;
         let mut s = String::new();
         for i in 0.. {
             s = format!("wiped/{i}");
             let ids = c.mc.nodes_of(&s, 0).await.unwrap();
-            if ids[0].1 == 2 && ids.iter().all(|x| x.1 != 3) {
+            if ids[0].1 == 2 && ids.iter().all(|x| x.1 < 3) {
                 break;
             }
         }
@@ -3645,9 +3661,13 @@ mod model_wiped_fence {
         wipe(&c, &mut nodes, 2).await;
         stop(&mut nodes, 0).await;
         stop(&mut nodes, 1).await;
-        list(&c, &nodes, &[3], 1, &[0, 1, 2, 3], 1).await;
+        list(&c, &nodes, &[3, 4], 1, &[0, 1, 2, 3, 4], 1).await;
         start(&c, &mut nodes, 2).await;
         assert_eq!(append(&nodes, 1, &s).await.status, AckStatus::Unknown);
+        assert!(
+            looked(&nodes, 2),
+            "it is refused for its fence, not for its look"
+        );
         start(&c, &mut nodes, 0).await;
         start(&c, &mut nodes, 1).await;
         let mut said = AckStatus::Unknown;

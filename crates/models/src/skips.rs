@@ -39,7 +39,7 @@ enum Learns {
 /// nodes by the list and by each since the node settled (`Node::joint`); `Learn(n)` is
 /// `Node::adopt_after`; `Release(n)` is `Node::hand_off_stream`; `Settle(n)` is
 /// `Node::peers_go_by`, the follow after it and `Node::record_handed_off`; `Look(n)` is
-/// `Node::look`, which hears one peer. Nodes crash and start again.
+/// `Node::look`, here of one peer (the code: `heard_half`). Nodes crash and start again.
 ///
 /// Invariant: `EndCoversAcked`. Once the batch is acknowledged, none of the stream's nodes, as any
 /// node that is up names them, says "nothing more" without it: a batch is on every node of a stream

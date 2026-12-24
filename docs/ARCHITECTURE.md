@@ -274,13 +274,19 @@ node).
 
 ## Recovery: what a start does, what it costs, what it says
 
-Once open, a node whose config names peers acknowledges no append until a peer has answered its
-list, and goes by the newest list it hears (`Node::look`; `leader0_looked` is 1 once it has).
+Once open, a node whose config names peers acknowledges no append until more than half of the
+nodes of its list, itself among them, have said which list they go by, and goes by the newest it
+hears (`Node::look`; `leader0_looked` is 1 once it has). If that list is another, more than half of
+its nodes have to be heard too. One other node is enough of a list of two or three, two of four or
+five, and a node its list leaves out does not count itself. A peer that was down as long as the node may be as far behind.
 That holds for every start, a new or wiped node's first included: such a node may be on a
-config older than its cluster's list, which can make a class of streams owned. With no peer
+config older than its cluster's list, which can make a class of streams owned. With fewer
 answering it acknowledges nothing (`Unknown`, which a client sends again) and keeps asking
 under the peer timeouts; it does not fall back to its config's list. A new cluster's first
 appends wait one list round trip for this. A node with no peers is not held.
+**Limitation:** half of a cluster that restarts does not serve: of four nodes started again, two that
+are up refuse writes, and reads that find nothing more, till a third is. Two that have not
+restarted since go on.
 
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 
@@ -1891,9 +1897,9 @@ the nodes the list adds, and off the nodes it leaves out.
   twice.
 - **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
   knows no other address: by its own list the stream may be on fewer nodes than it is now.
-- **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is
-  an error, and the client asks its next address): the list may have changed while it was down.
-  While every other node is down, a new consumer therefore gets no event from a node that
+- **A node that has not heard more than half of its list since it started does not say where a stream
+  is** (`Control::Nodes` is an error, and the client asks its next address): the list may have
+  changed while it was down. While so many of the others are down, a new consumer therefore gets no event from a node that
   restarted, not only no end, and a client given that node's address alone reads a compacted
   stream's newest values from it alone: give clients several nodes' addresses, each node once: an answer
   names no node, so one given by two addresses counts as two.

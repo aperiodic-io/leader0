@@ -391,6 +391,13 @@ fn list_agrees(mine: (u64, u64), heard: &[(u64, u64)], nodes: usize) -> bool {
     heard.iter().all(|&l| l == mine) && 2 * same > nodes
 }
 
+/// Whether a node that started heard enough of its list to go by (`Node::look`): `heard` of the
+/// `of` nodes the list names, and the node itself if it is `on` it, are more than half of them, or
+/// the list names none.
+fn heard_half(heard: usize, on: bool, of: usize) -> bool {
+    of == 0 || 2 * (heard + on as usize) > of
+}
+
 /// A node `id` that goes from the list `old` to `new` (nodes, rules) is given no stream it
 /// did not hold: it need not look through its peers' logs for one (`Node::adopt_list`).
 /// True when the new list leaves the node out (it holds no stream), and when it only adds
@@ -1056,8 +1063,8 @@ impl<T: Tenancy> NodeOf<T> {
         // A node whose config names peers asks them all the same, before its first
         // acknowledgement: an operator's list may make a class owned that its config does not,
         // and one wiped and back would take a plain write of it by its config's list (OwnedWriter
-        // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). No peer answering, it
-        // acknowledges nothing yet.
+        // rule `restart_looks`, `MC_owned_writer_class_wiped_fresh`). Till enough of them answer
+        // (`heard_half`) it acknowledges nothing.
         let unlisted = local.store.db().placement()?.is_none();
         let began_empty = unlisted && holds_nothing(&local);
         let fresh =
@@ -2319,7 +2326,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// The nodes a client is told `stream` is on (`Control::Nodes`), and how many of them, the
     /// last, only the lists `fewer` names have. A reader is caught up once all but one of them
     /// say they hold nothing more, so it waits for as many as those lists need (ListChange rule
-    /// `fewer_names`). A node that heard no peer since it started names none (`look_names`), nor
+    /// `fewer_names`). A node that has not looked since it started names none (`look_names`), nor
     /// does one its own list leaves out (`out_names`): the others may have settled without it
     /// under a list by which the stream is on more nodes. The latter `asks` one its list has,
     /// for a client that knows no other address; that one, asked by a peer, asks no further.
@@ -2327,8 +2334,8 @@ impl<T: Tenancy> NodeOf<T> {
         let looked = self.look(false).await;
         anyhow::ensure!(
             looked,
-            "this node does not say where stream {stream:?} is: it has heard no peer since it \
-             started, and the list of nodes may have changed"
+            "this node does not say where stream {stream:?} is: it has not heard more \
+             than half of its list's nodes since it started, and the list of nodes may have changed"
         );
         let m = self.members();
         if !m.member {
@@ -3086,8 +3093,8 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Asks the peers' lists once the node started, and goes by the newest (`repair_peer`'s
-    /// adopt): till a peer answered it answers no read with nothing more and
-    /// acknowledges nothing (Placement rule `restart_looks`, `MC_move_end_no_look`: a node
+    /// adopt): till more than half of its list's nodes, itself among them, are heard (`heard_half`)
+    /// it answers no read with nothing more and acknowledges nothing (Placement rule `restart_looks`, `MC_move_end_no_look`: a node
     /// back on a list a newer one dropped it from would answer by it).
     pub(crate) async fn look(&self, read: bool) -> bool {
         // (and, for a read with nothing more, again while on its config's list it does not
@@ -3128,7 +3135,7 @@ impl<T: Tenancy> NodeOf<T> {
             // (an answer that is not a list is none, as a peer that did not answer)
             let said = self.ask_list(p).await;
             self.heard_list(p.cfg.id, said.as_ref().map(|l| (l.key(), l.rules())));
-            said
+            Some((p.cfg.id, said?))
         });
         // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
         // list a majority already goes by)
@@ -3140,22 +3147,25 @@ impl<T: Tenancy> NodeOf<T> {
                 break;
             }
         }
-        // (one peer heard, or none to hear. Limitation: one peer, not a majority of the stream's
-        // nodes: the same at the model's bound, a stream's list of three; none at all fails,
-        // `MC_move_end_no_look`; a majority if a bound of five shows one stale peer is short)
-        let mut looked = was || !heard.is_empty() || m.peers.is_empty();
         // (a peer's config's list, version 0, is never adopted: no newer list to take)
+        let ids: Vec<u32> = heard.iter().map(|(id, _)| *id).collect();
         let newest = (heard.iter())
+            .map(|(_, l)| l)
             .filter(|l| l.version() != 0)
             .map(|l| l.rank())
             .max();
-        for (version, nodes, rules, before) in heard.into_iter().filter_map(|l| l.sent()) {
+        for (version, nodes, rules, before) in heard.into_iter().filter_map(|(_, l)| l.sent()) {
             let _ = self.adopt_after(version, nodes, rules, before).await;
         }
         // (and it goes by the newest list it heard: one it could not take, a list over a plain
         // batch of a class it makes owned among them, leaves it on its own, by which it
         // acknowledges nothing, rule `restart_looks`; the refusal says why in its log)
         let now = self.members();
+        // (more than half of the list it goes by now, itself among them if it is on it: one peer
+        // may be as far behind as the node, GroupMove rules `look_half`, `MC_move_look_one`, and
+        // `look_taken`, `MC_move_look_before`. Short of it, the next look asks that list's nodes)
+        let on = now.nodes.iter().filter(|n| ids.contains(&n.id)).count();
+        let mut looked = was || heard_half(on, now.member, now.nodes.len());
         if !was && newest.is_some_and(|r| r > rank(now.version, &now.nodes, &now.rules)) {
             looked = false;
         }
