@@ -1138,7 +1138,7 @@ async fn a_node_that_got_a_batch_by_repair_keeps_a_later_duplicate_and_drops_the
     let (fetched, errors) = pass(&n2).await;
     assert!(errors.is_empty() && fetched == 1, "{fetched} {errors:?}");
     assert_eq!(
-        n2.local.dedup.lock().as_ref().map(|d| d.len()),
+        n2.local.dedup.as_ref().map(|d| d.lock().len()),
         Some(1),
         "repair recorded the key"
     );

@@ -13,12 +13,12 @@ async fn a_node_indexes_every_slice_of_what_replicas_recorded_and_no_more() {
     let n = 3 * DEDUP_SLICE + 5;
     let ids: Vec<u64> = (0..n as u64).collect();
     node.dedup
-        .lock()
-        .as_mut()
+        .as_ref()
         .unwrap()
+        .lock()
         .record("s", &ids, dedup_now_s());
     assert_eq!(node.index_dedup().await, n);
-    assert_eq!(node.dedup.lock().as_ref().unwrap().entries(), (n as u64, 0));
+    assert_eq!(node.dedup.as_ref().unwrap().lock().entries(), (n as u64, 0));
     assert_eq!(node.index_dedup().await, 0, "nothing left to index");
 }
 
@@ -33,9 +33,9 @@ async fn a_call_indexes_no_more_than_was_recorded_when_it_began() {
     let node = Node::open(c).await.unwrap();
     let ids: Vec<u64> = (0..2 * DEDUP_SLICE as u64).collect();
     node.dedup
-        .lock()
-        .as_mut()
+        .as_ref()
         .unwrap()
+        .lock()
         .record("s", &ids, dedup_now_s());
     let more = node.clone();
     // ids recorded while the call yields wait for the next
@@ -45,9 +45,9 @@ async fn a_call_indexes_no_more_than_was_recorded_when_it_began() {
                 .map(|i| 1 << 40 | k << 20 | i)
                 .collect();
             more.dedup
-                .lock()
-                .as_mut()
+                .as_ref()
                 .unwrap()
+                .lock()
                 .record("s", &ids, dedup_now_s());
             tokio::task::yield_now().await;
         }
@@ -80,8 +80,8 @@ fn a_tick_that_finds_the_dedup_lock_held_returns_without_waiting_for_it() {
         Node::open(c).await.unwrap()
     });
     let ids: Vec<u64> = (0..2 * DEDUP_SLICE as u64).collect();
-    let mut held = node.dedup.lock();
-    held.as_mut().unwrap().record("s", &ids, dedup_now_s());
+    let mut held = node.dedup.as_ref().unwrap().lock();
+    held.record("s", &ids, dedup_now_s());
     let (done, told) = std::sync::mpsc::channel();
     let tick = {
         let node = node.clone();

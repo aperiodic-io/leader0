@@ -198,13 +198,13 @@ impl<A: Addon> LocalNode<A> {
         after: Option<(String, String)>,
     ) -> Result<Imported> {
         let after = after.map(|(group, stream)| position_key(&group, &stream));
-        let g = self.compact.lock();
+        let g = self.compact.get(POSITIONS).map(|m| m.lock());
         let past = (
             after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
             std::ops::Bound::Unbounded,
         );
         let (mut of, mut bytes, mut more) = (vec![], 0, false);
-        let all = (g.get(POSITIONS).into_iter()).flat_map(|m| m.range(past.clone()));
+        let all = (g.iter()).flat_map(|m| m.range(past.clone()));
         let named = all.filter_map(|(key, (_, _, payload))| {
             let (group, stream) = std::str::from_utf8(key).ok()?.split_once('\0')?;
             Some((group, stream, payload))

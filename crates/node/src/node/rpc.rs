@@ -1116,7 +1116,7 @@ impl<A: Addon> LocalNode<A> {
                         .map(|(k, (o, _, p))| latest_bytes(k, p, &o.1))
                         .sum::<u64>()
                 };
-                let big = (self.compact.lock().get(&stream)).map_or(0, json);
+                let big = (self.compact.get(&stream)).map_or(0, |m| json(&m.lock()));
                 anyhow::ensure!(
                     big <= MAX_FRAME_BYTES as u64,
                     "the newest values of {stream:?} are too large for Latest (about {big} \
@@ -1124,7 +1124,8 @@ impl<A: Addon> LocalNode<A> {
                      consumer"
                 );
                 let (entries, order) =
-                    (self.compact.lock().get(&stream)).map_or_else(Default::default, |m| {
+                    (self.compact.get(&stream)).map_or_else(Default::default, |m| {
+                        let m = m.lock();
                         m.iter()
                             .filter(|(_, (o, _, _))| readable(o))
                             .map(|(k, (o, _, p))| ((k.clone(), p.to_vec()), o.clone()))
