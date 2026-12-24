@@ -5187,6 +5187,8 @@ may begin inside the first copy, and the node a start reads back from may still 
 | `chunked/MC_chunked_read_no_rebuild` (expect) | `rebuild` off: a start indexes nothing | `Once` fails |
 | `chunked/MC_chunked_read_missed_unsaid` (expect) | `missed` off: the position does not say which events were passed over | `Read` fails |
 | `chunked/MC_chunked_read_jump_unsaid` (expect) | `jumped` off: nor what the consumer went on past, unread, behind retention's cut | `Read` fails |
+| `chunked/MC_chunked_read_one` | every rule, an event one chunk, as the Go SDK's consumer reads it | holds, 40 states |
+| `chunked/MC_chunked_read_one_jump_unsaid` (expect) | the same, `jumped` off | `Read` fails |
 
 The code: `leader0-client`'s `model_chunked_read` (any copies of any events, logs cut anywhere and
 read in any order, by a reader started again anywhere, against what is whole in some copy) and
@@ -5195,7 +5197,10 @@ read in any order, by a reader started again anywhere, against what is whole in 
 and two acceptance scenarios (`dedup.feature`). What a position says is missed (`Missed`,
 `crates/wire/src/cursor.rs`) goes through the nodes' and the clients' joins:
 `cursor::props_missed` (against the set of all of them, joined in any order) and
-`cursor::props::the_join_is_commutative_*`.
+`cursor::props::the_join_is_commutative_*`. The Go SDK's (`clients/go/missed.go`):
+`TestAnEventRetentionTookUnreadIsDeliveredFromItsOtherCopyAfterARestart`,
+`TestAJoinOfMissedKeepsWhatWasMissedInAnyOrder` (the same reference), and a commit read back
+from real nodes (`TestACommittedPositionResumesOnAnotherNode`).
 
 **Not verified.** The window's time and cap, and which node is read, are `DedupRead`'s. Past
 `MISSED_MAX` (8) missed events of a log, one below them may be delivered twice: the property
