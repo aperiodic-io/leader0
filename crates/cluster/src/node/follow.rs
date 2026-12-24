@@ -9,6 +9,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// and an empty node takes no more than this many pages (4 MiB each) at a time.
 const FOLLOWS: usize = 8;
 
+/// How many of `NodeOf::fetching`'s 64 locks a follow holds for one request: a quarter of a page's
+/// logs. With all of them the peers were read in turn: a node of 2 GB in 100 KB batches was back
+/// after 10 s, not 7.
+pub(super) const AT_ONCE: usize = 16;
+
 impl<T: Tenancy> NodeOf<T> {
     /// Follows every peer's log to its end under the list `m` names: a repair pass's follows,
     /// also `hand_off`'s before it settles a list (`Node::record_handed_off`). It ends when each
@@ -38,12 +43,12 @@ impl<T: Tenancy> NodeOf<T> {
         Duration::from_millis(self.local.cfg.rpc_timeout_ms / 4)
     }
 
-    /// What the follow that fetches `log` holds (rule `wait`). Two logs may share one: a follow
-    /// holds one at a time, so none waits for a follow that waits for it.
-    pub(super) fn fetching_of(&self, log: &LogId) -> &tokio::sync::Mutex<()> {
+    /// Which of `fetching` the follow that fetches `log` holds (rule `wait`). Two logs may share
+    /// one: a follow waits only while it holds none, so none waits for a follow that waits for it.
+    pub(super) fn fetching_at(&self, log: &LogId) -> usize {
         let mut h = DefaultHasher::new();
         log.hash(&mut h);
-        &self.fetching[h.finish() as usize % self.fetching.len()]
+        h.finish() as usize % self.fetching.len()
     }
 }
 
@@ -74,7 +79,12 @@ mod model_follow {
     }
 
     /// A peer that hands each request it is sent to the test, and answers what it is given.
-    type Asked = (u32, Control, oneshot::Sender<ControlResp>);
+    type Asked = (u32, Control, oneshot::Sender<(Kind, Bytes)>);
+
+    /// `r` as a peer answers it.
+    fn says(r: ControlResp) -> (Kind, Bytes) {
+        (Kind::ControlResp, r.encode().unwrap().into())
+    }
     async fn scripted(id: u32, tx: mpsc::Sender<Asked>) -> PeerConfig {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = l.local_addr().unwrap();
@@ -83,16 +93,16 @@ mod model_follow {
                 let mut buf = BytesMut::new();
                 while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                     let (kind, body) = if f.kind == Kind::Hello {
-                        (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec())
+                        (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into())
                     } else {
                         let (to, answer) = oneshot::channel();
                         let c = serde_json::from_slice(&f.body).unwrap();
                         let _ = tx.send((id, c, to)).await;
                         let Ok(r) = answer.await else { return };
-                        (Kind::ControlResp, r.encode().unwrap())
+                        r
                     };
                     let mut out = BytesMut::new();
-                    Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
+                    Frame::new(kind, f.req_id, body).encode_into(&mut out);
                     if s.write_all(&out).await.is_err() {
                         return;
                     }
@@ -137,7 +147,7 @@ mod model_follow {
         assert!(more.is_err(), "a follow past the bound");
         let (stuck, hangs) = first.pop_first().unwrap();
         for answer in first.into_values() {
-            answer.send(ControlResp::Committed).unwrap();
+            answer.send(says(ControlResp::Committed)).unwrap();
         }
         // (each of the others is asked for its log, the ones past the bound for their list too:
         // answered with neither, their follows end)
@@ -147,7 +157,7 @@ mod model_follow {
             if matches!(ask, Control::Inventory { .. }) {
                 ended.insert(id);
             }
-            answer.send(ControlResp::Committed).unwrap();
+            answer.send(says(ControlResp::Committed)).unwrap();
         }
         assert!(!ended.contains(&stuck) && !pass.is_finished());
         drop(hangs);
@@ -188,7 +198,7 @@ mod model_follow {
             let Ok(Some((_, ask, answer))) = tokio::time::timeout(t, asked.recv()).await else {
                 continue;
             };
-            let _ = answer.send(match ask {
+            let _ = answer.send(says(match ask {
                 Control::Inventory { from, .. } => {
                     pages += 1;
                     ControlResp::Inventory(Inventory {
@@ -208,7 +218,7 @@ mod model_follow {
                     ControlResp::Committed
                 }
                 _ => ControlResp::Committed,
-            });
+            }));
         }
         let (fetched, errors, waits) = pass.await.unwrap();
         assert_eq!((fetched, errors.len()), (0, 1), "{errors:?}");
@@ -269,6 +279,96 @@ mod model_follow {
         (Node::open(c).await.unwrap(), up)
     }
 
+    /// How often node 0 asked its peers for `kind`, as its operator reads it.
+    fn asks(node: &Node, kind: &str) -> u64 {
+        let line = format!("leader0_peer_requests_total{{kind=\"{kind}\"}} ");
+        let m = node.local.metrics();
+        let n = m.lines().find_map(|l| l.strip_prefix(&line));
+        n.unwrap_or("0").parse().unwrap()
+    }
+
+    /// Why: repair took a round trip a log, so a node replaced empty was as many of them behind
+    /// as it has streams (500,000: 150 s over loopback). A page's logs come in one answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_node_asks_for_a_page_s_logs_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, up) = mesh(d.path(), &[vec![2; 200], vec![2; 200]]).await;
+        let (fetched, errors, waits) = node.follow_peers(&node.members()).await;
+        assert_eq!((fetched, waits), (400, Ids::new()), "{errors:?}");
+        assert!((0..200).all(|l| holds(&node, l) == 2));
+        let (one, many) = (asks(&node, "FetchLog"), asks(&node, "FetchLogs"));
+        assert!(
+            one == 0 && many <= 4,
+            "{one} logs alone, {many} asks for several"
+        );
+        for n in up {
+            n.shutdown().await;
+        }
+    }
+
+    /// Why (rule `rest`): an answer is cut at its bytes. What it lacks is asked for again, a page's
+    /// worth at a time and not a log at a time, or a node of large batches gains nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_cut_answer_lacks_is_asked_for_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, up) = mesh(d.path(), &[vec![]]).await;
+        let event = vec![7u8; 512 << 10];
+        for l in 0..24 {
+            let b = Batch::encode(&log(l), 0, &[(0, &event[..])]).unwrap();
+            let took = up[0].local.take(&[Batch::parse(b).unwrap()]).await.unwrap();
+            assert_eq!(took, [Ok(true)]);
+        }
+        let (fetched, errors, _) = node.follow_peers(&node.members()).await;
+        assert_eq!(fetched, 24, "{errors:?}");
+        assert!((0..24).all(|l| holds(&node, l) == 1));
+        // (12 MiB in answers of 4: three, or one more for a last log that did not fit)
+        let (one, many) = (asks(&node, "FetchLog"), asks(&node, "FetchLogs"));
+        assert!(one <= 1 && (3..=4).contains(&many), "{one}, {many}");
+        up[0].shutdown().await;
+    }
+
+    /// Why: in a rollout a node's peers are of the version before, which refuses the request: it
+    /// asks them for each log, as before, and lacks nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_refuses_several_logs_is_asked_for_each() {
+        let d = tempfile::tempdir().unwrap();
+        let (tx, mut asked) = mpsc::channel(64);
+        let mut c = cfg(0, d.path());
+        c.peers.push(scripted(1, tx).await);
+        let node = Node::open(c).await.unwrap();
+        let peer = node.members().peers[0].clone();
+        let named = |l| Frontier {
+            log: log(l),
+            contiguous: 1,
+            high: 1,
+        };
+        let fetch = {
+            let node = node.clone();
+            tokio::spawn(
+                async move { node.fetch_missing(&peer, (0..3).map(named).collect()).await },
+            )
+        };
+        let mut alone = vec![];
+        while !fetch.is_finished() {
+            let t = Duration::from_millis(100);
+            let Ok(Some((_, ask, answer))) = tokio::time::timeout(t, asked.recv()).await else {
+                continue;
+            };
+            let _ = answer.send(match ask {
+                Control::FetchLogs { .. } => (Kind::Error, "unknown variant `FetchLogs`".into()),
+                Control::FetchLog { log, .. } => {
+                    let b = Batch::encode(&log, 0, &[(0, &b"event"[..])]).unwrap();
+                    alone.push(log);
+                    let sent = [&(b.len() as u32).to_le_bytes()[..], &b].concat();
+                    (Kind::TimedBatches, encode_timed_batches(&[7], &sent))
+                }
+                other => panic!("{other:?}"),
+            });
+        }
+        assert_eq!(fetch.await.unwrap().unwrap(), 3);
+        assert_eq!(alone, [log(0), log(1), log(2)]);
+    }
+
     /// Why (rules `wait`, `after`): a log another follow is fetching is not passed over, as that
     /// one's peer may fail: the position would be past batches this node lacks, and no later
     /// pass would ask for them. The page's other logs do not wait.
@@ -276,9 +376,9 @@ mod model_follow {
     async fn a_log_another_follow_fetches_is_waited_for_after_the_page_s_others() {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh(d.path(), &[vec![3; 8]]).await;
-        let gate = |l| node.fetching_of(&log(l)) as *const _;
+        let gate = |l| node.fetching_at(&log(l));
         let other = (1..8).find(|&l| gate(l) != gate(0)).unwrap();
-        let held = node.fetching_of(&log(0)).try_lock().unwrap();
+        let held = node.fetching[node.fetching_at(&log(0))].try_lock().unwrap();
         let pass = {
             let node = node.clone();
             tokio::spawn(async move { node.follow_peers(&node.members()).await })
@@ -306,7 +406,7 @@ mod model_follow {
     async fn a_log_held_by_a_follow_that_hangs_is_fetched_from_the_peer_that_answers() {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh_waiting(d.path(), &[vec![3; 4]], 4_000).await;
-        let _hangs = node.fetching_of(&log(0)).try_lock().unwrap();
+        let _hangs = node.fetching[node.fetching_at(&log(0))].try_lock().unwrap();
         // (a part of what a peer that hangs is given, not more than it)
         assert!(node.patience() < Duration::from_millis(4_000));
         let all = node.members();
@@ -324,11 +424,13 @@ mod model_follow {
     async fn of_the_logs_waited_for_the_first_let_go_of_goes_first() {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh(d.path(), &[vec![3; 8]]).await;
-        let gate = |l| node.fetching_of(&log(l)) as *const _;
+        let gate = |l| node.fetching_at(&log(l));
         // (the inventory names them in its log's order: 0 first)
         let other = (1..8).find(|&l| gate(l) != gate(0)).unwrap();
-        let first = node.fetching_of(&log(0)).try_lock().unwrap();
-        let second = node.fetching_of(&log(other)).try_lock().unwrap();
+        let first = node.fetching[node.fetching_at(&log(0))].try_lock().unwrap();
+        let second = node.fetching[node.fetching_at(&log(other))]
+            .try_lock()
+            .unwrap();
         let pass = {
             let node = node.clone();
             tokio::spawn(async move { node.follow_peers(&node.members()).await })
@@ -408,12 +510,12 @@ mod model_follow {
     async fn a_follow_that_has_all_of_a_log_does_not_wait_for_it_again() {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh(d.path(), &[vec![2]]).await;
-        let held = node.fetching_of(&log(0)).try_lock().unwrap();
+        let held = node.fetching[node.fetching_at(&log(0))].try_lock().unwrap();
         // (another follow, queued for the log: it has it as soon as the first page is stored,
         // and keeps it)
         let other = node.clone();
         let other = tokio::spawn(async move {
-            let _g = other.fetching_of(&log(0)).lock().await;
+            let _g = other.fetching[other.fetching_at(&log(0))].lock().await;
             std::future::pending::<()>().await
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -464,7 +566,7 @@ mod model_follow {
                     lengths += of.len() as u64;
                 }
                 prop_assert_eq!(fetched, all);
-                let asked = node.fetch_requests.load(Ordering::Relaxed);
+                let asked = asks(&node, "FetchLog") + asks(&node, "FetchLogs");
                 prop_assert!(asked <= lengths, "{} asks for {} lengths", asked, lengths);
                 for (i, n) in up.iter().enumerate() {
                     if Some(i) != down {

@@ -1623,6 +1623,14 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<u64>,
     },
+    /// Several logs' batches, each from a sequence on, in one answer (`Kind::TimedBatches`): what a
+    /// peer's repair lacks of a page of this node's log. A log after another, up to about
+    /// `max_bytes` of them all; one that does not read is left out. What the answer lacks the
+    /// asker asks for with `FetchLog` (so of a node before this request, which refuses it).
+    FetchLogs {
+        logs: Vec<(LogId, u64)>,
+        max_bytes: u32,
+    },
     /// Raw batch bytes for the given ids (missing ones are skipped).
     Fetch {
         ids: Vec<BatchId>,

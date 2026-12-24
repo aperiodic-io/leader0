@@ -332,6 +332,7 @@ impl<T: Tenancy> NodeOf<T> {
             Control::Placement { .. } => Some(&self.placement_requests),
             Control::Inventory { .. } => Some(&self.inventory_requests),
             Control::FetchLog { .. } => Some(&self.fetch_requests),
+            Control::FetchLogs { .. } => Some(&self.fetch_many_requests),
             _ => None,
         };
         if let Some(count) = counter {

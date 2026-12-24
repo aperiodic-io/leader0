@@ -8,6 +8,10 @@ Feature: A node that stays unreachable is replaced with no operator
   stream is on, and a node that comes back is not put back in the list: an operator does that.
   A grace shorter than three probes is refused.
 
+  A node back with an empty disk (its machine or its disk replaced) takes what it held from its
+  peers. It asks for the batches of many streams at once: asked for a stream at a time, a node of
+  500,000 streams was back after two and a half minutes on one machine, and later over a network.
+
   @cluster
   Scenario: A node switched off is replaced, and its streams are back on three nodes with no operator
     Given a 4-node cluster with 1 MiB segments, where the nodes keep the control plane, where a node unreachable for 6 seconds is replaced
@@ -39,3 +43,21 @@ Feature: A node that stays unreachable is replaced with no operator
     When node 2 is killed
     And the operator sets "replace_after_ms" to 1000 in node 2's config
     Then node 2 refuses to start, saying "replace_after_ms 1000: at least 6000"
+
+  @cluster
+  Scenario: A node back with an empty disk has its streams again after a few requests, not one a stream
+    Given a 3-node cluster with 1 MiB segments
+    When 3000 streams named "m/" each get a batch of 200 bytes with 3 copies, 256 in flight
+    And node 2 is replaced by an empty one
+    And repair on node 2 has nothing left to pull
+    Then 3000 of those streams, read in random order from node 2, each hold their batch
+    And node 2's metrics count at most 60 requests to its peers for batches
+
+  @cluster
+  Scenario: A peer killed while an empty node takes its streams from it costs the node none of them
+    Given a 3-node cluster with 1 MiB segments
+    When 3000 streams named "m/" each get a batch of 200 bytes with 3 copies, 256 in flight
+    And node 2 is replaced by an empty one
+    And node 1 is killed
+    Then within 30 seconds node 2 holds 3000 streams
+    And 3000 of those streams, read in random order from node 2, each hold their batch

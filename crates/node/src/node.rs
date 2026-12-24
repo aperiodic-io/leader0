@@ -154,6 +154,7 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Repair
         | Control::Inventory { .. }
         | Control::Lacks { .. }
+        | Control::FetchLogs { .. }
         | Control::Fences { .. } => {
             Edition::Cluster("repair between nodes")
         }
@@ -966,7 +967,9 @@ const CURSOR_FEED_READ: usize = CURSOR_FEED_CHUNK + MAX_BATCH_BYTES;
 /// before it is read or built.
 pub fn answer_bound(c: &Control) -> usize {
     match c {
-        Control::ReadCursor { max_bytes, .. } | Control::FetchLog { max_bytes, .. } => {
+        Control::ReadCursor { max_bytes, .. }
+        | Control::FetchLog { max_bytes, .. }
+        | Control::FetchLogs { max_bytes, .. } => {
             (*max_bytes as usize).min(MAX_FRAME_BYTES / 2) + MAX_BATCH_BYTES
         }
         // a line each
@@ -986,6 +989,7 @@ fn bulk(c: &Control) -> bool {
     matches!(
         c,
         Control::FetchLog { .. }
+            | Control::FetchLogs { .. }
             | Control::ReadCursor { .. }
             | Control::Fetch { .. }
             | Control::Read { .. }
@@ -1695,6 +1699,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Repair
         | Control::Scrub
         | Control::Fetch { .. }
+        | Control::FetchLogs { .. }
         | Control::Inventory { .. }
         | Control::Placement { .. }
         | Control::Place { .. }
@@ -1745,6 +1750,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Repair
         | Control::Scrub
         | Control::Fetch { .. }
+        | Control::FetchLogs { .. }
         | Control::Inventory { .. }
         | Control::Placement { .. }
         | Control::Place { .. }
@@ -1929,6 +1935,8 @@ mod props_damage;
 
 #[cfg(test)]
 mod props_contested;
+#[cfg(test)]
+mod props_fetch_logs;
 #[cfg(test)]
 mod props_many_feed;
 

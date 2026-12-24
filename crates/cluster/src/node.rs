@@ -872,6 +872,7 @@ pub struct NodeOf<T: Tenancy> {
     lists_pulled: AtomicU64,
     inventory_requests: AtomicU64,
     fetch_requests: AtomicU64,
+    fetch_many_requests: AtomicU64,
     inventory_frontiers: AtomicU64,
     dropped_frontiers: AtomicU64,
     repair_lock: tokio::sync::Mutex<()>,
@@ -1120,6 +1121,7 @@ impl<T: Tenancy> NodeOf<T> {
             lists_pulled: Default::default(),
             inventory_requests: Default::default(),
             fetch_requests: Default::default(),
+            fetch_many_requests: Default::default(),
             inventory_frontiers: Default::default(),
             dropped_frontiers: Default::default(),
             repair_lock: Default::default(),
@@ -3968,48 +3970,104 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Fetches from the peer what its frontiers `theirs` hold that ours lack (from our
-    /// contiguous end on). One follow fetches a log at a time: several peers hold the same logs,
-    /// and are followed at once. A log another follow is fetching is left for the last, waited
-    /// for, and looked at again, as the other's peer may fail (the ParallelRepair model,
-    /// crates/models/src/parallel_repair.rs, rules `wait`, `release`); the first let go of goes
-    /// first, and one not let go of in time is fetched all the same (rule `patience`).
+    /// contiguous end on), those no other follow is fetching in one request (`fetch_logs`): one a
+    /// log, a node replaced empty took a round trip a stream. One follow fetches a log at a time:
+    /// several peers hold the same logs, and are followed at once. A log another follow is
+    /// fetching is left for the last, waited for, and looked at again, as the other's peer may
+    /// fail (the ParallelRepair model, crates/models/src/parallel_repair.rs, rules `wait`,
+    /// `release`); the first let go of goes first, and those not let go of in time are fetched
+    /// all the same (rule `patience`).
     /// A log the peer answers with an error is not in the others' way: the first such error
     /// comes at the end. Any other (no answer, this node's own) ends it at once.
     async fn fetch_missing(&self, p: &Peer, theirs: Vec<Frontier>) -> Result<u64> {
-        let (mut fetched, mut later, mut failed) = (0, Vec::new(), None);
-        let mut done = |r: Result<u64>| {
-            match r {
-                Ok(n) => fetched += n,
-                Err(e) if e.is::<crate::rpc::Remote>() => _ = failed.get_or_insert(e),
-                Err(e) => return Err(e),
-            }
-            Ok(())
-        };
+        let (mut fetched, mut failed) = (0, None);
+        let mut left = Vec::new();
         for t in theirs {
             // (the Placement model in crates/models/src/mesh_b.rs, Confine: a peer's log holds streams this node does not)
-            if !self.holds(&t.log.stream) {
-                self.dropped_frontiers.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if self.local.store.frontier(&t.log).contiguous >= t.high {
-                continue; // (nothing to fetch, so none to wait for)
-            }
-            match self.fetching_of(&t.log).try_lock() {
-                Ok(held) => done(self.fetch_log(p, t, Some(held)).await)?,
-                Err(_) => later.push(t),
+            match self.holds(&t.log.stream) {
+                true => left.push(t),
+                false => _ = self.dropped_frontiers.fetch_add(1, Ordering::Relaxed),
             }
         }
-        while !later.is_empty() {
-            let any = later.iter().map(|t| self.fetching_of(&t.log).lock());
-            let any = futures::future::select_all(any.map(Box::pin));
-            let (i, held) = match tokio::time::timeout(self.patience(), any).await {
-                Ok((held, i, _)) => (i, Some(held)),
-                Err(_) => (0, None),
+        // the locks it holds, each for all the logs that share it
+        let mut held = BTreeMap::new();
+        loop {
+            // (nothing to fetch, so none to wait for)
+            left.retain(|t| self.local.store.frontier(&t.log).contiguous < t.high);
+            if left.is_empty() {
+                break;
+            }
+            // the logs no other follow fetches, and not all of them: another follows meanwhile
+            let mine = |t: &Frontier| {
+                let i = self.fetching_at(&t.log);
+                if !held.contains_key(&i) && held.len() < follow::AT_ONCE {
+                    held.extend(self.fetching[i].try_lock().ok().map(|g| (i, g)));
+                }
+                held.contains_key(&i)
             };
-            let t = later.remove(i);
-            done(self.fetch_log(p, t, held).await)?;
+            let (mut now, busy): (Vec<_>, Vec<_>) = left.into_iter().partition(mine);
+            left = busy;
+            if now.is_empty() {
+                // (one it waited for, whose logs are all fetched: it waits holding none)
+                held.clear();
+                let at: BTreeSet<_> = left.iter().map(|t| self.fetching_at(&t.log)).collect();
+                let any = (at.into_iter())
+                    .map(|i| Box::pin(async move { (i, self.fetching[i].lock().await) }));
+                let any = futures::future::select_all(any);
+                match tokio::time::timeout(self.patience(), any).await {
+                    Ok((got, ..)) => {
+                        held.extend([got]);
+                        continue;
+                    }
+                    Err(_) => now = std::mem::take(&mut left),
+                }
+            }
+            // several in one request, and what its answer lacks at the next turn (rule `rest`):
+            // it is cut at its bytes. Of one that brought nothing new each is asked for alone,
+            // which says why
+            let n = match now.len() {
+                1 => 0,
+                _ => self.fetch_logs(p, &now).await?,
+            };
+            held.clear();
+            if n > 0 {
+                fetched += n;
+                left.append(&mut now);
+            }
+            for t in now {
+                let held = self.turn(&t.log).await;
+                match self.fetch_log(p, t, held).await {
+                    Ok(n) => fetched += n,
+                    Err(e) if e.is::<crate::rpc::Remote>() => _ = failed.get_or_insert(e),
+                    Err(e) => return Err(e),
+                }
+            }
         }
         failed.map_or(Ok(fetched), Err)
+    }
+
+    /// A follow's turn at a log, waited for no longer than `patience` (None: past it).
+    async fn turn(&self, log: &LogId) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let lock = self.fetching[self.fetching_at(log)].lock();
+        tokio::time::timeout(self.patience(), lock).await.ok()
+    }
+
+    /// Fetches what this node lacks of `logs` in one request (`Control::FetchLogs`): how many
+    /// batches were new here, 0 from a peer that refuses it (one of a version before it).
+    async fn fetch_logs(&self, p: &Peer, logs: &[Frontier]) -> Result<u64> {
+        let from = |t: &Frontier| {
+            let from = self.local.store.frontier(&t.log).contiguous;
+            (t.log.clone(), from)
+        };
+        let req = Control::FetchLogs {
+            logs: logs.iter().map(from).collect(),
+            max_bytes: self.local.gate.repair_page(4 << 20),
+        };
+        match self.peer_control(p, &req).await {
+            Ok(f) => Ok(self.store_page(p, f).await?.0),
+            Err(e) if e.is::<crate::rpc::Remote>() => Ok(0),
+            Err(e) => Err(e),
+        }
     }
 
     /// Fetches from the peer what it holds of one log (its frontier `t`) that this node lacks,
@@ -4025,8 +4083,7 @@ impl<T: Tenancy> NodeOf<T> {
         let next = |from| self.local.store.frontier(&t.log).contiguous.max(from);
         loop {
             if !std::mem::take(&mut first) && next(from) < t.high {
-                let lock = self.fetching_of(&t.log).lock();
-                held = tokio::time::timeout(self.patience(), lock).await.ok();
+                held = self.turn(&t.log).await;
             }
             // from the first sequence we lack up to the peer's high (nothing, if we lack none;
             // past the last page, if it left a gap)
@@ -4044,78 +4101,87 @@ impl<T: Tenancy> NodeOf<T> {
                 end: None,
             };
             let f = self.peer_control(p, &req).await?;
-            let (times, all) = match f.kind {
-                Kind::TimedBatches => decode_timed_batches(f.body)?,
-                k => anyhow::bail!("unexpected fetch response {k:?}"),
-            };
-            let mut body = &all[..];
-            let mut end = from;
-            let mut page = Vec::new();
-            for i in 0.. {
-                if body.len() < 4 {
-                    break;
-                }
-                let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-                anyhow::ensure!(body.len() >= 4 + n, "a fetch's batches cut short");
-                let mut b = Batch::parse(all.slice_ref(&body[4..4 + n]))?;
-                b.accept_ms = times.get(i).copied().filter(|&t| t > 0);
-                body = &body[4 + n..];
-                end = end.max(b.end_seq());
-                // (HoldArena: not one whose arena's start this node has trimmed)
-                if !self.local.orphan(&b) {
-                    page.push(b);
-                }
-            }
-            // (the write gate's floor, crates/models/src/gate.rs `repair_floor`: the page,
-            // counted whole as it is written, must leave what retention needs to free any)
-            let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
-            let Some(_taken) = self.local.gate.repair(bytes) else {
-                anyhow::bail!(
-                    "the disk or the log is under the write gate's floor: repair waits for room"
-                );
-            };
-            // the page's batches go to the log together: one group commit, not one each.
-            // Every batch that was stored has its dedup ids recorded, whichever failed
-            let stored =
-                futures::future::join_all(page.iter().map(|b| self.local.store_local(b, false)));
-            let mut failed = None;
-            let stored =
-                (stored.await.into_iter()).map(|r| r.map_err(|e| failed.get_or_insert(e)).ok());
-            for (b, r) in page.iter().zip(stored).filter_map(|(b, r)| Some((b, r?))) {
-                match r {
-                    Local::Stored => {
-                        fetched += 1;
-                        p.fetched_bytes
-                            .fetch_add(b.bytes.len() as u64, Ordering::Relaxed);
-                        self.local.count(&b.id.log.stream, |c| {
-                            c.replicated_events += b.kept();
-                            c.replicated_bytes += b.bytes.len() as u64;
-                        });
-                        // as a replica records the ids the origin kept: a node that got the
-                        // batch only by repair dedups its events too. Limitation: its ids count
-                        // from the repair, so an old batch's are kept up to a window too long
-                        // (not one past a gap its writer's newer epoch left: never read)
-                        let stranded = self.local.store.stranded(&b.id);
-                        if let Some(d) = self.local.dedup.as_ref().filter(|_| !stranded) {
-                            let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
-                            d.lock().record(&b.id.log.stream, &ds, dedup_now_s());
-                        }
-                    }
-                    // (what this node forgot is a peer's to keep, not missing here)
-                    Local::Duplicate | Local::Expired(_) => {}
-                    Local::Conflict(e) | Local::Closed(e) => {
-                        tracing::error!("repair conflict from peer {}: {e}", p.cfg.id)
-                    }
-                }
-            }
-            failed.map_or(Ok(()), Err)?;
-            if end == from {
+            let (n, end) = self.store_page(p, f).await?;
+            fetched += n;
+            if end <= from {
                 break;
             }
             from = end;
             drop(held.take());
         }
         Ok(fetched)
+    }
+
+    /// Stores the batches a peer answered a fetch with: how many were new here, and the highest
+    /// end of any (0: none came).
+    async fn store_page(&self, p: &Peer, f: Frame) -> Result<(u64, u64)> {
+        let mut fetched = 0;
+        let (times, all) = match f.kind {
+            Kind::TimedBatches => decode_timed_batches(f.body)?,
+            k => anyhow::bail!("unexpected fetch response {k:?}"),
+        };
+        let mut body = &all[..];
+        let mut end = 0;
+        let mut page = Vec::new();
+        for i in 0.. {
+            if body.len() < 4 {
+                break;
+            }
+            let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+            anyhow::ensure!(body.len() >= 4 + n, "a fetch's batches cut short");
+            let mut b = Batch::parse(all.slice_ref(&body[4..4 + n]))?;
+            b.accept_ms = times.get(i).copied().filter(|&t| t > 0);
+            body = &body[4 + n..];
+            end = end.max(b.end_seq());
+            // (HoldArena: not one whose arena's start this node has trimmed)
+            if !self.local.orphan(&b) {
+                page.push(b);
+            }
+        }
+        // (the write gate's floor, crates/models/src/gate.rs `repair_floor`: the page,
+        // counted whole as it is written, must leave what retention needs to free any)
+        let bytes = page.iter().map(|b| b.bytes.len() as u64).sum();
+        let Some(_taken) = self.local.gate.repair(bytes) else {
+            anyhow::bail!(
+                "the disk or the log is under the write gate's floor: repair waits for room"
+            );
+        };
+        // the page's batches go to the log together: one group commit, not one each.
+        // Every batch that was stored has its dedup ids recorded, whichever failed
+        let stored =
+            futures::future::join_all(page.iter().map(|b| self.local.store_local(b, false)));
+        let mut failed = None;
+        let stored =
+            (stored.await.into_iter()).map(|r| r.map_err(|e| failed.get_or_insert(e)).ok());
+        for (b, r) in page.iter().zip(stored).filter_map(|(b, r)| Some((b, r?))) {
+            match r {
+                Local::Stored => {
+                    fetched += 1;
+                    p.fetched_bytes
+                        .fetch_add(b.bytes.len() as u64, Ordering::Relaxed);
+                    self.local.count(&b.id.log.stream, |c| {
+                        c.replicated_events += b.kept();
+                        c.replicated_bytes += b.bytes.len() as u64;
+                    });
+                    // as a replica records the ids the origin kept: a node that got the
+                    // batch only by repair dedups its events too. Limitation: its ids count
+                    // from the repair, so an old batch's are kept up to a window too long
+                    // (not one past a gap its writer's newer epoch left: never read)
+                    let stranded = self.local.store.stranded(&b.id);
+                    if let Some(d) = self.local.dedup.as_ref().filter(|_| !stranded) {
+                        let ds: Vec<u64> = digests(b).into_iter().map(|(_, h)| h).collect();
+                        d.lock().record(&b.id.log.stream, &ds, dedup_now_s());
+                    }
+                }
+                // (what this node forgot is a peer's to keep, not missing here)
+                Local::Duplicate | Local::Expired(_) => {}
+                Local::Conflict(e) | Local::Closed(e) => {
+                    tracing::error!("repair conflict from peer {}: {e}", p.cfg.id)
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)?;
+        Ok((fetched, end))
     }
 }
 
@@ -4560,6 +4626,7 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             ("Placement", &self.placement_requests),
             ("Inventory", &self.inventory_requests),
             ("FetchLog", &self.fetch_requests),
+            ("FetchLogs", &self.fetch_many_requests),
         ] {
             let _ = writeln!(
                 out,

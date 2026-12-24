@@ -642,6 +642,45 @@ impl<A: Addon> LocalNode<A> {
         }
     }
 
+    /// The body of a peer's `Control::FetchLogs`: of each log in turn its batches from the
+    /// sequence asked, as `FetchLog` answers them to a peer, until `max` bytes are in. A log that
+    /// does not read is left out: the peer finds it lacking, asks for it alone and has the error.
+    fn logs_batches(&self, ident: Ident, logs: &[(LogId, u64)], max: usize) -> Bytes {
+        let (mut out, mut times) = (BytesMut::new(), vec![]);
+        for (log, from) in logs {
+            if out.len() >= max {
+                break;
+            }
+            self.expire(&log.stream, crate::store::now_ms());
+            let room = max - out.len();
+            let got = self.peer_batches(ident, log, *from, room);
+            for (b, lsn) in got.unwrap_or_default() {
+                times.push(self.store.time_at(lsn).unwrap_or(0));
+                out.put_u32_le(b.len() as u32);
+                out.put_slice(&b);
+            }
+        }
+        encode_timed_batches(&times, &out)
+    }
+
+    /// A log's batches from `from` for whoever fetches it by its sequences: a reader's stops at
+    /// the first contested batch; a peer's repair takes it, settled with its peers after (the
+    /// Replication model's mesh/MC_contested_stalls, where a log with two contents hidden,
+    /// neither acknowledged, stalled for good).
+    fn peer_batches(
+        &self,
+        ident: Ident,
+        log: &LogId,
+        from: u64,
+        max: usize,
+    ) -> Result<Vec<(Bytes, leader0_storage::Lsn)>, String> {
+        let all = leader0_storage::Lsn::MAX;
+        match self.peer_own(ident, &log.stream) {
+            true => self.store.log_batches_below(log, from, max, all),
+            false => self.log_batches_shared(log, from, max, all),
+        }
+    }
+
     /// Answers a control request `serve` has allowed.
     pub(super) async fn serve_control(
         self: &Arc<Self>,
@@ -693,15 +732,7 @@ impl<A: Addon> LocalNode<A> {
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             let mut out = BytesMut::new();
             self.expire(&log.stream, crate::store::now_ms());
-            // (a reader's stops at the first contested batch; a peer's repair takes it, settled
-            // with its peers after: the Replication model's mesh/MC_contested_stalls, where a log
-            // with two contents hidden, neither acknowledged, stalled for good)
-            let batches = match self.peer_own(ident, &log.stream) {
-                true => {
-                    (self.store).log_batches_below(log, *from_seq, max, leader0_storage::Lsn::MAX)
-                }
-                false => self.log_batches_shared(log, *from_seq, max, leader0_storage::Lsn::MAX),
-            };
+            let batches = self.peer_batches(ident, log, *from_seq, max);
             let batches = batches.map_err(anyhow::Error::msg)?;
             // An owner's fetch of an owner log is refused unless every number from it up to the
             // first batch answered (or the end the owner fetches to; with none named, the end of
@@ -738,6 +769,17 @@ impl<A: Addon> LocalNode<A> {
                 return Ok(Frame::new(Kind::TimedBatches, id, body));
             }
             return Ok(Frame::new(Kind::Batches, id, out.freeze()));
+        }
+        if let Control::FetchLogs { logs, max_bytes } = c {
+            ensure!(
+                matches!(ident, Ident::Peer(..)),
+                "several logs in one request are a peer's to fetch"
+            );
+            let max = (max_bytes as usize).min(MAX_FRAME_BYTES / 2);
+            // (off the runtime: a page of a wiped peer's is a read of a thousand logs)
+            let node = self.clone();
+            let body = blocking(move || node.logs_batches(ident, &logs, max)).await?;
+            return Ok(Frame::new(Kind::TimedBatches, id, body));
         }
         if let Control::ReadEvent { log, seq } = &c {
             anyhow::ensure!(
@@ -964,7 +1006,7 @@ impl<A: Addon> LocalNode<A> {
             Control::Fetch { .. } | Control::ReadCursor { .. } | Control::FetchLog { .. } => {
                 unreachable!()
             }
-            Control::ReadEvent { .. } => unreachable!(),
+            Control::ReadEvent { .. } | Control::FetchLogs { .. } => unreachable!(),
             Control::Ends { stream } => {
                 let (ends, newest) = self.store.ends(&stream)?;
                 ControlResp::Ends {

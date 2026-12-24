@@ -9539,13 +9539,19 @@ mod model_replicate_many {
         }
         // (an answer this node does not take, as none at all, ends it: a peer that hangs would
         // be waited for once a log; one that answers an error is asked for the next)
-        for (kind, asked) in [(Kind::Ack, 1), (Kind::Error, 2)] {
+        // (both at once, then each if it answered that with an error)
+        let requests = || {
+            let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            (of(&node.fetch_many_requests), of(&node.fetch_requests))
+        };
+        for (kind, asked) in [(Kind::Ack, (1, 0)), (Kind::Error, (1, 2))] {
             *answer.lock() = (kind, a.clone(), 0);
-            let before = node.fetch_requests.load(Ordering::Relaxed);
+            let before = requests();
             let both = vec![frontier(&a), frontier(&b)];
             assert!(node.fetch_missing(&p, both).await.is_err());
-            let after = node.fetch_requests.load(Ordering::Relaxed);
-            assert_eq!(after - before, asked, "{kind:?}");
+            let after = requests();
+            let since = (after.0 - before.0, after.1 - before.1);
+            assert_eq!(since, asked, "{kind:?}");
         }
         // with its time: logged with it; with 0, as accepted now
         let before = crate::store::now_ms();

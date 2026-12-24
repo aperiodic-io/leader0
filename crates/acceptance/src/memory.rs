@@ -1001,6 +1001,30 @@ pub async fn caught_up(w: &mut Mesh, i: usize) {
     }
 }
 
+#[then(regex = r"^node (\d+)'s metrics count at most (\d+) requests to its peers for batches$")]
+pub async fn batches_asked_for(w: &mut Mesh, i: usize, most: f64) {
+    let m = scrape(w, i).await;
+    // (`FetchLog`, a stream's; `FetchLogs`, several')
+    let of = |l: &str| l.starts_with("leader0_peer_requests_total{kind=\"FetchLog");
+    let count = |l: &str| l.rsplit(' ').next().and_then(|n| n.parse::<f64>().ok());
+    let asked: f64 = m.lines().filter(|l| of(l)).filter_map(count).sum();
+    assert!((1.0..=most).contains(&asked), "{asked} requests");
+}
+
+#[then(regex = r"^within (\d+) seconds node (\d+) holds (\d+) streams$")]
+pub async fn holds_streams(w: &mut Mesh, secs: u64, i: usize, n: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let s = w.status(i).await.unwrap();
+        let held = s.streams_hot + s.streams_dormant;
+        if held == n {
+            return;
+        }
+        assert!(Instant::now() < deadline, "node {i} holds {held}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A writer log out of RAM, and after a restart, still refuses what retention took of it: the
 /// first batch of a writer's first start (`restarting_writers`), byte for byte, is refused, not
 /// stored again. Its writer's later starts close that epoch here (the CursorBound model in crates/models/src/cursor.rs,

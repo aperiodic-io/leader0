@@ -235,7 +235,7 @@ mod tests {
                 ("kafka", kafka::cases().len(), 9),
                 ("lists", lists::cases().len(), 15),
                 ("list_pull", list_pull::cases().len(), 8),
-                ("parallel_repair", parallel_repair::cases().len(), 7),
+                ("parallel_repair", parallel_repair::cases().len(), 8),
                 ("list_streams", list_streams::cases().len(), 11),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),

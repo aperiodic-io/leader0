@@ -485,7 +485,7 @@ them need not.
 | scale-out 3, #155 | independent |
 | scale-out 7, #143 and #184 (groups) | before 12, which must pace moves between groups too |
 | scale-out 9 (moving under a budget) | **is** 12 |
-| scale-out 10 (rebuild from all peers) | not needed here: 500,000 streams took 137 s from two peers over loopback, one request a log. Do it for clusters whose nodes are a millisecond or more apart |
+| scale-out 10 (rebuild from all peers) | not needed here: 500,000 streams took 137 s from two peers over loopback at one request a log. A repair now asks for several logs a request (`Control::FetchLogs`) |
 | #148, #175, #181 (lists of nodes, settling) | before 6 and 12: all change `node.rs` where a node settles and hands off |
 | #179, #180 | before 12, which hands owned streams off several at a time, and 16; #42 before 16 too |
 | #169 | before 7: both rewrite a node's page of names |

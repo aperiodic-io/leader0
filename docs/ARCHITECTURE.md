@@ -77,7 +77,7 @@ retention) drops its batches from RAM, 4096 at a time: it gives the store's lock
 slices, so an append (which takes that lock) waits for a slice, not for a segment's batches.
 Between two slices the segment is partly moved, in LSN order: its batches below `cold_end` are
 read from its index, the rest from RAM. A lookup of an older batch (a late retry, `has`/`get`,
-repair's `FetchLog`, a cursor reading old data, retention by stream) reads, per segment whose
+repair's `FetchLog` and `FetchLogs`, a cursor reading old data, retention by stream) reads, per segment whose
 range covers it, that log's run from the segment's index: one read. A consumer replaying old
 data (a cursor, a seek by time, the event-time read) does those reads on a copy of the stream's
 metadata, without the store's lock, so it does not stall appends. Recovery streams the index
@@ -224,7 +224,11 @@ lowest open since (`Store::rejoin`, `Inventory` (`crates/models/src/mesh_a.rs`))
 **A pass follows up to 8 peers at once** (`NodeOf::follow_peers`; ParallelRepair,
 crates/models/src/parallel_repair.rs), so one that takes requests and answers none holds up its own
 follow, not what the others have; past 8 such peers the others wait for their turn. The pass ends when
-every follow has: such a peer costs it a timeout for its list and one for its log. Peers hold the
+every follow has: such a peer costs it a timeout for its list and one for its log. A follow asks for
+several of a page's logs in one request (`Control::FetchLogs`, `NodeOf::fetch_missing`), answered up
+to 4 MiB of them, and again for what the answer lacks; a log that brings nothing so, and each log of
+a peer that refuses the request (a version before it), is asked for alone (`Control::FetchLog`), and
+its error is the pass's. What comes is stored as any repair's batch (`LocalNode::store_local`). Peers hold the
 same logs: one follow fetches a log at a time, a page a turn, and one that meets a log being fetched
 goes on with the others of its page, then takes whichever is let go of first and fetches what is
 still missing (the other's peer may have failed). It waits a quarter of `rpc_timeout_ms` at most,
@@ -246,7 +250,8 @@ connections. Live feeds relayed to a peer are outside it, each within its connec
 **What repair costs** (`NodeOf::repair_pass`, `peer_control`, `repair_peer`, `fetch_missing`):
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
-`Placement`, `Inventory` (one per page) and `FetchLog` calls, failures included, from any caller),
+`Placement`, `Inventory` (one per page), `FetchLogs` (several logs at once) and `FetchLog` (one)
+calls, failures included, from any caller),
 `leader0_lists_pulled_total` (answers to those `Placement` calls that brought a list of nodes: it
 stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped

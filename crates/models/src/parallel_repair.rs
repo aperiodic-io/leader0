@@ -1,9 +1,11 @@
 //! A repair pass that follows several peers at once (`Node::follow_peers`, `repair_peer`,
 //! `fetch_missing`, `crates/cluster/src/node.rs` and `node/follow.rs`). Each follow reads a page of its peer's log,
 //! fetches of each writer log named in it what this node lacks, and then moves its position in
-//! that peer's log past the page. A cluster's peers hold the same logs, so two follows meet at
+//! that peer's log past the page. It asks for several logs of the page that no other follow is
+//! fetching at once (`fetch_logs`), and the answer may hold less than was asked for: it is cut at its bytes, and
+//! leaves out a log that does not read. A cluster's peers hold the same logs, so two follows meet at
 //! one: a log is fetched by one follow at a time, and the other goes on with its page's other
-//! logs and comes back to it (`NodeOf::fetching_of`).
+//! logs and comes back to it (`NodeOf::fetching`).
 //!
 //! Invariants:
 //! - `Skipped`: this node's position in a peer's log is past a batch it lacks. No later pass
@@ -20,6 +22,8 @@
 //! - `after`: the position moves once the page is stored. Off (as the page is read): `Skipped`.
 //! - `every`: the pass ends when every follow has. Off (when one has): `Settled`.
 //! - `release`: a follow that fails lets go of the log it was fetching. Off: `Leaked`.
+//! - `rest`: a log the answer held less of than was asked is asked for again. Off (each log asked
+//!   for is done with): `Skipped`.
 //! - `patience`: a follow waits for another only so long, and then fetches the log too. Off: a
 //!   peer that hangs in a fetch holds up every follow that has the log: `HeldUp`.
 //!
@@ -30,7 +34,8 @@
 //!
 //! Abstracted: which list a node goes by (Placement, crates/models/src/mesh_b.rs), a peer's
 //! restart (RepairSkip), how long a wait is, and this node's own crash, which ends every follow and leaves each
-//! position where the last page stored left it.
+//! position where the last page stored left it. An answer may hold nothing for as long as it is asked:
+//! the code asks for each log alone after one that brought nothing new.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -50,7 +55,7 @@ enum Follow {
     Todo,
     /// Its page: the peer's batches in it, and its logs not done yet (a bit each).
     Page(u8, u8),
-    /// Fetching a log of the page.
+    /// Fetching logs of the page, a bit each, in one ask.
     Fetch(u8, u8, u8),
     Done,
     Failed,
@@ -78,7 +83,25 @@ struct ParallelRepair {
     every: bool,
     release: bool,
     patience: bool,
+    rest: bool,
     passes: u8,
+}
+
+/// The logs of `set`, a bit each.
+fn each(set: u8) -> impl Iterator<Item = usize> {
+    (0..LOGS).filter(move |l| set & (1 << l) != 0)
+}
+
+/// The batches of the logs of `set`.
+fn batches(set: u8) -> u8 {
+    each(set).fold(0, |m, l| m | of(l))
+}
+
+/// `s` with no log held for follow `p`.
+fn let_go(s: &mut State, p: usize) {
+    for by in &mut s.fetching {
+        let _ = by.take_if(|by| *by == p as u8);
+    }
 }
 
 impl ParallelRepair {
@@ -142,33 +165,42 @@ impl Model for ParallelRepair {
                     out.push(ns);
                 }
                 Follow::Page(page, left) => {
-                    for l in (0..LOGS).filter(|l| left & (1 << l) != 0) {
+                    let all = |set: u8, free| each(set).all(|l| s.fetching[l].is_none() == free);
+                    for set in (1..1u8 << LOGS).filter(|x| x & !left == 0) {
                         let mut ns = *s;
-                        match s.fetching[l] {
-                            // Take(p, l)
-                            None => {
-                                ns.fetching[l] = Some(p as u8);
-                                ns.follow[p] = Follow::Fetch(page, left, l as u8);
-                            }
-                            // Pass(p, l): the other follow's to fetch
-                            Some(_) if !self.wait => {
-                                ns.follow[p] = Follow::Page(page, left & !(1 << l));
-                            }
-                            // Over(p, l): it waited long enough
-                            Some(_) if self.patience => {
-                                ns.follow[p] = Follow::Fetch(page, left, l as u8);
-                            }
-                            Some(_) => continue,
+                        // Take(p, set): of the logs free, those it finds so (another may take one
+                        // between two looks)
+                        if all(set, true) {
+                            each(set).for_each(|l| ns.fetching[l] = Some(p as u8));
+                            ns.follow[p] = Follow::Fetch(page, left, set);
+                        // Pass(p, set): the other follow's to fetch
+                        } else if all(set, false) && !self.wait {
+                            ns.follow[p] = Follow::Page(page, left & !set);
+                        // Over(p, set): it waited long enough
+                        } else if all(set, false) && self.patience {
+                            ns.follow[p] = Follow::Fetch(page, left, set);
+                        } else {
+                            continue;
                         }
                         out.push(ns);
                     }
                 }
-                // Store(p): the page's batches of the log this node lacks, durable
-                Follow::Fetch(page, left, l) => {
-                    ns.held |= page & of(l as usize);
-                    let _ = ns.fetching[l as usize].take_if(|by| *by == p as u8);
-                    ns.follow[p] = Follow::Page(page, left & !(1 << l));
-                    out.push(ns);
+                // Store(p, got): of the page's batches of the logs asked for, those the answer
+                // holds (any part of what was asked), durable; and it lets go of the logs
+                Follow::Fetch(page, left, set) => {
+                    let asked = page & batches(set);
+                    for got in (0..=asked).filter(|got| got & !asked == 0) {
+                        let whole = |&l: &usize| asked & of(l) & !got == 0;
+                        let done = match self.rest {
+                            true => each(set).filter(whole).fold(0, |m, l| m | 1 << l),
+                            false => set,
+                        };
+                        let mut ns = *s;
+                        ns.held |= got;
+                        let_go(&mut ns, p);
+                        ns.follow[p] = Follow::Page(page, left & !done);
+                        out.push(ns);
+                    }
                 }
                 Follow::Done | Follow::Failed => {}
             }
@@ -178,8 +210,8 @@ impl Model for ParallelRepair {
                 let mut ns = *s;
                 ns.follow[p] = Follow::Failed;
                 ns.fails += 1;
-                if let (Follow::Fetch(_, _, l), true) = (s.follow[p], self.release) {
-                    let _ = ns.fetching[l as usize].take_if(|by| *by == p as u8);
+                if self.release {
+                    let_go(&mut ns, p);
                 }
                 out.push(ns);
             }
@@ -215,8 +247,7 @@ impl Model for ParallelRepair {
             }
         }
         for (l, by) in s.fetching.iter().enumerate() {
-            let by_it =
-                |p: u8| matches!(s.follow[p as usize], Follow::Fetch(_, _, f) if f as usize == l);
+            let by_it = |p: u8| matches!(s.follow[p as usize], Follow::Fetch(_, _, set) if set & (1 << l) != 0);
             if by.is_some_and(|p| !by_it(p)) {
                 return Err("Leaked");
             }
@@ -233,15 +264,16 @@ impl Model for ParallelRepair {
     }
 }
 
-/// `rules`: `wait`, `after`, `every`, `release`, `patience`.
-fn run(rules: [bool; 5], passes: u8) -> CheckResult {
-    let [wait, after, every, release, patience] = rules;
+/// `rules`: `wait`, `after`, `every`, `release`, `patience`, `rest`.
+fn run(rules: [bool; 6], passes: u8) -> CheckResult {
+    let [wait, after, every, release, patience, rest] = rules;
     check_safety(&ParallelRepair {
         wait,
         after,
         every,
         release,
         patience,
+        rest,
         passes,
     })
 }
@@ -257,40 +289,45 @@ pub fn cases() -> Vec<Case> {
     };
     vec![
         case("parallel_repair/MC_parallel_repair", None, || {
-            run([true; 5], 1)
+            run([true; 6], 1)
         }),
         Case {
             nightly: true,
             ..case(
                 "parallel_repair/MC_parallel_repair_two_passes",
                 None,
-                || run([true; 5], 2),
+                || run([true; 6], 2),
             )
         },
         case(
             "parallel_repair/MC_parallel_repair_pass_over",
             Some("Skipped"),
-            || run([false, true, true, true, true], 1),
+            || run([false, true, true, true, true, true], 1),
         ),
         case(
             "parallel_repair/MC_parallel_repair_position_first",
             Some("Skipped"),
-            || run([true, false, true, true, true], 1),
+            || run([true, false, true, true, true, true], 1),
         ),
         case(
             "parallel_repair/MC_parallel_repair_first_ends_it",
             Some("Settled"),
-            || run([true, true, false, true, true], 1),
+            || run([true, true, false, true, true, true], 1),
         ),
         case(
             "parallel_repair/MC_parallel_repair_held_for_good",
             Some("Leaked"),
-            || run([true, true, true, false, true], 1),
+            || run([true, true, true, false, true, true], 1),
         ),
         case(
             "parallel_repair/MC_parallel_repair_waits_for_good",
             Some("HeldUp"),
-            || run([true, true, true, true, false], 1),
+            || run([true, true, true, true, false, true], 1),
+        ),
+        case(
+            "parallel_repair/MC_parallel_repair_cut_answer",
+            Some("Skipped"),
+            || run([true, true, true, true, true, false], 1),
         ),
     ]
 }
@@ -309,7 +346,10 @@ mod tests {
             r.distinct
         };
         let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
-        assert_eq!(distinct, [2_673_125, 159_466, 8_333, 8_036, 25_272, 29_177]);
+        assert_eq!(
+            distinct,
+            [7_371_749, 237_642, 8_623, 8_324, 28_729, 33_046, 95_014]
+        );
     }
 
     /// Steps no case's outcome or count shows: what a second pass is held to, how many follows
@@ -322,6 +362,7 @@ mod tests {
             every: true,
             release: true,
             patience,
+            rest: true,
             passes: 2,
         };
         let steps = |patience, s: State| {
@@ -352,7 +393,7 @@ mod tests {
         assert!(!steps(true, spent).iter().any(failed));
         // follow 1 meets log 0, held by follow 0: only with `patience` does it fetch it too
         let met = State {
-            follow: [Follow::Fetch(1, 1, 0), Follow::Page(0b0001, 1)],
+            follow: [Follow::Fetch(1, 1, 1), Follow::Page(0b0001, 1)],
             fetching: [Some(0), None],
             ..init
         };
