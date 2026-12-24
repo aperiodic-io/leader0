@@ -173,7 +173,8 @@ fn self_test(root: &Path) -> ExitCode {
 
 /// The runner: `[pr|nightly|test] [filter-substring]` over `cases` (`SHARD`, `MODELS_CACHE_DIR`),
 /// whose `source_file`s are read under `root`, their repository's: `repo_root()` for this crate's,
-/// another's for a crate that depends on it.
+/// another's for a crate that depends on it. `root` holds a `Cargo.lock` and a
+/// `rust-toolchain.toml`: without either no pass is kept, and `test` fails.
 pub fn run(root: &Path, cases: Vec<Case>) -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("pr");

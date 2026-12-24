@@ -357,7 +357,8 @@ fn locked_packages(lock: &str, root: &str) -> Option<String> {
 /// model's source file, the modules it uses, its crate's `Cargo.toml` (leader0-models' or
 /// leader0-models-private's, the crate `source_file` is in), the locked packages that crate
 /// builds with (`Cargo.lock`'s entries for its dependencies and theirs: a bump of another
-/// crate's keeps every pass), and `rust-toolchain.toml`.
+/// crate's keeps every pass), and `rust-toolchain.toml`. The sources of a dependency by path are
+/// not in it (but this crate's `checker.rs`), nor is the workspace's build profile.
 pub fn cache_key(repo_root: &Path, case: &Case) -> Option<String> {
     key_with(include_bytes!("checker.rs"), repo_root, case)
 }
