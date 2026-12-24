@@ -443,6 +443,56 @@ mod model {
         }
     }
 
+    /// Why (rule `named` of crates/models/src/dedup_read.rs): a node that joins misses the first
+    /// batch sent just after and takes the next. An event is sent again, and a consumer that
+    /// delivered the first copy resumes: it reads its window back from a node that holds that
+    /// copy, not from the one whose log starts past it, and skips the second.
+    #[test]
+    fn a_resumed_consumer_skips_a_copy_of_an_event_a_joining_node_misses() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let s = |p, id| Op::Send(p, vec![id]);
+        for down in 0..3 {
+            let ops = vec![
+                Op::ReadAll,
+                Op::Join,
+                s(1, 6),
+                Op::End,
+                s(1, 6),
+                Op::Resume(65),
+            ];
+            rt.block_on(run(Some(down), ops)).unwrap();
+            // (two producers, and the consumer read the first copies before it resumed)
+            let mut ops = vec![
+                Op::ReadAll,
+                Op::Join,
+                s(0, 17),
+                s(0, 0),
+                s(1, 0),
+                Op::ReadAll,
+            ];
+            ops.extend([s(0, 17), s(0, 0), Op::Resume(64), Op::ReadAll]);
+            rt.block_on(run(Some(down), ops)).unwrap();
+            // (the later copy is the other producer's)
+            let mut ops = vec![Op::ReadAll, Op::Join, Op::Send(1, vec![19, 1])];
+            ops.extend([Op::Send(0, vec![14, 4]), Op::Send(0, vec![22, 21]), Op::End]);
+            ops.extend([
+                s(0, 6),
+                Op::Send(1, vec![7, 23, 21, 3, 11]),
+                Op::Resume(351),
+            ]);
+            rt.block_on(run(Some(down), ops)).unwrap();
+            // (the batch the node misses is the first of the writer's log)
+            let mut ops = vec![Op::ReadAll, Op::Join, Op::Send(0, vec![0, 0, 0, 1])];
+            ops.extend([s(1, 0), Op::ReadAll, s(0, 6), Op::Send(1, vec![1, 16, 12])]);
+            ops.push(Op::Resume(230));
+            rt.block_on(run(Some(down), ops)).unwrap();
+        }
+    }
+
     /// An event's bytes: its own, so that no mix of two events equals a third.
     fn large_payload(i: usize, n: usize) -> Vec<u8> {
         (0..n).map(|j| (i * 31 + j / 7) as u8).collect()
@@ -544,6 +594,23 @@ mod model {
         let got = drain(&mut r).await;
         assert_eq!(got.len(), 1, "the acknowledged event, once");
         assert!(got[0].payload[..] == event[..], "not the event sent");
+    }
+
+    /// Why: a compacted stream's keys are no dedup ids: every put of one is an event, and a
+    /// consumer that took a key's newest for a copy of the one before would never deliver it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_consumer_of_a_compacted_stream_reads_every_put_of_a_key() {
+        let dir = tempdir();
+        let c = Cluster::new(dir.path(), None).await;
+        let client = client(&c.addrs);
+        let mut p = client.producer("state", "a");
+        for v in [b"v1", b"v2"] {
+            p.put(0, b"k", v);
+            p.sync().await.unwrap();
+        }
+        let got = drain(&mut client.consumer_at("state", Default::default())).await;
+        let got: Vec<_> = got.iter().map(|e| &e.payload[..]).collect();
+        assert_eq!(got, [b"v1", b"v2"]);
     }
 
     /// Why: a node keeps the copy of a dedup id that reaches it first, and batches in flight

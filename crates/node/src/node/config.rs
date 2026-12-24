@@ -138,7 +138,8 @@ pub struct NodeConfig {
     pub tail_cache_bytes: usize,
     /// Drop an event whose dedup key this node saw within this window (5 minutes on raw
     /// market-data streams); `None`, the default, leaves dedup off: no ids are held and a restart rebuilds
-    /// no window. Events without a key are never dropped.
+    /// no window. Events without a key are never dropped, nor a compacted stream's: its keys are
+    /// what it keeps a newest value of, not ids.
     #[serde(default = "dedup_window_ms")]
     pub dedup_window_ms: Option<u64>,
     /// At most this many dedup ids per stream (~28 bytes each where the stream is accepted, 8
@@ -610,6 +611,24 @@ impl NodeConfig {
             (share * 100.0).round(),
             (fits * 100.0).round()
         ))
+    }
+
+    /// What an operator is told at the start when the log fills its manifest before its cap
+    /// (`retention_bytes`) drops any: the write gate then closes for good.
+    pub fn segments_warning(&self) -> Option<String> {
+        let most = leader0_storage::log::MAX_SEGMENTS as u64 - crate::gate::LOG_RESERVE;
+        let holds = self
+            .segment_size
+            .saturating_sub(leader0_storage::SEG_HEADER);
+        // (the cap's own, the active one and one a pass waits for)
+        let cap = self.retention_bytes? / holds.max(1) + 2;
+        (cap > most).then(|| {
+            format!(
+                "the node's cap (retention_bytes) takes {cap} segments of segment_size, and new \
+                 writes are refused past {most} (docs/MEMORY.md, \"A full manifest\"): lower the \
+                 cap or raise segment_size"
+            )
+        })
     }
 
     /// How the list of this config places streams (`Rules`).

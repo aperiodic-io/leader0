@@ -5,9 +5,9 @@
 //! Two nodes, each batch on both (`target_copies` 2). A node's disk is a count of free units,
 //! a batch takes one on each node that writes it, and an external writer may take some
 //! (`Fill`, another file on the volume). The actions and the code they are:
-//! - `Admit(b, o)`: a client's append reaches node `o` (`LocalNode::serve_write`, the
-//!   `Kind::Append` arm: `Gate::admit`). Refused while the gate is closed, before any side
-//!   effect (`AckStatus::Unknown`, no copy: the answer a client retries); otherwise its bytes
+//! - `Admit(b, o)`: a client's append (an owner's, a fork: the `Kind::Owner` arm) reaches node
+//!   `o` (`LocalNode::serve_write`, the `Kind::Append` arm: `Gate::admit`). Refused while the
+//!   gate is closed, before any side effect (`AckStatus::Unknown`, no copy: the answer a client retries); otherwise its bytes
 //!   are counted pending until written (`Gate::admit`'s `Admitted` guard).
 //! - `WriteOrigin(b)`: the origin's write (`Node::append_timed`, `store_local`).
 //! - `Replicate(b)`: the fresh replicate to its peer (`Node::replicate` with `fenced`), gated
@@ -48,6 +48,12 @@
 //!
 //! The memory gate admits by the same rule on another measure (the cgroup's or the machine's
 //! available memory): nothing it holds back is written, so it has no fault of its own here.
+//!
+//! The log's gate is this model with a unit a segment the manifest has room for (`Gate::log_short`,
+//! docs/MEMORY.md, "A full manifest"): a batch begins at most one, a copy forward or a delete's
+//! seal is what retention needs headroom for, a write that finds none is `Error::Full`, which
+//! fences a node whose batch is on its way to a peer or claimed its ids (`fatal`), and nothing
+//! else takes any (`MC_gate_no_fills`).
 
 use crate::checker::{Case, Model, check_safety};
 

@@ -459,6 +459,7 @@ impl MeshClient {
                 after: after.clone(),
                 limit: 1000,
                 local: false,
+                have: None,
             };
             let n = self.node_count();
             // (the first node's reason: a node that answered says why there is no list, a
@@ -467,7 +468,7 @@ impl MeshClient {
             let mut page = None;
             for i in 0..n {
                 match self.control(turn(start, i, n), &q).await {
-                    Ok(ControlResp::Streams { names, more }) => {
+                    Ok(ControlResp::Streams { names, more, .. }) => {
                         page = Some((names, more));
                         break;
                     }
@@ -1392,6 +1393,7 @@ mod props {
                                     order: vec![],
                                     cursor,
                                     generation: 0,
+                                    gaps: vec![],
                                 }
                                 .encode()
                                 .unwrap(),
@@ -3118,6 +3120,7 @@ mod model_nodes {
             order: vec![],
             cursor: None,
             generation: 0,
+            gaps: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead.clone(), wrong, live], String::new()).unwrap();
@@ -3143,6 +3146,7 @@ mod model_nodes {
             order: vec![],
             cursor: None,
             generation: 0,
+            gaps: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead, live], String::new()).unwrap();
