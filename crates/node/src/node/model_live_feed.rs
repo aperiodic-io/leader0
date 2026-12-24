@@ -261,6 +261,9 @@ struct ToggleExt {
 }
 
 impl ext::Ext for ToggleExt {
+    fn list_key(&self) -> (u64, u64) {
+        (0, 0)
+    }
     fn domain(&self) -> String {
         "a".into()
     }

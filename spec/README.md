@@ -193,7 +193,7 @@ A marker the Enterprise build writes when it opens with peers would close it.
 Run them:
 
 ```sh
-cargo run --release --locked -p leader0-models -- pr       # all 607 PR model configs
+cargo run --release --locked -p leader0-models -- pr       # all 610 PR model configs
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
@@ -1107,8 +1107,15 @@ up (`Store::release`).
 | `MC_move_lostdisk` | the move with one disk lost (the node returns empty, on its config's list) | `AckedDurable` |
 | `Nightly_move` | 5 nodes, {a, b, c} becomes {c, d, e}, 2 batches; the nodes in the same placements ({a, b}, {d, e}) taken as alike (`SYMMETRY Alike`) | `AckedDurable`, `Settled`: 208,980,916 distinct states, 28 min on one core, 7.5 GB |
 | `MC_move_novouch` | a node gives the stream up as soon as it is not its own | expects `AckedDurable` to fail: the two leaving nodes held the only copies |
-| `MC_move_retire` | {a, b} becomes {c, d}, and a node that says it settled under a list that leaves it out is taken away with its disk (`Retire`); rule `whole_look`: it says so only once it holds nothing of the stream | `AckedDurable`: 475,235 distinct states |
+| `MC_move_retire` | {a, b} becomes {c, d}, and a node that says it settled under a list that leaves it out is taken away with its disk (`Retire`); rules `whole_look`, `puts_back` and `refuses_settled`: it says so only once it looked at what it holds under the list and handed that off, and each peer's copy it stored after that look too; one stored once it settled is a copy to no one | `AckedDurable`: 2,203,163 distinct states |
 | `MC_move_retire_unread` | rule `whole_look` off: a look at what the node holds that did not read passes for one that found nothing | expects `AckedDurable` to fail: a settles holding a batch, and is taken away with it |
+| `MC_move_write_as_admitted` | rule `puts_back` off: a node asks whether the stream is its own as it admits a copy, not once it is stored | expects `AckedDurable` to fail |
+| `MC_move_retire_own` | each batch is an append in flight at one of the stream's nodes, whose own copy is asked neither: rule `list_at_ack` answers for it | `AckedDurable`: 6,851,673 distinct states |
+| `MC_move_retire_begun` | rule `list_at_ack` off | expects `AckedDurable` to fail |
+| `Nightly_move_retire_cut` | a node may be cut off and dropped from the list as gone, and still get the answer of a peer that settled without it | `AckedDurable`: 147,263,512 distinct states, 16 min on one core |
+| `MC_move_write_settled` | the same, rule `refuses_settled` off | expects `AckedDurable` to fail |
+| `MC_move_retire_two` | {a, b} becomes {b, c}, 2 batches, copies 2, crashes: a batch stored as the stream is given up with the other; rule `forgets_at_once`: the stream leaves the node's list of those it leaves in the step that gives it up, so that batch puts it back | `AckedDurable`: 1,684,236 distinct states |
+| `MC_move_write_forgotten` | rule `forgets_at_once` off | expects `AckedDurable` to fail |
 | `MC_move_end` | 4 nodes, {a, b, c} becomes {b, c, d}, 1 batch, copies 2, crashes; the reader's end (`EndCoversAckedMoved`: a reader asking the stream's nodes by the list some up node goes by finds every acknowledged batch in any `n - copies + 1` of the nodes that answer for themselves) and `QuiesceSettles` (once faults stop, every up node settles under the newest list), with `AckedDurable`, `Settled` | 5,412,124 distinct states |
 | `MC_move_end_heard` | rule `gained_unheard` off | expects `EndCoversAckedMoved` to fail: d, new and empty, and c, not yet repaired, say they hold nothing more |
 | `MC_move_end_passed_on` | rule `own_end` off | expects it to fail: d, still on the list before, passes the read to c, and c's answer counts for both |
@@ -5926,18 +5933,26 @@ all, so a rule that refuses holds nothing up for good.
 | `MC_lists_out_then_raised` | {a, b}, d taken out, then {a, b, c} | holds: 146,367 |
 | `MC_lists_both` | {a, b}, then {c, d}, a and b taken out | holds: 45,171 |
 | `MC_lists_holders` | {a, e}, then {a, b}, e taken out, then {c, d}, a and b taken out | holds: 3,152,277 |
+| `MC_lists_one_out` | {a, b}, then {b, c}, a taken out | holds: 4,698 |
 | `MC_lists_lowered_unnamed` | as `lowered`, rule `fewer_names` off | expects `EndCoversAcked` to fail: a reader told {a, b} needs one answer, and b, on the list before, lacks the batch a and c acknowledged |
 | `MC_lists_lowered_unsettled` | as `lowered`, rule `fewer_silent` off | expects it to fail: the same, b on the new list and not settled |
 | `MC_lists_raised_unlooked` | as `raised`, rule `look_names` off | expects it to fail: d, taken out while it was down, starts and names {a, b}, and b lacks the batch a and c acknowledged |
 | `MC_lists_out_named` | as `out_then_raised`, rule `out_names` off | expects it to fail: d, up and settled on the list that took it out, is told of no later one and names {a, b}. (In the code d asks a node of its list, whose own answer the model has too) |
 | `MC_lists_raised_kept` | as `raised`, rule `asks_again` off | expects it to fail: a reader told {a, b} before the list goes by them after it, needs one answer, and b lacks the batch a and c acknowledged |
+| `MC_lists_lowered_settled_since` | as `lowered`, rule `checks_first` off | expects it to fail: b finds nothing, is repaired and settles, and answers what it found to a reader that needs one answer |
+| `MC_lists_one_out_answers` | as `one_out`, rule `still_on` off | expects it to fail: a takes the list that drops it as it serves a read, hands the batch off and lets it go, and says "nothing more" to a reader that b, still on the list before, told of {a, b}, and that needs one answer |
 | `MC_lists_both_out`, `MC_lists_holders_out` | as `both`, `holders`, rule `one_out` off | expects it to fail: b is down as the list takes a and b out, then a stops before it handed the batch off; c and d settle without both |
 | `MC_lists_ungated` | as `lowered_raised`, rule `gate` off | expects it to fail: a third list while two nodes have not settled under the second |
 
 In the code: `fewer_names`, `look_names` and `out_names` are `Node::named` (`Control::Nodes`),
 `fewer_silent` is `Ext::unsettled`, both by `Node::fewer`; `asks_again` is every SDK's `poll`, which
 keeps the nodes it was told of only from one read with events to the next, and counts those it was
-not given (a quorum of the nodes it knows is not one of the stream's); `gate` is `cli::unsettled` and `one_out`
+not given (a quorum of the nodes it knows is not one of the stream's); `checks_first` is
+`LocalNode::serve_control`'s `ReadCursor`, which reads again if the node had not settled when it began, or goes by another list since
+(an end and the newest values are read after the check); `still_on` is `LocalNode::has_all`, which
+looks at the node's list after a read that found nothing, and before it reads an end or the newest
+values (`props_cluster_hooks::a_node_dropped_from_a_stream_*`, and
+on real nodes `props_move::a_node_that_learns_during_a_read_*`); `gate` is `cli::unsettled` and `one_out`
 is `cli::silent_out`, both at `leader0-node place`, which `--force` turns off. The lowered and raised
 cases were reproduced on real nodes before the rules
 (`props_move` in `crates/cluster/tests/cluster.rs`, one test a rule: a consumer caught up with none

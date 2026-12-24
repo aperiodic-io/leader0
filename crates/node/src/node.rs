@@ -348,6 +348,8 @@ pub mod ext {
         fn unsettled(&self, _stream: &str) -> bool {
             false
         }
+        /// The list of nodes the node goes by: another, once it takes one.
+        fn list_key(&self) -> (u64, u64);
         /// Asks the peers' lists once the node started (Placement rule `restart_looks`):
         /// whether a majority of its list answered.
         fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {

@@ -780,6 +780,9 @@ impl<A: Addon> LocalNode<A> {
             cursor_fits(cursor)?;
             let mut cursor = crate::store::cursor_from_wire(cursor.clone(), stream);
             self.owner_starts(stream, &mut cursor);
+            // (the list it had settled under, if any)
+            let settled = |x: &dyn ext::Ext| (!x.unsettled(stream)).then(|| x.list_key());
+            let was = self.ext().map(|x| settled(&*x));
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             self.expire(stream, crate::store::now_ms());
             // (an owner log is read as far as its owner said, by one look: `owner_ends`)
@@ -826,6 +829,11 @@ impl<A: Addon> LocalNode<A> {
             // crates/models/src/lists.rs)
             if n == 0 {
                 self.has_all(stream, "says nothing more of").await?;
+                // (settled since the read began, or under another list, it may have been repaired
+                // after it found nothing: it reads again, ListChange rule `checks_first`)
+                if was.is_some_and(|w| w.is_none() || w != self.ext().and_then(|x| settled(&*x))) {
+                    return Box::pin(self.serve_control(c, id, ident)).await;
+                }
             }
             self.count(stream, |c| c.read_bytes += read as u64);
             return Ok(Frame::new(kind, id, body));
@@ -857,6 +865,8 @@ impl<A: Addon> LocalNode<A> {
             return Ok(());
         };
         x.clone().look().await;
+        // (this before the next: a list taken between the two that drops the stream leaves the node
+        // new to nothing)
         ensure!(
             !x.unsettled(stream),
             "this node {says} stream {stream:?}: it is new to it since it last settled, or the \
@@ -864,6 +874,11 @@ impl<A: Addon> LocalNode<A> {
              since it started, or goes by its config's list and has not heard a majority of that \
              list go by it; or it ran with write caching (flush_delay_ms) and has not followed \
              each other node of the stream since it started"
+        );
+        // (a list taken since the request came, by that look or meanwhile: ListChange rule `still_on`)
+        ensure!(
+            x.holds(stream),
+            "this node {says} stream {stream:?}: it is no longer this node's by its list of nodes"
         );
         Ok(())
     }
