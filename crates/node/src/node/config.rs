@@ -1,6 +1,7 @@
 //! The node's config (`NodeConfig`, `TokenConfig`, `StreamConfig`), its defaults and the memory plan, and the edition's rules.
 
 use super::*;
+use crate::disk_check::DiskCheck;
 
 pub type PeerConfig = Member;
 
@@ -248,6 +249,15 @@ pub struct NodeConfig {
     /// dm-crypt by the name cryptsetup gives it, which root can give any device.
     #[serde(default)]
     pub require_encrypted_volume: bool,
+    /// What a node does when its disk's flushes do not show at its start (`crate::disk_check`;
+    /// docs/ARCHITECTURE.md, "The disk check"): `"warn"` (the default) says so and starts,
+    /// `"refuse"` does not start, `"off"` does not look. The check can show a problem, never
+    /// that there is none.
+    #[serde(default)]
+    pub disk_check: DiskCheck,
+    /// For tests: the disk check reads the `sys` under this directory, not the machine's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_check_root: Option<PathBuf>,
     /// The page cache of the dormant streams' database (`<data_dir>/streams.redb`).
     #[serde(default = "summary_cache_bytes")]
     pub summary_cache_bytes: u64,
@@ -311,6 +321,10 @@ pub struct NodeConfig {
     /// learns its peers after it opens.
     #[serde(skip)]
     pub alone: bool,
+    /// The node is started to serve (`LocalNode::start_as`, a cluster's `start`), not merely
+    /// opened: its disk is checked first (`disk_check`).
+    #[serde(skip)]
+    pub at_start: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -514,6 +528,8 @@ impl NodeConfig {
             control_heartbeat_ms: control_heartbeat_ms(),
             control_election_ms: control_election_ms(),
             require_encrypted_volume: false,
+            disk_check: DiskCheck::default(),
+            disk_check_root: None,
             summary_cache_bytes: summary_cache_bytes(),
             dedup_max_entries: dedup_max_entries(),
             dedup_max_total_entries: dedup_max_total_entries(),
@@ -538,6 +554,7 @@ impl NodeConfig {
             hold_checkpoint: None,
             hold_control_commit: None,
             alone: false,
+            at_start: false,
         }
     }
 

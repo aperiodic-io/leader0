@@ -127,6 +127,41 @@ with no figure for it: that half of the gate stays open, never closed on what it
 measure, `leader0_write_gate_unknown` says so, and for the disk the node warns at its start (found by the
 Jepsen suite on LazyFS, where a volume of 0 bytes closed the gate for good).
 
+## The disk check: flushes looked for at the start
+
+"Ack means durable" rests on `fdatasync` reaching stable storage. Some virtual machines' disks
+never get the flush, and every sync then returns while the bytes are still in a cache that a
+power cut empties. So a node that starts to serve (`leader0_node::disk_check`), before it opens
+its log, takes each data directory (`data_dir`, and `data_dir/log` where that is a volume of its
+own), writes up to 100 blocks of 4 KiB to a file there with an `fdatasync` after each (250 ms of
+it at most; the file is removed), and reads in sysfs, for each disk below the directory's device
+(through LVM, RAID and dm-crypt, a partition's whole disk):
+
+- `queue/write_cache`: `write back` says the drive has a volatile write cache, `write through`
+  that it has none;
+- where it has one, the flush requests completed (the 16th field of `stat`, kernel 5.5 on),
+  before the writes and after.
+
+A count that did not move on any one such disk is a proven problem: the flushes are not sent
+(a filesystem mounted `nobarrier` or `barrier=0`) or not taken. `disk_check` says what the node
+does then: `"warn"` (the default) logs a warning and starts, `"refuse"` does not start (nor
+where a synced write of the check fails), `"off"` does not look. Where the disks cannot be read
+(a filesystem with no block device of its own, such as tmpfs, overlayfs or btrfs; a kernel
+before 5.5; `queue/iostats` 0) the check says `unknown` and the node starts.
+
+**The check can prove a problem, never that there is none.** A hypervisor may count a flush it
+drops (QEMU's `cache=unsafe`), or call its volatile cache `write through`; another process's
+flush moves the same count; and a drive may lie. A pass is not a certificate: test a power cut,
+or take the provider's word in writing. Limitation: a driver that takes flushes outside the
+kernel's request queue (persistent memory, a multipath NVMe head) may not count them, and reads
+as `not_seen`: leave `disk_check` at `"warn"` there.
+
+`/metrics` says what was found: `leader0_disk_sync_seconds{dir,method="fdatasync"}` (the median
+synced write at the start) and `leader0_disk_flushes{dir,flushes}`, 1 for what was seen of
+`dir` (`data` or `log`): `seen`, `not_seen`, `no_volatile_cache` or `unknown`.
+
+The check costs a start the synced writes: 10-20 ms where a sync takes 100 µs, 250 ms at most.
+
 ## Dormant streams
 
 A stream's metadata in RAM costs ~1.6 KB (its logs, their frontiers, its totals per segment), so

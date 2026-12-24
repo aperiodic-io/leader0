@@ -1,0 +1,254 @@
+//! `disk_check` against a reference, on sysfs trees made up of disks, partitions and stacks.
+
+use super::*;
+use crate::disk_check::{DiskCheck, Flushes, Reading, at_start, check_dir, render, verdict};
+use proptest::prelude::*;
+use std::io;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::Path;
+
+/// One made-up disk: what `write_cache` says, whether it counts, and by how much its flush
+/// count moves over the writes.
+#[derive(Clone, Debug)]
+struct Disk {
+    cache: Option<bool>,
+    counts: bool,
+    moved: u64,
+    partition: bool,
+}
+
+fn disk() -> impl Strategy<Value = Disk> {
+    let cache = prop::option::weighted(0.9, any::<bool>());
+    (cache, prop::bool::weighted(0.9), 0..3u64, any::<bool>()).prop_map(
+        |(cache, counts, moved, partition)| Disk {
+            cache,
+            counts,
+            moved,
+            partition,
+        },
+    )
+}
+
+/// The flushes of one disk, restated: what the check must say of it alone.
+fn reference_one(d: &Disk) -> Flushes {
+    match d.cache {
+        Some(false) => Flushes::NoVolatileCache,
+        None => Flushes::Unknown,
+        Some(true) if !d.counts => Flushes::Unknown,
+        Some(true) if d.moved == 0 => Flushes::NotSeen,
+        Some(true) => Flushes::Seen,
+    }
+}
+
+fn reference(disks: &[Disk]) -> Flushes {
+    let has = |f| disks.iter().any(|d| reference_one(d) == f);
+    if has(Flushes::NotSeen) {
+        Flushes::NotSeen
+    } else if has(Flushes::Unknown) || disks.is_empty() {
+        Flushes::Unknown
+    } else if has(Flushes::Seen) {
+        Flushes::Seen
+    } else {
+        Flushes::NoVolatileCache
+    }
+}
+
+fn entry(sys: &Path, dir: &Path) -> std::path::PathBuf {
+    let dev = std::fs::metadata(dir).unwrap().dev();
+    sys.join(format!(
+        "dev/block/{}:{}",
+        libc::major(dev),
+        libc::minor(dev)
+    ))
+}
+
+fn stat(flushes: u64) -> String {
+    format!("{}{flushes} 0\n", "7 ".repeat(15))
+}
+
+/// Writes the disk's files under `d`, with `flushes` completed.
+fn put(d: &Path, disk: &Disk, flushes: u64) {
+    std::fs::create_dir_all(d.join("queue")).unwrap();
+    if let Some(c) = disk.cache {
+        let c = if c { "write back" } else { "write through" };
+        std::fs::write(d.join("queue/write_cache"), format!("{c}\n")).unwrap();
+    }
+    let counts = if disk.counts { "1\n" } else { "0\n" };
+    std::fs::write(d.join("queue/iostats"), counts).unwrap();
+    std::fs::write(d.join("stat"), stat(flushes)).unwrap();
+}
+
+/// A sysfs under `sys` whose device for `dir` is a stack over `disks` (one disk: the device
+/// itself), a disk's partition where it says so; the disks' own directories.
+fn sysfs(sys: &Path, dir: &Path, disks: &[Disk]) -> Vec<std::path::PathBuf> {
+    let at = entry(sys, dir);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    let dirs: Vec<_> = (0..disks.len())
+        .map(|i| sys.join(format!("devices/sd{i}")))
+        .collect();
+    // (what a device directory links to: the disk, or its partition below it)
+    let target = |i: usize| match disks[i].partition {
+        true => {
+            let p = dirs[i].join(format!("sd{i}1"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("partition"), "1\n").unwrap();
+            p
+        }
+        false => dirs[i].clone(),
+    };
+    for (i, d) in disks.iter().enumerate() {
+        put(&dirs[i], d, 5);
+    }
+    if disks.len() == 1 {
+        symlink(target(0), &at).unwrap();
+    } else {
+        std::fs::create_dir_all(at.join("slaves")).unwrap();
+        for i in 0..disks.len() {
+            symlink(target(i), at.join(format!("slaves/{i}"))).unwrap();
+        }
+    }
+    dirs
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Why: an operator relies on a warning, or a refused start, exactly where a disk with a
+    /// volatile cache takes synced writes without a flush. Whatever the disks below the data
+    /// directory's device (a disk, its partition, several under LVM or RAID), one of them
+    /// that did not flush is reported, what cannot be read is never reported as flushed, and
+    /// a write-through disk needs no flush.
+    #[test]
+    fn the_check_says_of_a_stack_what_its_disks_did(disks in prop::collection::vec(disk(), 0..4)) {
+        let (sys, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dirs = if disks.is_empty() { vec![] } else { sysfs(sys.path(), data.path(), &disks) };
+        let (got, wrote) = check_dir(sys.path(), "data", data.path(), |_| {
+            for (d, disk) in dirs.iter().zip(&disks) {
+                std::fs::write(d.join("stat"), stat(5 + disk.moved)).unwrap();
+            }
+            Ok(Duration::from_micros(10))
+        });
+        prop_assert!(wrote.is_ok());
+        prop_assert_eq!(got.flushes, reference(&disks));
+        // writes that failed show nothing
+        let (got, wrote) =
+            check_dir(sys.path(), "data", data.path(), |_| Err(io::Error::other("EIO")));
+        prop_assert!(wrote.is_err());
+        prop_assert_eq!((got.flushes, got.sync), (Flushes::Unknown, None));
+    }
+
+    /// The verdict over readings alone: a count that went back (a wrap) is not a flush seen.
+    #[test]
+    fn a_count_that_did_not_rise_is_no_flush(before in 0..9u64, after in 0..9u64) {
+        let got = verdict(&[Reading { volatile: Some(true), flushes: Some((before, after)) }]);
+        let want = if after > before { Flushes::Seen } else { Flushes::NotSeen };
+        prop_assert_eq!(got, want);
+    }
+}
+
+/// A data directory over one disk with a volatile cache and a flush count nothing moves.
+fn silent_disk() -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let d = Disk {
+        cache: Some(true),
+        counts: true,
+        moved: 0,
+        partition: false,
+    };
+    sysfs(&root.path().join("sys"), &data, &[d]);
+    (root, data)
+}
+
+/// Why: `refuse` keeps a node off a disk that drops its flushes; `warn` and `off` start it.
+/// The check's probe file is gone after, and its series are in the metrics.
+#[test]
+fn each_mode_does_as_it_says_with_a_disk_that_does_not_flush() {
+    let (root, data) = silent_disk();
+    let e = at_start(DiskCheck::Refuse, root.path(), &data).unwrap_err();
+    assert!(
+        e.to_string().contains("its flush count did not move"),
+        "{e}"
+    );
+    assert!(
+        at_start(DiskCheck::Off, root.path(), &data)
+            .unwrap()
+            .is_empty()
+    );
+    let found = at_start(DiskCheck::Warn, root.path(), &data).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].flushes, Flushes::NotSeen);
+    assert!(found[0].sync.is_some_and(|s| s > Duration::ZERO));
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+    let mut out = String::new();
+    render(&mut out, &found);
+    assert!(
+        out.contains("leader0_disk_flushes{dir=\"data\",flushes=\"not_seen\"} 1\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("leader0_disk_sync_seconds{dir=\"data\",method=\"fdatasync\"} "),
+        "{out}"
+    );
+    let mut none = String::new();
+    render(&mut none, &[]);
+    assert!(none.is_empty());
+}
+
+/// Why: where the check's own writes fail, `warn` starts (the log's first write decides) and
+/// `refuse` does not.
+#[test]
+fn a_write_of_the_check_that_fails_refuses_only_a_node_told_to() {
+    let (root, data) = silent_disk();
+    std::fs::create_dir(data.join(".disk-check")).unwrap();
+    let e = at_start(DiskCheck::Refuse, root.path(), &data).unwrap_err();
+    assert!(e.to_string().contains("a synced write in"), "{e}");
+    let found = at_start(DiskCheck::Warn, root.path(), &data).unwrap();
+    assert_eq!((found[0].flushes, found[0].sync), (Flushes::Unknown, None));
+    let mut out = String::new();
+    render(&mut out, &found);
+    assert!(!out.contains("leader0_disk_sync_seconds{"), "{out}");
+}
+
+/// Why: the log may be a volume of its own, and it is its disk that an acknowledgement rests
+/// on. `/dev/shm` is one, wherever the test's temporary directory is not.
+#[test]
+fn a_log_on_a_volume_of_its_own_is_checked_too() {
+    let data = tempfile::tempdir().unwrap();
+    let log = tempfile::tempdir_in("/dev/shm").unwrap();
+    let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+    assert_ne!(dev(data.path()), dev(log.path()), "set TMPDIR off /dev/shm");
+    symlink(log.path(), data.path().join("log")).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let found = at_start(DiskCheck::Warn, root.path(), data.path()).unwrap();
+    let dirs: Vec<&str> = found.iter().map(|c| c.dir).collect();
+    assert_eq!(dirs, ["data", "log"]);
+}
+
+/// Why: a node that serves checks its disk before it opens its log, and says in its metrics
+/// what it found; one merely opened (a restore, an embedder) does not look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_starts_to_serve_checks_its_disk() {
+    let (root, data) = silent_disk();
+    let mut c = NodeConfig::single(0, "a", data.clone(), "admin".into());
+    c.listen_tcp = None;
+    c.target_copies = 1;
+    c.disk_check_root = Some(root.path().into());
+    c.disk_check = DiskCheck::Refuse;
+    let e = LocalNode::start(c.clone()).await.err().expect("refused");
+    assert!(e.to_string().contains("disk check"), "{e}");
+    assert!(!data.join("log").exists(), "the node wrote its log first");
+    let opened = LocalNode::open(c.clone()).await.unwrap();
+    assert!(!opened.metrics().contains("leader0_disk_"));
+    opened.shutdown().await;
+    drop(opened);
+    c.disk_check = DiskCheck::Warn;
+    let node = LocalNode::start(c).await.unwrap();
+    let m = node.metrics();
+    assert!(
+        m.contains("leader0_disk_flushes{dir=\"data\",flushes=\"not_seen\"} 1\n"),
+        "{m}"
+    );
+    node.shutdown().await;
+}

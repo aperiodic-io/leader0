@@ -579,6 +579,8 @@ pub struct LocalNode<A: Addon = NoAddon> {
     gaps: parking_lot::Mutex<HashMap<LogId, u64>>,
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
+    /// The data directories' flushes as the start found them (`disk_check`; empty: not looked).
+    pub disks: Vec<crate::disk_check::Checked>,
     /// Compacted streams: key -> its newest event (see `Compacted`).
     pub compact: parking_lot::Mutex<HashMap<String, Compact>>,
     /// This node's writer log for consumer-position commits (a new epoch per boot).
@@ -1919,6 +1921,9 @@ mod props_control_timing;
 /// other, some dm-crypt.
 #[cfg(test)]
 mod props_volume;
+
+#[cfg(test)]
+mod props_disk_check;
 
 #[cfg(test)]
 mod props_damage;

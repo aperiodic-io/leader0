@@ -302,6 +302,7 @@ impl<A: Addon> LocalNode<A> {
     /// ingest per stream, copies, the volume, memory, requests and identity.
     fn render_ops(&self, out: &mut String) {
         use std::fmt::Write;
+        crate::disk_check::render(out, &self.disks);
         let w = &self.wal.stats;
         out.push_str("# TYPE leader0_append_seconds histogram\n");
         for (h, o) in self.append_seconds.iter().zip(OUTCOMES) {
