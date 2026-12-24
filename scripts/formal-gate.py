@@ -51,7 +51,7 @@ EXEMPT = {
 # What a build `--without` a feature holds (ci.yml's test-leader0, the design notes §6.5): the
 # formal-coverage job judges every other crate's lines
 WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cluster/src/", "clients/rust/src/")
-DECLARATIONS = {"crates/cluster/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/lib.rs"}
+DECLARATIONS = {"crates/cluster/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/import.rs", "crates/wire/src/lib.rs"}
 
 
 def hits(lcov):

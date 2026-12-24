@@ -158,8 +158,7 @@ impl<A: Addon> LocalNode<A> {
     /// silent.
     ///
     /// Not a snapshot: a stream created or deleted while a caller pages may or may not be
-    /// named. Limitation: the peers are asked one after another, as a delete asks them; at once
-    /// if a list is ever slow.
+    /// named.
     pub async fn streams(
         &self,
         prefix: &str,

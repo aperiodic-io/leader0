@@ -718,6 +718,7 @@ l0_status l0_producer_at(l0_client *c, const char *stream, const char *writer, u
     p->c = c;
     p->epoch = epoch;
     p->next = next_seq;
+    p->copies = copies_of(c, 0);
     p->codec = (l0_features() & L0_FEATURE_ZSTD) ? L0_CODEC_ZSTD : L0_CODEC_NONE;
     *out = p;
     return L0_OK;
@@ -777,11 +778,12 @@ static void home(l0_producer *p) {
     l0_client *c = p->c;
     if (p->asked) return;
     p->home = l0_preferred(c, p->stream);
-    p->copies = (uint8_t)(c->n < 2 ? c->n : 2);
     size_t *its = calloc(c->n, sizeof *its), k, total;
     bool dedup;
     if (!its) return;
-    if (!readers(c, p->stream, p->home, its, &k, &total, &dedup)) {
+    bool named = readers(c, p->stream, p->home, its, &k, &total, &dedup);
+    if (total) p->copies = (uint8_t)(total < 2 ? total : 2); /* (by whatever names; what a node said stands) */
+    if (!named) {
         free(its);
         return; /* (asked again by the next flush) */
     }
@@ -791,7 +793,6 @@ static void home(l0_producer *p) {
     key[sl] = 0;
     memcpy(key + sl + 1, p->writer, wl);
     p->home = dedup || k < 2 ? its[0] : its[l0_xxh3_64(key, sl + 1 + wl) % k];
-    p->copies = (uint8_t)(total < 2 ? total : 2);
     p->asked = true;
     free(its);
 }
@@ -1021,14 +1022,14 @@ l0_status l0_producer_flush(l0_producer *p) {
 
 /* The stream's nodes as the first node that answers from `start` has them (`nodesOf`), as
  * indexes of this client's: into its[] (c->n of them at most), *k how many; *total how many the
- * stream has; *dedup whether they keep a dedup window. Without an answer (false) every node of
- * the client's, from start. */
+ * stream has (0: no node said); *dedup whether they keep a dedup window. If none names one this
+ * client has (false), every node of the client's, from start. */
 static bool readers(l0_client *c, const char *stream, size_t start, size_t *its, size_t *k, size_t *total,
                     bool *dedup) {
     buf req = {0};
     jdoc d;
     size_t asked;
-    *k = 0;
+    *k = *total = 0;
     if (dedup) *dedup = false;
     ctl_stream(&req, "nodes", stream);
     if (control(c, start, &req, &d, &asked) == L0_OK) {
@@ -1052,7 +1053,7 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
     buf_free(&req);
     if (*k == 0) {
         for (size_t i = 0; i < c->n; i++) its[i] = (start + i) % c->n;
-        *k = *total = c->n;
+        *k = c->n;
         return false;
     }
     /* (the one asked first, first) */
@@ -1068,6 +1069,27 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
 
 /* need: as many of n nodes as meet every two a batch is acknowledged on (n - min(n, 2) + 1) */
 static size_t need_of(size_t n) { return n - (n < 2 ? n : 2) + 1; }
+
+/* What an error says of a stream's nodes this client was not given, into s; nothing if it has all. */
+static const char *not_given(char s[128], size_t known, size_t total) {
+    s[0] = 0;
+    if (known < total)
+        snprintf(s, 128, " (the stream has %zu nodes, and this client was given the addresses of %zu)", total, known);
+    return s;
+}
+
+/* The nodes to ask for what every acknowledged batch is in, and how many must answer (the return):
+ * of the stream's `total` nodes, all but one (0: no node said, and it is on *k). its[] first; the client's others too, if the stream
+ * has more nodes than those (one this client was not given, or knows by another name): one that does
+ * not hold the stream passes a read on, and gives no "nothing more" and no newest values. */
+static size_t quorum(const l0_client *c, size_t *its, size_t *k, size_t total) {
+    for (size_t i = 0, known = *k; known < total && i < c->n; i++) {
+        size_t j = 0;
+        while (j < known && its[j] != i) j++;
+        if (j == known && *k < c->n) its[(*k)++] = i;
+    }
+    return need_of(total ? total : *k);
+}
 
 /* ---- positions ---- */
 
@@ -1185,7 +1207,8 @@ struct l0_consumer {
     size_t node;
     uint64_t gen;
     bool has_gen;
-    size_t *nodes, nn, total;
+    size_t its;                            /* how many of nodes, the first, the stream's nodes name */
+    size_t *nodes, nn, known, total, need; /* the nodes asked (quorum), those of the stream it was given, how many must answer */
     uint64_t nodes_until;
 };
 
@@ -1272,16 +1295,21 @@ static l0_status poll_once(l0_consumer *r, uint32_t max_bytes, l0_events *out, s
         seterr(c, "leader0: a cursor of %zu writer logs: more than a node reads from", r->cursor.n);
         return L0_INVALID;
     }
-    if (r->nn == 0 || now_ms() >= r->nodes_until) {
-        readers(c, r->stream, r->node, r->nodes, &r->nn, &r->total, NULL);
+    bool asked = r->nn == 0 || now_ms() >= r->nodes_until;
+    if (asked) {
+        bool named = readers(c, r->stream, r->node, r->nodes, &r->nn, &r->total, NULL);
+        r->known = r->nn;
+        r->its = named ? r->nn : 0;
+        r->need = quorum(c, r->nodes, &r->nn, r->total);
         r->nodes_until = now_ms() + NODES_AGE_MS;
     }
     buf req = {0}, resp = {0};
     ctl_read_cursor(&req, r->stream, &r->cursor, max_bytes, false);
     if (req.oom) return L0_NOMEM;
-    size_t answered = 0, need = need_of(r->nn);
+    size_t answered = 0, need = r->need;
     l0_status st = L0_OK, last = L0_IO;
     for (size_t k = 0; k < r->nn; k++) {
+        if (k >= r->its && answered >= need) break; /* (the client's others: asked only for want of the stream's own) */
         size_t i = r->nodes[k];
         uint8_t kind;
         bool sent;
@@ -1299,13 +1327,18 @@ static l0_status poll_once(l0_consumer *r, uint32_t max_bytes, l0_events *out, s
             goto done;
         }
     }
-    r->nn = 0; /* (a node that did not answer may be one the stream has left: asked for again) */
+    /* (the next read asks where the stream is. Caught up by nodes it was told of before this read, it
+     * reads on, by one batch: the stream may be on more by now, and one of these be enough without
+     * an acknowledged batch, ListChange rule asks_again in crates/models/src/lists.rs) */
+    r->nn = 0;
     if (answered >= need) {
         l0_events_free(out);
+        *batches = !asked;
     } else {
-        char why[sizeof c->err];
+        char why[sizeof c->err], few[128];
         memcpy(why, c->err, sizeof why);
-        seterr(c, "leader0: a read of %s needs %zu nodes, %zu answered: %s", r->stream, need, answered, why);
+        seterr(c, "leader0: a read of %s needs %zu nodes, %zu answered%s: %s", r->stream, need, answered,
+               not_given(few, r->known, r->total), why);
         st = last ? last : L0_IO;
     }
 done:
@@ -1615,7 +1648,7 @@ l0_status l0_latest(l0_client *c, const char *stream, l0_entries *out) {
     if (!nodes) return L0_NOMEM;
     size_t start = l0_preferred(c, stream);
     readers(c, stream, start, nodes, &nn, &total, NULL);
-    size_t need = need_of(nn), answered = 0;
+    size_t known = nn, need = quorum(c, nodes, &nn, total), answered = 0;
     buf req = {0}, resp = {0};
     ctl_stream(&req, "latest", stream);
     jdoc docs[64];
@@ -1634,7 +1667,9 @@ l0_status l0_latest(l0_client *c, const char *stream, l0_entries *out) {
     buf_free(&req);
     buf_free(&resp);
     if (answered < need) {
-        seterr(c, "leader0: %zu of the %zu nodes needed answered for latest of %s", answered, need, stream);
+        char few[128];
+        seterr(c, "leader0: %zu of the %zu nodes needed answered for latest of %s%s", answered, need, stream,
+               not_given(few, known, total));
         for (size_t a = 0; a < answered; a++) json_free(&docs[a]);
         return L0_IO;
     }

@@ -33,8 +33,8 @@ fn add(lists: &mut Vec<Listed>, more: Vec<Listed>) {
 }
 
 /// A node's page, and whose it is, if that is what it answered.
-fn page_in(body: &[u8]) -> Option<(Page, PageOf)> {
-    match serde_json::from_slice(body).ok()? {
+fn page_in(r: ControlResp) -> Option<(Page, PageOf)> {
+    match r {
         ControlResp::Streams { names, more, of } => Some(((names, more), of?)),
         _ => None,
     }
@@ -72,30 +72,31 @@ impl Listing {
         self.lists.len() > 1
     }
 
-    /// The next node to ask this round: of any list, at each address one gave it (a config
-    /// names its own node with none: that node named the list, so it was asked).
-    fn next(&self, me: u32) -> Option<Member> {
+    /// The nodes to ask next this round, all at once: those left of any list, at each address one
+    /// gave them (a config names its own node with none: that node named the list, so it was
+    /// asked). None: the round is over.
+    fn to_ask(&self, me: u32) -> Vec<Member> {
         let nodes = (self.lists.iter().chain(&self.before)).flat_map(|l| &l.nodes);
         let asked = |n: &Member| self.asked.contains_key(&(n.id, n.addr.clone()));
-        (nodes.filter(|n| n.id != me && !n.addr.is_empty()))
-            .find(|n| !asked(n))
-            .cloned()
+        let left = nodes.filter(|n| n.id != me && !n.addr.is_empty() && !asked(n));
+        let left: BTreeMap<_, _> = left.map(|n| ((n.id, &n.addr), n)).collect();
+        left.into_values().cloned().collect()
     }
 
     /// Every node of the round was asked: whether the pages are the whole answer, or another
     /// round is to come. An error if a stream may be on silent nodes alone, by any of the lists
     /// (rule `each_list`) that a node goes by, of the newest two versions: all nodes but one have
     /// settled from an older one, which may name nodes long gone. As many rounds as lists (rule
-    /// `rounds`), the configs' for one: they place nothing a newer one moves (Placement rule
-    /// `config_unsettled`).
+    /// `rounds`; two of one version are two), the configs' for one: they place nothing a newer one
+    /// moves (Placement rule `config_unsettled`).
     fn round_ends(&mut self) -> Result<bool> {
         let answered: BTreeSet<u32> = (self.asked.iter().filter(|a| *a.1))
             .map(|a| a.0.0)
             .collect();
-        let versions: BTreeSet<u64> = (self.lists.iter().chain(&self.before))
-            .map(|l| l.version)
+        let lists: BTreeSet<(u64, u64)> = (self.lists.iter().chain(&self.before))
+            .map(|l| if l.version == 0 { (0, 0) } else { key(l) })
             .collect();
-        let newest = versions.last().copied().unwrap_or_default();
+        let newest = lists.last().map_or(0, |k| k.0);
         for l in self
             .lists
             .iter()
@@ -112,7 +113,7 @@ impl Listing {
         }
         self.asked.clear();
         self.rounds += 1;
-        Ok(self.rounds >= versions.len())
+        Ok(self.rounds >= lists.len())
     }
 }
 
@@ -142,10 +143,26 @@ impl<T: Tenancy> NodeOf<T> {
             let changing = all.changing();
             let here = self.page_of((&prefix, &after, limit), changing).await?;
             all.hears(me, "", Some(here));
-            while let Some(n) = all.next(me) {
-                let answer = self.asks_page(&n, &mut peers, &q(all.changing())).await;
-                let answer = answer.inspect_err(|e| tracing::debug!("node {}: {e:#}", n.id));
-                all.hears(n.id, &n.addr, answer.ok());
+            loop {
+                let nodes = all.to_ask(me);
+                if nodes.is_empty() {
+                    break;
+                }
+                let q = [q(all.changing())];
+                let (mut of, mut to) = (vec![], vec![]);
+                for n in nodes {
+                    match self.peer_at(&n, &mut peers) {
+                        Ok(p) => (of.push(n), to.push(p)).1,
+                        // (an address this node cannot dial, by another's list: silent)
+                        Err(e) => {
+                            tracing::debug!("node {}: {e:#}", n.id);
+                            all.hears(n.id, &n.addr, None);
+                        }
+                    }
+                }
+                for (n, mut said) in of.iter().zip(self.ask_peers(&to, &q).await) {
+                    all.hears(n.id, &n.addr, said.pop().and_then(page_in));
+                }
             }
             if all.round_ends()? {
                 return Ok(merge_pages(all.pages, limit as usize));
@@ -153,23 +170,14 @@ impl<T: Tenancy> NodeOf<T> {
         }
     }
 
-    /// The page of the node at `n`'s address, and whose it is.
-    async fn asks_page(
-        &self,
-        n: &Member,
-        peers: &mut Vec<Arc<Peer>>,
-        q: &Control,
-    ) -> Result<(Page, PageOf)> {
-        let p = match peers.iter().find(|p| p.cfg == *n) {
-            Some(p) => p.clone(),
-            None => {
-                let new = peers_of(&self.local.cfg, std::slice::from_ref(n), &[])?;
-                peers.extend(new.iter().cloned());
-                new.into_iter().next().context("this node")?
-            }
-        };
-        let f = self.peer_control(&p, q).await?;
-        page_in(&f.body).context("not a page of streams")
+    /// Node `n`, not this one, as a peer: of `peers`, or added to them.
+    fn peer_at(&self, n: &Member, peers: &mut Vec<Arc<Peer>>) -> Result<Arc<Peer>> {
+        if let Some(p) = peers.iter().find(|p| p.cfg == *n) {
+            return Ok(p.clone());
+        }
+        let new = peers_of(&self.local.cfg, std::slice::from_ref(n), &[])?;
+        peers.extend(new.iter().cloned());
+        new.into_iter().next().context("this node")
     }
 
     /// This node's own page, and the lists it goes by: the one it goes by and those since it last
@@ -247,6 +255,11 @@ mod model_list_streams {
                 before,
             },
         )
+    }
+
+    /// One of the nodes to ask next: these tests hear them one by one.
+    fn next(all: &Listing, me: u32) -> Option<Member> {
+        all.to_ask(me).into_iter().next()
     }
 
     fn ids(l: &Listed) -> Vec<u32> {
@@ -389,12 +402,20 @@ mod model_list_streams {
             let mut counted: Vec<Listed> = vec![];
             let whole = loop {
                 all.hears(asked, "", Some(c.answers(asked, (0, 0), all.changing())));
-                while let Some(n) = all.next(asked) {
+                // (asked at once, told what was heard till then, and they answer in any order)
+                let (mut out, mut changing) = (vec![], false);
+                loop {
+                    if out.is_empty() {
+                        (out, changing) = (all.to_ask(asked), all.changing());
+                    }
+                    if out.is_empty() {
+                        break;
+                    }
                     let (steps, down) = between.next().unwrap_or_default();
+                    let n = out.remove(steps.len() % out.len());
                     for (what, n, other) in steps {
                         c.step(what, n, other);
                     }
-                    let changing = all.changing();
                     down.then(|| silent.insert(n.id));
                     all.hears(n.id, &n.addr, (!down).then(|| c.answers(n.id, have, changing)));
                 }
@@ -438,7 +459,7 @@ mod model_list_streams {
             all.hears(0, "", Some(says(0, &[], &mine)));
             assert!(!all.changing());
             let mut asked = vec![];
-            while let Some(n) = all.next(0) {
+            while let Some(n) = next(&all, 0) {
                 asked.push(n.id);
                 all.hears(n.id, &n.addr, Some(says(n.id, &[], &theirs)));
             }
@@ -446,6 +467,29 @@ mod model_list_streams {
             asked.dedup();
             assert_eq!(asked[..2], [1, 2]);
             assert!(all.round_ends().unwrap());
+        }
+    }
+
+    /// Why: two lists of one version are two: two operators gave one each. A stream may move
+    /// between them while the nodes are asked, so there are two rounds; and in the second the nodes
+    /// are told that the list changes, and name the one they settled from, whose nodes count
+    /// for one more.
+    #[test]
+    fn two_lists_of_one_version_are_two_rounds() {
+        let (mine, theirs) = (list(3, &[0, 1, 2], 2), list(3, &[0, 1], 2));
+        let mut all = Listing::default();
+        for (told, over) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(all.changing(), told);
+            all.hears(0, "", Some(says(0, &[], std::slice::from_ref(&mine))));
+            let wave = all.to_ask(0);
+            assert_eq!(wave.len(), 2, "both at once");
+            for n in wave {
+                let goes_by = if n.id == 1 { &theirs } else { &mine };
+                let (page, mut of) = says(n.id, &[], std::slice::from_ref(goes_by));
+                of.before = told.then(|| list(2, &[0, 1, 2], 2));
+                all.hears(n.id, &n.addr, Some((page, of)));
+            }
+            assert_eq!(all.round_ends().unwrap(), over);
         }
     }
 
@@ -533,14 +577,12 @@ mod model_list_streams {
             more: true,
             of,
         };
-        let body = |r| serde_json::to_vec(&r).unwrap();
         assert_eq!(
-            page_in(&body(page(Some(of.clone())))),
+            page_in(page(Some(of.clone()))),
             Some(((vec!["s".into()], true), of))
         );
-        assert_eq!(page_in(&body(page(None))), None, "whose it is not said");
-        assert_eq!(page_in(&body(ControlResp::Deleted { epoch: 1 })), None);
-        assert_eq!(page_in(b"{"), None);
+        assert_eq!(page_in(page(None)), None, "whose it is not said");
+        assert_eq!(page_in(ControlResp::Deleted { epoch: 1 }), None);
     }
 
     /// Why: a machine may take over the address of one that is gone, as another node. What it
@@ -551,7 +593,7 @@ mod model_list_streams {
         for (two_answers, whole) in [(true, true), (false, false)] {
             let mut all = Listing::default();
             all.hears(0, "", Some(says(0, &[], &[list(1, &[0, 1, 2], 2)])));
-            while let Some(n) = all.next(0) {
+            while let Some(n) = next(&all, 0) {
                 let its = match n.id {
                     1 => Some(says(5, &[], &[])),
                     _ => two_answers.then(|| says(2, &["s"], &[])),
@@ -606,7 +648,7 @@ mod model_list_streams {
             let mut all = Listing::default();
             loop {
                 all.hears(0, "", Some(c.answers(0, (0, 0), all.changing())));
-                while let Some(n) = all.next(0) {
+                while let Some(n) = next(&all, 0) {
                     let its = c.answers(n.id, have, all.changing());
                     all.hears(n.id, &n.addr, (Some(n.id) != silent).then_some(its));
                 }
@@ -636,7 +678,7 @@ mod model_list_streams {
             assert!(!done, "round {round}");
             all.hears(0, "", stays(0));
             let mut asked = vec![];
-            while let Some(n) = all.next(0) {
+            while let Some(n) = next(&all, 0) {
                 asked.push(n.id);
                 let its = match n.id {
                     1 => stays(1),
@@ -663,7 +705,7 @@ mod model_list_streams {
             let old = list(version, &[0, 1, 4, 5], 2);
             let mut all = Listing::default();
             all.hears(0, "", Some(says(0, &["s"], std::slice::from_ref(&now))));
-            while let Some(n) = all.next(0) {
+            while let Some(n) = next(&all, 0) {
                 let its = (n.id == 1).then(|| says(1, &[], &[now.clone(), old.clone()]));
                 all.hears(n.id, &n.addr, its);
             }
@@ -682,7 +724,7 @@ mod model_list_streams {
             for _ in 0..2 {
                 all.hears(0, "", Some(says(0, &[], &[new.clone(), old.clone()])));
                 let mut asked = 0;
-                while let Some(n) = all.next(0) {
+                while let Some(n) = next(&all, 0) {
                     let up = at_new && n.addr == new.nodes[1].addr;
                     all.hears(1, &n.addr, up.then(|| says(1, &[], &[])));
                     asked += 1;

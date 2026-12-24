@@ -107,12 +107,25 @@ impl<A: Addon> LocalNode<A> {
     fn admit_all(&self, streams: &[&str], level: Level) -> Result<Admitted> {
         let admitted = self.admissions.count(level);
         for stream in streams {
-            let held = self.ext().and_then(|x| x.suspended(stream));
+            let held = self.ext().and_then(|x| x.suspended(stream)?.level);
             ensure!(
                 held.is_none_or(|h| h < level),
                 "stream {stream:?} is suspended: ask again later"
             );
         }
+        Ok(admitted)
+    }
+
+    /// Admits a request of a copy into `stream` (`Import`), under the suspension its run made and
+    /// no other: counted as the writes are, so that a later run's suspension waits for it (the
+    /// Import model, `token`).
+    pub(super) fn admit_import(&self, stream: &str, token: Option<u64>) -> Result<Admitted> {
+        let admitted = self.admissions.count(Level::Writes);
+        let held = (self.ext()).and_then(|x| x.suspended(stream).filter(|s| s.level.is_some()));
+        ensure!(
+            held.map(|s| s.token) == token && token != Some(0),
+            "stream {stream:?} is not under the copy's token {token:?}: {held:?}"
+        );
         Ok(admitted)
     }
 
@@ -285,15 +298,32 @@ mod model {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(node.admissions_now(), 1);
-        *x.suspended.lock() = Some(Level::Writes);
         let now = Suspension {
             token: 1,
             level: Some(Level::Writes),
         };
+        *x.suspended.lock() = Some(now);
         assert!(!node.drained("a/", now, Duration::from_millis(50)).await);
         drop(held);
         assert!(before.await.unwrap());
         assert!(node.drained("a/", now, Duration::from_secs(10)).await);
+
+        // (a copy goes in under its own run's token, and is waited for as a write is)
+        for (suspended, token, goes) in [
+            (Some(now), Some(1), true),
+            (Some(now), Some(2), false),
+            (Some(now), None, false),
+            (None, None, true),
+            (None, Some(1), false),
+            (Some(Suspension { token: 0, ..now }), Some(0), false),
+            (Some(Suspension { level: None, ..now }), None, true),
+        ] {
+            *x.suspended.lock() = suspended;
+            let a = node.admit_import("a/s", token);
+            assert_eq!(a.is_ok(), goes, "{suspended:?} {token:?}");
+            assert_eq!(node.admissions_now(), goes as usize);
+        }
+        *x.suspended.lock() = Some(now);
 
         let read = control(serde_json::json!({"op": "latest", "stream": "a/s"}));
         let own_read = own(OwnerReq::Control {
@@ -312,7 +342,10 @@ mod model {
         );
         assert!(admitted(&node, read.clone(), Ident::Client).await);
         assert!(admitted(&node, own_read.clone(), Ident::Client).await);
-        *x.suspended.lock() = Some(Level::Reads);
+        *x.suspended.lock() = Some(Suspension {
+            token: 1,
+            level: Some(Level::Reads),
+        });
         assert!(!admitted(&node, read, Ident::Client).await);
         assert!(!admitted(&node, own_read, Ident::Client).await);
         assert!(!admitted(&node, floor.clone(), Ident::Client).await);
