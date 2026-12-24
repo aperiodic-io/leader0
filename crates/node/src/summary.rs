@@ -612,14 +612,9 @@ pub fn decode_checkpoint(b: &[u8]) -> Option<Checkpoint> {
     r.0.is_empty().then_some(c)
 }
 
-type Table = redb::ReadOnlyTable<&'static str, &'static [u8]>;
-
 /// What the handles of one database share.
 struct Shared {
     db: redb::Database,
-    /// The streams table as of the last commit, kept open between reads (a read transaction
-    /// per wake costs more than the read); dropped at each commit, so old pages are freed.
-    table: Mutex<Option<Table>>,
     /// Test fault injection: "summary:before_commit" fails a commit before it writes anything,
     /// "summary:after_commit" right after it is durable, "summary:read" every read.
     fail_at: Mutex<Option<&'static str>>,
@@ -742,10 +737,9 @@ impl Db {
             tx.open_table(crate::export::ids::MARKS).map_err(err)?;
         }
         tx.commit().map_err(err)?;
-        let (table, fail_at, reads, fence) = Default::default();
+        let (fail_at, reads, fence) = Default::default();
         Ok(Shared {
             db,
-            table,
             fail_at,
             reads,
             fence,
@@ -966,22 +960,14 @@ impl Db {
         self.s().reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The stream's summary, if it has one.
+    /// The stream's summary, if it has one. Its read of the database ends with it: one kept open
+    /// keeps every page freed since from being used again, and each write grows the file.
     pub fn stream(&self, stream: &str) -> Result<Option<StreamSum>> {
         self.fault("summary:read")?;
         (self.s().reads).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut t = lock(&self.s().table);
-        if t.is_none() {
-            *t = Some(
-                self.s()
-                    .db
-                    .begin_read()
-                    .map_err(err)?
-                    .open_table(STREAMS)
-                    .map_err(err)?,
-            );
-        }
-        let got = t.as_ref().expect("opened").get(stream).map_err(err)?;
+        let tx = self.s().db.begin_read().map_err(err)?;
+        let t = tx.open_table(STREAMS).map_err(err)?;
+        let got = t.get(stream).map_err(err)?;
         let refused = |b: &[u8]| {
             err(format!(
                 "the summary of stream {stream:?} does not decode ({})",
@@ -1320,7 +1306,6 @@ impl Db {
                 .map_err(err)?;
         }
         self.durable(tx).map_err(err)?;
-        *lock(&self.s().table) = None;
         self.fault("summary:after_commit")
     }
 }
@@ -1344,6 +1329,28 @@ mod props {
             closing.join().unwrap();
             again.unwrap();
         }
+    }
+
+    /// Why: each write of an owned stream's copy puts its record on new pages and frees the old
+    /// ones, and a stream woken before it kept a read open, so that none was used again until the
+    /// next checkpoint: the file, and the RAM that holds its pages, grew with every write. (Failed
+    /// first: 2,000 writes of 4 KiB after a wake left a file of MiBs.) Whatever is read before the
+    /// writes, the file stays within a few times what it holds.
+    #[test]
+    fn writes_after_a_wake_use_the_pages_freed_before_them() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("streams.redb");
+        let db = Db::open(&p, 1 << 20).unwrap();
+        let len = || std::fs::metadata(&p).unwrap().len();
+        let write = |n: u32| {
+            let v = vec![n as u8; 4 << 10];
+            db.set_snapshots(&[("s".into(), v)]).unwrap();
+        };
+        (0..200).for_each(write);
+        let before = len();
+        assert!(db.stream("s").unwrap().is_none(), "a wake reads");
+        (0..2_000).for_each(write);
+        assert!(len() <= before * 2, "{} from {before} bytes", len());
     }
 
     /// How many pages of the file at `path` the page cache holds, of how many (`mincore` over

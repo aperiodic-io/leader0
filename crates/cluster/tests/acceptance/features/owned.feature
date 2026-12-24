@@ -446,3 +446,18 @@ Feature: An owned stream has one owner, who numbers its events densely
     When owner "first" takes stream "session-12" over
     And owner "first" appends 1 events of 5120 KiB to stream "session-12"
     Then owner "first" reads every acknowledged event of stream "session-12" at its number, 1 of them
+
+  @community
+  Scenario: An owner's writes do not grow the node's database once a stream was read back from it
+    Each of an owner's appends writes its stream's record again. The database uses the pages of
+    the records before for the next ones, whatever was read from it meanwhile (before: from the
+    first idle stream read until the next checkpoint, up to 10 s, every append grew the file).
+    Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 1 MiB segments and:
+      | hot_streams_bytes     | 1048576 |
+      | retention_interval_ms | 3600000 |
+    When 5000 streams named "m/" each get a batch of 100 bytes with 1 copy, 512 in flight
+    And owner "first" takes stream "session-9" over
+    Then 100 of those streams, read in random order from node 0, each hold their batch
+    And the size of node 0's streams database is noted
+    When owner "first" appends 1000 events to stream "session-9"
+    Then node 0's streams database is at most 8 MiB larger than noted
