@@ -12,6 +12,7 @@ pub use leader0_wire::chunks;
 pub use leader0_wire::client;
 pub mod consensus;
 pub mod control;
+pub mod import;
 pub use leader0_node::dedup;
 pub use leader0_node::metrics;
 pub mod node;

@@ -30,6 +30,9 @@
 //!   and reads the durable record, including its fence.
 //! - `StaleCompletion` (`Persisted`/`PersistFailed` with an id of another incarnation): a
 //!   completion arrives after a restart; it must not release a reply of this incarnation.
+//! - `Sync` (`Wal::sync`, and the deferred fsync of write caching): the batch a handed copy came
+//!   with, written as the copy arrives (`LocalNode::store_local`), is on disk. A crash takes one
+//!   that is not.
 //! - `Cancel`: the request's future is dropped while its write may be in flight; the RAM
 //!   fence raised before the durable step stays raised, and no reply is released.
 //!
@@ -48,6 +51,8 @@
 //! - `CancelledNoReply`: a cancelled request releases no reply.
 //! - `NoWriteAnswer`: an answer that stores nothing is identical to the answer the
 //!   persisting path gives for the same staged record.
+//! - `GoneHeld`: a record that says its log is held (`Copy::gone`, a handed copy's word) is of a
+//!   node that has the batch, a crash included.
 //!
 //! Each rule is a switch, and each off config fails its named invariant:
 //! - `persist_before_reply`: `MC_owned_replica_reply_first` (`ReplyAfterPersist`).
@@ -58,6 +63,8 @@
 //! - `early_fence`: `MC_owned_replica_late_fence` (`CancelledFence`).
 //! - `cancel_drops`: `MC_owned_replica_cancelled_reply` (`CancelledNoReply`).
 //! - `no_write_staged`: `MC_owned_replica_no_write_stale` (`NoWriteAnswer`).
+//! - `sync_before_gone`: `MC_owned_replica_gone_unsynced` (`GoneHeld`): the log syncs before a
+//!   gone point's record is written.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -72,6 +79,8 @@ struct Copy {
     acked: u8,
     /// One past the checkpoint (0: none).
     ckpt: u8,
+    /// The log counts as held to its end (`Copy::gone`).
+    gone: bool,
     /// The copy left when a stream is given up: its fence alone.
     given_up: bool,
 }
@@ -106,6 +115,8 @@ enum Req {
         acked: u8,
         floor: u8,
     },
+    /// The copy of the log of epoch 1 handed over (`Control::Own`'s `handed`), after its batch.
+    Handed,
     Owned,
     Release,
 }
@@ -116,6 +127,7 @@ impl Req {
     fn fence_epoch(self) -> Option<u8> {
         match self {
             Req::Promise { epoch, .. } | Req::Own { epoch, .. } => Some(epoch),
+            Req::Handed => Some(1),
             Req::Owned | Req::Release => None,
         }
     }
@@ -123,7 +135,7 @@ impl Req {
 
 /// The requests the model offers: promises, an `Own` that takes a log and writes its mark,
 /// two tells (`batch` true: no write with a grown mark; false: a write) and a newer `Own`,
-/// a look and a release.
+/// a copy handed over, a look and a release.
 const REQS: &[Req] = &[
     Req::Promise { epoch: 1, floor: 0 },
     Req::Promise { epoch: 2, floor: 0 },
@@ -167,6 +179,7 @@ const REQS: &[Req] = &[
         acked: 0,
         floor: 0,
     },
+    Req::Handed,
     Req::Owned,
     Req::Release,
 ];
@@ -259,6 +272,7 @@ fn decide(req: Req, copy: Copy, rules: Rules) -> Decided {
                     len,
                     acked: 0,
                     ckpt: 0,
+                    gone: false,
                     given_up: false,
                 },
             };
@@ -280,6 +294,29 @@ fn decide(req: Req, copy: Copy, rules: Rules) -> Decided {
                 staged,
                 answer,
                 needs_persist,
+            }
+        }
+        // (`decide::accept`: the copy's own log, or a newer one than it has under any fence)
+        Req::Handed => {
+            if copy.log_epoch > 1 {
+                return Decided {
+                    staged: copy,
+                    answer: Answer::refused(copy, 1),
+                    needs_persist: false,
+                };
+            }
+            let staged = Copy {
+                fence: copy.fence.max(1),
+                log_epoch: 1,
+                len: 1,
+                acked: 1,
+                gone: true,
+                ..copy
+            };
+            Decided {
+                staged,
+                answer: Answer::ok(staged),
+                needs_persist: staged != copy,
             }
         }
         Req::Owned => Decided {
@@ -308,6 +345,7 @@ struct Rules {
     early_fence: bool,
     cancel_drops: bool,
     no_write_staged: bool,
+    sync_before_gone: bool,
 }
 
 const ALL: Rules = Rules {
@@ -319,6 +357,7 @@ const ALL: Rules = Rules {
     early_fence: true,
     cancel_drops: true,
     no_write_staged: true,
+    sync_before_gone: true,
 };
 
 /// A request's phase: received, decided (waiting to start its write), writing, or ready to
@@ -350,8 +389,17 @@ struct Inflight {
     record: Copy,
 }
 
+/// A handed copy's batch on the node.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Batch {
+    No,
+    Written,
+    Synced,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct State {
+    batch: Batch,
     /// The durable record (`Copy::encode` in `streams.redb`).
     disk: Copy,
     /// The host's in-RAM fence (`LocalNode::owned_fences`).
@@ -382,6 +430,7 @@ struct State {
 impl Default for State {
     fn default() -> State {
         State {
+            batch: Batch::No,
             disk: Copy::default(),
             ram_fence: 0,
             stated_fence: 0,
@@ -437,8 +486,18 @@ impl Model for OwnedReplica {
                     stale_done: false,
                 });
                 t.next_seq = (s.next_seq + 1) % 2;
+                if req == Req::Handed && s.batch == Batch::No {
+                    t.batch = Batch::Written;
+                }
                 out.push(t);
             }
+        }
+
+        // `Sync`: what the request waits for, or the deferred fsync at any time.
+        if s.up && !s.failed && s.batch == Batch::Written {
+            let mut t = *s;
+            t.batch = Batch::Synced;
+            out.push(t);
         }
 
         if s.up && (!s.failed || !self.r.fail_fences) {
@@ -474,6 +533,7 @@ impl Model for OwnedReplica {
             // `Copies::writes`.
             if let Some(p) = s.pending.filter(|p| p.phase == DECIDED && p.needs_persist)
                 && s.inflight.is_none()
+                && (!self.r.sync_before_gone || !p.staged.gone || s.batch == Batch::Synced)
             {
                 let mut t = *s;
                 t.inflight = Some(Inflight {
@@ -617,6 +677,9 @@ impl Model for OwnedReplica {
             t.ram_fence = 0;
             t.next_seq = 0;
             t.failed = false;
+            if s.batch == Batch::Written {
+                t.batch = Batch::No;
+            }
             if let Some(f) = s.inflight {
                 t.ghost = Some(f.id);
             }
@@ -671,6 +734,9 @@ impl Model for OwnedReplica {
         if s.no_write_diff {
             return Err("NoWriteAnswer");
         }
+        if s.disk.gone && s.batch == Batch::No {
+            return Err("GoneHeld");
+        }
         Ok(())
     }
 }
@@ -698,6 +764,7 @@ config!(cfg_failed_answers, fail_fences);
 config!(cfg_late_fence, early_fence);
 config!(cfg_cancelled_reply, cancel_drops);
 config!(cfg_no_write_stale, no_write_staged);
+config!(cfg_gone_unsynced, sync_before_gone);
 
 pub fn cases() -> Vec<Case> {
     let case = |name, expect, run: fn() -> CheckResult| Case {
@@ -750,6 +817,11 @@ pub fn cases() -> Vec<Case> {
             Some("NoWriteAnswer"),
             cfg_no_write_stale,
         ),
+        case(
+            "owned_replica/MC_owned_replica_gone_unsynced",
+            Some("GoneHeld"),
+            cfg_gone_unsynced,
+        ),
     ]
 }
 
@@ -763,46 +835,51 @@ mod tests {
     #[test]
     fn the_owned_replica_model_holds_and_each_rule_is_needed() {
         let expected = [
-            ("owned_replica/MC_owned_replica", None, 25_192),
+            ("owned_replica/MC_owned_replica", None, 87_613),
             (
                 "owned_replica/MC_owned_replica_reply_first",
                 Some("ReplyAfterPersist"),
-                90,
+                113,
             ),
             (
                 "owned_replica/MC_owned_replica_forgot_fence",
                 Some("RecoveredFence"),
-                557,
+                838,
             ),
             (
                 "owned_replica/MC_owned_replica_old_append",
                 Some("OlderAppendRefused"),
-                2_617,
+                4_728,
             ),
             (
                 "owned_replica/MC_owned_replica_stale_completion",
                 Some("StaleNoReply"),
-                1_605,
+                2_633,
             ),
             (
                 "owned_replica/MC_owned_replica_failed_answers",
                 Some("FailedFences"),
-                178,
+                244,
             ),
             (
                 "owned_replica/MC_owned_replica_late_fence",
                 Some("CancelledFence"),
-                44,
+                51,
             ),
             (
                 "owned_replica/MC_owned_replica_cancelled_reply",
                 Some("CancelledNoReply"),
-                94,
+                108,
             ),
             (
                 "owned_replica/MC_owned_replica_no_write_stale",
                 Some("NoWriteAnswer"),
-                1_201,
+                1_842,
+            ),
+            (
+                "owned_replica/MC_owned_replica_gone_unsynced",
+                Some("GoneHeld"),
+                404,
             ),
         ];
         let all = cases();

@@ -273,6 +273,7 @@ pub async fn answers(w: &Mesh, i: usize) -> bool {
     let req = Control::CursorAt {
         stream: "nobody".into(),
         time_ms: 0,
+        settled: false,
     };
     let body = Bytes::from(serde_json::to_vec(&req).unwrap());
     let ask = async {
@@ -449,6 +450,7 @@ pub async fn every_end(w: &mut Mesh, i: usize) {
             let q = Control::CursorAt {
                 stream: format!("{prefix}{j:08}"),
                 time_ms: u64::MAX,
+                settled: false,
             };
             let body = Bytes::from(serde_json::to_vec(&q).unwrap());
             let f = c.call(Kind::Control, body, Duration::from_secs(60)).await;

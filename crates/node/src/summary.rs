@@ -27,6 +27,9 @@ const CHECKPOINT: &str = "checkpoint";
 const ADOPTED: &str = "adopted";
 /// The list of nodes a cluster adopted (`Db::placement`; 11: was `placement.json`).
 const PLACEMENT: &str = "placement";
+/// Present from the database's creation (a new node's, or one's that lost its disk) until a
+/// cluster's node took its peers' fences (`Db::clear_unfenced`).
+const UNFENCED: &str = "unfenced";
 /// The faults a test injects into a carry (`Db::carry`): a crash before its commit, after it,
 /// and after the file's removal.
 pub(crate) const CARRY_STEPS: [&str; 3] = [
@@ -724,6 +727,12 @@ impl Db {
         // (with the allocator's state, as every commit: a kill before the start's checkpoint
         // must not cost the next start a walk of the whole file)
         let tx = write(&db).map_err(err)?;
+        // (in the write that makes the tables: a crash leaves neither or both)
+        let new = tx.list_tables().map_err(err)?.next().is_none();
+        if new {
+            let mut t = tx.open_table(META).map_err(err)?;
+            t.insert(UNFENCED, &[][..]).map_err(err)?;
+        }
         tx.open_table(STREAMS).map_err(err)?;
         tx.open_table(META).map_err(err)?;
         tx.open_table(RETIRED).map_err(err)?;
@@ -893,6 +902,19 @@ impl Db {
         self.fault("placement:write").map_err(anyhow::Error::msg)?;
         let tx = self.write()?;
         tx.open_table(META)?.insert(PLACEMENT, b)?;
+        Ok(self.durable(tx)?)
+    }
+
+    /// Whether the node started on an empty disk and has not yet taken its peers' fences.
+    pub fn unfenced(&self) -> anyhow::Result<bool> {
+        let tx = self.redb().begin_read()?;
+        Ok(tx.open_table(META)?.get(UNFENCED)?.is_some())
+    }
+
+    /// Records that it took them all, durably before it returns.
+    pub fn clear_unfenced(&self) -> anyhow::Result<()> {
+        let tx = self.write()?;
+        tx.open_table(META)?.remove(UNFENCED)?;
         Ok(self.durable(tx)?)
     }
 

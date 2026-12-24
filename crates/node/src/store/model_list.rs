@@ -157,8 +157,12 @@ fn a_page_of_the_list_reads_the_summaries_it_names_and_no_more() {
     assert!(ram.iter().all(|n| n.starts_with("z/")), "{ram:?}");
     let page = |limit| {
         let before = s.db.reads();
-        let (names, _) = s.streams("a/", "", limit, |_| None, 0).unwrap();
-        (names.len(), s.db.reads() - before)
+        let (names, more) = s.streams("a/", "", limit, |_| None, 0).unwrap();
+        let read = s.db.reads() - before;
+        // (and so a copy's list, which names those it holds nothing of too)
+        assert_eq!(s.known("a/", "", limit).unwrap(), (names.clone(), more));
+        assert_eq!(s.db.reads() - before, 2 * read);
+        (names.len(), read)
     };
     // the prefix's own name, then a/0 to a/2: the third says there are more
     assert_eq!(page(2), (2, 4));

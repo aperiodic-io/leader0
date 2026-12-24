@@ -242,6 +242,11 @@ impl<A: Addon> LocalNode<A> {
         let cluster = self.cluster;
         if f.kind != Kind::Control {
             edition_serves(f.kind, None, cluster)?;
+            if f.kind == Kind::Import {
+                self.allow(ident, Need::All)?;
+                let room = out.room(import::BYTES).await;
+                return Ok((self.import(f).await?, room));
+            }
             // an ack: a line, whatever was sent
             return Ok((self.serve_write(f, ident, body.map(Arc::new)).await?, None));
         }
@@ -281,6 +286,15 @@ impl<A: Addon> LocalNode<A> {
         if let Some((stream, x)) =
             (on_its_nodes(&c).zip(ext)).filter(|(s, x)| !mine && x.passes_on(ident, s))
         {
+            // (`own_end`, below: a client counts an end, and the newest values, as this node's)
+            ensure!(
+                !matches!(
+                    c,
+                    Control::CursorAt { settled: true, .. } | Control::Latest { .. }
+                ),
+                "this node does not hold stream {stream:?} by its list, and does not say its end or \
+                 its newest values"
+            );
             let request = f.body;
             drop(body);
             let room = out.room(answer_bound(&c)).await;
@@ -792,19 +806,9 @@ impl<A: Addon> LocalNode<A> {
             // crates/models/src/mesh_b.rs, MC_move_end_heard), and so does one that has not settled
             // since a list by which the stream was on more nodes (ListChange rule `fewer_silent`:
             // crates/models/src/lists.rs)
-            // (and one that started looks first, `restart_looks`)
-            if n == 0
-                && let Some(x) = self.ext()
-            {
-                x.look().await;
+            if n == 0 {
+                self.has_all(stream, "says nothing more of").await?;
             }
-            ensure!(
-                n > 0 || !self.ext().is_some_and(|x| x.unsettled(stream)),
-                "this node says nothing more of stream {stream:?}: it is new to it since it last \
-                 settled, or the stream was on more nodes then; or it has heard no peer since it \
-                 started, or goes by its config's list of nodes and has not heard a majority of \
-                 that list go by it"
-            );
             self.count(stream, |c| c.read_bytes += read as u64);
             return Ok(Frame::new(kind, id, body));
         }
@@ -825,6 +829,23 @@ impl<A: Addon> LocalNode<A> {
             self.count(&stream, |c| c.read_bytes += resp.len() as u64);
         }
         Ok(Frame::new(Kind::ControlResp, id, resp))
+    }
+
+    /// An error unless this node's answer about `stream` counts toward what every acknowledged
+    /// batch of it is in: a reader's "nothing more", its end, a compacted stream's newest values.
+    /// `says`: what it does not answer. (One that started looks first, `restart_looks`.)
+    async fn has_all(&self, stream: &str, says: &str) -> Result<()> {
+        let Some(x) = self.ext() else {
+            return Ok(());
+        };
+        x.clone().look().await;
+        ensure!(
+            !x.unsettled(stream),
+            "this node {says} stream {stream:?}: it is new to it since it last settled, or the \
+             stream was on more nodes then; or it has heard no peer since it started, or goes by \
+             its config's list of nodes and has not heard a majority of that list go by it"
+        );
+        Ok(())
     }
 
     pub async fn control(self: &Arc<Self>, c: Control, ident: Ident) -> Result<ControlResp> {
@@ -904,6 +925,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Suspend { .. }
             | Control::Suspension { .. }
             | Control::Lacks { .. }
+            | Control::Fences { .. }
             | Control::Inventory { .. }) => {
                 let x = self
                     .ext()
@@ -951,7 +973,14 @@ impl<A: Addon> LocalNode<A> {
                     newest: newest.into_iter().collect(),
                 }
             }
-            Control::CursorAt { stream, time_ms } => {
+            Control::CursorAt {
+                stream,
+                time_ms,
+                settled,
+            } => {
+                if settled {
+                    self.has_all(&stream, "does not say the end of").await?;
+                }
                 self.expire(&stream, crate::store::now_ms());
                 let mut gaps = match time_ms {
                     u64::MAX => vec![],
@@ -999,6 +1028,7 @@ impl<A: Addon> LocalNode<A> {
                         let end = Control::CursorAt {
                             stream: stream.clone(),
                             time_ms: u64::MAX,
+                            settled: false,
                         };
                         let body = Bytes::from(serde_json::to_vec(&end)?);
                         let x = self.ext().context("a stream of no node")?;
@@ -1064,6 +1094,7 @@ impl<A: Addon> LocalNode<A> {
                 }
             }
             Control::Latest { stream } => {
+                self.has_all(&stream, "gives no newest values of").await?;
                 // (a contested batch's puts, and what follows them in their log, read by no
                 // one: `contest`. Limitation: a key whose newest put is one reads as none, the put
                 // before it gone from the map; its other nodes' answers have it)

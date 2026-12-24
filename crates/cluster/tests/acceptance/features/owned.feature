@@ -432,6 +432,26 @@ Feature: An owned stream has one owner, who numbers its events densely
     And a new writer of stream "session/2" is refused by node 2
 
   @cluster
+  Scenario: A node that lost its data refuses a plain writer of a stream an owner holds
+    A stream's owner has every one of its nodes refuse plain writers from its takeover on. A node
+    whose data directory was lost forgot that till the owner wrote to it again or it settled, which
+    waits for every peer, and acknowledged a plain writer's batch, one copy. It asks its peers for
+    what owners have taken before it takes one: here with the node the owner writes through down.
+    Given a 3-node cluster with 1 MiB segments
+    When owner "first" takes stream "session-14" over
+    And owner "first" appends 2 events to stream "session-14"
+    And node 2 is stopped
+    And node 2's data directory is wiped
+    And node 0 is stopped
+    And node 2 is started
+    Then node 2 says it has heard its peers since it started, within 10 seconds
+    And a new writer of stream "session-14" is refused by node 2
+    When node 0 is started
+    And owner "second" takes stream "session-14" over
+    And owner "second" appends 2 events to stream "session-14"
+    Then owner "second" reads every acknowledged event of stream "session-14" at its number, 4 of them
+
+  @cluster
   Scenario: A new cluster's first appends are acknowledged
     Each node of a new cluster asks its peers for their list before its first acknowledgement:
     the first appends through each node, straight after the nodes start, are acknowledged.

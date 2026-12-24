@@ -17,6 +17,7 @@ mod delete;
 mod feed;
 mod feeds;
 pub use feeds::Feeds;
+mod import;
 mod listen;
 mod metrics;
 mod ownership;
@@ -139,6 +140,7 @@ pub fn kind_edition(k: Kind) -> Edition {
         | Kind::AppendMany
         | Kind::HashOnly
         | Kind::Owner
+        | Kind::Import
         | Kind::Push => Edition::Community,
     }
 }
@@ -149,7 +151,10 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Tenant { .. } | Control::Tenants => {
             Edition::Enterprise("the tenants' control plane")
         }
-        Control::Repair | Control::Inventory { .. } | Control::Lacks { .. } => {
+        Control::Repair
+        | Control::Inventory { .. }
+        | Control::Lacks { .. }
+        | Control::Fences { .. } => {
             Edition::Cluster("repair between nodes")
         }
         Control::Placement { .. } | Control::Place { .. } => {
@@ -332,7 +337,7 @@ pub mod ext {
         fn class_unknown(&self, stream: &str) -> bool;
         /// What is suspended of the stream (`control::Command::Suspend`), as far as this node
         /// knows.
-        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Level> {
+        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Suspension> {
             None
         }
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
@@ -720,7 +725,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// Whether a plain writer batch of `stream` is refused here: the node has a live owner
     /// fence for it above the stream's delete floor.
-    fn plain_write_refused(&self, stream: &str) -> bool {
+    pub fn plain_write_refused(&self, stream: &str) -> bool {
         let fence = self
             .owned_fences
             .read()
@@ -1701,6 +1706,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Scope { .. }
         | Control::ScopeOf { .. }
         | Control::Admit { .. }
+        | Control::Fences { .. }
         | Control::Lacks { .. } => Need::All,
     }
 }
@@ -1745,6 +1751,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Suspend { .. }
         | Control::Suspension { .. }
         | Control::Voters { .. }
+        | Control::Fences { .. }
         | Control::Lacks { .. } => None,
     }
 }
