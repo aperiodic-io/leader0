@@ -182,6 +182,7 @@ impl Nodes {
                 stream: name(i),
                 cursor: vec![("w".into(), 1, seqs[i].load(Relaxed) as u64)],
                 generation: 0,
+                missed: vec![],
             };
             async move { c.control(i % nodes, &at).await.map(drop) }
         };

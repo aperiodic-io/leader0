@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use crate::clock::epoch_nanos;
-pub use crate::cursor::{Cursor, now_ms};
+pub use crate::cursor::{Cursor, Missed, now_ms};
 pub use crate::proto::Event;
 
 /// What a call of the SDK failed with: a message and its causes (`{:#}` prints them all, and
@@ -314,8 +314,13 @@ pub type LatestOrder = (u64, String, u64, u64);
 
 /// A node's answer to `Control::Position`: the group's position, its record's order (one, or
 /// none: no position, or a node of peer protocol 7), and its generation (0 from a node before
-/// 9).
-pub type PositionAnswer = (Option<proto::WireCursor>, Vec<LatestOrder>, u64);
+/// 9), and the events its readers missed.
+pub type PositionAnswer = (
+    Option<proto::WireCursor>,
+    Vec<LatestOrder>,
+    u64,
+    cursor::Missed,
+);
 
 /// The group's position from nodes' answers to `Control::Position` (the Resume model's
 /// `quorum_read` and rule A, `ResumeLogs`' `LogFloor`): the join of those of the highest
@@ -325,17 +330,17 @@ pub type PositionAnswer = (Option<proto::WireCursor>, Vec<LatestOrder>, u64);
 fn newest_position(answers: Vec<(usize, PositionAnswer)>) -> PositionAnswer {
     let held = answers
         .into_iter()
-        .filter_map(|(_, (c, o, g))| Some((c?, o, g)));
-    let joined = held.reduce(|(ac, ao, ag), (bc, bo, bg)| {
-        let (g, c) = cursor::join_positions((ag, ac), (bg, bc));
+        .filter_map(|(_, (c, o, g, m))| Some((c?, o, g, m)));
+    let joined = held.reduce(|(ac, ao, ag, am), (bc, bo, bg, bm)| {
+        let (g, c, m) = cursor::join_positions((ag, ac, am), (bg, bc, bm));
         let order = match ag.cmp(&bg) {
             std::cmp::Ordering::Less => bo,
             std::cmp::Ordering::Greater => ao,
             std::cmp::Ordering::Equal => ao.into_iter().chain(bo).max().into_iter().collect(),
         };
-        (c, order, g)
+        (c, order, g, m)
     });
-    joined.map_or_else(Default::default, |(c, o, g)| (Some(c), o, g))
+    joined.map_or_else(Default::default, |(c, o, g, m)| (Some(c), o, g, m))
 }
 
 /// The nodes a consumer reads from, the one it last read from first: the stream's nodes,
@@ -528,13 +533,15 @@ impl Client {
     }
 
     async fn consumer_(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Consumer> {
-        let cursor = self.resolve(stream, group, start).await?;
+        let (cursor, missed) = self.resolve(stream, group, start).await?;
         let mut c = self.consumer_at(stream, cursor);
+        c.missed = missed;
         c.group = Some(group.into());
         Ok(c)
     }
 
     /// A consumer from a cursor the caller kept (an archiver keeps it in its own checkpoints).
+    /// Its kept `Consumer::missed` goes with it (`Consumer::set_missed`).
     pub fn consumer_at(&self, stream: &str, cursor: Cursor) -> Consumer {
         Consumer {
             client: self.clone(),
@@ -554,29 +561,35 @@ impl Client {
             rebuilt: false,
             gapped: vec![],
             dedup_cap: DEDUP_MAX_ENTRIES,
+            missed: Default::default(),
         }
     }
 
-    async fn resolve(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Cursor> {
+    async fn resolve(
+        &self,
+        stream: &str,
+        group: &str,
+        start: Start,
+    ) -> anyhow::Result<(Cursor, cursor::Missed)> {
         let at = |time_ms| Control::CursorAt {
             stream: stream.into(),
             time_ms,
             settled: false,
         };
         let c = match start {
-            Start::Beginning => return Ok(Cursor::new()),
+            Start::Beginning => return Ok(Default::default()),
             // (a start before an acknowledged event delivers it)
-            Start::End => return self.end_(stream, false).await,
+            Start::End => return Ok((self.end_(stream, false).await?, Default::default())),
             Start::Time(t) => at(t),
-            Start::Committed { or } => match self.position_(group, stream).await?.0 {
-                Some(w) => return Ok(cursor_from_wire(w, stream)),
-                None => return Box::pin(self.resolve(stream, group, *or)).await,
+            Start::Committed { or } => match self.position_(group, stream).await? {
+                (Some(w), .., missed) => return Ok((cursor_from_wire(w, stream), missed)),
+                _ => return Box::pin(self.resolve(stream, group, *or)).await,
             },
         };
         match self.control(self.preferred(stream), &c).await?.1 {
             ControlResp::Cursor {
                 cursor: Some(w), ..
-            } => Ok(cursor_from_wire(w, stream)),
+            } => Ok((cursor_from_wire(w, stream), Default::default())),
             r => bail!("unexpected {r:?}"),
         }
     }
@@ -611,8 +624,9 @@ impl Client {
                 cursor,
                 order,
                 generation,
+                missed,
                 ..
-            } => Some((cursor, order, generation)),
+            } => Some((cursor, order, generation, cursor::Missed::from_wire(missed))),
             _ => None,
         }))
         .await?;
@@ -665,8 +679,10 @@ impl Client {
     }
 
     async fn rewind_(&self, group: &str, stream: &str, cursor: &Cursor) -> anyhow::Result<()> {
-        let g = self.generation(group, stream).await? + 1;
-        self.send_commit(group, stream, cursor, g).await?;
+        // (what the group missed before `cursor` stays said)
+        let (.., g, missed) = self.position_(group, stream).await?;
+        let g = g + 1;
+        self.send_commit(group, stream, cursor, &missed, g).await?;
         (self
             .generations
             .lock()
@@ -677,14 +693,33 @@ impl Client {
 
     /// Stores `cursor` as `group`'s position on `stream`: a reader that reads ahead of what it
     /// has made durable (the archiver, until its upload is acknowledged) commits the cursor it
-    /// kept for the durable part instead of its consumer's.
+    /// kept for the durable part instead of its consumer's. It goes with the
+    /// `Consumer::missed` kept beside it (`commit_missed`).
     pub async fn commit(&self, group: &str, stream: &str, cursor: &Cursor) -> Result<()> {
-        self.commit_(group, stream, cursor).await.map_err(Error)
+        self.commit_missed(group, stream, cursor, &Default::default())
+            .await
     }
 
-    async fn commit_(&self, group: &str, stream: &str, cursor: &Cursor) -> anyhow::Result<()> {
+    /// `commit`, of a cursor whose consumer did not have what `missed` says (`Consumer::missed`).
+    pub async fn commit_missed(
+        &self,
+        group: &str,
+        stream: &str,
+        cursor: &Cursor,
+        missed: &cursor::Missed,
+    ) -> Result<()> {
+        (self.commit_(group, stream, cursor, missed).await).map_err(Error)
+    }
+
+    async fn commit_(
+        &self,
+        group: &str,
+        stream: &str,
+        cursor: &Cursor,
+        missed: &cursor::Missed,
+    ) -> anyhow::Result<()> {
         let g = self.generation(group, stream).await?;
-        self.send_commit(group, stream, cursor, g).await
+        self.send_commit(group, stream, cursor, missed, g).await
     }
 
     async fn send_commit(
@@ -692,12 +727,15 @@ impl Client {
         group: &str,
         stream: &str,
         cursor: &Cursor,
+        missed: &cursor::Missed,
         generation: u64,
     ) -> anyhow::Result<()> {
+        let wire = cursor_to_wire(cursor, stream);
         let c = Control::Commit {
             group: group.into(),
             stream: stream.into(),
-            cursor: cursor_to_wire(cursor, stream),
+            missed: missed.clone().of(&wire).to_wire(),
+            cursor: wire,
             generation,
         };
         match self.control(self.preferred(stream), &c).await?.1 {
@@ -2165,6 +2203,8 @@ pub struct Consumer<R: Rebuild = Plain> {
     gapped: Vec<usize>,
     /// The most ids its window holds (`set_dedup_max_entries`), below its nodes' cap.
     dedup_cap: u64,
+    /// What it is past and did not have (`missed`).
+    missed: cursor::Missed,
 }
 
 /// The most ids a consumer's dedup window holds by default (about 45 B each, about 45 MB), or
@@ -2258,37 +2298,16 @@ impl Seen {
         new
     }
 
-    /// Indexes the ids of `b`'s events before `to`, a batch a rebuild reads back. A chunked
-    /// consumer's (`logs`: what it holds of each log it reads back) are those of the events it
-    /// reads back whole: a last chunk whose first it does not have may be of an event it passed
-    /// over, and would hide a whole copy (rule `rebuild_complete`,
-    /// crates/models/src/chunked_read.rs). An owner's log holds its events raw (`take`).
-    fn index_back(
-        &mut self,
-        b: &Batch,
-        to: u64,
-        now: u64,
-        logs: Option<&mut std::collections::HashMap<LogId, Assembly>>,
-    ) -> anyhow::Result<()> {
-        let first = b.id.first_seq;
-        let Some(logs) = logs.filter(|_| b.id.log.writer != crate::proto::OWNER) else {
-            for k in (first..to).zip(b.keys()).filter_map(|(_, k)| k) {
-                self.index(k, now);
-            }
-            return Ok(());
-        };
-        let keys: Vec<Option<&[u8]>> = b.keys().collect();
-        let a = (logs.entry(b.id.log.clone())).or_insert_with(Assembly::deltas);
-        for e in b.try_events()?.into_iter().take_while(|e| e.seq < to) {
-            let key = keys[(e.seq - first) as usize];
-            if let Ok(Some(e)) = a.push(e)
-                && [WHOLE, LAST].contains(&e.payload[0])
-                && let Some(k) = key
-            {
+    /// Indexes the ids of `b`'s events before `to`, a batch a rebuild reads back, but for those
+    /// the consumer's position says it missed (rule `missed`, crates/models/src/chunked_read.rs):
+    /// a copy of one is one it has yet to deliver.
+    fn index_back(&mut self, b: &Batch, to: u64, now: u64, missed: &cursor::Missed) {
+        let log = &b.id.log;
+        for (seq, key) in (b.id.first_seq..to).zip(b.keys()) {
+            if let Some(k) = key.filter(|_| !missed.says(&log.writer, log.epoch, seq)) {
                 self.index(k, now);
             }
         }
-        Ok(())
     }
 
     /// `admit` that counts no copy: a rebuild's, which indexes what it reads back.
@@ -2503,7 +2522,6 @@ impl<R: Rebuild> Consumer<R> {
             }
         }
         let mut past = 0usize;
-        let mut logs = self.chunked.as_ref().map(|_| Default::default());
         while !back_to.is_empty() {
             let read = Control::ReadCursor {
                 stream: self.stream.clone(),
@@ -2542,9 +2560,7 @@ impl<R: Rebuild> Consumer<R> {
                     None => past += b.count as usize,
                     Some(&to) => {
                         let now = seen.at(times.as_deref(), nth);
-                        if seen.index_back(&b, to, now, logs.as_mut()).is_err() {
-                            return Back::Not;
-                        }
+                        seen.index_back(&b, to, now, &self.missed);
                         if b.end_seq() >= to {
                             back_to.remove(&b.id.log);
                         }
@@ -2605,6 +2621,7 @@ impl<R: Rebuild> Consumer<R> {
             rebuilt: self.rebuilt,
             gapped: self.gapped,
             dedup_cap: self.dedup_cap,
+            missed: self.missed,
         }
     }
 
@@ -2827,6 +2844,11 @@ impl<R: Rebuild> Consumer<R> {
                 }
                 continue;
             }
+            // (retention took what is between: rule `jumped`, crates/models/src/chunked_read.rs)
+            if b.id.first_seq > from {
+                let log = &b.id.log;
+                self.missed.jump(&log.writer, log.epoch, b.id.first_seq);
+            }
             let Some(logs) = self.chunked.as_mut().filter(|_| !owned) else {
                 // (a hook's position is `resume`)
                 self.resume.insert(b.id.log.clone(), b.end_seq());
@@ -2858,7 +2880,16 @@ impl<R: Rebuild> Consumer<R> {
                 // (a chunk before this one was a duplicate: the parts reader is told of the end)
                 out.extend(a.read_to(e.seq));
                 let i = (e.seq - b.id.first_seq) as usize;
+                let last = (e.payload.first() == Some(&LAST)).then_some(e.seq);
                 let mut whole = match a.push(e) {
+                    // (rule `missed`: its position says so, or a start would take it for one
+                    // delivered)
+                    Ok(None) => {
+                        if let Some(seq) = last {
+                            self.missed.add(&b.id.log.writer, b.id.log.epoch, seq);
+                        }
+                        None
+                    }
                     Ok(whole) => whole,
                     Err(e) => {
                         self.refused = self.refused.take().or(Some(e));
@@ -2896,6 +2927,20 @@ impl<R: Rebuild> Consumer<R> {
         }
     }
 
+    /// What is before `cursor` and the consumer did not have: events of several chunks it began
+    /// inside or read from a node that had lost their start, and what retention took before it
+    /// read it. `commit` stores it with the position; a caller that keeps `cursor` itself keeps
+    /// it beside that, both as of one moment.
+    pub fn missed(&self) -> &cursor::Missed {
+        &self.missed
+    }
+
+    /// The `missed` kept beside the cursor this consumer starts from: set it before the first
+    /// `poll`. Without it, a copy of an event it says is taken for one delivered, and skipped.
+    pub fn set_missed(&mut self, missed: cursor::Missed) {
+        self.missed = missed;
+    }
+
     /// Where the consumer's reads stand: past the chunks it holds of an event not yet whole,
     /// which `cursor` is not. For waiting on the stream's next batch (`Client::tail` from
     /// here wakes for a batch the consumer has not read); never a position to resume from.
@@ -2914,7 +2959,7 @@ impl<R: Rebuild> Consumer<R> {
             .as_deref()
             .context("a consumer_at has no group to commit to")?;
         self.client
-            .commit_(group, &self.stream, self.cursor())
+            .commit_(group, &self.stream, self.cursor(), &self.missed)
             .await
     }
 }
@@ -3039,15 +3084,18 @@ mod props {
                                         earlier: 0,
                                     },
                                     Control::Commit {
-                                        cursor, generation, ..
+                                        cursor,
+                                        generation,
+                                        missed,
+                                        ..
                                     } => {
+                                        let commit =
+                                            (generation, cursor, Missed::from_wire(missed));
                                         seen.lock().unwrap().push(generation);
                                         let mut kept = kept.lock().unwrap();
                                         let joined = match kept.take() {
-                                            Some(k) => {
-                                                cursor::join_positions(k, (generation, cursor))
-                                            }
-                                            None => (generation, cursor),
+                                            Some(k) => cursor::join_positions(k, commit),
+                                            None => commit,
                                         };
                                         *kept = Some(joined);
                                         ControlResp::Committed
@@ -3059,6 +3107,8 @@ mod props {
                                             cursor: kept.as_ref().map(|k| k.1.clone()),
                                             generation: kept.as_ref().map_or(0, |k| k.0),
                                             gaps: vec![],
+                                            missed: (kept.as_ref())
+                                                .map_or(vec![], |k| k.2.to_wire()),
                                         }
                                     }
                                     c => panic!("{c:?}"),
@@ -3094,6 +3144,33 @@ mod props {
         let back = Client::connect(&[&node], "t").unwrap();
         let p = back.position("g", "s").await.unwrap();
         assert_eq!((p.0, p.2), (Some(vec![("w".into(), 1, 2)]), 1));
+        // (what the group missed before where it is taken back to, it has still to have)
+        let mut missed = Missed::default();
+        missed.add("w", 1, 0);
+        missed.add("w", 1, 1);
+        reader
+            .commit_missed("g", "s", &at(2), &missed)
+            .await
+            .unwrap();
+        reader.rewind("g", "s", &at(1)).await.unwrap();
+        let (_, _, g, missed) = back.position("g", "s").await.unwrap();
+        assert_eq!(
+            (g, missed.to_wire()),
+            (2, vec![("w".into(), 1, 0, vec![0])])
+        );
+        // (and a consumer of the group commits where it is, and what it missed)
+        let or = Box::new(Start::End);
+        let mut c = (back.consumer("s", "g", Start::Committed { or }).await).unwrap();
+        assert_eq!(c.missed(), &missed);
+        (c.cursor, c.missed) = (at(6), Missed::default());
+        c.missed.jump("w", 1, 4);
+        c.commit().await.unwrap();
+        let (cursor, _, g, missed) = back.position("g", "s").await.unwrap();
+        assert_eq!((cursor, g), (Some(vec![("w".into(), 1, 6)]), 2));
+        // (joined with the event at 0, now below the floor)
+        assert_eq!(missed.to_wire(), vec![("w".into(), 1, 4, vec![])]);
+        let e = back.consumer_at("s", at(6)).commit().await.unwrap_err();
+        assert!(format!("{e:#}").contains("no group"), "{e:#}");
     }
 
     /// Why: a node that answers `end` with a kind no end has, or none, is not counted among those
@@ -3107,6 +3184,7 @@ mod props {
             order: vec![],
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         };
         for said in [ControlResp::Committed, none] {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3184,6 +3262,7 @@ mod props {
                                 cursor: Some(end.clone()),
                                 generation: 0,
                                 gaps: vec![],
+                                missed: vec![],
                             },
                             Control::Commit { cursor, .. } => {
                                 kept = Some(cursor);
@@ -3194,6 +3273,7 @@ mod props {
                                 cursor: kept.clone(),
                                 generation: 0,
                                 gaps: vec![],
+                                missed: vec![],
                             },
                             c => panic!("{c:?}"),
                         })
@@ -4699,9 +4779,6 @@ mod model_rebuild {
         /// as `Batches`, of a chunked producer: "a"'s copy of x a chunk of this tag, the others
         /// whole events
         Chunk(u8),
-        /// as `Chunk`, "a"'s batch a compressed block that does not decompress, under a checksum
-        /// that holds: no node takes one
-        ChunkDamaged,
     }
 
     /// When the timed node took "a"'s copy (ms), "b"'s a second later, "c"'s y a second after.
@@ -4731,20 +4808,6 @@ mod model_rebuild {
     fn tagged(writer: &str, key: &[u8], tag: u8) -> Bytes {
         let log = Batch::parse(keyed(writer, key)).unwrap().id.log;
         Batch::encode_keyed(&log, 0, &[(1, key, &[tag, b'p'][..])]).unwrap()
-    }
-
-    /// `tagged`'s whole event, compressed, its block's end overwritten.
-    fn damaged(writer: &str, key: &[u8]) -> Bytes {
-        let log = Batch::parse(keyed(writer, key)).unwrap().id.log;
-        let part = [&[crate::chunks::WHOLE][..], &[b'p'; 64]].concat();
-        let mut v = (Batch::encode_compressed(&log, 0, &[(1, key, &part)]).unwrap()).to_vec();
-        v.truncate(v.len() - 4);
-        let n = v.len();
-        v[n - 8..].fill(0xff);
-        v.extend(crc32c::crc32c(&v).to_le_bytes());
-        let b = Batch::parse(v.into()).unwrap();
-        assert!(b.try_events().is_err());
-        b.bytes
     }
 
     /// "a"'s batch at 1: x, then z.
@@ -4816,6 +4879,7 @@ mod model_rebuild {
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
                                                 generation: 0,
                                                 gaps: vec![],
+                                                missed: vec![],
                                             })
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
@@ -4828,6 +4892,7 @@ mod model_rebuild {
                                                 ]),
                                                 generation: 0,
                                                 gaps: vec![],
+                                                missed: vec![],
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
@@ -4835,6 +4900,7 @@ mod model_rebuild {
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
                                             generation: 0,
                                             gaps: vec![],
+                                            missed: vec![],
                                         }),
                                         (false, true) if matches!(read, Read::Timed) => {
                                             let by =
@@ -4844,6 +4910,7 @@ mod model_rebuild {
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
                                                 generation: 0,
                                                 gaps: vec![],
+                                                missed: vec![],
                                             })
                                         }
                                         (false, true) if let Read::Gap(from) = read => {
@@ -4856,6 +4923,7 @@ mod model_rebuild {
                                                 ]),
                                                 generation: 0,
                                                 gaps: vec![at("a", from)],
+                                                missed: vec![],
                                             })
                                         }
                                         // (a window from the epoch: a time of 0 gone by)
@@ -4870,6 +4938,7 @@ mod model_rebuild {
                                                 ]),
                                                 generation: 0,
                                                 gaps: vec![],
+                                                missed: vec![],
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
@@ -4877,12 +4946,14 @@ mod model_rebuild {
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
                                             generation: 0,
                                             gaps: vec![],
+                                            missed: vec![],
                                         }),
                                         (false, false) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
                                             gaps: vec![],
+                                            missed: vec![],
                                         }),
                                     }
                                 }
@@ -4940,7 +5011,6 @@ mod model_rebuild {
                                             vec![5, 0, 0, 0].into(),
                                         ),
                                         _ if past("a") && past("b") => batches(&[]),
-                                        Read::ChunkDamaged => batches(&[damaged("a", b"x")]),
                                         Read::Chunk(tag) => {
                                             let a = (!past("a")).then(|| tagged("a", b"x", tag));
                                             let b = tagged("b", b"x", crate::chunks::WHOLE);
@@ -4972,6 +5042,7 @@ mod model_rebuild {
                                             cursor: None,
                                             generation: 0,
                                             gaps: vec![],
+                                            missed: vec![],
                                         }),
                                         Read::Empty if past("a") => {
                                             batches(&[keyed("b", b"x"), keyed("c", b"y")])
@@ -5349,30 +5420,26 @@ mod model_rebuild {
         assert_eq!(r.duplicates_skipped(), 0);
     }
 
-    /// Why (rule `rebuild_complete`, crates/models/src/chunked_read.rs): a chunked consumer
-    /// resumed past the last chunk of an event whose first it cannot read back may never have
-    /// had the event: "b"'s whole copy is delivered. Past a copy read back whole, it is skipped.
+    /// Why (rule `missed`, crates/models/src/chunked_read.rs): a chunked consumer resumed past
+    /// the last chunk of an event had it, though retention took its first since: "b"'s copy is
+    /// skipped. Not if its position says it missed the event: "b"'s copy is delivered.
     #[tokio::test]
-    async fn a_chunked_rebuild_indexes_only_events_it_reads_back_whole() {
+    async fn a_chunked_rebuild_indexes_every_event_but_those_its_position_says_it_missed() {
         use crate::chunks::{LAST, WHOLE};
-        for (tag, want) in [(WHOLE, &["c"][..]), (LAST, &["b", "c"])] {
+        let mut a = Missed::default();
+        a.add("a", 1, 0);
+        for (tag, missed, want) in [
+            (WHOLE, Missed::default(), &["c"][..]),
+            (LAST, Missed::default(), &["c"]),
+            (LAST, a, &["b", "c"]),
+        ] {
             let mut r = opened_at(&node(100, Read::Chunk(tag), true).await, 1);
             r.set_chunked(true);
+            r.set_missed(missed);
             let evs = r.poll(1 << 20).await.unwrap();
             let from: Vec<_> = evs.iter().map(|e| e.writer.as_str()).collect();
             assert_eq!(from, want, "past a chunk of tag {tag}");
         }
-    }
-
-    /// Why (rule `whole`): a chunked consumer reads the events of what it reads back, not their
-    /// keys only. A batch it cannot read is no window: it waits, as for bytes that are no batch,
-    /// rather than let the later copy through.
-    #[tokio::test]
-    async fn a_chunked_rebuild_that_cannot_read_a_batch_delivers_nothing() {
-        let mut r = opened_at(&node(100, Read::ChunkDamaged, true).await, 1);
-        r.set_chunked(true);
-        let e = r.poll(1 << 20).await.unwrap_err();
-        assert!(format!("{e:#}").contains("waits"), "{e:#}");
     }
 
     /// Why (an earlier change's review): a consumer's window holds no more ids than its own cap (1M by
@@ -5680,7 +5747,7 @@ mod props_latest {
         ) {
             let asked: Vec<_> = answers.iter().enumerate().map(|(i, (c, g))| {
                 let cursor = c.as_ref().map(|c| c.iter().map(|(&e, &s)| ("w".to_string(), e, s)).collect());
-                (i, (cursor, vec![(i as u64, "w".to_string(), 1, 0)], *g))
+                (i, (cursor, vec![(i as u64, "w".to_string(), 1, 0)], *g, Missed::default()))
             }).collect();
             let top = answers.iter().filter(|a| a.0.is_some()).map(|a| a.1).max();
             let mut want: BTreeMap<u64, u64> = BTreeMap::new();
@@ -5707,6 +5774,7 @@ mod props_latest {
             order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         }
     }
 
@@ -5750,6 +5818,7 @@ mod props_latest {
             order: vec![],
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         })
         .await;
         for stale in [&behind, &nothing] {
@@ -5767,6 +5836,7 @@ mod props_latest {
                     Some(vec![("w".into(), 1, 18)]),
                     vec![(2, "w".into(), 1, 0)],
                     0,
+                    Missed::default(),
                 );
                 assert_eq!(client.position("g", "s").await.unwrap(), want, "{at:?}");
             }
@@ -7310,7 +7380,7 @@ mod model_chunked_read {
         let two = [cut("x", b"1"), cut("y", b"2")].concat();
         let b = Batch::parse(batch("a", 0, &two)).unwrap();
         let mut seen = Seen::new(60_000, 10);
-        (seen.index_back(&b, 1, 1, Some(&mut Default::default()))).unwrap();
+        seen.index_back(&b, 1, 1, &Default::default());
         assert!(!seen.admit(&dedup_key(b"x"), 1));
         assert!(seen.admit(&dedup_key(b"y"), 1));
     }
@@ -7337,7 +7407,7 @@ mod model_chunked_read {
         let raw = [(b"id".to_vec(), b"raw".to_vec())];
         let b = Batch::parse(batch(crate::proto::OWNER, 0, &raw)).unwrap();
         let mut seen = Seen::new(60_000, 10);
-        (seen.index_back(&b, 1, 1, Some(&mut Default::default()))).unwrap();
+        seen.index_back(&b, 1, 1, &Default::default());
         assert!(!seen.admit(b"id", 1));
     }
 
@@ -7356,10 +7426,11 @@ mod model_chunked_read {
             turns in prop::collection::vec(any::<prop::sample::Index>(), 60),
             polls in 1usize..5,
             restarts in prop::option::of(0usize..12),
+            late in any::<bool>(),
         ) {
             let payload = |i: usize| vec![i as u8; sizes[i]];
             let mut whole = vec![false; sizes.len()];
-            let mut logs = vec![];
+            let (mut logs, mut uncut) = (vec![], vec![]);
             for (w, events) in sent.iter().enumerate() {
                 let events: Vec<usize> = events.iter().map(|e| e.index(sizes.len())).collect();
                 let mut log = vec![];
@@ -7375,9 +7446,9 @@ mod model_chunked_read {
                 }
                 let batches: std::collections::VecDeque<Bytes> = (log.chunks(per_batch).enumerate())
                     .map(|(n, c)| batch(&format!("w{w}"), n * per_batch, c))
-                    .skip(cut_at / per_batch)
                     .collect();
-                logs.push(batches);
+                uncut.extend(batches.iter().cloned());
+                logs.push(batches.into_iter().skip(cut_at / per_batch).collect::<std::collections::VecDeque<_>>());
             }
             let mut read = vec![];
             for t in &turns {
@@ -7393,18 +7464,22 @@ mod model_chunked_read {
             while !read.is_empty() {
                 // another process goes on from its position, what that is past read back
                 if nth.next() == restarts {
-                    let at = c.cursor().clone();
+                    let (at, missed) = (c.cursor().clone(), c.missed().clone());
                     c = reader(false);
-                    let mut logs = Some(Default::default());
+                    c.set_missed(missed.clone());
+                    // (from a node that has yet to cut a log, or one that cut it as this one did)
+                    let to = |b: &Batch| at.get(&b.id.log).copied().unwrap_or(0);
+                    for b in if late { &uncut } else { &stored } {
+                        let b = Batch::parse(b.clone()).unwrap();
+                        if b.id.first_seq < to(&b) {
+                            let seen = c.seen.as_mut().unwrap();
+                            seen.index_back(&b, to(&b), wall_ms(), &missed);
+                        }
+                    }
                     read = stored.clone();
                     read.retain(|b| {
                         let b = Batch::parse(b.clone()).unwrap();
-                        let to = at.get(&b.id.log).copied().unwrap_or(0);
-                        if b.id.first_seq < to {
-                            let seen = c.seen.as_mut().unwrap();
-                            seen.index_back(&b, to, wall_ms(), logs.as_mut()).unwrap();
-                        }
-                        b.end_seq() > to
+                        b.end_seq() > to(&b)
                     });
                     (c.cursor, c.resume) = (at.clone(), at);
                     continue;

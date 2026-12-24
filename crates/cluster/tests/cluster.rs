@@ -4050,6 +4050,7 @@ mod props_placement {
             stream: stream.into(),
             cursor: vec![(writer.into(), 1, seq)],
             generation: 0,
+            missed: vec![],
         };
         let e = mc.control(out, &commit("nobody", 2)).await.unwrap_err();
         assert!(e.to_string().contains("names only writer logs"), "{e}");
@@ -8638,6 +8639,7 @@ mod props_list {
             stream: acme[0].clone(),
             cursor: vec![("w".into(), 1, 1)],
             generation: 0,
+            missed: vec![],
         };
         all.control(0, &commit).await.unwrap();
         let tenant = patient("acme");

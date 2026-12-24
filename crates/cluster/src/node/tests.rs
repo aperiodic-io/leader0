@@ -593,7 +593,7 @@ mod props_tokens {
                 Control::Read { stream: s(), from_time_us: 0, limit: 1 },
                 Control::ReadCursor { stream: s(), cursor: vec![], max_bytes: 1 << 10, times: false },
                 Control::CursorAt { stream: s(), time_ms: 0, settled: false },
-                Control::Commit { group: "g".into(), stream: s(), cursor: vec![("w".into(), 1, 1)], generation: 0 },
+                Control::Commit { group: "g".into(), stream: s(), cursor: vec![("w".into(), 1, 1)], generation: 0, missed: vec![] },
                 Control::Position { group: "g".into(), stream: s() },
                 Control::Latest { stream: s() },
                 Control::FetchLog { log: log(stream), from_seq: 0, max_bytes: 1 << 10, times: false, end: None },
@@ -685,6 +685,7 @@ mod props_tokens {
             stream: stream.into(),
             cursor: c,
             generation: 0,
+            missed: vec![],
         };
         control(node, ident, &c).await
     }
@@ -1095,6 +1096,7 @@ mod props_metrics {
             stream: "s/1".into(),
             cursor: vec![],
             generation: 0,
+            missed: vec![],
         };
         let f = Frame::new(
             Kind::Control,
@@ -10887,6 +10889,7 @@ mod props_counted {
                                         order: vec![],
                                         generation: 0,
                                         gaps: vec![],
+                                        missed: vec![],
                                     });
                                     (Kind::ControlResp, r)
                                 }

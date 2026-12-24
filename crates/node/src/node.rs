@@ -1159,47 +1159,52 @@ pub fn position_key(group: &str, stream: &str) -> Vec<u8> {
 }
 
 /// The format of a `__positions` record's payload that says its generation (the Resume model's
-/// rule A, crates/models/src/consumers.rs `MC_resume_max_merge` and `ResumeLogs`' `LogFloor`).
-/// Format 0, the cursor's entries alone (a node or a client before it), reads as generation 0;
-/// another format is refused.
-pub const POSITION_FORMAT: u8 = 1;
+/// rule A, crates/models/src/consumers.rs `MC_resume_max_merge` and `ResumeLogs`' `LogFloor`)
+/// and the events its readers missed (`Missed`). A format before it says none, so an event may
+/// be lost to its group unsaid: it is refused, as any other is.
+pub const POSITION_FORMAT: u8 = 2;
 
-/// A position's record, format 1: the group's generation (a rewind raises it) and its cursor's
-/// (writer, epoch, seq).
+/// A position's record: the group's generation (a rewind raises it) and its cursor's
+/// (writer, epoch, seq), and the events its readers missed, the same way.
 #[derive(Serialize, Deserialize)]
 struct Ranked {
     v: u8,
     generation: u64,
     cursor: Vec<(String, u64, u64)>,
+    /// (absent in format 1, which is refused by its `v`)
+    #[serde(default)]
+    missed: leader0_wire::cursor::WireMissed,
 }
 
-pub use leader0_wire::cursor::Position;
+pub use leader0_wire::cursor::{Missed, Position};
 
-pub fn encode_position(generation: u64, cursor: &[(String, u64, u64)]) -> Vec<u8> {
+pub fn encode_position(generation: u64, cursor: &[(String, u64, u64)], missed: &Missed) -> Vec<u8> {
     let r = Ranked {
         v: POSITION_FORMAT,
         generation,
         cursor: cursor.to_vec(),
+        missed: missed.to_wire(),
     };
     serde_json::to_vec(&r).expect("a position encodes")
 }
 
-/// A position record's `Position`, of format 1. One of format 0 (a bare cursor, written by a
-/// node or a client before rule A) is refused, naming it: until 1.0 a node reads the
-/// formats of its release and the one before alone.
+/// A position record's `Position`, of `POSITION_FORMAT`. One of format 0 (a bare cursor, written by a
+/// node or a client before rule A) is refused, naming it, and so is any other.
 pub fn decode_position(p: &[u8]) -> Result<Position> {
     anyhow::ensure!(
         serde_json::from_slice::<Vec<(String, u64, u64)>>(p).is_err(),
         "a position of format 0 (a cursor alone, before an earlier change): this node reads format \
-         {POSITION_FORMAT}; commit the group's position again through a node of this release"
+         {POSITION_FORMAT}; start under another group name"
     );
     let r: Ranked = serde_json::from_slice(p)?;
     anyhow::ensure!(
         r.v == POSITION_FORMAT,
-        "a position of format {}, not {POSITION_FORMAT}",
+        "a position of format {}: this node reads format {POSITION_FORMAT}; start under another \
+         group name",
         r.v
     );
-    Ok((r.generation, r.cursor))
+    let missed = Missed::from_wire(r.missed).of(&r.cursor);
+    Ok((r.generation, r.cursor, missed))
 }
 
 /// Where an event stands in read order: (event time, writer, epoch, seq).
@@ -1443,7 +1448,7 @@ fn apply_compacted(m: &mut Compact, batch: &Batch, lsn: u64) {
                     continue;
                 }
             };
-            let p = Bytes::from(encode_position(joined.0, &joined.1));
+            let p = Bytes::from(encode_position(joined.0, &joined.1, &joined.2));
             let v = (o.clone().max(order), (*at).max(lsn), p);
             m.insert(k, v);
             continue;

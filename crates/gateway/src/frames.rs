@@ -642,13 +642,14 @@ impl Gateway {
                         ref group,
                         ref stream,
                     } => {
-                        let (cursor, order, generation) =
+                        let (cursor, order, generation, missed) =
                             self.client.position(group, stream).await?;
                         let r = ControlResp::Cursor {
                             cursor,
                             order,
                             generation,
                             gaps: vec![],
+                            missed: missed.to_wire(),
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
@@ -664,6 +665,7 @@ impl Gateway {
                             order: vec![],
                             generation: 0,
                             gaps: vec![],
+                            missed: vec![],
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
@@ -1533,6 +1535,7 @@ mod model_latest {
                     order: vec![],
                     generation: 0,
                     gaps: vec![],
+                    missed: vec![],
                 }),
                 _ => None,
             })
@@ -1587,12 +1590,14 @@ mod model_latest {
             order: vec![],
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         };
         let end = ControlResp::Cursor {
             cursor: Some(vec![]),
             order: vec![],
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         };
         let stream = "acme/s".to_string();
         // (an event no node gives: one trimmed it, or both that answer lack it)
@@ -1672,6 +1677,7 @@ mod model_latest {
             order: vec![(time, "w".into(), 1, 0)],
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         };
         let behind = node(at(15, 1)).await;
         let (a, b) = (node(at(18, 2)).await, node(at(18, 2)).await);
@@ -1965,6 +1971,7 @@ mod model_append_many {
                             stream,
                             cursor: vec![("w".into(), 1, 1)],
                             generation: 0,
+                            missed: vec![],
                         },
                     };
                     let q = Bytes::from(serde_json::to_vec(&q).unwrap());
@@ -2042,6 +2049,7 @@ mod model_append_many {
             stream: log.stream.clone(),
             cursor: vec![("w".into(), 1, 1)],
             generation: 0,
+            missed: vec![],
         };
         let delete = Control::Delete {
             stream: log.stream.clone(),
@@ -2438,6 +2446,7 @@ mod model_admit {
             stream: stream.into(),
             cursor: vec![],
             generation: 0,
+            missed: vec![],
         };
         let body = |c: &Control| Bytes::from(serde_json::to_vec(c).unwrap());
         counted.grant("pk_kilo_k2_s3cret", "kilo/", Room::Full);
@@ -2480,6 +2489,7 @@ mod model_admit {
                 stream: "slow/s".into(),
                 cursor: vec![],
                 generation: 0,
+                missed: vec![],
             };
             let body = Bytes::from(serde_json::to_vec(&commit).unwrap());
             let got = slow.call(0, Kind::Control, body).await;

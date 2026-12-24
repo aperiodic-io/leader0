@@ -251,7 +251,7 @@ impl<A: Addon> LocalNode<A> {
                 }
                 c => c,
             };
-            let Ok((_, entries)) = crate::node::decode_position(&payload) else {
+            let Ok((_, entries, _)) = crate::node::decode_position(&payload) else {
                 continue;
             };
             let at: HashMap<(String, u64), u64> =

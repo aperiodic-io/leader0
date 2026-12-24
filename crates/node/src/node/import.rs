@@ -74,7 +74,9 @@ impl<A: Addon> LocalNode<A> {
                 let _admitted = self.admit_import(&at.stream, token)?;
                 cursor_fits(&at.cursor)?;
                 let cursor = crate::store::cursor_from_wire(at.cursor.clone(), &at.stream);
-                (self.commit_ranked(&at.group, &at.stream, &cursor, at.generation)).await?;
+                let missed = Missed::from_wire(at.missed);
+                self.commit_ranked(&at.group, &at.stream, &cursor, missed, at.generation)
+                    .await?;
                 Imported::Done
             }
         };
@@ -216,12 +218,13 @@ impl<A: Addon> LocalNode<A> {
                     break;
                 }
                 bytes += group.len() + stream.len() + payload.len();
-                let (generation, cursor) = decode_position(payload)?;
+                let (generation, cursor, missed) = decode_position(payload)?;
                 of.push(Position {
                     group: group.into(),
                     stream: stream.into(),
                     generation,
                     cursor,
+                    missed: missed.to_wire(),
                 });
             }
         }
@@ -402,7 +405,9 @@ mod model {
         for s in ["a", "b/1"].iter().chain(&names) {
             append(&node, &log(s, "w"), &[0]).await;
             let cursor = node.store.cursor_at(s, u64::MAX);
-            node.commit_ranked("g", s, &cursor, 0).await.unwrap();
+            node.commit_ranked("g", s, &cursor, Default::default(), 0)
+                .await
+                .unwrap();
         }
         for w in ["v", "x", "y", "z"] {
             append(&node, &log("a/1", w), &[0]).await;
@@ -473,7 +478,9 @@ mod model {
         let cursor = node.store.cursor_at(stream, u64::MAX);
         let page = async |groups: [&str; 2]| {
             for g in groups {
-                node.commit_ranked(g, stream, &cursor, 0).await.unwrap();
+                node.commit_ranked(g, stream, &cursor, Default::default(), 0)
+                    .await
+                    .unwrap();
             }
             let r = node.positions_for_copy("a/", None).unwrap();
             let Imported::Positions { of, more } = r else {

@@ -820,6 +820,7 @@ pub async fn many_groups(w: &mut Mesh, n: usize, stream: String) {
                 stream: stream.clone(),
                 cursor: vec![("w0".into(), 1, 1)],
                 generation: 0,
+                missed: vec![],
             };
             let body = Bytes::from(serde_json::to_vec(&req).unwrap());
             c.call(Kind::Control, body, Duration::from_secs(60))
@@ -942,6 +943,7 @@ pub async fn huge_commit(w: &mut Mesh, n: usize, stream: String) {
             stream,
             cursor,
             generation: 0,
+            missed: vec![],
         },
     )
     .await;

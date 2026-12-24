@@ -3140,6 +3140,7 @@ pub async fn tenant_commits(w: &mut Mesh, tenant: String, stream: String, seq: u
         stream: stream.clone(),
         cursor: vec![(writer.into(), 1, seq)],
         generation: 0,
+        missed: vec![],
     };
     mc.control(0, &commit("tenant-writer")).await.unwrap();
     let e = mc.control(0, &commit("nobody")).await.unwrap_err();
@@ -3461,6 +3462,7 @@ pub async fn commit_at(w: &mut Mesh, group: String, seq: u64, i: usize) {
         stream: ws.stream.clone(),
         cursor: vec![(ws.name.clone(), ws.epoch, seq)],
         generation: 0,
+        missed: vec![],
     };
     w.client().control(i, &c).await.unwrap();
 }
@@ -4207,6 +4209,7 @@ pub async fn key_commit(
         stream: stream.into(),
         cursor,
         generation: 0,
+        missed: vec![],
     };
     mc.control(i, &commit).await.map(drop)
 }
@@ -5655,6 +5658,7 @@ pub async fn sessions(w: &mut Mesh, n: usize, batches: u64, prefix: String, node
             stream: ws.stream.clone(),
             cursor: vec![(ws.name.clone(), ws.epoch, ws.acked)],
             generation: 0,
+            missed: vec![],
         };
         w.client().control(node, &c).await.unwrap();
     }
@@ -6215,6 +6219,55 @@ pub async fn chunked_once(w: &mut Mesh, stream: String, kib: usize) {
             "not the event sent"
         );
     }
+}
+
+/// A chunked consumer of `group` that begins inside the event of `chunked_through` in `writer`'s
+/// log, past its first chunk: it passes the event over, and commits past it.
+#[when(
+    regex = r#"^a chunked consumer of reader group "(\w+)" begins inside writer "(\w+)"'s event of stream "([\w/-]+)", delivers nothing and commits$"#
+)]
+pub async fn chunked_begins_inside(w: &mut Mesh, group: String, writer: String, stream: String) {
+    let end = sdk(w).end(&stream).await.unwrap();
+    let log = end.keys().find(|l| l.writer == writer).expect("its log");
+    let inside = [(log.clone(), 1)].into();
+    (sdk(w).commit(&group, &stream, &inside).await).unwrap();
+    assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
+}
+
+/// Another process of `group`, twice: the first delivers what the group has yet to have.
+#[then(
+    regex = r#"^a chunked consumer of reader group "(\w+)" restarted on stream "([\w/-]+)" delivers the event of (\d+) KiB, and one restarted after it nothing$"#
+)]
+pub async fn chunked_other_copy(w: &mut Mesh, group: String, stream: String, kib: usize) {
+    let end = sdk(w).end(&stream).await.unwrap();
+    let got = chunked_resumes(w, &stream, &group, &end).await;
+    assert_eq!(got.len(), 1);
+    assert!(
+        got[0].payload[..] == large_event(0, kib << 10)[..],
+        "not the event sent"
+    );
+    assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
+}
+
+/// The events a consumer of `group` started now delivers up to `end`, where it commits.
+async fn chunked_resumes(
+    w: &Mesh,
+    stream: &str,
+    group: &str,
+    end: &leader0_client::Cursor,
+) -> Vec<leader0_client::Event> {
+    let start = leader0_client::Start::Committed {
+        or: Box::new(leader0_client::Start::Beginning),
+    };
+    let mut c = sdk(w).consumer(stream, group, start).await.unwrap();
+    c.set_chunked(true);
+    let (mut got, deadline) = (vec![], Instant::now() + Duration::from_secs(60));
+    while !(end.iter()).all(|(l, at)| c.cursor().get(l).is_some_and(|x| x >= at)) {
+        assert!(Instant::now() < deadline, "not caught up");
+        got.extend(c.poll(1 << 20).await.unwrap());
+    }
+    c.commit().await.unwrap();
+    got
 }
 
 /// A chunked producer that is gone once the first stored event of a large one, as the SDK cut it,
