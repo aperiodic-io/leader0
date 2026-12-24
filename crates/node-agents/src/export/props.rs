@@ -1416,6 +1416,73 @@ async fn a_compaction_whose_files_another_node_merged_is_dropped() {
     assert_eq!(got.len(), 3, "each span once");
 }
 
+/// Why (the ExportShared model's `look`): the messages table's log is cleaned up as the spans'
+/// is. A node away meanwhile commits and merges messages where a reader finds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_after_their_log_was_cleaned_up_are_in_the_table() {
+    for merged in [false, true] {
+        let (a, b, table) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let class = StreamConfig {
+            export: true,
+            extents: true,
+            ..Default::default()
+        };
+        let more = serde_json::json!({ "kind": "otel_traces", "compact_files": 0,
+            "checkpoint_interval": 1, "compact_grace_ms": 60_000 });
+        let classes = [("acme/*", class)];
+        let na = open_with(a.path(), table.path(), None, &classes, more.clone()).await;
+        let nb = open_with(b.path(), table.path(), None, &classes, more).await;
+        let export = async |node: &Arc<N>, n: u64| {
+            let log = LogId {
+                stream: format!("acme/c-{}", 1 + (3..=6).contains(&n) as u8),
+                writer: format!("w{n}"),
+                epoch: 1,
+            };
+            let m = serde_json::json!({ "role": "user", "content": format!("q{n}") });
+            append_spans(node, &log, 0, &[call_span(n, &[m], &[])]).await;
+            node.export_pass_at(now_ms()).await.unwrap();
+        };
+        for n in 1..=2 {
+            export(&na, n).await;
+        }
+        for n in 3..=6 {
+            export(&nb, n).await;
+        }
+        // (the messages' log, up to its newest checkpoint)
+        let log = table.path().join("messages/_delta_log");
+        let last = std::fs::read(log.join("_last_checkpoint")).unwrap();
+        let last: serde_json::Value = serde_json::from_slice(&last).unwrap();
+        for v in 0..=last["version"].as_u64().unwrap() {
+            std::fs::remove_file(log.join(format!("{v:020}.json"))).unwrap();
+        }
+        let files = match merged {
+            false => {
+                export(&na, 7).await;
+                7
+            }
+            true => {
+                let x = na.exporter.as_ref().unwrap();
+                let mut states = x.state.lock().await;
+                let side = &mut states.get_mut("_").unwrap().side;
+                let files = &side.mtable.as_ref().unwrap().files;
+                let picked: Vec<(String, File)> = (files.iter())
+                    .map(|(p, f)| (p.clone(), f.clone()))
+                    .collect();
+                assert_eq!(picked.len(), 2);
+                let dir = picked[0].0.rsplit_once('/').unwrap().0.to_string();
+                merge(x, &na, side, &dir, picked, now_ms()).await.unwrap();
+                5
+            }
+        };
+        let url = format!("file://{}/messages", table.path().display());
+        assert_eq!(live_files(&url).await.unwrap().len(), files, "{merged}");
+    }
+}
+
 /// Why (the ExportCompact model's `recheck`): a node whose pass
 /// chose a span's messages against a messages table another node has since changed for
 /// its conversation (a delete that reached the other node first removed the file it named)

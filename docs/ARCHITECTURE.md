@@ -96,20 +96,24 @@ write and the node exits for its supervisor to restart it (diskfull.feature). A 
 up must therefore not be how a node finds out it is full. The write gate (`leader0_node::gate`;
 the WriteGate model, `crates/models/src/gate.rs`) refuses new writes before then:
 
-- a client's append, and a peer's fresh replicate of one (a new write here too), is refused
+- a client's append (an owner's and a fork too), and a peer's fresh replicate of one (a new write here too), is refused
   while the data directory's volume has less than `disk_reserve_bytes` free (default: two
   segments, what a roll that finds no spare ready, its seal's index and the checkpoints take),
   as the node looks at it every 100 ms, less what was written since and what the writes
   admitted and not yet written will take (`count_pending`), or while the
   memory available is under `memory_reserve_bytes` (the cgroup's limit less what the node
-  holds resident; default a tenth of the limit, none without one). The refusal comes before any
+  holds resident; default a tenth of the limit, none without one), or while the log's manifest
+  has room for fewer than 36 more segments and those the pending writes may begin (it holds
+  1,336: docs/MEMORY.md, "A full manifest"). The refusal comes before any
   side effect and is the answer a client retries (`Unknown`, no copy: the SDK fails over and
   retries until its deadline); the origin of a refused replicate answers its client `Unknown`
   as for any copy short, so an ack still means `copies` durable copies (`short_is_unknown`);
-- repair and a hand-off's copies (of what is acknowledged already) pass the gate, and wait
-  only if their copy would leave less than half the reserve, counted as an admission is
+- repair, a hand-off's copies (of what is acknowledged already) and an owner's batch at a peer
+  (its coordinator admitted it) pass the gate, and wait
+  only if their copy would leave less than half the disk's or the log's reserve, counted as an admission is
   (`repair_floor`): what is under it is for retention, which
-  needs room to copy forward and write its checkpoint;
+  needs room to copy forward and write its checkpoint. A pass makes no copies that the log has
+  no room for, and a delete's rewrite goes on a pass at a time in what there is;
 - retention and deletes are never refused, and free what reopens the gate.
 
 The model checks that no write finds the disk full while another writer on the volume takes
@@ -117,7 +121,7 @@ no more than the margin between the reserve and the floor (`MC_gate`), and that 
 needed (a config without it fails). Write caching (`flush_delay_ms`) changes nothing here: a
 batch's room is taken when it is written, not when it is synced. `/metrics` says whether the
 gate is closed and what it refused, by resource (`leader0_write_gate_closed`,
-`leader0_write_gate_refused_total`). `0` turns either half off. A volume that says no size (a
+`leader0_write_gate_refused_total`). `0` turns the disk's or the memory's half off; the log's is always on. A volume that says no size (a
 filesystem with no statfs, as some FUSE ones: 0 blocks) is not known, and neither is memory
 with no figure for it: that half of the gate stays open, never closed on what it cannot
 measure, `leader0_write_gate_unknown` says so, and for the disk the node warns at its start (found by the
@@ -1634,7 +1638,7 @@ the nodes the list adds, and off the nodes it leaves out.
   (`PlacementFile::since`, format 3); a node not one of a stream's nodes by one of them
   refuses a promise (`Node::owned_control`).
 - **A node takes the owner's log as it settles, whether it is new to the stream or stays**: of
-  each owned stream it holds some of and whose nodes the list changed, the copies of half or more
+  each owned stream it promised or holds some of and whose nodes the list changed, the copies of half or more
   of the stream's nodes by each list since it last settled (one new to the stream: by
   each list the nodes with an owner's log name too), the best as a hand-off's word
   (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`). A
@@ -2210,7 +2214,7 @@ which compaction never puts again for space: the stream's retention removes it w
 quiet streams' packs are left as they were. **The upload limit** (§7.2): every background PUT
 of the node (packs, compaction, the export's files) keeps to `upload_bytes_per_sec` past a
 burst of `upload_burst_bytes` (two chunks), so a backlog does not take ingest's disk and
-network; it is lifted while the disk write gate is closed, as a tiered stream's disk then
+network; it is lifted while the write gate is closed for the disk or the memory (not the log's segments), as a tiered stream's disk then
 drains only by uploading. None (the default): no limit.
 
 **In a cluster** (U5) the archive's pass is the uploader: the first fresh node of each

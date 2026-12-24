@@ -40,7 +40,7 @@ proptest! {
             (c.disk_reserve_bytes, c.memory_reserve_bytes) = (Some(2048), Some(2048));
             c.segment_size = 1 << 20;
             let node = Arc::new(LocalNode::open(c).await.unwrap());
-            let (mut seq, mut refused) = (0, [0u64; 2]);
+            let (mut seq, mut refused) = (0, [0u64; 3]);
             for (free, memory) in frees {
                 node.free_seen.store(free, Ordering::Relaxed);
                 node.look(Some(memory));

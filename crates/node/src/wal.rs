@@ -141,6 +141,12 @@ pub struct WalStats {
     pub bytes: AtomicU64,
     pub syncs: AtomicU64,
     pub segments: AtomicU64,
+    /// The segments its manifest has room for beside them (`leader0_storage::Stats::room`): what
+    /// the write gate guards of the log.
+    pub room: AtomicU64,
+    /// Test hook: how much less of it the write gate sees (the log publishes `room` itself).
+    #[cfg(any(test, feature = "test-util"))]
+    pub room_less: AtomicU64,
     /// Spare segments written with zeros, not reserved by `fallocate`
     /// (`leader0_spares_zeroed_total`).
     pub spares_zeroed: AtomicU64,
@@ -285,6 +291,7 @@ impl Wal {
         let stats = Arc::new(WalStats::default());
         let s = log.stats();
         stats.segments.store(s.segments as u64, Ordering::Relaxed);
+        stats.room.store(s.room, Ordering::Relaxed);
         stats.log_bytes.store(s.log_bytes, Ordering::Relaxed);
         // (the open's own syncs are no group commit)
         stats.syncs.store(s.syncs, Ordering::Relaxed);
@@ -294,6 +301,7 @@ impl Wal {
             .recovery_scanned_bytes
             .store(s.recovery_scanned_bytes, Ordering::Relaxed);
         say_truncated(&s, &stats);
+        say_uncached(caching, &s, log.would_sync::<&[u8]>(&[]));
         let fatal = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(log));
         let gate = Arc::new(Mutex::new(false));
@@ -703,6 +711,7 @@ fn publish(
     }
     stats.bytes.store(s.bytes, Ordering::Relaxed);
     stats.segments.store(s.segments as u64, Ordering::Relaxed);
+    stats.room.store(s.room, Ordering::Relaxed);
     stats.log_bytes.store(s.log_bytes, Ordering::Relaxed);
     stats
         .spares_zeroed
@@ -731,6 +740,20 @@ fn say_truncated(s: &leader0_storage::Stats, stats: &WalStats) -> bool {
         );
     }
     cut
+}
+
+/// Says that a log opened to be written with caching is not (`syncs`: it syncs every group),
+/// filled without it: its manifest has no room to say that it is. Whether it warned.
+fn say_uncached(caching: bool, s: &leader0_storage::Stats, syncs: bool) -> bool {
+    let without = caching && syncs && s.room == 0;
+    if without {
+        tracing::warn!(
+            segments = s.segments,
+            "the log is full, with no room to be written with write caching (flush_delay_ms): \
+             it is written without until a restart finds room (docs/MEMORY.md, \"A full manifest\")"
+        );
+    }
+    without
 }
 
 /// Says, in the log only, that a drop left files it did not remove (`Stats::removes_failed`
@@ -2702,6 +2725,39 @@ mod model_shuttle {
     #[test]
     fn through_the_wal_thread_appenders_and_retention_keep_the_group_commit_s_invariants() {
         check(false);
+    }
+}
+
+#[cfg(test)]
+mod props_uncached {
+    use super::*;
+
+    /// Why: an operator who turns write caching on reads in the node's log that a log with no
+    /// room to say so is written without it: that log, opened with caching, and no other.
+    #[test]
+    fn a_log_opened_with_caching_and_no_room_for_it_warns_and_no_other_does() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Config::new(d.path());
+        (c.segment_size, c.spares) = (8 << 10, 0);
+        let mut log = leader0_storage::Log::open(c.clone()).unwrap();
+        let mut last = 0;
+        loop {
+            match log.append(&[(Meta::default(), &[7; 3000][..])]) {
+                Ok(lsn) => last = lsn,
+                Err(e) => break assert!(matches!(e, leader0_storage::Error::Full(_)), "{e}"),
+            }
+        }
+        drop(log);
+        let mut said = |delay, floor| {
+            c.flush_delay_ms = delay;
+            let mut log = leader0_storage::Log::open(c.clone()).unwrap();
+            log.drop_until(floor).unwrap();
+            let syncs = log.would_sync::<&[u8]>(&[]);
+            say_uncached(delay > 0, &log.stats(), syncs)
+        };
+        assert!(!said(0, 0), "without caching, as configured");
+        assert!(said(60_000, 0), "no room to say it");
+        assert!(!said(60_000, last), "room, and written with it");
     }
 }
 

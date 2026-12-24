@@ -1395,6 +1395,7 @@ mod props {
                                     order: vec![],
                                     cursor,
                                     generation: 0,
+                                    gaps: vec![],
                                 }
                                 .encode()
                                 .unwrap(),
@@ -3120,6 +3121,7 @@ mod model_nodes {
             order: vec![],
             cursor: None,
             generation: 0,
+            gaps: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead.clone(), wrong, live], String::new()).unwrap();
@@ -3145,6 +3147,7 @@ mod model_nodes {
             order: vec![],
             cursor: None,
             generation: 0,
+            gaps: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead, live], String::new()).unwrap();
