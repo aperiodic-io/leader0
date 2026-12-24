@@ -523,7 +523,9 @@ type controlResp struct {
 	Cursor *wireCursor `json:"cursor"`
 	// the logs a node lacks a batch of before the cursor it answers a time with, each with where
 	// (absent if there is none, and from a node before it)
-	Gaps    wireCursor     `json:"gaps"`
+	Gaps wireCursor `json:"gaps"`
+	// those whose batch before that cursor, or before the gap, its retention took (from 16)
+	Taken   wireCursor     `json:"taken"`
 	Entries [][2]wireBytes `json:"entries"` // Vec<(Vec<u8>, Vec<u8>)>: arrays of numbers
 	// each entry's order, the node keeps its newest by (absent from a node before it)
 	Order []latestOrder `json:"order"`

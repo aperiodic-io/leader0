@@ -112,6 +112,13 @@ void cursor_json(buf *b, const l0_cursor *c);
 /* a cursor from JSON (an array of [writer, epoch, seq]) */
 bool cursor_from_json(const jval *v, l0_cursor *out);
 void cursor_clear(l0_cursor *c);
+/* A node's answer to a time: its position; the first sequence it lacks of each log it lacks the one
+ * just before that of; and the logs whose batch before either place its retention took. */
+typedef struct {
+    l0_cursor at, gaps, taken;
+} start_said;
+void start_clear(start_said *s);
+l0_status start_at(const start_said *said, size_t n, l0_cursor *out);
 
 /* ---- batches ---- */
 /* Reads the batches of a Batches body (repeated u32 len | batch), or of a TimedBatches body

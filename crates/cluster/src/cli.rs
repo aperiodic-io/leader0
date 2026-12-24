@@ -444,6 +444,9 @@ enum PlaceFile {
         /// name groups is of scheme 3.
         #[serde(default)]
         groups: Vec<crate::proto::Group>,
+        /// Streams are spread over the zones of their group (`Rules::zones`): of scheme 5.
+        #[serde(default)]
+        zones: bool,
     },
 }
 
@@ -476,6 +479,19 @@ fn weighed(
 fn newest_nodes(had: Vec<(u64, Vec<crate::proto::Member>)>) -> Vec<crate::proto::Member> {
     let newest = had.into_iter().max_by_key(|l| l.0);
     newest.map_or(vec![], |l| l.1)
+}
+
+/// The nodes of the file that `--groups-of` lays out, and whether over zones: a file of nodes alone
+/// keeps the newest list's rules (`place_rules`).
+fn laid_out<'a>(
+    file: &'a mut PlaceFile,
+    lists: &[(u64, crate::proto::Rules)],
+) -> (&'a mut Vec<crate::proto::Member>, bool) {
+    let newest = lists.iter().max_by_key(|l| l.0);
+    match file {
+        PlaceFile::Nodes(nodes) => (nodes, newest.is_some_and(|l| l.1.zones)),
+        PlaceFile::List { nodes, zones, .. } => (nodes, *zones),
+    }
 }
 
 /// The layout as the operator is told it, a line a group: what its nodes' file is to say.
@@ -586,6 +602,7 @@ fn place_rules(
             copies,
             owned,
             groups,
+            zones,
         } => {
             let twice =
                 |g: &crate::proto::Group| groups.iter().filter(|o| o.id == g.id).count() > 1;
@@ -600,6 +617,7 @@ fn place_rules(
                 copies,
                 owned,
                 groups,
+                zones,
             };
             (nodes, by)
         }
@@ -1174,14 +1192,17 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 );
             }
             if let Some(of) = groups_of {
-                let (PlaceFile::Nodes(nodes) | PlaceFile::List { nodes, .. }) = &mut file;
-                crate::placement::lay_out(nodes, of as usize, &newest_nodes(on.clone()))
+                let (nodes, zones) = laid_out(&mut file, &lists);
+                crate::placement::lay_out(nodes, of as usize, &newest_nodes(on.clone()), zones)
                     .map_err(anyhow::Error::msg)?;
             }
             let (nodes, rules) = place_rules(file, &lists)?;
             crate::placement::check(&nodes, &rules).map_err(anyhow::Error::msg)?;
             for g in groups_said(&nodes, &rules.groups) {
                 println!("{g}");
+            }
+            for few in crate::placement::few_zones(&nodes, &rules) {
+                println!("{few}");
             }
             // (asked at the list's address: `--cluster` may not name it)
             let peers = client_from(&cluster)?;
@@ -1786,6 +1807,7 @@ mod tests {
         };
         let rules = |groups: Vec<Group>| {
             let mut r = Rules {
+                zones: false,
                 scheme: 0,
                 target_copies: 2,
                 copies: Default::default(),
@@ -1869,6 +1891,45 @@ mod tests {
         assert_eq!(newest_nodes(vec![]), []);
     }
 
+    /// Why (LabelPlace, crates/models/src/labels.rs): a file asks for zones, or it has none; one of
+    /// nodes alone keeps what the cluster has, as it keeps the copies. The list says by its
+    /// scheme that it has them, so that a release that does not know them refuses it.
+    #[test]
+    fn a_list_has_zones_if_its_file_says_so_and_nodes_alone_keep_them() {
+        let nodes = r#"[{"id": 0, "domain": "eu/a/r1", "addr": "tcp://h0:1", "group": 0}]"#;
+        let place = |text: String, was: &[_]| {
+            let by = place_rules(serde_json::from_str(&text).unwrap(), was)
+                .unwrap()
+                .1;
+            (by.zones, by.scheme)
+        };
+        let list = |more: &str| format!(r#"{{"nodes": {nodes}, "target_copies": 1{more}}}"#);
+        assert_eq!(place(list(""), &[]), (false, 3));
+        assert_eq!(place(list(r#", "zones": true"#), &[]), (true, 5));
+        let file = serde_json::from_str(&list(r#", "zones": true"#)).unwrap();
+        let was = [(3, place_rules(file, &[]).unwrap().1)];
+        assert_eq!(place(nodes.into(), &was), (true, 5));
+        assert_eq!(place(list(""), &was), (false, 3));
+        // (and `--groups-of` lays them out so)
+        let over = |text: String, lists: &[_]| {
+            let mut file = serde_json::from_str(&text).unwrap();
+            let (nodes, zones) = laid_out(&mut file, lists);
+            assert_eq!(nodes.len(), 1);
+            zones
+        };
+        let flat = (
+            2,
+            crate::proto::Rules {
+                zones: false,
+                ..was[0].1.clone()
+            },
+        );
+        let both = [flat, was[0].clone()];
+        assert!(over(nodes.into(), &both) && !over(nodes.into(), &both[..1]));
+        assert!(!over(nodes.into(), &[]) && !over(list(""), &both));
+        assert!(over(list(r#", "zones": true"#), &both[..1]));
+    }
+
     /// Why: an operator who changes the nodes must not change by accident how many nodes a
     /// stream is on, so a file of nodes alone keeps what the newest list says. Before any
     /// list was given that is the nodes' configs, which nothing checked against each other:
@@ -1877,6 +1938,7 @@ mod tests {
     fn a_list_of_nodes_alone_keeps_the_copies_of_the_newest_list_and_asks_if_configs_differ() {
         use crate::proto::{PLACEMENT_SCHEME, Rules};
         let rules = |target, class: Option<u8>| Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: class
@@ -1947,6 +2009,7 @@ mod tests {
             version,
             nodes: vec![],
             rules: crate::proto::Rules {
+                zones: false,
                 scheme: crate::proto::PLACEMENT_SCHEME,
                 target_copies: copies,
                 copies: Default::default(),
@@ -1974,6 +2037,7 @@ mod tests {
             group: None,
         };
         let rules = |target| Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: Default::default(),
