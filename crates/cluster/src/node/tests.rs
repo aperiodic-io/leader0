@@ -5543,6 +5543,27 @@ mod model_archive {
         assert_eq!(restored_events(store.path(), s).await, ["a:x", "c:y"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 1);
     }
+    /// Why: a compacted stream's keys are no dedup ids: an archive that took a key's newer value
+    /// for a copy of the one before would restore the older one.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn the_archive_holds_every_put_of_a_compacted_stream_s_key() {
+        let s = STREAMS[1];
+        let (_dirs, store, a, _b) = pair_with(s, |c| {
+            c.dedup_window_ms = Some(60_000);
+            c.streams.entry(s.into()).or_default().compacted = true;
+        })
+        .await;
+        for w in ["a", "b"] {
+            assert_eq!(
+                a.local.take(&[keyed(s, w, 0, "k")]).await.unwrap(),
+                [Ok(true)]
+            );
+        }
+        a.archive_pass().await.unwrap();
+        a.archive_pass().await.unwrap();
+        assert_eq!(restored_events(store.path(), s).await, ["a:k", "b:k"]);
+    }
     /// Why (rule `index`; the diff's mutants): a pass holds its index of the stream's ids from
     /// one log to the next, built once an archive epoch: two writers' copies of one id taken
     /// before one pass are put once, though neither is in the store when the second is read.
