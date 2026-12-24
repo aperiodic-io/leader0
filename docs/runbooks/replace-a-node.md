@@ -110,6 +110,15 @@ claim fails as needing every node's promise. Plain appends and reads are not aff
 an owned class counts only if a list given by `place` had it, not the nodes' config alone; and a
 stream an owner has held is claimed only while a node that has that owner's log answers.
 
+One case more, of any stream and class: at one change of the list, more than half of a stream's nodes
+were down and left out. They may hold an owner's events that no node that stays was up for, so those
+promise no claim of it till half are back, or empty nodes in their place. A stream with 1 copy is such
+a case whenever its node is lost. Nodes lost and replaced one after the other are not, except to a
+node started on an empty disk with a config that still names them all: it asks the nodes its config
+names, so bring `peers` up to date first (4). Only a node the earlier list named refuses: one that
+joined after the nodes were lost need not know of them, so have them back, or empty ones in their
+place, before an owner claims a stream that is on such nodes alone.
+
 - The node still has its disk: start it again, on no list. It hands off what it holds, and within a few
   repair passes the gauge is gone and the claim goes through, or is refused as the stream is a writer's.
 - Its disk is lost: what was on it alone is gone. Say so by starting an empty node in its place, with

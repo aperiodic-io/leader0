@@ -2205,6 +2205,23 @@ mod model_owner_dropped {
         );
     }
 
+    /// `adopt`, by a list that owns `o/`.
+    async fn adopt_owning(c: &Cluster, i: usize, version: u64, on: &[usize]) {
+        let members = (on.iter()).map(|&i| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+        });
+        let rules = Rules {
+            scheme: leader0_cluster::proto::PLACEMENT_SCHEME_OWNED,
+            target_copies: 3,
+            copies: Default::default(),
+            owned: [("o/*".into(), true)].into(),
+        };
+        let took = c.nodes[i].adopt_list(version, members.collect(), rules);
+        assert!(took.await.unwrap());
+    }
+
     async fn settled(c: &Cluster, i: usize) -> bool {
         match c
             .mc
@@ -2297,6 +2314,83 @@ mod model_owner_dropped {
         assert!(e.contains("writer"), "{e}");
         assert_eq!(claim(&c, rest[0], "dropped/new", 4).await, Ok(()));
         assert!(!c.nodes[rest[0]].local.metrics().contains(&without));
+    }
+
+    /// Why (OwnedSettle rule `forgot_most`): two of a stream's three nodes gave it an owner while
+    /// the third was down, and are down as a list leaves them out. The third holds nothing of the
+    /// stream and knows nothing of it, so settles: a claim it promised would number over the
+    /// owner's event. It promises none till one of the two is back and has handed off its copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_settled_without_most_of_a_stream_s_nodes_promises_no_claim() {
+        let mut c = cluster_of(3, 3).await;
+        let stream = "o/most";
+        for i in 0..3 {
+            adopt_owning(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &[0, 1, 2]).await;
+        c.nodes[0].shutdown().await;
+        let o = Owner::takeover_on(c.mc.clone(), 1, stream, 1).await;
+        o.unwrap().append(&[(0, b"x")]).await.unwrap();
+        for i in [1, 2] {
+            c.nodes[i].shutdown().await;
+        }
+        reopen(&mut c, 0).await;
+        adopt_owning(&c, 0, 2, &[0]).await;
+        settle(&c, &[0]).await;
+        // (what it settled without is on disk)
+        c.nodes[0].shutdown().await;
+        reopen(&mut c, 0).await;
+        c.nodes[0].repair_pass().await;
+        let e = claim(&c, 0, stream, 2).await;
+        assert!(e.is_err(), "claimed without the nodes of an owner's event");
+        let promise = Control::Promise {
+            stream: stream.into(),
+            epoch: 2,
+        };
+        let ask = Bytes::from(serde_json::to_vec(&promise).unwrap());
+        let ask = Frame::new(Kind::Control, 1, ask);
+        let peer = leader0_cluster::node::Ident::Peer(1, 0);
+        let e = c.nodes[0].local.handle(ask, peer).await.err();
+        let said = format!("{:#}", e.unwrap());
+        assert!(said.contains("2 of the 3 nodes"), "{said}");
+        // (with one of the two back and what it held handed off, half of the three are heard)
+        reopen(&mut c, 1).await;
+        adopt_owning(&c, 1, 2, &[0]).await;
+        settle(&c, &[1, 0]).await;
+        c.nodes[0].repair_pass().await;
+        let o = Owner::takeover_on(c.mc.clone(), 0, stream, 3).await;
+        assert_eq!(o.unwrap().len(), 1, "the owner's event");
+    }
+
+    /// Why (OwnedSettle rules `pull_meets`, `forgot_most`): two of a stream's three nodes are lost
+    /// one after the other, each replaced before the next. Each settle heard enough of the nodes it
+    /// left, so those that stay hold the owner's events: both lost counted together are most of the
+    /// first list, and must keep no claim out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nodes_replaced_one_after_the_other_keep_no_claim_out() {
+        let mut c = cluster_of(5, 3).await;
+        let stream = "o/replaced";
+        for i in 0..5 {
+            adopt_owning(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &[0, 1, 2, 3, 4]).await;
+        let o = Owner::takeover_on(c.mc.clone(), 0, stream, 1).await;
+        o.unwrap().append(&[(0, b"x")]).await.unwrap();
+        let (first, second): (&[usize], &[usize]) = (&[0, 2, 3, 4], &[0, 3, 4]);
+        for (lost, version, on, up) in [(1, 2, [0, 2, 3], first), (2, 3, [0, 3, 4], second)] {
+            c.nodes[lost].shutdown().await;
+            for &i in up {
+                adopt_owning(&c, i, version, &on).await;
+            }
+            settle(&c, up).await;
+        }
+        // (what each settle heard is on disk)
+        c.nodes[0].shutdown().await;
+        reopen(&mut c, 0).await;
+        c.nodes[0].repair_pass().await;
+        let o = Owner::takeover_on(c.mc.clone(), 0, stream, 2).await;
+        assert_eq!(o.unwrap().len(), 1, "the owner's event");
+        assert_eq!(claim(&c, 0, "o/new", 3).await, Ok(()));
     }
 
     /// Why (OwnedConfig rule `forget_refuses`): a node struck off in memory alone would be

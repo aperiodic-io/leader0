@@ -81,12 +81,8 @@ struct PlacementFile {
     /// nothing till then (crates/models/src/owned.rs, OwnedLists rules `gained_refuses`,
     /// `settle_pulls`).
     since: Vec<Listed>,
-    /// Format 5 (`Forgot`).
-    #[serde(default, skip_serializing_if = "Forgot::is_empty")]
     forgot: Forgot,
-    /// `Members::before`. Of no format of its own: a release before it reads the record without
-    /// it, and passes the list on without, as it did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `Members::before`.
     before: Option<Box<Listed>>,
 }
 
@@ -98,14 +94,13 @@ struct PlacementFile {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Forgot {
     nodes: Vec<u32>,
-    lists: Vec<Listed>,
+    /// Each with the nodes silent as it settled from that one, not met since. Those of a later
+    /// settle do not count for it: enough of that list's nodes were heard by then to meet every
+    /// majority of them (`unmet`).
+    lists: Vec<(Listed, Vec<u32>)>,
 }
 
 impl Forgot {
-    fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
     /// The nodes `silent` too, by the lists `since` that name one of them.
     fn add(&mut self, silent: &[u32], since: &[Listed]) {
         for &id in silent {
@@ -114,8 +109,14 @@ impl Forgot {
             }
         }
         for l in since {
-            if l.nodes.iter().any(|n| silent.contains(&n.id)) && !self.lists.contains(l) {
-                self.lists.push(l.clone());
+            let ids = l.nodes.iter().map(|n| n.id);
+            let of: Vec<u32> = ids.filter(|id| silent.contains(id)).collect();
+            if of.is_empty() {
+                continue;
+            }
+            match self.lists.iter_mut().find(|(k, _)| k == l) {
+                Some((_, silent)) => silent.extend(of),
+                None => self.lists.push((l.clone(), of)),
             }
         }
     }
@@ -124,7 +125,10 @@ impl Forgot {
     fn strike(&mut self, met: &[u32]) {
         self.nodes.retain(|id| !met.contains(id));
         let nodes = &self.nodes;
-        (self.lists).retain(|l| l.nodes.iter().any(|n| nodes.contains(&n.id)));
+        (self.lists).retain(|(l, _)| l.nodes.iter().any(|n| nodes.contains(&n.id)));
+        for (_, silent) in &mut self.lists {
+            silent.retain(|id| !met.contains(id));
+        }
     }
 
     /// A forgotten node that may hold a plain writer's batch of `stream`: one of its nodes by a
@@ -132,39 +136,35 @@ impl Forgot {
     /// writes; a config's list, version 0, says nothing of what its node took before).
     fn one_of(&self, stream: &str) -> Option<u32> {
         (self.lists.iter())
+            .map(|(l, _)| l)
             .filter(|l| l.version == 0 || !owned_by(&l.rules, stream))
             .flat_map(|l| placed_by(stream, &l.nodes, &l.rules))
             .find(|id| self.nodes.contains(id))
     }
-}
 
-/// A list a node went by, or skipped (`PlacementFile::since`). Version 0: its config's (a record
-/// of format 3 reads as one): it places nothing (Placement rule `config_unsettled`).
-type Listed = crate::proto::ListBefore;
-
-/// The format a record of the list `nodes`, and what the node keeps beside it, is written in.
-fn placement_format(nodes: &[Member], since: &[Listed], forgot: &Forgot) -> u8 {
-    let lists = since.iter().chain(&forgot.lists).map(|l| &l.nodes);
-    let named = lists.flatten().chain(nodes).map(|n| n.id);
-    match forgot.is_empty() {
-        _ if named.chain(forgot.nodes.iter().copied()).any(|id| id > 31) => PLACEMENT_FORMAT,
-        true => PLACEMENT_UNFORGOT,
-        false => PLACEMENT_FORGOT,
+    /// How many of `stream`'s nodes by one of the lists were silent as the node settled from it
+    /// and are not met, of how many, if more than half are: an owner's claim that a majority of
+    /// them promised, and what it acknowledged, may be known to none of the others.
+    fn most_of(&self, stream: &str) -> Option<(usize, usize)> {
+        let gone_of = |(l, silent): &(Listed, Vec<u32>)| {
+            let on = placed_by(stream, &l.nodes, &l.rules);
+            let gone = on.iter().filter(|id| silent.contains(id)).count();
+            (gone, on.len())
+        };
+        (self.lists.iter())
+            .map(gone_of)
+            .find(|(gone, of)| gone * 2 > *of)
     }
 }
 
-/// 3: the lists since the node last settled (`since`). 4: each of them says its version
-/// (`Listed::version`); one of format 3 (the N-1 release's) reads as its config's. 5: the
-/// nodes the node settled without (`forgot`), written only while there are some, so that the
-/// release before reads every other record, and refuses by name one whose nodes it would claim
-/// streams without. 6: a list of it, the node's or an earlier one, names an id past 31, which
-/// the release before cannot tell an owner (it shifted a mask by the id, and named another
-/// node); written only while one does, so it goes as the node settles under a list without
-/// one. 2 (no `since`) is refused by name.
-const PLACEMENT_FORMAT: u8 = 6;
-const PLACEMENT_FORGOT: u8 = 5;
-const PLACEMENT_UNFORGOT: u8 = 4;
-const PLACEMENT_OLDEST: u8 = 3;
+/// A list a node went by, or skipped (`PlacementFile::since`). Version 0: its config's, which
+/// places nothing (Placement rule `config_unsettled`).
+type Listed = crate::proto::ListBefore;
+
+/// The one format a node writes and reads of its placement (`PlacementFile`): any other release's
+/// is refused by name, never read short. 9: of each settle, the nodes it was without (`Forgot`).
+/// 7 and 8 are others'.
+const PLACEMENT_FORMAT: u8 = 9;
 
 /// A hand-off's peer that did not answer (`Node::waits`).
 #[derive(Debug)]
@@ -478,15 +478,10 @@ fn decode_placement(cfg: &NodeConfig, b: &[u8]) -> Result<Placed> {
     }
     let f: Format = serde_json::from_slice(b)?;
     anyhow::ensure!(
-        (PLACEMENT_OLDEST..=PLACEMENT_FORMAT).contains(&f.format),
-        "the placement has format {}: this node reads {PLACEMENT_OLDEST} to {PLACEMENT_FORMAT}{}",
-        f.format,
-        match f.format < PLACEMENT_OLDEST {
-            true =>
-                " (a release before the lists since a node settled wrote it: start the \
-                     node with a release that reads it, which writes it again, or restore it)",
-            false => "",
-        }
+        f.format == PLACEMENT_FORMAT,
+        "the placement has format {}: this node reads {PLACEMENT_FORMAT} alone (another release \
+         wrote it: start the node with that one)",
+        f.format
     );
     let f: PlacementFile = serde_json::from_slice(b)?;
     let mut m = Members::new(cfg, f.version, f.nodes, f.rules, &[])?;
@@ -2191,7 +2186,19 @@ impl<T: Tenancy> NodeOf<T> {
     /// `Promise`). A live owner's log was adopted after a claim every node promised, the silent
     /// one too, which refuses plain writes since (OwnedWriter rule `owned_log`): whichever node
     /// holds it, so one that missed the owner's adoption asks the others.
+    ///
+    /// Nor does it promise one while more than half of the stream's nodes by an earlier list, silent
+    /// as it settled from that one, are not back, whatever log is found: down for the last claim,
+    /// it may know nothing of the stream, and have asked no one for it (OwnedSettle rule `forgot_most`,
+    /// `MC_owned_settle_away_forgot`).
     async fn forgot_none_of(&self, stream: &str) -> Result<()> {
+        if let Some((gone, of)) = self.forgot.lock().most_of(stream) {
+            bail!(
+                "{gone} of the {of} nodes {stream:?} was on did not answer as this node settled \
+                 without them, and may hold an owner's events: start them again, or empty nodes in \
+                 their place, till half are back"
+            );
+        }
         let Some(id) = self.forgot.lock().one_of(stream) else {
             return Ok(());
         };
@@ -2953,7 +2960,7 @@ impl<T: Tenancy> NodeOf<T> {
         // (by the list it is back on, else by the last it was on)
         let last = |id: u32| {
             let mut known =
-                (m.nodes.iter()).chain(forgot.lists.iter().rev().flat_map(|l| &l.nodes));
+                (m.nodes.iter()).chain(forgot.lists.iter().rev().flat_map(|(l, _)| &l.nodes));
             known.find(|n| n.id == id)
         };
         let back = forgot.nodes.iter().filter(|&id| asked.contains(id));
@@ -3162,8 +3169,8 @@ impl<T: Tenancy> NodeOf<T> {
                 tracing::warn!(
                     nodes = ?silent,
                     "settled without nodes an earlier list names, which do not answer: a stream \
-                     of theirs no owner has held is not claimed till each is back, or an empty \
-                     node in its place"
+                     of theirs that no owner has held, or that most of its nodes are of them, is \
+                     not claimed till they are back, or empty nodes in their place"
                 );
             }
             self.old_peers.lock().clear();
@@ -3186,7 +3193,7 @@ impl<T: Tenancy> NodeOf<T> {
         forgot: &Forgot,
     ) -> Result<()> {
         let f = PlacementFile {
-            format: placement_format(&m.nodes, since, forgot),
+            format: PLACEMENT_FORMAT,
             version: m.version,
             nodes: m.nodes.clone(),
             rules: m.rules.clone(),

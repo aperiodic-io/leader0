@@ -418,6 +418,33 @@ Feature: An owned stream has one owner, who numbers its events densely
     And node 2 is started
     Then owner "first" reads every acknowledged event of stream "session/1" at its number, 2 of them
 
+  # (crates/models/src/owned_settle.rs, MC_owned_settle_away_forgot)
+  @cluster
+  Scenario: A node left alone by a list lets no owner claim a stream most of whose nodes it did not hear
+    Two of three nodes gave a stream its owner while the third was down, and are down as the
+    operator takes them out of the cluster. The third knows nothing of the stream. It knows it
+    settled without most of its nodes: a claim is refused, till they are back and handed it over.
+    Given a 3-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 3 nodes, where the streams "session/*" are owned
+    And the cluster has settled
+    And node 0 is stopped
+    And owner "first" takes stream "session/3" over
+    And owner "first" appends 2 events to stream "session/3"
+    And owner "first" is done with stream "session/3"
+    And node 1 is stopped
+    And node 2 is stopped
+    And node 0 is started
+    And the operator forces the list of node 0 alone, where the streams "session/*" are owned
+    Then node 0's metrics say it settled without nodes 1 and 2, within 20 seconds
+    When node 0 is killed and restarted
+    Then node 0's metrics say it settled without nodes 1 and 2, within 20 seconds
+    And owner "second" taking stream "session/3" over through node 0 cannot complete, as node 0 promises no claim of it
+    When node 1 is started
+    And node 2 is started
+    Then node 0's metrics say it settled without no node, within 20 seconds
+    When owner "second" takes stream "session/3" over through node 0
+    Then owner "second" reads every acknowledged event of stream "session/3" at its number, 2 of them
+
   @cluster
   Scenario: A node wiped and started on a config that lacks an owned class refuses a plain writer of it, once it has heard a peer
     A node whose config names peers asks them for their list before it acknowledges anything,

@@ -754,6 +754,28 @@ pub async fn needs_every_node(w: &mut Mesh, owner: String, stream: String, node:
     assert!(said.contains(&why), "{said}");
 }
 
+#[when(
+    regex = r#"^the operator forces the list of node (\d+) alone, where the streams "([\w/*-]+)" are owned$"#
+)]
+pub async fn place_alone_forced(w: &mut Mesh, node: usize, class: String) {
+    let list = serde_json::json!({
+        "nodes": members(w, [node].into_iter()), "target_copies": 3, "owned": { class: true }
+    });
+    let (ok, said, err) = try_place(w, list, true);
+    assert!(ok, "{said}{err}");
+}
+
+#[then(
+    regex = r#"^owner "(\w+)" taking stream "([\w/-]+)" over through node (\d+) cannot complete, as node \d+ promises no claim of it$"#
+)]
+pub async fn promises_none(w: &mut Mesh, owner: String, stream: String, node: usize) {
+    let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());
+    let e = Owner::takeover_on(mc, node, &stream, epoch).await.err();
+    let e = e.unwrap_or_else(|| panic!("{owner} took {stream} over without its events"));
+    let said = format!("{e:#}");
+    assert!(said.contains("nodes needed answered"), "{said}");
+}
+
 #[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over through node (\d+)$"#)]
 pub async fn takes_over_on(w: &mut Mesh, owner: String, stream: String, node: usize) {
     let (mc, epoch) = (sdk(w).mesh().clone(), leader0_client::epoch_nanos());

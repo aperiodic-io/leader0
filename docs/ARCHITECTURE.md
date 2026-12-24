@@ -1675,8 +1675,8 @@ the nodes the list adds, and off the nodes it leaves out.
   goes by that one says so in place of sending it, with the list before for a node that has not
   settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
-  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
-  earlier list the node has not settled from names an id past 31;
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 9, the one a node
+  reads; another release's is refused by name;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
@@ -2101,8 +2101,10 @@ The release rule:
    node with write caching on; one without writes format 2 as the release before did. To roll
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
-   name. Placement format 5 (in `streams.redb`) is likewise written only while a node records
-   one it settled without (`leader0_settled_without`): wait for the metric to clear first.
+   name.
+   **The placement (in `streams.redb`) is of format 9 alone**: a node that a release with another
+   format gave an operator's list does not start on this one, nor the other way round. It says so,
+   naming the format.
    **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
    rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
