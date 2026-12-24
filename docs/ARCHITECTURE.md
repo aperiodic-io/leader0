@@ -646,7 +646,11 @@ the node's clock is ahead of the writer's.
 like any batch. The delete returns once each node the accepting node replicates to (one per
 failure domain) has applied it (a reader asks any node, and one a moment behind would still
 serve the stream); with one of them down, once a majority has, and repair brings the rest
-along. Only nodes write `__` streams: a client's append to one is refused (`Node::handle`), so a
+along. Two of the stream's nodes (its one node, if it has one) must have it by each list of nodes
+the accepting node goes by at that moment: the list now, one taken while the record was on its
+way, and those since it last settled. A delete that one of them leaves short is an error, though
+its record is stored and may still take effect (`Control::Delete` sent again deletes a writer that
+started since, too: below). Only nodes write `__` streams: a client's append to one is refused (`Node::handle`), so a
 floor is only ever what `Control::Delete` computed. Each node applies it when the record becomes
 durable there (`Inner::settle`, under the lock the record is indexed under):
 

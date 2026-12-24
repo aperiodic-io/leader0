@@ -15,6 +15,8 @@
 //!   starting and appending meanwhile, the request or its answer lost. Rule Once.
 //! - `Counted`: what a node that takes a delete hears of the others, all asked at once, while
 //!   the stream moves. Rules EachList, BothAnswers, Named, Again.
+//! - `Recorded`: the delete's record on its way to the stream's nodes while they take lists of
+//!   nodes and settle them. Rules AtAck, Since, After.
 //!
 //! The code, by action:
 //!   Learn      `Store::set_floor` (`Inner::doom`), its time clamped to the node's clock
@@ -41,6 +43,13 @@
 //!   Settle     `Node::settle` at the node that took the delete: it follows the others, and
 //!              goes by the earlier list no more
 //!   Finish     `node::unheard` over `Node::owner_lists` and the lists the answers name
+//!
+//! `Recorded`, by action:
+//!   Store      `Node::append_waiting`: the record durable here, or confirmed by the peer
+//!   Take       `Node::adopt`: a node goes by the next list, and keeps those before (`since`)
+//!   Follow, Settle  `Node::hand_off`: a node follows the logs of the nodes of the lists since it
+//!              settled, each once that one goes by the list too, then goes by that list alone
+//!   Finish     `Node::delete_as` after the acknowledgement: `Node::owner_lists` read again
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -964,6 +973,126 @@ impl Model for Counted {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Recorded
+
+/// The stream's nodes by each list, in the order they are taken, as masks. Node 0 takes the
+/// delete by the first and sends its record to node 1.
+const TAKEN: [u8; 3] = [0b0011, 0b1100, 0b0111];
+/// The same, of lists that share nodes: the delete can end before node 0 settles one.
+const OVERLAP: [u8; 3] = [0b0011, 0b0111, 0b1011];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct RState {
+    /// The nodes that applied the record, and those node 0 knows did.
+    held: u8,
+    acked: u8,
+    /// The list each node goes by, and the one it last settled.
+    at: [u8; 4],
+    settled: [u8; 4],
+    /// The nodes whose logs each followed to their end since it took its list.
+    followed: [u8; 4],
+    done: bool,
+}
+
+/// `at_ack`: the record counts by the lists node 0 goes by once it is acknowledged, not only the
+/// one it began with. `since`: by each since it settled, not only the last. `after`: a node
+/// settles a list with the logs of nodes that go by it already (false: whichever they go by).
+#[derive(Clone, Copy)]
+struct Recorded {
+    lists: [u8; 3],
+    at_ack: bool,
+    since: bool,
+    after: bool,
+}
+
+const RECORDED: Recorded = Recorded {
+    lists: TAKEN,
+    at_ack: true,
+    since: true,
+    after: true,
+};
+
+impl Model for Recorded {
+    type State = RState;
+
+    fn init(&self) -> Vec<RState> {
+        vec![RState {
+            held: 0,
+            acked: 0,
+            at: [0; 4],
+            settled: [0; 4],
+            followed: [0; 4],
+            done: false,
+        }]
+    }
+
+    fn next(&self, s: &RState, out: &mut Vec<RState>) {
+        // Store, at node 0 or at the peer it is sent to
+        for bit in [1u8, 2] {
+            if s.acked & bit == 0 {
+                out.push(RState {
+                    held: s.held | bit,
+                    acked: s.acked | bit,
+                    ..*s
+                });
+            }
+        }
+        for n in 0..4 {
+            // Take
+            if usize::from(s.at[n]) + 1 < self.lists.len() {
+                let mut t = *s;
+                t.at[n] += 1;
+                t.followed[n] = 0;
+                out.push(t);
+            }
+            if s.settled[n] == s.at[n] {
+                continue;
+            }
+            // Follow
+            let from = (s.settled[n]..s.at[n]).fold(0, |m, l| m | self.lists[usize::from(l)]);
+            for p in (0..4).filter(|&p| p != n && from >> p & 1 != 0) {
+                if s.followed[n] >> p & 1 == 0 && (!self.after || s.at[p] >= s.at[n]) {
+                    let mut t = *s;
+                    t.followed[n] |= 1 << p;
+                    t.held |= (s.held >> p & 1) << n;
+                    out.push(t);
+                }
+            }
+            // Settle
+            if from & !(s.followed[n] | 1 << n) == 0 {
+                let mut t = *s;
+                t.settled[n] = s.at[n];
+                out.push(t);
+            }
+        }
+        // Finish
+        let met = |l: u8| (self.lists[usize::from(l)] & s.acked).count_ones() >= 2;
+        let first = if self.since { s.settled[0] } else { s.at[0] };
+        if !s.done && met(0) && (!self.at_ack || (first..=s.at[0]).all(met)) {
+            out.push(RState { done: true, ..*s });
+        }
+    }
+
+    fn check_inv(&self, s: &RState, _: bool) -> Result<(), &'static str> {
+        // a reader of a list is told it has all once all but one of the stream's nodes by it
+        // (settled) say so: once the delete is done, one of those applied it
+        let served = |l: usize| {
+            let lacks = (0..4).filter(|&n| {
+                self.lists[l] & !s.held & 1 << n != 0
+                    && usize::from(s.at[n]) == l
+                    && usize::from(s.settled[n]) == l
+            });
+            lacks.count() as u32 + 1 >= self.lists[l].count_ones()
+        };
+        // (of two nodes, either says so alone)
+        if s.done && (0..self.lists.len()).any(served) {
+            return Err("DeletedServed");
+        }
+        Ok(())
+    }
+}
+
 /// `m` with only the invariants `invs` checked (a config's `INVARIANTS`).
 fn disk(m: FollowedDisk, invs: &'static [&'static str]) -> CheckResult {
     check_safety(&FollowedDisk { check: invs, ..m })
@@ -1006,6 +1135,14 @@ pub fn cases() -> Vec<Case> {
         nightly: false,
         run,
     };
+    let r = |name, expect, run| Case {
+        name,
+        spec: "Recorded",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
     vec![
         c("deletes/MC_counted", None, || check_safety(&COUNTED)),
         c("deletes/MC_counted_one_list", Some("WriterDeleted"), || {
@@ -1043,6 +1180,43 @@ pub fn cases() -> Vec<Case> {
                 check_safety(&Counted {
                     again: false,
                     ..COUNTED
+                })
+            },
+        ),
+        r("deletes/MC_recorded", None, || check_safety(&RECORDED)),
+        r("deletes/MC_recorded_overlap", None, || {
+            check_safety(&Recorded {
+                lists: OVERLAP,
+                ..RECORDED
+            })
+        }),
+        r(
+            "deletes/MC_recorded_as_begun",
+            Some("DeletedServed"),
+            || {
+                check_safety(&Recorded {
+                    at_ack: false,
+                    ..RECORDED
+                })
+            },
+        ),
+        r(
+            "deletes/MC_recorded_last_list",
+            Some("DeletedServed"),
+            || {
+                check_safety(&Recorded {
+                    since: false,
+                    ..RECORDED
+                })
+            },
+        ),
+        r(
+            "deletes/MC_recorded_not_after",
+            Some("DeletedServed"),
+            || {
+                check_safety(&Recorded {
+                    after: false,
+                    ..RECORDED
                 })
             },
         ),

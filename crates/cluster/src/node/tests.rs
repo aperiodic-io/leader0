@@ -10839,6 +10839,8 @@ mod props_counted {
         gate: Option<[Arc<tokio::sync::Semaphore>; 2]>,
         lists: Vec<Vec<u32>>,
         ack: Duration,
+        /// (its copies are acknowledged once this lets them)
+        holds: Option<Arc<tokio::sync::Semaphore>>,
         page: Option<ControlResp>,
     }
     const BOTH: [bool; 2] = [true; 2];
@@ -10867,6 +10869,9 @@ mod props_counted {
                             Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
                             Kind::ReplicateTimed => {
                                 tokio::time::sleep(says.ack).await;
+                                if let Some(go) = &says.holds {
+                                    go.acquire().await.unwrap().forget();
+                                }
                                 let b = decode_replicate_timed(f.body).unwrap().1[0].1.clone();
                                 n.fetch_add(1, Ordering::SeqCst);
                                 let a = Ack {
@@ -11222,6 +11227,54 @@ mod props_counted {
             e.contains("not acknowledged") && e.contains("nodes: [0]"),
             "{e}"
         );
+    }
+
+    /// Why (rule `at_ack`, `deletes/MC_recorded`): readers go by the list of nodes in force once a
+    /// delete is answered. One whose node took lists while its record was on the way is done only
+    /// once two of the stream's nodes by each of them have applied it, as by the list it began
+    /// with: the nodes of a list taken since may have settled without the record, and serve the
+    /// stream. It is not said to be done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_in_flight_as_its_node_takes_a_list_counts_by_that_list_too() {
+        let cases: [&[&[u32]]; 5] = [
+            &[],
+            &[&[0, 1, 2]],
+            &[&[1, 2]],
+            &[&[2, 3]],
+            &[&[2, 3], &[0, 1, 2]],
+        ];
+        for taken in cases {
+            let go = Arc::new(tokio::sync::Semaphore::new(0));
+            let holds = Some(go.clone());
+            let (at, stored) = peer(1, Says { holds, ..both() }).await;
+            let (_d, n) = pair(&at).await;
+            n.since.lock().clear();
+            let mut all = n.members().nodes.clone();
+            all.extend((2..4).map(|id| Member {
+                group: None,
+                id,
+                domain: format!("d{id}"),
+                // (nothing listens there)
+                addr: format!("tcp://127.0.0.1:{id}"),
+            }));
+            let asking = n.clone();
+            let delete = tokio::spawn(async move { asking.delete_stream("s").await });
+            // (its record is on the way once it is counted below target)
+            while n.under.lock().is_empty() {
+                assert!(!delete.is_finished());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            for (v, ids) in (1..).zip(taken) {
+                let on = all.iter().filter(|m| ids.contains(&m.id)).cloned();
+                assert!(n.adopt(v, on.collect()).await.unwrap());
+            }
+            assert_eq!(stored.load(Ordering::SeqCst), 0, "stored before the lists");
+            go.add_permits(1);
+            let r = delete.await.unwrap();
+            assert_eq!(stored.load(Ordering::SeqCst), 1);
+            let on = |l: &&[u32]| l.iter().filter(|&&id| id < 2).count() >= 2;
+            assert_eq!(r.is_ok(), taken.iter().all(on), "{taken:?}: {r:?}");
+        }
     }
 
     /// Why: a delete's record goes to the nodes of the stream it deletes. Those of an earlier
