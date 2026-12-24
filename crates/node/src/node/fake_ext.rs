@@ -72,7 +72,7 @@ impl ext::Ext for Fake {
         Box::pin(async move {
             let repaired = self.settles_with.lock().clone();
             if let Some(b) = repaired {
-                self.clone().append(1, b).await;
+                self.clone().append(1, b, None).await;
                 *self.settles_with.lock() = None;
             }
             true
