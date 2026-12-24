@@ -68,6 +68,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A frame's room in the budget before its body (finding 3): a node's and a gateway's connections read a frame's length, take room for it in the shared budget (`Meter`, `inflight_bytes`), then read its body within `deadline(BODY_WAIT, len)`; a body past a read's 64 KiB holds half the budget's room too while it is on its way | model tests at the code, acceptance | A frame waits for room before a byte of its body is reserved (its connection's buffer stays at a read's size); a body that trickles past its deadline fails the read and frees its room; stalled bodies hold half the budget at most and a small frame finds room in the rest; `features/memory.feature` (`@stress`): 200 connections that said hello each 15 MiB into a 16 MiB frame, the node in 256 MiB, peaks at 55 MiB and answers (main's node does not take the connections). Not verified: fairness between tenants inside the budget (one tenant's stalled bodies hold half of it for a deadline; per-tenant shares are not built: accepted risk) | `rpc::props::model_admitted_*` |
 | A relayed feed within its client's room (docs/MEMORY.md, the relayed feed's row): a node that carries a feed of a stream it does not hold reads each frame of it off its link to the stream's node only once the frame has room in the client connection's `CONN_OUT_BYTES` (`RpcClient::feed_admitted`), and the feeds of one client connection share one link to a node (`relay_link`), which gives them one connection's room there, not one each | model tests at the code, acceptance | An admitted feed holds no more than its meter however far its reader lags, and every frame comes whole and in order, giving its room back; a client connection's feeds through a node take one link, held by its feeds, gone with them. Before: 256 feeds of one connection that read nothing killed the stream's node at 384 MiB, and with a link of their own, without the meter, the relaying node (`features/memory.feature`, failed first). Not verified: a feed of several streams (`relay_many`) still dials a pipe a feed, a connection's room each at the members' nodes (docs/MEMORY.md); a relayed feed this node ends for a refused key goes on at its node until its client's connection closes (`Limitation:` at `relay_link`) | `rpc::props::model_an_admitted_feed_holds_no_more_than_its_meter`, `node::props_relay::model_a_client_connection_s_relayed_feeds_share_one_link_to_a_node`, `features/memory.feature` (`@memory @cluster`) |
 | Three real nodes and a client under network faults, crashes and restarts from a two-layer disk: appends with retries, tenants created on the control plane, repair, what every node serves after it; a seed replays | Deterministic simulation (turmoil, its `unstable-fs`), `leader0_acceptance::history::check` | The bugs between nodes are interleavings of messages, timeouts and crashes; one seed fixes them all, so a failure replays | `private:tenant-suite/tests/sim.rs`, `crates/storage/tests/sim_disk.rs` (below) |
+| Owned streams on three real nodes: owners that compete for one stream, with checkpoints and a reader, under link faults, power losses, kills and failed syncs of the log, on a disk whose steps take time; a seed replays | Deterministic simulation (turmoil, its `unstable-fs`) | `OwnedStreams` checks the protocol, not the node that runs it: here a claim's steps land between the steps of another owner's request in the shipped code | `crates/cluster/tests/sim_owned.rs`, below |
 | The real threads of the WAL's hand-off (callers, the gate, the WAL thread's groups, rolls and retention) and of the storage tail cache (the appender's publish, readers, a clear) | shuttle (random and PCT schedules) | The code `WalGate` and the log's publish order abstract: N appenders pipelining, retention and a reader on the real log; a thousand schedules a scheduler on a PR, twenty thousand nightly | `wal::model_shuttle`, `log::model_shuttle` |
 | The segment log's read APIs through appends, rolls, retention, lost index files and reopens | proptest, model-based | The code against a list of records, after every step | `model` in `crates/storage/tests/log.rs` |
 | A sealed segment with no record never made, and an older build's dropped: an empty active segment smaller than `segment_size` (a restart with a larger one) grows in place for a group it cannot hold rather than roll (`Log::grow_empty`); the open drops an empty sealed segment, the manifest first and its file then, and sweeps a segment file the manifest does not list below its next id. Not in `leader0-models`: the growth has no step a crash can split that matters (the scan reads a longer file's zeros as its end), and the open's drop is retention's order (manifest, then the file, `begin_drop`/`DropFiles::finish`) | proptest, unit, acceptance | 1 to 40 records of 1 to 2 KiB after a restart with larger segments, the active segment sealed or not: no empty segment in the manifest, the readers' segments, `stats` or on disk, each record found at its segment's base, none retired by age; an older build's empty sealed segment after 0 to 2 records and before 1 to 3, its file left by a crash or not; the store's reads of a writer's 40 batches after it, absorbed; `features/oversize.feature` across two restarts | `log::props_empty_segment::{an_empty_active_segment_grows_for_a_group_it_cannot_hold, an_open_drops_an_older_build_s_empty_sealed_segment}`, `store::tests::an_empty_sealed_segment_hides_none_of_the_batches_after_it` |
@@ -5446,7 +5447,7 @@ that ships, is the seam: `leader0-wire`'s `transport` exports turmoil's `TcpList
 `TcpStream` in place of tokio's (the node's listener and every dial, a peer's and a client's,
 go through it), and `leader0-node` waits for the WAL thread's answer (`Wal::durable`) and runs
 its blocking jobs (`blocking`: checkpoints, snapshots, absorbs, scrubs, and the control
-plane's commits) on the host's thread, in no virtual time (below). The segment log's files
+plane's commits) on the host's thread, in no virtual time (below; `sim_owned.rs` gives them one). The segment log's files
 are on the simulated host's disk (`leader0-storage`'s `sim`, below), the node's and the
 cluster's `clock::now` is tokio's (the host's virtual time), and a node's election timeout
 (`control_election_ms`) is a range of one millisecond, its own, so that openraft's draw from
@@ -5570,9 +5571,9 @@ no committed tenant was lost, on 1,000 seeds with crashes.
 
 **Not simulated yet.**
 
-- **The rest of the disk.** Only the segment log's files are on the simulated disk; its `LOCK`
-  and every other file of a node (the streams' summaries and the copies' databases, redb; the
-  control plane's log and state; the placement and floors files) are on the kernel's, where a
+- **The rest of the disk.** The segment log's files and `streams.redb` are on the simulated disk;
+  the log's `LOCK` and every other file of a node (the control plane's log and state; the
+  placement and floors files) are on the kernel's, where a
   crash loses nothing that was written: those files are more durable in the run than on a
   machine, so a bug in their syncs is not found here (power cuts are
   `features/lostwrites.feature`'s, on real processes). A crash is at a step, between the host's
@@ -5603,6 +5604,61 @@ no committed tenant was lost, on 1,000 seeds with crashes.
 - **More than one node down at a time**, a crash inside a step (mid-write), a disk that fills,
   TLS, the metrics port (tokio's sockets), more nodes than three, moves, deletes, consumers and
   live feeds: the next steps.
+
+## Owned streams, simulated: `crates/cluster/tests/sim_owned.rs`
+
+`OwnedStreams` (above) checks the protocol; this runs the code that ships, the hosts' side of it
+included: three real nodes (`Node::run`) and three SDK owners (`leader0_client::owned::Owner`) that
+compete for one stream, with a reader, on turmoil's network, clock and disks. The seam is the `sim`
+feature (above), with three things more, none in a build that ships:
+
+- **A disk that takes time** (`leader0_storage::sim::wait`): a job on a blocking thread, before it
+  runs and after, and an answer of the WAL wait up to 20 ms of virtual time, drawn from the seed,
+  none half the time; a job goes on when the request that asked for it is dropped. So
+  another request's steps land between a node's look at its fence and its store, or between the
+  store and its answer. Without it every step on the disk was one step of the simulation, and no
+  seed of 1,000 found the defect below.
+- **The node's database on the simulated disk** (`crates/node/src/summary/sim.rs`): what a commit
+  of `streams.redb` did not sync is lost or torn at a power loss, as the segment log's. A commit is
+  one step of the simulation, so a missing sync is found (by hand: with it taken out, seed 0
+  fails), and a power loss inside a commit is not run.
+- **A power that goes** (`leader0_storage::sim::power_off`): a crashed node's database writes
+  nothing as its handles are dropped, as in a process that ended where it stood.
+
+The faults, for 8 s of virtual time: a link held, released, cut, mended or slowed every 50 ms; a node
+that loses its power, down for up to 2 s; a node's process killed and started; and, in one start of
+four, a sync of the log that fails, after which the node exits and is started again, half the time
+with its power lost and else with what it wrote still there. A node that exits with no failed sync, or
+a panic of any task or thread, fails the seed. Each owner claims
+at a node the seed picks, appends events and checkpoints until it is refused, and claims again.
+
+The invariants are the model's, as clients see them: `NoLostAck` (a claim holds every event
+acknowledged before it, at its number, and no number is acknowledged for two events),
+`RefusedNotAcked`, `ReadsOnlyLog` (every event any read gave, those of a read that ended in an error
+or came after the faults too), `CheckpointOnLog`, and `IdleReadsEverywhere` (within 60 s of the
+faults' end a claim succeeds and every node reads out the whole log). Over 50 seeds or more, too few
+acknowledged, refused or read events or claims fail the run: each check had something to check.
+
+A seed that fails is named and prints its trace; `LEADER0_SIM_SEED=<seed>` replays it, and it is kept
+in `KEPT`. `a_seed_replays_to_the_same_trace` runs one seed of twenty twice. CI's `sim` job runs seeds
+0 to 999 on every pull request that changes code (`scripts/sim.sh 0 1000`); `sim.yml`, by hand, any
+range.
+
+**What it finds.** With the second look at the fence taken out of a node's answer to its owner (the
+defect that look fixed: a copy was counted after a newer owner had been promised), eight seeds of the
+first 1,000 fail: an acknowledged event is lost (seed 38) or its number is acknowledged for another
+event too (seed 1). Those two are in `KEPT`. A change to the nodes' code can make a seed another run,
+so they are checked again, with the fix taken out, when one does.
+
+**Not verified.** Interleavings are drawn, not enumerated: a green run says that these seeds hold.
+Between two `await`s of the code nothing interleaves (threads are shuttle's, above). Write caching
+(`flush_delay_ms`) is not run, for its deferred sync waits on the machine's clock. Nor is a sync of
+`streams.redb` that fails, a power loss inside a sync, a commit that several requests share, the
+opening of `streams.redb` as it ships (`Db::open`), or a disk that fills or returns damage. A read of a
+checkpoint is checked by what it gives, not when it answers an error. Turmoil's TCP does not duplicate or reorder. The control plane, its lists of nodes and
+its files are not in it, nor are placement, moves, retention, trims, plain writers beside the owners,
+and more than one owned stream.
+
 ## The codec's `unsafe`, the SDK's API and the dependencies
 
 - **The codec's C ABI and wasm FFI (`private:clients/codec`) under Miri and AddressSanitizer**

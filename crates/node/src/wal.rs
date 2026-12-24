@@ -549,9 +549,10 @@ impl Wal {
     }
 
     async fn recv<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T> {
-        // The simulation's build (`sim`, crates/cluster/tests/sim.rs) gives the disk no
-        // timing: the WAL thread's answer is waited for here, on the host's thread, in no
-        // virtual time (a write and its sync land in one step). Else when it lands among the
+        // The simulation's build (`sim`, crates/cluster/tests/sim_owned.rs) gives the disk a
+        // time of its own (`leader0_storage::sim::wait`): the WAL thread's answer is waited for
+        // here, on the host's thread, in no virtual time (a write and its sync land in one
+        // step), and answered after a wait the seed draws. Else when it lands among the
         // simulation's steps is the machine's timing, and a seed would not replay
         // (spec/README.md, "Not simulated yet").
         #[cfg(feature = "sim")]
@@ -564,6 +565,8 @@ impl Wal {
                 }
             }
         };
+        #[cfg(feature = "sim")]
+        leader0_storage::sim::wait().await;
         #[cfg(not(feature = "sim"))]
         let r = rx.await.map_err(drop);
         match r {

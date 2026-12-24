@@ -17,7 +17,7 @@ enterprise = ["leader0-node/enterprise"]
 # The derived Parquet + Delta Log export (leader0-node's `export`) in the binary.
 export = ["leader0-node/export"]
 # Dev-only: the nodes' sockets are turmoil's simulated network (`transport`), for the
-# deterministic simulation (`tests/sim.rs`). Never on in a build that ships.
+# deterministic simulation (`tests/sim_owned.rs`). Never on in a build that ships.
 sim = ["leader0-node/sim", "dep:turmoil", "turmoil/unstable-fs"]
 # mimalloc as the `leader0-node` binary's allocator, without transparent huge pages (docs/MEMORY.md,
 # finding 18): glibc keeps what per-stream vectors growing in step free. A build without it
@@ -93,6 +93,11 @@ name = "acceptance"
 path = "tests/acceptance/main.rs"
 harness = false
 test = false
+
+# Owned streams on simulated nodes: their sockets, clock and disks are a seed's (the `sim` seam)
+[[test]]
+name = "sim_owned"
+required-features = ["sim"]
 
 # Instruction-count gate (CI fails a PR that adds more than 2% instructions)
 [[bench]]

@@ -16,7 +16,7 @@ use tokio_rustls::rustls::sign::CertifiedKey;
 
 /// The sockets a node listens and dials with: the kernel's, or under the `sim` feature (a
 /// simulation's build only, never shipped) turmoil's simulated network, so that nodes run in
-/// one process on one seed (`crates/cluster/tests/sim.rs`).
+/// one process on one seed (`crates/cluster/tests/sim_owned.rs`).
 #[cfg(not(feature = "sim"))]
 pub use tokio::net::{TcpListener, TcpStream};
 #[cfg(feature = "sim")]

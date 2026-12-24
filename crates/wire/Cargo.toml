@@ -11,7 +11,7 @@ keywords = ["streaming", "broker", "protocol"]
 categories = ["network-programming", "encoding"]
 
 [features]
-# The simulation's sockets (`transport`): dev-only, for `crates/cluster/tests/sim.rs`.
+# The simulation's sockets (`transport`): dev-only, for `crates/cluster/tests/sim_owned.rs`.
 sim = ["dep:turmoil"]
 
 [dependencies]

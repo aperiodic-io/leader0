@@ -960,7 +960,7 @@ fn builder(runtime: Runtime, threads: Option<usize>) -> tokio::runtime::Builder 
 }
 
 /// A node on turmoil's simulated network and disk (the `sim` feature: the deterministic
-/// simulation's build, crates/cluster/tests/sim.rs) never runs: an `--all-features` build
+/// simulation's build, crates/cluster/tests/sim_owned.rs) never runs: an `--all-features` build
 /// starts nothing. (Not a `compile_error!`: cargo builds a package's binaries for its
 /// integration tests, the simulation's included.)
 fn not_simulated() -> Result<()> {

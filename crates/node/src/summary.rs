@@ -615,6 +615,9 @@ pub fn decode_checkpoint(b: &[u8]) -> Option<Checkpoint> {
     r.0.is_empty().then_some(c)
 }
 
+#[cfg(feature = "sim")]
+mod sim;
+
 /// The small writes whose freed pages are used again together (`Db::durable_in_runs`).
 const RUN: u32 = 8;
 
@@ -707,6 +710,9 @@ impl Db {
     /// The file is locked while open, against other processes; in this process an open shares
     /// the database a node still closing holds (its last tasks keep it), as its segment log does.
     pub fn open(path: &std::path::Path, cache: usize) -> Result<Db> {
+        #[cfg(feature = "sim")]
+        let create = || sim::create(path, cache);
+        #[cfg(not(feature = "sim"))]
         let create = || -> Result<Shared> {
             // (read from disk, not from pages a failed fsync left in the cache: fsyncgate, as
             // the log's active segment, `leader0_storage::log::drop_cached`)

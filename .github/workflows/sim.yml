@@ -1,0 +1,23 @@
+# The owned streams' simulation over more seeds than ci.yml's `sim` job runs (0 to 999). By hand
+# only (Actions tab). About 0.25 s a seed on one CPU, over four.
+name: sim
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: the first seed
+        default: "1000"
+      to:
+        description: one past the last
+        default: "101000"
+permissions: { contents: read }
+jobs:
+  sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "false", shared-key: sim }
+      - env: { FROM: "${{ inputs.from }}", TO: "${{ inputs.to }}" }
+        run: scripts/sim.sh "$FROM" "$TO"

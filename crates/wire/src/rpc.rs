@@ -389,7 +389,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
 
 // (ordered by request: a closed connection wakes its waiters in the order they asked, not in a
 // hash's, which differs from one map to the next and so kept a simulation's seed from
-// replaying, tests/sim.rs)
+// replaying, tests/sim_owned.rs)
 type Pending = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Frame>>>>;
 type Subs = Arc<Mutex<BTreeMap<u64, Sub>>>;
 

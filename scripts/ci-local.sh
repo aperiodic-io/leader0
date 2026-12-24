@@ -5,7 +5,7 @@
 #   scripts/ci-local.sh test                  # its own check
 # Jobs: names lint tests gates shuttle acceptance models. The summary at the end, for the pull
 # request's description, names the head and the merge base it is of, and says of every CI job
-# whether it ran: kani, fuzz, the SDKs in other languages, config-suite and perf-gate are CI's.
+# whether it ran: kani, fuzz, sim, the SDKs in other languages, config-suite and perf-gate are CI's.
 # Exit 0: everything that ran passed.
 #
 # It checks the committed HEAD, so it refuses a tree with changes, and against the merge base with
@@ -144,7 +144,7 @@ main() {
     elif [ -e "$out/skip" ]; then rows+=("| $j | not needed: $(cat "$out/skip") | |")
     else rows+=("| $j | ok | $((SECONDS - t0)) s |"); fi
   done
-  rows+=("| kani, fuzz, clients, config-suite, perf-gate | CI's | |")
+  rows+=("| kani, fuzz, sim, clients, config-suite, perf-gate | CI's | |")
   {
     echo "**scripts/ci-local.sh$(if [ "$full" = 1 ]; then echo " --full"; fi)**: $([ "$failed" = 0 ] && echo passed || echo FAILED)$alone on \`$head\`, merge base \`$base\`"
     behind=$(git rev-list --count "$base..origin/main")

@@ -842,12 +842,22 @@ const DEDUP_SLICE: usize = 4096;
 const TICK_SLICES: usize = 64;
 
 /// `f` on a blocking thread (`spawn_blocking`): a slow disk holds that, not a worker that
-/// answers requests. In the simulation's build (`sim`, crates/cluster/tests/sim.rs) on the
-/// calling thread, in no virtual time: else when its answer lands among the simulation's
-/// steps is the machine's timing, and a seed would not replay.
+/// answers requests. In the simulation's build (`sim`, crates/cluster/tests/sim_owned.rs) on the
+/// simulated host's own thread, in a task of its own (it goes on when the request that asked is
+/// dropped, as a blocking thread's does), between two waits the seed draws: else when its answer
+/// lands among the simulation's steps is the machine's timing, and a seed would not replay.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     // (and under shuttle's schedules, `wal::model_shuttle`, which have no runtime to spawn on)
-    #[cfg(any(feature = "sim", all(test, shuttle)))]
+    // (before the job and after it: other requests' steps land there)
+    #[cfg(feature = "sim")]
+    return Ok(tokio::spawn(async {
+        leader0_storage::sim::wait().await;
+        let r = f();
+        leader0_storage::sim::wait().await;
+        r
+    })
+    .await?);
+    #[cfg(all(test, shuttle, not(feature = "sim")))]
     return Ok(f());
     #[cfg(not(any(feature = "sim", all(test, shuttle))))]
     Ok(tokio::task::spawn_blocking(f).await?)

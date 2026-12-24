@@ -7,7 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-# Dev-only, for the deterministic simulation (crates/cluster/tests/sim.rs): the log's files on
+# Dev-only, for the deterministic simulation (crates/cluster/tests/sim_owned.rs): the log's files on
 # the simulated host's disk (turmoil's `unstable-fs`), lost at its crash unless synced. Never on
 # in a build that ships.
 [features]

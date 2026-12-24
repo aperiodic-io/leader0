@@ -46,6 +46,8 @@ EXEMPT = {
     "crates/cli/src/main.rs": "the leader0 CLI's main: the environment and the exit status",
     "crates/kafka/src/main.rs": "the leader0-kafka binary: its config file and process setup",
     "crates/node/src/test_util.rs": "test code: the log capture the node's dependents' tests share (`test-util`)",
+    "crates/storage/src/sim.rs": "test code: the simulation's disk (`sim`, never shipped)",
+    "crates/node/src/summary/sim.rs": "test code: the node's database on the simulation's disk (`sim`, never shipped)",
 }
 # Files of declarations only (`mod`, `pub use`): llvm-cov gives them no record at all.
 # What a build `--without` a feature holds (ci.yml's test-leader0, the design notes §6.5): the

@@ -14,6 +14,8 @@ compile_error!(
 pub mod clock;
 pub mod log;
 pub mod record;
+#[cfg(feature = "sim")]
+pub mod sim;
 
 pub use log::{
     Config, DropFiles, Entry, Failpoints, Flush, Log, Progress, Reader, Record, SEG_HEADER, Sealed,
