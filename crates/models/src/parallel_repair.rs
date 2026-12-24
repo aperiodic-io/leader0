@@ -23,6 +23,11 @@
 //! - `patience`: a follow waits for another only so long, and then fetches the log too. Off: a
 //!   peer that hangs in a fetch holds up every follow that has the log: `HeldUp`.
 //!
+//! A fetch the peer answers with an error does not end the code's follow: it goes on with the
+//! other logs and the later pages, moves no position, and its pass ends with the error. Here a
+//! failed fetch ends the follow, which holds less with the same position (RepairSkip has the
+//! step, rule `keeps_place`).
+//!
 //! Abstracted: which list a node goes by (Placement, crates/models/src/mesh_b.rs), a peer's
 //! restart (RepairSkip), how long a wait is, and this node's own crash, which ends every follow and leaves each
 //! position where the last page stored left it.
