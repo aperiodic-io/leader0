@@ -87,9 +87,10 @@ a new prefix and a fresh export.
 A file whose rows are all of a deleted stream is removed. One that holds a later writer's rows too
 is written again without the deleted ones, at the next pass, whatever `export.compact_files` is
 (the file it replaces is deleted `compact_grace_ms` later). The agents' messages table does the
-same with a file of messages that deleted spans and others name. If such a file of events or spans
-does not read, the pass that finds it fails and names it; later passes leave it as it is, until the
-node restarts. A messages file that does not read stops its table's export, as above.
+same with a file of messages that deleted spans and others name. If a file it must read for this is
+damaged or gone, the node says so in its log once and leaves what it would replace as it is, deleted
+rows and all, until it restarts; the export goes on. In a cluster, the node that exports the stream
+does it.
 
 ## A compactor beside the nodes (Delta, prototype)
 

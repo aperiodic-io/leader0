@@ -1618,13 +1618,14 @@ impl<X: Ext> Exporter<X> {
         for p in picked {
             let f = table.files.get(&p).context("a picked file is not live")?;
             let at = Self::at(&st.prefix, &f.rel)?;
-            let (_, data) = (self.get_object(&at, f.size).await?)
-                .with_context(|| format!("{}: a data file not in the store", f.rel))?;
-            let file = rows_of_n(data, Some(self.cfg.columns.len()));
+            let data = (self.get_object(&at, f.size).await).and_then(|got| {
+                got.with_context(|| format!("{}: a data file not in the store", f.rel))
+            });
+            let read = |data: Bytes| rows_of_n(data, Some(self.cfg.columns.len()));
             let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
             let file = match least {
-                1 => Some(Some(self.read_alone(&p, file)?)),
-                _ => self.mergeable(&p, file, &mut bytes, charge),
+                1 => Some(Some(self.read_alone(&p, data.and_then(|d| read(d.1)))?)),
+                _ => self.mergeable(&p, read(data?.1), &mut bytes, charge),
             };
             let Some(file) = file else { continue };
             let Some(file) = file else { break };
@@ -1656,7 +1657,7 @@ impl<X: Ext> Exporter<X> {
         let unread = self.unread.lock();
         (table.files.values())
             .filter(|f| {
-                let floor = self.floor(node, &f.part.topic);
+                let floor = self.own_floor(node, &f.part.topic);
                 two_sided(f.min_epoch, f.max_epoch, floor, &f.rel, &unread)
             })
             .map(|f| f.rel.clone())
@@ -1708,7 +1709,8 @@ impl<X: Ext> Exporter<X> {
     ) -> Result<()> {
         let table = st.ice.as_ref().context("no Iceberg table")?;
         for one in self.mixed_iceberg(node, table) {
-            self.merge_iceberg(node, st, vec![one], now).await?;
+            let r = self.merge_iceberg(node, st, vec![one.clone()], now).await;
+            self.or_left(&one, r)?;
         }
         let table = st.ice.as_ref().context("no Iceberg table")?;
         let picks = self.picks_iceberg(table);

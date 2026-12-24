@@ -1278,8 +1278,7 @@ pub struct File {
     pub size: u64,
     pub max_accept_ms: u64,
     pub max_epoch: u64,
-    /// Its rows' oldest epoch (0 where its `add` does not say: a kind a build adds, whose
-    /// tables no compactor takes).
+    /// Its rows' oldest epoch (0 where its `add` does not say).
     pub min_epoch: u64,
 }
 
@@ -1660,6 +1659,12 @@ fn floor_said(table: &Table, stream: &str) -> u64 {
     table.txns.get(&floor_id(stream)).copied().unwrap_or(0)
 }
 
+/// Whether `e`, of a read of a table's file, is the file's own (gone, longer than its table
+/// says, damaged), which trying again does not mend, and not the store's.
+pub fn unreadable(e: &anyhow::Error) -> bool {
+    !e.chain().any(|c| c.is::<object_store::Error>())
+}
+
 /// Whether a file holds rows of both sides of `floor`, by its oldest and newest epochs, and may
 /// be written again (`Exporter::mixed`).
 fn two_sided(
@@ -1868,7 +1873,7 @@ pub struct Exporter<X: Ext = NoExt> {
     /// Files a compaction leaves as they are: it could not read them, or they are too big to
     /// merge (until the node restarts).
     set_aside: parking_lot::Mutex<std::collections::HashSet<String>>,
-    /// The files with deleted rows that did not read (`Exporter::mixed`).
+    /// The files with deleted rows left as they are: one does not read (`Exporter::mixed`).
     unread: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -2777,14 +2782,28 @@ impl<X: Ext> Exporter<X> {
     /// The files of `table` that hold rows of both sides of their stream's floor, by their tags
     /// (the ExportCompactor model's `mixed`): a delete that came after they were written, or
     /// merged, with a later writer's rows. `follow` removes none, the newest epoch being live:
-    /// each is written again without what is deleted. One that did not read is passed over: the
-    /// pass that found so failed, saying which.
+    /// each is written again without what is deleted, those left (`leave`) aside.
     pub fn mixed(&self, table: &Table, floor: impl Fn(&str) -> u64) -> Vec<(String, File)> {
         let unread = self.unread.lock();
         (table.files.iter())
             .filter(|(path, f)| two_sided(f.min_epoch, f.max_epoch, floor(&f.topic), path, &unread))
             .map(|(path, f)| (path.clone(), f.clone()))
             .collect()
+    }
+
+    /// The floor of `stream` where this node exports it, else 0 (nothing below it): the node that
+    /// writes a stream's rows is the one that writes its files again (`mixed`). Another would
+    /// not see what that one is about to commit.
+    pub fn own_floor<A: Addon>(&self, node: &LocalNode<A>, stream: &str) -> u64 {
+        match self.route.get().is_none_or(|r| r(stream).is_some()) {
+            true => self.floor(node, stream),
+            false => 0,
+        }
+    }
+
+    /// Leaves the file at `path` as it is from now on, deleted rows and all (`mixed`).
+    pub fn leave(&self, path: &str) {
+        self.unread.lock().insert(path.to_string());
     }
 
     /// Compaction (E5, the ExportCompact model): the files that hold deleted rows beside live
@@ -2801,10 +2820,18 @@ impl<X: Ext> Exporter<X> {
         st: &mut State<X>,
         now: u64,
     ) -> Result<()> {
+        let floor = |topic: &str| self.own_floor(node, topic);
         let table = st.table.as_ref().context("no table")?;
-        for one in self.mixed(table, |topic| self.floor(node, topic)) {
-            let dir = one.0.rsplit_once('/').map_or("", |d| d.0).to_string();
-            self.merge(node, st, &dir, vec![one], now).await?;
+        if !self.mixed(table, floor).is_empty() {
+            // (a file another writer replaced since is none that does not read)
+            self.catch_up(st, false).await?;
+        }
+        let table = st.table.as_ref().context("no table")?;
+        for one in self.mixed(table, floor) {
+            let path = one.0.clone();
+            let dir = path.rsplit_once('/').map_or("", |d| d.0);
+            let r = self.merge(node, st, dir, vec![one], now).await;
+            self.or_left(&path, r)?;
         }
         let table = st.table.as_ref().context("no table")?;
         for (dir, picked) in self.picks(table) {
@@ -2913,13 +2940,25 @@ impl<X: Ext> Exporter<X> {
         None
     }
 
-    /// The rows of the one file at `path` that is written again (`mixed`): passed over from now
-    /// on if it does not read.
-    fn read_alone(&self, path: &str, rows: Result<Vec<Row>>) -> Result<Vec<Row>> {
-        if rows.is_err() {
-            self.unread.lock().insert(path.to_string());
+    /// The rows of the one file at `path` that is written again (`mixed`), as `read`: left from
+    /// now on if it does not read.
+    fn read_alone(&self, path: &str, read: Result<Vec<Row>>) -> Result<Vec<Row>> {
+        if read.as_ref().is_err_and(unreadable) {
+            self.leave(path);
         }
-        rows.with_context(|| format!("{path} holds deleted rows, and does not read"))
+        read.with_context(|| format!("{path} holds deleted rows, and does not read"))
+    }
+
+    /// What writing the file at `path` again came to: said in the log, and no failure of the
+    /// pass, where the file is left (`read_alone`): it would hold up every other row.
+    fn or_left(&self, path: &str, r: Result<()>) -> Result<()> {
+        match r {
+            Err(e) if self.unread.lock().contains(path) => {
+                tracing::warn!("export: left as it is: {e:#}");
+                Ok(())
+            }
+            r => r,
+        }
     }
 
     /// One compaction of `compact`: `picked`, files of the partition at `dir`, merged.
@@ -2958,14 +2997,16 @@ impl<X: Ext> Exporter<X> {
         let mut oldest = u64::MAX;
         let (mut bytes, mut taken) = (0, vec![]);
         for (path, f) in picked {
-            let at = Self::at(&prefix, &un_uri(&path).map_err(anyhow::Error::msg)?)?;
-            let (_, data) = (self.get_object(&at, f.size).await?)
-                .with_context(|| format!("{path}: a file of the table not in the store"))?;
             let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
-            // (one file alone was put whole, within what a merge takes)
-            let file = match least {
-                1 => Some(Some(self.read_alone(&path, rows_of(data))?)),
-                _ => self.mergeable(&path, rows_of(data), &mut bytes, charge),
+            let file = if least == 1 {
+                // (one file alone was put whole, within what a merge takes)
+                let read = self.read_file(&prefix, &path, f.size).await;
+                Some(Some(self.read_alone(&path, read)?))
+            } else {
+                let at = Self::at(&prefix, &un_uri(&path).map_err(anyhow::Error::msg)?)?;
+                let (_, data) = (self.get_object(&at, f.size).await?)
+                    .with_context(|| format!("{path}: a file of the table not in the store"))?;
+                self.mergeable(&path, rows_of(data), &mut bytes, charge)
             };
             let Some(file) = file else { continue };
             let Some(file) = file else { break };
@@ -5489,15 +5530,19 @@ mod model_export {
         }
     }
 
-    /// Why: a file that holds deleted rows and does not read is said, by name, by the pass that
-    /// finds it so, and holds up no other pass, nor the other files' deleted rows.
+    /// Why: a file that holds deleted rows and does not read (damaged, longer than its table
+    /// says, gone) is left, and holds up nothing else: no pass fails, which would read every
+    /// waiting row again, the other files' deleted rows go, and other rows are exported.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_file_with_deleted_rows_that_does_not_read_is_said_once() {
-        for format in ["delta", "iceberg"] {
+    async fn a_file_with_deleted_rows_that_does_not_read_is_left() {
+        for (format, how) in [("delta", 0), ("delta", 1), ("delta", 2)]
+            .into_iter()
+            .chain([("iceberg", 0), ("iceberg", 1), ("iceberg", 2)])
+        {
             let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
             let node = open_merging(&dirs, format, 0).await;
             // (two days: a file each, of both epochs)
-            for epoch in [1, 5] {
+            let append = async |epoch: u64, seq: u64| {
                 let log = LogId {
                     stream: "s".into(),
                     writer: format!("w{epoch}"),
@@ -5506,30 +5551,65 @@ mod model_export {
                 let at = 1_796_428_800_000_000;
                 let days: [(u64, &[u8], &[u8]); 2] =
                     [(at, b"", b"{}"), (at + 86_400_000_000, b"", b"{}")];
-                let b = Batch::encode_keyed(&log, 0, &days).unwrap();
+                let b = Batch::encode_keyed(&log, seq, &days).unwrap();
                 assert!(node.append(1, b).await.is_success());
-            }
+            };
+            append(1, 0).await;
+            append(5, 0).await;
             node.export_pass_at(crate::store::now_ms()).await.unwrap();
             let dir = dirs[1].path();
             let of_table = |p: &String| p.ends_with(".parquet") && !p.contains("_delta_log");
             let files: Vec<String> = walk(dir).into_iter().filter(of_table).collect();
             assert_eq!(files.len(), 2, "{format}");
             let bad = files[0].clone();
-            let whole = std::fs::read(dir.join(&bad)).unwrap();
-            std::fs::write(dir.join(&bad), b"no Parquet").unwrap();
-            node.deleted("s", 5, crate::store::now_ms());
-            let mut said = 0;
-            for _ in 0..3 {
-                if let Err(e) = node.export_pass_at(crate::store::now_ms()).await {
-                    said += 1;
-                    let name = bad.rsplit('/').next().unwrap();
-                    assert!(format!("{e:#}").contains(name), "{format}: {e:#}");
-                }
+            let whole = std::fs::read(&bad).unwrap();
+            match how {
+                0 => std::fs::write(&bad, b"no Parquet").unwrap(),
+                1 => std::fs::write(&bad, [&whole[..], b"longer"].concat()).unwrap(),
+                _ => std::fs::remove_file(&bad).unwrap(),
             }
-            assert_eq!(said, 1, "{format}");
-            std::fs::write(dir.join(&bad), whole).unwrap();
-            assert_eq!(epochs(dir, format).await, [1, 5, 5], "{format}");
+            node.deleted("s", 5, crate::store::now_ms());
+            for seq in [2, 4] {
+                append(5, seq).await;
+                node.export_pass_at(crate::store::now_ms()).await.unwrap();
+            }
+            std::fs::write(&bad, whole).unwrap();
+            let want = [1, 5, 5, 5, 5, 5, 5];
+            assert_eq!(epochs(dir, format).await, want, "{format} {how}");
         }
+    }
+
+    /// Why: what a store fails to answer may be there at the next pass, and a file is left only
+    /// for what is wrong with the file itself.
+    #[test]
+    fn a_store_s_failure_leaves_no_file() {
+        let x = Exporter::open(&config("/d".as_ref(), "/t".as_ref()).export.unwrap()).unwrap();
+        let store = object_store::Error::NotSupported {
+            source: "down".into(),
+        };
+        let e = anyhow::Error::from(store).context("a read");
+        assert!(x.read_alone("a", Err(e)).is_err());
+        assert!(x.or_left("a", Err(anyhow::anyhow!("down"))).is_err());
+        assert!(x.read_alone("b", Err(anyhow::anyhow!("cut"))).is_err());
+        assert!(x.or_left("b", Err(anyhow::anyhow!("cut"))).is_ok());
+        assert_eq!(x.unread.lock().len(), 1);
+    }
+
+    /// Why: a stream's files are written again by the node that exports it alone. Another that
+    /// holds the delete too does not see what that node is about to commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_writes_no_other_node_s_stream_again() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let node = open_merging(&dirs, "delta", 0).await;
+        let mine = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let m = mine.clone();
+        let route = move |_: &str| m.load(Relaxed).then(|| ("_".to_string(), false));
+        let x = node.exporter.as_ref().unwrap();
+        assert!(x.route.set(Box::new(route)).is_ok());
+        node.deleted("s", 5, crate::store::now_ms());
+        assert_eq!(x.own_floor(&node, "s"), 5);
+        mine.store(false, Relaxed);
+        assert_eq!((x.own_floor(&node, "s"), x.floor(&node, "s")), (0, 5));
     }
 
     /// Why (the ExportShared model's `rebase`): the look before a commit does not hold the

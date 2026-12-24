@@ -10,7 +10,7 @@ use bytes::Bytes;
 use leader0_node::addon::Addon;
 use leader0_node::export::{
     Action, Add, Column, ExportConfig, ExportKind, Exporter, File, KeyConfig, Kind, Layout,
-    Message, Part, Remove, Row, Source, State, Table, Val, encode, un_uri, uri,
+    Message, Part, Remove, Row, Source, State, Table, Val, encode, un_uri, unreadable, uri,
 };
 use leader0_node::node::{LocalNode, StreamConfig};
 use leader0_node::obj::Bucket;
@@ -468,16 +468,16 @@ fn both(a: Epochs, b: Epochs) -> Epochs {
 /// ones alone named. What surviving spans name of them is written again (`carried`).
 fn gone<A: Addon>(x: &X, node: &LocalNode<A>, table: &Table, now: u64) -> Vec<String> {
     let mut out = x.follow(node, table, now);
-    let mixed = x.mixed(table, |topic| x.floor(node, topic));
+    let mixed = x.mixed(table, |topic| x.own_floor(node, topic));
     out.extend(mixed.into_iter().map(|f| f.0));
     out.sort();
     out.dedup();
     out
 }
 
-/// What the messages files `removes` takes hold that the live spans of their partition that
-/// survive (not in `spans_removes`, of a log at or past the floor, within retention) still
-/// name, by partition, with those spans' newest accept time and oldest and newest epoch:
+/// What `files`, the messages files a commit removes of the partition `mp`, hold that the
+/// live spans of it that survive (not in `spans_removes`, of a log at or past the floor, within
+/// retention) still name, with those spans' newest accept time and oldest and newest epoch:
 /// written again by the commit that removes them (the ExportCompact model's `carry`: a delete
 /// below some spans of a stream only, or a file expiring before a later span of its day, left
 /// a hash naming nothing).
@@ -485,18 +485,15 @@ async fn carried<A: Addon>(
     x: &X,
     node: &LocalNode<A>,
     st: &St,
-    removes: &[String],
+    (mp, files): (&Part, &[String]),
     spans_removes: &[String],
     now: u64,
-) -> Result<BTreeMap<Part, (Vec<Message>, u64, Epochs)>> {
+) -> Result<(Vec<Message>, u64, Epochs)> {
     let (mt, table) = (st.side.mtable.as_ref(), st.table.as_ref());
     let (mt, table) = (mt.context("no table")?, table.context("no table")?);
-    let mut gone: BTreeMap<Part, Vec<(String, u64)>> = BTreeMap::new();
-    for p in removes {
-        if let Some(f) = mt.files.get(p) {
-            let part = Part::of_path(p, &MESSAGES_LAYOUT).map_err(anyhow::Error::msg)?;
-            gone.entry(part).or_default().push((p.clone(), f.size));
-        }
+    let (mut named, mut accept, mut epochs) = (HashSet::new(), 0, NONE);
+    if files.is_empty() {
+        return Ok((vec![], accept, epochs));
     }
     let cfg = x.cfg();
     let cols: Vec<usize> = (cfg.columns.iter().enumerate())
@@ -504,49 +501,35 @@ async fn carried<A: Addon>(
         .map(|(i, _)| i)
         .collect();
     let layout = cfg.layout();
-    let mut out = BTreeMap::new();
-    for (mp, files) in gone {
-        let floor = x.floor(node, &mp.topic);
-        let keep = node.class(&mp.topic).and_then(|c| c.1.remote_retention_ms);
-        let (mut named, mut accept, mut epochs) = (HashSet::new(), 0, NONE);
-        for (path, f) in table
-            .files
-            .iter()
-            .filter(|(p, _)| !spans_removes.contains(p))
-        {
-            let part = Part::of_path(path, &layout).map_err(anyhow::Error::msg)?;
-            if part.topic != mp.topic || part.dt != mp.dt {
+    let floor = x.floor(node, &mp.topic);
+    let keep = node.class(&mp.topic).and_then(|c| c.1.remote_retention_ms);
+    for (path, f) in (table.files.iter()).filter(|(p, _)| !spans_removes.contains(p)) {
+        let part = Part::of_path(path, &layout).map_err(anyhow::Error::msg)?;
+        if part.topic != mp.topic || part.dt != mp.dt {
+            continue;
+        }
+        for r in x.read_file(&st.prefix, path, f.size).await? {
+            let live = keep.is_none_or(|k| r.accept_ms.saturating_add(k) >= now);
+            if r.epoch < floor || !live {
                 continue;
             }
-            for r in x.read_file(&st.prefix, path, f.size).await? {
-                let live = keep.is_none_or(|k| r.accept_ms.saturating_add(k) >= now);
-                if r.epoch < floor || !live {
-                    continue;
-                }
-                (accept, epochs) = (accept.max(r.accept_ms), both(epochs, (r.epoch, r.epoch)));
-                for &i in &cols {
-                    if let Some(Val::List(l)) = &r.cols[i] {
-                        for h in l {
-                            named.insert(u128::from_str_radix(h, 16)?);
-                        }
+            (accept, epochs) = (accept.max(r.accept_ms), both(epochs, (r.epoch, r.epoch)));
+            for &i in &cols {
+                if let Some(Val::List(l)) = &r.cols[i] {
+                    for h in l {
+                        named.insert(u128::from_str_radix(h, 16)?);
                     }
                 }
             }
         }
-        let mut msgs = vec![];
-        for (path, size) in files.iter().filter(|_| !named.is_empty()) {
-            msgs.extend(
-                read_messages(x, &st.side.mprefix, path, *size)
-                    .await?
-                    .into_iter()
-                    .filter(|m| named.contains(&m.hash)),
-            );
-        }
-        if !msgs.is_empty() {
-            out.insert(mp, (msgs, accept, epochs));
-        }
     }
-    Ok(out)
+    let mut msgs = vec![];
+    for path in files.iter().filter(|_| !named.is_empty()) {
+        let size = mt.files.get(path).context("a file removed is live")?.size;
+        let held = read_messages(x, &st.side.mprefix, path, size).await?;
+        msgs.extend(held.into_iter().filter(|m| named.contains(&m.hash)));
+    }
+    Ok((msgs, accept, epochs))
 }
 
 /// The messages of the file at `path` of the messages table at `prefix`.
@@ -565,7 +548,8 @@ async fn messages_bytes(x: &X, prefix: &Path, path: &str, size: u64) -> Result<B
 /// The messages the spans of `parts` name that their partitions (a topic and day each) do
 /// not hold yet, written as a file a partition, and committed with the messages table's
 /// removes (a deleted stream's files, expired ones) in one version, `PutMode::Create`.
-/// Refused, the versions missed are read, and if one touched a partition of these topics the
+/// Refused, the versions missed are read, and if one touched a partition of these topics, or
+/// of what is carried, the
 /// pass goes (the ExportCompact model's `topic_check`): what it chose may be there now.
 pub async fn commit_messages<A: Addon>(
     x: &X,
@@ -575,29 +559,47 @@ pub async fn commit_messages<A: Addon>(
     spans_removes: &[String],
     now: u64,
 ) -> Result<()> {
-    let removes = gone(x, node, st.side.mtable.as_ref().context("no table")?, now);
+    // (what surviving spans still name of the files removed is written again: against both tables
+    // as they are, the versions other writers made read first; a file another replaced since is
+    // none that does not read)
+    if !gone(x, node, st.side.mtable.as_ref().context("no table")?, now).is_empty() {
+        x.catch_up(st, false).await?;
+        messages_moved(x, &mut st.side, &BTreeSet::new(), false).await?;
+    }
+    let table = st.side.mtable.as_ref().context("no table")?;
+    let mut removes: BTreeMap<Part, Vec<String>> = BTreeMap::new();
+    for p in gone(x, node, table, now) {
+        let part = Part::of_path(&p, &MESSAGES_LAYOUT).map_err(anyhow::Error::msg)?;
+        removes.entry(part).or_default().push(p);
+    }
     type By = BTreeMap<Part, (HashSet<u128>, Vec<Message>, u64, Epochs)>;
     let mut by: By = BTreeMap::new();
-    // (what surviving spans still name of the files removed, written again: against the
-    // spans table as it is, the versions other writers made read first)
-    let carried = match removes.is_empty() {
-        true => BTreeMap::new(),
-        false => {
-            x.catch_up(st, false).await?;
-            carried(x, node, st, &removes, spans_removes, now).await?
+    for (mp, files) in &mut removes {
+        let mut got = carried(x, node, st, (mp, files), spans_removes, now).await;
+        if got.as_ref().is_err_and(unreadable) {
+            // (a file of the partition does not read: those that live spans name too are left
+            // as they are, or no pass would come past it; those of deleted ones alone go)
+            let table = st.side.mtable.as_ref().context("no table")?;
+            let whole = x.follow(node, table, now);
+            for p in files.extract_if(.., |p| !whole.contains(p)) {
+                x.leave(&p);
+                let e = got.as_ref().err();
+                tracing::warn!("export: {p} left with what deleted spans named: {e:?}");
+            }
+            got = carried(x, node, st, (mp, files), spans_removes, now).await;
         }
-    };
-    for (mp, (msgs, at, ep)) in carried {
-        if !by.contains_key(&mp) {
-            let known = known(x, &mut st.side, &mp, &removes, now).await?;
-            by.insert(mp.clone(), (known, vec![], 0, NONE));
+        let (msgs, at, ep) = got?;
+        if msgs.is_empty() {
+            continue;
         }
-        let (known, new, accept, epochs) = by.get_mut(&mp).context("a partition")?;
-        for m in msgs.into_iter().filter(|m| known.insert(m.hash)) {
-            new.push(m);
-            (*accept, *epochs) = ((*accept).max(at), both(*epochs, ep));
-        }
+        let mut known = known(x, &mut st.side, mp, files, now).await?;
+        let new = msgs.into_iter().filter(|m| known.insert(m.hash)).collect();
+        by.insert(mp.clone(), (known, new, at, ep));
     }
+    // (refused, a commit whose carried messages another wrote meanwhile goes too)
+    let mut topics: BTreeSet<String> = by.keys().map(|p| p.topic.clone()).collect();
+    topics.extend(parts.iter().map(|(p, _)| p.topic.clone()));
+    let removes: Vec<String> = removes.into_values().flatten().collect();
     for (part, rows) in parts {
         let mp = Part {
             topic: part.topic.clone(),
@@ -676,7 +678,6 @@ pub async fn commit_messages<A: Addon>(
             ..Default::default()
         });
     }
-    let topics: BTreeSet<String> = parts.iter().map(|(p, _)| p.topic.clone()).collect();
     loop {
         let table = side.mtable.as_ref().context("no table")?;
         let mut actions = adds.clone();

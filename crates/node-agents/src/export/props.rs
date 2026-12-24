@@ -1097,6 +1097,99 @@ fn two_nodes_exporting_two_conversations_keep_each_span_and_message_once() {
     });
 }
 
+/// The spans of conversation `c-1` at epochs 1 and 5, in one spans file and their messages in
+/// one, exported by `nodes[0]`; then its delete below 5, known to each node.
+async fn both_sides(nodes: &[Arc<N>]) {
+    let m = |t: &str| serde_json::json!({ "role": "user", "content": t });
+    for (n, epoch, own) in [(1, 1, "old"), (2, 5, "new")] {
+        let log = LogId {
+            stream: "acme/c-1".into(),
+            writer: format!("w{epoch}"),
+            epoch,
+        };
+        let span = call_span_of("c-1", n, &[m(own), m("shared")], &[]);
+        for node in nodes {
+            append_spans(node, &log, 0, std::slice::from_ref(&span)).await;
+        }
+    }
+    for node in nodes {
+        node.export_pass_at(now_ms()).await.unwrap();
+    }
+    for node in nodes {
+        node.deleted("acme/c-1", 5, now_ms());
+    }
+}
+
+/// Why (the ExportCompact model's `topic_check`): two nodes that both export a conversation,
+/// as at a takeover, both find a messages file to replace. The second, whose table is older,
+/// goes: what live spans name is written again once.
+#[tokio::test(flavor = "current_thread")]
+async fn two_nodes_replace_a_messages_file_once() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = [
+        open_traces(dirs[0].path(), dirs[2].path()).await,
+        open_traces(dirs[1].path(), dirs[2].path()).await,
+    ];
+    both_sides(&nodes).await;
+    // (at once, then each in turn)
+    let _ = tokio::join!(
+        nodes[0].export_pass_at(now_ms()),
+        nodes[1].export_pass_at(now_ms())
+    );
+    for _ in 0..2 {
+        for node in &nodes {
+            node.export_pass_at(now_ms()).await.unwrap();
+        }
+    }
+    // (`trace_tables`: no message twice, none a span names missing)
+    let (got, all) = trace_tables(dirs[2].path()).await;
+    assert_eq!((got.len(), all.len()), (1, 2));
+    let url = format!("file://{}/messages", dirs[2].path().display());
+    assert_eq!(scan_messages(&url).await.unwrap().len(), 2);
+}
+
+/// Why: a spans file, or a messages file, of both sides of a delete that does not read is left,
+/// and stops no pass: the scope's other conversations are exported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_of_both_sides_that_does_not_read_stops_no_pass() {
+    for kind in ["spans", "messages"] {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let more =
+            serde_json::json!({ "kind": "otel_traces", "compact_files": 0, "compact_grace_ms": 0 });
+        let class = StreamConfig {
+            export: true,
+            extents: true,
+            ..Default::default()
+        };
+        let node = open_with(data.path(), table.path(), None, &[("acme/*", class)], more).await;
+        both_sides(std::slice::from_ref(&node)).await;
+        let url = format!("file://{}/{kind}", table.path().display());
+        let x = X::open_as(&serde_json::from_value(serde_json::json!({ "url": url })).unwrap());
+        let x = x.unwrap();
+        let t = x.read_log_table(x.prefix()).await.unwrap();
+        assert_eq!(t.files.len(), 1, "{kind}");
+        let bad = un_uri(t.files.keys().next().unwrap()).unwrap();
+        std::fs::write(table.path().join(kind).join(bad), b"no Parquet").unwrap();
+        let m = serde_json::json!({ "role": "user", "content": "other" });
+        for n in 0..3 {
+            let log = LogId {
+                stream: "acme/c-9".into(),
+                writer: format!("w{n}"),
+                epoch: 1,
+            };
+            let span = call_span_of("c-9", 10 + n, std::slice::from_ref(&m), &[]);
+            append_spans(&node, &log, 0, &[span]).await;
+            node.export_pass_at(now_ms()).await.unwrap();
+        }
+        let url = format!("file://{}/spans", table.path().display());
+        let x = X::open_as(&serde_json::from_value(serde_json::json!({ "url": url })).unwrap());
+        let x = x.unwrap();
+        let t = x.read_log_table(x.prefix()).await.unwrap();
+        let others = t.files.values().filter(|f| f.topic == "acme/c-9").count();
+        assert_eq!(others, 3, "{kind}");
+    }
+}
+
 /// Why (E5): `compact_files: 0` never compacts, `checkpoint_interval: 0` never checkpoints,
 /// and a compaction a delete overtook (the
 /// stream deleted after its files were read: `overtaken`) is dropped, its files still
