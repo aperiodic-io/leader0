@@ -438,6 +438,7 @@ mod props_groups {
             copies: [("scratch/*".to_string(), 1)].into(),
             owned: Default::default(),
             groups,
+            keys: Default::default(),
         };
         r.scheme = r.scheme_of();
         r
@@ -747,6 +748,7 @@ mod props_zones {
     fn rules(copies: u8, nodes: &[Member]) -> Rules {
         let ids: BTreeSet<u32> = nodes.iter().filter_map(|n| n.group).collect();
         let mut r = Rules {
+            keys: Default::default(),
             scheme: 0,
             target_copies: copies,
             copies: Default::default(),

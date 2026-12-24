@@ -1716,7 +1716,8 @@ the nodes the list adds, and off the nodes it leaves out.
   settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
   one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
-  earlier list the node has not settled from names an id past 31;
+  earlier list the node has not settled from names an id past 31, or 7 while one of them, or the
+  list before the node's, has the nodes' keys, or 8 while one has placement groups;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
@@ -2046,8 +2047,7 @@ Limits.
 - **A choice of group costs a hash for each unit of weight of every group**, on each lookup:
   weights are for numbers of nodes, not for thousands (1024 at most).
 - **Formats**: the placement a node stores is of format 8 when a list it holds has groups, and the
-  control plane's snapshot of format 10. A placement of format 7 is not written, and a node
-  refuses it. A node also refuses a stored list, earlier ones too, and a snapshot's, of a scheme it does not
+  control plane's snapshot of format 10. A node also refuses a stored list, earlier ones too, and a snapshot's, of a scheme it does not
   know (`Rules::known`).
 
 Tests: `placement::props_groups` (a stream changes groups only as weights let it; a node that
@@ -2186,6 +2186,49 @@ Not built, in the order they are worth building:
 9. **A control-plane state past one message** (`control::MAX_STATE_BYTES`, a snapshot sent in parts):
    more tenants than it holds are for another cluster.
 
+## A key for each node
+
+Whoever holds the peers' token may say it is any node. With keys, a peer is the node whose key signed
+its hello (`crates/node/src/node_key.rs`; NodeKeys, crates/models/src/node_keys.rs).
+
+- `leader0-node node-key` makes a key: `node_key` goes in that node's config, `public` in the list.
+- The list of nodes gives each id's public key (`Rules::keys`, `"keys": {"0": "..."}` in the file
+  `place` reads). A file that names none keeps the keys the nodes go by, and is refused if they go by
+  different ones. A list with a node and not its key is refused without `--force`: nodes with
+  `require_node_keys` would refuse that node, and not settle. A list with keys is of scheme 4, with
+  placement groups or without; of scheme 5 if its streams are spread over zones too.
+- A hello says an id; if the list has a key for it, the hello must be signed with that key, for the
+  node it is sent to (Ed25519). The token alone is refused for that id, and a hello one node was
+  sent opens nothing at another.
+- **To revoke a node** ([runbook](runbooks/revoke-a-node-key.md)), give a list without its key, and
+  without it among the nodes, so its streams get other nodes. Each node with `require_node_keys` that
+  goes by the list refuses it, closes its connections and the feeds relayed from it, sends it nothing
+  and takes none of its answers; a node that has not heard the list yet still takes it, up to a repair
+  pass after it reaches one that has. A node that is only taken out of the nodes keeps its key while
+  it hands its streams off: give a list without the key once it has.
+- `require_node_keys` refuses a peer whose id has no key. Until it is set, the peers' token still
+  makes a peer of any such id, a revoked node's among them.
+
+To adopt it, each step on every node before the next: a version that knows keys; `node_key` (a
+rolling restart); a list with every node's key; `require_node_keys` (a rolling restart).
+
+Limits.
+- The config of a node also holds the clients' `token`, which can do all an operator can, a list
+  with other keys included. **Until `token` is changed on every node, revoking a key protects
+  nothing from someone who took the machine**: take its key out, then change `token` (and `peer_token`).
+- Until its key is out of the list a node is trusted as any is, with the lists it passes on too: see
+  that every node goes by the list you gave (`place` says so).
+- A node started on an empty directory trusts the `peers` of its config until it has a list with keys:
+  a revoked node left among them is sent `peer_token`, and may give it a list of its own. Take it out
+  of every config first.
+- A replacement the cluster does itself (`replace_after_ms`) while you give the list may come out as
+  the list of that version, with the revoked key. See that every node goes by yours.
+- A key says who a peer is, not that the connection is private: without TLS, whoever can read the
+  network can send a hello it saw again, to the same node, as it could the token, and may do so
+  until that key is changed. The key signs the two ids alone, not the rest of the hello.
+- A node with `require_node_keys` that has no list yet (a new, empty one) takes no peer until it has
+  one, from `place` or from a peer it dials.
+
 ## Upgrading and rolling back
 
 A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
@@ -2220,6 +2263,8 @@ The release rule:
    manifest is written as format 2), then roll back; the release before refuses format 3 by
    name. Placement format 5 (in `streams.redb`) is likewise written only while a node records
    one it settled without (`leader0_settled_without`): wait for the metric to clear first.
+   Format 7 (the nodes' keys) is refused by the release before too, and stays while the list before
+   the node's has keys.
    **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
    rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its

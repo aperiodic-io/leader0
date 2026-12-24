@@ -5679,6 +5679,17 @@ Not modelled: two logs whose hashes share a lock (a follow holds one at a time, 
 circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
 in which order a follow takes the logs it waited for (the code's tests have these).
 
+## A key for each node: `NodeKeys` (`crates/models/src/node_keys.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| Three nodes, one of them taken, a list that revokes its key while another node leaves, heard by each node at its own time | `leader0-models` (`NodeKeys`, `pr`) | `NotAnother`, `RevokedOut`, `RevokedUnheard`, `LeaverServed`. Rules off that fail: `names_target`, `of_id`, `required`, `closes`, `asks`, `answers`, `apart` | `crates/models/src/node_keys.rs` |
+| The same hellos, sent to a node that listens | cluster test | Each is taken or refused as the model says, and the revoked node's open connection is closed | `node::peer::model_keys` |
+| The signature and the keys' text | `proptest` | Another key, id, target or a damaged signature is refused; a key has one spelling | `node_key::props` |
+| Nodes with keys, one revoked | acceptance | The others refuse it and go on | `features/node_keys.feature` |
+
+Not verified: that Ed25519 signatures are not forged (the model takes it as given; `ring`'s).
+
 ## The batches queued for peers: `PeerAnswers` (`crates/models/src/peer_answers.rs`)
 
 | Part | Tool | What it holds | Where |

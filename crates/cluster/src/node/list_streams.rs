@@ -241,6 +241,7 @@ mod model_list_streams {
                 target_copies: copies,
                 copies: Default::default(),
                 owned: Default::default(),
+                keys: Default::default(),
             },
         }
     }

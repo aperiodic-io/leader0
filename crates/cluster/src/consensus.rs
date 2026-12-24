@@ -3638,6 +3638,7 @@ mod model {
                     copies: Default::default(),
                     owned: Default::default(),
                     groups: vec![],
+                    keys: Default::default(),
                 },
             };
             // (formed: every node has confirmed its copy)

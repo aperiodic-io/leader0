@@ -64,12 +64,15 @@ each connection's own (`PeerAnswers`): a request takes its peer's share of it fi
 budget, then its connection's room, or one frozen peer could hold it all, or hold up the acks of the
 others. `leader0_peer_up` stays 1 for a peer whose link was closed for being idle.
 
-## 5. A credential for each node
+## 5. A key for each node (built)
 
-Today a peer shows the cluster's one token and says which node it is. A node may instead be given
-its own credential, bound to its id: a peer's hello whose id is not the credential's is refused,
-and a revoked node's is refused by each node from the moment it hears of the revocation. The
-cluster's token is taken during the change-over, until the operator turns it off.
+A peer showed the cluster's one token and said which node it is. A node may now have its own key
+(`node_key`), with which it signs each hello, and the list of nodes has the public halves (`keys`,
+scheme 4). A hello that says an id with a key is taken only if that key signed it, for the node
+dialled: a token of its own would be known to every peer it was shown to. A key taken out of the
+list is revoked at each node from the moment it goes by that list, on open connections too. The keys
+are apart from the nodes, since a node that left still hands its streams off. The cluster's token is
+taken for an id with no key until the operator sets `require_node_keys` (`NodeKeys`).
 
 ## 6. The operator's `place` through the control plane's log
 

@@ -353,6 +353,10 @@ pub mod ext {
         fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
             Box::pin(async { true })
         }
+        /// The public key the list of nodes gives node `id` (`Rules::keys`).
+        fn peer_key(&self, _id: u32) -> Option<[u8; 32]> {
+            None
+        }
         /// Whether peer `peer` is one of the stream's nodes.
         fn peer_holds(&self, peer: u32, stream: &str) -> bool;
         /// A request one of the stream's nodes answers (`Node::forward`); `once`: one that
@@ -560,6 +564,9 @@ pub struct LocalNode<A: Addon = NoAddon> {
     pub stopped: Arc<AtomicBool>,
     /// Whether the node drains (`drain`): its listeners and connections take no more.
     pub draining: tokio::sync::watch::Sender<bool>,
+    /// The list's keys changed: each peer's connection has its hello checked again, and is closed
+    /// if it is refused now (crates/models/src/node_keys.rs, rule `closes`).
+    pub rekeyed: tokio::sync::watch::Sender<()>,
     pub inflight: Semaphore,
     /// The admin reads under way (`ADMIN_READS`): `Control::Status` and `/metrics`, which walk
     /// every stream under the store's lock, each on a blocking thread. A client that floods

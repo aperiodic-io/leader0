@@ -15,6 +15,7 @@ pub mod control;
 pub mod import;
 pub use leader0_node::dedup;
 pub use leader0_node::metrics;
+pub use leader0_node::node_key;
 pub mod node;
 mod owner;
 use leader0_node::obj;
