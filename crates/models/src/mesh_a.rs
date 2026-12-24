@@ -1352,6 +1352,30 @@ mod replication {
     /// only a durable copy on an up node and forgets what the node knew of it; a lost disk
     /// forgets its own retention's floor and no other node's.
     #[cfg(test)]
+    mod model_ack_steps {
+        use super::*;
+
+        /// Why (`Ack`): enough copies acknowledge a batch at its origin while that node is up,
+        /// be the others down by then, and at no other time. The configs crash one node, and a
+        /// crash ends its appends: no state of theirs asks.
+        #[test]
+        fn an_origin_acknowledges_only_while_it_is_up() {
+            let m = super::super::append_faults(Own::Any);
+            for (up, acks) in [(0b111, true), (0b001, true), (0b110, false), (0, false)] {
+                let mut s = m.init()[0];
+                for n in 0..2 {
+                    s.st[n][0] = encode_st(0, false, ST_SYNCED);
+                }
+                s.ops[0] = encode_op(0, false, 0b111);
+                s.up = up;
+                let mut out = Vec::new();
+                m.next(&s, &mut out);
+                assert_eq!(out.iter().any(|n| n.acked != 0), acks, "up {up:03b}");
+            }
+        }
+    }
+
+    #[cfg(test)]
     mod model_expired_steps {
         use super::*;
 

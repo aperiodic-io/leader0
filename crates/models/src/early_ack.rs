@@ -947,6 +947,96 @@ mod tests {
         }
     }
 
+    /// Why (`wiped_silent`, `gained_silent`): each rule is of its own peers: the one gained by the
+    /// list while no disk is lost, and any other that is back empty.
+    #[test]
+    fn a_peer_back_empty_is_silent_by_the_rule_of_its_kind() {
+        let gains = EarlyAck {
+            gained_silent: false,
+            ..MOVES
+        };
+        let mut s = gains.init()[0];
+        s.wiped = 0b1110;
+        assert!(!gains.silent(&s, GAINED));
+        assert!(gains.silent(&s, 2), "not the one gained");
+        let still = EarlyAck {
+            moves: false,
+            ..gains
+        };
+        assert!(still.silent(&s, GAINED), "no list gains it");
+        s.losses = 1;
+        assert!(gains.silent(&s, GAINED), "it lost its disk");
+        s.wiped = 0;
+        assert!(!gains.silent(&s, 2));
+    }
+
+    /// Why (`Ack`, `Read`, `Fail`): an append nobody waits for is not acknowledged; a read from
+    /// memory has what is queued, and nothing once its write failed; `Fences::Unacked` asks of
+    /// the batch that failed, whichever it is.
+    #[test]
+    fn a_batch_queued_is_acknowledged_read_and_fails_as_each_rule_says() {
+        let mut s = RULES.init()[0];
+        s.own[1] = Own::Queued;
+        s.confirmed = at(1, 1) | at(1, 2);
+        assert!(!RULES.acks(&s, 1), "no client waits for it");
+        s.open = 0b10;
+        assert!(RULES.acks(&s, 1));
+        // (a peer that confirmed it before it lost its disk, and again since, is one that did)
+        s.confirmed_old = at(1, 1);
+        assert!(RULES.acks(&s, 1));
+        s.confirmed_old = 0;
+
+        let any = EarlyAck {
+            read: Read::MemoryAny,
+            catch_up: false,
+            ..RULES
+        };
+        assert_eq!(any.answers(&s), Some(0b10));
+        s.acked_here = 0b10;
+        assert_eq!(any.answers(&s), Some(0b10));
+        let mut failed = s;
+        failed.own[1] = Own::Failed;
+        assert_eq!(any.answers(&failed), None);
+
+        let unacked = EarlyAck {
+            fences: Fences::Unacked,
+            ..RULES
+        };
+        for (acked_here, fences) in [(0b10, false), (0b01, true)] {
+            s.acked_here = acked_here;
+            let mut out = Vec::new();
+            unacked.origin_steps(&s, &mut out);
+            let failed: Vec<bool> = out
+                .iter()
+                .filter(|n| n.own[1] == Own::Failed)
+                .map(|n| n.fenced)
+                .collect();
+            assert_eq!(failed, [fences], "acknowledged: {acked_here:02b}");
+        }
+    }
+
+    /// Why (`CatchesUp`): a restarted origin is held for good if fewer than `hears` peers of the
+    /// newest list can be followed to their ends: no fewer, and none that the list does not name.
+    #[test]
+    fn an_origin_with_too_few_peers_to_follow_never_catches_up() {
+        // (the peers in `on` hold batch `b`, and each is sure the origin does)
+        let held = |m: &EarlyAck, b: usize, on: &[usize]| {
+            let mut s = m.init()[0];
+            (s.up, s.caught_up) = (true, false);
+            for &p in on {
+                s.synced[p] |= 1 << b;
+                s.recorded |= at(b, p);
+            }
+            m.check_inv(&s, true)
+        };
+        assert_eq!(RULES.hears, 1);
+        assert_eq!(held(&RULES, 1, &[]), Ok(()));
+        assert_eq!(held(&RULES, 1, &[2]), Ok(()), "peer 1 is enough");
+        assert_eq!(held(&RULES, 1, &[1, 2]), Err("CatchesUp"));
+        // (node 3 could be followed, and the list does not name it yet)
+        assert_eq!(held(&MOVES, 0, &[1, 2]), Err("CatchesUp"));
+    }
+
     /// Why (the diff's mutants: one that reaches other states held, or failed, all the same): each
     /// config reaches as many states as it did, those that hold the ones spec/README states.
     #[test]
