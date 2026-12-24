@@ -442,8 +442,20 @@ pub async fn killed_mid_fork(w: &mut Mesh, node: usize, from: String, at: u64, t
     regex = r#"^a client forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" through node (\d+)$"#
 )]
 pub async fn forks_on(w: &mut Mesh, from: String, at: u64, to: String, node: usize) {
-    let epoch = leader0_client::epoch_nanos();
-    let r = leader0_client_agents::fork_on(&sdk(w), node, &from, at, &to, epoch).await;
+    let client = sdk(w);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // the last append of the fork cut short can still be on its way to the nodes: one that lands
+    // as the node compares what `to` holds is answered "ask again", and the client does
+    let r = loop {
+        let epoch = leader0_client::epoch_nanos();
+        let r = leader0_client_agents::fork_on(&client, node, &from, at, &to, epoch).await;
+        match &r {
+            Err(e) if format!("{e:#}").contains("ask again") && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            _ => break r,
+        }
+    };
     let (o, _) = r.unwrap_or_else(|e| panic!("the fork asked again: {e:#}"));
     assert!(o.is_some_and(|o| o.len() == at + 1), "the fork asked again");
 }
