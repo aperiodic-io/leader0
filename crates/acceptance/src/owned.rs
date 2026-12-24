@@ -36,6 +36,21 @@ pub async fn takes_over(w: &mut Mesh, owner: String, stream: String) {
     w.owned.owners.insert(owner, o);
 }
 
+#[when(
+    regex = r#"^(\d+) streams under "([\w/-]+)" are each taken over by an owner, who appends (\d+) events$"#
+)]
+pub async fn many_owned(w: &mut Mesh, streams: usize, prefix: String, events: u64) {
+    let sdk = sdk(w);
+    for i in 0..streams {
+        let mut o = sdk.own(&format!("{prefix}{i}")).await.expect("an owner");
+        for n in 0..events {
+            o.append(&[(clock(), format!("e{n}").as_bytes())])
+                .await
+                .expect("stored");
+        }
+    }
+}
+
 /// An owner whose clock is `hours` ahead: it takes `stream` over at the epoch of that clock, as
 /// `Client::own` does at its own.
 #[when(regex = r#"^owner "(\w+)" takes stream "([\w/-]+)" over with a clock (\d+) hours? ahead$"#)]

@@ -171,8 +171,8 @@ mismatch refuses to open, loudly. redb over index files or a file per stream: mi
 place with crash safety is what a B-tree with copy-on-write commits does; index files are
 written once per segment, and a file per stream is millions of inodes and fsyncs.
 
-**Waking** (`Inner::wake`): one read of the stream's summary (a cached read-only table, ~0.5 µs
-from the page cache), no index read. What retention did meanwhile catches up then
+**Waking** (`Inner::wake`): one read of the stream's summary (~1.5 µs from the page
+cache; it ends with the wake, so that the pages freed since are used again), no index read. What retention did meanwhile catches up then
 (`Inner::reconcile`: whole segments dropped since go, as `drop_segment` did to the streams in
 RAM; a floor inside a segment wakes every stream first). Any operation that needs the stream
 wakes it, under the store's lock: reserve, dup and conflict checks, `has`/`get`, cursors,

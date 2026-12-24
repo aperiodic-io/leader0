@@ -1333,9 +1333,9 @@ mod props {
 
     /// Why: each write of an owned stream's copy puts its record on new pages and frees the old
     /// ones, and a stream woken before it kept a read open, so that none was used again until the
-    /// next checkpoint: the file, and the RAM that holds its pages, grew with every write. (Failed
-    /// first: 2,000 writes of 4 KiB after a wake left a file of MiBs.) Whatever is read before the
-    /// writes, the file stays within a few times what it holds.
+    /// next checkpoint: the file, and the RAM that holds its pages, grew with every write.
+    /// Whatever is read before the writes, the file stays within a few times what it holds.
+    /// (Failed first: 2,000 writes of 4 KiB after a wake took a file of 143 KB to 143 MB.)
     #[test]
     fn writes_after_a_wake_use_the_pages_freed_before_them() {
         let d = tempfile::tempdir().unwrap();
@@ -1806,7 +1806,6 @@ mod props {
                 tx.open_table(META).unwrap().insert(CHECKPOINT, cp).unwrap();
             }
             tx.commit().unwrap();
-            *lock(&db.s().table) = None;
         };
         let old = "format 2: this node reads 4 to 12";
         // one in the middle of the table hides none after it from a walk of every stream (a
@@ -1857,7 +1856,6 @@ mod props {
             let tx = db.s().db.begin_write().unwrap();
             tx.open_table(STREAMS).unwrap().insert(key, v).unwrap();
             tx.commit().unwrap();
-            *lock(&db.s().table) = None;
         };
         let log = LogSum {
             writer: "w".into(),
