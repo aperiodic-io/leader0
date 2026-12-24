@@ -3408,11 +3408,12 @@ mod model_owner_shrunk {
         ids.iter().map(|b| b.0).collect()
     }
 
-    /// Why (no acknowledged event's number is used again): two nodes new to a stream settled with
-    /// nothing of it, and the one that has its event is down. They are no word for how far the
-    /// log goes: a claim of theirs is refused till that node is back, and then numbers on.
+    /// Why (no acknowledged event's number is used again): two nodes new to a stream settle while the
+    /// one that has its event is down, and the node they hear has the owner's log alone, as
+    /// retention took the event there. They know from it how far the log goes (OwnedSettle rule
+    /// `asks_owned`): a claim of theirs numbers on, with the node that has the event down too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn nodes_with_nothing_of_a_stream_claim_it_only_with_the_node_that_has_it() {
+    async fn nodes_new_to_a_stream_number_on_without_the_node_that_has_its_event() {
         let stream = "moved/down";
         let (mut c, on) = three_of_five(stream).await;
         let (a, b, x, d, e) = (on[0], on[1], on[2], on[3], on[4]);
@@ -3426,24 +3427,11 @@ mod model_owner_shrunk {
         c.nodes[b].spawn_listeners().await.unwrap();
         settle(&c, &[a]).await;
         assert_eq!(held(&c, a, stream), [0]);
+        assert!(held(&c, d, stream).is_empty() && held(&c, e, stream).is_empty());
         c.nodes[a].shutdown().await;
-        let o = Owner::takeover_on(c.mc.clone(), d, stream, 9).await;
-        let said = format!("{:#}", o.map(|o| o.len()).unwrap_err());
-        assert!(said.contains("a claim needs all 3"), "{said}");
-        c.nodes[a] = Node::open(c.cfgs[a].clone()).await.unwrap();
-        c.nodes[a].spawn_listeners().await.unwrap();
-        // (the peers' links to a node that is back are made again: a claim may end unknown)
-        let end = std::time::Instant::now() + PATIENCE;
-        let mut epoch = 10;
-        let o = loop {
-            match Owner::takeover_on(c.mc.clone(), d, stream, epoch).await {
-                Ok(o) => break o,
-                Err(e) => assert!(std::time::Instant::now() < end, "{e:#}"),
-            }
-            epoch += 1;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let mut o = (Owner::takeover_on(c.mc.clone(), d, stream, 9).await).unwrap();
         assert_eq!(o.len(), 1, "the new owner numbers over an event");
+        assert_eq!(o.append(&[(0, b"next")]).await.unwrap(), 1);
     }
 
     /// Why (a checkpoint's events are kept): the node that stays was not told of the checkpoint, and
