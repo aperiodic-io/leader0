@@ -396,4 +396,29 @@ mod tests {
     fn ungated_every_list_says_more_than_the_one_before() {
         assert_eq!(go(BACK, Learns::Every, false).violated, None);
     }
+
+    /// Why: a node that a log without the list before took to its newest list hears that list
+    /// from a peer on it (`Node::learn_before`): without the step the model would call the log's
+    /// word needed for a list any peer gives.
+    #[test]
+    fn a_look_at_a_peer_on_the_same_list_says_the_one_before() {
+        for (log_says, before) in [(false, 0b11), (true, 0b01)] {
+            let model = SkippedLists {
+                lists: BACK,
+                learns: Learns::Before,
+                gate: false,
+                log_says,
+            };
+            let mut s = model.init()[0];
+            (s.given, s.ver, s.since[0]) = (2, [2; NODES], 0b01);
+            s.looked &= !1;
+            let mut out = vec![];
+            model.next(&s, &mut out);
+            let looked: Vec<u8> = (out.iter().filter(|o| has(o.looked, 0)))
+                .map(|o| o.since[0])
+                .collect();
+            assert!(!looked.is_empty());
+            assert!(looked.iter().all(|&l| l == before), "{looked:?}");
+        }
+    }
 }
