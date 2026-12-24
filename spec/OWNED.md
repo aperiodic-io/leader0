@@ -273,8 +273,8 @@ the stream's nodes by each list before go by it too, and each node of the list l
 going by that list or a newer one that owns the stream, kept while it is down). A node wiped and back on a config
 without the class takes no plain write before it goes by the newest list its peers do
 (`restart_looks`, Placement's rule), a node that starts empty among them: a node whose
-config names peers asks them for their lists before its first acknowledgement, and with no
-peer answering acknowledges nothing yet (`fresh` in `Node::open` only for a node with no
+config names peers asks them for their lists before its first acknowledgement, and with fewer
+than half answering acknowledges nothing yet (`fresh` in `Node::open` only for a node with no
 peers). `MC_owned_writer_class_wiped` (333,827 states) holds; the counterexample stays,
 `MC_owned_writer_class_wiped_fresh` (`restart_looks` off for a node that starts empty, as the
 code was) fails `ExclusiveMode`: such a node, wiped and back on a config without the class,
@@ -761,7 +761,7 @@ persistence outcomes, and executes the returned actions in order.
 | `Pin { id, kept }` | whether the store holds the told checkpoint and pinned retention from it | `Store::pin` |
 | `Held { id, held, acked }` | the copy's held prefix and the node's RAM acknowledged mark | `LocalNode::held_copy`, `LocalNode::acked_of` |
 | `Stored { id, refused, copy }` | the batch store's outcome (`None`: stored; `Some`: refused), returning the copy so the reply carries no second allocation | `LocalNode::own_batch` |
-| `Persisted { id }` | the record was written and `Db::durable`d | `Copies::drive` after `Db::durable` |
+| `Persisted { id }` | the record was written and `Db::durable_in_runs`d | `Copies::drive` after `Db::durable_in_runs` |
 | `PersistFailed { id }` | the write or fsync failed | `Copies::drive` on a redb error |
 
 A completion whose id does not equal the pending request's id, including one whose
@@ -772,7 +772,7 @@ engine emits `FenceNode` and ignores all later events.
 
 | Action | Meaning | Host execution |
 |---|---|---|
-| `Persist { id, record }` | write the staged `Copy` and make it durable before answering | `Copies::drive`: one redb transaction, `Db::durable`, then `Event::Persisted` or `PersistFailed` |
+| `Persist { id, record }` | write the staged `Copy` and make it durable before answering | `Copies::drive`: one redb transaction, `Db::durable_in_runs`, then `Event::Persisted` or `PersistFailed` |
 | `Reply { id, answer }` | release the `ControlResp::Copy` fields or `Released`, only after the required persistence (or no persistence needed) | `execute_replica` builds `ControlResp::Copy` (the cluster node adds `lists` after the durable step as before) |
 | `Observe(Floor)` | read the delete floor | `Store::floor` before the gate |
 | `Observe(Pin { k, log })` | the told checkpoint's held/pin look | `pin(&store, stream, log, k)` under the copies write lock, in the same look as the write |
@@ -790,12 +790,12 @@ engine emits `FenceNode` and ignores all later events.
   durable step and leaves it raised if the request future is dropped while its blocking write
   runs. The gate is dropped before the post-durable actions. `Copies::writes` holds the copies
   lock across the engine's decision look, `pin` and the record's insert into the open group's
-  transaction, and again from the group's `Db::durable` through `Keep`; between them it lets
+  transaction, and again from the group's `Db::durable_in_runs` through `Keep`; between them it lets
   other streams' requests into the same group (`Copies::drive`, `Group`). A stream's next
   request waits until its write is durable and carried on past its `Keep` (`Group::busy`), so
   for one stream the order is the one a lock held throughout gave.
 - **Group commit across streams.** Requests of several streams that wait together share one
-  redb transaction and one `Db::durable` (one fsync): a group commits once no request is on its
+  redb transaction and one `Db::durable_in_runs` (one fsync): a group commits once no request is on its
   way into it, after `GROUP_WAIT` (2 ms), or at `GROUP_MAX` (256) streams. No request of a
   group is answered before its commit; a failed commit fails every request of the group, and
   every later one, and fences the node (crates/models/src/owned_group.rs, `OwnedGroup`).
@@ -814,11 +814,11 @@ engine emits `FenceNode` and ignores all later events.
   another request stored while this one's record is written, and the failed sync, which
   `a_handed_copy_whose_batches_do_not_sync_is_not_taken` covers.
 - **Persistence before reply.** `Persist` is written to `streams.redb` and passed through
-  `Db::durable` before `Persisted` advances the engine to `Reply`. The engine answers a
+  `Db::durable_in_runs` before `Persisted` advances the engine to `Reply`. The engine answers a
   no-write request with the staged copy (including a mark that grew without a write when
   `write_mark` is false), identical to the answer the persisting path gives.
 - **Failures fence the node.** Any redb error of the persist write's table open, insert or
-  `Db::durable` fsync returns the error and calls `Db::fence_now` (`PersistFailed` produces
+  `Db::durable_in_runs` fsync returns the error and calls `Db::fence_now` (`PersistFailed` produces
   `FenceNode`); the request is never retried and then acknowledged. Read errors before a
   write, and a non-storage error beginning the transaction before the persist step, return
   the error as before (no acknowledgement is given).
@@ -864,7 +864,7 @@ own old `Copy` decisions, sharing no helper with the engine), injecting crash an
 at every boundary and comparing replies, stored `Copy`, RAM fence, committed mark, keep/pin
 effects and gone ranges after every step. `owned::replica::model_crash` opens the real `Copies`
 database and crashes/reopens at each boundary: after receive, after decision before write,
-after `Db::durable` before reply, after a reply, a delayed completion after restart, a
+after `Db::durable_in_runs` before reply, after a reply, a delayed completion after restart, a
 failed durable write fencing the node, and a resumed probe re-pinning under the write lock
 (`a_resumed_probe_pins_again_in_the_write_look`). `node::model_owned_crash` reopens a node's `streams.redb`
 and checks its fence and stale completion. The existing acceptance scenario "The node running a

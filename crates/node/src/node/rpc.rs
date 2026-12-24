@@ -842,10 +842,10 @@ impl<A: Addon> LocalNode<A> {
         ensure!(
             !x.unsettled(stream),
             "this node {says} stream {stream:?}: it is new to it since it last settled, or the \
-             stream was on more nodes then; or it has heard no peer since it started, or goes by \
-             its config's list of nodes and has not heard a majority of that list go by it; or \
-             it ran with write caching (flush_delay_ms) and has not followed each other node of \
-             the stream since it started"
+             stream was on more nodes then; or it has not heard more than half of its list's nodes \
+             since it started, or goes by its config's list and has not heard a majority of that \
+             list go by it; or it ran with write caching (flush_delay_ms) and has not followed \
+             each other node of the stream since it started"
         );
         Ok(())
     }
@@ -1000,13 +1000,21 @@ impl<A: Addon> LocalNode<A> {
                     c.get(&f.log)
                         .is_some_and(|&at| at > f.contiguous && up_to(at))
                 });
+                let gaps: crate::store::Cursor =
+                    gaps.into_iter().map(|f| (f.log, f.contiguous)).collect();
+                // (rule `taken` of crates/models/src/start_time.rs; the end is past every batch,
+                // whenever it was logged)
+                let taken = match time_ms {
+                    u64::MAX => Default::default(),
+                    _ => self.store.taken(&stream, &c, &gaps),
+                };
+                let wire = |c| crate::store::cursor_to_wire(c, &stream);
                 ControlResp::Cursor {
                     order: vec![],
-                    cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
+                    cursor: Some(wire(&c)),
                     generation: 0,
-                    gaps: (gaps.into_iter())
-                        .map(|f| (f.log.writer, f.log.epoch, f.contiguous))
-                        .collect(),
+                    gaps: wire(&gaps),
+                    taken: wire(&taken),
                 }
             }
             Control::Commit {
@@ -1063,12 +1071,14 @@ impl<A: Addon> LocalNode<A> {
             // (with its record's order: a client keeps the newest of several nodes' answers)
             Control::Position { group, stream } => match self.position_ordered(&group, &stream) {
                 Some((o, generation, c)) => ControlResp::Cursor {
+                    taken: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
                     generation,
                     gaps: vec![],
                 },
                 None => ControlResp::Cursor {
+                    taken: vec![],
                     cursor: None,
                     order: vec![],
                     generation: 0,

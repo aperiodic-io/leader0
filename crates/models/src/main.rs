@@ -63,6 +63,7 @@ mod restore;
 mod scrub;
 mod seed;
 mod skips;
+mod start_time;
 mod storage;
 mod store;
 mod suspend;
@@ -112,6 +113,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(seed::cases());
     out.extend(chunked_dedup::cases());
     out.extend(skips::cases());
+    out.extend(start_time::cases());
     out.extend(chunked_read::cases());
     out.extend(caching_restart::cases());
     out.extend(client::cases());
@@ -232,7 +234,7 @@ mod tests {
                 ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
-                ("groups", groups::cases().len(), 32),
+                ("groups", groups::cases().len(), 36),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
@@ -269,6 +271,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("skips", skips::cases().len(), 7),
+                ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
                 ("import", import::cases().len(), 10),
