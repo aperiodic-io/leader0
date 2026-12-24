@@ -134,6 +134,7 @@ mod model {
                             id: j,
                             domain: format!("d{j}"),
                             addr: addrs[j as usize].clone(),
+                            group: None,
                         })
                         .collect();
                     c.rpc_timeout_ms = PATIENCE.as_millis() as u64;

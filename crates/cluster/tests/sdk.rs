@@ -49,6 +49,7 @@ async fn start(c: &mut Cluster, i: u32, repair_ms: u64) {
             id: j,
             domain: format!("d{j}"),
             addr: c.addrs[j as usize].clone(),
+            group: None,
         })
         .collect();
     cfg.rpc_timeout_ms = 300;

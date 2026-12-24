@@ -3630,12 +3630,14 @@ mod model {
                     id: 1,
                     domain: "d".into(),
                     addr: "tcp://n1:7000".into(),
+                    group: None,
                 }],
                 rules: crate::proto::Rules {
                     scheme: 1,
                     target_copies: 3,
                     copies: Default::default(),
                     owned: Default::default(),
+                    groups: vec![],
                 },
                 before: None,
             };

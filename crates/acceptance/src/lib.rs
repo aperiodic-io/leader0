@@ -8365,6 +8365,11 @@ pub async fn place_taken_by_none(w: &mut Mesh, all: usize) {
 /// Runs `leader0-node place` with `list`, `--force` if `force`: whether it succeeded, and what
 /// it printed and printed as errors.
 pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, String, String) {
+    place_with(w, list, if force { &["--force"] } else { &[] })
+}
+
+/// `try_place` with the flags `extra`.
+pub fn place_with(w: &Mesh, list: serde_json::Value, extra: &[&str]) -> (bool, String, String) {
     let file = w.root().join("nodes.json");
     std::fs::write(&file, serde_json::to_vec_pretty(&list).unwrap()).unwrap();
     let out = Command::new(node_bin())
@@ -8372,7 +8377,7 @@ pub fn try_place(w: &Mesh, list: serde_json::Value, force: bool) -> (bool, Strin
         .arg(w.root().join("cluster.json"))
         .arg("--nodes")
         .arg(&file)
-        .args(force.then_some("--force"))
+        .args(extra)
         .output()
         .unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();

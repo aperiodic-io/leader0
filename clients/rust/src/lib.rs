@@ -2978,6 +2978,7 @@ mod props {
                                             id: 0,
                                             domain: "".into(),
                                             addr: "".into(),
+                                            group: None,
                                         }],
                                         dedup: None,
                                         earlier: 0,
@@ -3061,6 +3062,7 @@ mod props {
                 while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                     let nodes = ControlResp::Nodes {
                         nodes: vec![Member {
+                            group: None,
                             id: 0,
                             domain: "".into(),
                             addr: "".into(),
@@ -3117,6 +3119,7 @@ mod props {
                                     id: 0,
                                     domain: "".into(),
                                     addr: "".into(),
+                                    group: None,
                                 }],
                                 dedup: None,
                                 earlier: 0,
@@ -3479,6 +3482,7 @@ mod props {
                                         id: 0,
                                         domain: String::new(),
                                         addr: String::new(),
+                                        group: None,
                                     }],
                                     dedup: None,
                                     earlier: 0,
@@ -3700,6 +3704,7 @@ mod props {
                                     id: 40,
                                     domain: String::new(),
                                     addr: String::new(),
+                                    group: None,
                                 };
                                 let r = ControlResp::Nodes {
                                     nodes: vec![m],
@@ -3800,6 +3805,7 @@ mod props {
                                     id,
                                     domain: String::new(),
                                     addr: addr.into(),
+                                    group: None,
                                 };
                                 let nodes = vec![member(0, ""), member(1, "tcp://127.0.0.1:1")];
                                 let body = serde_json::to_vec(&ControlResp::Nodes {
@@ -4149,6 +4155,7 @@ mod props {
                                         id: 0,
                                         domain: String::new(),
                                         addr: String::new(),
+                                        group: None,
                                     };
                                     json(ControlResp::Nodes {
                                         nodes: vec![m],
@@ -4710,6 +4717,7 @@ mod model_rebuild {
                                         id,
                                         domain: String::new(),
                                         addr: addr.into(),
+                                        group: None,
                                     };
                                     let others = also.iter().map(|a| m(1, a));
                                     json(ControlResp::Nodes {
@@ -6684,6 +6692,7 @@ mod model_send_order {
                                     id: 0,
                                     domain: String::new(),
                                     addr: String::new(),
+                                    group: None,
                                 };
                                 let r = ControlResp::Nodes {
                                     nodes: vec![m],
