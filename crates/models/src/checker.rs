@@ -812,6 +812,46 @@ mod tests {
         );
     }
 
+    /// From 0 to 2 and back for ever, the step back a fair action's; the other fair action leaves
+    /// for the goal, from 0 alone.
+    struct Turns;
+    impl Model for Turns {
+        type State = u8;
+        fn init(&self) -> Vec<u8> {
+            vec![0]
+        }
+        fn next(&self, &s: &u8, out: &mut Vec<u8>) {
+            out.extend([[1, 2].as_slice(), &[], &[0]][s as usize]);
+        }
+        fn check_inv(&self, _s: &u8, _has_next: bool) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+    impl FairModel for Turns {
+        fn property_name(&self) -> &'static str {
+            "Leaves"
+        }
+        fn num_fair_actions(&self) -> usize {
+            2
+        }
+        fn next_fair(&self, s: &u8, out: &mut Vec<(u8, u64)>) {
+            let mut next = Vec::new();
+            self.next(s, &mut next);
+            out.extend(next.into_iter().map(|n| (n, [2, 1, 0][n as usize])));
+        }
+        fn goal(&self, &s: &u8) -> bool {
+            s == 1
+        }
+    }
+
+    /// Why: a fair action is one that is not possible for ever without being taken. One possible
+    /// again and again, and never for good, may be left for ever; to call that unfair would hide
+    /// the runs a protocol has to survive.
+    #[test]
+    fn an_action_possible_now_and_then_may_be_left_for_ever() {
+        assert_eq!(check_liveness(&Turns).violated, Some("Leaves"));
+    }
+
     #[test]
     fn a_stuttering_action_does_not_make_a_bad_run_unfair() {
         assert_eq!(
