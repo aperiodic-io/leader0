@@ -561,6 +561,8 @@ impl Wal {
                 }
             }
         };
+        #[cfg(feature = "sim")]
+        leader0_storage::sim::wait().await;
         #[cfg(not(feature = "sim"))]
         let r = rx.await.map_err(drop);
         match r {

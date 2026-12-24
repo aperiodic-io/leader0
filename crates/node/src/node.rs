@@ -834,7 +834,15 @@ const TICK_SLICES: usize = 64;
 /// steps is the machine's timing, and a seed would not replay.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     // (and under shuttle's schedules, `wal::model_shuttle`, which have no runtime to spawn on)
-    #[cfg(any(feature = "sim", all(test, shuttle)))]
+    // (the simulated disk's time, before the job and after it: other requests' steps land there)
+    #[cfg(feature = "sim")]
+    return {
+        leader0_storage::sim::wait().await;
+        let r = f();
+        leader0_storage::sim::wait().await;
+        Ok(r)
+    };
+    #[cfg(all(test, shuttle, not(feature = "sim")))]
     return Ok(f());
     #[cfg(not(any(feature = "sim", all(test, shuttle))))]
     Ok(tokio::task::spawn_blocking(f).await?)
