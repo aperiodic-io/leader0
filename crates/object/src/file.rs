@@ -273,6 +273,9 @@ fn entries(root: &std::path::Path, dir: &Path) -> Result<Option<std::fs::ReadDir
     let at = root.join(dir.as_ref());
     match std::fs::read_dir(&at) {
         Ok(e) => Ok(Some(e)),
+        // (a file of the listed name itself holds nothing under it, as an object on S3; one
+        // on the way to it is a store out of reach)
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory && at.is_file() => Ok(None),
         Err(e) => match failed(&at, e) {
             Error::NotFound { .. } => Ok(None),
             e => Err(e),
@@ -462,19 +465,25 @@ mod model_durable {
     use super::*;
 
     /// Why: a store that cannot be reached is not an empty one. A node that lists nothing
-    /// takes a stream for one the store holds nothing of, and lets its delete through.
+    /// takes a stream for one the store holds nothing of, and lets its delete through. A name
+    /// that is itself a file lists nothing, as on S3 and as before: the node reads what it
+    /// holds while a directory store's directory is away.
     #[tokio::test]
-    async fn a_directory_that_became_a_file_fails_every_call_and_is_never_empty() {
+    async fn a_directory_that_became_a_file_fails_every_call_under_it() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("store");
         std::fs::write(&root, b"not a directory").unwrap();
         let store = LocalFileSystem::new().with_fsync(true);
         let dir = Path::from_url_path(root.to_str().unwrap()).unwrap();
         let name = dir.clone().join("x");
-        for prefix in [dir.clone(), name.clone()] {
-            let listed: Result<Vec<_>> = store.list(Some(&prefix)).try_collect().await;
-            assert!(matches!(listed, Err(Error::Generic { .. })), "{listed:?}");
-        }
+        let listed: Vec<_> = store.list(Some(&dir)).try_collect().await.expect("empty");
+        assert!(listed.is_empty(), "{listed:?}");
+        let level = store.list_with_delimiter(Some(&dir)).await.expect("empty");
+        assert!(level.objects.is_empty() && level.common_prefixes.is_empty());
+        let under: Result<Vec<_>> = store.list(Some(&name)).try_collect().await;
+        assert!(matches!(under, Err(Error::Generic { .. })), "{under:?}");
+        let level = store.list_with_delimiter(Some(&name)).await;
+        assert!(matches!(level, Err(Error::Generic { .. })), "{level:?}");
         let got = store.get(&name).await.map(|g| g.meta);
         assert!(matches!(got, Err(Error::Generic { .. })), "{got:?}");
         let deleted = store.delete(&name).await;
