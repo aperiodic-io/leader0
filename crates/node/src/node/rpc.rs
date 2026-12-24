@@ -1032,6 +1032,7 @@ impl<A: Addon> LocalNode<A> {
                     generation: 0,
                     gaps: wire(&gaps),
                     taken: wire(&taken),
+                    missed: vec![],
                 }
             }
             Control::Commit {
@@ -1039,6 +1040,7 @@ impl<A: Addon> LocalNode<A> {
                 stream,
                 cursor,
                 generation,
+                missed,
             } => {
                 // (a position no read would take is refused now, not by every read after)
                 cursor_fits(&cursor)?;
@@ -1080,19 +1082,21 @@ impl<A: Addon> LocalNode<A> {
                     &group,
                     &stream,
                     &crate::store::cursor_from_wire(cursor, &stream),
+                    Missed::from_wire(missed),
                     generation,
                 )
                 .await?;
                 ControlResp::Committed
             }
             // (with its record's order: a client keeps the newest of several nodes' answers)
-            Control::Position { group, stream } => match self.position_ordered(&group, &stream) {
-                Some((o, generation, c)) => ControlResp::Cursor {
+            Control::Position { group, stream } => match self.position_ordered(&group, &stream)? {
+                Some((o, generation, c, missed)) => ControlResp::Cursor {
                     taken: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
                     generation,
                     gaps: vec![],
+                    missed: missed.to_wire(),
                 },
                 None => ControlResp::Cursor {
                     taken: vec![],
@@ -1100,6 +1104,7 @@ impl<A: Addon> LocalNode<A> {
                     order: vec![],
                     generation: 0,
                     gaps: vec![],
+                    missed: vec![],
                 },
             },
             Control::Floor { stream } => ControlResp::Deleted {

@@ -395,8 +395,8 @@ block by its reading), so a format change without a new version fails. After an 
 bump the last version's entries may read as refused, naming their version, and nowhere else
 (`an_old_entry_may_read_as_refused_only_where_its_test_allows`).
 
-A node or a client says peer protocol 16 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`) and
-takes 9 to 15, 9 the stand-in release's (`OLDEST_PEER_PROTOCOL` 9; a peer of 9 or 10 is sent an owner's `Control::Own` in JSON,
+A node or a client says peer protocol 17 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`) and
+takes 9 to 16, 9 the stand-in release's (`OLDEST_PEER_PROTOCOL` 9; a peer of 9 or 10 is sent an owner's `Control::Own` in JSON,
 `OWNER_PROTOCOL`; until 1.0 each format and protocol keeps its current version and the one
 before, for the upgrade test): a node of 9 speaks every kind this release sends (each replicate
 with its batch's accept time, `Kind::ReplicateTimed`,
@@ -2772,9 +2772,10 @@ failure (a node behind answering alone) but not `NoRewind`: a late or retried co
 after an acknowledged one is the newest everywhere, on every node read. The code keeps rule A
 (`max_merge`) since peer protocol 9.
 
-**Rule A in the code.** A `__positions` record of format 1 (`POSITION_FORMAT`,
-`encode_position`) says its generation; one of format 0 (a node or a client before it) reads as
-generation 0, and another format is refused (`decode_position`). A node keeps the join of a
+**Rule A in the code.** A `__positions` record of format 2 (`POSITION_FORMAT`,
+`encode_position`) says its generation and the events its readers missed (`ChunkedRead`, below);
+another format is refused, naming it (`decode_position`), and so is the start of a group that has
+one (`a_group_of_an_older_position_is_refused_*`). A node keeps the join of a
 key's records (`apply_compacted`, `join_positions` in `crates/wire/src/cursor.rs`, Go's
 `joinPositions`): the higher generation's whole; of one generation, per writer log the further
 of where each record reads it from (the SDK's `position`: its entry; one it does not name is
@@ -2800,8 +2801,7 @@ is ignored until it reopens (`RewindKept`). Tests: `cursor::props::the_join_is_c
 (a reader's commits under the SDK's fold, NameUnread among them, joined in any order and any
 subset with the newest: NoRewind, NoSkip, NoResurrect); `node::model_positions::a_node_keeps_the_join_*`
 (any arrival order, against the join; fails with the node-time rule) and
-`a_position_of_format_1_reads_and_format_0_or_another_is_refused_naming_it` (was
-`a_position_of_either_format_*` before an earlier change); the Rust SDK's `props_latest::a_reopen_keeps_the_join_*`,
+`a_position_of_format_2_reads_and_another_is_refused_naming_it`; the Rust SDK's `props_latest::a_reopen_keeps_the_join_*`,
 `a_reopen_joins_the_answers_of_nodes_before_rule_a_*` and `props::a_rewind_is_the_next_generation_*`;
 the Go SDK's `TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt` and
 `TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed`; the door's
@@ -2814,9 +2814,7 @@ write (no reopen while one is in flight). More than one group or rewind; more th
 is `ResumeLogs`, below. A log `forget` dropped (retention took all of it) can come back from an older record of
 the generation: its bytes are gone, so it costs a slot of the cursor, not a read. A client
 given fewer of the cluster's nodes than it has reads a majority of those it was given (a
-commit's two copies may both be on nodes it was not given). At the upgrade, a group taken back
-under the node-time rule by an older commit rises again to the furthest record of format 0 a
-node holds (the release note).
+commit's two copies may both be on nodes it was not given).
 
 ### A position over several logs: `ResumeLogs` (same file)
 
@@ -5174,28 +5172,32 @@ send`), `wait` (the batch that ends an event goes once those before it are ackno
 ## An event of several chunks read once: `ChunkedRead` (`crates/models/src/chunked_read.rs`), `model_chunked_read`
 
 A consumer that puts chunks back together, over two copies of an event of two chunks, each in a
-log of its own, the first of which retention may cut inside the event. It reads the logs in any
+log of its own, the first of which retention may cut, inside the event or whole. It reads the logs in any
 order, commits, and starts again from what it committed. Invariants: `Once` (the event delivered
-from one copy at most) and `Read` (a consumer past a whole copy delivered the event).
+from one copy at most) and `Read` (a consumer past a whole copy delivered the event). The consumer
+may begin inside the first copy, and the node a start reads back from may still have all of it.
 
 | Config | Bound | Result |
 |---|---|---|
-| `chunked/MC_chunked_read` | every rule | holds, 114 states |
+| `chunked/MC_chunked_read` | every rule | holds, 286 states |
 | `chunked/MC_chunked_read_no_window` (expect) | `window` off: a delivered id is not looked up | `Once` fails |
 | `chunked/MC_chunked_read_tail_claims` (expect) | `complete` off: a tail with no head claims its id | `Read` fails |
 | `chunked/MC_chunked_read_no_rebuild` (expect) | `rebuild` off: a start indexes nothing | `Once` fails |
-| `chunked/MC_chunked_read_rebuild_tail_claims` (expect) | `rebuild_complete` off: a start indexes a tail with no head | `Read` fails |
-| `chunked/MC_chunked_read_cut_late` (expect) | every rule, retention cutting an event after it was delivered | `Once` fails: the design's bound |
-| `chunked/MC_chunked_read_inside` (expect) | every rule, a consumer that began inside the first copy (or read it from a node that had lost a part, and starts again from one that has it whole) | `Read` fails: the design's bound |
+| `chunked/MC_chunked_read_missed_unsaid` (expect) | `missed` off: the position does not say which events were passed over | `Read` fails |
+| `chunked/MC_chunked_read_jump_unsaid` (expect) | `jumped` off: nor what the consumer went on past, unread, behind retention's cut | `Read` fails |
 
 The code: `leader0-client`'s `model_chunked_read` (any copies of any events, logs cut anywhere and
 read in any order, by a reader started again anywhere, against what is whole in some copy) and
-`model_rebuild` (what a start reads back from a node), a cluster test of two stored copies
-(`crates/cluster/tests/sdk_model.rs`), and an acceptance scenario (`dedup.feature`).
+`model_rebuild` (what a start reads back from a node), cluster tests of two stored copies
+(`crates/cluster/tests/sdk_model.rs`: read from the start, and by a group that began inside one),
+and two acceptance scenarios (`dedup.feature`). What a position says is missed (`Missed`,
+`crates/wire/src/cursor.rs`) goes through the nodes' and the clients' joins:
+`cursor::props_missed` (against the set of all of them, joined in any order) and
+`cursor::props::the_join_is_commutative_*`.
 
-**Not verified.** The window's time and cap, and which node is read, are `DedupRead`'s. An event
-that begins before what a start reads back, and ends in it, claims nothing, as one cut late does;
-no config has it.
+**Not verified.** The window's time and cap, and which node is read, are `DedupRead`'s. Past
+`MISSED_MAX` (8) missed events of a log, one below them may be delivered twice: the property
+test's, no config has it.
 
 ## Dedup past a gap: `DedupGap` (`crates/models/src/dedup_gap.rs`), `model_dedup_gap`
 
