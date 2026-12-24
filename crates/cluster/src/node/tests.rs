@@ -75,6 +75,20 @@ mod props_lists {
             let want = same.iter().all(|&s| s) && agreeing > nodes / 2;
             prop_assert_eq!(list_agrees(mine, &heard, nodes), want);
         }
+
+        /// Why (GroupMove rule `look_half`, `MC_move_look_one`): a node that starts goes by
+        /// what more than half of its list's nodes say, itself one of them if it is on it. Any
+        /// two such halves share a node; one peer alone may be as far behind as the node.
+        #[test]
+        fn a_node_has_heard_half_only_with_a_strict_majority_of_its_list(
+            others in 0usize..8,
+            on in any::<bool>(),
+            heard in 0usize..8,
+        ) {
+            let (of, heard) = (others + on as usize, heard.min(others));
+            let want = of == 0 || heard + on as usize > of / 2;
+            prop_assert_eq!(heard_half(heard, on, of), want);
+        }
     }
 
     proptest! {
@@ -9960,6 +9974,64 @@ mod props_reask {
             1,
             "the peer was asked once an append"
         );
+    }
+
+    /// A peer that answers every ask of its list by no list of its own (its config's).
+    async fn answers(l: tokio::net::TcpListener) {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = BytesMut::new();
+                while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                    let (kind, body) = match f.kind {
+                        Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                        _ => (Kind::ControlResp, super::list_answer()),
+                    };
+                    let mut out = BytesMut::new();
+                    Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                    if s.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Why (GroupMove rule `look_half`, `MC_move_look_one`): one peer of five may be behind, as
+    /// the node that starts is. It answers no read and acknowledges nothing by that peer's word:
+    /// it waits for more than half of its list, itself among them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_of_five_has_not_looked_by_one_peer_s_word() {
+        let mut ls = vec![];
+        for _ in 0..4 {
+            ls.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = (ls.iter().zip(1..))
+            .map(|(l, id)| PeerConfig {
+                id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://{}", l.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+                group: None,
+            })
+            .collect();
+        let node = Node::open(c).await.unwrap();
+        let mut up = ls.drain(..2);
+        let (first, second) = (up.next().unwrap(), up.next().unwrap());
+        drop(up);
+        drop(ls); // (the last two are down)
+        tokio::spawn(answers(first));
+        let at = second.local_addr().unwrap();
+        drop(second);
+        assert!(!node.look(false).await, "looked by one peer of four");
+        let second = tokio::net::TcpListener::bind(at).await.unwrap();
+        tokio::spawn(answers(second));
+        for p in node.members().peers.iter() {
+            *p.down_until.lock() = None;
+        }
+        assert!(node.look(false).await, "three of five are more than half");
     }
 
     /// Why (OwnedWriter rule `restart_looks`; mesh.feature, "A reader with only a node that

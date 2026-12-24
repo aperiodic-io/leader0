@@ -391,6 +391,13 @@ fn list_agrees(mine: (u64, u64), heard: &[(u64, u64)], nodes: usize) -> bool {
     heard.iter().all(|&l| l == mine) && 2 * same > nodes
 }
 
+/// Whether a node that started heard enough of its list to go by (`Node::look`): `heard` of the
+/// `of` nodes the list names, and the node itself if it is `on` it, are more than half of them, or
+/// the list names none.
+fn heard_half(heard: usize, on: bool, of: usize) -> bool {
+    of == 0 || 2 * (heard + on as usize) > of
+}
+
 /// A node `id` that goes from the list `old` to `new` (nodes, rules) is given no stream it
 /// did not hold: it need not look through its peers' logs for one (`Node::adopt_list`).
 /// True when the new list leaves the node out (it holds no stream), and when it only adds
@@ -2316,7 +2323,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// The nodes a client is told `stream` is on (`Control::Nodes`), and how many of them, the
     /// last, only the lists `fewer` names have. A reader is caught up once all but one of them
     /// say they hold nothing more, so it waits for as many as those lists need (ListChange rule
-    /// `fewer_names`). A node that heard no peer since it started names none (`look_names`), nor
+    /// `fewer_names`). A node that has not looked since it started names none (`look_names`), nor
     /// does one its own list leaves out (`out_names`): the others may have settled without it
     /// under a list by which the stream is on more nodes. The latter `asks` one its list has,
     /// for a client that knows no other address; that one, asked by a peer, asks no further.
@@ -2324,8 +2331,8 @@ impl<T: Tenancy> NodeOf<T> {
         let looked = self.look(false).await;
         anyhow::ensure!(
             looked,
-            "this node does not say where stream {stream:?} is: it has heard no peer since it \
-             started, and the list of nodes may have changed"
+            "this node does not say where stream {stream:?} is: it has not heard more \
+             than half of its list's nodes since it started, and the list of nodes may have changed"
         );
         let m = self.members();
         if !m.member {
@@ -3083,8 +3090,8 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// Asks the peers' lists once the node started, and goes by the newest (`repair_peer`'s
-    /// adopt): till a peer answered it answers no read with nothing more and
-    /// acknowledges nothing (Placement rule `restart_looks`, `MC_move_end_no_look`: a node
+    /// adopt): till more than half of its list's nodes, itself among them, are heard (`heard_half`)
+    /// it answers no read with nothing more and acknowledges nothing (Placement rule `restart_looks`, `MC_move_end_no_look`: a node
     /// back on a list a newer one dropped it from would answer by it).
     pub(crate) async fn look(&self, read: bool) -> bool {
         // (and, for a read with nothing more, again while on its config's list it does not
@@ -3137,10 +3144,9 @@ impl<T: Tenancy> NodeOf<T> {
                 break;
             }
         }
-        // (one peer heard, or none to hear. Limitation: one peer, not a majority of the stream's
-        // nodes: the same at the model's bound, a stream's list of three; none at all fails,
-        // `MC_move_end_no_look`; a majority if a bound of five shows one stale peer is short)
-        let mut looked = was || !heard.is_empty() || m.peers.is_empty();
+        // (more than half of its list, itself among them if it is on it: one peer may be as far
+        // behind as the node, GroupMove rule `look_half`, `MC_move_look_one`)
+        let mut looked = was || heard_half(heard.len(), m.member, m.nodes.len());
         // (a peer's config's list, version 0, is never adopted: no newer list to take)
         let newest = (heard.iter())
             .filter(|l| l.version() != 0)

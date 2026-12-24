@@ -225,7 +225,7 @@ mod tests {
                 ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
-                ("groups", groups::cases().len(), 32),
+                ("groups", groups::cases().len(), 34),
                 ("holders", holders::cases().len(), 7),
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),

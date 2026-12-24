@@ -1220,9 +1220,10 @@ each is in the code:
   `Node::look`), and the refusal names the cause: "goes by its config's list of nodes and has
   not heard a majority of that list go by it".
 - `restart_looks`: a node restarted with what it held acknowledges nothing and says nothing more
-  till it heard a peer's list and goes by the newest (`Node::look`, `leader0_looked`). The model
-  needs one peer at its bound (a stream's list of three, whose majority is the node and one
-  other); none fails. A node that starts empty, with no list adopted, has looked only if its
+  till it heard more than half of its list's nodes, itself among them, and goes by the newest of
+  theirs (`Node::look`, `heard_half`, `leader0_looked`). At this model's bound, a stream's list of
+  three, that is one peer; none fails. A list of four needs two (`MC_move_look`, `_look_one`,
+  below). A node that starts empty, with no list adopted, has looked only if its
   config names no peers: one that does asks them too, before its first acknowledgement
   (OwnedWriter's `MC_owned_writer_class_wiped`; `_class_wiped_fresh`, with an empty node taken
   as looked, fails `ExclusiveMode`).
@@ -1383,8 +1384,8 @@ with its group and not with the whole cluster, and the models say which waits ma
 
 **`GroupPlace`**: every layout of 6 nodes, in 3 failure domains, into two groups, every pair of
 nodes a hash could choose in a group, then a domain lost. **`GroupMove`**: one stream, one batch, 5
-nodes and up to 3 lists, each given only once every node but one has settled under the one before
-(`leader0-node place`'s gate); nodes crash, learn of a list in their own time and may skip one, and
+nodes and up to 3 lists, each given only once every node of the one before but one has settled
+(`leader0-node place`'s gate; in `MC_move_look` the controller's, which takes out one node); nodes crash, learn of a list in their own time and may skip one, and
 one that starts hears others before it answers. A list that takes out every holder of an
 acknowledged batch, all of them down, is not explored: they may be down for good.
 **`GroupReplace`**: two groups, a stream in each, any node deciding and committing later through the
@@ -1399,15 +1400,17 @@ control plane's log; a node dies while its own group is calm, whatever the other
 | `MC_group_move_added` | a group added, a third group beside | `EndCoversAcked`, `AckedDurable`: 257,823 distinct states |
 | `MC_group_move_back` | a group's weight raised and put back, 3 lists | the same: 248,103 distinct states |
 | `MC_group_move_raised` | a class's copies raised from 2 to 3 | the same: 24,219 distinct states |
-| `MC_group_move_readd` | a node taken out by one list and back by the next, 3 lists | the same: 18,495 distinct states |
-| `MC_group_move_regroup` | a node of another group comes to the stream's, 3 lists | the same: 248,724 distinct states |
+| `MC_group_move_readd` | a node taken out by one list and back by the next, 3 lists | the same: 26,577 distinct states |
+| `MC_group_move_regroup` | a node of another group comes to the stream's, 3 lists | the same: 406,161 distinct states |
 | `MC_group_move_halved` | two of a group of four taken out by one list | the same: 53,856 distinct states |
 | `MC_group_move_all_wait` | `scoped` off, as built | expects `SettlesApart` to fail: a node of another group holds the settle up |
 | `MC_group_move_newest_scope` | `since_too` off: the scope by the newest list alone | expects `EndCoversAcked` to fail: the node the list took out still answers readers |
 | `MC_group_move_unlinked` | `linked` off: the scope without the group the stream came from | expects `EndCoversAcked` to fail |
 | `MC_group_move_raised_scoped` | `rules_all` off: a change of copies settled by group | expects `EndCoversAcked` to fail: a node of another group tells a reader the old number of copies |
 | `MC_group_move_forced` | `gate` off: a list given while nodes have not settled (`place --force`) | expects `EndCoversAcked` to fail (below) |
-| `MC_group_move_look_any` | `look_group` off, as built: a node that starts hears any one peer | expects `EndCoversAcked` to fail (below) |
+| `MC_move_look` | as built, every node of its lists waited for and no groups: the controller takes out one node, then another | `EndCoversAcked`, `AckedDurable`, `LooksAgain`: 348,903 distinct states |
+| `MC_move_look_one` | `look_half` off: a node that starts hears one peer | expects `EndCoversAcked` to fail: that peer may be as far behind as the node |
+| `MC_group_move_look_any` | `look_group` and `look_half` off: a node that starts hears any one peer | expects `EndCoversAcked` to fail (below) |
 | `MC_group_move_look_alone` | `look_alone` off: a node alone in its group hears no other | expects `LooksAgain` (while every node is up, one that started can look) to fail |
 | `MC_group_replace` | groups of 3 and 3, copies 2, two deaths, at one time or in turn, a cut-off | `AckedKept`, `FloorKept` (each group keeps as many nodes as a stream has copies), `OneOfGroup` (no node sees two of its own group leave in a step): 10,063,588 distinct states |
 | `MC_group_replace_twice` | groups of 4 and 2 | the same: 4,931,144 distinct states |
