@@ -771,6 +771,8 @@ mod model_copy {
             Some(4)
         );
         assert_eq!(keep_from([own(None)].iter()), None);
+        // (what is no copy says nothing of one)
+        assert_eq!(keep_from([Control::Tenants, own(Some(5))].iter()), Some(5));
     }
 
     /// Why: an owned stream's next owner reads its log from the copies its nodes hold, and one
