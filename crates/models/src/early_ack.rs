@@ -946,4 +946,21 @@ mod tests {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
     }
+
+    /// Why (the diff's mutants: one that reaches other states held all the same): the configs that
+    /// hold reach the spaces spec/README states.
+    #[test]
+    fn the_configs_that_hold_reach_the_spaces_the_spec_states() {
+        for (name, states) in [
+            ("early_ack/MC_early_retry", 125_346),
+            ("early_ack/MC_early_five", 31_294),
+            ("early_ack/MC_early_moves", 19_036),
+            ("early_ack/MC_early_mixed_domains", 121_041),
+            ("early_ack/MC_early_memory", 627_920),
+        ] {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            let r = (c.run)();
+            assert_eq!((r.violated, r.distinct), (None, states), "{name}");
+        }
+    }
 }

@@ -3698,3 +3698,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod any_copies_tests {
+    use super::*;
+
+    /// Why (`Own::Any`): an acknowledgement at any `copies` of the nodes holds over the spaces
+    /// spec/README states, and fails where a config says so (the `pr` run checks the same; here a
+    /// mutant of the model fails a test too).
+    #[test]
+    fn the_any_copies_configs_give_their_outcomes() {
+        assert_eq!(any_copies_cases().len(), 6);
+        for (name, states) in [
+            ("mesh/MC_any_append", 828_480),
+            ("mesh/MC_any_append_queued", 0),
+            ("mesh/MC_any_contested", 63_895),
+            ("mesh/MC_any_dedup_lost_disk", 828_480),
+        ] {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{name}");
+            if c.expect.is_none() {
+                assert_eq!(r.distinct, states, "{name}");
+            }
+        }
+    }
+}

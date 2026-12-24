@@ -4235,4 +4235,25 @@ mod tests {
         );
         assert_eq!(r.distinct, 18_796);
     }
+
+    /// Why (`own_copy` off, `joint_ack`): an acknowledgement at any `copies` of the nodes holds over the spaces
+    /// spec/README states, and fails where a config says so (the `pr` run checks the same; here a
+    /// mutant of the model fails a test too).
+    #[test]
+    fn the_any_copies_configs_give_their_outcomes() {
+        assert_eq!(any_copies_cases().len(), 5);
+        for (name, states) in [
+            ("mesh/MC_any_move_lostdisk", 756_436),
+            ("mesh/MC_any_move_end", 5_433_148),
+            ("mesh/MC_any_move_fanout", 321_643),
+            ("mesh/MC_any_move_single_ack", 0),
+        ] {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{name}");
+            if c.expect.is_none() {
+                assert_eq!(r.distinct, states, "{name}");
+            }
+        }
+    }
 }
