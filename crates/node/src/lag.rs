@@ -467,4 +467,18 @@ mod model {
             }
         }
     }
+
+    /// Why: a position is what its bytes decode to, and nothing there refuses a log named
+    /// twice: the last one counts, as in the cursor a reader gets (`cursor_from_wire`).
+    #[test]
+    fn a_log_named_twice_is_read_to_the_last() {
+        let mut lags = Lags::default();
+        let at = [("w".to_string(), 0, 1), ("w".to_string(), 0, 4)];
+        let ends = || vec![(log(2, 0), 9)];
+        lags.set(("g", "own"), || Under::Own, ends, &at);
+        let c = cursor_from_wire(at.to_vec(), "own");
+        assert_eq!(position(&c, &log(2, 0)), Some(4));
+        let named = vec![("g".to_string(), "own".to_string(), 5)];
+        assert_eq!(lags.counts(9, &[]).1, named);
+    }
 }

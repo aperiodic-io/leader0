@@ -198,8 +198,48 @@ async fn a_log_retention_took_whole_counts_for_nothing_and_neither_does_a_stream
         logs <= 1 + 20 - retired,
         "{logs} logs kept, {retired} of 20 retired"
     );
+    // a retired log named again is back in RAM, and still nothing to a stream's first reader
+    node.store.unread("g", "own");
+    assert_eq!(node.store.frontier(&log("own", 3)).high, 2);
+    let more: Cursor = [(log("own", 1), 1), (log("own", 2), 1)].into();
+    node.commit_position("g", "own", &more).await.unwrap();
+    assert_eq!(node.store.lag_counts(9, &[]), walk(&node));
     let held = node.store.held("own").unwrap();
     assert!(node.store.release("own", held));
     let (_, named, _) = node.store.lag_counts(9, &[]);
     assert_eq!(named, [("g".to_string(), "own".to_string(), 0)]);
+}
+
+/// Why: a disk that does not give a summary back is the operator's to see in the node's log; a
+/// reader's commit, or the node's start, does not fail for a count. The lag is none until the
+/// summaries are read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_summary_that_does_not_read_counts_for_no_lag() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let b = Batch::encode(&log("own", 1), 0, &[(0, &b"x"[..]), (1, b"y")]).unwrap();
+    assert!(node.append(1, b).await.is_success());
+    for seq in 0..8 {
+        let b = Batch::encode(&log("filler", 1), seq, &[(0, &[0u8; 5_000][..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+    }
+    node.apply_retention().await.unwrap();
+    assert!(!node.store.streams_in_ram().iter().any(|s| s == "own"));
+    let lag = || node.store.lag_counts(9, &[]).1;
+    let of = |lag| vec![("g".to_string(), "own".to_string(), lag)];
+    let under = || crate::lag::Under::Own;
+    let all = || (node.store).read_all(|s| (s == "own").then(under));
+    let read = || {
+        node.store
+            .read_to(("g", "own"), under, &[("w".into(), 1, 1)])
+    };
+    node.store.db().set_failpoint(Some("summary:read"));
+    all();
+    read();
+    assert_eq!(lag(), of(0));
+    node.store.db().set_failpoint(None);
+    node.store.unread("g", "own");
+    all();
+    read();
+    assert_eq!(lag(), of(1));
 }
