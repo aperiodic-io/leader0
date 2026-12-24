@@ -44,8 +44,8 @@ impl<A: Addon> LocalNode<A> {
                 let Control::Own { stream, ckpt, .. } = &*own else {
                     bail!("a copy hands over a Control::Own")
                 };
-                let handed = *ckpt;
-                let _admitted = self.admit_copy(stream, token)?;
+                let (handed, stream) = (*ckpt, stream.clone());
+                let _admitted = self.admit_copy(&stream, token)?;
                 // (as a hand-off's: one fenced at a newer owner, or deleted, keeps its own)
                 let answer = self.owned_control(*own).await?;
                 let kept = |r: &Refused| matches!(r, Refused::Fenced(_) | Refused::Deleted(_));
@@ -59,6 +59,7 @@ impl<A: Addon> LocalNode<A> {
                     matches!(&answer, ControlResp::Copy { refused, ckpt, .. } if refused.is_some() || *ckpt >= handed),
                     "the log from the owner's checkpoint {handed:?} on is not here: {answer:?}"
                 );
+                self.still_copied(&stream)?;
                 Imported::Done
             }
             Import::Settle {
@@ -68,6 +69,7 @@ impl<A: Addon> LocalNode<A> {
             } => {
                 let _admitted = self.admit_copy(&stream, token)?;
                 self.settle_copied(&stream, with).await?;
+                self.still_copied(&stream)?;
                 Imported::Done
             }
             Import::Commit { token, at } => {
@@ -86,11 +88,19 @@ impl<A: Addon> LocalNode<A> {
 
     /// `admit_import`, for a stream this node holds: another keeps nothing it is handed of it.
     fn admit_copy(&self, stream: &str, token: Option<u64>) -> Result<suspend::Admitted> {
+        self.still_copied(stream)?;
+        self.admit_import(stream, token)
+    }
+
+    /// Whether the stream is this node's: asked as it is let in, and again once what was copied
+    /// of it is stored (the Import model, `asks_again`). A list that takes it from this node
+    /// after that finds it here to hand off; one before may not have.
+    fn still_copied(&self, stream: &str) -> Result<()> {
         ensure!(
             !stream.starts_with("__") && self.holds(stream),
             "stream {stream:?} is not this node's by its list of nodes"
         );
-        self.admit_import(stream, token)
+        Ok(())
     }
 
     /// A log the node's disk knows nothing of, and its object store does, too (a node replaced
@@ -273,6 +283,9 @@ impl<A: Addon> LocalNode<A> {
                 Local::Conflict(e) | Local::Closed(e) => bail!("a copied batch is refused: {e}"),
             }
         }
+        for s in &streams {
+            self.still_copied(s)?;
+        }
         Ok(Imported::Took { expired })
     }
 
@@ -393,6 +406,56 @@ mod model {
             }
             after = all.last().map(|l| (l.writer.clone(), l.epoch));
         }
+    }
+
+    /// Why (model rule `asks_again`): a list of nodes may take the stream from this one while it
+    /// does what it is asked. What it did then is on none of the stream's nodes, and it says so:
+    /// the batches, the owner's log, and what is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_copied_as_the_stream_leaves_the_node_is_not_done() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(d.path(), |_| ()).await;
+        let late = fake_ext::Fake {
+            drops_late: true,
+            looks: 1.into(),
+            ..Default::default()
+        };
+        let list = late.attach(&node);
+        let (l, stream) = (log("a/1", "w"), || "a/1".to_string());
+        let own = Control::Own {
+            stream: "a/2".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: None,
+            acked: 0,
+            gone: 0,
+            ckpt: None,
+            handed: true,
+        };
+        let gone = vec![("w".to_string(), 1, 5, 7)];
+        let settle = Import::Settle {
+            token: None,
+            stream: stream(),
+            with: Settle { floor: 0, gone },
+        };
+        let own = Import::Own {
+            token: None,
+            own: Box::new(own),
+        };
+        for (req, batches) in [(TAKE, vec![batch(&l, 0)]), (own, vec![]), (settle, vec![])] {
+            // (its node's as it is let in, and not from then on)
+            list.asked.store(false, Ordering::Relaxed);
+            let said = format!("{req:?}");
+            let r = ask(&node, req, &batches).await;
+            assert!(list.asked.load(Ordering::Relaxed), "{said}: not let in");
+            let e = r.expect_err(&said).to_string();
+            assert!(e.contains("is not this node's by its list"), "{said}: {e}");
+        }
+        assert!(
+            node.store
+                .get(&Batch::parse(batch(&l, 0)).unwrap().id)
+                .is_some()
+        );
     }
 
     /// Why: a stream, a writer's log or a position left off the end of a page is left behind for

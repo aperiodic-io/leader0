@@ -283,7 +283,7 @@ mod tests {
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
-                ("import", import::cases().len(), 10),
+                ("import", import::cases().len(), 11),
                 ("suspend", suspend::cases().len(), 11),
                 ("frozen", frozen::cases().len(), 5),
                 ("sync", sync::cases().len(), 12),

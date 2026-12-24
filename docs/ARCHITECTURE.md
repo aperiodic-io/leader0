@@ -1150,7 +1150,8 @@ were accepted, so a batch sent again after the move is a duplicate there too. Th
   the retention there was past them.
 - **Every node is needed**: each of the source's, and those of the target that hold the streams. If
   one does not answer, or `--from` leaves one out, or either cluster is still handing streams to
-  other nodes (a change of its list), the copy fails. So it does for a stream deleted in the target
+  other nodes (a change of its list), the copy fails. So it does where a list takes a stream from a
+  node while that stores what it is sent, and for a stream deleted in the target
   and not in the source, whose batches the target refuses for good, and while the disk of a node of
   the target is under the floor of its write gate, and where a node of the source holds a batch back
   that the stream's nodes do not agree on yet (a repair settles it).

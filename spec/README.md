@@ -3762,11 +3762,12 @@ nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.
 
 **Model.** One log of six kinds in the source (trimmed, with a gap, both in either order, gone, some of it only in
 the object store), a deleted log whose writer retries, two nodes of the target, a dead run's
-request that arrives late, a crash, and writers that go on, in the source until the last copy and in
-the target after. **Invariants** `Whole`
+request that arrives late, a crash, a change of the target's list that gives the log to other
+nodes while a request is let in and not yet answered, and writers that go on, in the source until
+the last copy and in the target after. **Invariants** `Whole`
 (every batch the source holds), `Reads` (a reader gets to the end, or to a gap the source has),
 `Taken` (the gap's batch is taken from its writer), `Deleted` (nothing deleted returns), `Quiet`
-(nothing is stored under another run's suspension). `MC_import`: 3,616 states.
+(nothing is stored under another run's suspension). `MC_import`: 54,728 states.
 
 **Rules, each a switch with a config that turns it off and fails:**
 
@@ -3780,6 +3781,7 @@ the target after. **Invariants** `Whole`
 | `every`: every node is told | `Reads` | `copy_stream` |
 | `on_disk`: a node answers once it is on disk | `Reads` | `LocalNode::settle_copied` |
 | `floors`: the deletes are copied | `Deleted` | the same |
+| `asks_again`: a node that did what it was asked says so only if the stream is its own still | `Reads` | `LocalNode::still_copied` |
 | `token`: only into its own run's suspension | `Quiet` | `LocalNode::admit_import` |
 
 **The code against it.** `import::model_copy` (random logs with gaps, trims and deletes copied over
@@ -3787,8 +3789,12 @@ and over into a node whose disk is taken as a kill leaves it, compared with the 
 copy; accept times from the object store; the token; a stream deleted in the target alone; `agreed`
 against each sequence by itself); `a_gap_that_a_batch_may_still_fill_is_not_copied_as_gone` (three
 nodes, a gap one of them forgot); `node::import::model` (pages, a gap between two ranges that are
-gone, what only the object store holds, the write gate, a checkpoint kept, a batch held back); `suspend::model`; `features/copy.feature`
+gone, what only the object store holds, the write gate, a checkpoint kept, a batch held back, a
+stream that leaves the node as it is copied); `node::tests::model_acked` (the same on two nodes, the
+first settled meanwhile); `suspend::model`; `features/copy.feature`
 on two clusters of three nodes.
+
+The move itself is abstracted: the log's next nodes hold what those before them did (`Placement`).
 
 Not verified: a batch acknowledged by one node alone (a writer that asks for one copy) in a gap that
 the stream's other nodes took for gone, which the target refuses (the copy counts it); and an owned stream copied while its owner writes: the last copy is

@@ -9111,6 +9111,59 @@ mod model_acked {
         assert!(!leaves());
     }
 
+    /// Why (Import rule `asks_again`, crates/models/src/import.rs): a node that settled may be
+    /// taken away: a copy from another cluster that it let in before and stored after is none.
+    /// One it stored before it settles is handed off, and the stream's node has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_from_another_cluster_stored_after_its_node_settled_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        for n in &nodes {
+            n.repair_pass().await;
+        }
+        let n = nodes[0].clone();
+        let take = |seq| {
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, seq, &[(1, &b"x"[..])]).unwrap();
+            let mut body = (b.len() as u32).to_le_bytes().to_vec();
+            body.extend_from_slice(&b);
+            let (token, keep) = (None, None);
+            let req = leader0_wire::import::Import::Take { token, keep };
+            let tail = crate::proto::encode_timed_batches(&[7], &body);
+            let f = Frame::new(Kind::Import, 1, crate::proto::encode_owner(&req, &tail));
+            let n = n.clone();
+            async move { n.handle(f, Ident::Client).await }
+        };
+        take(0).await.unwrap();
+        let held_up = n.local.hold_plain_writes().await;
+        let mut late = std::pin::pin!(take(1));
+        let waits = tokio::time::timeout(Duration::from_millis(200), &mut late).await;
+        assert!(waits.is_err(), "{waits:?}");
+        let mut list = n.members().nodes.clone();
+        list.retain(|m| m.id == 1);
+        for of in &nodes {
+            assert!(of.adopt(1, list.clone()).await.unwrap());
+        }
+        for _ in 0..200 {
+            if n.handed_off.load(Ordering::Acquire) {
+                break;
+            }
+            n.repair_pass().await;
+            n.hand_off().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(n.handed_off.load(Ordering::Acquire), "never settled");
+        drop(held_up);
+        let e = late.await.expect_err("taken").to_string();
+        assert!(e.contains("is not this node's by its list"), "{e}");
+        let held = nodes[1].local.store.held("s").map(|h| h.0);
+        assert_eq!(held, Some(1), "the one before is handed off");
+    }
+
     /// Why (Placement rules `puts_back` and `refuses_settled`): a peer's copy waits to be written
     /// as its node takes a list that leaves the stream elsewhere. Written before the node
     /// settles, it is a copy, and one to hand off first; after, the node may be taken away, and

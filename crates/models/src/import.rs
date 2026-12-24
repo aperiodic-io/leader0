@@ -7,12 +7,14 @@
 //! goes by when a batch arrived), all of it gone, or some of what its nodes dropped still held by
 //! its object store. A log of an older epoch was deleted
 //! in the source, and its writer sends a batch of it again. An earlier run of the importer died
-//! with a request on its way. The source serves until its own prefix is suspended, for the last
+//! with a request on its way. The target's list of nodes changes once, and gives the log to others. The source serves until its own prefix is suspended, for the last
 //! copy: the gap's batch may come there meanwhile. One of its nodes takes the gap for gone, since
 //! what lay around it went there; the others still take the batch.
 //!
-//! Actions: `Batches`, `Begins`, `Floors` (a request of the importer to one node, answered:
-//! `LocalNode::import`), `Open` (the target's suspension is lifted), `Repair` (a node takes a
+//! Actions: `Batches`, `Begins`, `Floors` (a request of the importer that a node lets in, by the
+//! list it goes by: `LocalNode::admit_copy`), `Answer` (it did what was asked, and answers:
+//! `LocalNode::import`), `Move` (the target's list gives the log to other nodes, which hold what
+//! those before them did: the Placement model's), `Open` (the target's suspension is lifted), `Repair` (a node takes a
 //! batch it lacks from the other), `Crash` (what the node had not on disk is gone), `Fill`,
 //! `Next` and `Again` (its writers: the gap's batch, the log's next, the deleted one's), `Retry`
 //! (the gap's batch is taken in the source, and all is copied once more), `Hold`
@@ -39,6 +41,8 @@
 //! - `every`: every node is told, as no repair says it. Off: the other's readers wait.
 //! - `on_disk`: a node answers once that is on disk. Off: a node that starts again forgot it.
 //! - `floors`: the source's deletes are copied. Off: a deleted log's batch comes back.
+//! - `asks_again`: a node that did what was asked says so only if the log is its own still. Off: what
+//!   it did after a list took the log from it is on none of the log's nodes, and passes for done.
 //! - `token`: a request goes only into its own run's suspension. Off: a dead run's arrives
 //!   under a later one that copies or compares what the prefix holds.
 //!
@@ -61,6 +65,14 @@ const SOURCES: [(u8, u8); 6] = [
 /// The log's next batch once the target is open.
 const NEXT: u8 = 3;
 
+/// A request of the importer's.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Ask {
+    Batches,
+    Begins,
+    Floors,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 struct Node {
     /// The log's batches, on disk as they are answered.
@@ -71,6 +83,9 @@ struct Node {
     /// The deleted log: its floor, and its batch.
     floor: bool,
     old: bool,
+    /// What it was asked and has yet to answer, and whether the log left it since.
+    asked: Option<Ask>,
+    left: bool,
     /// What the importer has the node's answer for.
     batches: bool,
     begins: bool,
@@ -83,6 +98,7 @@ struct State {
     node: [Node; NODES],
     open: bool,
     crashes: u8,
+    moved: bool,
     /// The gap's batch came to the source.
     retried: bool,
     /// Its writers' batches acknowledged in the target, and one refused.
@@ -105,6 +121,7 @@ struct Import {
     every: bool,
     on_disk: bool,
     floors: bool,
+    asks_again: bool,
     token: bool,
 }
 
@@ -117,6 +134,7 @@ const ON: Import = Import {
     every: true,
     on_disk: true,
     floors: true,
+    asks_again: true,
     token: true,
 };
 
@@ -125,6 +143,16 @@ fn whole(gone: u8, held: u8) -> u8 {
     (0..=NEXT)
         .find(|&q| (gone | held) & (1 << q) == 0)
         .unwrap_or(NEXT + 1)
+}
+
+/// Node `n` once the importer has its answer to `ask`.
+fn answered(mut n: Node, ask: Ask) -> Node {
+    match ask {
+        Ask::Batches => n.batches = true,
+        Ask::Begins => n.begins = true,
+        Ask::Floors => n.floors = true,
+    }
+    n
 }
 
 impl State {
@@ -146,6 +174,33 @@ impl Import {
     fn done(&self, i: usize, n: &Node) -> bool {
         let told = !self.begins || n.begins || (!self.every && i > 0);
         n.batches && told && (n.floors || !self.floors)
+    }
+
+    /// Node `n` as it did what `ask` asks of it, and answered.
+    fn does(&self, s: &State, n: Node, ask: Ask) -> Node {
+        let (gone, held) = s.source();
+        let mut n = answered(n, ask);
+        match ask {
+            Ask::Batches => {
+                let read = match self.past_gap {
+                    true => held,
+                    false => held & !(u8::MAX << whole(gone, held)),
+                };
+                n.held |= read & !n.gone;
+            }
+            Ask::Begins => {
+                n.gone = match self.gap_stays {
+                    true if !self.agreed && s.gap() => gone | 0b10,
+                    true => gone,
+                    false => u8::MAX.checked_shr(gone.leading_zeros()).unwrap_or(0),
+                };
+                if self.on_disk {
+                    n.gone_disk = n.gone;
+                }
+            }
+            Ask::Floors => n.floor = true,
+        }
+        n
     }
 
     /// A write of batch `q` that node `i` takes, or refuses as gone (`Store::reserve`).
@@ -171,6 +226,7 @@ impl Model for Import {
                 node: [Node::default(); NODES],
                 open: false,
                 crashes: 1,
+                moved: false,
                 retried: false,
                 acked: 0,
                 refused: false,
@@ -190,47 +246,38 @@ impl Model for Import {
                 ns.node[i] = n;
                 out.push(ns);
             };
-            if !s.open {
-                // Batches
+            // Batches, Begins, Floors
+            if !s.open && n.asked.is_none() {
+                let mut asks = |ask| {
+                    to(Node {
+                        asked: Some(ask),
+                        ..n
+                    })
+                };
                 if !n.batches {
-                    let read = match self.past_gap {
-                        true => held,
-                        false => held & !(u8::MAX << whole(gone, held)),
-                    };
-                    let read = read & !n.gone;
-                    to(Node {
-                        held: n.held | read,
-                        batches: true,
-                        ..n
-                    });
+                    asks(Ask::Batches);
                 }
-                // Begins
-                if self.begins
-                    && !n.begins
-                    && (self.every || i == 0)
-                    && (n.batches || !self.batches_first)
-                {
-                    let told = match self.gap_stays {
-                        true if !self.agreed && s.gap() => gone | 0b10,
-                        true => gone,
-                        false => u8::MAX.checked_shr(gone.leading_zeros()).unwrap_or(0),
-                    };
-                    let gone_disk = if self.on_disk { told } else { n.gone_disk };
-                    to(Node {
-                        gone: told,
-                        gone_disk,
-                        begins: true,
-                        ..n
-                    });
+                let begins = self.begins && !n.begins && (self.every || i == 0);
+                if begins && (n.batches || !self.batches_first) {
+                    asks(Ask::Begins);
                 }
-                // Floors
                 if self.floors && !n.floors {
-                    to(Node {
-                        floor: true,
-                        floors: true,
-                        ..n
-                    });
+                    asks(Ask::Floors);
                 }
+            }
+            // Answer
+            if let Some(ask) = n.asked {
+                let was = Node {
+                    asked: None,
+                    left: false,
+                    ..n
+                };
+                to(match n.left {
+                    false => self.does(s, was, ask),
+                    // (the run ends there, and the next asks the log's nodes again)
+                    true if self.asks_again => was,
+                    true => answered(was, ask),
+                });
             }
             // Repair (not of the deleted log's batch: one that is anywhere is `Deleted` already)
             let theirs = s.node[1 - i];
@@ -246,6 +293,7 @@ impl Model for Import {
                 let mut ns = *s;
                 ns.crashes -= 1;
                 ns.node[i].gone = n.gone_disk;
+                (ns.node[i].asked, ns.node[i].left) = (None, false);
                 out.push(ns);
             }
             if s.open {
@@ -263,6 +311,14 @@ impl Model for Import {
                 }
             }
         }
+        // Move
+        if !s.open && !s.moved {
+            let mut ns = State { moved: true, ..*s };
+            for n in &mut ns.node {
+                n.left = n.asked.is_some();
+            }
+            out.push(ns);
+        }
         // Retry
         if !s.open && s.gap() {
             let mut ns = State {
@@ -271,6 +327,7 @@ impl Model for Import {
             };
             for n in &mut ns.node {
                 (n.batches, n.begins) = (false, false);
+                (n.asked, n.left) = (None, false);
             }
             out.push(ns);
         }
@@ -382,6 +439,12 @@ pub fn cases() -> Vec<Case> {
                 ..ON
             })
         }),
+        case("import/MC_import_left", Some("Reads"), || {
+            run(Import {
+                asks_again: false,
+                ..ON
+            })
+        }),
     ]
 }
 
@@ -393,7 +456,9 @@ mod tests {
     /// it could not, may break no invariant.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        let reached = [3616, 2446, 964, 6323, 3170, 3087, 3360, 1605, 3465, 747];
+        let reached = [
+            54728, 41114, 13189, 155220, 50311, 48556, 52087, 24895, 53488, 5716, 106757,
+        ];
         let mut got = vec![];
         for c in cases() {
             let r = (c.run)();
