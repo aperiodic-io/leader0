@@ -119,6 +119,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A stream's nodes in a cluster of more nodes than copies: only they store it, and an ack's copies are among them; and the list of nodes changing under it, each node learning of it in its own time | `leader0-models` | Batches reach nodes from clients, peers and repair, through crashes and a lost disk: which paths must refuse a stream that is not the node's is a question about all of them at once. A move's failure modes are interleavings of nodes on different lists: who may vouch, and what may be given up | `Placement` (`crates/models/src/mesh_b.rs`) |
 | Giving a stream up at the code: gone by identity, feed, read and to the cleaner, taken again whole, through checkpoints and crashes; moves on a five-node cluster against the model's invariants | proptest, model-based | The model's Release is the store's `release`; its rules (Recompare, Quiesce) are checks under the store's lock. The cluster test takes the model's steps in any order | `store::model_release`, `props_move` in `crates/cluster/tests/cluster.rs` |
 | A node that stays unreachable taken out of the list with no operator: who decides, when, and what the other nodes see | `leader0-models`, proptest model-based | Decisions made from stale answers by nodes that each think they lead, interleaved with deaths, restarts, cut-offs and the lists' pull: which rules keep a list from shrinking past a stream's copies, losing two nodes in a step or coming back to a node it left. At the code, `replacement` and `Command::Replace` on a simulated cluster against the model's invariants | `Replace` (`crates/models/src/mesh_b.rs`), `node::model_replace`, `tenants::model` |
+| The operator's list of nodes given through the control plane's log: two givers, a leader or the node asked lost on the way, the setting off at some of the nodes | `leader0-models`, model test at the code, proptest, acceptance | Which nodes go by which list, and what a giver whose answer was lost may be told, is a matter of interleavings | `ListLog` (`crates/models/src/list_log.rs`), `model_place_logged` in `crates/cluster/tests/cluster.rs`, `features/place-log.feature` |
 | Placement groups: a stream on nodes of one group, a settle and a replacement that wait for a group and not for every node, probes by the control plane's leader alone (modelled before they are built) | `leader0-models` | Waiting for fewer nodes is safe only if none of the others can still act on the old list: which nodes those are, and what a node that skipped a list or started again may answer, are questions of nodes on different lists | `GroupPlace`, `GroupMove`, `GroupReplace`, `LeaderProbe` (`crates/models/src/groups.rs`) |
 | The end of a stream for a client that reaches it through nodes that do not hold it | `leader0-models` | Whether two answers are two nodes' is a question about who answers for whom | `End` (`crates/models/src/mesh_b.rs`) |
 | A reader's empty poll (caught up: the Rust and Go SDKs' `Consumer::poll`, and every reader built on it, the gateway's reads and a fork's look at the stream it would take over) | model test at the code, Go integration test, acceptance | The claim an empty poll makes is the end's (`EndCoversAcked`: the answers of any n - copies + 1 of the stream's nodes hold a copy of every acknowledged batch, copies = min(n, 2)): caught up only when that many answered and none had more, else the poll says how many answered. Found from a Go SDK fork that took over a plain stream (owned_test's `ForkExists`, CI on an earlier change): the poll took one empty answer, from a node that missed the batch, for the end, the two that held it not answering. `sdk::model_poll::a_poll_is_caught_up_only_when_enough_of_the_stream_s_nodes_answered` (failed first: an empty poll with the batch on the two nodes down) and the Go SDK's `TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered` (failed first: 0 events, no error); `features/mesh.feature` (a reader with only the node that missed a batch is told, and reads it once another node is back; failed first with the old poll). Not verified: a producer that asks for one copy (`copies` = 1 on a stream of several nodes): its batch can be on a node that does not answer, and a poll of the others' n - 1 is caught up past it, as `Client::end` is | `sdk::model_poll` (`crates/cluster/tests`), `clients/go/integration_test.go`, `features/mesh.feature` |
@@ -370,7 +371,7 @@ it). Older versions are refused, naming the format found and the ones read:
 | Format | Read | Refused | Test |
 |---|---|---|---|
 | Stream summary, checkpoint; `REMOTE` rows and `PACK_NAMES` (10 on); the owned streams' copies and the placement (11 on); the compacted streams' snapshots (`compact`, 12 on) | 4 to 12 (a summary of 10 to 12 is one of 9, and none is written; the checkpoint is written as 12, which a release before refuses) | 2, 3; a row of another format, by name | `summary::props::summaries_of_version_4_still_read_and_older_or_another_is_refused`, `summary::props::a_value_that_does_not_read_is_refused_naming_its_format_or_damage`, `summary::props_remote::a_row_of_a_newer_format_is_refused_naming_it` |
-| Control-plane snapshot (`control::VERSION`) | 2 to 10: until 1.0 a state is written as format 7, the release before's, which it reads (so a cluster rolls back to it), unless it holds what 8 added (`Class::position_groups_max`), 9 (`Command::Suspend`) or 10 (a list with placement groups, `control::props_core`); 2 to 6 are read as the release before wrote them, the lowest that held the state (`Class::tier` keeps its JSON name `pack`). A Core state (`NoTenants`) is an Enterprise state of no tenant to the byte; a Core node refuses one that holds anything of a tenant's, or a field it does not know | 1 (never written) and 11 on, naming the format found | `tenants::model::a_list_takes_its_room_once_and_an_older_snapshot_reads_without_one` (failed first: format 2 written), `tenants::model::a_snapshot_that_is_not_one_is_refused`, `tenants::model_audit::a_snapshot_keeps_the_audit_log_and_one_of_the_release_before_reads`, `tenants::props_core` (`private:tenant-suite`), `control::props_core` (`crates/cluster`) |
+| Control-plane snapshot (`control::VERSION`) | 2 to 11: until 1.0 a state is written as format 7, the release before's, which it reads (so a cluster rolls back to it), unless it holds what 8 added (`Class::position_groups_max`), 9 (`Command::Suspend`), 10 (a list with placement groups, `control::props_core`) or 11 (a list that names the one before it, `List::before`); 2 to 6 are read as the release before wrote them, the lowest that held the state (`Class::tier` keeps its JSON name `pack`). A Core state (`NoTenants`) is an Enterprise state of no tenant to the byte; a Core node refuses one that holds anything of a tenant's, or a field it does not know | 1 (never written) and 12 on, naming the format found | `tenants::model::a_list_takes_its_room_once_and_an_older_snapshot_reads_without_one` (failed first: format 2 written), `tenants::model::a_snapshot_that_is_not_one_is_refused`, `tenants::model_audit::a_snapshot_keeps_the_audit_log_and_one_of_the_release_before_reads`, `tenants::props_core` (`private:tenant-suite`), `control::props_core` (`crates/cluster`) |
 | The placement a node stores (`PLACEMENT_FORMAT`, a row of `streams.redb`) | 9 alone | any other, naming the format | `node::props_since`, `node::props_lists` |
 | `owned.redb` and `placement.json` (a node before streams.redb 11) | none: the release before this one carried them into `streams.redb` | either file, at the start (`Node::open`, `Copies::open`) and at a backup (`members_of`), naming it and saying to start the node once with the release before, and the file kept; a rebuild from the log (`streams.redb` removed) that finds owner logs and no copies (`node::props_edition::a_rebuild_that_finds_owner_batches_and_no_copies_is_refused`). Not verified: a removed `streams.redb` whose owners took a promise and wrote no batch, or whose cluster adopted a list, is rebuilt without them, undetected (the runbooks say not to remove it from 11 on) | `owned::props_carry::an_owned_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept`, `props_export::an_export_refuses_a_placement_file_not_yet_carried`, `props_move::a_placement_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept` |
 | Compacted-stream snapshot (a row of `streams.redb`'s `compact`, 12 on) | `PCS2` | `PCS1` | `node::props_snapshot::a_format_1_snapshot_is_refused_naming_its_format` |
@@ -1387,10 +1388,10 @@ Not in the model:
   `a_peer_that_answers_is_not_gone_however_long_its_repair_turn` failed first, and
   `model_replace` now passes repair passes that take time per peer and checks that a node
   never stopped is never replaced;
-- an operator's `place` racing a `Command::Replace`: the operator's list is not in the log,
-  so the two can be different lists of one version, settled by rank (the model's lists are
-  the deciders' only). ARCHITECTURE's Limits tell an operator not to run `place` while
-  `replace_after_ms` is set;
+- an operator's `place` racing a `Command::Replace` (the model's lists are the deciders' only): with
+  `place_through_log` it goes through the same log, which is `ListLog`'s two givers (below); without, the
+  two can be different lists of one version, settled by rank, and ARCHITECTURE's Limits tell an operator
+  not to run `place` while `replace_after_ms` is set;
 - Raft itself (`consensus` and its own tests), and several streams (each stream is placed
   alone; the rules are about the list).
 
@@ -4004,6 +4005,69 @@ model's promotion is one step and says nothing of what the node knows of it.
   and a cluster never given a list keeps a learner taken out of every config (`reconcile`'s
   limitations): the log holds no list's version to tell by.
 
+## The operator's list through the log: `ListLog` (`crates/models/src/list_log.rs`)
+
+`Node::place_logged`, `Node::give`, `Node::go_by_log` (`crates/cluster/src/node.rs`), `State::apply` of
+`Command::Replace` and `give_logged` (`crates/cluster/src/cli.rs`): which list each node goes by, and
+what the operator is told. What a list does to the streams is `Placement` and `Replace`; that the log
+keeps what it committed is `Voters`.
+
+**The setting** (`place_through_log`, off by default). `MC_list_log_off` is a cluster with it off, as before:
+two givers make two lists of one version (`OneList` fails), which the setting is for. With it on at every node, `OneList` is what gives `Placement` the
+one list a version that it numbers its lists by. The configs with it
+off at some node do not ask for `OneList`, only that no list differs from one the log gave (`LogKept`).
+
+**Invariants.** `OneList` (no two lists of one version are ever committed or gone by); `LogKept` (none of a
+version that the log gave); `ToldRight` (a giver told that its list was refused does not have the log's
+last); `GivenKept` (one told that it was given has it in the log); `Overlap` (where the giver waits for the
+nodes, a list is committed only once all but one went by the one it is made from). **Liveness.** `Converge`: every node up
+ends on the log's last list.
+
+| Rule | Code | Off: fails |
+|---|---|---|
+| `from`: a list made from one older than the log's last is refused | `State::apply` | `MC_list_log_any_version`: `LogKept` |
+| `one_mode`: no list is given while the nodes that answer differ in the setting | `through_log` (cli.rs), `Placement`'s `logged` | `MC_list_log_two_modes`: `LogKept` |
+| `again`: the log's last list asked for again is answered given | `give` | `MC_list_log_asked_again`: `ToldRight` |
+| `applied`: every node goes by the list its log gives | `go_by_log`, after each confirmation | `MC_list_log_by_peers`: `Converge` |
+| `gate`: no list is given while more than one node does not go by the newest, the log's last among them | `unsettled` (cli.rs) | `MC_list_log_settled_by_lists`: `Overlap` |
+
+`MC_list_log`, 554,580 states: three nodes that vote, one down at a time, two stops, two givers, an answer
+lost. `MC_list_log_mixed`: on at two nodes of three (165,507). On at one, no list is ever committed: a
+commit takes two nodes up, and `one_mode` refuses then.
+`MC_list_log_turned_on` and `MC_list_log_turned_off`: turned at one node after another, each once all are up
+and on one list and none is being given (1,074,906 and 1,076,989).
+`MC_list_log_settled`: the giver waits as `place` does (416,736); in every other config it does not, as with
+`--force`. A node that goes by a list counts as settled under it: what settling takes is `Placement`'s. At the code, over TCP:
+`model_place_logged` in `crates/cluster/tests/cluster.rs` and `cli::model_place` (the first: each failed first: a second list of a version
+was taken, a list was taken without a majority, and a node not handed the list never had it), the
+gate (`cli::props::a_list_the_log_gave_and_no_node_goes_by_yet_stands_in_the_way_of_the_next`, failed
+first; the command's use of it, `cli::model_place::a_list_is_refused_while_no_node_goes_by_the_one_the_log_has`),
+that a node settled under the list it says it goes by (`a_node_that_takes_a_list_says_with_it_that_it_has_not_settled`),
+and that of two lists of one version `place` counts the one the cluster ends on
+(`cli::model_place::a_node_settled_under_another_list_of_the_version_stands_in_the_way`, failed first), the answer's codec
+(`proto::props::a_placement_says_whether_and_what_the_log_gave`), and on real nodes
+`features/place-log.feature`.
+
+**Not verified, and why.**
+- The setting turned at a node while a list is being given, or while the nodes go by different ones: the
+  runbook says when to turn it, and nothing checks it. A list handed out with it off that a node has not
+  heard of is then not in the log; the node declines to give the one after it
+  (`a_node_gives_no_list_made_from_one_it_does_not_know_of`, failed first) and gives no other of the
+  version it goes by (`a_node_gives_no_other_list_of_the_version_it_goes_by`, failed first).
+- The giver of the model reads every node in one step, and `place` asks one after another. A node says that
+  it settled under a list until it goes by a newer one, and a list of the log's that the reads missed makes
+  the next one older than the log's last, which `from` refuses.
+- `place` reads the settings once. With the setting being turned on, a node that has it on and did not
+  answer is handed the list too, and commits it if it is back by then. With one giver that is the same
+  list; with two at once the log may hold one of a version and a node that has it off go by the other,
+  settled by rank as with it off everywhere. ARCHITECTURE says to give no list meanwhile.
+- What a class owned rules out (`adopt_clean`) is not in the model: that a node gives no list its log's
+  last one rules out is `a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out`, and that a list
+  nodes cannot go by holds up no later one `a_list_that_nodes_cannot_go_by_holds_up_no_later_one`.
+- A node that cannot go by a committed list (it holds a plain writer's batch of a class the list makes
+  owned: `adopt_clean`) stays on its own, and says so in its log. Only the node asked looks before the
+  commit, as only it knows what it holds.
+
 ## A node that lost its control-plane directory: `WipedVoter` (`crates/models/src/control.rs`)
 
 **Models.** One entry of the control plane's log and who holds it; a leader that appends,
@@ -5821,7 +5885,7 @@ config's verdict and states, and what the code has of the design.
 | An owned stream's configurations, one a claim, on up to five nodes that go by a list and settle under it at their own times: raises, shrinks and a skipped list, from an established claim, a claim's round to run, or a plain writer acknowledged on one copy | `leader0-models` (`OwnedConfig`; each `pr` config's states pinned in its tests, the bigger ones run by CI's models job alone) | `NoLostAck`, `Agreement`, `AckKept`, `ExclusiveMode`, and that a claim can still be established on a shrink below a majority of the old list. In `pr`, three and four nodes and the raise ABC to ABCDE; in `nightly`, the shrinks ABCDE to ABC and to AB, and the raise with claim 0's round to run (116M states). Every rule off fails its invariant: `settle_waits` (also on an owned stream, `nightly`), `joint_ack`, `serve_until_retired`, `pull_chain`, `release_after_retire` and the rest | `crates/models/src/owned_config.rs` |
 | A node down as a list leaves it out, and one that leaves before it hands off: a plain batch acknowledged on it alone, and a claim by the list's nodes | `OwnedConfig` (`forget_refuses`, `meet_waits`, `follow_dropped`; the code as it was fails `ExclusiveMode`: `MC_owned_config_down_forgotten`, `MC_owned_config_dropped_unfollowed`), proptest, cluster tests, acceptance | The settle follows a leaving node that answers and records one that does not; while it is recorded no claim of a stream it may hold is promised without an owner's log; it is struck off once it goes by the list, settled, and is followed. The record round-trips, and names a stream's node exactly when the reference does | `model_owner_dropped` (crates/cluster/tests/owned.rs), `node::tests::props_since` (crates/cluster), `crates/cluster/tests/acceptance/features/owned.feature` |
 | A list a node was down for: it goes from the one before to the one after, whose only node it may be | `OwnedConfig` (`skip_learns`; without it `NoLostAck` fails: `MC_owned_config_skip_unlearned`, `_three`; `settle_hears` and `meet_settled`, which the code had, `_skip_settled_unheard`, `_skip_met_unsettled`), proptest, cluster tests, acceptance | It settles only with the nodes of the list it skipped, which the list it is given or a peer names. The field reads by the version before, and it reads that one's | `Node::adopt_after`, `Node::learn_before` (crates/cluster/src/node.rs); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `owned.feature` |
-| What a reader is told by a node that was down for one list or more, of a plain stream | `leader0-models` (`SkippedLists`; states pinned), cluster tests | `EndCoversAcked`: no node says "nothing more" without an acknowledged batch, over all 224 sequences (up to the nodes' names) of four lists of two or three of three nodes, the stream on two. A list that carries the one before it does as well as one that carries every one (`MC_skips_every`, `_every_all`), as `place` gives none while two nodes have not settled. With none carried, or with `--force`, it fails: `MC_skips_one_unlearned`, `_two_unlearned`, `_back_ungated` | `crates/models/src/skips.rs`; `Node::adopt_after`, `Node::unsettled`; `props_move::a_node_taken_out_while_down_and_put_back_says_no_end`, `a_node_taken_out_by_two_lists_while_down_and_put_back_says_no_end` (crates/cluster/tests/cluster.rs) |
+| What a reader is told by a node that was down for one list or more, of a plain stream | `leader0-models` (`SkippedLists`; states pinned), cluster tests | `EndCoversAcked`: no node says "nothing more" without an acknowledged batch, over all 224 sequences (up to the nodes' names) of four lists of two or three of three nodes, the stream on two. A list that carries the one before it does as well as one that carries every one (`MC_skips_every`, `_every_all`), as `place` gives none while two nodes have not settled. With none carried, or with `--force`, it fails: `MC_skips_one_unlearned`, `_two_unlearned`, `_back_ungated`. So it does by a list from the control plane's log that does not say the one before it (`log_says`: `_log_says_nothing`) | `crates/models/src/skips.rs`; `Node::adopt_after`, `Node::go_by_log` (`model_settle_order::the_log_s_list_says_the_one_a_node_skipped`), `Node::unsettled`; `props_move::a_node_taken_out_while_down_and_put_back_says_no_end`, `a_node_taken_out_by_two_lists_while_down_and_put_back_says_no_end` (crates/cluster/tests/cluster.rs) |
 | An owner's log on the nodes a list leaves out, as a stream's copies go from 5 to 3 (or 3 to 1): which copies a node takes as it settles, of which nodes, when, and under which fence | `leader0-models` (`OwnedConfig`'s `pull_copies`, by the rules the code has; `OwnedSettle`, each config's states pinned in its tests), proptest, cluster tests, acceptance | `NoLostAck`, `ExclusiveMode` and `AckHeld`, all in `pr`. The code as it was fails `NoLostAck` (`MC_owned_config_copies_unpulled`, `MC_owned_settle_gained_only`, `_early_pull`, `_fenced`); `ExclusiveMode` held (`MC_owned_config_copies_unpulled_writer`). Every node of a stream whose nodes changed takes the best copy of enough of its earlier nodes to meet every majority of them, once each goes by the list, under a newer fence too, what it lacks of it is retention's alone (`HeldStored`), and a checkpoint is neither dropped nor left behind (`CkptKept`), nor kept from a node an owner died at in its takeover (`older_marks`, `MC_owned_settle_dies_older_refused`). A node that was down for the claim of nodes it then settled without promises none till half of the stream's are back (`forgot_most`, `MC_owned_settle_away_forgot`), each settle counted alone (`Forgot::most_of` agrees with a reference: `props_since`). `decide::accept` and the replica engine agree with a reference on handed copies | `crates/models/src/owned_config.rs`, `crates/models/src/owned_settle.rs`; `owned::decide::model_decide`, `owned::replica::model_replica` (crates/node); `model_owner_shrunk` (crates/cluster/tests/owned.rs), `node::tests::model_settle_order` (crates/cluster); `owned.feature` |
 
 Not verified: in `OwnedSettle`, several list changes at once, retention and more than one entry;

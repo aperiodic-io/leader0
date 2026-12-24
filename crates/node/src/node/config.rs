@@ -223,6 +223,13 @@ pub struct NodeConfig {
     /// `place`; every node of the cluster runs a version that knows `Command::Replace`.
     #[serde(default)]
     pub replace_after_ms: Option<u64>,
+    /// The operator's list of nodes (`leader0-node place`) is committed to the control plane's
+    /// log and gone by from there, so that of two lists given one version one is the cluster's
+    /// (`Node::place_logged`; docs/ARCHITECTURE.md, "The list given through the control plane's
+    /// log"). It then takes a majority of the voters. Off, `place` hands the list to each node.
+    /// Needs `control`; the same on every node: `place` refuses while they differ.
+    #[serde(default)]
+    pub place_through_log: bool,
     /// A voter of the control plane that has not answered its leader for this long, or that the
     /// operator's list leaves out, gives its vote to a learner with no operator
     /// (`Consensus::replace_voter`; docs/ARCHITECTURE.md, "The control plane's voters"). The
@@ -520,6 +527,7 @@ impl NodeConfig {
             control: false,
             audit: false,
             replace_after_ms: None,
+            place_through_log: false,
             replace_voters_after_ms: None,
             control_voters: None,
             control_heartbeat_ms: control_heartbeat_ms(),
