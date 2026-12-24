@@ -2,10 +2,12 @@
 # the bench) or the gate, and on any labelled `perf` (perf-label.yml calls this one). A workflow of
 # its own, for its `paths` (ci.yml says why).
 name: perf-gate
+run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
     # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
     paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
       labelled: { type: boolean, default: false }
@@ -13,15 +15,17 @@ on:
 # (a labelled pull request's gate is perf-label.yml's: the run its `paths` start here skips its
 # job, in a group of its own, so it cancels nothing)
 concurrency:
-  group: perf-gate-${{ github.ref }}${{ !inputs.labelled && contains(github.event.pull_request.labels.*.name, 'perf') && '-skipped' || '' }}
+  group: perf-gate-${{ github.ref }}${{ !inputs.labelled && contains(github.event.pull_request.labels.*.name, 'perf') && '-skipped' || !inputs.labelled && github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 jobs:
-  # Wall-clock throughput, the pull request against its merge base, a third of the rows a job
-  # (`--shard`), every row's runs on one runner, alternating (bench/perf-gate/gate.py): storage group commit, a 3-node mesh durable and with
+  # Wall-clock throughput, the pull request against its merge base, every row's runs on one runner,
+  # alternating (bench/perf-gate/gate.py), and every row in one job: in three, each built both
+  # sides, a quarter of the gate's minutes, to end 13 minutes sooner. The rows:
+  # storage group commit, a 3-node mesh durable and with
   # write caching, one record a batch through the SDK's window from one producer and from 16,
   # follows and a catch-up reader, owned healthy appends and cold takeovers, one owned stream
   # against one plain stream (one producer, batches of 100, durable: msg/s and ack p99), more
@@ -32,12 +36,9 @@ jobs:
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR
   perf-gate:
-    if: inputs.labelled || !contains(github.event.pull_request.labels.*.name, 'perf')
+    if: inputs.labelled || !github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'perf')
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix: { shard: [0, 1, 2] }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { fetch-depth: 0 }
@@ -84,4 +85,4 @@ jobs:
       - if: steps.build.outputs.built == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with: { path: "${{ runner.temp }}/base", key: "${{ steps.base.outputs.key }}" }
-      - run: python3 bench/perf-gate/gate.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head" --shard ${{ matrix.shard }}/3
+      - run: python3 bench/perf-gate/gate.py --base "$RUNNER_TEMP/base" --head "$RUNNER_TEMP/head"

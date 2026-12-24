@@ -14,6 +14,13 @@ impl<A: Addon> LocalNode<A> {
     /// (`Copies::drive`), drops the gate, and executes the remaining actions (`Acked`,
     /// `GoneBelow`, `StoreBatch`, `Observe(Held)`, `Reply`) in order.
     pub async fn owned_control(&self, c: Control) -> Result<ControlResp> {
+        self.owned_asked(c, false).await
+    }
+
+    /// `owned_control`; a look (`Control::Owned`) with `whole` is answered the whole log the
+    /// copy names, not the runs it holds alone: its mark and its checkpoint may lie past those,
+    /// and are of the log's (what a settling node takes of them: `decide::pulled`).
+    pub async fn owned_asked(&self, c: Control, whole: bool) -> Result<ControlResp> {
         let (Control::Promise { stream, .. }
         | Control::Own { stream, .. }
         | Control::Owned { stream }) = &c
@@ -147,15 +154,7 @@ impl<A: Addon> LocalNode<A> {
                 };
                 self.execute_replica(&stream, engine, actions, own).await?
             }
-            _ => {
-                let id = self.owned.next_id();
-                let inc = self.owned.incarnation();
-                let copy = self.owned.get(&stream)?;
-                let mut engine = crate::owned::replica::Replica::new(inc, copy);
-                let actions = engine.step(crate::owned::replica::Event::Owned { id });
-                self.execute_replica(&stream, engine, actions, false)
-                    .await?
-            }
+            _ => self.copy_of(&stream, whole).await?,
         };
         let (fence, log, held, acked, refused, ckpt, _gone) =
             answer.copy_fields().context("not an owner's request")?;
@@ -170,6 +169,16 @@ impl<A: Addon> LocalNode<A> {
             lists: vec![],
             floor,
         })
+    }
+
+    /// This node's copy as a look reads it: the runs it holds, or with `whole` every run.
+    async fn copy_of(&self, stream: &str, whole: bool) -> Result<crate::owned::replica::Answer> {
+        let id = self.owned.next_id();
+        let copy = self.owned.get(stream)?;
+        let mut engine = crate::owned::replica::Replica::new(self.owned.incarnation(), copy);
+        let actions = engine.step(crate::owned::replica::Event::Owned { id, whole });
+        // (no owner's request, whole or not: no owner counts the answer, `answer_fenced`)
+        self.execute_replica(stream, engine, actions, false).await
     }
 
     /// Whether no owner may write `stream`, by its class (`StreamConfig::no_owner`).
@@ -241,6 +250,23 @@ impl<A: Addon> LocalNode<A> {
                         id.incarnation == self.owned.incarnation(),
                         "owned stream {stream:?}: a reply of another incarnation"
                     );
+                    // (an owner counts this node by what it says it holds, counted off the
+                    // copies' lock: `Owned`'s rule `answer_fenced`. An error, an outcome the
+                    // owner does not know: a refusal would say that the newer one has none of it)
+                    if let crate::owned::replica::Answer::Copy {
+                        fence,
+                        refused: None,
+                        ..
+                    } = &answer
+                        && own
+                    {
+                        let now = self.owned.get(stream)?.fence;
+                        anyhow::ensure!(
+                            now <= *fence,
+                            "owned stream {stream:?}: owner {now} was promised before this \
+                             request of an older one was answered: its outcome is unknown"
+                        );
+                    }
                     // (the old adapter re-read the stored copy after an error answer: an
                     // `Own`'s refused batch or a refused promise/accept answers with the
                     // copy as it is now, and the held look and mark of that copy)

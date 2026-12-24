@@ -122,33 +122,28 @@ impl<A: Addon> LocalNode<A> {
 
     /// A reader group's committed position in a stream, if it has one.
     pub fn position(&self, group: &str, stream: &str) -> Option<Cursor> {
-        self.position_ordered(group, stream).map(|p| p.2)
+        self.position_ordered(group, stream).ok()?.map(|p| p.2)
     }
 
-    /// `position`, with the order the node keeps its record by (`apply_compacted`'s) and its
-    /// generation: a client keeps the join of several nodes' of the highest generation, and a
-    /// client of peer protocol 8 the newest by the order (`ControlResp::Cursor`'s).
-    pub fn position_ordered(&self, group: &str, stream: &str) -> Option<(Order, u64, Cursor)> {
-        let g = self.compact.get(POSITIONS)?.lock();
-        let (order, _, p) = g.get(&position_key(group, stream))?;
-        let (generation, entries) = decode_position(p).ok()?;
-        Some((
-            order.clone(),
-            generation,
-            entries
-                .into_iter()
-                .map(|(writer, epoch, s)| {
-                    (
-                        LogId {
-                            stream: stream.into(),
-                            writer,
-                            epoch,
-                        },
-                        s,
-                    )
-                })
-                .collect(),
-        ))
+    /// `position`, with the order the node keeps its record by (`apply_compacted`'s), its
+    /// generation, and the events its readers missed: a client keeps the join of several nodes'
+    /// of the highest generation. An error for a record that does not read (another format's:
+    /// `decode_position`): a group told it has none would start over, unsaid.
+    pub fn position_ordered(
+        &self,
+        group: &str,
+        stream: &str,
+    ) -> Result<Option<(Order, u64, Cursor, Missed)>> {
+        // (every node holds the table from its start: `start.rs`, `load_snapshots`)
+        let g = self.compact[POSITIONS].lock();
+        let Some((order, _, p)) = g.get(&position_key(group, stream)) else {
+            return Ok(None);
+        };
+        // (as one text: a refusal says its outermost alone)
+        let (generation, entries, missed) = decode_position(p)
+            .map_err(|e| anyhow::anyhow!("group {group:?} on stream {stream:?}: {e:#}"))?;
+        let cursor = crate::store::cursor_from_wire(entries, stream);
+        Ok(Some((order.clone(), generation, cursor, missed)))
     }
 
     /// A compacted stream's newest value of every key, by key.

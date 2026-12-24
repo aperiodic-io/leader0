@@ -273,6 +273,11 @@ pub enum Cmd {
     /// A node may name its placement group (`"group": 0`): streams are then on nodes of one
     /// group. `--groups-of N` lays the nodes that name none out in new groups of N (12 if not
     /// said), each failure domain spread over them evenly.
+    ///
+    /// `--nodes` may instead be `{"nodes": [...], "target_copies": N, "keys": {"0": "..."}}`,
+    /// with the nodes' public keys (`node-key`). A key left out is revoked. A list with a node
+    /// and not its key is refused without `--force`; so is one that does not say the keys while
+    /// the nodes go by lists with different ones, `--force` or not.
     Place {
         #[arg(long)]
         cluster: PathBuf,
@@ -283,6 +288,8 @@ pub enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Make a node's key: `node_key` for its config, and the public half for `place`'s `keys`.
+    NodeKey,
 }
 
 /// `placement::GROUP_NODES`, as clap takes a default.
@@ -447,6 +454,10 @@ enum PlaceFile {
         /// Streams are spread over the zones of their group (`Rules::zones`): of scheme 5.
         #[serde(default)]
         zones: bool,
+        /// The nodes' public keys (`Rules::keys`), all of them: a node whose key is left out is
+        /// refused by the others. Not given: the newest list's.
+        #[serde(default)]
+        keys: Option<std::collections::BTreeMap<String, String>>,
     },
 }
 
@@ -593,6 +604,15 @@ fn place_rules(
     file: PlaceFile,
     lists: &[(u64, crate::proto::Rules)],
 ) -> Result<(Vec<crate::proto::Member>, crate::proto::Rules)> {
+    // (a node whose key the operator took out answers too, with a list of any version)
+    let mut all = lists.iter().map(|l| &l.1.keys);
+    let differ = all.next().is_some_and(|first| all.any(|k| k != first));
+    let named = matches!(&file, PlaceFile::List { keys: Some(_), .. });
+    anyhow::ensure!(
+        named || !differ,
+        "the nodes go by lists with other keys: say whose key is whose, {{\"nodes\": [...], \
+         \"target_copies\": N, \"keys\": {{\"0\": \"...\"}}}}"
+    );
     let newest = lists.iter().map(|l| l.0).max();
     let mut rules = lists.iter().filter(|l| Some(l.0) == newest).map(|l| &l.1);
     let (nodes, mut by) = match file {
@@ -603,13 +623,15 @@ fn place_rules(
             owned,
             groups,
             zones,
+            keys,
         } => {
             let twice =
                 |g: &crate::proto::Group| groups.iter().filter(|o| o.id == g.id).count() > 1;
             if let Some(g) = groups.iter().find(|g| twice(g)) {
                 anyhow::bail!("group {} is weighed twice", g.id);
             }
-            let had = rules.next().map_or(&[][..], |r| &r.groups);
+            let first = rules.next();
+            let had = first.map_or(&[][..], |r| &r.groups);
             let groups = weighed(&nodes, &groups, had);
             let by = crate::proto::Rules {
                 scheme: 0, // (below)
@@ -618,6 +640,7 @@ fn place_rules(
                 owned,
                 groups,
                 zones,
+                keys: keys.unwrap_or_else(|| first.map_or(Default::default(), |r| r.keys.clone())),
             };
             (nodes, by)
         }
@@ -638,6 +661,20 @@ fn place_rules(
     };
     by.scheme = by.scheme_of();
     Ok((nodes, by))
+}
+
+/// The nodes of a list that it has no key of, though it or the newest one has keys: each is
+/// refused, and asked nothing, by every node with `require_node_keys`.
+fn unkeyed(
+    nodes: &[crate::proto::Member],
+    rules: &crate::proto::Rules,
+    lists: &[(u64, crate::proto::Rules)],
+) -> Vec<u32> {
+    let newest = lists.iter().max_by_key(|l| l.0);
+    let keyed = !rules.keys.is_empty() || newest.is_some_and(|l| !l.1.keys.is_empty());
+    let ids = nodes.iter().map(|n| n.id);
+    ids.filter(|id| keyed && !rules.keys.contains_key(&id.to_string()))
+        .collect()
 }
 
 /// `cluster.json`: what clients need to reach the nodes.
@@ -1125,6 +1162,15 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             );
             Ok(())
         }
+        Cmd::NodeKey => {
+            let node_key = crate::node_key::NodeKey::generate()?;
+            let public = crate::node_key::NodeKey::parse(&node_key)?.public();
+            println!(
+                "{}",
+                serde_json::json!({ "node_key": node_key, "public": public })
+            );
+            Ok(())
+        }
         Cmd::Stored { cluster, prefix } => {
             let said = client_from(&cluster)?.stored(&prefix).await;
             for (node, s) in said.iter().enumerate() {
@@ -1203,6 +1249,20 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
             }
             for few in crate::placement::few_zones(&nodes, &rules) {
                 println!("{few}");
+            }
+            let bare = unkeyed(&nodes, &rules, &lists);
+            if !bare.is_empty() {
+                let why = format!(
+                    "the list has no key of nodes {bare:?}: nodes with `require_node_keys` refuse \
+                     them, and do not settle while they are in it"
+                );
+                // (`"keys": {}` takes the keys out of use: `require_node_keys` goes first)
+                anyhow::ensure!(
+                    force || rules.keys.is_empty(),
+                    "{why}. To add one, give its key (`keys`); to revoke one, take it out of the \
+                     nodes too; or give --force"
+                );
+                println!("{why}");
             }
             // (asked at the list's address: `--cluster` may not name it)
             let peers = client_from(&cluster)?;
@@ -1808,6 +1868,7 @@ mod tests {
         let rules = |groups: Vec<Group>| {
             let mut r = Rules {
                 zones: false,
+                keys: Default::default(),
                 scheme: 0,
                 target_copies: 2,
                 copies: Default::default(),
@@ -1947,6 +2008,7 @@ mod tests {
                 .collect(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         };
         let file = |text: &str| serde_json::from_str::<PlaceFile>(text).unwrap();
         let node = r#"{"id": 1, "domain": "a", "addr": "tcp://h:1"}"#;
@@ -1975,6 +2037,31 @@ mod tests {
         );
         let says = format!(r#"{{"nodes": [{node}], "target_copies": 4}}"#);
         assert_eq!(place_rules(file(&says), &[]).unwrap().1, rules(4, None));
+        // (the nodes' keys too: leaving them out by accident would revoke every node's)
+        let mut keyed = rules(3, None);
+        keyed.keys.insert("1".into(), "ab".into());
+        keyed.scheme = keyed.scheme_of();
+        let lists = [(4, keyed.clone()), (4, keyed.clone())];
+        assert_eq!(place_rules(file(&says), &lists).unwrap().1.keys, keyed.keys);
+        assert_eq!(place_rules(file(&alone), &lists).unwrap().1, keyed);
+        // Why: `place` took the keys the newest list has. One the operator revoked answers with
+        // a list of any version, its own key in it, and `place` gave that to every node: where the
+        // answers' keys differ, whatever their versions, the operator says whose are meant.
+        let none = format!(r#"{{"nodes": [{node}], "target_copies": 4, "keys": {{}}}}"#);
+        for other in [0, 3, 4, 99] {
+            let lists = [(4, keyed.clone()), (other, rules(3, None))];
+            for (text, differs) in [(&says, "other keys"), (&alone, "")] {
+                let e = place_rules(file(text), &lists).unwrap_err().to_string();
+                assert!(e.contains(differs), "{other}: {e}");
+            }
+            assert!(place_rules(file(&none), &lists).is_ok());
+        }
+        // (a node the list has no key of is named, unless no list has keys)
+        let (nodes, bare) = place_rules(file(&none), &lists).unwrap();
+        assert_eq!(bare, rules(4, None));
+        assert_eq!(unkeyed(&nodes, &bare, &lists), [1]);
+        assert!(unkeyed(&nodes, &keyed, &lists).is_empty());
+        assert!(unkeyed(&nodes, &bare, &[(0, rules(3, None))]).is_empty());
         // (and a file that is neither is refused, not read as a list of no nodes)
         assert!(serde_json::from_str::<PlaceFile>(r#"{"nodes": []}"#).is_err());
     }
@@ -2015,6 +2102,7 @@ mod tests {
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: Default::default(),
+                keys: Default::default(),
             },
         };
         assert_eq!(list_before(vec![]), None, "no node answered");
@@ -2043,6 +2131,7 @@ mod tests {
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         };
         let place = Control::Place {
             version: 4,

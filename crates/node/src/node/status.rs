@@ -83,7 +83,8 @@ impl<A: Addon> LocalNode<A> {
         stream: &str,
         cursor: &Cursor,
     ) -> Result<()> {
-        self.commit_ranked(group, stream, cursor, 0).await
+        self.commit_ranked(group, stream, cursor, Default::default(), 0)
+            .await
     }
 
     /// Whether a commit under `group` leaves the tenant of `prefix` within `max` reader
@@ -111,12 +112,14 @@ impl<A: Addon> LocalNode<A> {
     /// `commit_position` at the reader's `generation`: every node keeps the join of a group's
     /// commits of its highest generation (`join_positions`, the Resume model's rule A), so a
     /// commit behind the group's, a late or retried one, moves nothing, and a rewind (the next
-    /// generation) moves it anywhere.
+    /// generation) moves it anywhere. `missed`: the events its reader missed, of the logs
+    /// `cursor` names (the others are dropped: a position is no larger than its stream's logs).
     pub async fn commit_ranked(
         self: &Arc<Self>,
         group: &str,
         stream: &str,
         cursor: &Cursor,
+        missed: Missed,
         generation: u64,
     ) -> Result<()> {
         let entries: Vec<(String, u64, u64)> = cursor
@@ -124,7 +127,7 @@ impl<A: Addon> LocalNode<A> {
             .filter(|(l, _)| l.stream == stream)
             .map(|(l, s)| (l.writer.clone(), l.epoch, *s))
             .collect();
-        let payload = encode_position(generation, &entries);
+        let payload = encode_position(generation, &entries, &missed.of(&entries));
         // before the commit takes its number: one refused after it would leave a sequence of
         // this node's log that nobody wrote, which feeds and repair then wait for
         let name = |n: &str| !n.is_empty() && n.len() <= MAX_NAME && !n.contains('\0');
