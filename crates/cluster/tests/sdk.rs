@@ -761,7 +761,13 @@ async fn a_producer_s_batches_after_one_that_failed_are_read() {
         start(&mut c, i, 3_600_000).await;
     }
     p.send(1, b"after", b"y");
-    p.sync().await.unwrap();
+    // (the failed batch was sent again at once, with a deadline of its own, before any node was
+    // up: nodes slow to start use it up, and it is sent once more)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Err(e) = p.sync().await {
+        let again = e.still_in_flight() && std::time::Instant::now() < deadline;
+        assert!(again, "{e:#}");
+    }
     // (a reader is caught up once none of the stream's nodes has more: polled until then)
     let mut r = client.consumer_at("raw.gap", Default::default());
     let mut evs = vec![];
