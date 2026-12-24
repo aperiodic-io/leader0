@@ -1193,7 +1193,9 @@ mod model {
         let meter = leader0_wire::rpc::Meter::new(1 << 20);
         let own = meter.clone();
         let (_door, at) = door_to(via, |d| (d.admitted, d.budget) = (own, 1 << 20)).await;
-        waits(at, "acme/before", 1).await;
+        // (its last record is stored in room of its own: not while the node answers nothing)
+        let before = waits(at, "acme/before", 1).await;
+        assert_ne!(ended(at, &before).await["status"], "working");
         assert_eq!(holds(&meter, 0).await, 0);
 
         let pad = "x".repeat(7000);
