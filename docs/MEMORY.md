@@ -108,6 +108,7 @@ How to read the last column:
 | The scan after a list changes (`hand_off`): `frontiers(None)` | every writer log on the node | nothing | **unbounded**, as `Status` is |
 | The hand-off's pages (`HAND_OFF_PAGE`) | 4,096 batch ids a page | the constant | a next page |
 | `Control::Lacks { batches }` | the ids in one request | the frame (about a million) | by the frame |
+| The peers' fences a node that started empty takes (`take_fences`) | the owned streams of each peer, once a start until each answered | nothing (a page is 4,096) | **unbounded** in owned streams (a name and two numbers each) |
 
 ## The memory plan
 

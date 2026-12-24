@@ -149,6 +149,16 @@ pub(crate) fn with_unknown(e: anyhow::Error, ids: &[u32], lists: &[Vec<u32>]) ->
     }
 }
 
+/// Whether a node's promise of `epoch` stands, by its answer to the same promise asked again
+/// (OwnedWriter rule `asks_twice`): it gives it anew, wiped since, or refuses it for the fence
+/// this claim raised there. A writer's batch it holds by now, a newer claim's fence or no answer:
+/// it does not.
+pub(crate) fn stands(answer: &Option<PromiseReply>, epoch: u64) -> bool {
+    answer
+        .as_ref()
+        .is_some_and(|a| a.2.as_ref().is_none_or(|r| *r == Refused::Fenced(epoch)))
+}
+
 /// The fields of one node's answer to a takeover's promise: its runs, held prefix, refusal
 /// and checkpoint.
 pub(crate) type PromiseReply = (Vec<(u64, u64)>, u64, Option<Refused>, Option<u64>);

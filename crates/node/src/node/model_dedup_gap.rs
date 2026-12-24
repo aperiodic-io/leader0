@@ -65,7 +65,11 @@ async fn an_event_stranded_past_a_gap_is_read_once_its_writer_resends_it_in_a_ne
 /// named before them.
 async fn starts(node: &Arc<Node>, time_ms: u64) -> (WireCursor, WireCursor) {
     let stream = "s".into();
-    let at = Control::CursorAt { stream, time_ms };
+    let at = Control::CursorAt {
+        stream,
+        time_ms,
+        settled: false,
+    };
     match node.control(at, Ident::Client).await.unwrap() {
         ControlResp::Cursor { cursor, gaps, .. } => (cursor.unwrap(), gaps),
         r => panic!("{r:?}"),

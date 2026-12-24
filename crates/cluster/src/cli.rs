@@ -2183,6 +2183,7 @@ mod model_place {
             c.listen_tcp = Some(at[i]);
             (c.control, c.place_through_log) = (true, true);
             c.repair_interval_ms = 1_000_000;
+            c.segment_size = 1 << 20;
             // (the voters know each other alone, as before node 3 was added)
             let peers = list
                 .iter()

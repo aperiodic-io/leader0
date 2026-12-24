@@ -25,7 +25,7 @@ use leader0_wire::proto::{
     Batch, Control, ControlResp, Kind, LogId, MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH, OWNER,
     OwnerCode, OwnerReq, OwnerResp, Refused, encode_owner,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// The stream's owner, at one epoch.
@@ -199,6 +199,39 @@ impl<T: Tenancy> Owner<T> {
                      promises, as a plain writer's batch may be on one node alone"
                 )),
             });
+        }
+        // (each promise asked again, before any node takes the log: OwnedWriter `asks_twice`)
+        if !owner_held {
+            let asks = (0..mc.node_count()).map(|n| mc.control(n, promise.clone()));
+            let (mut why, mut of, mut stood) = (vec![], BTreeSet::new(), 0);
+            for (n, a) in futures::future::join_all(asks)
+                .await
+                .into_iter()
+                .enumerate()
+            {
+                let Ok(ControlResp::Copy {
+                    refused,
+                    lists,
+                    floor,
+                    ..
+                }) = a
+                else {
+                    continue;
+                };
+                heard.extend(lists);
+                top = top.max(floor);
+                match refused.filter(|r| *r != Refused::Fenced(epoch)) {
+                    Some(r) => why.push(r),
+                    None => {
+                        stood += 1;
+                        of.extend(mc.ids.get(n).copied());
+                    }
+                }
+            }
+            if stood < nodes || heard.iter().flatten().any(|id| !of.contains(id)) {
+                let e = not_promised(why, &mc.ids, &heard, stood, nodes.max(need));
+                return Err(e.context("a node's promise did not stand when asked again"));
+            }
         }
         let (mc_nodes, live) = (mc.node_count(), mc.live());
         let mut o = Owner {

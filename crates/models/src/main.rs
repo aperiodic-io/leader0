@@ -15,6 +15,7 @@ mod client;
 mod consumers;
 mod control;
 mod cursor;
+mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
@@ -114,6 +115,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(voter_swap::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
+    out.extend(db_log::cases());
     out.extend(deletes::cases());
     out.extend(export::cases());
     out.extend(export::parts_cases());
@@ -209,6 +211,7 @@ mod tests {
                 ("voters", voters::cases().len(), 13),
                 ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
+                ("db_log", db_log::cases().len(), 19),
                 ("deletes", deletes::cases().len(), 25),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
@@ -217,8 +220,8 @@ mod tests {
                 ("export window", export::window_cases().len(), 5),
                 ("export takeover", export::takeover_cases().len(), 6),
                 ("export shared", export::shared_cases().len(), 8),
-                ("export compact", export::compact_cases().len(), 11),
-                ("export compactor", export_compactor::cases().len(), 10),
+                ("export compact", export::compact_cases().len(), 13),
+                ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("gate", gate::cases().len(), 9),
                 ("groups", groups::cases().len(), 32),
@@ -226,7 +229,7 @@ mod tests {
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
                 ("list_log", list_log::cases().len(), 11),
-                ("lists", lists::cases().len(), 14),
+                ("lists", lists::cases().len(), 15),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("list_streams", list_streams::cases().len(), 11),
@@ -247,7 +250,7 @@ mod tests {
                 ("owned_replica", owned_replica::cases().len(), 10),
                 ("owned_settle", owned_settle::cases().len(), 38),
                 ("owned_skew", owned_skew::cases().len(), 10),
-                ("owned_writer", owned_writer::cases().len(), 37),
+                ("owned_writer", owned_writer::cases().len(), 40),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),

@@ -35,6 +35,12 @@ impl<T: Tenancy> NodeOf<T> {
             ack.status = AckStatus::Unknown;
             return ack;
         }
+        // (nor one an owner may have fenced before this node lost its disk: `take_fences`)
+        let plain = fenced && batch.id.log.writer != OWNER;
+        if plain && !self.knows_fence(&batch.id.log.stream).await {
+            ack.status = AckStatus::Unknown;
+            return ack;
+        }
         // (one it takes by an earlier list alone is one it hands off again, though it handed the
         // stream off before: `hand_off` goes by `leaving`, and the model's Release by what the
         // node holds, whenever)
@@ -211,6 +217,16 @@ impl<T: Tenancy> NodeOf<T> {
             let unknown = Ack {
                 status: AckStatus::Unknown,
                 ..reject.clone()
+            };
+            return unknown;
+        }
+        // (nor a plain batch of a stream an owner may have fenced before this node lost its
+        // disk: `take_fences`)
+        let plain = batch.id.log.writer != OWNER;
+        if plain && !self.knows_fence(&batch.id.log.stream).await {
+            let unknown = Ack {
+                status: AckStatus::Unknown,
+                ..reject
             };
             return unknown;
         }
@@ -1175,13 +1191,10 @@ mod props {
                         while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                             // (a list, as a peer answers a node that looks before its first
                             // acknowledgement)
-                            let placement = || {
-                                serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
-                            };
-                            if f.kind == Kind::Control && placement() {
+                            if f.kind == Kind::Control
+                                && let Some(r) = crate::node::tests::empty_peer_answer(&f.body)
+                            {
                                 let mut out = BytesMut::new();
-                                let r = crate::node::tests::list_answer();
                                 Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
                                 s.write_all(&out).await.unwrap();
                                 continue;
@@ -1325,6 +1338,10 @@ mod props {
                                     Control::Placement { .. } => {
                                         (Kind::ControlResp, crate::node::tests::list_answer())
                                     }
+                                    Control::Fences { .. } => (
+                                        Kind::ControlResp,
+                                        crate::node::tests::empty_peer_answer(&f.body).unwrap(),
+                                    ),
                                     c => {
                                         seen.lock().push(c);
                                         (Kind::ControlResp, Bytes::new())
@@ -1481,13 +1498,10 @@ mod props {
                         while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                             // (a list, as a peer answers a node that looks before its first
                             // acknowledgement)
-                            let placement = || {
-                                serde_json::from_slice::<Control>(&f.body)
-                                    .is_ok_and(|c| matches!(c, Control::Placement { .. }))
-                            };
-                            if f.kind == Kind::Control && placement() {
+                            if f.kind == Kind::Control
+                                && let Some(r) = crate::node::tests::empty_peer_answer(&f.body)
+                            {
                                 let mut out = BytesMut::new();
-                                let r = crate::node::tests::list_answer();
                                 Frame::new(Kind::ControlResp, f.req_id, r).encode_into(&mut out);
                                 s.write_all(&out).await.unwrap();
                                 continue;

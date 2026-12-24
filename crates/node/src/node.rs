@@ -150,7 +150,10 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Tenant { .. } | Control::Tenants => {
             Edition::Enterprise("the tenants' control plane")
         }
-        Control::Repair | Control::Inventory { .. } | Control::Lacks { .. } => {
+        Control::Repair
+        | Control::Inventory { .. }
+        | Control::Lacks { .. }
+        | Control::Fences { .. } => {
             Edition::Cluster("repair between nodes")
         }
         Control::Placement { .. } | Control::Place { .. } => {
@@ -718,7 +721,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// Whether a plain writer batch of `stream` is refused here: the node has a live owner
     /// fence for it above the stream's delete floor.
-    fn plain_write_refused(&self, stream: &str) -> bool {
+    pub fn plain_write_refused(&self, stream: &str) -> bool {
         let fence = self
             .owned_fences
             .read()
@@ -1699,6 +1702,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Scope { .. }
         | Control::ScopeOf { .. }
         | Control::Admit { .. }
+        | Control::Fences { .. }
         | Control::Lacks { .. } => Need::All,
     }
 }
@@ -1743,6 +1747,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Suspend { .. }
         | Control::Suspension { .. }
         | Control::Voters { .. }
+        | Control::Fences { .. }
         | Control::Lacks { .. } => None,
     }
 }
