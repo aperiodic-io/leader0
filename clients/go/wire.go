@@ -54,7 +54,7 @@ const (
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
-	// (ackLen); 17, a position says the events a chunked reader missed (this client has none)
+	// (ackLen); 17, a position says the events its reader missed (Missed)
 	peerProtocol = 17
 	// the oldest it takes, the release before's: a node of 9 speaks every kind this client
 	// sends, as leader0's OLDEST_PEER_PROTOCOL; one of 8 or below is refused (ErrOldProtocol)
@@ -458,6 +458,8 @@ type control struct {
 	// a commit's generation (leader0's Control::Commit, peer protocol 9): a node keeps the join
 	// of a group's commits of its highest (the Resume model's rule A)
 	Generation uint64 `json:"generation,omitempty"`
+	// what a commit's reader missed (Missed, peer protocol 17)
+	Missed wireMissed `json:"missed,omitempty"`
 }
 
 // decodeTimedBatches is a kindTimedBatches body: a u32 count, that many u64 node times (ms; 0:
@@ -531,6 +533,8 @@ type controlResp struct {
 	Order []latestOrder `json:"order"`
 	// a position's generation (0 from a node before 9)
 	Generation uint64 `json:"generation"`
+	// what a position's readers missed (absent if nothing, and from a node before it)
+	Missed wireMissed `json:"missed"`
 	// the node's floor of the stream: its delete took every writer log below it (0 from a node
 	// of 4)
 	Floor uint64 `json:"floor"`

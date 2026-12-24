@@ -998,18 +998,19 @@ func (cl *Client) Producer(stream, writer string) *Producer {
 
 // Consumer returns a reader of `stream` for `group`, starting at `start`.
 func (cl *Client) Consumer(ctx context.Context, stream, group string, start Start) (*Consumer, error) {
-	cur, err := cl.resolve(ctx, stream, group, start)
+	cur, missed, err := cl.resolve(ctx, stream, group, start)
 	if err != nil {
 		return nil, err
 	}
 	c := cl.ConsumerAt(stream, cur)
-	c.group = group
+	c.group, c.missed = group, missed
 	return c, nil
 }
 
-// ConsumerAt returns a reader from a cursor the caller kept; it has no group to commit to.
+// ConsumerAt returns a reader from a cursor the caller kept; it has no group to commit to. The
+// Missed kept beside the cursor goes with it (Consumer.SetMissed).
 func (cl *Client) ConsumerAt(stream string, cursor Cursor) *Consumer {
-	c := &Consumer{cl: cl, stream: stream, cursor: Cursor{}, node: cl.preferred(stream),
+	c := &Consumer{cl: cl, stream: stream, cursor: Cursor{}, missed: Missed{}, node: cl.preferred(stream),
 		foldAt: foldAt, foldAfter: time.Now(), dedupCap: DedupMaxEntries}
 	for l, s := range cursor {
 		c.cursor[l] = s
@@ -1017,20 +1018,22 @@ func (cl *Client) ConsumerAt(stream string, cursor Cursor) *Consumer {
 	return c
 }
 
-func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (Cursor, error) {
+func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (Cursor, Missed, error) {
 	switch s.kind {
 	case startBeginning:
-		return Cursor{}, nil
+		return Cursor{}, Missed{}, nil
 	case startEnd:
-		return cl.cursorAt(ctx, stream, ^uint64(0))
+		at, err := cl.cursorAt(ctx, stream, ^uint64(0))
+		return at, Missed{}, err
 	case startTime:
-		return cl.cursorAt(ctx, stream, s.timeMs)
+		at, err := cl.cursorAt(ctx, stream, s.timeMs)
+		return at, Missed{}, err
 	}
 	switch w, err := cl.position(ctx, stream, group); {
 	case err != nil:
-		return nil, err
+		return nil, nil, err
 	case w != nil:
-		return cursorFromWire(*w.Cursor), nil
+		return cursorFromWire(*w.Cursor), missedFromWire(w.Missed), nil
 	}
 	return cl.resolve(ctx, stream, group, *s.or)
 }
@@ -1205,7 +1208,15 @@ func newestPosition(answers []placed) *controlResp {
 		}
 		r := a.r
 		if best != nil {
+			// (what either's readers missed, of one generation)
+			missed := missedFromWire(r.Missed)
+			if best.Generation == r.Generation {
+				missed = missed.join(missedFromWire(best.Missed))
+			} else if best.Generation > r.Generation {
+				missed = missedFromWire(best.Missed)
+			}
 			r.Generation, r.Cursor = joinPositions(best.Generation, *best.Cursor, r.Generation, *r.Cursor)
+			r.Missed = missed.of(cursorFromWire(*r.Cursor)).wire()
 		}
 		best = &r
 	}
@@ -1271,13 +1282,14 @@ func normalPosition(c Cursor) Cursor {
 	return out
 }
 
-// generation is group's generation on stream by rule A, as its nodes have it (position).
-func (cl *Client) generation(ctx context.Context, stream, group string) (uint64, error) {
+// generation is group's generation on stream by rule A, as its nodes have it (position), and
+// what its readers missed.
+func (cl *Client) generation(ctx context.Context, stream, group string) (uint64, Missed, error) {
 	r, err := cl.position(ctx, stream, group)
 	if err != nil || r == nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return r.Generation, nil
+	return r.Generation, missedFromWire(r.Missed), nil
 }
 
 // Rewind takes group back on stream to cursor on purpose (the start: an empty Cursor): a
@@ -1286,17 +1298,19 @@ func (cl *Client) generation(ctx context.Context, stream, group string) (uint64,
 // back. A consumer opened before it still commits under the generation before, and is ignored
 // until it is opened again.
 func (cl *Client) Rewind(ctx context.Context, stream, group string, cursor Cursor) error {
-	g, err := cl.generation(ctx, stream, group)
+	// (what the group missed before cursor stays said)
+	g, missed, err := cl.generation(ctx, stream, group)
 	if err != nil {
 		return err
 	}
-	return cl.commit(ctx, cl.preferred(stream), stream, group, cursor, g+1)
+	return cl.commit(ctx, cl.preferred(stream), stream, group, cursor, missed, g+1)
 }
 
-// commit stores cursor as group's position on stream at generation g.
-func (cl *Client) commit(ctx context.Context, node int, stream, group string, cursor Cursor, g uint64) error {
+// commit stores cursor, and what of it its reader missed, as group's position on stream at
+// generation g.
+func (cl *Client) commit(ctx context.Context, node int, stream, group string, cursor Cursor, missed Missed, g uint64) error {
 	_, resp, err := cl.control(ctx, node, control{Op: "commit", Group: group, Stream: stream, Cursor: cursor.wire(),
-		Generation: g})
+		Generation: g, Missed: missed.of(cursor).wire()})
 	if err != nil {
 		return err
 	}
@@ -2039,6 +2053,8 @@ type Consumer struct {
 	gapped []int
 	// dedupCap: the most ids its window holds, below its nodes' cap (SetDedupMaxEntries)
 	dedupCap uint64
+	// what it is past and did not have
+	missed Missed
 	// its group's generation by rule A, read from its nodes before its first Commit
 	generation *uint64
 }
@@ -2428,6 +2444,13 @@ func (c *Consumer) take(body []byte, times []uint64) ([]Event, int, error) {
 		if c.seen != nil {
 			now = c.seen.at(times, batches-1)
 		}
+		// (retention took what is between: rule jumped, crates/models/src/chunked_read.rs)
+		if b.first > from {
+			if c.missed == nil {
+				c.missed = Missed{}
+			}
+			c.missed.add(l, b.first)
+		}
 		for i, e := range b.events {
 			key := b.keys[i]
 			if e.Seq >= from && (c.seen == nil || len(key) == 0 || c.seen.admit(key, now)) {
@@ -2601,7 +2624,9 @@ func (c *Consumer) readBackFrom(ctx context.Context, node int, at func(int, uint
 			} else {
 				now := c.seen.at(times, nth-1)
 				for i, e := range b.events {
-					if k := b.keys[i]; len(k) > 0 && e.Seq < to {
+					// (not one the position says was missed: rules missed and jumped,
+					// crates/models/src/chunked_read.rs)
+					if k := b.keys[i]; len(k) > 0 && e.Seq < to && !c.missed.says(l, e.Seq) {
 						c.seen.index(k, now)
 					}
 				}
@@ -2628,19 +2653,27 @@ func (c *Consumer) Cursor() Cursor {
 	return cur
 }
 
+// Missed is what the consumer's position is past and it did not have (a copy): keep it beside a
+// Cursor you keep yourself, for SetMissed.
+func (c *Consumer) Missed() Missed { return c.missed.of(c.cursor) }
+
+// SetMissed is the Missed kept beside the cursor a ConsumerAt starts from: set it before the
+// first Poll.
+func (c *Consumer) SetMissed(m Missed) { c.missed = m.of(c.cursor) }
+
 // Commit stores the position as the group's (after the caller has made what it read durable).
 func (c *Consumer) Commit(ctx context.Context) error {
 	if c.group == "" {
 		return errors.New("leader0: a ConsumerAt has no group to commit to")
 	}
 	if c.generation == nil {
-		g, err := c.cl.generation(ctx, c.stream, c.group)
+		g, _, err := c.cl.generation(ctx, c.stream, c.group)
 		if err != nil {
 			return err
 		}
 		c.generation = &g
 	}
-	return c.cl.commit(ctx, c.node, c.stream, c.group, c.cursor, *c.generation)
+	return c.cl.commit(ctx, c.node, c.stream, c.group, c.cursor, c.missed, *c.generation)
 }
 
 // Follow is a live feed of a set of streams: a feed of each stream on its preferred node, one

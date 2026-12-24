@@ -1425,7 +1425,8 @@ Limits.
   takes every other event before it, in the window, for one delivered, and delivers a missed one
   from another copy (`ChunkedRead`, `crates/models/src/chunked_read.rs`, rules `missed` and
   `jumped`). `commit` stores it; a caller that keeps `cursor` itself keeps `missed` beside it
-  (`set_missed`), as an agent's `Checkpoint` does. A position names 8 events a writer log
+  (`set_missed`), as an agent's `Checkpoint` does. The Go SDK's consumer, which puts no chunks
+  back together, says the floor and reads both (`Missed`, `SetMissed`). A position names 8 events a writer log
   (`MISSED_MAX`), past which the floor rises over the lowest: an event below the floor may be
   delivered twice.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
