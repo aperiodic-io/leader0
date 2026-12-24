@@ -313,9 +313,17 @@ impl<A: Addon> LocalNode<A> {
         }
         // the request is parsed: its bytes are gone, and the answer's room comes first
         drop((f, body));
-        let room = out.room(answer_bound(&c)).await;
+        let bound = answer_bound(&c);
+        // (the peers' budget before the connection's room: `PeerAnswers::admit`)
+        let held = match ident {
+            Ident::Peer(peer, _) if bulk(&c) => Some(self.peer_answers.admit(peer, bound).await),
+            _ => None,
+        };
+        let room = out.room(bound).await;
         let _admitted = self.admit_control(&c, ident)?;
-        Ok((self.serve_control(c, id, ident).await?, room))
+        let mut f = self.serve_control(c, id, ident).await?;
+        f.body = peer_answers::roomy(f.body, held);
+        Ok((f, room))
     }
 
     /// `serve_write` of one append of a frame, which outlives the frame (`to_end`). (Boxed: the
