@@ -1353,3 +1353,30 @@ pub fn cases() -> Vec<Case> {
         }),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why (`Recorded`): a delete counted by every list in force once its record is acknowledged
+    /// holds, over spaces of the sizes below, and with a rule off a deleted event is served (the
+    /// `pr` run checks the same; here a mutant of the model fails a test too).
+    #[test]
+    fn the_recorded_configs_give_their_outcomes() {
+        for (name, states) in [
+            ("deletes/MC_recorded", Some(611_505)),
+            ("deletes/MC_recorded_overlap", Some(426_833)),
+            ("deletes/MC_recorded_as_begun", None),
+            ("deletes/MC_recorded_last_list", None),
+            ("deletes/MC_recorded_not_after", None),
+        ] {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{name}");
+            assert_eq!(c.expect.is_none(), states.is_some(), "{name}");
+            if let Some(n) = states {
+                assert_eq!(r.distinct, n, "{name}");
+            }
+        }
+    }
+}
