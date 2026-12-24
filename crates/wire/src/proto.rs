@@ -2232,8 +2232,8 @@ pub enum ControlResp {
     /// address the asker reached it at.
     Nodes {
         nodes: Vec<Member>,
-        /// The node's dedup window and its cap of ids per stream (`dedup_window_ms`,
-        /// `dedup_max_entries`), if it keeps one: a consumer keeps the ids it delivered for as
+        /// The stream's dedup window and its cap of ids (the node's `dedup_window_ms`,
+        /// `dedup_max_entries`), if it has one, as a compacted stream has not: a consumer keeps the ids it delivered for as
         /// long (crates/models/src/dedup_read.rs). A node of a version without it says
         /// nothing, and its consumers keep none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
