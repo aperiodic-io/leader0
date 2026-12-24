@@ -58,6 +58,7 @@ async fn commit(node: &Arc<Node>, ident: Ident, group: &str, stream: &str) -> Re
         stream: stream.into(),
         cursor: vec![("w".into(), 1, 1)],
         generation: 0,
+        missed: vec![],
     };
     node.control(c, ident).await
 }

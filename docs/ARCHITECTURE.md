@@ -1421,11 +1421,16 @@ Limits.
   consumer of parts (`set_parts`) gets a second copy's parts as they come, then an abort in
   place of the last. Events keyed as an SDK of 0.9.0 keys them (the id on the first of several
   chunks) are not looked up: each copy is delivered.
-- **A chunked consumer that resumes goes by what it can read back**, not by what it delivered. An
-  event it delivered whose start it cannot read back (retention took it, or it is older than the
-  window) may be delivered again from another copy. An event it passed over without its start (it
-  began inside it, or the node it read had lost a part) and now reads back whole hides another
-  copy it has yet to read: the event is not delivered.
+- **A Rust consumer's position says what it missed** (`Missed`, `crates/wire/src/cursor.rs`): the
+  events before it that the consumer passed over without having them whole (it began inside one,
+  or the node it read had lost a part), by the sequence of their last chunk, and, for a consumer
+  chunked or not, a floor where it went on past what retention took. A consumer that starts there
+  takes every other event before it, in the window, for one delivered, and delivers a missed one
+  from another copy (`ChunkedRead`, `crates/models/src/chunked_read.rs`, rules `missed` and
+  `jumped`). `commit` stores it; a caller that keeps `cursor` itself keeps `missed` beside it
+  (`set_missed`), as an agent's `Checkpoint` does. A position names 8 events a writer log
+  (`MISSED_MAX`), past which the floor rises over the lowest: an event below the floor may be
+  delivered twice.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 

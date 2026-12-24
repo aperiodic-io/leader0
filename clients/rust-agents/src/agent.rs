@@ -10,12 +10,15 @@
 //!   every agent stream), each followed from a cursor.
 //! - **Checkpoint**: [`Messages::checkpoint`] puts a reader's stream, cursor and state on a
 //!   compacted stream under a key (the newest per key survives); [`Mailboxes::restore`] reads
-//!   it back, and the reader goes on with `consumer_at(&cp.stream, cp.cursor)`.
+//!   it back, and the reader goes on with `consumer_at(&cp.stream, cp.cursor)` and
+//!   `set_missed(cp.missed)`.
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use leader0_client::{Client, Consumer, Cursor, Producer, Rebuild, Start, Transform, now_ms};
-use leader0_wire::cursor::{cursor_from_wire, cursor_to_wire};
+use leader0_client::{
+    Client, Consumer, Cursor, Missed, Producer, Rebuild, Start, Transform, now_ms,
+};
+use leader0_wire::cursor::{WireMissed, cursor_from_wire, cursor_to_wire};
 use leader0_wire::proto::WireCursor;
 
 /// Agent `id`'s mailbox stream.
@@ -38,11 +41,13 @@ pub struct Message {
     pub body: Bytes,
 }
 
-/// A reader's place, as a checkpoint holds it: the stream it reads, its cursor, its state.
+/// A reader's place, as a checkpoint holds it: the stream it reads, its cursor, what it
+/// missed before that (`Consumer::missed`, `Consumer::set_missed`), its state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     pub stream: String,
     pub cursor: Cursor,
+    pub missed: Missed,
     pub state: Bytes,
 }
 
@@ -82,7 +87,8 @@ impl Message {
 impl Checkpoint {
     pub fn encode(&self) -> Vec<u8> {
         let wire = cursor_to_wire(&self.cursor, &self.stream);
-        let head = serde_json::to_vec(&(&self.stream, wire)).expect("a cursor serializes");
+        let head = serde_json::to_vec(&(&self.stream, wire, self.missed.to_wire()))
+            .expect("a cursor serializes");
         frame(head, &self.state)
     }
 
@@ -92,11 +98,13 @@ impl Checkpoint {
 
     fn decode_(payload: &[u8]) -> Result<Checkpoint> {
         let (head, state) = unframe(payload)?;
-        let (stream, wire): (String, WireCursor) = serde_json::from_slice(head)?;
+        let (stream, wire, missed): (String, WireCursor, WireMissed) = serde_json::from_slice(head)
+            .context("a checkpoint of another release: it does not say what its reader missed")?;
         let cursor = cursor_from_wire(wire, &stream);
         Ok(Checkpoint {
             stream,
             cursor,
+            missed: Missed::from_wire(missed),
             state,
         })
     }
@@ -234,6 +242,7 @@ mod props {
         let cp = Checkpoint {
             stream: "s".into(),
             cursor: Cursor::new(),
+            missed: Missed::default(),
             state: Bytes::from_static(b"st"),
         };
         p.checkpoint("s1", &cp);
@@ -259,6 +268,7 @@ mod props {
         let cp = |s: &str| Checkpoint {
             stream: s.into(),
             cursor: Cursor::new(),
+            missed: Missed::default(),
             state: Bytes::new(),
         };
         let all = vec![
@@ -319,7 +329,9 @@ mod props {
             let cursor: Cursor = (logs.into_iter())
                 .map(|((writer, epoch), s)| (LogId { stream: stream.clone(), writer, epoch }, s))
                 .collect();
-            let cp = Checkpoint { stream, cursor, state: state.into() };
+            let missed = (cursor_to_wire(&cursor, &stream).into_iter()).map(|(w, e, s)| (w, e, s / 2, vec![s]));
+            let missed = Missed::from_wire(missed.collect());
+            let cp = Checkpoint { stream, cursor, missed, state: state.into() };
             prop_assert_eq!(Checkpoint::decode(&cp.encode()).unwrap(), cp);
         }
 

@@ -108,6 +108,26 @@ Feature: Key-based dedup is the operator's choice
       | 4    |
       | 3072 |
 
+  # crates/models/src/chunked_read.rs, rule `missed`
+  @cluster
+  Scenario: A reader group that began inside an event is delivered the event's other copy
+    Given a 3-node cluster with 4 MiB segments
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_window_ms" to 300000 in node 1's config
+    And the operator sets "dedup_window_ms" to 300000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And the second node of stream "raw" is stopped
+    And a chunked producer of writer "a" sends an event of 3072 KiB with dedup id "t1" to stream "raw" through its first node
+    And a chunked consumer of reader group "g" begins inside writer "a"'s event of stream "raw", delivers nothing and commits
+    And the second node of stream "raw" is started
+    And the first node of stream "raw" is frozen
+    And a chunked producer of writer "b" sends an event of 3072 KiB with dedup id "t1" to stream "raw" through its second node
+    And the frozen nodes run again
+    And repair has run on every node
+    Then a chunked consumer of reader group "g" restarted on stream "raw" delivers the event of 3072 KiB, and one restarted after it nothing
+
   @node
   Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
     Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window

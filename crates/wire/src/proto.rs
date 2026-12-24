@@ -1099,10 +1099,12 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
 /// 16: it names the logs whose batch before that position retention took (`taken`), by which a
 /// reader that starts at a time goes by another node's answer; a node of 13 names none.
+/// 17: `Control::Commit` and a `Position`'s answer say the events a group's readers missed
+/// (`missed`); a node before it keeps none of them.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 16;
+pub const PEER_PROTOCOL: u32 = 17;
 
 /// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
 /// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
@@ -1689,6 +1691,10 @@ pub enum Control {
         /// rewind.
         #[serde(default, skip_serializing_if = "is_zero")]
         generation: u64,
+        /// The events the reader passed over without having them whole (`cursor::Missed`), of
+        /// the logs `cursor` names. Sent from peer protocol 17.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missed: crate::cursor::WireMissed,
     },
     /// A reader group's committed position.
     Position {
@@ -2227,6 +2233,9 @@ pub enum ControlResp {
         /// retention took elsewhere. Left out if there is none, and by a node before it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gaps: WireCursor,
+        /// To `Position`, the events the group's readers missed (`Control::Commit`'s, joined).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missed: crate::cursor::WireMissed,
         /// To `CursorAt` of a time, the logs whose batch just below the position it answers, or
         /// below the gap it names, the node's retention took, each with that place: it cannot say
         /// that the batch was logged before the time, and a reader that starts there goes by the
@@ -4114,7 +4123,7 @@ mod props {
             taken in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
         ) {
             let order: Vec<_> = order.into_iter().collect();
-            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone(), taken: taken.clone() };
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone(), taken: taken.clone(), missed: vec![] };
             let j = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(j.contains("order"), !order.is_empty());
             // (as the gaps a node names before a time's position)
@@ -4435,7 +4444,8 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
-                gaps: vec![]
+                gaps: vec![],
+                missed: vec![]
             }
             .ends(),
             None
@@ -4484,6 +4494,7 @@ mod props {
             cursor: Some(c.clone()),
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         };
         assert_eq!(answer.cursor(), Some(c));
         assert_eq!(
@@ -4492,7 +4503,8 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
-                gaps: vec![]
+                gaps: vec![],
+                missed: vec![]
             }
             .cursor(),
             None
