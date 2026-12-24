@@ -5553,6 +5553,14 @@ Not modelled: two logs whose hashes share a lock (a follow holds one at a time, 
 circle); more than two peers, and the bound of 8 on those followed at once; how long a wait is, and
 in which order a follow takes the logs it waited for (the code's tests have these).
 
+## The batches queued for peers: `PeerAnswers` (`crates/models/src/peer_answers.rs`)
+
+| Part | Tool | What it holds | Where |
+|---|---|---|---|
+| Three peers of two connections each that ask for batches, any of which may take none of them, against each connection's room, each peer's share and one budget for all | `leader0-models` (`PeerAnswers`, `pr`) | `Bound`: the budget is never passed. `OneTakesAll`: a peer holds no more of it than its share, over all its connections. `AcksWaitForOwn`: a request that waits for the budget holds none of its connection's room. `Stuck`: while peers read, every request is answered. Rules off that fail: `all`, `share`, `by_peer`, `room_last`, `back` | `crates/models/src/peer_answers.rs` |
+| The same, in the code | node tests, proptest | A peer's request for batches waits for the budget, holds what its answer takes until its last copy is gone, and nothing else waits for it; more requests than fit are all answered; peers that take nothing hold their shares at most | `node::peer_answers::model`, `node::props_cluster_hooks` |
+| A link closed for being idle | `leader0-models` (`PeerLink`, rule `unheld`), a cluster test against a scripted peer, acceptance | No request holds a link that is closed for being idle; the peer reads as up, and the next request dials | `crates/models/src/peer_link.rs`, `node::peer::model_idle`, `features/metrics.feature` |
+
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
 
 `spec/OWNED-CONFIG.md` has the sources (Matchmaker Paxos, Delos and its 2025 erratum), each

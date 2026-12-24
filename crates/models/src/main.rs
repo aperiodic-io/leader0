@@ -48,6 +48,7 @@ mod owned_settle;
 mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
+mod peer_answers;
 mod peer_link;
 mod rebalance;
 mod repairskip;
@@ -144,6 +145,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
+    out.extend(peer_answers::cases());
     out.extend(peer_link::cases());
     out.extend(rebalance::cases());
     out.extend(repairskip::cases());
@@ -242,7 +244,8 @@ mod tests {
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
-                ("peer_link", peer_link::cases().len(), 5),
+                ("peer_answers", peer_answers::cases().len(), 6),
+                ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),
                 ("repairskip", repairskip::cases().len(), 39),
                 ("replicate_many", replicate_many::cases().len(), 9),
