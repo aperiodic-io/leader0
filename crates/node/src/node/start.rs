@@ -592,6 +592,7 @@ impl<A: Addon> LocalNode<A> {
         let committed = (copies.into_iter())
             .map(|(s, c)| (s, (c.log, c.acked)))
             .collect();
+        let compact_waits: Arc<Waits> = Arc::default();
         let node = Arc::new_cyclic(|me| LocalNode {
             addon: std::marker::PhantomData,
             me: me.clone(),
@@ -622,10 +623,12 @@ impl<A: Addon> LocalNode<A> {
             inflight: Semaphore::new(16_384),
             admin: Arc::new(Semaphore::new(ADMIN_READS)),
 
-            dedup: parking_lot::Mutex::new(dedup),
+            dedup: dedup.map(|d| Timed::new(d, Arc::default())),
             dedup_dropped: AtomicU64::new(0),
             gaps: Default::default(),
-            compact: parking_lot::Mutex::new(compact),
+            compact: (compact.into_iter())
+                .map(|(name, m)| (name, Timed::new(m, compact_waits.clone())))
+                .collect(),
             pos_log: LogId {
                 stream: POSITIONS.into(),
                 writer: format!("node-{cfg_id}"),

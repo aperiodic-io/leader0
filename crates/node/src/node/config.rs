@@ -664,6 +664,7 @@ impl NodeConfig {
             .map(|(k, _)| (k.clone(), true))
             .collect();
         let mut rules = Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: self.target_copies,
             copies: self.streams.iter().filter_map(copies).collect(),

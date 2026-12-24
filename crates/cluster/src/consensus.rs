@@ -3633,6 +3633,7 @@ mod model {
                     group: None,
                 }],
                 rules: crate::proto::Rules {
+                    zones: false,
                     scheme: 1,
                     target_copies: 3,
                     copies: Default::default(),
