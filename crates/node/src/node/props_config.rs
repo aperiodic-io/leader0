@@ -72,6 +72,7 @@ fn peer(id: u32) -> PeerConfig {
         id,
         domain: format!("d{id}"),
         addr: format!("tcp://127.0.0.1:{}", 7000 + id).parse().unwrap(),
+        group: None,
     }
 }
 

@@ -269,15 +269,24 @@ pub enum Cmd {
     /// that one. After `--force` that can be too little: a node down for several lists may
     /// tell a reader a stream has ended while it lacks batches acknowledged meanwhile, until it
     /// settles.
+    ///
+    /// A node may name its placement group (`"group": 0`): streams are then on nodes of one
+    /// group. `--groups-of N` lays the nodes that name none out in new groups of N (12 if not
+    /// said), each failure domain spread over them evenly.
     Place {
         #[arg(long)]
         cluster: PathBuf,
         #[arg(long)]
         nodes: PathBuf,
+        #[arg(long, num_args = 0..=1, default_missing_value = GROUPS_OF, value_parser = clap::value_parser!(u32).range(1..))]
+        groups_of: Option<u32>,
         #[arg(long)]
         force: bool,
     },
 }
+
+/// `placement::GROUP_NODES`, as clap takes a default.
+const GROUPS_OF: &str = "12";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Runtime {
@@ -431,7 +440,52 @@ enum PlaceFile {
         /// The owned classes (`Rules::owned`): a list naming any is of scheme 2.
         #[serde(default)]
         owned: std::collections::BTreeMap<String, bool>,
+        /// The weights of the placement groups to weigh anew (`weighed`): a list whose nodes
+        /// name groups is of scheme 3.
+        #[serde(default)]
+        groups: Vec<crate::proto::Group>,
     },
+}
+
+/// The placement groups of a list of `nodes`: those they name, each of the weight the operator's
+/// file gives it (`given`), else the one it has in the newest list (`had`), else as many as its
+/// nodes. So a node that comes or goes changes no group's share of the streams, and moves streams
+/// of its own group alone. A group given and named by no node stays, for the nodes to refuse
+/// (`placement::check`).
+fn weighed(
+    nodes: &[crate::proto::Member],
+    given: &[crate::proto::Group],
+    had: &[crate::proto::Group],
+) -> Vec<crate::proto::Group> {
+    let mut groups: std::collections::BTreeMap<u32, u32> = Default::default();
+    for id in nodes.iter().filter_map(|n| n.group) {
+        *groups.entry(id).or_default() += 1;
+    }
+    for (id, weight) in &mut groups {
+        *weight = had
+            .iter()
+            .find(|g| g.id == *id)
+            .map_or(*weight, |g| g.weight);
+    }
+    groups.extend(given.iter().map(|g| (g.id, g.weight)));
+    let group = |(id, weight)| crate::proto::Group { id, weight };
+    groups.into_iter().map(group).collect()
+}
+
+/// The nodes of the newest list of those the nodes go by (version, nodes).
+fn newest_nodes(had: Vec<(u64, Vec<crate::proto::Member>)>) -> Vec<crate::proto::Member> {
+    let newest = had.into_iter().max_by_key(|l| l.0);
+    newest.map_or(vec![], |l| l.1)
+}
+
+/// The layout as the operator is told it, a line a group: what its nodes' file is to say.
+fn groups_said(nodes: &[crate::proto::Member], groups: &[crate::proto::Group]) -> Vec<String> {
+    let line = |g: &crate::proto::Group| {
+        let its = nodes.iter().filter(|n| n.group == Some(g.id));
+        let its: Vec<u32> = its.map(|n| n.id).collect();
+        format!("group {} weighs {}: nodes {its:?}", g.id, g.weight)
+    };
+    groups.iter().map(line).collect()
 }
 
 /// The list the new one comes after, of those the nodes go by: the newest an operator gave. A node
@@ -523,41 +577,49 @@ fn place_rules(
     file: PlaceFile,
     lists: &[(u64, crate::proto::Rules)],
 ) -> Result<(Vec<crate::proto::Member>, crate::proto::Rules)> {
-    use crate::proto::{PLACEMENT_SCHEME, Rules};
-    match file {
+    let newest = lists.iter().map(|l| l.0).max();
+    let mut rules = lists.iter().filter(|l| Some(l.0) == newest).map(|l| &l.1);
+    let (nodes, mut by) = match file {
         PlaceFile::List {
             nodes,
             target_copies,
             copies,
             owned,
-        } => Ok((
-            nodes,
-            Rules {
-                scheme: match owned.is_empty() {
-                    true => PLACEMENT_SCHEME,
-                    false => crate::proto::PLACEMENT_SCHEME_OWNED,
-                },
+            groups,
+        } => {
+            let twice =
+                |g: &crate::proto::Group| groups.iter().filter(|o| o.id == g.id).count() > 1;
+            if let Some(g) = groups.iter().find(|g| twice(g)) {
+                anyhow::bail!("group {} is weighed twice", g.id);
+            }
+            let had = rules.next().map_or(&[][..], |r| &r.groups);
+            let groups = weighed(&nodes, &groups, had);
+            let by = crate::proto::Rules {
+                scheme: 0, // (below)
                 target_copies,
                 copies,
                 owned,
-            },
-        )),
+                groups,
+            };
+            (nodes, by)
+        }
         PlaceFile::Nodes(nodes) => {
-            let newest = lists
-                .iter()
-                .map(|l| l.0)
-                .max()
-                .context("no node answered")?;
-            let mut rules = lists.iter().filter(|l| l.0 == newest).map(|l| &l.1);
             let first = rules.next().context("no node answered")?;
             anyhow::ensure!(
                 rules.all(|r| r == first),
                 "the nodes' configs differ on how many nodes a stream is on (`target_copies`, \
                  `copies`): give {{\"nodes\": [...], \"target_copies\": N, \"copies\": {{...}}}}"
             );
-            Ok((nodes, first.clone()))
+            // (a file of no group, of a cluster on groups: they stay, and the list is refused)
+            let mut by = first.clone();
+            if nodes.iter().any(|n| n.group.is_some()) {
+                by.groups = weighed(&nodes, &[], &first.groups);
+            }
+            (nodes, by)
         }
-    }
+    };
+    by.scheme = by.scheme_of();
+    Ok((nodes, by))
 }
 
 /// `cluster.json`: what clients need to reach the nodes.
@@ -847,6 +909,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                         id: j,
                         domain: format!("domain-{j}"),
                         addr: addrs[j as usize].clone(),
+                        group: None,
                     })
                     .collect();
                 cfg.rpc_timeout_ms = rpc_timeout_ms;
@@ -1057,10 +1120,11 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
         Cmd::Place {
             cluster,
             nodes,
+            groups_of,
             force,
         } => {
             let c = client_from(&cluster)?;
-            let file: PlaceFile = read_json(&nodes)?;
+            let mut file: PlaceFile = read_json(&nodes)?;
             // one above the newest list any node goes by, placing streams as that list does
             // unless the file says how
             let (mut lists, mut on, mut said, mut has) = (vec![], vec![], vec![], vec![]);
@@ -1109,7 +1173,16 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                      of an owned stream may lose acknowledged events"
                 );
             }
+            if let Some(of) = groups_of {
+                let (PlaceFile::Nodes(nodes) | PlaceFile::List { nodes, .. }) = &mut file;
+                crate::placement::lay_out(nodes, of as usize, &newest_nodes(on.clone()))
+                    .map_err(anyhow::Error::msg)?;
+            }
             let (nodes, rules) = place_rules(file, &lists)?;
+            crate::placement::check(&nodes, &rules).map_err(anyhow::Error::msg)?;
+            for g in groups_said(&nodes, &rules.groups) {
+                println!("{g}");
+            }
             // (asked at the list's address: `--cluster` may not name it)
             let peers = client_from(&cluster)?;
             let mut out = vec![];
@@ -1424,6 +1497,7 @@ mod props {
         for domain in ["d1", "d2"] {
             let list = serde_json::json!([{"id": 0, "domain": domain, "addr": addr}]);
             let place = Cmd::Place {
+                groups_of: None,
                 cluster: cluster.clone(),
                 nodes: write("list.json", list),
                 force: false,
@@ -1565,6 +1639,7 @@ mod props {
                 id,
                 domain: format!("d{id}"),
                 addr: addr(id),
+                group: None,
             };
             ids.iter().map(member).collect()
         };
@@ -1687,6 +1762,113 @@ mod model_suspend {
 mod tests {
     use super::*;
 
+    /// Why (docs/ARCHITECTURE.md, "Placement groups"): a group's weight decides which streams
+    /// it holds, so a file that says none must not change one: a node added to a group, or one
+    /// taken out, would move streams between groups by the way. A group there was keeps its
+    /// weight; a new one weighs its nodes; one the file weighs weighs that; and a list of groups
+    /// does not lose them because a file of nodes alone forgot to name them.
+    #[test]
+    fn a_group_keeps_its_weight_until_the_operator_gives_it_another() {
+        use crate::proto::{Group, PLACEMENT_SCHEME_GROUPS, Rules};
+        let node = |id: u32, group: Option<u32>| {
+            let group = group.map_or(String::new(), |g| format!(r#", "group": {g}"#));
+            format!(r#"{{"id": {id}, "domain": "d{id}", "addr": "tcp://h{id}:1"{group}}}"#)
+        };
+        let nodes = |of: &[(u32, Option<u32>)]| {
+            let nodes: Vec<String> = of.iter().map(|(id, g)| node(*id, *g)).collect();
+            format!("[{}]", nodes.join(","))
+        };
+        let file = |text: String| serde_json::from_str::<PlaceFile>(&text).unwrap();
+        let of = |ids: &[(u32, u32)]| -> Vec<Group> {
+            ids.iter()
+                .map(|&(id, weight)| Group { id, weight })
+                .collect()
+        };
+        let rules = |groups: Vec<Group>| {
+            let mut r = Rules {
+                scheme: 0,
+                target_copies: 2,
+                copies: Default::default(),
+                owned: Default::default(),
+                groups,
+            };
+            r.scheme = r.scheme_of();
+            r
+        };
+        // the first groups of a cluster: each weighs its nodes, the file's order whatever
+        let six = [
+            (5, Some(1)),
+            (0, Some(0)),
+            (1, Some(0)),
+            (2, Some(0)),
+            (3, Some(1)),
+        ];
+        let was = [(3, rules(vec![]))];
+        let (_, by) = place_rules(file(nodes(&six)), &was).unwrap();
+        assert_eq!(
+            (by.scheme, &by.groups),
+            (PLACEMENT_SCHEME_GROUPS, &of(&[(0, 3), (1, 2)]))
+        );
+        // a node added to group 1, and group 2 added: 1 weighs what it did
+        let was = [(3, rules(vec![])), (4, by)];
+        let more = [&six[..], &[(6, Some(1)), (7, Some(2)), (8, Some(2))]].concat();
+        let (_, by) = place_rules(file(nodes(&more)), &was).unwrap();
+        assert_eq!(by.groups, of(&[(0, 3), (1, 2), (2, 2)]));
+        // the operator weighs group 1 anew; group 0 has no node left and is gone
+        let text = format!(
+            r#"{{"nodes": {}, "target_copies": 2, "groups": [{{"id": 1, "weight": 3}}]}}"#,
+            nodes(&more).replace(r#""group": 0"#, r#""group": 2"#)
+        );
+        let (_, by) = place_rules(file(text), &was).unwrap();
+        assert_eq!(by.groups, of(&[(1, 3), (2, 5)]));
+        // a group weighed twice: which is meant is the operator's to say
+        let text = format!(
+            r#"{{"nodes": {}, "target_copies": 2, "groups": [{{"id": 1, "weight": 3}}, {{"id": 1, "weight": 4}}]}}"#,
+            nodes(&more)
+        );
+        let e = place_rules(file(text), &was).unwrap_err().to_string();
+        assert!(e.contains("group 1 is weighed twice"), "{e}");
+        // nodes alone that name no group, in a cluster that has them: refused, by a node
+        let (bare, by) = place_rules(file(nodes(&[(0, None), (1, None)])), &was).unwrap();
+        let e = crate::placement::check(&bare, &by).unwrap_err();
+        assert!(e.contains("node 0 names no group"), "{e}");
+        // a file that says how streams are placed, and names none, is a list of none
+        let text = format!(
+            r#"{{"nodes": {}, "target_copies": 2}}"#,
+            nodes(&[(0, None), (1, None)])
+        );
+        let (bare, by) = place_rules(file(text), &was).unwrap();
+        assert_eq!(
+            (by.scheme, crate::placement::check(&bare, &by)),
+            (1, Ok(()))
+        );
+    }
+
+    /// Why: the runbook has the operator write each node's group into the file as `place` printed
+    /// it, and `--groups-of` leaves alone the groups of the newest list, of all that nodes go by.
+    #[test]
+    fn a_layout_is_said_as_it_is_and_starts_from_the_newest_list() {
+        use crate::proto::{Group, Member};
+        let node = |id: u32, group: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://h{id}:1"),
+            group: Some(group),
+        };
+        let nodes = [node(0, 7), node(3, 2), node(5, 7)];
+        let groups = [(2, 4), (7, 2)].map(|(id, weight)| Group { id, weight });
+        assert_eq!(
+            groups_said(&nodes, &groups),
+            [
+                "group 2 weighs 4: nodes [3]",
+                "group 7 weighs 2: nodes [0, 5]"
+            ]
+        );
+        let had = [(3, 1), (5, 2), (4, 3)].map(|(v, g)| (v, vec![node(0, g)]));
+        assert_eq!(newest_nodes(had.into()), [node(0, 2)]);
+        assert_eq!(newest_nodes(vec![]), []);
+    }
+
     /// Why: an operator who changes the nodes must not change by accident how many nodes a
     /// stream is on, so a file of nodes alone keeps what the newest list says. Before any
     /// list was given that is the nodes' configs, which nothing checked against each other:
@@ -1702,6 +1884,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             owned: Default::default(),
+            groups: vec![],
         };
         let file = |text: &str| serde_json::from_str::<PlaceFile>(text).unwrap();
         let node = r#"{"id": 1, "domain": "a", "addr": "tcp://h:1"}"#;
@@ -1734,6 +1917,27 @@ mod tests {
         assert!(serde_json::from_str::<PlaceFile>(r#"{"nodes": []}"#).is_err());
     }
 
+    /// Why: `--groups-of` with no number lays groups out of the size docs/ARCHITECTURE.md gives
+    /// the reasons for (`placement::GROUP_NODES`); not given, the file's groups stand.
+    #[test]
+    fn groups_are_laid_out_of_the_default_size_unless_told() {
+        let of = |extra: &[&str]| {
+            let args = ["leader0-node", "place", "--cluster", "c", "--nodes", "n"];
+            let args = args.iter().chain(extra);
+            match Cli::<NoCommands>::try_parse_from(args).map(|c| c.cmd) {
+                Ok(Of::Core(Cmd::Place { groups_of, .. })) => Ok(groups_of),
+                Ok(_) => unreachable!(),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        assert_eq!(of(&[]), Ok(None));
+        let default = Some(crate::placement::GROUP_NODES as u32);
+        assert_eq!(of(&["--groups-of"]), Ok(default));
+        assert_eq!(of(&["--groups-of", "--force"]), Ok(default));
+        assert_eq!(of(&["--groups-of", "15"]), Ok(Some(15)));
+        assert!(of(&["--groups-of", "0"]).is_err());
+    }
+
     /// Why: a node down since an older list learns from the new one which it skipped, and waits
     /// for that one's nodes (OwnedConfig rule `skip_learns`). It is the newest any node goes by;
     /// a node's config's (version 0) was never given.
@@ -1747,6 +1951,7 @@ mod tests {
                 target_copies: copies,
                 copies: Default::default(),
                 owned: Default::default(),
+                groups: Default::default(),
             },
         };
         assert_eq!(list_before(vec![]), None, "no node answered");
@@ -1766,12 +1971,14 @@ mod tests {
             id,
             domain: domain.into(),
             addr: format!("tcp://h{id}:1"),
+            group: None,
         };
         let rules = |target| Rules {
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: Default::default(),
             owned: Default::default(),
+            groups: vec![],
         };
         let place = Control::Place {
             version: 4,

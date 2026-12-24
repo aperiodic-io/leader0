@@ -2427,6 +2427,12 @@ pub const PLACEMENT_SCHEME: u8 = 1;
 /// a plain writer's batch of an owned class while going by such a list.
 pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
 
+/// Placement groups (`Rules::groups`), with or without owned classes: a stream is on nodes of one
+/// group, which its name chooses from the groups' ids and weights (`placement::group_of`), and in
+/// the group as in a cluster of scheme 1. A node of a release before refuses the list, as it
+/// would place its streams over every node.
+pub const PLACEMENT_SCHEME_GROUPS: u8 = 3;
+
 /// How a list of nodes places streams: part of the list, so every node that goes by the list
 /// places a stream alike whatever its own config says, and a node that does not know the
 /// scheme refuses the list (`Node::adopt_list`) and does not place streams by another.
@@ -2446,6 +2452,53 @@ pub struct Rules {
     /// list that drops one (`adopt_clean`). Empty, and left out, in a list of scheme 1.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub owned: std::collections::BTreeMap<String, bool>,
+    /// The placement groups, by id, ascending (`placement::check`). Empty, and left out, in a
+    /// list of no groups. (A list and not a map: these rules are read flattened, where a map's
+    /// integer keys do not read.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+}
+
+/// A placement group: nodes that share streams with one another and with no other node
+/// (`Member::group`; crates/models/src/groups.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u32,
+    /// Its share of the streams, beside the other groups' weights: the nodes it was laid out
+    /// with, unless the operator says otherwise. A node that dies or is replaced leaves it as it
+    /// is, so that no stream changes groups for it.
+    pub weight: u32,
+}
+
+impl Rules {
+    /// The scheme these rules are of, by what they name: a list says it (`scheme`), so that a
+    /// release that does not know it refuses the list.
+    pub fn scheme_of(&self) -> u8 {
+        match (self.groups.is_empty(), self.owned.is_empty()) {
+            (false, _) => PLACEMENT_SCHEME_GROUPS,
+            (true, false) => PLACEMENT_SCHEME_OWNED,
+            (true, true) => PLACEMENT_SCHEME,
+        }
+    }
+
+    /// Refuses rules that are not of the scheme they say: a release to come names there what this
+    /// one would leave out. So a scheme is a version of every record that holds a list.
+    pub fn known(&self) -> Result<(), String> {
+        if self.scheme == self.scheme_of() {
+            return Ok(());
+        }
+        Err(format!(
+            "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, \
+             {PLACEMENT_SCHEME_OWNED} with owned classes, and {PLACEMENT_SCHEME_GROUPS} with \
+             placement groups",
+            self.scheme
+        ))
+    }
+
+    /// The most nodes a stream of any class is on.
+    pub fn most_copies(&self) -> u8 {
+        (self.copies.values().copied()).fold(self.target_copies, u8::max)
+    }
 }
 
 /// A list of nodes: one a node names in its page of streams (`PageOf`), or the one before the list
@@ -2484,6 +2537,10 @@ pub struct Member {
     pub id: u32,
     pub domain: String,
     pub addr: String,
+    /// Its placement group, one of the list's (`Rules::groups`). None, and left out, in a list
+    /// of no groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
 }
 
 /// What a node that asks another for its page of streams knows of the lists of nodes.
@@ -3012,6 +3069,7 @@ mod props {
             id,
             domain: String::new(),
             addr: String::new(),
+            group: None,
         };
         let said = |n, earlier| ControlResp::Nodes {
             nodes: (0..n).map(member).collect(),
@@ -3074,6 +3132,7 @@ mod props {
         (any::<u64>(), ids, any::<u8>(), copies).prop_map(
             |(version, ids, target_copies, copies)| {
                 let member = |id: u32| Member {
+                    group: None,
                     id,
                     domain: format!("d{id}"),
                     addr: format!("tcp://h{id}:1"),
@@ -3082,6 +3141,7 @@ mod props {
                     version,
                     nodes: ids.into_iter().map(member).collect(),
                     rules: Rules {
+                        groups: Default::default(),
                         scheme: PLACEMENT_SCHEME,
                         target_copies,
                         copies,
@@ -3515,7 +3575,7 @@ mod props {
         /// list of a release before reads with none.
         #[test]
         fn a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none(owned in prop::collection::btree_map("[a-z]{1,3}/\\*", any::<bool>(), 0..3)) {
-            let r = Rules { scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone() };
+            let r = Rules { scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![] };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("owned"), !owned.is_empty());
             prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
@@ -4178,12 +4238,14 @@ mod props {
             }
         ));
         let rules = Rules {
+            groups: Default::default(),
             scheme: 1,
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
         };
         let nodes = vec![Member {
+            group: None,
             id: 3,
             domain: "d".into(),
             addr: "tcp://a:1".into(),
@@ -4214,11 +4276,13 @@ mod props {
         let list = ListBefore {
             version: 3,
             nodes: vec![Member {
+                group: None,
                 id: 7,
                 domain: "a".into(),
                 addr: "tcp://h:1".into(),
             }],
             rules: Rules {
+                groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 2,
                 copies: Default::default(),
