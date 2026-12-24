@@ -1358,6 +1358,27 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    /// Why (`DeletedServed`): a reader is told it has every event once all but one of the nodes of
+    /// a list say so. A delete done with two copies there is told of; with one, or none, it is not.
+    #[test]
+    fn a_delete_that_all_but_one_node_of_a_list_lack_is_served() {
+        for (l, list) in (0u8..).zip(RECORDED.lists) {
+            let on: Vec<u8> = (0..4).filter(|n| list >> n & 1 != 0).collect();
+            for copies in 0..=on.len() {
+                let mut s = RECORDED.init()[0];
+                (s.at, s.settled) = ([l; 4], [l; 4]);
+                s.held = on[..copies].iter().fold(0, |m, n| m | 1 << n);
+                assert_eq!(RECORDED.check_inv(&s, true), Ok(()), "not done yet");
+                s.done = true;
+                let want = match copies {
+                    0 | 1 => Err("DeletedServed"),
+                    _ => Ok(()),
+                };
+                assert_eq!(RECORDED.check_inv(&s, true), want, "list {l}, on {copies}");
+            }
+        }
+    }
+
     /// Why (`Recorded`): a delete counted by every list in force once its record is acknowledged
     /// holds, over spaces of the sizes below, and with a rule off a deleted event is served (the
     /// `pr` run checks the same; here a mutant of the model fails a test too).
