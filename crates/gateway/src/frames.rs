@@ -1713,6 +1713,7 @@ mod model_latest {
                         id,
                         domain: String::new(),
                         addr: addr.clone(),
+                        group: None,
                     };
                     its.set(nodes.iter().zip(0..).map(member).collect())
                         .unwrap();
@@ -1788,6 +1789,7 @@ mod model_latest {
             id,
             domain: String::new(),
             addr: addr.clone(),
+            group: None,
         };
         its.set(nodes[2..].iter().zip(2..).map(member).collect())
             .unwrap();
@@ -1829,6 +1831,7 @@ mod model_latest {
             id,
             domain: String::new(),
             addr: addr.clone(),
+            group: None,
         };
         its.set(nodes.iter().zip(0..).map(member).collect())
             .unwrap();
@@ -1868,6 +1871,7 @@ mod model_latest {
                         }),
                         order: vec![],
                         generation: 0,
+                        gaps: vec![],
                     }),
                     Control::Commit { .. } => Some(ControlResp::Committed),
                     _ => None,
@@ -1878,6 +1882,7 @@ mod model_latest {
                 id,
                 domain: String::new(),
                 addr: addr.clone(),
+                group: None,
             };
             its.set(nodes.iter().zip(0..).map(member).collect())
                 .unwrap();
