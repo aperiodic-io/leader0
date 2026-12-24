@@ -99,7 +99,10 @@ pub struct NodeConfig {
     /// Write caching, as Redpanda's `write_caching_default` runs it: 0 fsyncs
     /// every group commit before acknowledging; otherwise a batch is acknowledged once written
     /// (on `target_copies` nodes, durability then rests on the replicas) and the fsync follows
-    /// within this many ms, or once `flush_bytes` are unsynced.
+    /// within this many ms, or once `flush_bytes` are unsynced. Set it alike on every node. After
+    /// a restart the node tells no reader that it has all of a stream until it followed the
+    /// stream's other nodes: with one of them down, readers wait (docs/ARCHITECTURE.md,
+    /// "Recovery").
     #[serde(default)]
     pub flush_delay_ms: u64,
     #[serde(default = "flush_bytes")]

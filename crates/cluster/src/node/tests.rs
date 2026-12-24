@@ -2484,6 +2484,47 @@ mod model_fewer {
         }
     }
 
+    /// Why (Caching rules `follows` and `every`): back from a run with write caching, a node says
+    /// it has all of a stream once it followed the stream's other nodes, whether or not a node the
+    /// stream is not on answers: one down for good would keep every reader of every stream waiting.
+    #[tokio::test]
+    async fn a_node_back_from_write_caching_waits_for_a_stream_s_own_nodes_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let member = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 1 + id),
+            group: None,
+        };
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.flush_delay_ms = 60_000;
+        cfg.target_copies = 3;
+        for behind in [false, true] {
+            let n = Node::open(cfg.clone()).await.unwrap();
+            assert_eq!(n.catch_up.behind(), behind);
+            n.looked.store(true, Ordering::Release);
+            let nodes = (0..4).map(member).collect();
+            let m = Members::new(&cfg, 2, nodes, cfg.rules(), &[]).unwrap();
+            *n.members.write() = Arc::new(m);
+            n.since.lock().clear();
+            // (nodes 1 and 2 followed after every other was told, node 3 told alone)
+            (1..4).for_each(|p| n.catch_up.followed(p, Ids::new()));
+            let told = n.catch_up.told();
+            (1..3).for_each(|p| n.catch_up.followed(p, told.clone()));
+            let (mut whole, mut waits) = (0, 0);
+            for stream in (0..200).map(|i| format!("s{i}")) {
+                let on = n.nodes_of(&stream);
+                if on.contains(&0) {
+                    let waited = behind && on.contains(&3);
+                    assert_eq!(n.unsettled(&stream), waited, "{stream} on {on:?}");
+                    *(if waited { &mut waits } else { &mut whole }) += 1;
+                }
+            }
+            assert!(whole > 0 && (waits > 0) == behind, "{whole} {waits}");
+            n.shutdown().await;
+        }
+    }
+
     /// Why: a node its list leaves out sends a client on to where a node of the list says the
     /// stream is. One on its config's list names itself with no address: passed on so, the
     /// client could not reach it. Any other answer names no node, and a client told none of the
@@ -7656,6 +7697,41 @@ mod model_acked {
             1,
             "a former holder"
         );
+    }
+
+    /// Why (Caching rules `follows` and `tells_first`): back from a run with write caching, a node
+    /// is done with following each peer twice by the first pass that reached them all, under a
+    /// list it settled. One that never was would ask its peers twice in every pass for good, and
+    /// wait for each node a later list adds.
+    #[tokio::test]
+    async fn the_pass_that_follows_every_peer_ends_the_catching_up() {
+        let d = tempfile::tempdir().unwrap();
+        let caching = |c: &mut NodeConfig| c.flush_delay_ms = 60_000;
+        for node in configured_pair(d.path(), Some(0), caching).await {
+            node.shutdown().await;
+        }
+        let nodes = configured_pair(d.path(), Some(0), caching).await;
+        let n = &nodes[1];
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let ack = nodes[0].append_timed(1, b, vec![]).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert!(n.catch_up.behind());
+        let before = Listed {
+            version: 0,
+            nodes: n.members().nodes.clone(),
+            rules: n.members().rules.clone(),
+        };
+        *n.since.lock() = vec![before];
+        assert_eq!(n.repair_pass().await, (1, vec![]));
+        assert!(n.catch_up.behind(), "a list it has not settled");
+        n.since.lock().clear();
+        assert_eq!(n.repair_pass().await, (0, vec![]));
+        assert!(!n.catch_up.behind(), "it followed every peer");
     }
 
     /// Why: a pass follows a peer's log to its end a page at a time, saving the cursor after
