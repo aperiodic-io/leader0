@@ -3115,6 +3115,134 @@ mod model_owner_shrunk {
         let took = c.nodes[i].adopt_list(l.version, l.nodes, l.rules).await;
         assert!(took.unwrap());
     }
+
+    /// Five nodes under list 1, which has `stream` on the first three of `on`: those promised it to
+    /// owner 1.
+    async fn three_of_five(stream: &str) -> (Cluster, Vec<usize>) {
+        let c = cluster_of(5, 5).await;
+        let on = c.mc.nodes_of(stream, 0).await.unwrap();
+        let on: Vec<usize> = on.iter().map(|n| n.1 as usize).collect();
+        place(&c, 1, 3).await;
+        settle(&c, &on).await;
+        for &i in &on[..3] {
+            promise(&c, i, stream, 1).await;
+        }
+        (c, on)
+    }
+
+    /// Every node goes by list 2, of the nodes `ids`, three copies a stream.
+    async fn list_two(c: &Cluster, ids: &[usize]) {
+        let member = |&i: &usize| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+        };
+        let members: Vec<Member> = ids.iter().map(member).collect();
+        for n in &c.nodes {
+            let rules = Rules {
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 3,
+                copies: Default::default(),
+                owned: Default::default(),
+            };
+            assert!(n.adopt_list(2, members.clone(), rules).await.unwrap());
+        }
+    }
+
+    /// Owner 1 tells node `i` that `acked` events are acknowledged, and its checkpoint; retention
+    /// then takes what it may below event 1 there. How many batches it took.
+    async fn told(c: &Cluster, i: usize, stream: &str, (acked, ckpt): (u64, Option<u64>)) -> u64 {
+        let own = Control::Own {
+            stream: stream.into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: None,
+            gone: 0,
+            acked,
+            ckpt,
+            handed: false,
+        };
+        assert_eq!(ask(c, i, own).await.3, None);
+        let store = &c.nodes[i].local.store;
+        store.trim_stream(stream, Some(0), None, 0) as u64
+    }
+
+    fn held(c: &Cluster, i: usize, stream: &str) -> Vec<u64> {
+        let log = LogId {
+            stream: stream.into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        };
+        let ids = c.nodes[i].local.store.ids(&log, 0, 10).unwrap();
+        ids.iter().map(|b| b.0).collect()
+    }
+
+    /// Why (no acknowledged event's number is used again): two nodes new to a stream settled with
+    /// nothing of it, and the one that has its event is down. They are no word for how far the
+    /// log goes: a claim of theirs is refused till that node is back, and then numbers on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nodes_with_nothing_of_a_stream_claim_it_only_with_the_node_that_has_it() {
+        let stream = "moved/down";
+        let (mut c, on) = three_of_five(stream).await;
+        let (a, b, x, d, e) = (on[0], on[1], on[2], on[3], on[4]);
+        write(&c, &[b, x], stream, 1, &[(1, 0)], 0).await;
+        told(&c, b, stream, (1, Some(0))).await;
+        assert!(told(&c, x, stream, (1, None)).await > 0);
+        list_two(&c, &[a, d, e]).await;
+        c.nodes[b].shutdown().await;
+        settle(&c, &[d, e]).await;
+        c.nodes[b] = Node::open(c.cfgs[b].clone()).await.unwrap();
+        c.nodes[b].spawn_listeners().await.unwrap();
+        settle(&c, &[a]).await;
+        assert_eq!(held(&c, a, stream), [0]);
+        c.nodes[a].shutdown().await;
+        let o = Owner::takeover_on(c.mc.clone(), d, stream, 9).await;
+        let said = format!("{:#}", o.map(|o| o.len()).unwrap_err());
+        assert!(said.contains("a claim needs all 3"), "{said}");
+        c.nodes[a] = Node::open(c.cfgs[a].clone()).await.unwrap();
+        c.nodes[a].spawn_listeners().await.unwrap();
+        // (the peers' links to a node that is back are made again: a claim may end unknown)
+        let end = std::time::Instant::now() + PATIENCE;
+        let mut epoch = 10;
+        let o = loop {
+            match Owner::takeover_on(c.mc.clone(), d, stream, epoch).await {
+                Ok(o) => break o,
+                Err(e) => assert!(std::time::Instant::now() < end, "{e:#}"),
+            }
+            epoch += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(o.len(), 1, "the new owner numbers over an event");
+    }
+
+    /// Why (a checkpoint's events are kept): the node that stays was not told of the checkpoint, and
+    /// retention took all it had. It settles before the nodes new to the stream: those still take
+    /// the events from the nodes that leave, and the next owner has the checkpoint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nodes_new_to_a_stream_take_a_checkpoint_the_node_that_stays_was_not_told() {
+        let stream = "moved/ckpt";
+        let (c, on) = three_of_five(stream).await;
+        let (n, q, r, new) = (on[0], on[1], on[2], &on[3..]);
+        for seq in 0..4 {
+            write(&c, &on[..3], stream, 1, &[(1, 0)], seq).await;
+        }
+        for (i, ckpt) in [(n, None), (q, Some(1)), (r, Some(1))] {
+            told(&c, i, stream, (4, ckpt)).await;
+        }
+        list_two(&c, &[n, new[0], new[1]]).await;
+        settle(&c, &[n, new[0], new[1]]).await;
+        for i in [q, r, q, r] {
+            c.nodes[i].repair_pass().await;
+            let (_, errors) = c.nodes[i].hand_off().await;
+            assert!(errors.is_empty(), "node {i}: {errors:?}");
+        }
+        for &i in new {
+            assert_eq!(held(&c, i, stream), [1, 2, 3], "node {i}");
+        }
+        let o = Owner::takeover_on(c.mc.clone(), new[0], stream, 9).await;
+        let o = o.unwrap();
+        assert_eq!((o.len(), o.checkpoint_seq()), (4, Some(1)));
+    }
 }
 
 /// An addon's fork over a cluster's nodes (`ForkHost`, which `owner::Forks` is there).
