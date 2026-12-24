@@ -1969,6 +1969,8 @@ mod model_latest {
                         order: vec![],
                         generation: 0,
                         gaps: vec![],
+                        taken: vec![],
+                        missed: vec![],
                     }),
                     Control::Commit { .. } => Some(ControlResp::Committed),
                     _ => None,
@@ -1990,6 +1992,7 @@ mod model_latest {
                     stream: "acme/s".into(),
                     cursor: vec![(writer.into(), 1, 1)],
                     generation: 0,
+                    missed: vec![],
                 };
                 let got = sdk.mesh().control(0, &commit).await;
                 assert_eq!(
