@@ -48,6 +48,7 @@ mod owned_settle;
 mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
+mod peer_answers;
 mod peer_link;
 mod rebalance;
 mod repairskip;
@@ -144,6 +145,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
+    out.extend(peer_answers::cases());
     out.extend(peer_link::cases());
     out.extend(rebalance::cases());
     out.extend(repairskip::cases());
@@ -195,7 +197,7 @@ mod tests {
                 ("archive", archive::cases().len(), 21),
                 ("archive_pack", archive_pack::cases().len(), 21),
                 ("dedup_gap", dedup_gap::cases().len(), 9),
-                ("dedup_read", dedup_read::cases().len(), 14),
+                ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
                 ("client", client::cases().len(), 24),
                 ("consumers", consumers::cases().len(), 24),
@@ -210,7 +212,7 @@ mod tests {
                 ("export parts", export::parts_cases().len(), 5),
                 ("export window", export::window_cases().len(), 5),
                 ("export takeover", export::takeover_cases().len(), 6),
-                ("export shared", export::shared_cases().len(), 6),
+                ("export shared", export::shared_cases().len(), 8),
                 ("export compact", export::compact_cases().len(), 11),
                 ("export compactor", export_compactor::cases().len(), 10),
                 ("export iceberg", export_iceberg::cases().len(), 8),
@@ -227,7 +229,7 @@ mod tests {
                 ("livefeed news", livefeed::news_cases().len(), 3),
                 ("livefeed push", livefeed::push_cases().len(), 9),
                 ("mesh_a", mesh_a::cases().len(), 59),
-                ("mesh_b", mesh_b::cases().len(), 51),
+                ("mesh_b", mesh_b::cases().len(), 55),
                 ("multifeed", multifeed::cases().len(), 9),
                 ("multirelay", multirelay::cases().len(), 5),
                 ("latest", latest::cases().len(), 4),
@@ -237,12 +239,13 @@ mod tests {
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
-                ("owned_replica", owned_replica::cases().len(), 9),
-                ("owned_settle", owned_settle::cases().len(), 37),
+                ("owned_replica", owned_replica::cases().len(), 10),
+                ("owned_settle", owned_settle::cases().len(), 38),
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 37),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
-                ("peer_link", peer_link::cases().len(), 5),
+                ("peer_answers", peer_answers::cases().len(), 6),
+                ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),
                 ("repairskip", repairskip::cases().len(), 39),
                 ("replicate_many", replicate_many::cases().len(), 9),
@@ -250,7 +253,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("skips", skips::cases().len(), 7),
-                ("storage", storage::cases().len(), 23),
+                ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
                 ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),

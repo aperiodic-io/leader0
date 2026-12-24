@@ -1090,10 +1090,12 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// `HOLDERS_PROTOCOL`), not by a bit each of 32; a connection whose hello says less is answered
 /// the ack of before (`acks_for`), and an ack of 9 to 11 is still read (`Ack::decode`), so at 12
 /// a hello answer of 9 to 11 is still taken.
+/// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
+/// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 12;
+pub const PEER_PROTOCOL: u32 = 13;
 
 /// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
 /// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
@@ -1110,7 +1112,7 @@ pub const HOLDERS_PROTOCOL: u32 = 12;
 /// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
 /// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
 /// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
-/// a status of every log without its total, read as 0; so a cluster rolls from 9, 10 or 11 to 12 a
+/// a status of every log without its total, read as 0; so a cluster rolls from 9 or later to 13 a
 /// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
 pub const OLDEST_PEER_PROTOCOL: u32 = 9;
 
@@ -2158,6 +2160,14 @@ pub enum ControlResp {
         /// read as 0 from a node before it.
         #[serde(default, skip_serializing_if = "is_zero")]
         generation: u64,
+        /// To `CursorAt` of a time, the logs the node lacks the batches of just before the position
+        /// it answers, each with the first sequence it lacks: a reader that rebuilds its dedup
+        /// window from there takes another node first (rule `named` of
+        /// crates/models/src/dedup_read.rs). It is no refusal: the gap may never fill, on a node
+        /// that never held a log's start, which retention took elsewhere. Left out if there is
+        /// none, and by a node before it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gaps: WireCursor,
     },
     /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
     /// retention took it to, one past the highest sequence it holds or has reserved); per
@@ -2222,8 +2232,8 @@ pub enum ControlResp {
     /// address the asker reached it at.
     Nodes {
         nodes: Vec<Member>,
-        /// The node's dedup window and its cap of ids per stream (`dedup_window_ms`,
-        /// `dedup_max_entries`), if it keeps one: a consumer keeps the ids it delivered for as
+        /// The stream's dedup window and its cap of ids (the node's `dedup_window_ms`,
+        /// `dedup_max_entries`), if it has one, as a compacted stream has not: a consumer keeps the ids it delivered for as
         /// long (crates/models/src/dedup_read.rs). A node of a version without it says
         /// nothing, and its consumers keep none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3921,17 +3931,20 @@ mod props {
         #[test]
         fn a_position_says_its_order_and_an_answer_without_one_reads_with_none(
             order in prop::option::of((any::<u64>(), "[a-z\u{2028}]{0,4}", any::<u64>(), any::<u64>())),
+            gaps in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
         ) {
             let order: Vec<_> = order.into_iter().collect();
-            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0 };
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone() };
             let j = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(j.contains("order"), !order.is_empty());
+            // (as the gaps a node names before a time's position)
+            prop_assert_eq!(j.contains("gaps"), !gaps.is_empty());
             match serde_json::from_str::<ControlResp>(&j).unwrap() {
-                ControlResp::Cursor { order: back, .. } => prop_assert_eq!(back, order),
+                ControlResp::Cursor { order: back, gaps: g, .. } => prop_assert_eq!((back, g), (order, gaps.clone())),
                 r => prop_assert!(false, "{r:?}"),
             }
             let old: ControlResp = serde_json::from_str(r#"{"op":"cursor","cursor":[["w",1,2]]}"#).unwrap();
-            let none = matches!(old, ControlResp::Cursor { order, .. } if order.is_empty());
+            let none = matches!(old, ControlResp::Cursor { order, gaps, .. } if order.is_empty() && gaps.is_empty());
             prop_assert!(none, "an answer without one reads with no order");
             let bad = r#"{"op":"cursor","cursor":null,"order":[[1,"w",2]]}"#;
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
@@ -4232,6 +4245,7 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
+                gaps: vec![]
             }
             .ends(),
             None
@@ -4278,6 +4292,7 @@ mod props {
             order: vec![],
             cursor: Some(c.clone()),
             generation: 0,
+            gaps: vec![],
         };
         assert_eq!(answer.cursor(), Some(c));
         assert_eq!(
@@ -4285,6 +4300,7 @@ mod props {
                 order: vec![],
                 cursor: None,
                 generation: 0,
+                gaps: vec![]
             }
             .cursor(),
             None

@@ -50,3 +50,17 @@ Feature: A node's metrics and its readers' positions do not grow with the number
     Then every node up goes by list 2
     And node 2's metrics say a peer sent it a list of nodes
     And 5 more repair passes of every node bring it no list of nodes
+
+  # A node keeps no connection to a peer it has nothing to ask of (crates/models/src/peer_link.rs):
+  # a socket and its tasks at both ends, for each two nodes of the cluster. The peer still reads as
+  # up, or an alert on it would fire for each idle one.
+  @mesh-cost @cluster
+  Scenario: A node closes its idle connections to its peers, says they are up, and opens them again for an append
+    Given a 3-node cluster with 1 MiB segments
+    When the operator sets "repair_interval_ms" to 3600000 in node 0's config
+    And the operator sets "peer_idle_ms" to 500 in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends a batch to stream "s" through node 0 with 3 copies
+    Then within 20 seconds node 0's metrics count 0 open connections to peers and 2 peers up
+    When a writer appends a batch to stream "t" through node 0 with 3 copies
+    Then within 20 seconds node 0's metrics count 0 open connections to peers and 2 peers up

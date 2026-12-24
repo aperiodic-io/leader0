@@ -652,6 +652,7 @@ impl Gateway {
                             cursor,
                             order,
                             generation,
+                            gaps: vec![],
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
@@ -666,6 +667,7 @@ impl Gateway {
                             cursor: Some(cursor_to_wire(&self.client.end(stream).await?, stream)),
                             order: vec![],
                             generation: 0,
+                            gaps: vec![],
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
@@ -678,6 +680,15 @@ impl Gateway {
                     // to one node at most
                     Control::Delete { .. } => {
                         let (_, mut a) = self.mc.once(first, Kind::Control, f.body).await?;
+                        a.req_id = id;
+                        a
+                    }
+                    // (one node's answer is of its own copy: another may hold the event)
+                    Control::ReadEvent { .. } => {
+                        let mut a = self
+                            .mc
+                            .read_event(first, f.body, self.mc.rpc_timeout * 2 / 3)
+                            .await?;
                         a.req_id = id;
                         a
                     }
@@ -1441,7 +1452,8 @@ mod model_latest {
     use crate::admit::testing::Counted;
     use bytes::{BufMut, BytesMut};
 
-    /// A stand-in node: `answer` to `Latest` and `Position`, a refusal to anything else.
+    /// A stand-in node: `answer` to `Latest`, `Position` and `ReadEvent`, a refusal to anything
+    /// else.
     async fn node(answer: ControlResp) -> String {
         node_among(answer, Default::default()).await
     }
@@ -1454,6 +1466,7 @@ mod model_latest {
         node_that(move |c| match c {
             Control::Latest { .. }
             | Control::Position { .. }
+            | Control::ReadEvent { .. }
             | Control::CursorAt { settled: true, .. } => Some(answer.clone()),
             Control::Nodes { .. } if !nodes.lock().is_empty() => {
                 let nodes = (0..).zip(nodes.lock().clone());
@@ -1581,6 +1594,7 @@ mod model_latest {
                     cursor: Some(vec![("w".into(), 1, end?)]),
                     order: vec![],
                     generation: 0,
+                    gaps: vec![],
                 }),
                 _ => None,
             })
@@ -1884,7 +1898,7 @@ mod model_latest {
 
     /// Why: as an append and a read (`model_append_many`): a tenant's SDK gives the door the
     /// `rpc_timeout` the door gives a node, and what the door asks of several nodes (a stream's
-    /// newest values, a group's position, which every reopened consumer asks, a stream's end) waited all of it
+    /// newest values, a group's position, which every reopened consumer asks, a stream's end, one event) waited all of it
     /// for a frozen one before it asked another. Three nodes, any one of them frozen, two that
     /// answer: enough of them, and each request is answered within the SDK's timeout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1898,14 +1912,33 @@ mod model_latest {
             cursor: None,
             order: vec![],
             generation: 0,
+            gaps: vec![],
         };
         let end = ControlResp::Cursor {
             cursor: Some(vec![]),
             order: vec![],
             generation: 0,
+            gaps: vec![],
         };
         let stream = "acme/s".to_string();
+        // (an event no node gives: one trimmed it, or both that answer lack it)
+        let log = LogId {
+            stream: stream.clone(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let event = |gone| {
+            (
+                ControlResp::Event { gone },
+                Control::ReadEvent {
+                    log: log.clone(),
+                    seq: 0,
+                },
+            )
+        };
         let asks = [
+            event(true),
+            event(false),
             (
                 latest,
                 Control::Latest {
@@ -1964,6 +1997,7 @@ mod model_latest {
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: vec![(time, "w".into(), 1, 0)],
             generation: 0,
+            gaps: vec![],
         };
         let behind = node(at(15, 1)).await;
         let (a, b) = (node(at(18, 2)).await, node(at(18, 2)).await);
@@ -2123,6 +2157,65 @@ mod model_append_many {
             };
             assert_eq!((nodes.len(), dedup), (1, None));
         }
+    }
+
+    /// Why: a node speaks only for its own copy of an event, and a tenant asks one node, the
+    /// door: it gets the event if any node holds it, whichever the door asks first, else the
+    /// answer that says most (a refusal, that it is gone, that a node lacks it).
+    #[tokio::test]
+    async fn a_door_answers_an_event_from_any_node_that_holds_it() {
+        fn event(id: u64, gone: bool) -> Frame {
+            let said = serde_json::to_vec(&ControlResp::Event { gone }).unwrap();
+            Frame::new(Kind::ControlResp, id, said.into())
+        }
+        let (lacks, gone) = (|id| event(id, false), |id| event(id, true));
+        let refuses = |id| Frame::new(Kind::Error, id, "damaged".into());
+        let holds = |id| Frame::new(Kind::Batches, id, "the event".into());
+        // (by how much they say)
+        let nodes: [fn(u64) -> Frame; 4] = [lacks, gone, refuses, holds];
+        let log = LogId {
+            stream: "acme/s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let ask = Bytes::from(serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap());
+        for (a, b) in (0..4).flat_map(|a| (0..4).map(move |b| (a, b))) {
+            let ((x, _), (y, _)) = (
+                props::fake_node(nodes[a]).await,
+                props::fake_node(nodes[b]).await,
+            );
+            let (c, _) = open_door(&format!("{x}\", \"{y}")).await;
+            let t = Duration::from_secs(10);
+            let got = c.raw(Kind::Control, ask.clone(), t).await.unwrap();
+            let want = nodes[a.max(b)](0);
+            assert_eq!((got.kind, &got.body), (want.kind, &want.body), "{a}, {b}");
+        }
+    }
+
+    /// Why: a large event takes a node a while to give. The door, whose tenant waits 1.5 s, waits
+    /// two thirds of that for it past another node's "gone".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_door_waits_for_a_node_that_takes_a_while_to_give_an_event() {
+        let (gone, _) = props::fake_node(|id| {
+            let said = serde_json::to_vec(&ControlResp::Event { gone: true }).unwrap();
+            Frame::new(Kind::ControlResp, id, said.into())
+        })
+        .await;
+        let (holds, _) = props::fake_node(|id| {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(600)));
+            Frame::new(Kind::Batches, id, "the event".into())
+        })
+        .await;
+        let log = LogId {
+            stream: "acme/s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let ask = serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap();
+        let (c, _) = open_door(&format!("{gone}\", \"{holds}")).await;
+        let t = Duration::from_secs(10);
+        let got = c.raw(Kind::Control, ask.into(), t).await.unwrap();
+        assert_eq!(got.kind, Kind::Batches, "{:?}", got.body);
     }
 
     /// Why: a tenant's SDK waits for the door as long as the door waited for a node

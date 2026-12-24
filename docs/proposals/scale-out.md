@@ -50,18 +50,19 @@ and the other waits for it at the end of its page: passing it over would lose th
 first follow's peer failed. It waits a while, not for good: that peer may hang (`ParallelRepair`,
 `crates/models/src/parallel_repair.rs`).
 
-## 3. A stream's nodes, remembered
+## 3. A stream's nodes, remembered (built)
 
 `nodes_of` of a stream is a function of the list, so its answer is kept with the list it was
 computed by, in a cache of a fixed number of entries that goes with the list.
 
-## 4. Peer links
+## 4. Peer links (built)
 
-A link with no request on it for a minute is closed, and the next request dials again. An answer
-is matched on the link its request went out on, as now (`PeerLink`). The answers queued for peers
-get one bound for the node; today each connection has its own. `leader0_peer_up` says today whether
-a link is open. It has to change with this, to whether the last exchange with the peer worked, or
-every idle peer would read as down.
+A link that no request has used for a minute, and none holds, is closed, and the next request dials
+again (`PeerLink`). Until most of a node's peers share no stream with it (7, 8) few links are idle:
+repair asks each peer each pass. The batches queued for peers get one bound for the node, beside
+each connection's own (`PeerAnswers`): a request takes its peer's share of it first, then of the
+budget, then its connection's room, or one frozen peer could hold it all, or hold up the acks of the
+others. `leader0_peer_up` stays 1 for a peer whose link was closed for being idle.
 
 ## 5. A credential for each node
 

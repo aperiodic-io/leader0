@@ -39,6 +39,10 @@ pub enum Error {
     Fatal(String),
     #[error("invalid argument: {0}")]
     Invalid(String),
+    /// The log holds as many segments as its manifest has room for: refused, nothing written
+    /// and nothing fenced, until retention drops some.
+    #[error("the log is full: {0}")]
+    Full(String),
     /// Another log holds the directory (its `LOCK`): two would write over each other.
     #[error("locked: {0}")]
     Locked(String),

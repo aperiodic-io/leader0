@@ -298,3 +298,109 @@ async fn a_refused_reply_reads_the_copy_as_it_is_now() {
     ));
     node.shutdown().await;
 }
+
+/// A cluster's node of `d` that caches its writes, none synced till something asks.
+async fn caching(d: &std::path::Path, once: Option<Arc<AtomicBool>>) -> Arc<LocalNode> {
+    let mut c = NodeConfig::single(0, "a", d.join("n"), "tok".into());
+    (c.segment_size, c.flush_delay_ms, c.flush_bytes) = (1 << 20, 60_000, 1 << 30);
+    c.storage_failpoints.data_sync_error_once = once;
+    LocalNode::open_with(c, Arc::default(), true).await.unwrap()
+}
+
+/// The owner's batches of one event each, stored as a peer's copies are; then the copy handed
+/// over with them, which says they are held.
+async fn handed_over(node: &LocalNode, n: u64) -> Result<ControlResp> {
+    for seq in 0..n {
+        let b = Batch::encode(&owner("s"), seq, &[(0, &b"x"[..])]).unwrap();
+        let stored = node.store_local(&Batch::parse(b).unwrap(), false).await;
+        assert!(matches!(stored, Ok(Local::Stored)));
+    }
+    node.owned_control(Control::Own {
+        stream: "s".into(),
+        epoch: 1,
+        log: vec![(1, 0)],
+        batch: None,
+        gone: n,
+        acked: n,
+        ckpt: None,
+        handed: true,
+    })
+    .await
+}
+
+/// Why (ack means durable; model rule `sync_before_gone`): a copy handed over says how far its
+/// log is held, and that is on disk before the node answers. Under write caching the batches it
+/// counts are on disk first: a power cut that takes back what was not fsynced leaves the node
+/// saying it holds only what it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_power_cut_leaves_a_node_saying_it_holds_only_what_it_does() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, disk) = (d.path().join("n/log"), d.path().join("synced"));
+    // (what a power cut leaves of the log: its files as the last fsync left them)
+    let copy = |from: &std::path::Path, to: &std::path::Path| {
+        let _ = std::fs::remove_dir_all(to);
+        std::fs::create_dir(to).unwrap();
+        for f in std::fs::read_dir(from).unwrap() {
+            let f = f.unwrap();
+            // (a segment made ready ahead holds no record, and is renamed as it is)
+            if f.file_name().to_string_lossy().starts_with("spare-") {
+                continue;
+            }
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+    };
+    let node = caching(d.path(), None).await;
+    node.wal.sync().await.unwrap();
+    copy(&log, &disk);
+    let syncs = node.counters().fsyncs;
+    handed_over(&node, 3).await.unwrap();
+    if node.counters().fsyncs > syncs {
+        copy(&log, &disk);
+    }
+    node.wal.close();
+    drop(node);
+    copy(&disk, &log);
+    let node = caching(d.path(), None).await;
+    let look = Control::Owned { stream: "s".into() };
+    let ControlResp::Copy { held, .. } = node.owned_control(look).await.unwrap() else {
+        panic!("not a copy");
+    };
+    let holds = node.store.ids(&owner("s"), 0, 9).unwrap().len();
+    assert_eq!(
+        held, holds as u64,
+        "it says it holds {held}, and has {holds}"
+    );
+}
+
+/// Why (the same rule; an fsync error is fatal): the batches a handed copy counts did not reach
+/// the disk: the copy is refused, none of it is stored, and the node is fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handed_copy_whose_batches_do_not_sync_is_not_taken() {
+    let d = tempfile::tempdir().unwrap();
+    let fails = Arc::new(AtomicBool::new(false));
+    let node = caching(d.path(), Some(fails.clone())).await;
+    fails.store(true, Ordering::Release);
+    assert!(handed_over(&node, 1).await.is_err());
+    assert!(node.is_fatal());
+    assert_eq!(node.owned.get("s").unwrap(), crate::owned::Copy::default());
+}
+
+/// Why (the same rule): a request that says nothing gone waits for no fsync: an owner's batch and
+/// its word of what is acknowledged are as cheap under write caching as any append.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_request_with_nothing_gone_syncs_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    // (the next fsync of the log fails, and fences the node)
+    let fails = Arc::new(AtomicBool::new(false));
+    let node = caching(d.path(), Some(fails.clone())).await;
+    fails.store(true, Ordering::Release);
+    let b = Batch::encode(&owner("s"), 0, &[(0, &b"x"[..])]).unwrap();
+    for (batch, acked) in [(Some(b.to_vec()), 0), (None, 1)] {
+        let own = own("s", vec![(1, 0)], batch, acked, None);
+        let ControlResp::Copy { held, refused, .. } = node.owned_control(own).await.unwrap() else {
+            panic!("not a copy");
+        };
+        assert_eq!((held, refused), (1, None));
+    }
+    assert!(!node.is_fatal() && fails.load(Ordering::Acquire));
+}

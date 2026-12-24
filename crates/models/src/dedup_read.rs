@@ -50,6 +50,16 @@
 //!                 of the stream's nodes, or waits for repair. Off (`MC_dedup_read_rebuild_partial`):
 //!                 it restarts on a node that lacks the copy it delivered, finds nothing, and
 //!                 delivers the other (OnceDelivered; an earlier change's review)
+//!   named         where a node's logs end does not say it holds all of them: one that lacks the copy
+//!                 and holds a later batch of its log looks whole. It names the gap
+//!                 (`ControlResp::Cursor`'s `gaps`), and a rebuild takes a node that names none
+//!                 first; one that does only if no other answered with all of it (the
+//!                 gap may never fill: retention's, at a log's start the node never held). Off
+//!                 (`MC_dedup_read_gap_unnamed`): it rebuilds there, and delivers the other copy
+//!                 (OnceDelivered). A gap that ends before the window is none of it, and is not
+//!                 named (`MC_dedup_read_gap_named_old`: every node named one, and the reader took
+//!                 the one that lacks the copy). Not modelled: the others not answering, when the
+//!                 other copy may be delivered as before
 //!   known         the consumer reads only once a node said the stream's window (`Consumer::poll`
 //!                 waits while no node answers its `Nodes`, as for `whole`). Off
 //!                 (`MC_dedup_read_window_unknown`, the code until the Jepsen suite's `dedup` found it
@@ -87,6 +97,8 @@
 //!                   held, after what the node held before, with its accept time (rule
 //!                   `carried`: the replicate and the repair's fetch carry it); the archive's
 //!                   index goes by the same (`Store::time_of_batch`)
+//!   Later           a later batch of a copy's log reaches a node, whether or not it holds the copy
+//!                   (`MC_dedup_read_gap_named`: a node back from being down took the next one)
 //!   Tick            time goes on (to `MAX_T`)
 //!   Read            `Consumer::poll`: the next batch past the cursor, its keyed events filtered
 //!                   by the window, by the time the node says of it (`Seen::at`)
@@ -136,6 +148,11 @@ struct State {
     /// The time, and when each copy was created (by its bit's place).
     clock: u8,
     time: [u8; COPIES],
+    /// The copies each node holds a later batch of the log of.
+    later: [u8; NODES],
+    /// Whether each node lacks batches from long before the window (retention's, that it never
+    /// held): of no copy, and never filled.
+    old: [bool; NODES],
 }
 
 /// How far time goes, and the window: two copies `WINDOW` apart are two events.
@@ -166,6 +183,20 @@ enum Rebuild {
     FromArchive,
 }
 
+/// What a rebuild asks of the node it reads (rule `whole`).
+#[derive(Clone, Copy, PartialEq)]
+enum Whole {
+    Nothing,
+    /// That its logs end past the cursor: a gap before a later batch is not seen.
+    End,
+    /// Every copy the cursor is past.
+    Held,
+    /// As `End`, on a node that lacks one only if the other lacks one too (rule `named`).
+    Named,
+    /// `Named`, a node naming a gap from before the window too: it does not say which it is.
+    NamedOld,
+}
+
 struct DedupRead {
     window: bool,
     known: bool,
@@ -174,7 +205,9 @@ struct DedupRead {
     takeover: Rebuild,
     gap: Gap,
     identity: bool,
-    whole: bool,
+    whole: Whole,
+    /// Whether the action `Later` is taken.
+    later: bool,
     carried: bool,
     window_gap: Gap,
     expire_window: bool,
@@ -214,7 +247,7 @@ impl Model for DedupRead {
     type State = State;
 
     fn init(&self) -> Vec<State> {
-        vec![State {
+        let s = State {
             created: 0,
             order: [[0; COPIES]; NODES],
             stamp: [[0; COPIES]; NODES],
@@ -232,7 +265,12 @@ impl Model for DedupRead {
             retry: 0,
             clock: 0,
             time: [0; COPIES],
-        }]
+            later: [0; NODES],
+            old: [false; NODES],
+        };
+        let olds = [[false; NODES], [true, false], [false, true], [true; NODES]];
+        let n = if self.whole == Whole::NamedOld { 4 } else { 1 };
+        olds[..n].iter().map(|&old| State { old, ..s }).collect()
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
@@ -256,6 +294,16 @@ impl Model for DedupRead {
                         false => s.clock,
                     };
                     hold(&mut ns, n, c);
+                    out.push(ns);
+                }
+            }
+        }
+        // Later
+        for n in (0..NODES).filter(|_| self.later) {
+            for c in [1u8, 2].into_iter().filter(|c| s.created & c != 0) {
+                let mut ns = *s;
+                ns.later[n] |= c;
+                if ns != *s {
                     out.push(ns);
                 }
             }
@@ -316,7 +364,19 @@ impl Model for DedupRead {
         // history that holds is what the commit covers)
         // (its rebuild reads the node it is on)
         let here = held(s, at);
-        if !(self.rebuild && self.whole) || s.committed & here == s.committed {
+        let lacks = s.committed & !here;
+        let whole = match self.whole {
+            Whole::Nothing => true,
+            Whole::End => lacks & !s.later[at] == 0,
+            Whole::Held => lacks == 0,
+            Whole::Named | Whole::NamedOld => {
+                let old = |n: usize| self.whole == Whole::NamedOld && s.old[n];
+                let other = s.committed & !held(s, 1 - at);
+                let (here, there) = (lacks != 0 || old(at), other != 0 || old(1 - at));
+                lacks & !s.later[at] == 0 && (!here || there)
+            }
+        };
+        if !self.rebuild || whole {
             let mut ns = *s;
             ns.read = s.committed;
             ns.delivered = s.delivered & s.committed;
@@ -421,7 +481,8 @@ const ALL: DedupRead = DedupRead {
     takeover: Rebuild::FromArchive,
     gap: Gap::Either,
     identity: true,
-    whole: true,
+    whole: Whole::Held,
+    later: false,
     carried: true,
     window_gap: Gap::Either,
     expire_window: false,
@@ -533,11 +594,44 @@ pub fn cases() -> Vec<Case> {
             Some("OnceDelivered"),
             || {
                 run(DedupRead {
-                    whole: false,
+                    whole: Whole::Nothing,
                     ..ALL
                 })
             },
         ),
+        // a node lacked the copy, held a later batch of its log, and did not say so
+        case(
+            "dedup_read/MC_dedup_read_gap_unnamed",
+            Some("OnceDelivered"),
+            || {
+                run(DedupRead {
+                    whole: Whole::End,
+                    later: true,
+                    ..ALL
+                })
+            },
+        ),
+        // it named every gap, as one retention left long before the window: both nodes named one,
+        // and the reader took the one that lacks the copy (a review of the change that has a node
+        // name its gaps)
+        case(
+            "dedup_read/MC_dedup_read_gap_named_old",
+            Some("OnceDelivered"),
+            || {
+                run(DedupRead {
+                    whole: Whole::NamedOld,
+                    later: true,
+                    ..ALL
+                })
+            },
+        ),
+        case("dedup_read/MC_dedup_read_gap_named", None, || {
+            run(DedupRead {
+                whole: Whole::Named,
+                later: true,
+                ..ALL
+            })
+        }),
         // an earlier change's review: each node stamped a copy when it took it, a repair late
         case(
             "dedup_read/MC_dedup_read_stamped_on_arrival",
@@ -594,7 +688,7 @@ mod tests {
     /// with no states would hold anything.
     #[test]
     fn each_config_gives_its_expected_outcome() {
-        assert_eq!(cases().len(), 14);
+        assert_eq!(cases().len(), 17);
         for c in cases() {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
