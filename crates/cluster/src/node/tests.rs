@@ -2733,6 +2733,25 @@ mod model_settle_order {
         assert_eq!(n.append(1, b).await.status, AckStatus::Ok);
     }
 
+    /// Why: a claim the nodes before promised holds up a plain write at a node new to the stream
+    /// till it settled. No owner takes a system stream, so its writes wait for none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_new_to_a_system_stream_waits_for_no_claim_of_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        assert!(n.new_by("plain/1").is_empty(), "settled");
+        let m = n.members();
+        let peer = m.nodes.iter().filter(|m| m.id == 1).cloned().collect();
+        *n.since.lock() = vec![Listed {
+            version: 1,
+            nodes: peer,
+            rules: m.rules.clone(),
+        }];
+        let of = |s: &str| n.new_by(s).into_iter().map(|l| l.1).collect::<Vec<_>>();
+        assert_eq!(of("plain/1"), [vec![1]]);
+        assert!(of("__system").is_empty());
+    }
+
     /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
     /// log. Lost before that was followed to there, what this node lacks is not retention's: it
     /// takes no copy, and does not settle.
