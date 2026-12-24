@@ -755,13 +755,14 @@ pub async fn needs_every_node(w: &mut Mesh, owner: String, stream: String, node:
 }
 
 #[when(
-    regex = r#"^the operator forces the list of node (\d+) alone, where the streams "([\w/*-]+)" are owned$"#
+    regex = r#"^the operator (gives|forces) the list of nodes? ([\d, and]+?)(?: alone)?, where the streams "([\w/*-]+)" are owned$"#
 )]
-pub async fn place_alone_forced(w: &mut Mesh, node: usize, class: String) {
+pub async fn place_owning(w: &mut Mesh, how: String, list: String, class: String) {
+    let nodes = members(w, ids(&list).into_iter());
     let list = serde_json::json!({
-        "nodes": members(w, [node].into_iter()), "target_copies": 3, "owned": { class: true }
+        "nodes": nodes, "target_copies": 3, "owned": { class: true }
     });
-    let (ok, said, err) = try_place(w, list, true);
+    let (ok, said, err) = try_place(w, list, how == "forces");
     assert!(ok, "{said}{err}");
 }
 
