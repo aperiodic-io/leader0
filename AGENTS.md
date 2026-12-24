@@ -137,6 +137,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | Path | What |
 |---|---|
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
+| `crates/object` | `leader0-object`: the object store (S3, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup), the one-node binary `leader0-node-single` and the export's compactor beside the nodes, `leader0-export-compactor` |
 | `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` (the clustered one is `leader0-node-core-agents`, `crates/cluster` with its feature `agents`) |

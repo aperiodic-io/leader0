@@ -18,17 +18,19 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// A client batch: if it is new, drops its duplicate events and queues it to the log, both
-    /// under the dedup lock (ids are claimed in log order). Returns the batch to store and
+    /// under the dedup lock (ids are claimed in log order), if the node dedups. Without it two
+    /// batches of one writer log may be queued in another order than they were reserved, as a
+    /// replica may receive them. Returns the batch to store and
     /// replicate, and its queued write; `None` leaves it to `store_local` (a retry, a conflict).
     pub fn begin_local(&self, batch: Batch) -> Result<(Batch, Option<Queued>)> {
-        let mut g = self.dedup.lock();
+        let mut g = self.dedup.as_ref().map(|d| d.lock());
         if !matches!(self.store.reserve_fenced(&batch), Reserve::New) {
             return Ok((batch, None)); // reserve only peeked: store_local reserves again
         }
         let mut batch = batch;
         let mut claims = vec![];
-        let compacted = self.compact.lock().contains_key(&batch.id.log.stream);
-        if let Some(d) = g.as_mut().filter(|_| !compacted) {
+        let compacted = self.compacts(&batch.id.log.stream);
+        if let Some(d) = g.as_deref_mut().filter(|_| !compacted) {
             self.release_stranded(
                 d,
                 &batch.id.log.stream,
@@ -83,8 +85,8 @@ impl<A: Addon> LocalNode<A> {
         if ids.is_empty() {
             return;
         }
-        if let Some(d) = self.dedup.lock().as_mut() {
-            d.confirm(stream, ids);
+        if let Some(d) = &self.dedup {
+            d.lock().confirm(stream, ids);
         }
     }
 
@@ -137,7 +139,7 @@ impl<A: Addon> LocalNode<A> {
     /// accepting node's client append asks (`append_here`, the cluster's `append_timed`), not a
     /// peer's copy or repair, which carry what a node accepted. Limitation: asked before
     /// `begin_local`, not under its lock, so appends that open logs at once may pass it
-    /// together, a few over the cap (as many as are in flight); take the dedup lock if exact.
+    /// together, a few over the cap (as many as are in flight); ask as it is reserved if exact.
     pub fn logs_full(&self, batch: &Batch) -> bool {
         let max = self.cfg.max_writer_logs_per_stream;
         let Some(n) = self.store.opens_past(&batch.id.log, max) else {
@@ -160,13 +162,13 @@ impl<A: Addon> LocalNode<A> {
     pub fn compacted_full(&self, batch: &Batch) -> bool {
         let max = self.cfg.compacted_stream_bytes_max;
         let stream = &batch.id.log.stream;
-        let g = self.compact.lock();
-        let Some(m) = g.get(stream).filter(|_| stream != POSITIONS) else {
+        let Some(m) = self.compact.get(stream).filter(|_| stream != POSITIONS) else {
             return false;
         };
+        let m = m.lock();
         let grows = batch.keyed().map_or(0, |kvs| m.growth(&kvs));
         let (now, full) = (m.bytes(), grows > 0 && m.bytes() + grows > max);
-        drop(g);
+        drop(m);
         // (a retry of a put the node holds is a duplicate, whatever its key holds since)
         let full = full && !self.store.restorable(batch);
         if full {

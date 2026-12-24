@@ -174,6 +174,11 @@ pub struct NoTenants<X = leader0_node::addon::NoAddon> {
     addon: std::marker::PhantomData<fn() -> X>,
 }
 
+/// Why a tenant's command is refused while its streams are suspended, and a run's while they are
+/// not under that run's suspension.
+pub const FROZEN: &str = "the tenant's streams are suspended: ask again once that is lifted";
+pub const NOT_UNDER: &str = "the tenant's prefix is not under this run's suspension";
+
 pub const NEEDS_ENTERPRISE: &str = "a tenant's command needs the Enterprise edition";
 
 impl<X: leader0_node::addon::Addon> Tenancy for NoTenants<X> {
@@ -343,7 +348,11 @@ impl<T: Tenancy> StateOf<T> {
     /// (`Tenancy::serves`). A node's plane stops at a committed one it does not
     /// (`consensus::Machine::apply`; Editions, `halt`).
     pub fn serves(c: &Command) -> bool {
-        matches!(c, Command::Replace { .. } | Command::Suspend { .. }) || T::serves(c)
+        match c {
+            Command::Replace { .. } | Command::Suspend { .. } => true,
+            Command::Under { command, .. } => T::serves(command),
+            _ => T::serves(c),
+        }
     }
 
     /// Applies `c`, or refuses it and changes nothing.
@@ -357,6 +366,7 @@ impl<T: Tenancy> StateOf<T> {
                 take,
             } => return self.suspend(prefixes, *level, *token, *take),
             _ => {
+                let c = self.thawed(c)?;
                 let base = self.list_bytes() + self.suspended_bytes();
                 return self.ext.apply(c, base);
             }
@@ -385,6 +395,43 @@ impl<T: Tenancy> StateOf<T> {
             rules: rules.clone(),
         });
         Ok(())
+    }
+
+    /// The tenant's command in `c`, if the tenant's suspension lets it through: a tenant whose
+    /// streams are suspended stands still, but for the run that suspended them (the Frozen model:
+    /// `frozen`, `applied`, `under`, `by_token`). One about several (`Restore`) goes if it may
+    /// for each. (A record that is stored is drained all the same.)
+    fn thawed<'a>(&self, c: &'a Command) -> Result<&'a Command, &'static str> {
+        let (token, c) = match c {
+            Command::Under { token, command } => (Some(*token), &**command),
+            _ => (None, c),
+        };
+        let what = match (token, c) {
+            (None, Command::Logged { command, .. }) => &**command,
+            _ => c,
+        };
+        let about: Vec<&str> = match what {
+            Command::Restore { commands } => commands.iter().filter_map(Command::tenant).collect(),
+            _ => what.tenant().into_iter().collect(),
+        };
+        let runs = |tenant: &str| -> Vec<u64> {
+            let prefix = format!("{tenant}/");
+            let on = (self.suspended.iter())
+                .filter(|(p, s)| s.level.is_some() && prefix.starts_with(p.as_str()));
+            on.map(|(_, s)| s.token).collect()
+        };
+        match token {
+            None if about.iter().all(|t| runs(t).is_empty()) => Ok(c),
+            None => Err(FROZEN),
+            // (another run's too: the tenant is that one's to find still)
+            Some(token) => {
+                let ours = |r: Vec<u64>| !r.is_empty() && r.iter().all(|t| *t == token);
+                match !about.is_empty() && about.iter().all(|t| ours(runs(t))) {
+                    true => Ok(c),
+                    false => Err(NOT_UNDER),
+                }
+            }
+        }
     }
 
     /// `Command::Suspend` (the Suspend model, Commit).
@@ -770,8 +817,9 @@ pub(crate) mod test_edition {
 
     impl Tenancy for Tenanted {
         type Addon = leader0_node::addon::NoAddon;
-        fn serves(_: &Command) -> bool {
-            true
+        // (an edition knows its own commands, and the cluster what holds them)
+        fn serves(c: &Command) -> bool {
+            !matches!(c, Command::Under { .. })
         }
         fn apply(&mut self, c: &Command, base: usize) -> Result<(), &'static str> {
             let has = |t: &Self, id: &str| t.tenants.contains_key(id);
@@ -905,6 +953,8 @@ pub(crate) mod test_edition {
 mod props_core {
     use super::*;
     type Core = StateOf<NoTenants>;
+    use super::test_edition::Tenanted;
+    type Tenants = StateOf<Tenanted>;
     fn replace(from: u64, n: u32) -> Command {
         Command::Replace {
             from,
@@ -1228,6 +1278,123 @@ mod props_core {
                 proptest::prop_assert!(want.is_empty() || Core::decode_as(&snap, 8).is_err());
             }
         }
+    }
+
+    proptest::proptest! {
+        /// Why (the Frozen model's `Still` and `Own`, on the state): who suspends a tenant's
+        /// streams to take it elsewhere reads its keys and class once. One changed after that is
+        /// lost there, and one that a dead run sends late changes a tenant that is in use. The
+        /// edition's part changes as one that is asked only what the rules let through.
+        #[test]
+        fn a_suspended_tenant_changes_by_its_run_s_commands_alone(
+            steps in proptest::collection::vec((0u8..9, 0usize..3, 1u64..4, 0u8..3), 1..40),
+        ) {
+            let tenants = ["a", "ab", "b"];
+            let (mut state, mut want) = (Tenants::default(), Tenanted::default());
+            for (what, i, token, key) in steps {
+                let tenant = tenants[i].to_string();
+                let key = format!("k{key}");
+                let about = match what {
+                    0..=2 => {
+                        // ("a" holds the tenant "ab" too)
+                        let prefix = ["a/", "a", "b/"][i];
+                        let level = [None, Some(Level::Writes), Some(Level::Reads)][what as usize];
+                        let _ = state.apply(&suspend(&[prefix], level, token));
+                        proptest::prop_assert_eq!(&state.ext, &want);
+                        continue;
+                    }
+                    3 => Command::CreateTenant { id: tenant.clone() },
+                    4 | 5 => {
+                        let (digest, read, write) = ([0; 32], true, true);
+                        let expires_ms = None;
+                        Command::IssueKey {
+                            tenant: tenant.clone(), key, digest, read, write, expires_ms,
+                        }
+                    }
+                    6 => Command::RevokeKey { tenant: tenant.clone(), key },
+                    7 => Command::DeleteTenant { id: tenant.clone() },
+                    _ => replace(0, 1),
+                };
+                let on: Vec<u64> = ["a/", "a", "b/"]
+                    .iter()
+                    .filter(|p| format!("{tenant}/").starts_with(**p))
+                    .filter_map(|p| state.suspension(p).filter(|s| s.level.is_some()))
+                    .map(|s| s.token)
+                    .collect();
+                let ours = !on.is_empty() && on.iter().all(|t| *t == token) && what != 8;
+                let command = Box::new(about.clone());
+                let under = Command::Under { token, command };
+                proptest::prop_assert_eq!(under.tenant(), None, "it is recorded nowhere");
+                let said = state.apply(&under);
+                if ours {
+                    proptest::prop_assert_eq!(said, want.apply(&about, 0));
+                } else {
+                    proptest::prop_assert_eq!(said, Err(NOT_UNDER));
+                }
+                proptest::prop_assert_eq!(&state.ext, &want);
+                if what != 8 {
+                    let command = Box::new(about.clone());
+                    let logged = Command::Logged { at_ms: 1, command };
+                    let (said, recorded) = (state.apply(&about), state.apply(&logged));
+                    if on.is_empty() {
+                        proptest::prop_assert_eq!(said, want.apply(&about, 0));
+                        proptest::prop_assert_ne!(recorded, Err(FROZEN));
+                    } else {
+                        proptest::prop_assert_eq!((said, recorded), (Err(FROZEN), Err(FROZEN)));
+                    }
+                    proptest::prop_assert_eq!(&state.ext, &want);
+                }
+                // (a record that is stored is drained whatever is suspended)
+                let drained = Command::Drained { tenant: tenant.clone(), seq: 0 };
+                proptest::prop_assert_ne!(state.apply(&drained), Err(FROZEN));
+                // (and one about two tenants goes if it may for both: the deleted ids' part)
+                let commands = [tenant, "c".to_string()].map(|id| Command::CreateTenant { id });
+                let both = Command::Restore { commands: commands.to_vec() };
+                proptest::prop_assert_eq!(state.apply(&both) == Err(FROZEN), !on.is_empty());
+                let command = Box::new(both);
+                let said = state.apply(&Command::Under { token, command });
+                proptest::prop_assert_eq!(said, Err(NOT_UNDER));
+            }
+        }
+    }
+
+    /// Why: a client that could send the audit log's own commands would write a tenant's history, or
+    /// drop a record of it that waits; a run's command is no way around that. And a Core node stops at a
+    /// tenant's command under a run as at the command itself.
+    #[test]
+    fn a_run_s_command_is_let_through_and_served_as_what_it_holds() {
+        let id = || "a".to_string();
+        let under = |c| Command::Under {
+            token: 1,
+            command: Box::new(c),
+        };
+        let drained = || Command::Drained {
+            tenant: id(),
+            seq: 0,
+        };
+        let create = || Command::CreateTenant { id: id() };
+        let logged = Command::Logged {
+            at_ms: 1,
+            command: Box::new(create()),
+        };
+        assert!(under(create()).from_clients() && !under(drained()).from_clients());
+        let audited = Command::Audited {
+            tenant: id(),
+            seq: 7,
+        };
+        assert_eq!(audited.tenant(), Some("a"));
+        assert!(under(audited).from_clients());
+        assert!(!drained().from_clients() && !logged.from_clients());
+        assert!(!under(logged).from_clients());
+        assert!(
+            !under(Command::StreamDeleted {
+                stream: "a/s".into()
+            })
+            .from_clients()
+        );
+        assert!(!Core::serves(&under(create())) && Tenants::serves(&under(create())));
+        assert!(Core::serves(&suspend(&["a/"], None, 1)) && Core::serves(&replace(0, 1)));
+        assert!(!Core::serves(&create()));
     }
 
     /// Why: a state is one message to a node far behind, and the nodes' own streams hold every
