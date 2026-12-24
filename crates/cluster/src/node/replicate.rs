@@ -343,9 +343,13 @@ impl<T: Tenancy> NodeOf<T> {
             .collect();
         let fanned_out = !peers.is_empty();
         let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
-        fan.joint = match all.len() {
-            0 => self.joint(&batch.id.log.stream, copies),
-            n => vec![(all, n)],
+        let by_lists = all.is_empty();
+        fan.joint = match by_lists {
+            true => self.joint(&batch.id.log.stream, copies),
+            false => {
+                let n = all.len();
+                vec![(all, n)]
+            }
         };
         let (mut reply, mut tail): (Option<Ack>, _) = (None, None);
         {
@@ -374,6 +378,12 @@ impl<T: Tenancy> NodeOf<T> {
                         fan.on_remote(pid, bit, r)
                     }
                 };
+                // (acknowledged by the lists it goes by now too: one it took since the append began
+                // counts, Placement rule `list_at_ack`. A peer's later answer may meet it yet)
+                let said = said.filter(|a| {
+                    !(a.is_success() && by_lists)
+                        || self.by_lists_now(&batch.id.log.stream, copies, &a.nodes)
+                });
                 if let Some(a) = said {
                     reply.get_or_insert(a);
                 }
@@ -425,6 +435,16 @@ impl<T: Tenancy> NodeOf<T> {
             });
         }
         out
+    }
+
+    /// Whether `nodes`, which hold a batch, are `copies` of the stream's nodes (or as many as there
+    /// are) by the list this node goes by now and by each since it last settled (Placement rule
+    /// `list_at_ack`). The list is read before those since: one taken in between is then not
+    /// counted, and its settle follows these nodes' logs after it was taken, with the batch in them.
+    fn by_lists_now(&self, stream: &str, copies: u8, nodes: &[u32]) -> bool {
+        let now = self.nodes_of(stream);
+        let need = (copies as usize).min(now.len());
+        joint_met(&[(now, need)], nodes) && joint_met(&self.joint(stream, copies), nodes)
     }
 
     /// This node's write of a batch failed (`e`), `sent` to its peers already: each recorded
@@ -1417,7 +1437,8 @@ mod props {
         let d = tempfile::tempdir().unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.peers = vec![peer(1, Some(true), 0).await, peer(2, Some(false), 0).await];
-        (c.target_copies, c.segment_size) = (2, 1 << 20);
+        // (on all three: the peer that confirms is one of the stream's nodes)
+        (c.target_copies, c.segment_size) = (3, 1 << 20);
         let node = Node::open(c).await.unwrap();
         let log = LogId {
             stream: "s".into(),
@@ -1485,6 +1506,71 @@ mod props {
             u64::MAX,
             "acknowledged, still hidden while peer 3 is out"
         );
+    }
+
+    /// Why (Placement rule `list_at_ack`, `mesh/MC_move_in_flight`): a reader goes by the list of
+    /// nodes in force once the append is acknowledged. An append in flight as its node takes a
+    /// list is acknowledged only once `copies` of the stream's nodes by that list hold it too,
+    /// as by the one it began with. Against a reference that counts the nodes that confirmed by
+    /// each list: whichever peers confirm, the list taken meanwhile or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // (the held commit is the test: the WAL thread waits)
+    async fn an_append_in_flight_as_its_node_takes_a_list_counts_by_that_list_too() {
+        for (second, moves) in [(None, true), (Some(true), true), (None, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+            c.peers = vec![peer(1, Some(true), 0).await, peer(2, second, 0).await];
+            (c.target_copies, c.segment_size, c.rpc_timeout_ms) = (3, 1 << 20, 2000);
+            let node = Node::open(c).await.unwrap();
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let bytes = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+            let mut holds = BTreeSet::from([0, 1]);
+            holds.extend(second.map(|_| 2));
+            let commit = node.local.wal.stats.commit.lock();
+            let n = node.clone();
+            let append = tokio::spawn(async move { n.append(2, bytes).await });
+            let confirmed = || {
+                let acked = node.acked.lock();
+                acked.get(&log).map_or(0, |peers| peers.len()) == holds.len() - 1
+            };
+            for _ in 0..200 {
+                if confirmed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(confirmed(), "the peers did not confirm");
+            // {0, 1, 2} becomes {1, 2, 3}, this node's own write still on its way
+            let mut lists = vec![[0, 1, 2]];
+            if moves {
+                let mut to = node.members().nodes.clone();
+                to.retain(|m| m.id != 0);
+                let third = peer(3, None, 0).await;
+                to.push(Member {
+                    id: 3,
+                    domain: third.domain,
+                    addr: third.addr.to_string(),
+                    group: None,
+                });
+                assert!(node.adopt(1, to).await.unwrap());
+                lists.push([1, 2, 3]);
+            }
+            drop(commit);
+            let ack = append.await.unwrap();
+            let on = |l: &[u32; 3]| l.iter().filter(|id| holds.contains(id)).count() >= 2;
+            let want = match lists.iter().all(on) {
+                true => AckStatus::Ok,
+                false => AckStatus::Unknown,
+            };
+            assert_eq!(
+                ack.status, want,
+                "held on {holds:?}, lists {lists:?}: {ack:?}"
+            );
+        }
     }
 
     /// A peer that answers every replicate `ok` (Ok, or Conflict), after `delay_ms`; `None`:

@@ -1107,6 +1107,9 @@ up (`Store::release`).
 | `MC_move_end_heard` | rule `gained_unheard` off | expects `EndCoversAckedMoved` to fail: d, new and empty, and c, not yet repaired, say they hold nothing more |
 | `MC_move_end_passed_on` | rule `own_end` off | expects it to fail: d, still on the list before, passes the read to c, and c's answer counts for both |
 | `MC_move_end_single_ack` | rule `joint_ack` off | expects it to fail: d acknowledges on {b, d} by the new list; a reader by the old one asks {a, b, c}, of which {a, c} hold nothing |
+| `MC_move_in_flight` | `MC_move_end`'s move with no restart that forgets, an append begun and acknowledged in two steps, its node taking the list between them or not; rule `list_at_ack` | `EndCoversAckedMoved`: 3,083,000 distinct states |
+| `Nightly_move_in_flight` | the same, with restarts that forget what was not on disk | the same: 12,749,698 distinct states |
+| `MC_move_in_flight_as_begun` | rule `list_at_ack` off | expects it to fail: a acknowledges on {a, b} by the list the append began with, once c and d settled holding nothing |
 | `MC_move_fanout` | 4 nodes, {a, b} becomes {c, d}: no copy shared; 1 batch, copies 2, crashes, no node forgotten (forgetting both leaving nodes is losing what only they hold); rule `joint_fanout` | `AcksDuringMove` (with every node up and on the newest list and none settled under it, a batch not yet acknowledged can be, with no settle first), `EndCoversAckedMoved`, `AckedDurable`, `Settled`: 321,643 distinct states |
 | `Nightly_move_fanout` | `MC_move_fanout` with 2 batches, the alike nodes ({a, b}, {c, d}) taken as alike (`SYMMETRY Alike`) | the same: 112,058,544 distinct states, 31 min |
 | `MC_move_fanout_newest_only` | rule `joint_fanout` off (a node takes a batch by its newest list only: the code before it) | expects `AcksDuringMove` to fail: a and b take no batch, and `joint_ack`'s count by {a, b} waits for the settle |
@@ -1180,6 +1183,11 @@ each is in the code:
   since it last settled (`Node::joint`, both counts of `append_timed`). Where the old and new
   nodes of a stream share fewer than `copies`, an append waits (Unknown, sent again) till the
   node settles, unless `joint_fanout` gets the batch onto the old nodes too.
+- `list_at_ack`: an append is acknowledged at `copies` of the stream's nodes by the lists its node
+  went by as it began and by those it goes by as it acknowledges (`Node::by_lists_now`); one a list
+  taken meanwhile leaves short is Unknown, and the client's retry is sent by that list. At the code,
+  against a reference that counts by each list
+  (`an_append_in_flight_as_its_node_takes_a_list_counts_by_that_list_too`).
 - `joint_fanout`: an append goes to the stream's nodes by the node's list and by each list since
   it last settled (`Node::fan_also`), and a node takes a peer's batch of a stream that is its own
   by any of those lists (`Node::takes`, `replicate`'s Confine). A node the stream leaves takes
