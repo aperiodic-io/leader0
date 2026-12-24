@@ -15,6 +15,7 @@ mod client;
 mod consumers;
 mod control;
 mod cursor;
+mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
@@ -112,6 +113,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(voter_swap::cases());
     out.extend(editions::cases());
     out.extend(cursor::cases());
+    out.extend(db_log::cases());
     out.extend(deletes::cases());
     out.extend(export::cases());
     out.extend(export::parts_cases());
@@ -205,6 +207,7 @@ mod tests {
                 ("voters", voters::cases().len(), 13),
                 ("voter_swap", voter_swap::cases().len(), 9),
                 ("cursor", cursor::cases().len(), 25),
+                ("db_log", db_log::cases().len(), 16),
                 ("deletes", deletes::cases().len(), 19),
                 ("editions", editions::cases().len(), 4),
                 ("emptiest", emptiest::cases().len(), 10),
