@@ -90,7 +90,8 @@ in the pull request.
 
 | What | Command |
 |---|---|
-| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
+| What CI would run, before it does | `scripts/ci-local.sh` (the committed branch against its merge base: lint, the tests of what the diff reaches, the formal gate, shuttle, the scenarios it reaches, the models where they changed; `--full` for every crate and scenario; `scripts/ci-local.sh lint tests` for some of it) |
+| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings` (`--all-targets` leaves the acceptance suites out) |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
 | Acceptance scenarios | `scripts/acceptance.py` builds what they run against and runs every suite as CI does; `scripts/acceptance.py node` (or `cluster`, `agents`) one suite, `scripts/acceptance.py <file.feature>...` those files. By tag: `cargo test -p leader0-cluster --test acceptance -- --tags '@storage'` after `scripts/acceptance.py --build` (`LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones; the agents' are `-p leader0-acceptance-agents`) |
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
@@ -174,5 +175,15 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
   `perf-gate` jobs' numbers (each compares the pull request with its merge base on one runner;
   they run when a crate the nodes or the bench are built from, `clients/go`, `clients/rust`,
   `bench/perf-gate`, `Cargo.*` or the toolchain change, and on a pull request labelled `perf`).
-- Every CI job is green. The diff's mutants (`scripts/mutants.sh`) are run by the author and the
+- **A pull request is a draft until `scripts/ci-local.sh` passes on its head.** Paste the summary
+  the script prints into the description: it names the commit and the merge base it is of, so run
+  it again after a push. Then mark it ready. CI's runners are few and shared: a draft runs `lint`
+  (which compiles everything, the acceptance suites too) and the `pr` job alone; a ready pull
+  request runs every job, and again whole on each push. To run a draft's branch whole, ask for it:
+  `gh workflow run ci.yml --ref <branch>` (`models.yml`, `perf-gate.yml` and `release.yml` too).
+- Merge main into a pull request only for a conflict or for something on main that it needs.
+- It merges once every job is green on its head, run while it was ready. A head that differs from
+  such a one by a merge of main alone, with no conflict resolved by hand, needs only a check of
+  the merge.
+- The diff's mutants (`scripts/mutants.sh`) are run by the author and the
   result is in the pull request, each missed mutant given a test or a reason.
