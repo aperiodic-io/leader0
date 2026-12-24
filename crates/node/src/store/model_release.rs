@@ -183,7 +183,7 @@ fn what_was_given_up_is_not_copied_or_listed_and_a_delete_of_it_still_holds() {
     assert_eq!(s.floor("s"), 2, "the delete still holds");
     assert!(matches!(s.reserve(&batch("s", 1, 0)), Reserve::Expired));
     // and the batches are taken again, whole: frontiers from nothing
-    for f in s.frontiers(Some("s")) {
+    for f in s.frontiers(Some("s")).unwrap() {
         assert_eq!((f.contiguous, f.high), (0, 0), "{f:?}");
     }
     let b = batch("s", 2, 0);
@@ -254,7 +254,7 @@ proptest! {
                     prop_assert_eq!(gave, whole);
                     if gave {
                         held.clear();
-                        for f in s.frontiers(Some("s")) {
+                        for f in s.frontiers(Some("s")).unwrap() {
                             prop_assert_eq!((f.contiguous, f.high), (0, 0), "{:?}", f);
                         }
                     }

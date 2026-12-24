@@ -191,7 +191,7 @@ impl Store {
     /// below and when (ms: `floors_in`), what `reapply_floors` applies again at a start.
     pub fn deletes(&self) -> anyhow::Result<Vec<(String, u64, u64)>> {
         let mut out = vec![];
-        for lsn in self.lsns(FLOORS) {
+        for lsn in self.lsns(FLOORS)? {
             out.extend(floors_in(&self.floors_at(lsn)?));
         }
         Ok(out)

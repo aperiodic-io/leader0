@@ -158,6 +158,12 @@ struct Placement {
     /// Nodes that never crash in this config (a fault-model bound: `MC_move_join_two` keeps the
     /// old node its joiners name up; `MC_move_join_two_down`, the known limit, lets it go).
     steady: u8,
+    /// `Retire(n)`: a node the newest list leaves out that says it settled under it is taken
+    /// away by an operator, disk and all. Some: whether rule `whole_look` is kept: a node says
+    /// so only once it holds nothing of the streams it leaves (`Node::hand_off`, whose look at
+    /// what it holds is an error where that does not read). Off (`Some(false)`): a look that
+    /// could not be read passed for one that found nothing.
+    retire: Option<bool>,
     invs: PlacementInvs,
     sym_perms: Vec<[u8; MAX_P_NODES]>,
 }
@@ -653,7 +659,7 @@ impl Model for Placement {
                     // (`agreed` is of version 0's list, the config's)
                     ns.agreed &= !(1 << n);
                     // (the lists since it last settled: kept where a reader's end is checked)
-                    if !self.invs.end_moved {
+                    if !self.invs.end_moved && self.retire.is_none() {
                         ns.base[n] = w;
                     }
                     out.push(ns);
@@ -679,12 +685,27 @@ impl Model for Placement {
                 heard(n)
                     && s.base[n] < s.ver[n]
                     && (!self.mine(s, n) || s.has[n] & all == all)
+                    && (self.retire != Some(true) || self.mine(s, n) || s.has[n] | s.pend[n] == 0)
                     && (!self.settle_waits
                         || (0..self.n_nodes)
                             .all(|m| (gone(m) && !heard(m)) || given(s.ver[m]) >= given(s.ver[n])))
             }) {
                 let mut ns = *s;
                 ns.base[n] = s.ver[n];
+                out.push(ns);
+            }
+        }
+
+        // Retire(n): a node the newest list leaves out, settled under it, is taken away for good
+        if self.retire.is_some() {
+            for n in (0..self.n_nodes).filter(|&n| {
+                let settled = s.ver[n] == s.latest && s.base[n] == s.latest;
+                heard(n) && !gone(n) && settled && !self.mine(s, n)
+            }) {
+                let mut ns = *s;
+                (ns.has[n], ns.pend[n], ns.vouched[n]) = (0, 0, 0);
+                ns.up &= !(1 << n);
+                ns.forgot |= 1 << n;
                 out.push(ns);
             }
         }
@@ -1651,6 +1672,7 @@ fn move_fanout(n_batches: usize) -> Placement {
         config_disagree: true,
         config_majority: true,
         steady: 0,
+        retire: None,
         invs: PlacementInvs {
             end_moved: true,
             acked_durable: true,
@@ -1818,6 +1840,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_on_its_nodes: true,
@@ -1865,6 +1888,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_on_its_nodes: true,
                         ..NO_P_INVS
@@ -1910,6 +1934,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -1957,6 +1982,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         settled: true,
@@ -2003,6 +2029,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         settled: true,
@@ -2049,6 +2076,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2094,6 +2122,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2139,6 +2168,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2184,6 +2214,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2229,6 +2260,101 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // {a, b} becoming {c, d}, and a and b taken away once they say they settled
+        Case {
+            name: "mesh/MC_move_retire",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: false,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(true),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // without `whole_look`: one that could not read what it holds says it settled, with it
+        Case {
+            name: "mesh/MC_move_retire_unread",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("AckedDurable"),
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: false,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(false),
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2276,6 +2402,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2327,6 +2454,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2378,6 +2506,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2425,6 +2554,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2493,6 +2623,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         acked_durable: true,
@@ -2542,6 +2673,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         acked_durable: true,
@@ -2591,6 +2723,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2667,6 +2800,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2713,6 +2847,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2758,6 +2893,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2807,6 +2943,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2856,6 +2993,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2903,6 +3041,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2953,6 +3092,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3003,6 +3143,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: false,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3053,6 +3194,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3104,6 +3246,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 1 << 2,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3153,6 +3296,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: false,
                     config_majority: true,
                     steady: 1 << 2,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3203,6 +3347,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3253,6 +3398,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3303,6 +3449,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3352,6 +3499,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         no_conflicting_acks: true,
                         ..NO_P_INVS
@@ -3398,6 +3546,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         no_conflicting_acks: true,
                         ..NO_P_INVS
@@ -3444,6 +3593,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         settled: true,
@@ -3491,6 +3641,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         end: Some((ADE, true)),
@@ -3537,6 +3688,7 @@ fn placement_cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end: Some((ADE, false)),
                         ..NO_P_INVS
@@ -4450,5 +4602,24 @@ mod tests {
                 assert_eq!(r.distinct, states, "{name}");
             }
         }
+    }
+
+    /// Why (Placement rule `whole_look`): with it off, a node taken away once it says it settled
+    /// takes the only copy of an acknowledged batch with it; with it on, every node that settles
+    /// has given what it leaves, over the space spec/README states. The `pr` run checks the
+    /// same; here a mutant of the rule or of `Retire` fails a test too.
+    #[test]
+    fn a_node_retired_once_settled_gives_its_outcome() {
+        let run = |name: &str| {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            ((c.run)(), c.expect)
+        };
+        let (off, want) = run("mesh/MC_move_retire_unread");
+        assert_eq!(
+            (off.violated, want),
+            (Some("AckedDurable"), Some("AckedDurable"))
+        );
+        let (on, want) = run("mesh/MC_move_retire");
+        assert_eq!((on.violated, on.distinct, want), (None, 475_235, None));
     }
 }

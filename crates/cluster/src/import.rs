@@ -596,7 +596,7 @@ mod model_copy {
                 }
                 Op::Commit(i) => {
                     let s = format!("a/{i}");
-                    let cursor = from.store.cursor_at(&s, u64::MAX);
+                    let cursor = from.store.cursor_at(&s, u64::MAX).unwrap();
                     generation += 1;
                     let mut missed = leader0_node::node::Missed::default();
                     for (l, at) in cursor.iter().filter(|c| *c.1 > 0) {
@@ -1001,7 +1001,7 @@ mod model_copy {
         let (to, b) = alone(&dir.path().join("b")).await;
         for s in ["a/s", "a/_audit"] {
             assert!(append(&from, &log(s, 1), 0).await);
-            let cursor = from.store.cursor_at(s, u64::MAX);
+            let cursor = from.store.cursor_at(s, u64::MAX).unwrap();
             from.commit_ranked("g", s, &cursor, Default::default(), 0)
                 .await
                 .unwrap();

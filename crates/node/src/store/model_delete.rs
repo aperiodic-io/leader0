@@ -282,7 +282,7 @@ fn a_stream_whose_summary_does_not_read_is_left_as_it_is() {
         (s.floor("s"), s.tail(0, Some("s"), 1 << 20).unwrap().0.len()),
         (0, 12)
     );
-    assert_eq!(s.frontiers(Some("s"))[0].high, 12);
+    assert_eq!(s.frontiers(Some("s")).unwrap()[0].high, 12);
     // and then it deletes
     assert_eq!(s.set_floor("s", 2), 12);
     assert_eq!(
@@ -410,7 +410,7 @@ fn repair_reads_a_dormant_stream_s_copied_batch_once() {
     // or a peer is sent the batch twice.
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = dormant(&dir, 12);
-    let old = s.lsns("s")[0];
+    let old = s.lsns("s").unwrap()[0];
     let r = log.reader().read(old).unwrap().unwrap();
     let lsn = log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
     s.moved([(old, lsn, &r.meta, r.payload.len() as u32)]);
@@ -450,7 +450,7 @@ fn move_on_read((log, s): &Shared, seq: u64, times: usize) {
         *h.borrow_mut() = Some(Box::new(move || {
             {
                 let mut log = log.borrow_mut();
-                let at = (s.lsns("s").into_iter())
+                let at = (s.lsns("s").unwrap().into_iter())
                     .find(|&l| {
                         let r = log.reader().read(l).unwrap().unwrap();
                         Batch::parse(r.payload).unwrap().id.first_seq == seq
@@ -461,7 +461,7 @@ fn move_on_read((log, s): &Shared, seq: u64, times: usize) {
                 let bases: Vec<u64> = (sealed.iter().filter(|x| x.1 <= end))
                     .map(|x| x.0)
                     .collect();
-                for old in s.lsns("s").into_iter().filter(|&l| l < end) {
+                for old in s.lsns("s").unwrap().into_iter().filter(|&l| l < end) {
                     let r = log.reader().read(old).unwrap().unwrap();
                     let lsn = log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
                     s.moved([(old, lsn, &r.meta, r.payload.len() as u32)]);
@@ -575,7 +575,7 @@ fn a_read_whose_moved_batch_follows_batches_it_read_returns_those_first() {
         let sh = shared(&dir);
         {
             let mut log = sh.0.borrow_mut();
-            for old in sh.1.lsns("s").into_iter().take(4) {
+            for old in sh.1.lsns("s").unwrap().into_iter().take(4) {
                 let r = log.reader().read(old).unwrap().unwrap();
                 let lsn = log.append(&[(r.meta.clone(), &r.payload[..])]).unwrap();
                 sh.1.moved([(old, lsn, &r.meta, r.payload.len() as u32)]);
@@ -601,7 +601,7 @@ fn a_delete_across_the_cleaners_copy_leaves_the_copy_dead() {
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = dormant(&dir, 12);
     let copies = ["s", "filler"].map(|stream| {
-        let old = s.lsns(stream)[0];
+        let old = s.lsns(stream).unwrap()[0];
         let r = log.reader().read(old).unwrap().unwrap();
         assert!(s.retains(old, &r.meta));
         (old, r)
@@ -802,7 +802,7 @@ proptest! {
             }
             prop_assert!(s.get(&other.id).is_some(), "another stream's");
             // a deleted log's frontier lacks nothing: repair asks no peer for it
-            for f in s.frontiers(Some("s")).iter().filter(|f| f.log.epoch < floor) {
+            for f in s.frontiers(Some("s")).unwrap().iter().filter(|f| f.log.epoch < floor) {
                 prop_assert_eq!(f.contiguous, f.high, "{:?}", f);
             }
         }
