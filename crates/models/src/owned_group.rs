@@ -1,7 +1,7 @@
 //! `OwnedGroup`: the group commit of a node's owned-stream copies across streams
 //! (`crates/node/src/owned.rs`, `Copies::drive` and `Copies::group`): requests of several
 //! streams that wait for the copies' write lock join one redb write transaction, and one
-//! durable commit (`Db::durable`, one fsync) covers them all. Before it every request took the
+//! durable commit (`Db::durable_in_runs`, one fsync) covers them all. Before it every request took the
 //! lock, its own transaction and its own fsync, so a node's owned appends queued behind each
 //! other's fsyncs, one stream after another.
 //!
@@ -13,7 +13,7 @@
 //!   reads the stream's copy through the transaction, runs the engine
 //!   (`Replica::step`), and inserts a `Persist`'s record; a request that writes nothing runs
 //!   its `Keep` there and then, as `drive` always did.
-//! - `Commit` / `CommitFail`: the one durable commit of the group (`Db::durable`), or its
+//! - `Commit` / `CommitFail`: the one durable commit of the group (`Db::durable_in_runs`), or its
 //!   failure (the node is fenced, `Db::fence_now`).
 //! - `Reply(j)`: the job's result is handed back and its reply released (`Action::Reply` in
 //!   `LocalNode::execute_replica`).

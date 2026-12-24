@@ -1,6 +1,6 @@
 # Proposal: 500,000 streams on one node
 
-Status: approved, 2026-12-23 ([Decisions](#decisions)). PR 1 is built. Lines are of `95ba370`. Every number is
+Status: approved, 2026-12-23 ([Decisions](#decisions)). PRs 1, 2 and 15 are built. Lines are of `95ba370`. Every number is
 measured, with its command [below](#how-it-was-measured), unless marked *code* (read, not run) or
 *estimate*.
 
@@ -214,7 +214,7 @@ walk is.
 | 16 | Maps by stream that only grow: owners' fences and marks, what the archive last put of each log (about 100 B each) | streams since the start | `node/src/node.rs:631`, `cluster/src/archive.rs:248` | 14 |
 | 17 | Past 4,096 owners a node forgets every idle one, and their clients claim again | owned streams | `MOST`, `cluster/src/owner.rs:606` | none |
 | | **Owned streams, measured apart** | | | |
-| 18 | The first wake after a checkpoint opens a read of `streams.redb` that stays open until the next, up to 10 s; no page freed meanwhile is used again, so each owned write grows the file | owned writes between checkpoints | `Db::stream`, `node/src/summary.rs:973` | 15 |
+| 18 | (Fixed by PR 15.) The first use of a stream not in RAM after a checkpoint opens a read of `streams.redb` that stays open until the next, up to 10 s; no page freed meanwhile is used again, so each owned write grows the file | owned writes between checkpoints | `Db::stream`, `node/src/summary.rs:973` | 15 |
 | 19 | An owned stream's copy and marks stay in RAM when the stream leaves it (part of 16) | owned streams since the start | `held`, `committed`, `node/src/node.rs:631` | 16 |
 | | **Shorter holds, which are over the target once 500,000 are hot** | | | |
 | 20 | The name of every hot stream is copied in one hold: 16 to 24 ms at 174,762, 73 to 90 at 500,000. Each retention pass and each scrape do it where a class is set, and a cluster's replication now and then | hot streams | `streams_in_ram`, `node/src/store.rs:1243` | 17 |
@@ -279,7 +279,9 @@ spoiling it, and 15 and 16 are for owned streams.
   scenarios tagged `@memory`, `@stress` or `@nightly`, which nothing ran before it, and the table of the
   definition for one node and three (`bench/scale/run.py`). A row fails past its limit: the target
   with a margin for the runner where it is met, and what a node does today where it is not, which
-  the PR that a row waits for lowers.
+  the PR that a row waits for lowers. A limit guards against a regression on GitHub's shared
+  runners and is not the target: one node's ack p99 without feeds may take 450 ms there (the first
+  run took 223) and its target stays 25.
 
 **2. The append path's locks.** node-scale-up's PR 7 as written there: whether a stream is compacted
 is answered from the config's names, so an append no longer waits for a walk of the positions. That
@@ -288,7 +290,7 @@ append, a node with a position on each stream did no better (204 and 364 ms, aga
 the runs beside them). What the positions cost is their rewrite and the scrape, PRs 10 and 11. It is
 here for what it also brings, the count of what is waited for. Add a gauge of the longest hold since
 the last scrape, by caller: it is the target in the definition, what finds the next cost, and what
-`scale.yml` asserts for each PR below. *Scenario:* `metrics.feature`, the new metrics after a
+`scale.yml` asserts for each PR below (a row of `bench/scale/run.py`). *Scenario:* `metrics.feature`, the new metrics after a
 load.
 
 **3. The budget.** Under a memory limit, `hot_streams_bytes` unset becomes a sixteenth of it, never
@@ -440,7 +442,13 @@ model.
 that one line changed: 22,000 owned streams leave the file at 7 to 11 MiB instead of 1,088 to 2,176,
 take 140 to 149 MiB of RAM instead of 236 to 258, and a claim takes 9.2 ms instead of 12.4. *First
 test:* owned writes with a stream woken before them leave the file within a bound. A wake then opens
-a read each time, of the 10 µs it takes now; PR 1's row says what that adds.
+a read each time: 1.5 µs instead of 0.8, of the 10 µs it takes, and PR 1's row is no slower for it
+(p99 10.1 ms, 11.4 before). A read that starts while the file grows waits for that growth's sync, under
+the store's lock; the file at least doubles each time, so this is rare. Pages used again are
+scattered, where a file that only grew was written end to end: an owned append takes more writes of the
+disk's own, 17.7 for 14.4, and 15.5 with the freed pages used again eight commits' at a time
+(`Db::durable_in_runs`). A fast disk does a third more owned appends than before; one held to 4,000
+writes a second does 15% fewer.
 
 **16. Owned streams.** Most of what stays in RAM is a copy of a record in the database, and can be
 read back when the stream wakes. Not all of it: the mark of what was acknowledged is newer in RAM

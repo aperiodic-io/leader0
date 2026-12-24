@@ -18,14 +18,9 @@ impl Store {
         let mut t = crate::clock::now();
         while !g.absorb(&self.reader, upto, ABSORB_SLICE, &mut Ran::new()) {
             let held = crate::clock::elapsed(t);
-            #[cfg(not(all(test, shuttle)))]
-            parking_lot::MutexGuard::unlocked(&mut g, || std::thread::sleep(held));
-            #[cfg(all(test, shuttle))]
-            {
-                drop(g);
-                std::thread::sleep(held);
-                g = self.inner.lock();
-            }
+            drop(g);
+            std::thread::sleep(held);
+            g = self.inner.lock();
             t = crate::clock::now();
         }
     }
