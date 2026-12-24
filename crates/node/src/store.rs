@@ -784,11 +784,13 @@ fn unsure_log(l: &Log, bases: &[Lsn]) -> bool {
 
 /// Whether a log with these ranges holds a batch outside the segments at `bases` below the end
 /// of its range in one of them: in another range there, or where `held_below` says.
+/// (The lowest range outside says it for all: `vacate_ram` asks at one hold of the store's lock.)
 fn unsure_ranges(cold: &[Cold], bases: &[Lsn], held_below: impl Fn(u64) -> bool) -> bool {
-    let out = |c: &Cold| cold.iter().any(|d| !bases.contains(&d.base) && d.lo < c.hi);
+    let outside = cold.iter().filter(|d| !bases.contains(&d.base));
+    let lowest = outside.map(|d| d.lo).min();
     (cold.iter())
         .filter(|c| bases.contains(&c.base))
-        .any(|c| out(c) || held_below(c.hi))
+        .any(|c| lowest.is_some_and(|lo| lo < c.hi) || held_below(c.hi))
 }
 
 /// What a stream in RAM costs, about (bytes): what `Store::evict` holds to its budget. Its
@@ -1669,6 +1671,9 @@ mod late_below_floor;
 /// a reference that keeps every delete.
 #[cfg(test)]
 mod props_doomed;
+
+#[cfg(test)]
+mod props_unsure;
 
 #[cfg(test)]
 mod props_damage;
