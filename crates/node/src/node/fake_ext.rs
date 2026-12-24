@@ -68,7 +68,7 @@ impl ext::Ext for Fake {
     fn majority(&self) -> u8 {
         1
     }
-    fn append(self: Arc<Self>, _: u8, b: Bytes) -> BoxFuture<'static, Ack> {
+    fn append(self: Arc<Self>, _: u8, b: Bytes, _: Option<Batch>) -> BoxFuture<'static, Ack> {
         Box::pin(async move {
             let node = self
                 .stores_on

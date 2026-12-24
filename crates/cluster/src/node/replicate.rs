@@ -178,13 +178,14 @@ impl<T: Tenancy> NodeOf<T> {
 
     /// `append_to`, untimed. `Duplicate`, not `Ok`, if a node it counts held the batch
     /// already (a retry).
+    #[cfg(test)]
     pub(super) async fn append_timed(
         self: &Arc<Self>,
         copies: u8,
         bytes: Bytes,
         targets: Vec<Arc<Peer>>,
     ) -> Ack {
-        self.append_waiting(copies, vec![], bytes, targets, vec![])
+        self.append_waiting(copies, vec![], bytes, None, targets, vec![])
             .await
     }
 
@@ -196,20 +197,22 @@ impl<T: Tenancy> NodeOf<T> {
         copies: u8,
         all: Vec<u32>,
         bytes: Bytes,
+        parsed: Option<Batch>,
         targets: Vec<Arc<Peer>>,
         leaving: Vec<Arc<Peer>>,
     ) -> Ack {
-        let crc = batch_ident(&bytes);
-        let reject = Ack {
+        let rejected = |crc| Ack {
             status: AckStatus::Rejected,
             copies: 0,
             nodes: vec![],
             crc: ack_crc(crc),
         };
         let _permit = self.local.inflight.acquire().await; // (never closed)
-        let Ok(mut batch) = Batch::parse(bytes) else {
-            return reject;
+        let Some(mut batch) = parsed.or_else(|| Batch::parse(bytes.clone()).ok()) else {
+            return rejected(batch_ident(&bytes));
         };
+        let crc = batch.sent_ident();
+        let reject = rejected(crc);
         // (a node that started acknowledges nothing till it looked: Placement rule
         // `restart_looks`; Unknown, which the client sends again)
         if !self.look(false).await {

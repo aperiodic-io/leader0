@@ -310,7 +310,13 @@ pub mod ext {
         /// The copies the node's own records (reader positions, deletes) are acknowledged at.
         fn majority(&self) -> u8;
         /// An append: this node's copy, and the stream's other nodes' (`Node::append`).
-        fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack>;
+        /// `parsed`: `bytes` parsed already, where its caller had to.
+        fn append(
+            self: Arc<Self>,
+            copies: u8,
+            bytes: Bytes,
+            parsed: Option<Batch>,
+        ) -> BoxFuture<'static, Ack>;
         /// The streams of every node, this one's among them (`Node::streams`).
         fn streams(
             self: Arc<Self>,
@@ -1591,11 +1597,10 @@ pub struct TlsConfig {
 ///
 /// Limitation: a client's compressed batch is decompressed once more here; a check in
 /// `Batch::parse` if the copy shows in the perf gate.
-pub fn client_refuses(ident: Ident, batch: &Bytes) -> Option<(u64, &'static str)> {
+pub fn client_refuses(ident: Ident, b: &Batch) -> Option<(u64, &'static str)> {
     if matches!(ident, Ident::Peer(..)) {
         return None;
     }
-    let b = Batch::parse(batch.clone()).ok()?;
     let why = if b.id.log.epoch == u64::MAX {
         "its writer's epoch is the last (u64::MAX), which no delete reaches"
     } else if b.names_another() {

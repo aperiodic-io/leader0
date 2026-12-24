@@ -141,17 +141,17 @@ proptest! {
             }
         };
         prop_assume!(forged != Some(batch_ident(&b)));
-        let ident = Batch::parse(b.clone()).unwrap().ident();
+        let parsed = Batch::parse(b).unwrap();
+        let ident = parsed.ident();
         let refused = epoch == u64::MAX || forged.is_some();
-        prop_assert_eq!(client_refuses(Ident::Client, &b).map(|r| r.0), refused.then_some(ident));
-        prop_assert_eq!(client_refuses(Ident::Peer(1, 0), &b), None);
+        prop_assert_eq!(client_refuses(Ident::Client, &parsed).map(|r| r.0), refused.then_some(ident));
+        prop_assert_eq!(client_refuses(Ident::Peer(1, 0), &parsed), None);
     }
 }
 
 /// Why: a client's compressed batch whose block does not decompress was acknowledged and
 /// never read. `client_refuses` names it for a client, and only for a client: a
-/// peer's was checked where a client sent it; a good batch, and bytes that are no batch
-/// (refused where they are parsed), are not its.
+/// peer's was checked where a client sent it; a good batch is not refused.
 #[test]
 fn a_client_s_batch_that_does_not_decompress_is_unreadable() {
     let log = LogId {
@@ -170,16 +170,14 @@ fn a_client_s_batch_that_does_not_decompress_is_unreadable() {
     bad[off..].fill(0xff);
     let crc = crc32c::crc32c(&bad);
     bad.extend_from_slice(&crc.to_le_bytes());
-    let bad = Bytes::from(bad);
-    let ident = Batch::parse(bad.clone()).unwrap().ident();
+    let bad = Batch::parse(Bytes::from(bad)).unwrap();
     assert_eq!(
         client_refuses(Ident::Client, &bad).map(|r| r.0),
-        Some(ident)
+        Some(bad.ident())
     );
     assert_eq!(client_refuses(Ident::Peer(1, 0), &bad), None);
-    assert_eq!(client_refuses(Ident::Client, &good), None);
     assert_eq!(
-        client_refuses(Ident::Client, &Bytes::from_static(b"no batch")),
+        client_refuses(Ident::Client, &Batch::parse(good).unwrap()),
         None
     );
 }

@@ -1,6 +1,7 @@
 //! The peer pool: each peer's link, dialled as this node and kept while it holds.
 
 use super::*;
+use crate::rpc::Body;
 // (tokio's clock: a paused or simulated runtime's, tests/sim.rs; the kernel's otherwise)
 use std::future::Future;
 use std::pin::Pin;
@@ -107,7 +108,8 @@ impl<T: Tenancy> NodeOf<T> {
         // (with each batch's accept time, which the peer logs it with: the Replicate model's
         // frame)
         let parts = group.iter().map(|(b, t, _)| (b, *t));
-        let body = encode_replicate_timed(self.local.cfg.id, parts);
+        // (the batches' own buffers, the same to every peer: none is copied)
+        let body = encode_replicate_timed_parts(self.local.cfg.id, parts);
         let answer = self.peer_call(p, Kind::ReplicateTimed, body).await;
         // ack i is batch i's, and an answer that is not one ack each fails them all (the
         // model's `ack_per_batch`): each is then retried alone by its client
@@ -293,7 +295,12 @@ impl<T: Tenancy> NodeOf<T> {
     /// with the answer's: that size is not known before it comes (a read's `max_bytes` is a
     /// ceiling, most answers are far below it), and a frozen peer must be passed over within
     /// the client's own deadline, which counts only what it sends.
-    pub(super) async fn peer_raw(&self, p: &Peer, kind: Kind, body: Bytes) -> Result<Frame> {
+    pub(super) async fn peer_raw(
+        &self,
+        p: &Peer,
+        kind: Kind,
+        body: impl Into<Body>,
+    ) -> Result<Frame> {
         self.peer_raw_within(p, kind, body, None).await
     }
 
@@ -303,12 +310,13 @@ impl<T: Tenancy> NodeOf<T> {
         &self,
         p: &Peer,
         kind: Kind,
-        body: Bytes,
+        body: impl Into<Body>,
         within: Option<Duration>,
     ) -> Result<Frame> {
+        let body = body.into();
         let c = self.peer_client(p).await?;
         let base = within.unwrap_or(Duration::from_millis(self.local.cfg.rpc_timeout_ms));
-        let t = crate::rpc::deadline(base, body.len());
+        let t = crate::rpc::deadline(base, body.size());
         let heard = c.heard();
         let r = c.raw(kind, body, t).await;
         // closed, or nothing came over it for the whole timeout: it has stalled (a black hole,
@@ -323,7 +331,12 @@ impl<T: Tenancy> NodeOf<T> {
         r
     }
 
-    pub(super) async fn peer_call(&self, p: &Peer, kind: Kind, body: Bytes) -> Result<Frame> {
+    pub(super) async fn peer_call(
+        &self,
+        p: &Peer,
+        kind: Kind,
+        body: impl Into<Body>,
+    ) -> Result<Frame> {
         RpcClient::answer(self.peer_raw(p, kind, body).await?)
     }
 

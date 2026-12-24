@@ -5,6 +5,7 @@
 
 use crate::proto::{Frame, Kind, MAX_FRAME_BYTES};
 use anyhow::{Result, anyhow, bail, ensure};
+use bytes::Bytes;
 use bytes::{Buf, BufMut, BytesMut};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -251,16 +252,97 @@ impl Out {
     }
 }
 
+/// A request's body: one buffer, or several written one after another as one, so buffers held
+/// elsewhere (a batch on its way to every peer) are not copied to put them together.
+pub struct Body(Parts);
+
+enum Parts {
+    One(Bytes),
+    Many(Vec<Bytes>),
+}
+
+impl From<Bytes> for Body {
+    fn from(b: Bytes) -> Body {
+        Body(Parts::One(b))
+    }
+}
+
+impl From<Vec<Bytes>> for Body {
+    fn from(parts: Vec<Bytes>) -> Body {
+        Body(Parts::Many(parts))
+    }
+}
+
+impl Body {
+    fn parts(&self) -> &[Bytes] {
+        match &self.0 {
+            Parts::One(b) => std::slice::from_ref(b),
+            Parts::Many(p) => p,
+        }
+    }
+
+    /// The body's bytes, in all.
+    pub fn size(&self) -> usize {
+        self.parts().iter().map(Bytes::len).sum()
+    }
+}
+
+/// A request's frame on its way out (`RpcClient`).
+struct Request {
+    kind: Kind,
+    req_id: u64,
+    body: Body,
+}
+
+fn request(kind: Kind, req_id: u64, body: impl Into<Body>) -> Request {
+    Request {
+        kind,
+        req_id,
+        body: body.into(),
+    }
+}
+
+/// What `write_loop` writes: a frame's header fields and its body's buffers.
+pub trait Outgoing {
+    fn head(&self) -> (Kind, u64);
+    fn parts(&self) -> &[Bytes];
+}
+
+impl Outgoing for Frame {
+    fn head(&self) -> (Kind, u64) {
+        (self.kind, self.req_id)
+    }
+    fn parts(&self) -> &[Bytes] {
+        std::slice::from_ref(&self.body)
+    }
+}
+
+impl Outgoing for Request {
+    fn head(&self) -> (Kind, u64) {
+        (self.kind, self.req_id)
+    }
+    fn parts(&self) -> &[Bytes] {
+        self.body.parts()
+    }
+}
+
+fn body_len(f: &impl Outgoing) -> usize {
+    f.parts().iter().map(Bytes::len).sum()
+}
+
 /// Writer task: drains `rx`, coalescing all immediately available frames.
-pub async fn write_loop<W: AsyncWrite + Unpin>(w: W, rx: mpsc::Receiver<Frame>) -> Result<()> {
+pub async fn write_loop<W: AsyncWrite + Unpin, F: Outgoing>(
+    w: W,
+    rx: mpsc::Receiver<F>,
+) -> Result<()> {
     write_loop_metered(w, rx, None).await
 }
 
 /// `write_loop` for a connection whose frames were counted by `Out::send`: each is released
 /// once written.
-pub async fn write_loop_metered<W: AsyncWrite + Unpin>(
+pub async fn write_loop_metered<W: AsyncWrite + Unpin, F: Outgoing>(
     w: W,
-    rx: mpsc::Receiver<Frame>,
+    rx: mpsc::Receiver<F>,
     meter: Option<Meter>,
 ) -> Result<()> {
     let r = write_frames(w, rx, &meter).await;
@@ -273,16 +355,17 @@ pub async fn write_loop_metered<W: AsyncWrite + Unpin>(
 
 /// A frame's header; a frame longer than a reader takes (`MAX_FRAME_BYTES`) is an error, never
 /// a length that wraps (the reader would take its body for frames).
-pub(crate) fn encode_header(f: &Frame) -> Result<[u8; 13]> {
-    let len = 1 + 8 + f.body.len();
+pub(crate) fn encode_header(f: &impl Outgoing) -> Result<[u8; 13]> {
+    let len = 1 + 8 + body_len(f);
     ensure!(
         frame_len_ok(len, MAX_FRAME_BYTES),
         "a frame of {len} bytes to write"
     );
     let mut h = [0u8; 13];
     h[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-    h[4] = f.kind as u8;
-    h[5..13].copy_from_slice(&f.req_id.to_le_bytes());
+    let (kind, req_id) = f.head();
+    h[4] = kind as u8;
+    h[5..13].copy_from_slice(&req_id.to_le_bytes());
     Ok(h)
 }
 
@@ -296,7 +379,8 @@ async fn write_all_vectored<W: AsyncWrite + Unpin>(
     while idx < bufs.len() {
         slices.clear();
         slices.push(std::io::IoSlice::new(&bufs[idx][off..]));
-        for b in &bufs[idx + 1..] {
+        // (the kernel takes 1024 at most: more are not worth listing)
+        for b in bufs[idx + 1..].iter().take(1023) {
             slices.push(std::io::IoSlice::new(b));
         }
         let mut n = w.write_vectored(&slices).await?;
@@ -324,21 +408,21 @@ async fn write_all_vectored<W: AsyncWrite + Unpin>(
 const MAX_WRITE_FRAMES: usize = 32;
 const MAX_WRITE_BYTES: usize = 4 << 20;
 
-async fn write_frames<W: AsyncWrite + Unpin>(
+async fn write_frames<W: AsyncWrite + Unpin, F: Outgoing>(
     mut w: W,
-    mut rx: mpsc::Receiver<Frame>,
+    mut rx: mpsc::Receiver<F>,
     meter: &Option<Meter>,
 ) -> Result<()> {
     if w.is_write_vectored() {
-        let mut batch: Vec<Frame> = Vec::with_capacity(MAX_WRITE_FRAMES);
+        let mut batch: Vec<F> = Vec::with_capacity(MAX_WRITE_FRAMES);
         let mut hdrs: Vec<[u8; 13]> = Vec::with_capacity(MAX_WRITE_FRAMES);
         while let Some(f) = rx.recv().await {
-            let mut bytes = 13 + f.body.len();
+            let mut bytes = 13 + body_len(&f);
             batch.push(f);
             while batch.len() < MAX_WRITE_FRAMES && bytes < MAX_WRITE_BYTES {
                 match rx.try_recv() {
                     Ok(f) => {
-                        bytes += 13 + f.body.len();
+                        bytes += 13 + body_len(&f);
                         batch.push(f);
                     }
                     Err(_) => break,
@@ -351,13 +435,11 @@ async fn write_frames<W: AsyncWrite + Unpin>(
             let mut bufs: Vec<&[u8]> = Vec::with_capacity(batch.len() * 2);
             for (f, h) in batch.iter().zip(&hdrs) {
                 bufs.push(&h[..]);
-                if !f.body.is_empty() {
-                    bufs.push(&f.body);
-                }
+                bufs.extend((f.parts().iter().filter(|p| !p.is_empty())).map(|p| &p[..]));
             }
             write_all_vectored(&mut w, &bufs).await?;
             w.flush().await?;
-            Meter::release_batch(meter, batch.drain(..).map(|f| f.body.len()));
+            Meter::release_batch(meter, batch.drain(..).map(|f| body_len(&f)));
         }
         let _ = w.shutdown().await;
         return Ok(());
@@ -365,15 +447,15 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     let mut out = BytesMut::with_capacity(256 * 1024);
     let mut sizes = vec![];
     while let Some(f) = rx.recv().await {
-        sizes.push(f.body.len());
+        sizes.push(body_len(&f));
         out.put_slice(&encode_header(&f)?);
-        out.put_slice(&f.body);
+        f.parts().iter().for_each(|p| out.put_slice(p));
         while out.len() < 4 * 1024 * 1024 {
             match rx.try_recv() {
                 Ok(f) => {
-                    sizes.push(f.body.len());
+                    sizes.push(body_len(&f));
                     out.put_slice(&encode_header(&f)?);
-                    out.put_slice(&f.body);
+                    f.parts().iter().for_each(|p| out.put_slice(p));
                 }
                 Err(_) => break,
             }
@@ -428,7 +510,7 @@ impl<T> Drop for Unregister<'_, T> {
 
 /// Client side of a multiplexed connection.
 pub struct RpcClient {
-    tx: mpsc::Sender<Frame>,
+    tx: mpsc::Sender<Request>,
     pending: Pending,
     subs: Subs,
     next_id: AtomicU64,
@@ -465,7 +547,7 @@ impl std::error::Error for Remote {}
 
 impl RpcClient {
     pub fn start(r: BoxRead, w: BoxWrite) -> RpcClient {
-        let (tx, rx) = mpsc::channel::<Frame>(4096);
+        let (tx, rx) = mpsc::channel::<Request>(4096);
         let pending: Pending = Default::default();
         let subs: Subs = Default::default();
         let closed = Arc::new(AtomicBool::new(false));
@@ -626,6 +708,11 @@ impl RpcClient {
 
     /// Sends a frame on a feed's req_id (`feed`).
     pub async fn again(&self, f: Frame) -> Result<()> {
+        let f = Request {
+            kind: f.kind,
+            req_id: f.req_id,
+            body: f.body.into(),
+        };
         (self.tx.send(f).await).map_err(|_| anyhow!("connection closed"))
     }
 
@@ -644,7 +731,7 @@ impl RpcClient {
 
     /// A request and its answer as the node sent it, `Kind::Error` included (a node that
     /// passes the answer on does not read it): an error here is the connection's.
-    pub async fn raw(&self, kind: Kind, body: bytes::Bytes, timeout: Duration) -> Result<Frame> {
+    pub async fn raw(&self, kind: Kind, body: impl Into<Body>, timeout: Duration) -> Result<Frame> {
         let start = crate::clock::now();
         let sent = tokio::time::timeout(timeout, self.enqueue(kind, body)).await;
         let (id, rx) = sent.map_err(|_| {
@@ -671,7 +758,7 @@ impl RpcClient {
     pub async fn enqueue(
         &self,
         kind: Kind,
-        body: bytes::Bytes,
+        body: impl Into<Body>,
     ) -> Result<(u64, oneshot::Receiver<Frame>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -679,7 +766,7 @@ impl RpcClient {
         let mut guard = Unregister(Some((&self.pending, id)));
         // (registered, then checked: the reader marks the connection closed before it lets go
         // of those waiting, so one that ends after this check drops this one too)
-        if self.is_closed() || self.tx.send(Frame::new(kind, id, body)).await.is_err() {
+        if self.is_closed() || self.tx.send(request(kind, id, body)).await.is_err() {
             return Err(anyhow::Error::new(crate::client::NotSent(anyhow!(
                 "connection closed"
             ))));

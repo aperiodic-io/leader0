@@ -252,8 +252,17 @@ impl Batch {
     /// is never rewritten (`without`).
     pub fn ident(&self) -> u64 {
         match (self.head, self.wide) {
-            (0, true) => *self.own.get_or_init(|| batch_ident(&self.bytes)),
+            (0, true) => self.sent_ident(),
             (h, _) => h,
+        }
+    }
+
+    /// `batch_ident` of these bytes, which an ack of them names: a format 3 batch's, a hash of
+    /// its whole body, taken once for this and `ident`.
+    pub fn sent_ident(&self) -> u64 {
+        match self.wide {
+            true => *self.own.get_or_init(|| batch_ident(&self.bytes)),
+            false => batch_ident(&self.bytes),
         }
     }
 
@@ -1167,6 +1176,30 @@ where
         b.put_slice(x);
     }
     b.freeze()
+}
+
+/// `encode_replicate_timed`'s body in parts, to be written one after another: each batch is the
+/// caller's own buffer, shared and not copied, and what goes before each is one buffer's.
+pub fn encode_replicate_timed_parts<'a, I>(origin: u32, batches: I) -> Vec<Bytes>
+where
+    I: IntoIterator<Item = (&'a Bytes, u64)>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let batches = batches.into_iter();
+    let mut heads = BytesMut::with_capacity(4 + 12 * batches.len());
+    let mut parts = Vec::with_capacity(2 * batches.len());
+    heads.put_u32_le(origin);
+    for (x, t) in batches {
+        heads.put_u32_le(8 + x.len() as u32);
+        heads.put_u64_le(t);
+        parts.push(heads.split().freeze());
+        parts.push(x.clone());
+    }
+    // (a frame of no batch is its origin alone)
+    if parts.is_empty() {
+        parts.push(heads.freeze());
+    }
+    parts
 }
 
 /// `encode_replicate_timed`'s origin and each batch with its accept time, each a slice of `body`.
@@ -3150,6 +3183,54 @@ mod props {
     }
 
     proptest! {
+        /// Why: a node takes a batch's identity from the parsed batch, once, where it hashed
+        /// the bytes again: the ack must name the same identity the sender computes of them,
+        /// whatever the batch's header says.
+        #[test]
+        fn a_parsed_batch_names_its_bytes_as_their_sender_does(
+            seq in 0..1000u64,
+            events in prop::collection::vec((any::<u64>(), prop::collection::vec(any::<u8>(), 0..40)), 1..5),
+            compressed in any::<bool>(),
+            forged in prop::option::of(1..u64::MAX),
+        ) {
+            let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+            let kvs: Vec<(u64, &[u8], &[u8])> = events.iter().map(|(t, p)| (*t, &b"k"[..], &p[..])).collect();
+            let plain: Vec<(u64, &[u8])> = events.iter().map(|(t, p)| (*t, &p[..])).collect();
+            let mut b = match compressed {
+                true => Batch::encode_compressed(&log, seq, &kvs).unwrap(),
+                false => Batch::encode(&log, seq, &plain).unwrap(),
+            };
+            // (a header that names another identity, as a rewrite's: magic, two 1-byte
+            // strings, epoch, first_seq, count, then the identity)
+            if let Some(id) = forged {
+                let mut f = b[..b.len() - 4].to_vec();
+                f[30..38].copy_from_slice(&id.to_le_bytes());
+                let crc = crc32c::crc32c(&f);
+                f.extend_from_slice(&crc.to_le_bytes());
+                b = Bytes::from(f);
+            }
+            let parsed = Batch::parse(b.clone()).unwrap();
+            prop_assert_eq!(parsed.sent_ident(), batch_ident(&b));
+            prop_assert_eq!(parsed.ident(), forged.unwrap_or(batch_ident(&b)));
+            prop_assert_eq!(parsed.sent_ident(), batch_ident(&b));
+        }
+
+        /// Why: a node writes a replicate frame's parts to a peer without putting them
+        /// together: what the peer reads is the frame of one buffer, and no batch is copied.
+        #[test]
+        fn a_replicate_frame_s_parts_are_its_body_and_share_its_batches(
+            origin in any::<u32>(),
+            batches in prop::collection::vec((prop::collection::vec(any::<u8>(), 1..60), any::<u64>()), 0..6),
+        ) {
+            let batches: Vec<(Bytes, u64)> = batches.into_iter().map(|(b, t)| (b.into(), t)).collect();
+            let of = || batches.iter().map(|(b, t)| (b, *t));
+            let parts = encode_replicate_timed_parts(origin, of().collect::<Vec<_>>());
+            prop_assert_eq!(&parts.concat()[..], &encode_replicate_timed(origin, of())[..]);
+            for (b, _) in &batches {
+                prop_assert!(parts.iter().any(|p| p.as_ptr() == b.as_ptr() && p.len() == b.len()));
+            }
+        }
+
         /// Why: a list that lost the one before it on the way has a node that skipped that one
         /// settle without its nodes (OwnedConfig rule `skip_learns`). The two lists' fields have
         /// one set of names: neither may read as the other's. And while a cluster is upgraded, a
