@@ -1,13 +1,11 @@
 //! What a file of the table may make the export allocate. A file comes from a store others can
 //! write, so no size it declares is taken before it is held against the file and a bound:
 //!
-//!   Avro     `avro_plain`: every declared length within the file, deflate blocks inflated to
-//!            `INFLATED_BYTES` in all; `apache-avro` then reads stored blocks alone
+//!   Avro     `leader0_tables::avro`, which inflates a file's deflated blocks to
+//!            `INFLATED_BYTES` in all and its values to `FILE_BYTES`
 //!   Parquet  `leader0_tables::reader`, which holds every page's sizes and counts to `PAGE_BOUND`
 //!            and a file's decoded total to `decoded_bound` as it reads
 
-use anyhow::{Context, Result, bail, ensure};
-use apache_avro::Schema;
 use leader0_tables::reader::{NAME_BYTES, VALUE_BYTES};
 
 use super::Column;
@@ -22,9 +20,6 @@ pub(super) const FILE_BYTES: u64 = 1 << 30;
 const FILE_RATIO: u64 = 128;
 /// ... and no more than this, whatever its size: its rows are held in memory at once.
 const FILE_CEILING: u64 = 8 << 30;
-/// The most entries an Avro header's metadata may have (Iceberg's have under ten): each takes
-/// 16 times what the shortest takes of the file.
-const AVRO_HEADER_ENTRIES: usize = 1024;
 /// What an event is counted besides its values.
 const ROW_BYTES: u64 = 128;
 
@@ -32,19 +27,6 @@ const ROW_BYTES: u64 = 128;
 pub(super) fn decoded_bound(len: usize) -> u64 {
     let scaled = (len as u64).saturating_mul(FILE_RATIO);
     scaled.clamp(FILE_BYTES, FILE_CEILING)
-}
-
-/// What is left of a bound.
-#[derive(Debug)]
-pub(super) struct Budget {
-    left: u64,
-    bound: u64,
-}
-
-impl Budget {
-    pub(super) fn new(bound: u64) -> Self {
-        Budget { left: bound, bound }
-    }
 }
 
 /// What a file this node writes holds of events at most, a commit's and a compaction's: half
@@ -129,235 +111,11 @@ pub fn split_by<T>(items: Vec<T>, limit: u64, bytes: impl Fn(&T) -> u64) -> Vec<
     files
 }
 
-// ---- Avro object container files ----
-
-/// A `long` as Avro writes it (a zigzag varint), taken from `b`.
-fn long(b: &mut &[u8]) -> Option<i64> {
-    let mut v = 0u64;
-    for shift in (0..64).step_by(7) {
-        let (&byte, rest) = b.split_first()?;
-        *b = rest;
-        v |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some((v >> 1) as i64 ^ -((v & 1) as i64));
-        }
-    }
-    None
-}
-
-/// A length and as many bytes, taken from `b`: no more than are there.
-fn sized<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let n = usize::try_from(long(b)?).ok()?;
-    let (x, rest) = b.split_at_checked(n)?;
-    *b = rest;
-    Some(x)
-}
-
-fn put_long(out: &mut Vec<u8>, v: i64) {
-    let mut v = ((v << 1) ^ (v >> 63)) as u64;
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn put_sized(out: &mut Vec<u8>, b: &[u8]) {
-    put_long(out, b.len() as i64);
-    out.extend_from_slice(b);
-}
-
-/// An Avro file as `avro_plain` leaves it: its bytes, and each block's value count and place.
-#[derive(Debug)]
-pub(super) struct Plain {
-    pub(super) bytes: Vec<u8>,
-    pub(super) blocks: Vec<(u64, std::ops::Range<usize>)>,
-}
-
-/// The Avro file `file` with its blocks stored, deflated ones inflated to `cap` bytes in all:
-/// what `apache-avro` is handed. It takes a length at its word (it allocates a block, or a
-/// header's value, to 512 MiB before it reads it) and inflates each block to as much again, so
-/// every length is held here against the file, and every block against the cap. A block holds
-/// no more values than bytes.
-pub(super) fn avro_plain(file: &[u8], cap: usize) -> Result<Plain> {
-    const CUT: &str = "an Avro file cut short, or one that declares more bytes than it has";
-    let mut b = file
-        .strip_prefix(b"Obj\x01")
-        .context("not an Avro object container file")?;
-    let mut meta: Vec<(&[u8], &[u8])> = vec![];
-    loop {
-        let mut n = long(&mut b).context(CUT)?;
-        if n == 0 {
-            break;
-        }
-        // (a negative count is followed by the block's length in bytes)
-        if n < 0 {
-            long(&mut b).context(CUT)?;
-            n = n.checked_neg().context(CUT)?;
-        }
-        for _ in 0..n {
-            ensure!(
-                meta.len() < AVRO_HEADER_ENTRIES,
-                "an Avro file of more than {AVRO_HEADER_ENTRIES} header entries"
-            );
-            meta.push((sized(&mut b).context(CUT)?, sized(&mut b).context(CUT)?));
-        }
-    }
-    let codecs: Vec<&[u8]> = (meta.iter())
-        .filter(|(k, _)| *k == b"avro.codec")
-        .map(|(_, v)| *v)
-        .collect();
-    let deflate = match codecs[..] {
-        [] | [b"null"] => false,
-        [b"deflate"] => true,
-        _ => bail!("an Avro codec this node does not read: null or deflate, named once"),
-    };
-    let (sync, mut b) = b.split_first_chunk::<16>().context(CUT)?;
-    let mut out = b"Obj\x01".to_vec();
-    meta.retain(|(k, _)| *k != b"avro.codec");
-    if !meta.is_empty() {
-        put_long(&mut out, meta.len() as i64);
-        for (k, v) in meta {
-            put_sized(&mut out, k);
-            put_sized(&mut out, v);
-        }
-    }
-    put_long(&mut out, 0);
-    out.extend_from_slice(sync);
-    let mut inflated = 0;
-    let mut blocks = vec![];
-    while !b.is_empty() {
-        let values = long(&mut b).context(CUT)?;
-        let block = sized(&mut b).context(CUT)?;
-        let (mark, rest) = b.split_first_chunk::<16>().context(CUT)?;
-        ensure!(mark == sync, "an Avro block without the file's sync marker");
-        b = rest;
-        let stored = if deflate {
-            let plain = miniz_oxide::inflate::decompress_to_vec_with_limit(block, cap - inflated)
-                .map_err(|e| match e.status {
-                miniz_oxide::inflate::TINFLStatus::HasMoreOutput => anyhow::anyhow!(
-                    "an Avro file whose blocks inflate past the {cap} bytes they may"
-                ),
-                status => anyhow::anyhow!("a damaged deflated Avro block: {status:?}"),
-            })?;
-            inflated += plain.len();
-            std::borrow::Cow::Owned(plain)
-        } else {
-            std::borrow::Cow::Borrowed(block)
-        };
-        ensure!(
-            usize::try_from(values).is_ok_and(|n| n <= stored.len()),
-            "an Avro block of {} bytes that says it holds {values} values",
-            stored.len()
-        );
-        put_long(&mut out, values);
-        put_sized(&mut out, &stored);
-        blocks.push((values as u64, out.len() - stored.len()..out.len()));
-        out.extend_from_slice(sync);
-    }
-    Ok(Plain { bytes: out, blocks })
-}
-
-/// Holds a block of `values` values of `schema` to its bytes, before `apache-avro` reads it:
-/// that crate allocates a `fixed`'s size and a count's items before the bytes are there, and
-/// reads a union or a boolean past the end as null. So every value is read here, strictly, and
-/// the block holds them and nothing more. (`schema` holds no reference, and no field or item
-/// of no bytes: `avro_reader`. The recursion is the schema's depth.)
-pub(super) fn avro_block(
-    schema: &Schema,
-    values: u64,
-    budget: &mut Budget,
-    mut block: &[u8],
-) -> Result<()> {
-    for _ in 0..values {
-        let read = avro_value(schema, &mut block, budget);
-        ensure!(
-            budget.left > 0,
-            "a file of the table that decodes past the {} bytes it may",
-            budget.bound
-        );
-        read.context("an Avro block cut short, or one whose values are not what its schema says")?;
-    }
-    ensure!(block.is_empty(), "an Avro block of bytes past its values");
-    Ok(())
-}
-
-/// One value of `s`, passed over and charged what `apache-avro` holds of it: a value, and a
-/// record's copy of its fields' names. A budget spent is left at none.
-fn avro_value(s: &Schema, b: &mut &[u8], budget: &mut Budget) -> Option<()> {
-    let names = match s {
-        Schema::Record(r) => r.fields.iter().map(|f| f.name.len() as u64).sum(),
-        _ => 0,
-    };
-    budget.left = budget
-        .left
-        .saturating_sub(VALUE_BYTES.saturating_add(names));
-    (budget.left > 0).then_some(())?;
-    let fixed = |b: &mut &[u8], n: usize| -> Option<()> {
-        *b = b.get(n..)?;
-        Some(())
-    };
-    match s {
-        Schema::Null => Some(()),
-        Schema::Boolean => {
-            let (&v, rest) = b.split_first()?;
-            *b = rest;
-            (v <= 1).then_some(())
-        }
-        Schema::Int
-        | Schema::Long
-        | Schema::Date
-        | Schema::TimeMillis
-        | Schema::TimeMicros
-        | Schema::TimestampMillis
-        | Schema::TimestampMicros
-        | Schema::TimestampNanos
-        | Schema::LocalTimestampMillis
-        | Schema::LocalTimestampMicros
-        | Schema::LocalTimestampNanos
-        | Schema::Enum(_) => long(b).map(drop),
-        Schema::Float => fixed(b, 4),
-        Schema::Double => fixed(b, 8),
-        Schema::Bytes | Schema::String => sized(b).map(drop),
-        Schema::Fixed(f) => fixed(b, f.size),
-        Schema::Union(u) => {
-            let at = usize::try_from(long(b)?).ok()?;
-            avro_value(u.variants().get(at)?, b, budget)
-        }
-        Schema::Record(r) => (r.fields.iter()).try_for_each(|f| avro_value(&f.schema, b, budget)),
-        Schema::Array(a) => avro_items(b, |b| avro_value(&a.items, b, budget)),
-        Schema::Map(m) => avro_items(b, |b| {
-            sized(b)?;
-            avro_value(&m.types, b, budget)
-        }),
-        // (the other logical types: none in a manifest)
-        _ => None,
-    }
-}
-
-/// An array's or a map's blocks of items, each item `item`, to the block of none.
-fn avro_items(b: &mut &[u8], mut item: impl FnMut(&mut &[u8]) -> Option<()>) -> Option<()> {
-    loop {
-        let mut n = long(b)?;
-        if n == 0 {
-            return Some(());
-        }
-        // (a negative count is followed by the block's length in bytes)
-        if n < 0 {
-            long(b)?;
-            n = n.checked_neg()?;
-        }
-        for _ in 0..n {
-            let before = b.len();
-            item(b)?;
-            (b.len() < before).then_some(())?;
-        }
-    }
-}
-
 #[cfg(test)]
 mod props {
-    use super::super::iceberg::{ManifestFileAvro, read_manifest_list_bytes};
+    use super::super::iceberg::{
+        ManifestFileAvro, read_manifest_list_bytes, write_manifest_list_bytes,
+    };
     use super::super::{
         Column, Kind, Limits, Row, Source, Val, live_files, live_files_iceberg, rows_of,
         rows_within, scan, scan_iceberg, un_uri, write_rows,
@@ -365,7 +123,6 @@ mod props {
     use super::*;
     use crate::node::{LocalNode, NodeConfig, StreamConfig};
     use crate::proto::{Batch, LogId};
-    use apache_avro::{Codec, DeflateSettings, Schema, Writer};
     use proptest::prelude::*;
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -389,27 +146,28 @@ mod props {
         }
     }
 
-    /// A manifest list of `n` entries of one path of `len` bytes, its blocks deflated.
-    fn deflated(n: usize, len: usize) -> Vec<u8> {
-        let schema = Schema::parse_str(super::super::iceberg::MANIFEST_LIST_SCHEMA).unwrap();
-        let codec = Codec::Deflate(DeflateSettings::default());
-        let mut w = Writer::with_codec(&schema, Vec::new(), codec).unwrap();
-        let v = apache_avro::to_value(entry("a".repeat(len))).unwrap();
-        let v = v.resolve(&schema).unwrap();
-        for _ in 0..n {
-            w.append_value_ref(&v).unwrap();
-        }
-        w.into_inner().unwrap()
-    }
-
-    /// Why: a deflated block of a few hundred kilobytes inflated to whatever `apache-avro`
-    /// takes, 512 MiB a block, and a file's blocks to their sum.
+    /// Why: a deflated block of a few hundred kilobytes inflates to whatever its reader takes,
+    /// and a file's blocks to their sum.
     #[test]
     fn a_manifest_list_that_inflates_past_its_bound_is_refused() {
-        let file = deflated(200, 1 << 20);
+        use apache_avro::{Codec, DeflateSettings, Reader, Writer};
+        let stored = write_manifest_list_bytes(1, None, 1, &[entry("a".repeat(1 << 20))]).unwrap();
+        let mut r = Reader::new(&stored[..]).unwrap();
+        let schema = r.writer_schema().clone();
+        let one = r.next().unwrap().unwrap();
+        let codec = Codec::Deflate(DeflateSettings::default());
+        let of = |n: usize| {
+            let mut w = Writer::with_codec(&schema, vec![], codec).unwrap();
+            for _ in 0..n {
+                w.append_value_ref(&one).unwrap();
+            }
+            w.into_inner().unwrap()
+        };
+        assert_eq!(read_manifest_list_bytes(&of(100)).unwrap().len(), 100);
+        let file = of(200);
         assert!(file.len() < 1 << 20, "{}", file.len());
         let err = read_manifest_list_bytes(&file).unwrap_err();
-        assert!(format!("{err:#}").contains("past"), "{err:#}");
+        assert!(format!("{err:#}").contains("inflate past"), "{err:#}");
     }
 
     fn row(payload: Vec<u8>, cols: Vec<Option<Val>>) -> Row {
@@ -593,109 +351,6 @@ mod props {
         node.export_pass_at(crate::store::now_ms()).await.unwrap();
     }
 
-    // ---- Avro ----
-
-    /// An Avro file of the metadata `meta` and the blocks (their value counts and bytes).
-    fn avro(meta: &[(&str, &[u8])], blocks: &[(i64, &[u8])]) -> Vec<u8> {
-        let mut f = b"Obj\x01".to_vec();
-        if !meta.is_empty() {
-            put_long(&mut f, meta.len() as i64);
-            for (k, v) in meta {
-                put_sized(&mut f, k.as_bytes());
-                put_sized(&mut f, v);
-            }
-        }
-        put_long(&mut f, 0);
-        f.extend([9; 16]);
-        for (n, b) in blocks {
-            put_long(&mut f, *n);
-            put_sized(&mut f, b);
-            f.extend([9; 16]);
-        }
-        f
-    }
-
-    fn not(file: &[u8], why: &str) {
-        let err = avro_plain(file, 100).unwrap_err();
-        assert!(format!("{err:#}").contains(why), "{err:#}");
-    }
-
-    /// Why: `apache-avro` allocates each length it reads before the bytes it is for, and each
-    /// deflated block to 512 MiB.
-    #[test]
-    fn an_avro_file_that_declares_more_than_it_has_is_refused() {
-        let deflated = |raw: &[u8]| miniz_oxide::deflate::compress_to_vec(raw, 6);
-        let codec: &[(&str, &[u8])] = &[("avro.codec", b"deflate")];
-        let block = deflated(&[1; 60]);
-        let good = avro(codec, &[(1, &block)]);
-        assert_eq!(
-            avro_plain(&good, 100).unwrap().bytes,
-            avro(&[], &[(1, &[1; 60])])
-        );
-        // (two blocks, each within the bound, past it together)
-        not(&avro(codec, &[(1, &block), (1, &block)]), "past the 100");
-        not(&avro(codec, &[(1, b"\xff\xff")]), "damaged deflated");
-        not(&avro(codec, &[(61, &block)]), "says it holds 61");
-        not(&avro(&[], &[(-1, b"x")]), "says it holds -1");
-        for c in [b"zstandard".as_slice(), b"snappy"] {
-            not(&avro(&[("avro.codec", c)], &[]), "codec");
-        }
-        let twice: &[(&str, &[u8])] = &[("avro.codec", b"null"), ("avro.codec", b"deflate")];
-        not(&avro(twice, &[]), "codec");
-        not(b"Obj\x02", "not an Avro");
-        // (a block, a key and a map of 500 MB in a file of bytes)
-        let mut huge = avro(&[], &[]);
-        put_long(&mut huge, 1);
-        put_long(&mut huge, 500 << 20);
-        not(&huge, "declares more");
-        let mut key = b"Obj\x01\x02".to_vec();
-        put_long(&mut key, 500 << 20);
-        not(&key, "declares more");
-        let mut map = b"Obj\x01".to_vec();
-        put_long(&mut map, 500 << 20);
-        not(&map, "declares more");
-        let mut marker = good.clone();
-        *marker.last_mut().unwrap() ^= 1;
-        not(&marker, "sync marker");
-        // (a map block written with its length, its count negative)
-        let mut sized_map = b"Obj\x01".to_vec();
-        put_long(&mut sized_map, -1);
-        put_long(&mut sized_map, 16);
-        put_sized(&mut sized_map, b"avro.codec");
-        put_sized(&mut sized_map, b"null");
-        put_long(&mut sized_map, 0);
-        sized_map.extend([9; 16]);
-        assert_eq!(avro_plain(&sized_map, 100).unwrap().bytes, avro(&[], &[]));
-    }
-
-    proptest! {
-        /// Why: what `apache-avro` reads of a rewritten file must be what the file holds,
-        /// deflated or stored, and no damage may panic.
-        #[test]
-        fn an_avro_file_s_blocks_come_back_stored(
-            blocks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..200), 0..5),
-            at in any::<prop::sample::Index>(),
-            bit in 0u8..8,
-        ) {
-            let user: (&str, &[u8]) = ("k", b"v");
-            let stored: Vec<(i64, &[u8])> = blocks.iter().map(|b| (1, &b[..])).collect();
-            let plain = avro(&[user], &stored);
-            prop_assert_eq!(&avro_plain(&plain, 0).unwrap().bytes, &plain);
-            let packed: Vec<Vec<u8>> = (blocks.iter())
-                .map(|b| miniz_oxide::deflate::compress_to_vec(b, 6))
-                .collect();
-            let packed: Vec<(i64, &[u8])> = packed.iter().map(|b| (1, &b[..])).collect();
-            let file = avro(&[user, ("avro.codec", b"deflate")], &packed);
-            prop_assert_eq!(&avro_plain(&file, 1000).unwrap().bytes, &plain);
-            let _ = avro_plain(&file[..at.index(file.len())], 1000);
-            let mut bad = file.clone();
-            bad[at.index(file.len())] ^= 1 << bit;
-            if let Ok(got) = avro_plain(&bad, 1000) {
-                prop_assert!(got.bytes.len() <= bad.len() + 1000 + 64);
-            }
-        }
-    }
-
     /// Why (independent review): a list's or a map's dictionary-encoded values were each
     /// charged the dictionary's longest, so one long value made the node refuse its own file.
     #[test]
@@ -862,76 +517,6 @@ mod props {
         }
     }
 
-    /// Why (independent review): a header of empty entries took 16 times its bytes.
-    #[test]
-    fn an_avro_header_of_many_entries_is_refused() {
-        let meta: Vec<(&str, &[u8])> = vec![("", b""); 2000];
-        not(&avro(&meta, &[]), "header entries");
-    }
-
-    /// A manifest list of `schema` and one block of `values` values, `block`.
-    fn listed(schema: &str, values: i64, block: &[u8]) -> Vec<u8> {
-        avro(&[("avro.schema", schema.as_bytes())], &[(values, block)])
-    }
-
-    /// Why (independent review): `apache-avro` allocates a `fixed`'s size before it reads
-    /// it (an abort), reads a union or a boolean past a block's end as null (values no byte
-    /// is for), and builds a value for a field no byte encodes.
-    #[test]
-    fn an_avro_block_is_read_only_as_its_schema_and_bytes_say() {
-        let refused = |file: Vec<u8>, why: &str| {
-            let err = read_manifest_list_bytes(&file).unwrap_err();
-            assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
-        };
-        let record = |field: &str| {
-            format!(r#"{{"type":"record","name":"o","fields":[{{"name":"a","type":{field}}}]}}"#)
-        };
-        let huge = record(r#"{"type":"fixed","name":"f","size":4611686018427387904}"#);
-        refused(listed(&huge, 1, b"x"), "cut short");
-        let unions = record(r#"{"type":"array","items":["null","long"]}"#);
-        let mut claim = vec![];
-        put_long(&mut claim, 1000);
-        refused(listed(&unions, 1, &claim), "cut short");
-        let nulls = r#"{"type":"record","name":"o","fields":
-            [{"name":"a","type":"long"},{"name":"b","type":"null"}]}"#;
-        refused(listed(nulls, 1, b"x"), "no bytes encode");
-    }
-
-    /// Why: a block is passed over by its schema, whatever shapes a writer's holds (floats,
-    /// maps, a null branch, a count with its block's length); a logical type no manifest
-    /// has is refused, not guessed at.
-    #[test]
-    fn an_avro_value_of_each_shape_is_passed_over() {
-        let schema = Schema::parse_str(
-            r#"{"type":"record","name":"o","fields":[
-                {"name":"f","type":"float"},{"name":"d","type":"double"},
-                {"name":"m","type":{"type":"map","values":"long"}},
-                {"name":"u","type":["null","long"]},
-                {"name":"a","type":{"type":"array","items":"long"}}]}"#,
-        )
-        .unwrap();
-        let mut b = vec![0; 12];
-        put_long(&mut b, 1);
-        put_sized(&mut b, b"k");
-        put_long(&mut b, 7);
-        put_long(&mut b, 0);
-        put_long(&mut b, 0); // the union's null
-        put_long(&mut b, -2); // two items, their length in bytes next
-        put_long(&mut b, 2);
-        put_long(&mut b, 1);
-        put_long(&mut b, 2);
-        put_long(&mut b, 0);
-        avro_block(&schema, 1, &mut Budget::new(FILE_BYTES), &b).unwrap();
-        for cut in 0..b.len() {
-            assert!(
-                avro_block(&schema, 1, &mut Budget::new(FILE_BYTES), &b[..cut]).is_err(),
-                "{cut}"
-            );
-        }
-        let uuid = Schema::parse_str(r#"{"type":"string","logicalType":"uuid"}"#).unwrap();
-        assert!(avro_block(&uuid, 1, &mut Budget::new(FILE_BYTES), b"\x02x").is_err());
-    }
-
     /// Why: what a compaction counts is what keeps a file readable: each term, to the byte.
     #[test]
     fn what_events_are_counted_is_exact() {
@@ -954,25 +539,6 @@ mod props {
         let body = text(r.key.len()) + text(7);
         let values = text(3) + 64 + 64 + 66 + 64 + 131;
         assert_eq!(events_bytes(&[r], &[]), fixed + body + values);
-    }
-
-    /// Why: a count with its block's length, a fixed and an item of no bytes, each as the
-    /// format has them.
-    #[test]
-    fn avro_items_are_counted_apart_from_their_bytes() {
-        let strings = Schema::parse_str(r#"{"type":"array","items":"string"}"#).unwrap();
-        // (-2 items, of 4 bytes)
-        avro_block(
-            &strings,
-            1,
-            &mut Budget::new(FILE_BYTES),
-            &[3, 8, 2, b'a', 2, b'b', 0],
-        )
-        .unwrap();
-        let fixed = Schema::parse_str(r#"{"type":"fixed","name":"f","size":3}"#).unwrap();
-        avro_block(&fixed, 1, &mut Budget::new(FILE_BYTES), b"abc").unwrap();
-        let nulls = Schema::parse_str(r#"{"type":"array","items":"null"}"#).unwrap();
-        assert!(avro_block(&nulls, 1, &mut Budget::new(FILE_BYTES), &[4, 0]).is_err());
     }
 
     /// Why: files merge up to exactly what a compaction takes, and any number of them.
@@ -1008,24 +574,6 @@ mod props {
         let rows = vec![row(vec![7; 150 << 20], vec![])];
         let file = write_rows(&rows, &[], 1).unwrap();
         assert_eq!(rows_of(file.into()).unwrap(), rows);
-    }
-
-    /// Why (independent review): `apache-avro` copies a record's field names into every value
-    /// of it, so a long name is memory a block's values multiply.
-    #[test]
-    fn a_long_avro_field_name_is_charged_each_record() {
-        let schema = Schema::parse_str(&format!(
-            r#"{{"type":"array","items":{{"type":"record","name":"o","fields":
-                [{{"name":"{}","type":"boolean"}}]}}}}"#,
-            "n".repeat(1 << 20),
-        ))
-        .unwrap();
-        let mut b = vec![];
-        put_long(&mut b, 20_000);
-        b.extend([0; 20_000]);
-        put_long(&mut b, 0);
-        let err = avro_block(&schema, 1, &mut Budget::new(FILE_BYTES), &b).unwrap_err();
-        assert!(format!("{err:#}").contains("decodes past"), "{err:#}");
     }
 
     /// Why (independent review): a null value is held as a value, so a file of many null
@@ -1149,23 +697,5 @@ mod props {
         append(&node, 1).await;
         assert_eq!(rows("delta", &url).await, 2);
         assert_eq!(x.stats.skipped.load(Relaxed), 0);
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// An Avro length of any bytes, up to 12: no panic, and what it takes was there.
-    #[kani::proof]
-    #[kani::unwind(13)]
-    fn any_avro_length_takes_no_more_than_is_there() {
-        let b: [u8; 12] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= b.len());
-        let mut rest = &b[..len];
-        if let Some(x) = sized(&mut rest) {
-            assert!(x.len() + rest.len() < len);
-        }
     }
 }

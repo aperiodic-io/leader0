@@ -13,7 +13,7 @@ version.workspace = true
 test-util = []
 # The derived Parquet + Delta Log export (`export`), with `leader0-tables`: off by
 # default (its build time and size); leader0-cluster's `export` turns it on for the binary.
-export = ["dep:leader0-tables", "dep:apache-avro", "dep:miniz_oxide"]
+export = ["dep:leader0-tables"]
 fuzz = ["export"]
 # The Enterprise edition's defaults (three copies of a stream: `node::copies`); leader0-cluster's
 # `enterprise` turns it on.
@@ -54,15 +54,12 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 litemap = "0.8"
 # (the object store by the names the code calls it: crates/object)
 object_store = { package = "leader0-object", path = "../object" }
-# (Iceberg v2 manifests and manifest lists are Avro object container files)
-apache-avro = { version = "0.22.0", default-features = false, optional = true }
-# (a deflated Avro block, inflated to a bound before `apache-avro` sees it)
-miniz_oxide = { version = "0.9.1", optional = true }
 # (an exported message's hash, BLAKE3-128 of its role and content)
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-# (the reference: what the export wrote and read, by another reader; no `arrow`)
+# (the references: what the export wrote and read, by other readers; no `arrow`)
+apache-avro = { version = "0.22.0", default-features = false }
 parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"] }
 proptest = "1"
 tempfile = "3"

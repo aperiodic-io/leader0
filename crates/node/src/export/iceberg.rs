@@ -6,8 +6,7 @@
 //! Delta path; a refused create reads the winner and retries unless a log this node read moved.
 use super::bounds;
 use super::*;
-use apache_avro::types::Value as Avro;
-use apache_avro::{Reader as AvroReader, Schema as AvroSchema, Writer as AvroWriter};
+use leader0_tables::avro::{self, Value as Avro};
 
 const FORMAT_VERSION: u8 = 2;
 /// How many snapshots (and log entries) the metadata keeps: each holds every watermark, so
@@ -141,7 +140,7 @@ struct RefJson {
 
 // ---- Avro manifest list ----
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ManifestFileAvro {
     pub(super) manifest_path: String,
     pub(super) manifest_length: i64,
@@ -160,13 +159,11 @@ pub(super) struct ManifestFileAvro {
     pub(super) key_metadata: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct FieldSummaryAvro {
     contains_null: bool,
     contains_nan: Option<bool>,
-    #[serde(with = "apache_avro::serde::bytes_opt")]
     lower_bound: Option<Vec<u8>>,
-    #[serde(with = "apache_avro::serde::bytes_opt")]
     upper_bound: Option<Vec<u8>>,
 }
 
@@ -372,18 +369,7 @@ fn read_metadata_bytes(bytes: &[u8], cfg: &ExportConfig, location: &str) -> Resu
 
 // ---- Avro encoding ----
 
-fn record(pairs: Vec<(&str, Avro)>) -> Avro {
-    Avro::Record(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
-}
-
-fn opt(v: Option<Avro>) -> Avro {
-    match v {
-        Some(v) => Avro::Union(1, Box::new(v)),
-        None => Avro::Union(0, Box::new(Avro::Null)),
-    }
-}
-
-fn manifest_schema(parts: &[PartitionFieldJson]) -> Result<AvroSchema> {
+fn manifest_schema(parts: &[PartitionFieldJson]) -> String {
     let pfields = parts
         .iter()
         .map(|p| {
@@ -394,54 +380,8 @@ fn manifest_schema(parts: &[PartitionFieldJson]) -> Result<AvroSchema> {
         })
         .collect::<Vec<_>>()
         .join(",");
-    let schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int","field-id":0},{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},{"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},{"name":"file_sequence_number","type":["null","long"],"default":null,"field-id":4},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int","default":0,"field-id":134},{"name":"file_path","type":"string","field-id":100},{"name":"file_format","type":"string","field-id":101},{"name":"partition","type":{"type":"record","name":"r102","fields":[__PARTITION_FIELDS__]},"field-id":102},{"name":"record_count","type":"long","field-id":103},{"name":"file_size_in_bytes","type":"long","field-id":104},{"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int","field-id":117},{"name":"value","type":"long","field-id":118}]},"logicalType":"map"}],"default":null,"field-id":108},{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int","field-id":119},{"name":"value","type":"long","field-id":120}]},"logicalType":"map"}],"default":null,"field-id":109},{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110},{"name":"nan_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k138_v139","fields":[{"name":"key","type":"int","field-id":138},{"name":"value","type":"long","field-id":139}]},"logicalType":"map"}],"default":null,"field-id":137},{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int","field-id":126},{"name":"value","type":"bytes","field-id":127}]},"logicalType":"map"}],"default":null,"field-id":125},{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":131},{"name":"split_offsets","type":["null",{"type":"array","items":"long","element-id":133}],"default":null,"field-id":132},{"name":"equality_ids","type":["null",{"type":"array","items":"int","element-id":136}],"default":null,"field-id":135},{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140},{"name":"first_row_id","type":["null","long"],"default":null,"field-id":142},{"name":"referenced_data_file","type":["null","string"],"default":null,"field-id":143},{"name":"content_offset","type":["null","long"],"default":null,"field-id":144},{"name":"content_size_in_bytes","type":["null","long"],"default":null,"field-id":145}]},"field-id":2}]}"#
-    .replace("__PARTITION_FIELDS__", &pfields);
-    let mut schema = AvroSchema::parse_str(&schema)?;
-    mark_logical_maps(&mut schema)?;
-    Ok(schema)
-}
-
-/// apache-avro's text parser drops `logicalType: map` from array maps; the Iceberg Rust writer
-/// puts it there programmatically and readers (DuckDB) use it to type the map columns.
-fn mark_logical_maps(schema: &mut AvroSchema) -> Result<()> {
-    const MAPS: [&str; 6] = [
-        "column_sizes",
-        "value_counts",
-        "null_value_counts",
-        "nan_value_counts",
-        "lower_bounds",
-        "upper_bounds",
-    ];
-    fn walk(schema: &mut AvroSchema) -> Result<()> {
-        if let AvroSchema::Record(r) = schema {
-            for f in &mut r.fields {
-                if MAPS.contains(&f.name.as_str()) {
-                    if let AvroSchema::Union(u) = &f.schema {
-                        let variants = u.variants();
-                        if variants.len() == 2
-                            && let AvroSchema::Array(a) = &variants[1]
-                        {
-                            let mut a = a.clone();
-                            a.attributes.insert(
-                                "logicalType".into(),
-                                serde_json::Value::String("map".into()),
-                            );
-                            let union = apache_avro::schema::UnionSchema::new(vec![
-                                AvroSchema::Null,
-                                AvroSchema::Array(a),
-                            ])
-                            .expect("null and an array are distinct union variants");
-                            f.schema = AvroSchema::Union(union);
-                        }
-                    }
-                } else {
-                    walk(&mut f.schema)?;
-                }
-            }
-        }
-        Ok(())
-    }
-    walk(schema)
+    r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int","field-id":0},{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},{"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},{"name":"file_sequence_number","type":["null","long"],"default":null,"field-id":4},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int","default":0,"field-id":134},{"name":"file_path","type":"string","field-id":100},{"name":"file_format","type":"string","field-id":101},{"name":"partition","type":{"type":"record","name":"r102","fields":[__PARTITION_FIELDS__]},"field-id":102},{"name":"record_count","type":"long","field-id":103},{"name":"file_size_in_bytes","type":"long","field-id":104},{"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int","field-id":117},{"name":"value","type":"long","field-id":118}]},"logicalType":"map"}],"default":null,"field-id":108},{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int","field-id":119},{"name":"value","type":"long","field-id":120}]},"logicalType":"map"}],"default":null,"field-id":109},{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110},{"name":"nan_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k138_v139","fields":[{"name":"key","type":"int","field-id":138},{"name":"value","type":"long","field-id":139}]},"logicalType":"map"}],"default":null,"field-id":137},{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int","field-id":126},{"name":"value","type":"bytes","field-id":127}]},"logicalType":"map"}],"default":null,"field-id":125},{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":131},{"name":"split_offsets","type":["null",{"type":"array","items":"long","element-id":133}],"default":null,"field-id":132},{"name":"equality_ids","type":["null",{"type":"array","items":"int","element-id":136}],"default":null,"field-id":135},{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140},{"name":"first_row_id","type":["null","long"],"default":null,"field-id":142},{"name":"referenced_data_file","type":["null","string"],"default":null,"field-id":143},{"name":"content_offset","type":["null","long"],"default":null,"field-id":144},{"name":"content_size_in_bytes","type":["null","long"],"default":null,"field-id":145}]},"field-id":2}]}"#
+    .replace("__PARTITION_FIELDS__", &pfields)
 }
 
 fn partition_values(part: &Part, layout: &Layout) -> Vec<Option<String>> {
@@ -452,169 +392,186 @@ fn partition_values(part: &Part, layout: &Layout) -> Vec<Option<String>> {
         .collect()
 }
 
-fn entry_value(
+fn entry_value<'a>(
     status: i32,
     snapshot_id: Option<i64>,
     seq: Option<i64>,
     file_seq: Option<i64>,
-    file: &IceFile,
+    file: &'a IceFile,
     layout: &Layout,
-) -> Avro {
-    let parts = partition_values(&file.part, layout);
-    let partition = Avro::Record(
-        layout
-            .columns()
-            .into_iter()
-            .zip(parts)
-            .map(|(k, v)| (k, opt(v.map(Avro::String))))
-            .collect(),
-    );
-    let empty = || opt(Some(Avro::Array(vec![])));
-    let data_file = record(vec![
-        ("content", Avro::Int(0)),
-        ("file_path", Avro::String(file.uri.clone())),
-        ("file_format", Avro::String("PARQUET".into())),
-        ("partition", partition),
+) -> Avro<'a> {
+    let opt = |v: Option<i64>| Avro::maybe(v.map(Avro::Long));
+    let text = |v: String| Avro::Text(v.into());
+    let partition = (layout.columns().into_iter())
+        .zip(partition_values(&file.part, layout))
+        .map(|(k, v)| (k.into(), Avro::maybe(v.map(text))))
+        .collect();
+    let data_file = Avro::record(vec![
+        ("content", Avro::Long(0)),
+        ("file_path", Avro::Text(file.uri.as_str().into())),
+        ("file_format", Avro::Text("PARQUET".into())),
+        ("partition", Avro::Record(partition)),
         ("record_count", Avro::Long(file.rows as i64)),
         ("file_size_in_bytes", Avro::Long(file.size as i64)),
-        ("column_sizes", empty()),
-        ("value_counts", empty()),
-        ("null_value_counts", empty()),
-        ("nan_value_counts", empty()),
-        ("lower_bounds", empty()),
-        ("upper_bounds", empty()),
-        ("key_metadata", opt(None)),
-        ("split_offsets", opt(Some(Avro::Array(vec![Avro::Long(4)])))),
-        ("equality_ids", opt(None)),
-        ("sort_order_id", opt(None)),
-        ("first_row_id", opt(None)),
-        ("referenced_data_file", opt(None)),
-        ("content_offset", opt(None)),
-        ("content_size_in_bytes", opt(None)),
+        ("column_sizes", Avro::Array(vec![])),
+        ("value_counts", Avro::Array(vec![])),
+        ("null_value_counts", Avro::Array(vec![])),
+        ("nan_value_counts", Avro::Array(vec![])),
+        ("lower_bounds", Avro::Array(vec![])),
+        ("upper_bounds", Avro::Array(vec![])),
+        ("key_metadata", Avro::Null),
+        ("split_offsets", Avro::Array(vec![Avro::Long(4)])),
+        ("equality_ids", Avro::Null),
+        ("sort_order_id", Avro::Null),
+        ("first_row_id", Avro::Null),
+        ("referenced_data_file", Avro::Null),
+        ("content_offset", Avro::Null),
+        ("content_size_in_bytes", Avro::Null),
     ]);
-    record(vec![
-        ("status", Avro::Int(status)),
-        ("snapshot_id", opt(snapshot_id.map(Avro::Long))),
-        ("sequence_number", opt(seq.map(Avro::Long))),
-        ("file_sequence_number", opt(file_seq.map(Avro::Long))),
+    Avro::record(vec![
+        ("status", Avro::Long(status.into())),
+        ("snapshot_id", opt(snapshot_id)),
+        ("sequence_number", opt(seq)),
+        ("file_sequence_number", opt(file_seq)),
         ("data_file", data_file),
     ])
 }
 
 fn write_manifest_bytes(
-    schema: &AvroSchema,
+    schema: &str,
     table_schema: &SchemaJson,
     parts: &[PartitionFieldJson],
-    entries: &[Avro],
+    entries: &[Avro<'_>],
 ) -> Result<Vec<u8>> {
-    let mut w = AvroWriter::new(schema, Vec::new())?;
-    w.add_user_metadata("schema".into(), serde_json::to_vec(table_schema)?)?;
-    w.add_user_metadata("schema-id".into(), table_schema.schema_id.to_string())?;
-    w.add_user_metadata("partition-spec".into(), serde_json::to_vec(parts)?)?;
-    w.add_user_metadata("partition-spec-id".into(), "0")?;
-    w.add_user_metadata("format-version".into(), "2")?;
-    w.add_user_metadata("content".into(), "data")?;
-    for e in entries {
-        w.append_value_ref(e)?;
-    }
-    Ok(w.into_inner()?)
+    let meta = [
+        ("schema", serde_json::to_string(table_schema)?),
+        ("schema-id", table_schema.schema_id.to_string()),
+        ("partition-spec", serde_json::to_string(parts)?),
+        ("partition-spec-id", "0".into()),
+        ("format-version", "2".into()),
+        ("content", "data".into()),
+    ];
+    avro::write(schema, &meta, rand::random(), entries)
 }
 
-pub(super) const MANIFEST_LIST_SCHEMA: &str = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","field-id":517},{"name":"sequence_number","type":"long","field-id":515},{"name":"min_sequence_number","type":"long","field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_files_count","type":"int","field-id":504},{"name":"existing_files_count","type":"int","field-id":505},{"name":"deleted_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":519}]}"#;
+const MANIFEST_LIST_SCHEMA: &str = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","field-id":517},{"name":"sequence_number","type":"long","field-id":515},{"name":"min_sequence_number","type":"long","field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_files_count","type":"int","field-id":504},{"name":"existing_files_count","type":"int","field-id":505},{"name":"deleted_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":519}]}"#;
 
-fn write_manifest_list_bytes(
+pub(super) fn write_manifest_list_bytes(
     snapshot_id: i64,
     parent: Option<i64>,
     seq: i64,
     manifests: &[ManifestFileAvro],
 ) -> Result<Vec<u8>> {
-    let schema = AvroSchema::parse_str(MANIFEST_LIST_SCHEMA)?;
-    let mut w = AvroWriter::new(&schema, Vec::new())?;
-    w.add_user_metadata("snapshot-id".into(), snapshot_id.to_string())?;
-    let parent = parent.map_or_else(|| "null".into(), |p| p.to_string());
-    w.add_user_metadata("parent-snapshot-id".into(), parent)?;
-    w.add_user_metadata("sequence-number".into(), seq.to_string())?;
-    w.add_user_metadata("format-version".into(), "2")?;
-    for m in manifests {
-        let v = apache_avro::to_value(m)?.resolve(&schema)?;
-        w.append_value_ref(&v)?;
-    }
-    Ok(w.into_inner()?)
+    let meta = [
+        ("snapshot-id", snapshot_id.to_string()),
+        (
+            "parent-snapshot-id",
+            parent.map_or_else(|| "null".into(), |p| p.to_string()),
+        ),
+        ("sequence-number", seq.to_string()),
+        ("format-version", "2".into()),
+    ];
+    let manifests: Vec<Avro<'_>> = manifests.iter().map(ManifestFileAvro::value).collect();
+    avro::write(MANIFEST_LIST_SCHEMA, &meta, rand::random(), &manifests)
 }
 
-/// A reader of an Avro file from the store, its writer schema read (the header) and checked.
-///
-/// `apache-avro` decodes a value by the writer schema in the file's own header, by a recursion
-/// a level of the value: a schema that names a type and refers to it again (a record holding
-/// itself) nests a value as deep as its bytes go, and the stack overflowed, which aborts the
-/// process (code review of this change:
-/// `a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded`). Neither this
-/// node's manifests nor Iceberg's refer to a named type, so one that does is refused; without a
-/// reference a value nests no deeper than its schema, whose JSON `serde_json` reads to 128
-/// levels at most.
-fn avro_reader(bytes: &[u8]) -> Result<AvroReader<'static, std::io::Cursor<Vec<u8>>>> {
-    let plain = bounds::avro_plain(bytes, bounds::INFLATED_BYTES)?;
-    let reader = AvroReader::new(&plain.bytes[..])?;
-    let mut todo = vec![reader.writer_schema()];
-    while let Some(s) = todo.pop() {
-        match s {
-            AvroSchema::Ref { name } => bail!("an Avro schema that refers to {name}"),
-            AvroSchema::Record(r) => {
-                ensure!(
-                    r.fields.iter().all(|f| avro_min_bytes(&f.schema) > 0),
-                    "an Avro record of a field no bytes encode"
-                );
-                todo.extend(r.fields.iter().map(|f| &f.schema))
-            }
-            AvroSchema::Array(a) => {
-                ensure!(
-                    avro_min_bytes(&a.items) > 0,
-                    "an Avro array of items no bytes encode"
-                );
-                todo.push(&a.items)
-            }
-            AvroSchema::Map(m) => todo.push(&m.types),
-            AvroSchema::Union(u) => todo.extend(u.variants()),
-            _ => {}
-        }
+impl ManifestFileAvro {
+    /// It as `MANIFEST_LIST_SCHEMA` has it.
+    fn value(&self) -> Avro<'_> {
+        let int = |n: i32| Avro::Long(n.into());
+        let partitions = (self.partitions.as_ref())
+            .map(|p| Avro::Array(p.iter().map(FieldSummaryAvro::value).collect()));
+        Avro::record(vec![
+            (
+                "manifest_path",
+                Avro::Text(self.manifest_path.as_str().into()),
+            ),
+            ("manifest_length", Avro::Long(self.manifest_length)),
+            ("partition_spec_id", int(self.partition_spec_id)),
+            ("content", int(self.content)),
+            ("sequence_number", Avro::Long(self.sequence_number)),
+            ("min_sequence_number", Avro::Long(self.min_sequence_number)),
+            ("added_snapshot_id", Avro::Long(self.added_snapshot_id)),
+            ("added_files_count", int(self.added_files_count)),
+            ("existing_files_count", int(self.existing_files_count)),
+            ("deleted_files_count", int(self.deleted_files_count)),
+            ("added_rows_count", Avro::Long(self.added_rows_count)),
+            ("existing_rows_count", Avro::Long(self.existing_rows_count)),
+            ("deleted_rows_count", Avro::Long(self.deleted_rows_count)),
+            ("partitions", Avro::maybe(partitions)),
+            ("key_metadata", bytes(&self.key_metadata)),
+        ])
     }
-    let mut budget = bounds::Budget::new(bounds::FILE_BYTES);
-    for (values, at) in &plain.blocks {
-        let block = &plain.bytes[at.clone()];
-        bounds::avro_block(reader.writer_schema(), *values, &mut budget, block)?;
+
+    fn of(v: &Avro<'_>) -> Result<ManifestFileAvro> {
+        let long = |name| there(v.long(name)?, name);
+        let int = |name| i32::try_from(long(name)?).with_context(|| format!("{name} past an int"));
+        let partitions = v.items("partitions")?;
+        Ok(ManifestFileAvro {
+            manifest_path: there(v.text("manifest_path")?, "manifest_path")?.into(),
+            manifest_length: long("manifest_length")?,
+            partition_spec_id: int("partition_spec_id")?,
+            content: int("content")?,
+            sequence_number: long("sequence_number")?,
+            min_sequence_number: long("min_sequence_number")?,
+            added_snapshot_id: long("added_snapshot_id")?,
+            added_files_count: int("added_files_count")?,
+            existing_files_count: int("existing_files_count")?,
+            deleted_files_count: int("deleted_files_count")?,
+            added_rows_count: long("added_rows_count")?,
+            existing_rows_count: long("existing_rows_count")?,
+            deleted_rows_count: long("deleted_rows_count")?,
+            partitions: (partitions.map(|p| p.iter().map(FieldSummaryAvro::of).collect()))
+                .transpose()?,
+            key_metadata: v.bytes("key_metadata")?.map(Into::into),
+        })
     }
-    drop(reader);
-    Ok(AvroReader::new(std::io::Cursor::new(plain.bytes))?)
 }
 
-/// The fewest bytes a value of `s` encodes in. An array's items are counted by its blocks'
-/// counts, so where they take no bytes (null, a record of nulls, a fixed of none) a few bytes
-/// make as many values as a count says: a 126-byte manifest list took 1.8 GB (a second code
-/// review of this change; `apache-avro` bounds each array, not a value). An array of such
-/// items is refused (`avro_reader`), so a value holds no more items than its block has bytes,
-/// inflated: a file's deflated blocks inflate to `bounds::INFLATED_BYTES` in all (`avro_plain`).
-/// (`s` holds no reference, `avro_reader`, so the recursion is the schema's depth: its JSON's.)
-fn avro_min_bytes(s: &AvroSchema) -> usize {
-    use apache_avro::schema::InnerDecimalSchema;
-    match s {
-        AvroSchema::Null => 0,
-        AvroSchema::Record(r) => r.fields.iter().map(|f| avro_min_bytes(&f.schema)).sum(),
-        AvroSchema::Fixed(f) => f.size,
-        AvroSchema::Decimal(d) => match &d.inner {
-            InnerDecimalSchema::Fixed(f) => f.size,
-            InnerDecimalSchema::Bytes => 1,
-        },
-        // (a duration's 12 bytes, a varint, a length, a count, a union's index or a float: one
-        // at least, all a caller asks of these)
-        _ => 1,
+impl FieldSummaryAvro {
+    fn value(&self) -> Avro<'_> {
+        Avro::record(vec![
+            ("contains_null", Avro::Bool(self.contains_null)),
+            (
+                "contains_nan",
+                Avro::maybe(self.contains_nan.map(Avro::Bool)),
+            ),
+            ("lower_bound", bytes(&self.lower_bound)),
+            ("upper_bound", bytes(&self.upper_bound)),
+        ])
+    }
+
+    fn of(v: &Avro<'_>) -> Result<FieldSummaryAvro> {
+        Ok(FieldSummaryAvro {
+            contains_null: there(v.bool("contains_null")?, "contains_null")?,
+            contains_nan: v.bool("contains_nan")?,
+            lower_bound: v.bytes("lower_bound")?.map(Into::into),
+            upper_bound: v.bytes("upper_bound")?.map(Into::into),
+        })
     }
 }
+
+fn bytes(b: &Option<Vec<u8>>) -> Avro<'_> {
+    Avro::maybe(b.as_deref().map(Avro::Bytes))
+}
+
+/// A field no file of a table may leave null.
+fn there<T>(v: Option<T>, name: &str) -> Result<T> {
+    v.with_context(|| format!("an Avro record whose {name} is null or not there"))
+}
+
+/// What a manifest or a manifest list may make the node hold (`bounds`).
+const LIMITS: avro::Limits = avro::Limits {
+    inflated: bounds::INFLATED_BYTES,
+    // (twice, as a value is charged what it takes: at half as much each, an engine's manifests
+    // of many columns' metrics were read)
+    decoded: 2 * bounds::FILE_BYTES,
+};
 
 pub(super) fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileAvro>> {
-    let reader = avro_reader(bytes)?;
     let mut out = vec![];
-    for v in reader {
-        let m = apache_avro::from_value::<ManifestFileAvro>(&v?)?;
+    avro::read(bytes, LIMITS, |v| {
+        let m = ManifestFileAvro::of(&v)?;
         // (this node writes data manifests alone: one of deletes is not read as data)
         ensure!(
             m.content == 0,
@@ -623,48 +580,9 @@ pub(super) fn read_manifest_list_bytes(bytes: &[u8]) -> Result<Vec<ManifestFileA
             m.content
         );
         out.push(m);
-    }
+        Ok(())
+    })?;
     Ok(out)
-}
-
-fn avro_field<'a>(v: &'a Avro, name: &str) -> Result<&'a Avro> {
-    match v {
-        Avro::Record(fields) => fields
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v)
-            .with_context(|| format!("Avro record has no {name}")),
-        other => bail!("expected an Avro record, got {other:?}"),
-    }
-}
-
-fn un_union(v: &Avro) -> &Avro {
-    match v {
-        Avro::Union(_, inner) => inner,
-        v => v,
-    }
-}
-
-fn avro_str(v: &Avro) -> Result<String> {
-    match un_union(v) {
-        Avro::String(s) => Ok(s.clone()),
-        other => bail!("expected Avro string, got {other:?}"),
-    }
-}
-
-fn avro_i64(v: &Avro) -> Result<i64> {
-    match un_union(v) {
-        Avro::Long(n) => Ok(*n),
-        Avro::Int(n) => Ok(*n as i64),
-        other => bail!("expected Avro long, got {other:?}"),
-    }
-}
-
-fn avro_opt_i64(v: &Avro) -> Result<Option<i64>> {
-    match un_union(v) {
-        Avro::Null => Ok(None),
-        _ => Ok(Some(avro_i64(v)?)),
-    }
 }
 
 struct RawEntry {
@@ -679,50 +597,46 @@ struct RawEntry {
 }
 
 fn read_manifest_entries(bytes: &[u8], parts: &[PartitionFieldJson]) -> Result<Vec<RawEntry>> {
-    let reader = avro_reader(bytes)?;
     let mut out = vec![];
-    for v in reader {
-        let v = v?;
+    avro::read(bytes, LIMITS, |v| {
         // (0 EXISTING, 1 ADDED, 2 DELETED: any other is no status a live file is read by)
-        let status = avro_i64(avro_field(&v, "status")?)?;
+        let status = there(v.long("status")?, "status")?;
         ensure!(
             (0..=2).contains(&status),
             "an Avro manifest entry of status {status}"
         );
-        let status = status as i32;
-        let snapshot_id = avro_opt_i64(avro_field(&v, "snapshot_id")?)?;
-        let seq = avro_opt_i64(avro_field(&v, "sequence_number")?)?;
-        let file_seq = avro_opt_i64(avro_field(&v, "file_sequence_number")?)?;
-        let df = un_union(avro_field(&v, "data_file")?);
-        let uri = avro_str(avro_field(df, "file_path")?)?;
+        let file = v.field("data_file")?;
+        let uri = there(file.text("file_path")?, "file_path")?;
         // (a delete file, content 1 or 2, is not read as one of data)
-        let content = avro_i64(avro_field(df, "content")?)?;
+        let content = there(file.long("content")?, "content")?;
         ensure!(content == 0, "{uri}: a file of content {content}, not data");
-        let rows = u64::try_from(avro_i64(avro_field(df, "record_count")?)?)
-            .context("an Avro manifest record count outside a u64")?;
-        let size = u64::try_from(avro_i64(avro_field(df, "file_size_in_bytes")?)?)
-            .context("an Avro manifest file size outside a u64")?;
-        let p = un_union(avro_field(df, "partition")?);
-        let mut partition = vec![];
-        for pf in parts {
-            let val = un_union(avro_field(p, &pf.name)?);
-            partition.push(match val {
-                Avro::Null => None,
-                Avro::String(s) => Some(s.clone()),
-                other => bail!("partition field {} is not a string: {other:?}", pf.name),
-            });
-        }
+        let count = |name| {
+            u64::try_from(there(file.long(name)?, name)?)
+                .with_context(|| format!("an Avro manifest's {name} outside a u64"))
+        };
+        // (null is the manifest's own; one that is not there says nothing of the kind)
+        let own = |name| {
+            v.field(name)?;
+            v.long(name)
+        };
+        let partition = file.field("partition")?;
+        // (one that is not there is no null: its file would be another partition's)
+        let of = |f: &PartitionFieldJson| {
+            partition.field(&f.name)?;
+            Ok(partition.text(&f.name)?.map(Into::into))
+        };
         out.push(RawEntry {
-            status,
-            snapshot_id,
-            seq,
-            file_seq,
-            uri,
-            rows,
-            size,
-            partition,
+            status: status as i32,
+            snapshot_id: own("snapshot_id")?,
+            seq: own("sequence_number")?,
+            file_seq: own("file_sequence_number")?,
+            uri: uri.into(),
+            rows: count("record_count")?,
+            size: count("file_size_in_bytes")?,
+            partition: parts.iter().map(of).collect::<Result<_>>()?,
         });
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -1155,8 +1069,8 @@ impl<X: Ext> Exporter<X> {
         seq: i64,
         table_schema: &SchemaJson,
         parts: &[PartitionFieldJson],
-        avro_schema: &AvroSchema,
-        entries: &[Avro],
+        avro_schema: &str,
+        entries: &[Avro<'_>],
         files: &[&IceFile],
         existing: bool,
         min_seq: i64,
@@ -1223,7 +1137,7 @@ impl<X: Ext> Exporter<X> {
     ) -> Result<bool> {
         let cfg = &self.cfg;
         let (table_schema, parts, _) = schema_json(cfg)?;
-        let avro_schema = manifest_schema(&parts)?;
+        let avro_schema = manifest_schema(&parts);
         let layout = cfg.layout();
         // (a compaction moves no watermark: the rows a pass has read and not written are in no
         // file, and a mark past them would lose them with the pass, as Delta's `merge` has no `txn`)
@@ -1293,7 +1207,7 @@ impl<X: Ext> Exporter<X> {
                     continue;
                 }
                 let min_seq = survivors.iter().map(|e| e.seq).min().unwrap_or(new_seq);
-                let entries: Vec<Avro> = survivors
+                let entries: Vec<Avro<'_>> = survivors
                     .iter()
                     .map(|e| {
                         entry_value(
@@ -1329,7 +1243,7 @@ impl<X: Ext> Exporter<X> {
                 });
             }
             if !adds.is_empty() {
-                let entries: Vec<Avro> = adds
+                let entries: Vec<Avro<'_>> = adds
                     .iter()
                     .map(|f| entry_value(1, None, None, None, f, &layout))
                     .collect();
@@ -1972,7 +1886,7 @@ pub mod fuzz {
         let encoded = write_manifest_list_bytes(0, None, 0, &manifests)?;
         let back = read_manifest_list_bytes(&encoded)?;
         ensure!(
-            serde_json::to_value(&back)? == serde_json::to_value(&manifests)?,
+            back == manifests,
             "an Iceberg manifest list does not round-trip"
         );
         Ok(encoded)
@@ -2001,7 +1915,7 @@ pub mod fuzz {
                 )
             })
             .collect::<Vec<_>>();
-        let encoded = write_manifest_bytes(&manifest_schema(&parts)?, &schema, &parts, &values)?;
+        let encoded = write_manifest_bytes(&manifest_schema(&parts), &schema, &parts, &values)?;
         let back = read_manifest_entries(&encoded, &parts)?;
         let back_files = back
             .iter()
@@ -2765,8 +2679,7 @@ pub(super) mod model_iceberg {
                 // (a few bytes short of its length)
                 "manifest" => bytes[..bytes.len() - 3].to_vec(),
                 // (a valid list of no manifests: the header alone)
-                _ => AvroWriter::new(&AvroSchema::parse_str(MANIFEST_LIST_SCHEMA)?, Vec::new())?
-                    .into_inner()?,
+                _ => write_manifest_list_bytes(7, None, 3, &[])?,
             };
             std::fs::write(&cut, cutdown)?;
             let node = open().await?;
@@ -3002,7 +2915,7 @@ pub(super) mod model_iceberg {
         let (schema, parts, id) = schema_json(&cfg)?;
         assert_eq!(id, 13);
         assert_eq!(parts.len(), 4);
-        let avro_schema = manifest_schema(&parts)?;
+        let avro_schema = manifest_schema(&parts);
         let layout = cfg.layout();
         let part = Part {
             topic: "t".into(),
@@ -3038,38 +2951,13 @@ pub(super) mod model_iceberg {
             ],
         )?;
         assert_eq!(hourly.hr, Some(7));
-        fn field_mut<'a>(v: &'a mut Avro, name: &str) -> Option<&'a mut Avro> {
-            match v {
-                Avro::Record(fields) => fields.iter_mut().find(|(k, _)| k == name).map(|(_, v)| v),
-                _ => None,
-            }
-        }
-        fn topic_int(schema: &mut AvroSchema) -> Result<(), apache_avro::Error> {
-            if let AvroSchema::Record(r) = schema {
-                for f in &mut r.fields {
-                    if let AvroSchema::Record(record) = &mut f.schema {
-                        for sub in &mut record.fields {
-                            if sub.name == "partition"
-                                && let AvroSchema::Record(p) = &mut sub.schema
-                            {
-                                for pf in &mut p.fields {
-                                    if pf.name == "topic" {
-                                        pf.schema = AvroSchema::parse_str(r#"["null","int"]"#)?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok::<(), apache_avro::Error>(())
-        }
         let mut bad_entry = entry_value(1, None, None, None, &file, &layout);
-        let df = field_mut(&mut bad_entry, "data_file").unwrap();
-        let p = field_mut(df, "partition").unwrap();
-        *field_mut(p, "topic").unwrap() = opt(Some(Avro::Int(7)));
-        let mut bad_schema = avro_schema.clone();
-        topic_int(&mut bad_schema).unwrap();
+        let df = field_mut(&mut bad_entry, "data_file");
+        let p = field_mut(df, "partition");
+        *field_mut(p, "topic") = Avro::Long(7);
+        let topic = r#"{"name":"topic","type":["null","string"]"#;
+        assert!(avro_schema.contains(topic));
+        let bad_schema = avro_schema.replace(topic, r#"{"name":"topic","type":["null","int"]"#);
         let bad_bytes = write_manifest_bytes(&bad_schema, &schema, &parts, &[bad_entry])?;
         assert!(read_manifest_entries(&bad_bytes, &parts).is_err());
         let list = write_manifest_list_bytes(
@@ -3121,15 +3009,7 @@ pub(super) mod model_iceberg {
         assert!(
             part_from_values(&cfg, &[Some("t".into()), None, Some("2020-01-01".into())]).is_err()
         );
-        assert_eq!(avro_opt_i64(&Avro::Long(3))?, Some(3));
         assert!(!schema.fields.is_empty());
-        assert!(avro_field(&Avro::Null, "x").is_err());
-        assert!(avro_str(&Avro::Null).is_err());
-        assert!(avro_i64(&Avro::Null).is_err());
-        assert!(avro_opt_i64(&Avro::Null).unwrap().is_none());
-        let _ = un_union(&Avro::Null);
-        let _ = opt(None);
-        let _ = record(vec![]);
         let _ = kind_type(Kind::String)?;
         let _ = kind_type(Kind::Long)?;
         let _ = kind_type(Kind::Double)?;
@@ -3517,7 +3397,7 @@ pub(super) mod model_iceberg {
         let cfg = config(&url, serde_json::json!({}));
         let x = Exporter::open(&cfg)?;
         let (schema, parts, _) = schema_json(&cfg)?;
-        let avro_schema = manifest_schema(&parts)?;
+        let avro_schema = manifest_schema(&parts);
         let layout = cfg.layout();
         let part = Part {
             topic: "s".into(),
@@ -3754,6 +3634,14 @@ pub(super) mod model_iceberg {
 }
 
 #[cfg(test)]
+fn field_mut<'a, 'v>(v: &'a mut Avro<'v>, name: &str) -> &'a mut Avro<'v> {
+    let Avro::Record(fields) = v else {
+        panic!("an Avro record")
+    };
+    &mut fields.iter_mut().find(|(k, _)| k == name).unwrap().1
+}
+
+#[cfg(test)]
 mod props_iceberg {
     use super::*;
     use proptest::prelude::*;
@@ -3802,10 +3690,6 @@ mod props_iceberg {
             })
     }
 
-    fn json(m: &[ManifestFileAvro]) -> Vec<serde_json::Value> {
-        m.iter().map(|x| serde_json::to_value(x).unwrap()).collect()
-    }
-
     proptest! {
         /// Why: a manifest list is what says which manifests the table has. It reads back as
         /// written; a list cut anywhere reads as a prefix of its manifests or is refused, never
@@ -3818,11 +3702,11 @@ mod props_iceberg {
             bit in 0u8..8,
         ) {
             let bytes = write_manifest_list_bytes(7, Some(6), 3, &list).unwrap();
-            prop_assert_eq!(json(&read_manifest_list_bytes(&bytes).unwrap()), json(&list));
+            prop_assert_eq!(&read_manifest_list_bytes(&bytes).unwrap(), &list);
             let at = cut.index(bytes.len());
             if let Ok(got) = read_manifest_list_bytes(&bytes[..at]) {
                 prop_assert!(got.len() <= list.len());
-                prop_assert_eq!(json(&got), json(&list[..got.len()]));
+                prop_assert_eq!(&got[..], &list[..got.len()]);
             }
             let mut bad = bytes.clone();
             let i = flip.index(bad.len());
@@ -3895,15 +3779,8 @@ mod props_iceberg_numbers {
     use super::*;
     use proptest::prelude::*;
 
-    fn field_mut<'a>(v: &'a mut Avro, name: &str) -> &'a mut Avro {
-        let Avro::Record(fields) = v else {
-            panic!("an Avro record")
-        };
-        &mut fields.iter_mut().find(|(k, _)| k == name).unwrap().1
-    }
-
     /// An Avro container file whose writer schema is `schema` and whose one block holds
-    /// `data`, written by hand (`apache-avro`'s writer encodes a value by recursion too).
+    /// `data`, written by hand (the crate's writer refuses such a schema).
     fn container(schema: &str, data: &[u8]) -> Vec<u8> {
         fn long(out: &mut Vec<u8>, v: i64) {
             let mut z = ((v << 1) ^ (v >> 63)) as u64;
@@ -3929,8 +3806,8 @@ mod props_iceberg_numbers {
         f
     }
 
-    /// Why (code review of this change): `apache-avro` decodes a value by the writer schema
-    /// in the file's own header, a recursion a level of the value, unbounded where the schema
+    /// Why (code review of this change): a value is decoded by the writer schema in the file's
+    /// own header, a recursion a level of the value, unbounded where the schema
     /// names itself: a 100 KB manifest of one record nested 100000 deep overflowed the stack,
     /// which aborts the process (no panic to contain). A writer schema that refers to a named
     /// type is refused before a value is decoded; the same schema written out once reads.
@@ -3938,6 +3815,14 @@ mod props_iceberg_numbers {
     fn a_manifest_whose_schema_refers_to_itself_is_refused_before_it_is_decoded() {
         let recursive =
             r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","r"]}]}"#;
+        let avro_reader = |f: &[u8]| {
+            let mut values = 0;
+            avro::read(f, LIMITS, |_| {
+                values += 1;
+                Ok(())
+            })
+            .map(|()| values)
+        };
         let mut deep = vec![0x02; 100_000];
         deep.push(0x00);
         let file = container(recursive, &deep);
@@ -3977,12 +3862,7 @@ mod props_iceberg_numbers {
             assert!(avro_reader(&container(&s, &[0x00])).is_ok(), "{s}");
         }
         let flat = r#"{"type":"record","name":"r","fields":[{"name":"n","type":["null","long"]}]}"#;
-        assert_eq!(
-            avro_reader(&container(flat, &[0x02, 0x04]))
-                .unwrap()
-                .count(),
-            1
-        );
+        assert_eq!(avro_reader(&container(flat, &[0x02, 0x04])).unwrap(), 1);
     }
 
     proptest! {
@@ -3999,11 +3879,10 @@ mod props_iceberg_numbers {
                 "columns": [{"name": "n", "from": {"json": "/n"}, "type": "long"}],
             })).unwrap();
             let (schema, parts, _) = schema_json(&cfg).unwrap();
-            let mut avro_schema = manifest_schema(&parts).unwrap();
-            let AvroSchema::Record(record) = &mut avro_schema else {
-                panic!("a record schema")
-            };
-            record.fields.iter_mut().find(|f| f.name == "status").unwrap().schema = AvroSchema::Long;
+            let int = r#"{"name":"status","type":"int""#;
+            let avro_schema = manifest_schema(&parts);
+            prop_assert!(avro_schema.contains(int));
+            let avro_schema = avro_schema.replace(int, r#"{"name":"status","type":"long""#);
             let file = IceFile {
                 rel: "data/0123456789abcdef0123456789abcdef-1-1-2-3.parquet".into(),
                 uri: "file:///x/data/0123456789abcdef0123456789abcdef-1-1-2-3.parquet".into(),
@@ -4024,7 +3903,7 @@ mod props_iceberg_numbers {
             let data_file = field_mut(&mut entry, "data_file");
             *field_mut(data_file, "record_count") = Avro::Long(rows);
             *field_mut(data_file, "file_size_in_bytes") = Avro::Long(size);
-            *field_mut(data_file, "content") = Avro::Int(content);
+            *field_mut(data_file, "content") = Avro::Long(content.into());
             let bytes = write_manifest_bytes(&avro_schema, &schema, &parts, &[entry]).unwrap();
             let decoded = read_manifest_entries(&bytes, &parts);
             // (review of this change: a status past 2, DELETED, read as a live file, and a
@@ -4060,6 +3939,68 @@ mod props_iceberg_mutants {
         assert_eq!(p.value("hr").as_deref(), Some("03"));
         assert_eq!(p.value("k").as_deref(), Some("v"));
         assert_eq!(p.value("other"), None);
+    }
+
+    /// Why (independent review): a value was charged 32 bytes before it was charged its own, and
+    /// a manifest of many files and columns that was read must still be.
+    #[test]
+    fn a_manifest_may_hold_as_many_values_as_before() {
+        const { assert!(LIMITS.decoded / avro::VALUE_BYTES >= bounds::FILE_BYTES / 32) };
+    }
+
+    /// Why (independent review): a null sequence number or snapshot is the manifest's own, and
+    /// a column that is not there says nothing of the kind: one bit of its name changed gave the
+    /// file another's number. A field that is read by its name is refused where it is not there.
+    #[test]
+    fn a_manifest_without_one_of_its_columns_is_refused() {
+        let cfg: ExportConfig =
+            serde_json::from_value(serde_json::json!({"url": "file:///x", "format": "iceberg"}))
+                .unwrap();
+        let (schema, parts, _) = schema_json(&cfg).unwrap();
+        let file = IceFile {
+            rel: "data/x-1-1-2-3.parquet".into(),
+            uri: "file:///x/data/x-1-1-2-3.parquet".into(),
+            part: Part {
+                topic: "t".into(),
+                key: None,
+                dt: "2020-01-01".into(),
+                hr: None,
+            },
+            size: 10,
+            rows: 3,
+            max_accept_ms: 2,
+            max_epoch: 1,
+            min_epoch: 1,
+        };
+        let entry = entry_value(1, Some(7), Some(3), Some(3), &file, &cfg.layout());
+        let bytes =
+            write_manifest_bytes(&manifest_schema(&parts), &schema, &parts, &[entry]).unwrap();
+        assert_eq!(
+            read_manifest_entries(&bytes, &parts).unwrap()[0].seq,
+            Some(3)
+        );
+        for name in [
+            "status",
+            "snapshot_id",
+            "sequence_number",
+            "file_sequence_number",
+            "data_file",
+            "content",
+            "file_path",
+            "partition",
+            "record_count",
+            "file_size_in_bytes",
+            "topic",
+            "dt",
+        ] {
+            let field = format!(r#"{{"name":"{name}","#);
+            let at = (bytes.windows(field.len())).position(|w| w == field.as_bytes());
+            let mut other = bytes.clone();
+            other[at.unwrap() + 9] ^= 1;
+            let e = read_manifest_entries(&other, &parts).err();
+            let e = format!("{:#}", e.unwrap_or_else(|| panic!("{name}")));
+            assert!(e.contains(name), "{name}: {e}");
+        }
     }
 
     /// Why (mutants): field ids run on from the envelope's 8 through the promoted columns and
@@ -4665,41 +4606,26 @@ mod model_iceberg_review {
         }
     }
 
-    /// Why (mutants): DuckDB types a manifest's metrics columns as maps by their
-    /// `logicalType: map`, which apache-avro's parser drops (`mark_logical_maps` puts it back).
+    /// Why: DuckDB types a manifest's metrics columns as maps by their `logicalType: map`, so
+    /// the file must say it.
     #[test]
     fn a_manifest_s_metrics_columns_are_logical_maps() {
-        let cfg: ExportConfig =
-            serde_json::from_value(serde_json::json!({"url": "file:///x", "format": "iceberg"}))
-                .unwrap();
-        let (_, parts, _) = schema_json(&cfg).unwrap();
-        let schema = manifest_schema(&parts).unwrap();
-        let mut found = vec![];
-        fn walk(s: &AvroSchema, found: &mut Vec<String>) {
-            if let AvroSchema::Record(r) = s {
-                for f in &r.fields {
-                    if let AvroSchema::Union(u) = &f.schema
-                        && let Some(AvroSchema::Array(a)) = u.variants().get(1)
-                        && a.attributes.get("logicalType")
-                            == Some(&serde_json::Value::String("map".into()))
-                    {
-                        found.push(f.name.clone());
-                    }
-                    walk(&f.schema, found);
-                }
-            }
-        }
-        walk(&schema, &mut found);
-        found.sort();
+        let schema: serde_json::Value = serde_json::from_str(&manifest_schema(&[])).unwrap();
+        let fields = schema["fields"].as_array().unwrap();
+        let file = fields.iter().find(|f| f["name"] == "data_file").unwrap();
+        let maps: Vec<_> = (file["type"]["fields"].as_array().unwrap().iter())
+            .filter(|f| f["type"][1]["logicalType"] == "map" && f["type"][1]["type"] == "array")
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            found,
+            maps,
             [
                 "column_sizes",
-                "lower_bounds",
-                "nan_value_counts",
+                "value_counts",
                 "null_value_counts",
+                "nan_value_counts",
+                "lower_bounds",
                 "upper_bounds",
-                "value_counts"
             ]
         );
     }

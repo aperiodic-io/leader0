@@ -1986,7 +1986,6 @@ dependencies = [
  "leader0-wire",
  "libc",
  "litemap",
- "miniz_oxide",
  "parking_lot",
  "parquet",
  "proptest",
@@ -2146,9 +2145,12 @@ name = "leader0-tables"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "apache-avro",
  "bytes",
+ "miniz_oxide",
  "parquet",
  "proptest",
+ "serde_json",
  "xxhash-rust",
  "zstd 0.14.4",
 ]
