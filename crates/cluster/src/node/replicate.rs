@@ -1254,6 +1254,8 @@ mod props {
                 let bytes = Batch::encode(&log, 1, &[(1, &b"x"[..])]).unwrap();
                 let targets = node.targets("s");
                 assert_eq!(targets.len(), peers as usize);
+                // (what a node on an empty disk asks and stores before its first batch is not timed)
+                assert!(node.knows_fence("s").await);
                 let t = crate::clock::now();
                 let ack = node.append_timed(1, bytes, targets).await;
                 let (took, case) = (
