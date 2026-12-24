@@ -121,7 +121,7 @@ impl Block {
         (!self.rows.is_empty()).then_some(())
     }
 
-    #[cfg(any(test, feature = "fuzz"))]
+    #[cfg(any(test, kani, feature = "fuzz"))]
     pub fn of(raw: Vec<u8>) -> Block {
         Block {
             raw,
