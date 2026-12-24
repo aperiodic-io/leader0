@@ -69,7 +69,11 @@
 //! - `asks_unheld`: a node that holds none of the stream's batches asks for its copies as one that
 //!   does (`Node::pull_copies` walks its promises too, not its logs alone). Off, it settles
 //!   without a word of the stream's earlier nodes.
-//!   (Every earlier node here promised the stream; one that did not is not modelled.)
+//! - `forgot_most` (only with `away`: a node of `old` that was down as a majority made the older
+//!   claims, so holds nothing of the stream and does not know it): it settles without the nodes
+//!   its list leaves out that do not answer, and promises no claim while they are more than half
+//!   of the stream's earlier ones (`Node::forgot_none_of`), till enough of them are back and
+//!   handed off what they held. Off, it promises, and the claim misses what they acknowledged.
 //! - `older_marks` (only with `dies`): a node whose copy names a newer log, one that goes on from
 //!   the log it is handed or pulls, keeps its own and takes the other's marks: how far it is held,
 //!   and its checkpoint. Off, as the code was, it refuses the older log and its marks with it: one
@@ -114,6 +118,7 @@ struct Rules {
     keeps_ckpt: bool,
     asks_unheld: bool,
     older_marks: bool,
+    forgot_most: bool,
 }
 
 const ALL: Rules = Rules {
@@ -129,6 +134,7 @@ const ALL: Rules = Rules {
     keeps_ckpt: true,
     asks_unheld: true,
     older_marks: true,
+    forgot_most: true,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -167,6 +173,8 @@ struct Node {
     dead: bool,
     went: bool,
     saw_dead: bool,
+    /// With `away`: the nodes it settled without.
+    forgot: u8,
 }
 
 impl Node {
@@ -205,6 +213,8 @@ struct OwnedSettle {
     dies: bool,
     old: u8,
     new: u8,
+    /// The nodes of `old` that hold no older owner's log and promised nothing.
+    away: u8,
 }
 
 impl OwnedSettle {
@@ -266,6 +276,20 @@ impl OwnedSettle {
         }
     }
 
+    /// Whether node `n` knows the stream: it promised it, or holds some of it.
+    fn knows(&self, s: &State, n: usize) -> bool {
+        let c = &s.nodes[n];
+        let older = (self.old & !self.away) & 1 << n != 0 && !c.released;
+        older || c.batch || c.log || c.fenced()
+    }
+
+    /// Node `n` settled without more than half of the stream's earlier nodes, and they are not
+    /// back (`Node::meet_forgotten`: a node that is has handed off what it held).
+    fn forgot_most(&self, s: &State, n: usize) -> bool {
+        let gone = nodes(s.nodes[n].forgot).filter(|&m| !s.nodes[m].released);
+        gone.count() as u32 * 2 > self.old.count_ones()
+    }
+
     /// The nodes node `n` takes for the stream's earlier ones, and those it asks.
     fn asks(&self, n: usize) -> (u8, u8) {
         let bit = 1u8 << n;
@@ -281,13 +305,17 @@ impl OwnedSettle {
     /// `Node::forgot_none_of` keeps claims off, which is not here (OwnedConfig `forget_refuses`).
     fn heard_enough(&self, s: &State, n: usize, from: u8, of: u8) -> bool {
         let bit = 1u8 << n;
+        // (it asks no one for a stream it does not know: every node of its list goes by it)
+        if self.away != 0 && !self.knows(s, n) {
+            return self.new & !bit & !from == 0;
+        }
         if !self.r.asks_unheld && !self.gained(n) && !s.nodes[n].batch {
             return true;
         }
         if self.r.old_counts && self.gained(n) {
             let has_log = |m: &usize| {
                 let c = &s.nodes[*m];
-                self.old & 1 << m != 0 && !c.released || c.log || c.settled
+                self.old & !self.away & 1 << m != 0 && !c.released || c.log || c.settled
             };
             let logs = || nodes(from).filter(has_log);
             let old_named = logs().any(|m| Self::named(&s.nodes[m]) & 0b01 != 0);
@@ -314,16 +342,24 @@ impl Model for OwnedSettle {
         vec![State::default()]
     }
 
-    /// The nodes of the same lists are alike: sorted by their state.
+    /// The nodes of the same lists are alike: sorted by their state, and named so in `forgot`.
     fn canonicalize(&self, s: State) -> State {
-        let group = |n: usize| (self.old & 1 << n != 0, self.new & 1 << n != 0);
+        let on = |of: u8, n: usize| of & 1 << n != 0;
+        let group = |n: usize| (on(self.old, n), on(self.new, n), on(self.away, n));
         let mut t = s;
-        for g in [(true, true), (true, false), (false, true)] {
+        let mut now: [usize; N] = std::array::from_fn(|n| n);
+        for g in (0..N).map(group).collect::<std::collections::BTreeSet<_>>() {
             let at: Vec<usize> = (0..N).filter(|&n| group(n) == g).collect();
-            let mut of: Vec<Node> = at.iter().map(|&n| s.nodes[n]).collect();
-            of.sort();
-            for (&n, c) in at.iter().zip(of) {
-                t.nodes[n] = c;
+            let mut of = at.clone();
+            of.sort_by_key(|&n| s.nodes[n]);
+            for (&to, &from) in at.iter().zip(&of) {
+                t.nodes[to] = s.nodes[from];
+                now[from] = to;
+            }
+        }
+        if self.away != 0 {
+            for c in &mut t.nodes {
+                c.forgot = nodes(c.forgot).fold(0, |a, n| a | 1 << now[n]);
             }
         }
         t
@@ -356,7 +392,9 @@ impl Model for OwnedSettle {
                 t.owner_heard |= Self::named(&c);
                 out.push(t);
             }
-            let promises = self.serves(s, n) && !c.promised && (!self.gained(n) || c.settled);
+            let refuses = self.r.forgot_most && self.forgot_most(s, n);
+            let promises =
+                self.serves(s, n) && !c.promised && (!self.gained(n) || c.settled) && !refuses;
             // Stray(n)
             if promises && !c.stray && !s.owns {
                 let mut t = *s;
@@ -486,6 +524,10 @@ impl Model for OwnedSettle {
                 }
                 let has = |f: fn(&Node) -> bool| nodes(from).any(|m| f(&s.nodes[m]));
                 let mut t = *s;
+                // (one that joins knows none of the earlier lists)
+                if self.away != 0 && !self.gained(n) {
+                    t.nodes[n].forgot = self.old & !self.new & !from;
+                }
                 if self.r.look_first {
                     let d = &mut t.nodes[n];
                     d.looked = true;
@@ -554,6 +596,7 @@ fn run(r: Rules, old: u8, new: u8) -> CheckResult {
         dies,
         old,
         new,
+        away: 0,
     })
 }
 
@@ -566,6 +609,7 @@ fn ckpts(r: Rules, old: u8, new: u8) -> CheckResult {
         dies,
         old,
         new,
+        away: 0,
     })
 }
 
@@ -578,6 +622,20 @@ fn dies(r: Rules, ckpts: bool, old: u8, new: u8) -> CheckResult {
         dies,
         old,
         new,
+        away: 0,
+    })
+}
+
+/// `run`, where the nodes of `away` were down for the older claims.
+fn away(r: Rules, old: u8, new: u8, away: u8) -> CheckResult {
+    let (ckpts, dies) = (false, false);
+    check_safety(&OwnedSettle {
+        r,
+        ckpts,
+        dies,
+        old,
+        new,
+        away,
     })
 }
 
@@ -734,6 +792,25 @@ pub fn cases() -> Vec<Case> {
         lost("owned_settle/MC_owned_settle_unheld", || {
             run(off(|r| r.asks_unheld = false), ABC, A)
         }),
+        // (A was down for the claim of the owner B and C took, and the list leaves them out)
+        holds("owned_settle/MC_owned_settle_away_single", || {
+            away(ALL, ABC, A, A)
+        }),
+        holds("owned_settle/MC_owned_settle_away_replace", || {
+            away(ALL, ABC, 0b01001, A)
+        }),
+        // (B, C and D made it: half of the four, A one of them, meet that majority)
+        holds("owned_settle/MC_owned_settle_away_even", || {
+            away(ALL, 0b01111, A, A)
+        }),
+        lost("owned_settle/MC_owned_settle_away_forgot", || {
+            away(off(|r| r.forgot_most = false), ABC, A, A)
+        }),
+        // (one that joins knows of no node the others settled without, and claims without it: not
+        // covered, spec/OWNED-CONFIG.md §4)
+        lost("owned_settle/MC_owned_settle_away_joiner", || {
+            away(ALL, ABC, 0b01000, A)
+        }),
     ]
 }
 
@@ -748,6 +825,7 @@ mod tests {
             dies: false,
             old: ABCDE,
             new: ABC,
+            away: 0,
         }
     }
 
@@ -804,6 +882,7 @@ mod tests {
             dies: false,
             old,
             new,
+            away: 0,
         };
         let m = to(ALL, ABC, 0b11001);
         assert_eq!(
@@ -872,6 +951,7 @@ mod tests {
             dies: false,
             old: ABC,
             new: 0b11100,
+            away: 0,
         };
         let on = |n: usize| {
             let mut s = State::default();
@@ -884,7 +964,10 @@ mod tests {
 
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 22] = [
+    const FAST: [(&str, usize); 25] = [
+        ("owned_settle/MC_owned_settle_away_single", 73106),
+        ("owned_settle/MC_owned_settle_away_forgot", 21149),
+        ("owned_settle/MC_owned_settle_away_joiner", 33033),
         ("owned_settle/MC_owned_settle_unheld", 16390),
         ("owned_settle/MC_owned_settle_dies_replace_all", 19934),
         ("owned_settle/MC_owned_settle_dies_replace_all_ckpt", 21802),
@@ -917,7 +1000,9 @@ mod tests {
 
     /// The others (CI's models job runs them, built with optimisation:
     /// `cargo test --release -p leader0-models -- --include-ignored`).
-    const BIG: [(&str, usize); 16] = [
+    const BIG: [(&str, usize); 18] = [
+        ("owned_settle/MC_owned_settle_away_even", 845188),
+        ("owned_settle/MC_owned_settle_away_replace", 785000),
         ("owned_settle/MC_owned_settle_dies_trimmed", 373127),
         ("owned_settle/MC_owned_settle_dies_ckpt", 440913),
         ("owned_settle/MC_owned_settle_dies_older_refused", 222492),

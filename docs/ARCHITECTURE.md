@@ -1737,9 +1737,8 @@ the nodes the list adds, and off the nodes it leaves out.
   goes by that one says so in place of sending it, with the list before for a node that has not
   settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
-  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
-  earlier list the node has not settled from names an id past 31, or 7 while one of them, or the
-  list before the node's, has the nodes' keys, or 8 while one has placement groups;
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 9, the one a node
+  reads; another release's is refused by name;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
@@ -2071,8 +2070,8 @@ Limits.
 - **At most 128 nodes**, as any list: ten groups of 12.
 - **A choice of group costs a hash for each unit of weight of every group**, on each lookup:
   weights are for numbers of nodes, not for thousands (1024 at most).
-- **Formats**: the placement a node stores is of format 8 when a list it holds has groups, and the
-  control plane's snapshot of format 10. A node also refuses a stored list, earlier ones too, and a snapshot's, of a scheme it does not
+- **Formats**: the placement a node stores keeps the groups of each list it holds, and the control
+  plane's snapshot is of format 10 when a list has them. A node refuses a stored list, earlier ones too, and a snapshot's, of a scheme it does not
   know (`Rules::known`).
 
 Tests: `placement::props_groups` (a stream changes groups only as weights let it; a node that
@@ -2286,10 +2285,10 @@ The release rule:
    node with write caching on; one without writes format 2 as the release before did. To roll
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
-   name. Placement format 5 (in `streams.redb`) is likewise written only while a node records
-   one it settled without (`leader0_settled_without`): wait for the metric to clear first.
-   Format 7 (the nodes' keys) is refused by the release before too, and stays while the list before
-   the node's has keys.
+   name.
+   **The placement (in `streams.redb`) is of format 9 alone**: a node that a release with another
+   format gave an operator's list does not start on this one, nor the other way round. It says so,
+   naming the format.
    **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
    rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
