@@ -1546,6 +1546,22 @@ pub struct Hello {
     pub protocol: Option<u32>,
 }
 
+/// A peer's hello, and beside it that hello signed with the node's key (`Rules::keys`): 128 hex
+/// digits, a field a node of a release before does not read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedHello {
+    #[serde(flatten)]
+    pub hello: Hello,
+    #[serde(flatten)]
+    pub signed: Signed,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Signed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<String>,
+}
+
 /// A live feed of one stream from a reader's position (`Node::cursor_feed`): what a cursor read
 /// from it gives, then every batch after, per writer log in sequence. A reader that lost its
 /// feed opens one again, on any node, from the position after the last batch it received.
@@ -2433,8 +2449,11 @@ pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
 /// would place its streams over every node.
 pub const PLACEMENT_SCHEME_GROUPS: u8 = 3;
 
-/// Placement groups whose streams are spread over zones too (`Rules::zones`). (4 is not used: a
-/// list of it is refused.)
+/// The nodes' keys (`Rules::keys`), with owned classes and groups or without (with zones too it is of scheme 5): a node of a release
+/// before refuses such a list, where it would pass one on without them.
+pub const PLACEMENT_SCHEME_KEYS: u8 = 4;
+
+/// Placement groups whose streams are spread over zones too (`Rules::zones`)., with keys or without.
 pub const PLACEMENT_SCHEME_ZONES: u8 = 5;
 
 /// How a list of nodes places streams: part of the list, so every node that goes by the list
@@ -2466,6 +2485,12 @@ pub struct Rules {
     /// out, where a domain is a name that says nothing of another.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zones: bool,
+    /// The nodes' public keys, by id (`NodeConfig::node_key`): a hello that says one of these ids
+    /// is taken only signed with its key (crates/models/src/node_keys.rs). Apart from the nodes
+    /// (rule `apart`): one that left the list keeps its key while it hands its streams off, and a
+    /// key taken out is revoked. Empty, and left out, below scheme 4.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keys: std::collections::BTreeMap<String, String>,
 }
 
 /// A placement group: nodes that share streams with one another and with no other node
@@ -2485,6 +2510,7 @@ impl Rules {
     pub fn scheme_of(&self) -> u8 {
         match (self.groups.is_empty(), self.owned.is_empty()) {
             _ if self.zones => PLACEMENT_SCHEME_ZONES,
+            _ if !self.keys.is_empty() => PLACEMENT_SCHEME_KEYS,
             (false, _) => PLACEMENT_SCHEME_GROUPS,
             (true, false) => PLACEMENT_SCHEME_OWNED,
             (true, true) => PLACEMENT_SCHEME,
@@ -2499,8 +2525,9 @@ impl Rules {
         }
         Err(format!(
             "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, \
-             {PLACEMENT_SCHEME_OWNED} with owned classes, {PLACEMENT_SCHEME_GROUPS} with \
-             placement groups, and {PLACEMENT_SCHEME_ZONES} with groups and zones",
+             {PLACEMENT_SCHEME_OWNED} with owned classes, {PLACEMENT_SCHEME_GROUPS} with placement \
+             groups, {PLACEMENT_SCHEME_KEYS} with the nodes' keys, and {PLACEMENT_SCHEME_ZONES} with \
+             groups and zones",
             self.scheme
         ))
     }
@@ -3154,6 +3181,7 @@ mod props {
                         target_copies,
                         copies,
                         owned: Default::default(),
+                        keys: Default::default(),
                     },
                 }
             },
@@ -3583,13 +3611,41 @@ mod props {
         /// list of a release before reads with none.
         #[test]
         fn a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none(owned in prop::collection::btree_map("[a-z]{1,3}/\\*", any::<bool>(), 0..3)) {
-            let r = Rules { zones: false, scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![] };
+            let r = Rules { zones: false, scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![], keys: Default::default() };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("owned"), !owned.is_empty());
             prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
             let before: Rules = serde_json::from_str(r#"{"scheme":1,"target_copies":3,"copies":{}}"#).unwrap();
             prop_assert!(before.owned.is_empty());
             prop_assert!(PLACEMENT_SCHEME_OWNED > PLACEMENT_SCHEME);
+        }
+
+        /// Why (NodeKeys): a list's keys read back as sent and are left out when there are none,
+        /// and its scheme is one a node that does not know what it says refuses.
+        #[test]
+        fn a_list_s_keys_read_back_and_its_scheme_says_what_it_needs(
+            keys in prop::collection::btree_map("[0-9]{1,2}", "[0-9a-f]{4}", 0..3),
+            owned in prop::collection::btree_map("[a-z]{1,3}/\\*", Just(true), 0..2),
+            grouped in any::<bool>(),
+            zones in any::<bool>(),
+        ) {
+            // (keys and placement groups in one list: of the keys' scheme, or the zones' if it has
+            // those too, and all of them read back)
+            let groups = if grouped { vec![Group { id: 0, weight: 3 }] } else { vec![] };
+            let mut r = Rules { zones: grouped && zones, scheme: 0, target_copies: 3, copies: Default::default(), owned, groups, keys };
+            r.scheme = r.scheme_of();
+            let want = match (r.keys.is_empty(), grouped, r.owned.is_empty()) {
+                _ if r.zones => 5,
+                (false, ..) => 4,
+                (_, true, _) => 3,
+                (.., false) => 2,
+                _ => 1,
+            };
+            prop_assert!(r.known().is_ok());
+            prop_assert_eq!(r.scheme, want);
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("keys"), !r.keys.is_empty());
+            prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
         }
 
         /// Why: a refusal's words are what an SDK's error and the node's log say: each names
@@ -4252,6 +4308,7 @@ mod props {
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         };
         let nodes = vec![Member {
             group: None,
@@ -4297,6 +4354,7 @@ mod props {
                 target_copies: 2,
                 copies: Default::default(),
                 owned: Default::default(),
+                keys: Default::default(),
             },
         };
         for (lists, before) in [(vec![], None), (vec![list.clone()], Some(list))] {

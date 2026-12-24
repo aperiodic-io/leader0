@@ -43,6 +43,7 @@ mod mesh_a;
 mod mesh_b;
 mod multifeed;
 mod multirelay;
+mod node_keys;
 mod owned;
 mod owned_config;
 mod owned_coordinator;
@@ -153,6 +154,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_skew::cases());
     out.extend(owned_writer::cases());
     out.extend(owner_rpc::cases());
+    out.extend(node_keys::cases());
     out.extend(peer_answers::cases());
     out.extend(peer_link::cases());
     out.extend(rebalance::cases());
@@ -257,6 +259,7 @@ mod tests {
                 ("owned_skew", owned_skew::cases().len(), 10),
                 ("owned_writer", owned_writer::cases().len(), 40),
                 ("owner_rpc", owner_rpc::cases().len(), 8),
+                ("node_keys", node_keys::cases().len(), 8),
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),

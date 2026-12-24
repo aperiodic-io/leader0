@@ -188,6 +188,8 @@ pub struct Mesh {
     /// A consumer that read its stream's first event, and keeps where the stream is.
     pub reading: Option<(String, leader0_client::Consumer)>,
     pub writers: Vec<WriterState>,
+    /// The nodes' public keys (node_keys.feature).
+    pub node_keys: Vec<String>,
     pub subs: Vec<(SubLog, Arc<AtomicBool>)>,
     /// A reader reading a stream from its start over and over (catch-up.feature): what stops
     /// it, and the events it read.
@@ -8208,6 +8210,86 @@ pub async fn place(w: &mut Mesh, all: String, without: String, copies: String, c
         said.contains(&format!("with {0} of {0} nodes", w.n)),
         "{said}"
     );
+}
+
+/// Each node's own key, as an operator makes it (`node-key`) and writes it in its config, and the
+/// list of every node with their public halves.
+#[when(regex = r"^the operator gives each node a key, and every node the list with their keys$")]
+pub async fn keys_given(w: &mut Mesh) {
+    for i in 0..w.n {
+        let out = std::process::Command::new(node_bin())
+            .arg("node-key")
+            .output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let made: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        w.node_keys.push(made["public"].as_str().unwrap().into());
+        w.kill(i);
+        let p = w.root().join(format!("node-{i}.json"));
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        v["node_key"] = made["node_key"].clone();
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.start(i);
+        w.wait_ready(i).await;
+    }
+    place_keys(w, None);
+}
+
+fn place_keys(w: &Mesh, without: Option<usize>) {
+    let keys = (0..w.n).filter(|&i| Some(i) != without);
+    let keys: serde_json::Map<_, _> = keys
+        .map(|i| (i.to_string(), w.node_keys[i].clone().into()))
+        .collect();
+    let list = serde_json::json!({ "nodes": members(w, 0..w.n), "target_copies": 3, "keys": keys });
+    let said = match without {
+        None => run_place(w, list),
+        // (it stays in the list, which the other nodes would refuse it by: the operator must mean it)
+        Some(i) => {
+            let (ok, said, err) = try_place(w, list.clone(), false);
+            assert!(!ok, "{said}");
+            let named = err.contains(&format!("no key of nodes [{i}]"));
+            assert!(named && err.contains("--force"), "{err}");
+            let (ok, said, err) = try_place(w, list, true);
+            assert!(ok, "{said}{err}");
+            said
+        }
+    };
+    assert!(
+        said.contains(&format!("with {0} of {0} nodes", w.n)),
+        "{said}"
+    );
+}
+
+#[when(regex = r"^the operator gives every node the list without node (\d+)'s key, by force$")]
+pub async fn key_revoked(w: &mut Mesh, i: usize) {
+    place_keys(w, Some(i));
+}
+
+#[then(
+    regex = r"^within (\d+) seconds an append through node (\d+) that asks for (\d+) copies is not acknowledged$"
+)]
+pub async fn append_alone(w: &mut Mesh, secs: u64, i: usize, copies: u8) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    for epoch in 1.. {
+        let log = LogId {
+            stream: "refused".into(),
+            writer: "w".into(),
+            epoch,
+        };
+        let b = Batch::encode_keyed(&log, 0, &[(1, b"", b"x")]).unwrap();
+        let f = one_node_client(w)
+            .call(i, Kind::Append, encode_append(copies, &b))
+            .await;
+        let ack = f.map(|f| leader0_wire::proto::parse_frame_ack(&f).unwrap());
+        if !ack.is_ok_and(|a| a.is_success()) {
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "node {i}'s peers still take its batches"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A list of every node that makes a class of streams owned (`Rules::owned`, scheme 2), as an

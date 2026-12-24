@@ -188,7 +188,27 @@ fn take_frame<T>(
 }
 
 impl<T: Tenancy> NodeOf<T> {
+    /// Refuses a peer whose key the list does not have, where the node takes no such peer
+    /// (`require_node_keys`): it is sent nothing (NodeKeys rule `asks`). A list with no keys, a
+    /// new node's config's, says nothing of any: it asks them for theirs, and takes the newest.
+    /// Limitation: a node started empty with a revoked one among its config's `peers` may take a
+    /// list from it (docs/ARCHITECTURE.md says to take it out of them first)
+    pub(super) fn has_key(&self, id: u32) -> Result<()> {
+        let m = self.members();
+        let known = m.keys.is_empty() || m.keys.contains_key(&id);
+        anyhow::ensure!(
+            known || !self.local.cfg.require_node_keys,
+            "node {id} has no key in the list of nodes"
+        );
+        Ok(())
+    }
+
     pub(super) async fn peer_client(&self, p: &Peer) -> Result<Arc<RpcClient>> {
+        if let Err(e) = self.has_key(p.cfg.id) {
+            *p.link.lock() = None;
+            p.idle.store(false, Ordering::Relaxed);
+            return Err(e);
+        }
         *p.used.lock() = Some(crate::clock::tokio_now());
         if let Some(c) = p.link.lock().as_ref()
             && !c.is_closed()
@@ -273,6 +293,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// A connection to the peer, as this node; refused if its hello answer says a peer protocol
     /// below this one's (`peer_protocol`).
     pub(super) async fn dial(&self, p: &Peer) -> Result<RpcClient> {
+        self.has_key(p.cfg.id)?;
         let timeout = Duration::from_millis(self.local.cfg.rpc_timeout_ms);
         let c = crate::transport::connect(&p.addr, timeout).await?;
         let hello = Hello {
@@ -281,7 +302,12 @@ impl<T: Tenancy> NodeOf<T> {
             incarnation: Some(self.asker()),
             protocol: Some(PEER_PROTOCOL),
         };
-        let hello = Bytes::from(serde_json::to_vec(&hello)?);
+        let key = self.local.cfg.node_key.as_deref();
+        let key = key.map(crate::node_key::NodeKey::parse).transpose()?;
+        let signed = Signed {
+            signed: key.map(|k| k.sign(self.local.cfg.id, p.cfg.id)),
+        };
+        let hello = Bytes::from(serde_json::to_vec(&SignedHello { hello, signed })?);
         let speaks = c.call(Kind::Hello, hello, timeout).await?;
         let speaks = peer_protocol(&speaks.body).with_context(|| format!("peer {}", p.cfg.id))?;
         p.speaks.store(speaks, std::sync::atomic::Ordering::Relaxed);
@@ -320,6 +346,7 @@ impl<T: Tenancy> NodeOf<T> {
                 *g = None;
             }
         }
+        self.has_key(p.cfg.id)?; // (a list came meanwhile: NodeKeys rule `answers`)
         r
     }
 
@@ -1489,5 +1516,218 @@ mod model_idle {
             "too soon"
         );
         b.shutdown().await;
+    }
+}
+
+/// The hellos of the NodeKeys model (crates/models/src/node_keys.rs), sent to a node that listens.
+#[cfg(test)]
+mod model_keys {
+    use super::*;
+    use crate::node_key::NodeKey;
+
+    const T: Duration = Duration::from_secs(10);
+
+    fn rules(keys: &[(u32, &NodeKey)]) -> Rules {
+        let keys = keys.iter().map(|(id, k)| (id.to_string(), k.public()));
+        let mut r = Rules {
+            zones: false,
+            groups: vec![],
+            scheme: 0,
+            target_copies: 3,
+            copies: Default::default(),
+            owned: Default::default(),
+            keys: keys.collect(),
+        };
+        r.scheme = r.scheme_of();
+        r
+    }
+
+    /// Why (NodeKeys, each of its rules): a machine that was taken holds the cluster's token, its
+    /// own key and the hellos it was sent. It is no other node with them, and once its key is
+    /// out of the list it is no node at all, on the connection it has too; one that only left
+    /// the list still hands its streams off. During the change-over the token makes a peer of an
+    /// id with no key, and with `require_node_keys` it does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_is_who_its_key_says_until_the_list_has_it_no_more() {
+        for require in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let key = || NodeKey::parse(&NodeKey::generate().unwrap()).unwrap();
+            let own = NodeKey::generate().unwrap();
+            let (k0, k1, k2) = (NodeKey::parse(&own).unwrap(), key(), key());
+            let at = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap()
+            };
+            let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+            (c.segment_size, c.listen_tcp) = (1 << 20, Some(at));
+            (c.node_key, c.require_node_keys) = (Some(own), require);
+            let node = Node::start(c).await.unwrap();
+            let at: Addr = format!("tcp://{at}").parse().unwrap();
+            let hello = async |id: u32, signed: Option<String>| {
+                let c = crate::transport::connect(&at, T).await.unwrap();
+                let hello = Hello {
+                    token: "tok".into(),
+                    node_id: Some(id),
+                    incarnation: None,
+                    protocol: Some(PEER_PROTOCOL),
+                };
+                let signed = Signed { signed };
+                let b = serde_json::to_vec(&SignedHello { hello, signed }).unwrap();
+                c.call(Kind::Hello, b.into(), T).await.ok().map(|_| c)
+            };
+            // no list with keys yet: the token's, or nobody's
+            let token = hello(2, None).await;
+            assert_eq!(token.is_some(), !require);
+            let member = |id: u32| Member {
+                group: None,
+                id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://127.0.0.1:{}", 1 + id),
+            };
+            let nodes = |n: u32| (0..n).map(member).collect::<Vec<_>>();
+            let all = rules(&[(0, &k0), (1, &k1), (2, &k2)]);
+            assert!(node.adopt_list(1, nodes(3), all).await.unwrap());
+            if let Some(c) = token {
+                assert!(closed(&c).await, "its hello showed no key");
+            }
+            let one = hello(1, Some(k1.sign(1, 0))).await.expect("its own");
+            let two = hello(2, Some(k2.sign(2, 0))).await.expect("its own");
+            assert!(hello(1, None).await.is_none(), "the token alone");
+            let passed_on = hello(1, Some(k1.sign(1, 2))).await;
+            assert!(passed_on.is_none(), "one node 1 sent node 2");
+            let other = hello(1, Some(k2.sign(1, 0))).await;
+            assert!(other.is_none(), "node 2's key for node 1");
+            // node 1 leaves, node 2 is revoked
+            let left = rules(&[(0, &k0), (1, &k1)]);
+            assert!(node.adopt_list(2, nodes(1), left).await.unwrap());
+            let ask = serde_json::to_vec(&Control::Placement {
+                have: None,
+                last: None,
+            })
+            .unwrap();
+            let ask = Bytes::from(ask);
+            match require {
+                true => assert!(closed(&two).await, "it is served no more"),
+                // (its hello showed the token too, which makes a peer of an id with no key)
+                false => drop(two.call(Kind::Control, ask.clone(), T).await.unwrap()),
+            }
+            let again = hello(2, Some(k2.sign(2, 0))).await;
+            assert_eq!(again.is_none(), require, "the token's, in the change-over");
+            one.call(Kind::Control, ask, T).await.unwrap();
+            hello(1, Some(k1.sign(1, 0))).await.expect("it left only");
+        }
+    }
+
+    /// Why (NodeKeys, `asks` and `answers`): a node whose key was taken out of the list, and that
+    /// the operator left among its nodes, was still sent every batch, its ack counted for a copy,
+    /// it was handed the peers' token, and its word taken for a newer list, which can have its
+    /// key again. It is asked nothing more, and an answer on its way as the list came is not taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_key_is_out_of_the_list_is_sent_nothing_and_its_answer_is_not_taken() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let asked = Arc::new(AtomicU64::new(0));
+        let go = Arc::new(tokio::sync::Notify::new());
+        let (n, g) = (asked.clone(), go.clone());
+        let peer = tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut s, &mut buf).await {
+                    n.fetch_add(1, Ordering::Relaxed);
+                    if &f.body[..] == b"wait" {
+                        g.notified().await;
+                    }
+                    let body = Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes());
+                    let mut out = bytes::BytesMut::new();
+                    Frame::new(Kind::ControlResp, f.req_id, body).encode_into(&mut out);
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut s, &out).await;
+                }
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let own = NodeKey::generate().unwrap();
+        let (k0, k1) = (
+            NodeKey::parse(&own).unwrap(),
+            NodeKey::parse(&NodeKey::generate().unwrap()).unwrap(),
+        );
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        (c.segment_size, c.rpc_timeout_ms) = (1 << 20, 10_000);
+        (c.node_key, c.require_node_keys) = (Some(own), true);
+        let member = |id: u32, addr: String| Member {
+            group: None,
+            id,
+            domain: ["a", "b"][id as usize].into(),
+            addr,
+        };
+        let nodes = vec![
+            member(0, "tcp://127.0.0.1:1".into()),
+            member(1, format!("tcp://{at}")),
+        ];
+        c.peers = vec![PeerConfig {
+            group: None,
+            id: 1,
+            domain: "b".into(),
+            addr: nodes[1].addr.parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let p = || node.members().peers[0].clone();
+        let ask = async |body: &'static [u8]| {
+            let p = p();
+            let r = node.peer_raw(&p, Kind::Control, Bytes::from_static(body));
+            r.await.map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        ask(b"hi")
+            .await
+            .expect("no list with keys yet: it asks for one");
+        let list = async |v, keys: &[(u32, &NodeKey)]| {
+            node.adopt_list(v, nodes.clone(), rules(keys)).await
+        };
+        assert!(list(1, &[(0, &k0), (1, &k1)]).await.unwrap());
+        ask(b"hi").await.unwrap();
+        let before = asked.load(Ordering::Relaxed);
+        let (late, ()) = tokio::join!(ask(b"wait"), async {
+            while asked.load(Ordering::Relaxed) == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(list(2, &[(0, &k0)]).await.unwrap());
+            go.notify_one();
+        });
+        assert!(
+            late.unwrap_err().contains("no key"),
+            "asked before the list"
+        );
+        let sent = asked.load(Ordering::Relaxed);
+        assert!(ask(b"hi").await.unwrap_err().contains("no key"));
+        assert!(node.dial(&p()).await.is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), sent, "it is sent nothing");
+        assert!(!Node::is_up(&p()), "nor is it up");
+        peer.abort();
+    }
+
+    async fn closed(c: &RpcClient) -> bool {
+        let t = crate::clock::now();
+        while !c.is_closed() && crate::clock::elapsed(t) < T {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        c.is_closed()
+    }
+
+    /// Why (NodeKeys `of_id`): a list with one key for two nodes would let either be the other,
+    /// and one whose keys a node cannot read would leave it to guess.
+    #[test]
+    fn a_list_s_keys_are_each_one_node_s() {
+        let k = NodeKey::parse(&NodeKey::generate().unwrap()).unwrap();
+        assert_eq!(keys_of(&rules(&[(7, &k)])).unwrap().len(), 1);
+        let said = |r: Rules| format!("{:#}", keys_of(&r).unwrap_err());
+        assert!(said(rules(&[(1, &k), (2, &k)])).contains("one key"));
+        for id in ["", "x", "01", "-1"] {
+            let mut r = rules(&[]);
+            r.keys.insert(id.into(), k.public());
+            assert!(said(r).contains("no node's id"), "{id:?}");
+        }
+        let mut r = rules(&[]);
+        r.keys.insert("1".into(), "short".into());
+        assert!(said(r).contains("node 1"));
     }
 }

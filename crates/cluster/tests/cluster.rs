@@ -4767,7 +4767,7 @@ mod props_move {
     use super::*;
     use leader0_cluster::node::StreamConfig;
     use leader0_cluster::placement::nodes_of;
-    use leader0_cluster::proto::{PLACEMENT_SCHEME, Rules};
+    use leader0_cluster::proto::{PLACEMENT_SCHEME, PLACEMENT_SCHEME_KEYS, Rules};
 
     const DOMAINS: [&str; 5] = ["a", "b", "c", "d", "e"];
 
@@ -4801,6 +4801,7 @@ mod props_move {
             copies: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         }
     }
 
@@ -4980,6 +4981,15 @@ mod props_move {
             nodes: list(&c, &all),
             rules: unknown,
         };
+        // (3 is another release's; 4 without the keys it says it has was passed on by a node that
+        // does not know them)
+        for scheme in [3, PLACEMENT_SCHEME_KEYS] {
+            let r = Rules {
+                scheme,
+                ..rules(3, &[])
+            };
+            n.adopt_list(3, list(&c, &all), r).await.unwrap_err();
+        }
         let e = mc.control(0, &place).await.unwrap_err().to_string();
         assert!(
             e.contains("placement scheme 2"),
@@ -6967,7 +6977,8 @@ mod props_move {
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
         assert!(text.contains("\"format\": 4"), "{text}");
-        for other in [1, 7] {
+        // (99: past any format so far; `props_since` has the one after the newest)
+        for other in [1, 99] {
             let other_text = text.replace("\"format\": 4", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -9721,6 +9732,7 @@ mod model_voter_replaced {
                 owned: Default::default(),
                 groups: Default::default(),
                 zones: false,
+                keys: Default::default(),
             },
             before: None,
         };
