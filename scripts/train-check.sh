@@ -64,7 +64,10 @@ acceptance() { # [feature file]...
   # (the ones this point of the train has)
   for f in "$@"; do if [ -e "$f" ]; then files+=("$f"); fi; done
   [ "${#files[@]}" -gt 0 ] || return 0
-  scripts/acceptance.py "${files[@]}" && return
+  # (the tree's own, or this one on a tree older than it)
+  local run=scripts/acceptance.py
+  [ -e "$run" ] || run=$here/acceptance.py
+  "$run" "${files[@]}" && return
   sed -nE 's/^ +Defined: ([^ ]+\.feature):.*/\1/p' "$log" | sort -u | while read -r f; do printf '%s\n' "${files[@]}" | grep -F "$f" || true; done | sort -u > "$dir/failed"
   return 1
 }
@@ -198,6 +201,7 @@ STUB
   # a pull request a word, in a file of its own but for the two that conflict
   pr() { g checkout -q -B p main; printf '%s\n' "$2" > "$t/w/crates/a/${3:-$2}"; g add -A; g commit -qm "$2"; g push -qf origin "p:refs/pull/$1/head"; g checkout -q main; }
   pr 1 fine; pr 2 x; pr 3 other; pr 4 y; pr 5 slow; pr 6 lock; pr 7 flaky; pr 8 left both; pr 9 right both; pr 10 bad; pr 11 worse; pr 12 full
+  g checkout -q -B p main; g rm -q scripts/acceptance.py; g commit -qm old; g push -qf origin p:refs/pull/13/head; g checkout -q main
   expect() { # <what> <exit> <the last line> <pr>...
     local case=$1 want=$2 line=$3
     shift 3
@@ -216,6 +220,8 @@ STUB
   # (what is run again is the test that failed, alone)
   [ "$(tail -n 1 "$t/ran" | grep -v leader0-cluster | grep -c -- '-p leader0-a .*package(leader0-a) & test(=a::t)')" = 1 ] || { echo "FAIL the bisection ran more than the test that failed"; cat "$t/ran"; exit 1; }
   expect "two that fail a scenario together" 1 "train broken by 11: acceptance: crates/a/a.feature" 10 11 1
+  expect "a tree older than scripts/acceptance.py" 0 "train ok 1 13" 1 13
+  grep -q 'scenarios crates/a/a.feature' "$t/ran" || { echo "FAIL no scenario ran on the older tree"; exit 1; }
   # (the machine's fault, and no pull request's)
   expect "a full disk" 2 "train-check: no verdict: the disk was full during lib ($t/train/lib.log)" 1 12
   expect "a conflict" 1 "train broken by 9: merge: conflicts in crates/a/both" 1 8 9 3
