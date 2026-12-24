@@ -1,8 +1,8 @@
 //! `DbLog`: the node's own store in place of redb (docs/proposals/dependency-rewrites.md,
-//! brief 1), modelled before it is built. Two logs taken in turn, a sorted table in RAM, sorted
+//! brief 1), modelled before it was built. Two logs taken in turn, a sorted table in RAM, sorted
 //! files, and a manifest that names the logs and the files.
 //!
-//! Actions, and the code each is to be:
+//! Actions, and the code each is (crates/db/src/lib.rs):
 //! - `Write`, `Sync`, `SyncFail`: a commit, one frame at the end of the open log and its one
 //!   `fdatasync`. Answered, and seen by readers, after the sync. One at a time.
 //! - `Rotate`: the open log is full: its rows are sealed, and the ready log takes the commits.

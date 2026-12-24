@@ -9,18 +9,17 @@
 //! footer  the index's offset and length; sealed as a block at the file's length is
 //! ```
 
+use crate::Options;
 use crate::bytes::{R, put, value_len};
-use crate::disk::{File, Syncs};
+use crate::disk::{self, File};
 use std::io::Result;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const FOOTER: usize = 20;
-/// A block is closed once its rows reach this.
+/// A block is closed once its rows reach this, or a chunk (`Options::chunk`).
 const BLOCK: usize = 4096;
-/// Bytes written to a file between two of its syncs, so that they never flood the disk the
-/// segment log syncs on.
-const CHUNK: usize = 1 << 20;
 
 pub fn path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("run-{id:016}"))
@@ -45,6 +44,17 @@ pub struct Run {
     file: File,
     path: PathBuf,
     index: Index,
+    /// No manifest names it any more: the file goes with its last reader.
+    pub dead: AtomicBool,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if self.dead.load(Ordering::Acquire) {
+            // (one that stays is removed by the next open: no manifest names it)
+            let _ = disk::remove_file(&self.path);
+        }
+    }
 }
 
 /// Where a file's blocks are.
@@ -171,6 +181,7 @@ impl Run {
             file,
             index,
             path,
+            dead: AtomicBool::new(false),
         })
     }
 
@@ -237,7 +248,7 @@ pub fn partition(n: usize, below: impl Fn(usize) -> bool) -> usize {
 
 /// Writes a sorted file, its rows pushed in the order of their keys.
 pub struct Writer<'a> {
-    syncs: &'a Syncs,
+    opts: &'a Options,
     dir: &'a Path,
     id: u64,
     file: File,
@@ -251,10 +262,10 @@ pub struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(syncs: &'a Syncs, dir: &'a Path, id: u64) -> Result<Writer<'a>> {
+    pub fn new(opts: &'a Options, dir: &'a Path, id: u64) -> Result<Writer<'a>> {
         Ok(Writer {
             file: File::create(path(dir, id))?,
-            syncs,
+            opts,
             dir,
             id,
             buf: vec![],
@@ -266,7 +277,8 @@ impl<'a> Writer<'a> {
         })
     }
 
-    pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    /// The bytes that went to the disk with it: none, or a chunk (`Options::chunk`).
+    pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<usize> {
         if self.buf.len() == self.block {
             self.first = key.to_vec();
             self.last.clear();
@@ -280,13 +292,15 @@ impl<'a> Writer<'a> {
         self.buf.extend_from_slice(value.unwrap_or_default());
         self.last.truncate(shared);
         self.last.extend_from_slice(&key[shared..]);
-        if self.buf.len() - self.block >= BLOCK {
+        if self.buf.len() - self.block >= BLOCK.min(self.opts.chunk) {
             self.close_block();
-            if self.buf.len() >= CHUNK {
+            let n = self.buf.len();
+            if n >= self.opts.chunk {
                 self.write_out()?;
+                return Ok(n);
             }
         }
-        Ok(())
+        Ok(0)
     }
 
     fn close_block(&mut self) {
@@ -301,17 +315,22 @@ impl<'a> Writer<'a> {
 
     fn write_out(&mut self) -> Result<()> {
         self.file.write_all_at(&self.buf, self.at)?;
-        self.syncs.file(&self.file)?;
+        self.opts.syncs.file(&self.file)?;
         self.at += self.buf.len() as u64;
         self.buf.clear();
         self.block = 0;
         Ok(())
     }
 
-    /// The file whole and on disk, its name with it (DbLog's `sync_file`).
-    pub fn finish(mut self) -> Result<Run> {
+    /// The file whole and on disk, its name with it (DbLog's `sync_file`); None, and no file, of
+    /// no rows.
+    pub fn finish(mut self) -> Result<Option<Run>> {
         if self.buf.len() > self.block {
             self.close_block();
+        }
+        if self.index.is_empty() {
+            disk::remove_file(path(self.dir, self.id))?;
+            return Ok(None);
         }
         let at = self.at + self.buf.len() as u64;
         let crc = seal(self.id, at, &self.index);
@@ -326,7 +345,7 @@ impl<'a> Writer<'a> {
         let crc = seal(self.id, len, &self.buf[foot..]);
         self.buf.extend_from_slice(&crc);
         self.write_out()?;
-        self.syncs.dir(self.dir)?;
-        Run::open(self.dir, self.id, len)
+        self.opts.syncs.dir(self.dir)?;
+        Run::open(self.dir, self.id, len).map(Some)
     }
 }

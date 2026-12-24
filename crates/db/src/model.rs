@@ -2,6 +2,7 @@
 //! rules of `DbLog` (crates/models/src/db_log.rs) a test can see kept.
 
 use super::*;
+use leader0_storage::clock::now;
 use proptest::prelude::*;
 use std::ops::Bound::*;
 use std::sync::atomic::Ordering::SeqCst;
@@ -15,6 +16,8 @@ fn opts() -> Options {
     Options {
         mem: 6 << 10,
         log: 8 << 10,
+        // (so that a merge has many, and logs are written out beside it)
+        chunk: 256,
         ..Options::default()
     }
 }
@@ -266,7 +269,8 @@ fn a_thread_that_is_gone_ends_the_store() {
     let b = std::fs::read(d.path().join(manifest::NAME)).unwrap();
     let (s, m) = (db.s.clone(), Manifest::decode(&b).unwrap());
     let panicked = std::thread::spawn(|| {
-        let _back = Back { s, m };
+        let due = now();
+        let _back = Back { s, m, due };
         panic!("as a bug in it would");
     });
     assert!(panicked.join().is_err());
@@ -304,17 +308,17 @@ fn a_row_written_again_takes_the_room_of_its_last_value() {
 #[test]
 fn a_file_is_of_small_blocks_synced_by_the_megabyte() {
     let d = tempfile::tempdir().unwrap();
-    let syncs = Syncs::default();
-    let mut w = run::Writer::new(&syncs, d.path(), 1).unwrap();
+    let o = Options::default();
+    let mut w = run::Writer::new(&o, d.path(), 1).unwrap();
     // (a block's rows: 40 of 100 bytes and their keys, 4,680 bytes at most)
     for i in 0..25_000 {
         w.push(&key(i), Some(&[1; 100])).unwrap();
     }
     w.push(b"t", Some(&[2; 300 << 10])).unwrap();
-    let run = w.finish().unwrap();
+    let run = w.finish().unwrap().unwrap();
     assert!((560..700).contains(&run.blocks()), "{}", run.blocks());
     // (2.6 MB of small rows and the large one: three, the end's and the directory's)
-    let n = u64::MAX - syncs.0.load(SeqCst);
+    let n = u64::MAX - o.syncs.0.load(SeqCst);
     assert_eq!(n, 4, "syncs of {} bytes", run.len);
     assert_eq!(run.get(b"t").unwrap().unwrap().unwrap().len(), 300 << 10);
     assert_eq!(run::kept(), 0);
@@ -572,4 +576,309 @@ fn a_directory_of_one_name_opens() {
     let db = Db::open(Path::new("db"), opts()).unwrap();
     put(&db, 1, b"1").unwrap();
     assert!(d.path().join("db").join("MANIFEST").exists());
+}
+
+/// Waits until the thread has nothing to write out or merge.
+fn idle(db: &Db) {
+    let s = &db.s;
+    let busy = || {
+        let st = s.state.read().unwrap();
+        let len: Vec<_> = st.runs.iter().map(|r| r.len).collect();
+        st.sealed.is_some() || pick(&len, s.opts.small()).is_some()
+    };
+    while busy() {
+        s.turn().whole().unwrap();
+        std::thread::yield_now();
+    }
+}
+
+/// Waits for a file to go with its last reader, the thread itself being one until its merge ends.
+fn gone(it_is: impl Fn() -> bool) {
+    let t = now();
+    while !it_is() {
+        assert!(now() - t < Duration::from_secs(20), "a file stays");
+        std::thread::yield_now();
+    }
+}
+
+/// The sorted files in the store's directory.
+fn runs(d: &Path) -> Vec<PathBuf> {
+    let mut f = files(d).unwrap();
+    f.retain(|p| p.to_str().unwrap().contains("run-"));
+    f
+}
+
+proptest! {
+    /// Why: a read looks in every file, and each one open is a descriptor: whatever the sizes and
+    /// their order, the files are few once none is due to be merged.
+    #[test]
+    fn the_files_are_few_whatever_their_sizes(
+        len in prop::collection::vec((0u32..40).prop_map(|n| 1u64 << n), 0..200),
+        small in 1u64..1 << 20,
+    ) {
+        let mut files: Vec<u64> = vec![];
+        for n in len {
+            files.push(n);
+            while let Some(from) = pick(&files, small) {
+                prop_assert!(from + 1 < files.len(), "a merge of one file");
+                let one = files.drain(from..).sum();
+                files.push(one);
+            }
+            // (each file but the oldest and the two newest is over a third of what is newer)
+            let all: u64 = files.iter().map(|&n| n.max(small)).sum();
+            let most = 3.0 + (all as f64 / small as f64).ln() / (4f64 / 3.0).ln();
+            prop_assert!(files.len() as f64 <= most, "{} files, {most}", files.len());
+        }
+    }
+}
+
+/// Why: the oldest file is merged once half the store may be rows replaced; another, only once
+/// that makes a file four times its size, or each row is written again for every doubling.
+#[test]
+fn a_merge_begins_at_the_oldest_file_the_newer_outweigh() {
+    let small = Options::default().small();
+    assert_eq!(small, 64 << 10);
+    let at = |len: &[u64]| pick(len, 10);
+    assert_eq!((at(&[]), at(&[50])), (None, None));
+    assert_eq!((at(&[100, 99]), at(&[100, 100])), (None, Some(0)));
+    assert_eq!(at(&[1000, 100, 100, 100, 99]), None);
+    assert_eq!(at(&[1000, 100, 100, 100, 100]), Some(1));
+    assert_eq!(at(&[1000, 100, 299]), None);
+    assert_eq!(at(&[1000, 500, 100, 20, 280]), Some(2));
+    // (of 10 each, however little they hold)
+    assert_eq!(
+        (at(&[1000, 9, 1, 1]), at(&[1000, 9, 1, 1, 1])),
+        (None, Some(1))
+    );
+}
+
+/// Why: what is written again and again costs the disk the segment log is on. The same rows
+/// written over and over take twice their room at most, and each is written again a few times.
+#[test]
+fn a_row_is_written_again_a_few_times() {
+    // (files of one size, over a store of 32 of them)
+    let (mut files, mut merged, live) = (vec![], 0u64, 32u64);
+    for n in 0..3200 {
+        files.push(1);
+        while let Some(from) = pick(&files, 1) {
+            let one = files.drain(from..).sum::<u64>().min(live);
+            merged += one;
+            files.push(one);
+        }
+        assert!(files.iter().sum::<u64>() <= 2 * live, "{n}: {files:?}");
+    }
+    assert!(merged < 5 * 3200, "{} times", merged as f64 / 3200.0);
+}
+
+/// Why: a file removed under a reader is a read refused, and one kept is a disk that fills. A
+/// removal merged away while an older file has the row brings it back: a fence forgotten.
+#[test]
+fn files_are_merged_and_their_readers_keep_theirs() {
+    let d = tempfile::tempdir().unwrap();
+    let o = Options {
+        mem: 4 << 10,
+        ..opts()
+    };
+    let db = Db::open(d.path(), o.clone()).unwrap();
+    let mut tx = db.write().unwrap();
+    (0..900).for_each(|i| tx.put(1, &key(i), &[1; 99]));
+    tx.commit().unwrap();
+    let mut tx = db.write().unwrap();
+    tx.remove(1, &key(5));
+    tx.commit().unwrap();
+    idle(&db);
+    let (first, before) = (runs(d.path()), db.snapshot());
+    assert_eq!(first.len(), 1);
+    // (many small files: merged among themselves, and not yet with the first)
+    let mut i = 0;
+    while db.s.state.read().unwrap().runs.len() < 2 || i < 600 {
+        put(&db, i % 50, &[2; 99]).unwrap();
+        idle(&db);
+        i += 1;
+    }
+    assert!(first[0].exists());
+    let st = db.snapshot().0.runs;
+    assert!(st.len() < 9 && st[0].id == 2, "{}", st.len());
+    assert!(
+        st[1..]
+            .iter()
+            .any(|r| r.get(&row_key(1, &key(5))).unwrap() == Some(None))
+    );
+    drop(st);
+    assert_eq!(db.get(1, &key(5)).unwrap(), None);
+    // (then with it: the removal has nothing left to hide, and goes)
+    while db.s.state.read().unwrap().runs[0].id == 2 {
+        put(&db, i, &[2; 999]).unwrap();
+        idle(&db);
+        i += 1;
+    }
+    assert!(first[0].exists(), "a reader has it");
+    let mut n = 0;
+    before
+        .scan(1, (Unbounded, Unbounded), false, |_, v| {
+            assert_eq!(v, [1; 99]);
+            n += 1;
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(n, 899);
+    drop(before);
+    gone(|| !first[0].exists());
+    let st = db.snapshot().0.runs;
+    assert_eq!(st[0].get(&row_key(1, &key(5))).unwrap(), None);
+    gone(|| runs(d.path()).len() == st.len());
+    drop(st);
+    let want = all(&db).unwrap();
+    drop(db);
+    assert_eq!(all(&Db::open(d.path(), o).unwrap()).unwrap(), want);
+}
+
+/// Why: a store emptied is no file, not one of no rows, which no open reads.
+#[test]
+fn a_merge_of_rows_all_removed_is_no_file() {
+    let d = tempfile::tempdir().unwrap();
+    let o = Options { mem: 1, ..opts() };
+    let db = Db::open(d.path(), o.clone()).unwrap();
+    put(&db, 0, b"1").unwrap();
+    // (the removal of two, no smaller than the row: due to be merged with it)
+    let mut tx = db.write().unwrap();
+    (0..2).for_each(|i| tx.remove(0, &key(i)));
+    tx.commit().unwrap();
+    idle(&db);
+    // (it seals the removal: two files, then none; and is in the log)
+    put(&db, 1, b"1").unwrap();
+    idle(&db);
+    gone(|| runs(d.path()).is_empty());
+    drop(db);
+    assert_eq!(all(&Db::open(d.path(), o).unwrap()).unwrap().len(), 1);
+}
+
+/// So many rows, each of a chunk, for the thread to write out.
+fn chunks(db: &Db, n: u16) {
+    let mut tx = db.write().unwrap();
+    (0..n).for_each(|i| tx.put(0, &key(i), &vec![1; db.s.opts.chunk]));
+    tx.commit().unwrap();
+}
+
+/// Why: the segment log is on the same disk: the thread's files take their share of it, and no
+/// more, even after a time it wrote nothing or by large rows. A commit that waits for the thread
+/// is not held up for that, nor is a store that closes.
+#[test]
+fn files_are_written_at_their_rate_unless_a_commit_waits() {
+    let d = tempfile::tempdir().unwrap();
+    // (a chunk in so many milliseconds)
+    let o = |ms: u64| Options {
+        chunk: 10_000,
+        rate: 10_000 * 1000 / ms,
+        mem: 1,
+        ..Options::default()
+    };
+    let db = Db::open(d.path(), o(100)).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    chunks(&db, 3);
+    let t = now();
+    // (it seals the one before it)
+    put(&db, 9, &[1; 30_000]).unwrap();
+    flushed(&db);
+    assert!(now() - t >= Duration::from_millis(300), "{:?}", now() - t);
+    let t = now();
+    put(&db, 9, b"").unwrap();
+    flushed(&db);
+    assert!(now() - t >= Duration::from_millis(300), "a chunk of three");
+    drop(db);
+
+    let t = now();
+    let db = Db::open(d.path(), o(60_000)).unwrap();
+    chunks(&db, 3);
+    (0..9).for_each(|i| put(&db, i, b"").unwrap());
+    chunks(&db, 3);
+    put(&db, 9, b"").unwrap();
+    drop(db);
+    assert!(now() - t < Duration::from_secs(50), "{:?}", now() - t);
+}
+
+/// Two sorted files of forty chunks each, to be merged by a store that writes a chunk an hour
+/// but for the commits that wait, each of its commits a log of its own.
+fn two_files(d: &Path) -> Options {
+    let o = Options {
+        mem: 1,
+        chunk: 1000,
+        rate: 1,
+        ..Options::default()
+    };
+    for t in 1..3 {
+        // (in one log: the first commit of the next open seals it)
+        let large = Options {
+            mem: 1 << 20,
+            ..o.clone()
+        };
+        let db = Db::open(d, large).unwrap();
+        let mut tx = db.write().unwrap();
+        (0..40).for_each(|i| tx.put(t, &key(i), &[t; 1000]));
+        tx.commit().unwrap();
+        drop(db);
+        put(&Db::open(d, o.clone()).unwrap(), 0, b"0").unwrap();
+    }
+    o
+}
+
+/// Why: a merge of gigabytes takes a minute at its rate, and the commits of that minute wait for
+/// no more than a flush, and are kept; but a store that commits faster than it merges must not
+/// pile up files, each a descriptor: past so many, it waits.
+#[test]
+fn logs_are_written_out_beside_a_merge_and_only_so_many() {
+    let d = tempfile::tempdir().unwrap();
+    let o = two_files(d.path());
+    let db = Db::open(d.path(), o.clone()).unwrap();
+    let mut most = 0;
+    let first = |db: &Db| db.snapshot().0.runs.first().map(|r| r.len > 60_000);
+    for i in 0.. {
+        put(&db, i, &i.to_le_bytes()).unwrap();
+        most = most.max(db.snapshot().0.runs.len());
+        for i in 0..=i {
+            assert_eq!(db.get(0, &key(i)).unwrap().unwrap(), i.to_le_bytes());
+        }
+        if first(&db) == Some(true) {
+            break;
+        }
+        assert!(i < 200, "no merge ends");
+    }
+    assert_eq!(most, FILES);
+    let want = all(&db).unwrap();
+    drop(db);
+    assert_eq!(all(&Db::open(d.path(), o).unwrap()).unwrap(), want);
+}
+
+/// Why: a merge the node's restart cut short begins again from nothing: the files written beside
+/// it each time are not to add up.
+#[test]
+fn restarts_in_a_merge_do_not_pile_up_files() {
+    let d = tempfile::tempdir().unwrap();
+    let o = two_files(d.path());
+    for i in 0..12 {
+        let db = Db::open(d.path(), o.clone()).unwrap();
+        (0..12).for_each(|j| put(&db, i * 12 + j, b"1").unwrap());
+        let n = db.snapshot().0.runs.len();
+        assert!(n <= FILES + 1, "{n} files after {i} restarts");
+    }
+}
+
+/// Why: every read looks in each layer, and every reader copies their list. A reader at each
+/// commit makes a layer of each, and the thread, at its rate, is not to leave them to pile up.
+#[test]
+fn layers_do_not_pile_up_while_the_thread_is_at_its_rate() {
+    let d = tempfile::tempdir().unwrap();
+    let o = Options {
+        chunk: 100,
+        rate: 1,
+        ..Options::default()
+    };
+    let db = Db::open(d.path(), o).unwrap();
+    let mut most = 0;
+    for i in 0..200 {
+        let _reader = db.snapshot();
+        put(&db, i, &[1; 100]).unwrap();
+        most = most.max(db.s.state.read().unwrap().frozen.len());
+    }
+    assert_eq!(most, 2 * LAYERS);
 }

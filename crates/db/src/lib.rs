@@ -10,7 +10,10 @@
 //!   reader never holds up the writer, and sees no part of a later commit.
 //! - **Full, the log is sealed** and the next one, ready, takes the commits. A thread (`Back`)
 //!   writes the sealed log's rows to a sorted file (`run`) and names it in the manifest; then the
-//!   log's file is the next one again, with a new generation. The files are not merged yet.
+//!   log's file is the next one again, with a new generation.
+//! - **Files are merged** by that thread too, the newest ones into one (`pick`, `Back::merge`). It
+//!   writes no faster than `Options::rate`, a chunk at a time and in order, so that the segment
+//!   log beside it keeps its disk; but at full speed once a commit waits for it.
 //! - **A failed write is final** (`Shared::end`, `fail_final`): every commit after it is refused,
 //!   and the node restarts.
 #![forbid(unsafe_code)]
@@ -46,6 +49,7 @@ use std::{
 pub use decoders::decode_all as fuzz;
 pub use disk::Syncs;
 use disk::{File, OpenOptions};
+use leader0_storage::clock;
 use manifest::{Manifest, Refused};
 use run::Run;
 use scan::Source;
@@ -55,6 +59,8 @@ use std::ops::Bound;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
 
 /// Rows by key, None: a removal, which hides the key's row in what is older.
 type Layer = BTreeMap<Box<[u8]>, Option<Box<[u8]>>>;
@@ -67,6 +73,9 @@ const ROW: usize = 64;
 const OWN_LAYER: usize = 512;
 /// So many layers seal the log, however little they hold.
 const LAYERS: usize = 16;
+/// With so many files, none is written beside a merge: each is a descriptor, and a place every
+/// read looks in. `pick` leaves a few; more, of sizes made to, are merged with none beside.
+const FILES: usize = 32;
 /// A log grows by zeros written ahead, at least and at most so many at a time: a commit within
 /// what is there changes no metadata of the file, and its `fdatasync` writes none.
 const GROW: (usize, usize) = (64 << 10, 4 << 20);
@@ -77,6 +86,12 @@ pub struct Options {
     pub mem: usize,
     /// Bytes at which a log is sealed.
     pub log: u64,
+    /// Bytes a second the thread writes its files at, their last chunks aside, unless a commit
+    /// waits for it.
+    pub rate: u64,
+    /// Bytes written to a file between two of its syncs, so that they never flood the disk the
+    /// segment log syncs on.
+    pub chunk: usize,
     /// The syncs, and the fault a test injects in them.
     pub syncs: Syncs,
 }
@@ -86,8 +101,22 @@ impl Default for Options {
         Options {
             mem: 8 << 20,
             log: 32 << 20,
+            rate: 64 << 20,
+            chunk: 1 << 20,
             syncs: Syncs::default(),
         }
+    }
+}
+
+impl Options {
+    /// Files under this are merged as if of this size.
+    fn small(&self) -> u64 {
+        self.mem as u64 / 128
+    }
+
+    /// The time so many bytes of a file are to take.
+    fn pause(&self, bytes: usize) -> Duration {
+        Duration::from_secs_f64(bytes as f64 / self.rate.max(1) as f64)
     }
 }
 
@@ -182,6 +211,8 @@ struct Turn {
     writer: Option<Writer>,
     /// The log to take once the writer's is full.
     next: Option<Log>,
+    /// A commit waits for the thread.
+    hurry: bool,
     /// Why no commit is taken any more: a failed write, or the store is closed.
     ended: Option<String>,
 }
@@ -342,6 +373,10 @@ impl Db {
                 disk::remove_file(f)?;
             }
         }
+        // (the simulated disk keeps a file by its path: a removal not synced would take the file
+        // that has the name next)
+        #[cfg(feature = "sim")]
+        syncs.dir(dir)?;
         let open = |&(id, len): &(u64, u64)| Run::open(dir, id, len).map(Arc::new);
         let runs = m.runs.iter().map(open).collect::<Result<Vec<_>>>()?;
         let (mut state, first, next_seq) = replay(dir, syncs, m.logs[0], m.first_seq)?;
@@ -370,14 +405,18 @@ impl Db {
             turn: Mutex::new(Turn {
                 writer,
                 next,
+                hurry: false,
                 ended: None,
             }),
             turned: Condvar::new(),
             wake: Condvar::new(),
             _lock: lock,
         });
-        let back = Back { s: s.clone(), m };
-        let work = leader0_storage::log::on_this_disk(move || back.work());
+        let shared = s.clone();
+        let work = leader0_storage::log::on_this_disk(move || {
+            let (s, due) = (shared, clock::now());
+            Back { s, m, due }.work()
+        });
         let thread = thread::Builder::new().name("leader0-db".into());
         Ok(Db {
             s,
@@ -561,9 +600,13 @@ impl Shared {
                 let s = self.state.read().unwrap();
                 (s.bytes, s.frozen.len())
             };
-            let full = |n| w.log.at >= n as u64 * self.opts.log || bytes >= n * self.opts.mem;
+            let full = |n| {
+                w.log.at >= n as u64 * self.opts.log
+                    || bytes >= n * self.opts.mem
+                    || layers >= n * LAYERS
+            };
             // (an empty log has nothing to write out, whatever the options say)
-            if w.log.at == 0 || !full(1) && layers < LAYERS {
+            if w.log.at == 0 || !full(1) {
                 return Ok(());
             }
             if let Some(next) = t.next.take() {
@@ -575,6 +618,8 @@ impl Shared {
             if !full(2) {
                 return Ok(());
             }
+            t.hurry = true;
+            self.wake.notify_one();
             t = self.turned.wait(t).unwrap();
         }
     }
@@ -607,10 +652,12 @@ impl Shared {
     }
 }
 
-/// The thread that writes sealed logs out: the only one that changes the manifest.
+/// The thread that writes sealed logs out and merges files: the only one that changes the manifest.
 struct Back {
     s: Arc<Shared>,
     m: Manifest,
+    /// When the next chunk is to be written.
+    due: Instant,
 }
 
 /// A panic in the thread ends the store as a failed write does: a commit that waits for it would
@@ -621,39 +668,95 @@ impl Drop for Back {
     }
 }
 
+/// The files to merge into one, given each one's length, oldest first: from this one to the
+/// newest. That is the oldest file of all, once the ones after it hold as much (so rows replaced
+/// take little more than those that are not; rows removed keep their room until then, for a
+/// removal is small); or another, once they hold three times as much, so that files of a size are
+/// merged by fours. Files under `small` count as of that size.
+///
+/// Where there is none to merge, each file but the oldest is over a third of all that are newer:
+/// so their number grows as the logarithm of what they hold, whatever the sizes.
+fn pick(len: &[u64], small: u64) -> Option<usize> {
+    let size = |i: usize| len[i].max(small);
+    (0..len.len().saturating_sub(1)).find(|&i| {
+        let newer: u64 = (i + 1..len.len()).map(size).sum();
+        newer >= size(i) * if i == 0 { 1 } else { 3 }
+    })
+}
+
 impl Back {
     fn work(mut self) {
-        while let Some(sealed) = self.sealed() {
-            if let Err(e) = self.flush(sealed) {
-                return self.s.end(format!("a write failed: {e}"));
+        if let Err(e) = self.run() {
+            // (or the store was closed under it, and has its reason)
+            self.s.end(format!("its files are not written: {e}"));
+        }
+    }
+
+    /// Writes out and merges what there is to, until the store ends.
+    fn run(&mut self) -> Result<()> {
+        loop {
+            let s = self.s.clone();
+            {
+                let mut t = s.turn();
+                while s.state.read().unwrap().sealed.is_none() && self.pick().is_none() {
+                    t.whole()?;
+                    t = s.wake.wait(t).unwrap();
+                }
+                t.whole()?;
+            }
+            self.flush()?;
+            if let Some(from) = self.pick() {
+                self.merge(from)?;
             }
         }
     }
 
-    /// The sealed log once there is one; None: the store ended.
-    fn sealed(&self) -> Option<Sealed> {
+    fn pick(&self) -> Option<usize> {
+        let len: Vec<_> = self.m.runs.iter().map(|r| r.1).collect();
+        pick(&len, self.s.opts.small())
+    }
+
+    fn writer<'a>(&mut self, s: &'a Shared) -> Result<run::Writer<'a>> {
+        self.m.next_file += 1;
+        run::Writer::new(&s.opts, &s.dir, self.m.next_file - 1)
+    }
+
+    /// Waits, a chunk of `bytes` written, until the next one is due (`Options::rate`): not at all for a
+    /// commit that waits for the thread, and an error once the store has ended. Time a chunk
+    /// was late is not made up for, so a merge that waited for a flush does not flood the disk.
+    fn pace(&mut self, bytes: usize) -> Result<()> {
+        let now = clock::now;
+        self.due = self.due.max(now()) + self.s.opts.pause(bytes);
         let mut t = self.s.turn();
-        while t.ended.is_none() {
-            let sealed = self.s.state.read().unwrap().sealed.clone();
-            if sealed.is_some() {
-                return sealed;
+        loop {
+            t.whole()?;
+            let left = self.due.saturating_duration_since(now());
+            if t.hurry || left.is_zero() {
+                return Ok(());
             }
-            t = self.s.wake.wait(t).unwrap();
+            t = self.s.wake.wait_timeout(t, left).unwrap().0;
         }
-        None
     }
 
-    /// The sealed log's rows into a sorted file, and its file the next log.
-    fn flush(&mut self, sealed: Sealed) -> Result<()> {
+    /// The sealed log's rows into a sorted file, if there is one, and its file the next log.
+    fn flush(&mut self) -> Result<()> {
         let s = self.s.clone();
-        let mut out = run::Writer::new(&s.opts.syncs, &s.dir, self.m.next_file)?;
+        let Some(sealed) = s.state.read().unwrap().sealed.clone() else {
+            return Ok(());
+        };
+        let mut out = self.writer(&s)?;
         let all = (Bound::Unbounded, Bound::Unbounded);
         let layers = sealed.layers.iter().rev();
         let sources = layers.map(|l| Source::layer(l, all, false)).collect();
-        scan::walk(sources, all, false, |k, v| out.push(k, v).map(|()| true))?;
+        scan::walk(sources, all, false, |k, v| {
+            match out.push(k, v)? {
+                0 => {}
+                n => self.pace(n)?,
+            }
+            Ok(true)
+        })?;
         let run = out.finish()?;
-        self.m.next_file += 1;
-        self.m.runs.push((run.id, run.len));
+        self.m.runs.extend(run.iter().map(|r| (r.id, r.len)));
         self.m.first_seq = sealed.next_seq;
         // (`new_generation`: a frame of the file's last use is none of its next)
         let generation = generation()?;
@@ -661,7 +764,7 @@ impl Back {
         self.m.write(&s.dir, &s.opts.syncs)?;
         {
             let mut st = s.state.write().unwrap();
-            Arc::make_mut(&mut st.runs).push(Arc::new(run));
+            Arc::make_mut(&mut st.runs).extend(run.map(Arc::new));
             st.sealed = None;
         }
         // (only now that no manifest names its last use: `sync_name_before_reuse`)
@@ -674,8 +777,46 @@ impl Back {
             generation,
             at: 0,
         };
-        s.turn().next = Some(next);
+        {
+            let mut t = s.turn();
+            (t.next, t.hurry) = (Some(next), false);
+        }
         s.turned.notify_all();
+        Ok(())
+    }
+
+    /// The files from `from` on, one. The logs sealed meanwhile are written out beside it, until
+    /// there are `FILES`; then a commit that finds the log twice full waits for the merge's end,
+    /// and it goes at full speed. (It needs room for all it writes: a full disk ends the store.)
+    fn merge(&mut self, from: usize) -> Result<()> {
+        let s = self.s.clone();
+        let old = s.state.read().unwrap().runs[from..].to_vec();
+        let to = from + old.len();
+        let mut out = self.writer(&s)?;
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let sources = old.iter().rev().map(|r| Source::run(r, all, false));
+        scan::walk(sources.collect::<Result<_>>()?, all, false, |k, v| {
+            // (`keep_removals`: one has nothing left to hide in the oldest file alone)
+            if v.is_none() && from == 0 {
+                return Ok(true);
+            }
+            let n = out.push(k, v)?;
+            if n > 0 {
+                if self.m.runs.len() < FILES {
+                    self.flush()?;
+                }
+                self.pace(n)?;
+            }
+            Ok(true)
+        })?;
+        let run = out.finish()?;
+        let named = run.as_ref().map(|r| (r.id, r.len));
+        self.m.runs.splice(from..to, named);
+        self.m.write(&s.dir, &s.opts.syncs)?;
+        let mut st = s.state.write().unwrap();
+        Arc::make_mut(&mut st.runs).splice(from..to, run.map(Arc::new));
+        // (only now that no manifest names them: `sync_name_before_remove`)
+        old.iter().for_each(|r| r.dead.store(true, SeqCst));
         Ok(())
     }
 }

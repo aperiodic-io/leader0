@@ -41,6 +41,9 @@ mod model_crash {
         let opts = Options {
             mem: 3 << 10,
             log: 4 << 10,
+            // (a merge has many, and logs are written out beside it)
+            chunk: 256,
+            rate: u64::MAX,
             ..Options::default()
         };
         // (the store makes its own directory alone)

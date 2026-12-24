@@ -1,6 +1,6 @@
 //! The store's real threads under shuttle (`--cfg shuttle`, ci.yml's `shuttle` job): random and
-//! PCT schedules of two writers, a reader, and the thread that writes sealed logs out, on real
-//! files in a temporary directory. The model `DbLog` has one step at a time; these are the steps
+//! PCT schedules of two writers, a reader, and the thread that writes sealed logs out and
+//! merges files, on real files in a temporary directory. The model `DbLog` has one step at a time; these are the steps
 //! beside each other: a reader sees whole commits, each commit answered for before it looked, and
 //! never an older state after a newer one, whatever is moved from RAM to a file under it; a
 //! commit that waits for a log is woken; and the close ends the thread.
@@ -30,6 +30,9 @@ fn run() {
     let d = tempfile::tempdir().unwrap();
     let opts = Options {
         log: 400,
+        // (a merge has several, and a log is written out beside it)
+        chunk: 64,
+        rate: u64::MAX,
         ..Options::default()
     };
     let db = Arc::new(Db::open(d.path(), opts.clone()).unwrap());
@@ -72,6 +75,8 @@ fn run() {
     drop(db);
     let db = Db::open(d.path(), opts).unwrap();
     assert_eq!(number(db.get(0, b"b").unwrap().unwrap()), 2 * COMMITS);
+    let rows = (1..=2 * COMMITS).all(|n| db.get(1, &n.to_le_bytes()).unwrap().is_some());
+    assert!(rows, "a commit's row is gone");
 }
 
 #[test]
