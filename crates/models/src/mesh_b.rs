@@ -3914,4 +3914,23 @@ mod tests {
         );
         assert_eq!(r.distinct, 18_796);
     }
+
+    /// Why (Placement rule `whole_look`): with it off, a node taken away once it says it settled
+    /// takes the only copy of an acknowledged batch with it; with it on, every node that settles
+    /// has given what it leaves, over the space spec/README states. The `pr` run checks the
+    /// same; here a mutant of the rule or of `Retire` fails a test too.
+    #[test]
+    fn a_node_retired_once_settled_gives_its_outcome() {
+        let run = |name: &str| {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            ((c.run)(), c.expect)
+        };
+        let (off, want) = run("mesh/MC_move_retire_unread");
+        assert_eq!(
+            (off.violated, want),
+            (Some("AckedDurable"), Some("AckedDurable"))
+        );
+        let (on, want) = run("mesh/MC_move_retire");
+        assert_eq!((on.violated, on.distinct, want), (None, 475_235, None));
+    }
 }
