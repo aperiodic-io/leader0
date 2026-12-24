@@ -187,5 +187,6 @@ def test():
 
 
 if __name__ == "__main__":
-    os.chdir(Path(__file__).resolve().parent.parent)
+    # the checkout it is run in: scripts/train-check.sh's is not the script's own
+    os.chdir(subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True).stdout.strip())
     main(sys.argv[1:])

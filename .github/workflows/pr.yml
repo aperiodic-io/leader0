@@ -39,9 +39,9 @@ jobs:
               || { echo "::error::$(git log -1 --format='%h %s' "$c"): no Signed-off-by (git commit -s)"; bad=1; }
           done
           exit $bad
-      - name: The scripts that check several pull requests as one
+      - name: The scripts that check a pull request, or several as one, before CI
         if: ${{ !cancelled() }}
-        run: scripts/train-check.sh test && scripts/acceptance.py test
+        run: scripts/train-check.sh test && scripts/acceptance.py test && scripts/ci-local.sh test
       - name: Every file is some workflow's
         if: ${{ !cancelled() }}
         run: scripts/ci-paths.py test

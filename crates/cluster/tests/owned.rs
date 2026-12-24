@@ -1911,6 +1911,7 @@ mod model_owner_copies {
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             };
             // old owner on the three-node list, no event yet
             let old_owner = Owner::takeover_on(c.mc.clone(), on[0], stream, 1)
@@ -2052,6 +2053,7 @@ mod model_owner_copies {
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             };
             assert!(c.nodes[0].adopt_list(1, members, rules).await.unwrap());
             c.nodes[2].shutdown().await;
@@ -2119,6 +2121,7 @@ mod model_owner_copies {
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             };
             for n in &c.nodes {
                 assert!(
@@ -2209,6 +2212,7 @@ mod model_owner_dropped {
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         };
         assert!(
             c.nodes[i]
@@ -2667,6 +2671,7 @@ mod model_owner_shrunk {
             target_copies: copies,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         };
         let took = c.nodes[i].adopt_list(version, members, rules).await;
         assert!(took.unwrap());
@@ -2858,6 +2863,7 @@ mod model_owner_shrunk {
             target_copies: on.len() as u8,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         };
         for &i in up {
             let took = c.nodes[i].adopt_list(2, members.clone(), rules.clone());
@@ -3133,6 +3139,7 @@ mod model_owner_shrunk {
                 target_copies: copies,
                 copies: Default::default(),
                 owned: Default::default(),
+                keys: Default::default(),
             },
         }
     }
@@ -3169,12 +3176,8 @@ mod model_owner_shrunk {
         let members: Vec<Member> = ids.iter().map(member).collect();
         for n in &c.nodes {
             let rules = Rules {
-                groups: vec![],
-                zones: Default::default(),
-                scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
-                copies: Default::default(),
-                owned: Default::default(),
+                ..n.rules()
             };
             assert!(n.adopt_list(2, members.clone(), rules).await.unwrap());
         }
@@ -3657,6 +3660,7 @@ mod model_wiped_fence {
             target_copies: 3,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         };
         wipe(&c, &mut nodes, 2).await;
         stop(&mut nodes, 0).await;
@@ -3707,6 +3711,7 @@ mod model_wiped_fence {
             target_copies: 3,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         };
         wipe(&c, &mut nodes, 2).await;
         stop(&mut nodes, 0).await;
@@ -3744,6 +3749,7 @@ mod model_wiped_fence {
             target_copies: copies,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         };
         for &i in up {
             let n = nodes[i].as_ref().unwrap();
