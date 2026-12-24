@@ -478,6 +478,20 @@ async fn a_fetch_of_several_logs_stops_at_what_does_not_read_and_where_it_is_ful
         fetch(vec![9, 1, 2], 1 << 20, Duration::ZERO).unwrap(),
         ["s1"]
     );
+    // a log after another has the room the first left: of three batches, the one it goes over with
+    for seq in 0..3 {
+        let b = Batch::encode(&log(5), seq, &[(seq, &payload(seq)[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+    }
+    let one = Batch::encode(&log(5), 0, &[(0, &payload(0)[..])]).unwrap();
+    let room = one.len() + 4 + one.len() / 2;
+    assert_eq!(fetch(vec![0, 5], room, long).unwrap(), ["s0", "s5"]);
+    // and whatever a peer asks for, half a frame: it ends with the batch that fills that
+    for seq in 0..10 {
+        let b = Batch::encode(&log(6), seq, &[(seq, &vec![7; 1 << 20][..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+    }
+    assert_eq!(fetch(vec![6], usize::MAX, long).unwrap().len(), 8);
     damage(&d, 1);
     assert_eq!(fetch(vec![0, 1, 2], 1 << 20, long).unwrap(), ["s0"]);
     assert!(

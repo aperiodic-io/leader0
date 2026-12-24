@@ -389,5 +389,11 @@ mod tests {
         let takes = |n: &State| matches!(n.follow[1], Follow::Fetch(..));
         assert!(steps(true, met).iter().any(takes));
         assert!(!steps(false, met).iter().any(takes));
+        // a follow lets go of the logs it fetched that are still its own, and of no other
+        let mut held = [Some(0), Some(1)];
+        let_go(&mut held, 0b0011, 0);
+        assert_eq!(held, [None, Some(1)]);
+        let_go(&mut held, 0b0001, 1);
+        assert_eq!(held, [None, Some(1)]);
     }
 }

@@ -580,6 +580,26 @@ pub(super) mod model_follow {
         assert!(woken.await.is_ok());
     }
 
+    /// Why (rule `patience`): a follow that waits for a log a hung peer's holds may take it once
+    /// that one held it for the patience, not a whole patience after it came to wait.
+    #[tokio::test]
+    async fn a_claim_waits_for_what_is_left_of_a_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(cfg(0, d.path())).await.unwrap();
+        let held = other_fetches(&node, 0);
+        let half = node.patience() / 2;
+        let since = crate::clock::now().checked_sub(half).unwrap();
+        node.fetching.held.lock().insert(log(0), since);
+        let t = Frontier {
+            log: log(0),
+            contiguous: 1,
+            high: 1,
+        };
+        let (none, wait) = node.claim(&mut VecDeque::from([(t, 0)]), 1);
+        assert!(none.logs.is_empty() && wait <= half, "{wait:?} of {half:?}");
+        drop((none, held));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
         /// Why (rule `reached`): an answer is cut where it is full. Whatever a peer holds of the
