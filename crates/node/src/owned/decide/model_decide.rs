@@ -1042,9 +1042,13 @@ proptest! {
             prop_assert!(copies.iter().all(|c| c.log.is_empty()));
             return Ok(());
         };
-        let newest = copies.iter().map(|c| decide::rank(&c.log)).max().unwrap();
+        // (as an owner ranks a copy: by the runs it holds)
+        let runs = |c: &decide::Looked| -> Vec<(u64, u64)> {
+            c.log.iter().copied().filter(|r| r.1 <= c.held).collect()
+        };
+        let newest = copies.iter().map(|c| decide::rank(&runs(c))).max().unwrap();
         prop_assert_eq!(decide::rank(&to.log), newest);
-        let of = |c: &&decide::Looked| c.log == to.log;
+        let of = |c: &&decide::Looked| runs(c) == to.log;
         let start = to.log.last().unwrap().1;
         // (what a copy says of the first `n` numbers holds where the logs agree on each of them)
         let agrees = |c: &decide::Looked, n: u64| {
@@ -1053,7 +1057,7 @@ proptest! {
         let acked = copies.iter().filter(|c| agrees(c, c.acked)).map(|c| c.acked).max();
         prop_assert!(to.acked >= acked.unwrap_or(0));
         // (a checkpoint is acknowledged, so the mark is past it)
-        let marks = |c: &decide::Looked| c.acked == to.acked && (of(&c) || agrees(c, to.acked));
+        let marks = |c: &decide::Looked| c.acked == to.acked && (c.log == to.log || agrees(c, to.acked));
         prop_assert!(to.acked == to.ckpt.map_or(0, |k| k + 1) || copies.iter().any(marks));
         for k in copies.iter().filter_map(|c| c.ckpt.filter(|k| agrees(c, k + 1))) {
             prop_assert!(to.ckpt >= Some(k), "checkpoint {}", k);

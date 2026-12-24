@@ -578,3 +578,47 @@ async fn batches_for_a_peer_hold_the_peers_budget_until_they_are_written_and_not
     drop(part);
     assert_eq!(node.peer_answers.held(), 0);
 }
+
+/// Why: a cluster that says nothing of keys (`Ext::peer_key`) has none, so its peers' token makes
+/// a peer as before; unless this node is told to take no peer without one.
+#[tokio::test]
+async fn a_cluster_that_gives_no_key_goes_by_the_peers_token() {
+    for (require, want) in [(false, Some(Ident::Peer(1, 0))), (true, None)] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.require_node_keys = require;
+        c.node_key = Some(crate::node_key::NodeKey::generate().unwrap());
+        let node = LocalNode::open(c).await.unwrap();
+        let _x = Fake::default().attach(&node);
+        let hello = |token| serde_json::json!({ "token": token, "node_id": 1 }).to_string();
+        assert_eq!(node.authenticate(hello("peers").as_bytes()).ok(), want);
+        assert!(node.authenticate(hello("other").as_bytes()).is_err());
+    }
+}
+
+/// Why: a node that signs its hellos but takes peers without a key revokes none, and an operator
+/// reads that in its log. A node with no key, and one that requires them, say nothing of it.
+#[test]
+fn a_node_says_it_has_a_key_and_still_takes_peers_without_one() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (key, require, says) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.require_node_keys = require;
+        c.node_key = key.then(|| crate::node_key::NodeKey::generate().unwrap());
+        let (node, said) = crate::test_util::logged(|| rt.block_on(LocalNode::open(c)));
+        node.unwrap();
+        assert_eq!(
+            said.contains("none is revoked"),
+            says,
+            "{key} {require}: {said}"
+        );
+    }
+}

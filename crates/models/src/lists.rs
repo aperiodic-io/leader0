@@ -35,7 +35,7 @@ struct List {
 /// durably (`Node::takes`); `Acknowledge(n)` counts the stream's nodes by the list and by each
 /// list since the node settled (`Node::joint`); `Release(n)` is `Node::hand_off_stream`, every
 /// vouch in one step; `Settle(n)` is `Node::peers_go_by`, the follow after it and
-/// `Node::record_handed_off`; `Look(n)` is `Node::look`, which hears one peer. Nodes crash and
+/// `Node::record_handed_off`; `Look(n)` is `Node::look`, here of one peer (the code: `heard_half`). Nodes crash and
 /// start again.
 ///
 /// Invariants: `EndCoversAcked` (a reader asks any node that is up which nodes the stream is on,

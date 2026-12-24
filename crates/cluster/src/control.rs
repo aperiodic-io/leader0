@@ -14,7 +14,7 @@
 //! - The snapshot's bytes are the edition's fields, then the cluster's, as one JSON object: a
 //!   Core state is an Enterprise state of no tenant, byte for byte (`NoTenants`'s `Serialize`).
 
-use crate::proto::{MAX_NODES, Member, Rules};
+use crate::proto::{ListBefore, MAX_NODES, Member, Rules};
 use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
@@ -28,11 +28,11 @@ use tokio::time::Instant;
 /// names, `Command::SetArchive`; 6: a tenant's quota of streams, `Class::streams`; 7: how long
 /// the object store keeps a tier class's streams, `Class::remote_retention_ms`; 8: the reader
 /// groups a tenant may commit under, `Class::position_groups_max`; 9: the prefixes suspended,
-/// `Command::Suspend`; 10: the placement groups of the list of nodes, `Rules::groups`.
-/// Cumulative: a reader
+/// `Command::Suspend`; 10: the placement groups of the list of nodes, `Rules::groups`; 11: the
+/// list before the one the control plane gave, `List::before`. Cumulative: a reader
 /// of a format reads every one before it, and `encode` writes the lowest that holds the state.
 /// A snapshot of an older format has none of the later fields and reads as it is.)
-pub const VERSION: u8 = 10;
+pub const VERSION: u8 = 11;
 
 pub use leader0_node::keys::{
     CONFIRM_MS, LEASE_MS, Presented, SAY_NO_MS, audit_stream, constant_time_eq, digest, is_audit,
@@ -54,6 +54,18 @@ pub struct List {
     pub version: u64,
     pub nodes: Vec<Member>,
     pub rules: Rules,
+    /// The list it was made from (`Command::Replace`'s `before`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Box<ListBefore>>,
+}
+
+impl List {
+    /// The room it takes of the state: its own and as much for the one before it, by the longer of
+    /// the two, so that a list no longer than the last one always has room.
+    fn bytes(&self) -> usize {
+        let before = self.before.as_ref().map_or(0, |b| b.nodes.len());
+        2 * list_bound(self.nodes.len().max(before))
+    }
 }
 
 /// The most a state takes as a snapshot (`State::encode`): every node keeps it in RAM, and a
@@ -357,8 +369,13 @@ impl<T: Tenancy> StateOf<T> {
 
     /// Applies `c`, or refuses it and changes nothing.
     pub fn apply(&mut self, c: &Command) -> Result<(), &'static str> {
-        let (from, nodes, rules) = match c {
-            Command::Replace { from, nodes, rules } => (from, nodes, rules),
+        let (from, nodes, rules, before) = match c {
+            Command::Replace {
+                from,
+                nodes,
+                rules,
+                before,
+            } => (from, nodes, rules, before),
             Command::Suspend {
                 prefixes,
                 level,
@@ -379,21 +396,28 @@ impl<T: Tenancy> StateOf<T> {
         if nodes.is_empty() {
             return Err("a list of no nodes");
         }
-        let len = serde_json::to_vec(&(nodes, rules)).map_or(usize::MAX, |b| b.len());
-        let bound = list_bound(nodes.len());
-        if len > bound {
+        let fits = |nodes: &[Member], rules: &Rules| {
+            let len = serde_json::to_vec(&(nodes, rules)).map_or(usize::MAX, |b| b.len());
+            len <= list_bound(nodes.len())
+        };
+        if !fits(nodes, rules) {
             return Err("a list too long");
         }
-        if bound > self.list_bytes()
-            && self.ext.bytes() + self.suspended_bytes() + bound > MAX_STATE_BYTES
-        {
-            return Err(FULL);
+        if before.as_ref().is_some_and(|b| !fits(&b.nodes, &b.rules)) {
+            return Err("the list before it is too long");
         }
-        self.list = Some(List {
+        let list = List {
             version: from + 1,
             nodes: nodes.clone(),
             rules: rules.clone(),
-        });
+            before: before.clone(),
+        };
+        if list.bytes() > self.list_bytes()
+            && self.ext.bytes() + self.suspended_bytes() + list.bytes() > MAX_STATE_BYTES
+        {
+            return Err(FULL);
+        }
+        self.list = Some(list);
         Ok(())
     }
 
@@ -512,7 +536,7 @@ impl<T: Tenancy> StateOf<T> {
     }
 
     fn list_bytes(&self) -> usize {
-        (self.list.as_ref()).map_or(0, |l| list_bound(l.nodes.len()))
+        self.list.as_ref().map_or(0, List::bytes)
     }
 
     fn suspended_bytes(&self) -> usize {
@@ -543,9 +567,11 @@ impl<T: Tenancy> StateOf<T> {
     /// formats of its release and the one before: a state is written as format 7 (the release
     /// before reads it, so a cluster rolls back to it) unless it holds what a later one added.
     pub fn encode(&self) -> Vec<u8> {
+        let list = self.list.as_ref();
         let grouped = |l: &List| !l.rules.groups.is_empty();
-        let mut out = vec![match self.list.as_ref().is_some_and(grouped) {
+        let mut out = vec![match list.is_some_and(|l| l.before.is_some()) {
             true => VERSION,
+            false if list.is_some_and(grouped) => 10,
             false if !self.suspended.is_empty() => 9,
             false => self.ext.format(),
         }];
@@ -593,6 +619,9 @@ impl<T: Tenancy> StateOf<T> {
         let mut state: Self = serde_json::from_slice(body).map_err(|e| e.to_string())?;
         if let Some(l) = &state.list {
             l.rules.known()?;
+            if let Some(b) = &l.before {
+                b.rules.known()?;
+            }
         }
         state.ext.recount();
         Ok(state)
@@ -967,14 +996,78 @@ mod props_core {
                 })
                 .collect(),
             rules: Rules {
+                zones: false,
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             },
+            before: None,
         }
     }
+    /// `replace(from, n)`, made from the list `replace(from - 1, was)` gives.
+    fn after(from: u64, n: u32, was: u32) -> Command {
+        let mut c = replace(from, n);
+        let (Command::Replace { before, .. }, Command::Replace { nodes, rules, .. }) =
+            (&mut c, replace(from - 1, was))
+        else {
+            unreachable!()
+        };
+        *before = Some(Box::new(ListBefore {
+            version: from,
+            nodes,
+            rules,
+        }));
+        c
+    }
+
+    /// Why (SkippedLists rule `log_says`): a node that was down for the list before learns of it
+    /// from the log, or from a snapshot of the state, which one that would drop it refuses.
+    #[test]
+    fn the_list_given_last_says_which_one_it_was_made_from() {
+        let mut s = Core::default();
+        s.apply(&replace(0, 3)).unwrap();
+        assert_eq!(s.list().unwrap().before, None);
+        assert!(Core::decode_as(&s.encode(), 9).is_ok());
+        s.apply(&after(1, 2, 3)).unwrap();
+        let before = s.list().unwrap().before.clone().unwrap();
+        assert_eq!((before.version, before.nodes.len()), (1, 3));
+        let snap = s.encode();
+        assert_eq!(Core::decode(&snap), Some(s.clone()));
+        assert!(Core::decode_as(&snap, 10).is_err());
+        s.apply(&suspend(&["a/"], Some(Level::Writes), 1)).unwrap();
+        assert!(Core::decode_as(&s.encode(), 10).is_err());
+        assert!(s.encode().len() <= s.bytes() + 64);
+    }
+
+    /// Why: the list before is held to a list's length too, and the two have their room from
+    /// the first: in a full state a list with a node less, and the one before it, always fit.
+    #[test]
+    fn the_list_before_has_its_room() {
+        let size = |c: &Command| {
+            let mut s = Core::default();
+            s.apply(c).map(|()| s.bytes() / LIST_BYTES)
+        };
+        assert_eq!(size(&replace(1, 33)), Ok(4));
+        assert_eq!(size(&after(1, 32, 33)), Ok(4));
+        assert_eq!(size(&after(1, 33, 32)), Ok(4));
+        assert_eq!(size(&after(1, 32, 32)), Ok(2));
+        for (more, takes) in [(0, Ok(2)), (1, Err("the list before it is too long"))] {
+            let mut c = after(1, 3, 3);
+            let Command::Replace {
+                before: Some(b), ..
+            } = &mut c
+            else {
+                unreachable!()
+            };
+            let len = serde_json::to_vec(&(&b.nodes, &b.rules)).unwrap().len();
+            b.nodes[0].addr += &"a".repeat(LIST_BYTES - len + more);
+            assert_eq!(size(&c), takes);
+        }
+    }
+
     /// Why: every node applies the log alone, so two that disagree on a command hold two states.
     /// A list of up to 32 nodes is taken and refused exactly as by a release before
     /// (`before`), whose nodes can be of such a cluster; only one of more, which they are never
@@ -986,12 +1079,18 @@ mod props_core {
                 from,
                 mut nodes,
                 rules,
+                before,
             } = replace(1, n)
             else {
                 unreachable!()
             };
             nodes.iter_mut().for_each(|m| m.addr = "a".repeat(addr));
-            Command::Replace { from, nodes, rules }
+            Command::Replace {
+                from,
+                nodes,
+                rules,
+                before,
+            }
         };
         let took = |c: &Command| Core::default().apply(c);
         for n in [1, 3, 31, 32] {
@@ -1025,8 +1124,13 @@ mod props_core {
         use super::test_edition::Tenanted;
         let mut s = StateOf::<Tenanted>::default();
         let tenant = |i: usize| Command::CreateTenant { id: i.to_string() };
-        let room = MAX_STATE_BYTES - 3 * LIST_BYTES;
-        for i in 0..room / 320 {
+        let room = MAX_STATE_BYTES - 6 * LIST_BYTES;
+        // (a prefix takes what is no whole tenant's)
+        let prefix = "p".repeat(64);
+        let rest = 64 + 6 * prefix.len();
+        s.apply(&suspend(&[&prefix], Some(Level::Writes), 1))
+            .unwrap();
+        for i in 0..(room - rest) / 320 {
             s.apply(&tenant(i)).unwrap();
         }
         assert_eq!(s.bytes(), room);
@@ -1037,7 +1141,7 @@ mod props_core {
             r
         };
         assert_eq!(give(&mut s, 32), Ok(()));
-        assert_eq!(s.bytes(), room + LIST_BYTES);
+        assert_eq!(s.bytes(), room + 2 * LIST_BYTES);
         // (a key of a tenant there is, which this edition does not count as it issues it)
         let key = |k: usize| Command::IssueKey {
             tenant: "0".into(),
@@ -1051,14 +1155,14 @@ mod props_core {
         let mut held = s.clone();
         held.apply(&suspend(&["a/"], Some(Level::Writes), 1))
             .unwrap();
-        let full = held.bytes() + 2 * LIST_BYTES;
+        let full = held.bytes() + 4 * LIST_BYTES;
         assert!(full > MAX_STATE_BYTES && full < MAX_STATE_BYTES + LIST_BYTES);
         assert_eq!(held.apply(&replace(1, 96)), Err(FULL));
         assert_eq!(held.apply(&replace(1, 64)), Ok(()));
         // (six bytes for one of its name, and its number and level; past the most, no prefix more)
-        assert_eq!(held.bytes(), room + 2 * LIST_BYTES + 6 * 2 + 64);
+        assert_eq!(held.bytes(), room + 4 * LIST_BYTES + 6 * 2 + 64);
         assert_eq!(held.apply(&tenant(room)), Ok(()), "there is room yet");
-        for i in (0..).take_while(|i| i * 80 <= LIST_BYTES) {
+        for i in (0..).take_while(|i| i * 80 <= 2 * LIST_BYTES) {
             held.apply(&key(i)).unwrap();
         }
         assert!(held.bytes() > MAX_STATE_BYTES);
@@ -1077,7 +1181,7 @@ mod props_core {
         assert!(s.bytes() > MAX_STATE_BYTES);
         assert_eq!(give(&mut s, 65), Ok(()), "a node replaced in a full state");
         assert_eq!(give(&mut s, 3), Ok(()));
-        assert_eq!(s.bytes(), room + 80 + LIST_BYTES);
+        assert_eq!(s.bytes(), room + 80 + 2 * LIST_BYTES);
         assert_eq!(give(&mut s, 96), Err(FULL));
     }
 
@@ -1149,6 +1253,7 @@ mod props_core {
         #[test]
         fn a_snapshot_whose_list_has_groups_is_of_a_format_the_release_before_refuses(
             weights in proptest::collection::vec(1u32..20, 0..4), from in 0u64..9, suspended: bool,
+            made_from: bool,
         ) {
             let Command::Replace { mut nodes, mut rules, .. } = replace(from, 9) else { unreachable!() };
             rules.groups = (0..).zip(&weights).map(|(id, w)| crate::proto::Group { id, weight: *w }).collect();
@@ -1157,28 +1262,38 @@ mod props_core {
                 n.group = (!weights.is_empty()).then(|| n.id % weights.len() as u32);
             }
             let mut state = Core::default();
-            state.apply(&Command::Replace { from, nodes, rules }).unwrap();
+            let Command::Replace { before, .. } = after(from + 1, 9, 9) else { unreachable!() };
+            let before = before.filter(|_| made_from);
+            state.apply(&Command::Replace { from, nodes, rules, before }).unwrap();
             if suspended {
                 state.apply(&suspend(&["a/"], Some(Level::Writes), 1)).unwrap();
             }
             let bytes = state.encode();
             let format = match (weights.is_empty(), suspended) {
+                _ if made_from => 11,
                 (false, _) => 10,
                 (true, true) => 9,
                 (true, false) => 7,
             };
             proptest::prop_assert_eq!(bytes[0], format);
             proptest::prop_assert_eq!(Core::load(&bytes), Ok(state));
-            for newest in 7..=10 {
+            for newest in 7..=11 {
                 let read = Core::decode_as(&bytes, newest);
                 proptest::prop_assert_eq!(read.is_ok(), format <= newest);
             }
             // (nor does this one read a list of a scheme to come without what that adds)
-            let mut v: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
-            v["list"]["rules"]["scheme"] = 9.into();
-            let later = [&bytes[..1], &serde_json::to_vec(&v).unwrap()].concat();
-            let e = Core::load(&later).unwrap_err();
-            proptest::prop_assert!(e.contains("placement scheme 9"), "{e}");
+            // (nor the list before of one)
+            for of in ["/list/rules/scheme", "/list/before/scheme"] {
+                let mut v: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
+                let Some(scheme) = v.pointer_mut(of) else {
+                    proptest::prop_assert!(!made_from);
+                    continue;
+                };
+                *scheme = 9.into();
+                let later = [&bytes[..1], &serde_json::to_vec(&v).unwrap()].concat();
+                let e = Core::load(&later).unwrap_err();
+                proptest::prop_assert!(e.contains("placement scheme 9"), "{e}");
+            }
         }
     }
 

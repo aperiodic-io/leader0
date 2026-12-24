@@ -115,10 +115,10 @@ fn answers(s: &Store) -> Vec<String> {
         .into_iter()
         .map(|b| b.id)
         .collect();
-    let f = s.frontiers(None);
+    let f = s.frontiers(None).unwrap();
     let known: BTreeSet<LogId> = f.iter().map(|f| f.log.clone()).collect();
     // (a log only a failed reservation made is in RAM until a crash forgets it)
-    let mut live: Vec<_> = s.live_start(None).1.into_iter().collect();
+    let mut live: Vec<_> = s.live_start(None).unwrap().1.into_iter().collect();
     live.retain(|x| known.contains(&x.0));
     live.sort();
     let mut v = vec![
@@ -138,8 +138,8 @@ fn answers(s: &Store) -> Vec<String> {
     for stream in ["s", "t"] {
         v.push(format!(
             "{stream} {:?} {:?}",
-            only(s.cursor_at(stream, 0)),
-            only(s.cursor_at(stream, u64::MAX)),
+            only(s.cursor_at(stream, 0).unwrap()),
+            only(s.cursor_at(stream, u64::MAX).unwrap()),
         ));
     }
     // a peer's repair fetching, while dormant streams are dormant (read from their
@@ -188,20 +188,23 @@ fn answers(s: &Store) -> Vec<String> {
         v.push(format!("{stream} {ids:?} {c:?} {tail:?}"));
         v.push(format!(
             "{stream} {:?} {:?} {}",
-            only(s.cursor_at(stream, 0)),
-            only(s.cursor_at(stream, u64::MAX)),
+            only(s.cursor_at(stream, 0).unwrap()),
+            only(s.cursor_at(stream, u64::MAX).unwrap()),
             s.stream_bytes(stream)
         ));
-        let mut live: Vec<_> = s.live_start(Some(stream)).1.into_iter().collect();
+        let mut live: Vec<_> = s.live_start(Some(stream)).unwrap().1.into_iter().collect();
         live.retain(|x| known.contains(&x.0));
         live.sort();
-        v.push(format!("{stream} {live:?} {:?}", s.frontiers(Some(stream))));
+        v.push(format!(
+            "{stream} {live:?} {:?}",
+            s.frontiers(Some(stream)).unwrap()
+        ));
         let (ev, mut cov) = s.read(stream, 0, 1000).unwrap();
         cov.retain(|f| known.contains(&f.log));
         v.push(format!(
             "{stream} {} {cov:?} {:?}",
             ev.len(),
-            s.lsns(stream)
+            s.lsns(stream).unwrap()
         ));
     }
     v.push(format!("{all:?}"));
@@ -452,7 +455,8 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                     b.cursor_at("s", 1),
                 );
                 let kb = kind(b.reserve(&x));
-                let _ = (b.frontiers(None), b.live_start(None));
+                // (a list of every stream reads the summaries: an error, never a part of it)
+                prop_assert!(b.frontiers(None).is_err() && b.live_start(None).is_err());
                 b.db.set_failpoint(None);
                 prop_assert!(kb == "error" || kb == kind(a.reserve(&x)), "{}", kb);
                 a.mark_failed(&x.id);

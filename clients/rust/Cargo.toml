@@ -29,7 +29,6 @@ testkit = []
 wire = []
 
 [dev-dependencies]
-crc32c = "0.6"
 parking_lot = "0.12"
 proptest = "1"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

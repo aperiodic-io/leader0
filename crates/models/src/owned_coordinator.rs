@@ -1,8 +1,8 @@
-//! Three rules of an owned stream's coordinator (`crates/cluster/src/owner/coordinator.rs`,
+//! Five rules of an owned stream's coordinator (`crates/cluster/src/owner/coordinator.rs`,
 //! `Coordinator::step`) and its host (`crates/cluster/src/owner.rs`) for appends: an append's
 //! answers are matched to the request that sent them, an outcome is decided only once each of
-//! its sends is answered, and an append whose future is dropped leaves its owner taking no
-//! other append. It is not a model of the engine and host whole: the takeover is one step, and
+//! its sends is answered, an append whose future is dropped leaves its owner taking no other
+//! append, and a node looks at its fence again once it stored a batch (two rules, of what it answers). It is not a model of the engine and host whole: the takeover is one step, and
 //! sync and catch-up, reads, `current`, the lookup, tells and tellings, and the host's routing
 //! (`drive`, `start_tells`) are not modelled (the differential check
 //! `owner::coordinator::model_coordinator` and `owned.rs`'s `OwnedStreams` are theirs). The
@@ -20,10 +20,14 @@
 //!   client's next event goes to its owner, which refuses it at once if an earlier append's
 //!   outcome is unknown (`poisoned`); else it sends `Control::Own` with the batch at its
 //!   length to each node (`Action::Send`, one call id each: `Call { op, node }`).
+//! - `Fence` (a takeover that ends after its promises): a rival's claim every node promised, which
+//!   goes no further. The nodes' logs are as they were.
 //! - `Deliver(m)` (`LocalNode::owned_control`, `owned::Replica`): a node takes the request: a
 //!   fence above the owner's epoch refuses it (`Refused::Fenced`), a node short of the batch's
-//!   number holds less than its end (not taken, not refused), else it writes the batch there
-//!   (the log past it cut) and answers that it holds it.
+//!   number holds less than its end (not taken, not refused), else the batch is on its way to the
+//!   node's log (what the copy held past it cut).
+//! - `Store(m)` (`LocalNode::own_batch`): the batch is on the node's disk, in its owner's log, and
+//!   the node answers that it holds it. A claim may have come in between.
 //! - `Answer(m)` (`Event::Answered`): the answer reaches the engine.
 //! - `Lose(m)`: the request or its answer is lost (the host's call fails): the engine is told
 //!   so (`Reply::Failed`), and a request not yet delivered may still be (a late request).
@@ -54,6 +58,11 @@
 //!   `futures_lite` join did): off, it decides once a majority took it or refused it, and a
 //!   node that takes it later holds an entry told refused: `RefusedHeldNowhere`
 //!   (`MC_owned_coordinator_early_refusal`).
+//! - `fence_again` (`LocalNode::execute_replica`): once the batch is stored the node looks at its fence
+//!   again, and does not say it holds a batch that a newer claim's promise may not have counted.
+//!   Off, the claim goes by a log without it: `AckHeld` (`MC_owned_coordinator_fence_once`).
+//! - `late_unknown` (the same): it answers an error, and no refusal, since a refusal says the
+//!   batch is held nowhere: `RefusedHeldNowhere` (`MC_owned_coordinator_late_refused`).
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -74,9 +83,11 @@ const SHORT: u8 = 2;
 const FENCED: u8 = 3;
 const FAILED: u8 = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 struct Node {
     fence: u8,
+    /// The owner whose log its copy names last.
+    of: u8,
     len: u8,
     /// Each number's entry: the epoch of the owner that wrote it, and the client's event
     /// (one past its index).
@@ -85,7 +96,7 @@ struct Node {
 
 /// A message: the request of an append (`Control::Own` with its batch) from the owner of
 /// `owner` (its epoch), its operation `op`, to `node`, or its answer on the way back.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 struct Msg {
     live: bool,
     node: u8,
@@ -95,6 +106,8 @@ struct Msg {
     entry: u8,
     /// The owner's log below `seq` (`Control::Own`'s runs: a node keeps only what agrees).
     base: [(u8, u8); LEN],
+    /// The node took the request, and stores its batch.
+    storing: bool,
     /// None: the request on its way; Some: the answer (`TOOK`, `SHORT`, `FENCED`).
     answer: Option<u8>,
     /// The request was lost to its caller (its answer is not wanted), and may still land.
@@ -139,6 +152,8 @@ struct OwnedCoordinator {
     poison_first: bool,
     match_call: bool,
     join_round: bool,
+    fence_again: bool,
+    late_unknown: bool,
 }
 
 /// The majorities of the three nodes.
@@ -167,7 +182,7 @@ impl OwnedCoordinator {
         }
         let b = best.expect("a majority");
         for (n, _) in s.nodes.iter_mut().zip(m).filter(|x| *x.1) {
-            n.fence = e;
+            (n.fence, n.of) = (e, e);
             n.len = b.len;
             for k in 0..LEN {
                 n.log[k] = if k < b.len as usize { b.log[k] } else { (0, 0) };
@@ -223,6 +238,27 @@ impl Model for OwnedCoordinator {
         }]
     }
 
+    /// The nodes are alike, and so are the places of the messages: the nodes in the order of what
+    /// they hold and answered, the messages in theirs.
+    fn canonicalize(&self, s: State) -> State {
+        let answered = |n: usize| s.owner.op.map(|op| op.answers[n]);
+        let mut from = [0, 1, 2];
+        from.sort_by_key(|&n| (s.nodes[n], answered(n)));
+        let mut t = s;
+        for (to, &n) in from.iter().enumerate() {
+            t.nodes[to] = s.nodes[n];
+            if let (Some(op), Some(was)) = (&mut t.owner.op, s.owner.op) {
+                op.answers[to] = was.answers[n];
+            }
+        }
+        for m in t.msgs.iter_mut().filter(|m| m.live) {
+            let to = from.iter().position(|&n| n == m.node as usize);
+            m.node = to.expect("a node") as u8;
+        }
+        t.msgs.sort_unstable();
+        t
+    }
+
     fn next(&self, s: &State, out: &mut Vec<State>) {
         // Claim(M), Rival(M)
         for m in MAJORITIES.iter().filter(|_| s.claims < CLAIMS) {
@@ -240,6 +276,15 @@ impl Model for OwnedCoordinator {
             }
             let mut ns = *s;
             Self::takeover(&mut ns, m);
+            out.push(ns);
+        }
+        // Fence
+        if s.claims < CLAIMS {
+            let mut ns = *s;
+            ns.claims += 1;
+            for n in &mut ns.nodes {
+                n.fence = ns.claims;
+            }
             out.push(ns);
         }
         let o = s.owner;
@@ -271,6 +316,7 @@ impl Model for OwnedCoordinator {
                             seq: op.seq,
                             entry: op.entry,
                             base: o.log,
+                            storing: false,
                             answer: None,
                             ghost: false,
                         },
@@ -281,6 +327,29 @@ impl Model for OwnedCoordinator {
         }
         for (i, m) in s.msgs.iter().enumerate().filter(|m| m.1.live) {
             match m.answer {
+                // Store(m)
+                None if m.storing => {
+                    let mut ns = *s;
+                    let n = &mut ns.nodes[m.node as usize];
+                    // (a copy that names a newer owner's log holds nothing of this one past it)
+                    if n.of == m.owner && n.len >= m.seq {
+                        n.log[m.seq as usize] = (m.owner, m.entry);
+                        n.len = n.len.max(m.seq + 1);
+                    }
+                    let answer = match n.fence > m.owner && self.fence_again {
+                        true if self.late_unknown => FAILED,
+                        true => FENCED,
+                        false => TOOK,
+                    };
+                    ns.msgs[i] = match m.ghost {
+                        true => Msg::default(),
+                        false => Msg {
+                            answer: Some(answer),
+                            ..*m
+                        },
+                    };
+                    out.push(ns);
+                }
                 // Deliver(m)
                 None => {
                     let mut ns = *s;
@@ -291,27 +360,28 @@ impl Model for OwnedCoordinator {
                         .find(|&k| n.log[k] != m.base[k])
                         .map_or(m.seq.min(n.len), |k| k as u8);
                     let answer = if n.fence > m.owner {
-                        FENCED
+                        Some(FENCED)
                     } else if agree < m.seq {
-                        n.fence = m.owner;
+                        (n.fence, n.of) = (m.owner, m.owner);
                         n.len = agree;
                         for k in agree as usize..LEN {
                             n.log[k] = (0, 0);
                         }
-                        SHORT
+                        Some(SHORT)
                     } else {
-                        n.fence = m.owner;
-                        n.log[m.seq as usize] = (m.owner, m.entry);
-                        for k in m.seq as usize + 1..LEN {
+                        (n.fence, n.of) = (m.owner, m.owner);
+                        for k in m.seq as usize..LEN {
                             n.log[k] = (0, 0);
                         }
-                        n.len = m.seq + 1;
-                        TOOK
+                        n.len = m.seq;
+                        None
                     };
-                    ns.msgs[i] = match m.ghost {
+                    let storing = answer.is_none();
+                    ns.msgs[i] = match m.ghost && !storing {
                         true => Msg::default(),
                         false => Msg {
-                            answer: Some(answer),
+                            answer,
+                            storing,
                             ..*m
                         },
                     };
@@ -403,6 +473,8 @@ const ALL: OwnedCoordinator = OwnedCoordinator {
     poison_first: true,
     match_call: true,
     join_round: true,
+    fence_again: true,
+    late_unknown: true,
 };
 
 fn run(f: fn(&mut OwnedCoordinator)) -> CheckResult {
@@ -439,6 +511,16 @@ pub fn cases() -> Vec<Case> {
             Some("RefusedHeldNowhere"),
             || run(|m| m.join_round = false),
         ),
+        case(
+            "owned_coordinator/MC_owned_coordinator_fence_once",
+            Some("AckHeld"),
+            || run(|m| m.fence_again = false),
+        ),
+        case(
+            "owned_coordinator/MC_owned_coordinator_late_refused",
+            Some("RefusedHeldNowhere"),
+            || run(|m| m.late_unknown = false),
+        ),
     ]
 }
 
@@ -450,7 +532,7 @@ mod tests {
     /// bound or a rule changes the count even where no invariant notices.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        let states = [2_613_083, 6_687, 496_386, 12_668];
+        let states = [3_418_136, 17_204, 810_519, 17_006, 22_303, 24_483];
         for (c, n) in cases().into_iter().zip(states) {
             let r = (c.run)();
             assert_eq!((r.violated, r.distinct), (c.expect, n), "{}", c.name);

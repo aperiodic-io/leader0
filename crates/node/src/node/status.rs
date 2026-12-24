@@ -5,18 +5,20 @@ use crate::addon::Addon;
 
 impl<A: Addon> LocalNode<A> {
     /// The node's status, with the first `STATUS_LOGS` logs' frontiers (a read of every
-    /// dormant stream's summary) and how many logs there are.
+    /// dormant stream's summary) and how many logs there are. With a summary that does not
+    /// read, the rest and why (`unread`): the node to be looked into is the one that is asked.
     pub fn status(&self) -> Status {
         self.status_capped(STATUS_LOGS)
     }
 
     fn status_capped(&self, cap: usize) -> Status {
-        let mut logs = self.store.frontiers(None);
+        let (mut logs, unread) = self.store.frontiers_read(None);
         let logs_total = logs.len() as u64;
         logs.truncate(cap);
         Status {
             logs,
             logs_total,
+            unread: unread.map(|e| e.to_string()),
             ..self.counters()
         }
     }
@@ -49,6 +51,7 @@ impl<A: Addon> LocalNode<A> {
             dedup_window_s,
             logs: vec![],
             logs_total: 0,
+            unread: None,
             streams_hot: h.hot,
             streams_dormant: h.dormant,
         }
@@ -80,7 +83,8 @@ impl<A: Addon> LocalNode<A> {
         stream: &str,
         cursor: &Cursor,
     ) -> Result<()> {
-        self.commit_ranked(group, stream, cursor, 0).await
+        self.commit_ranked(group, stream, cursor, Default::default(), 0)
+            .await
     }
 
     /// Whether a commit under `group` leaves the tenant of `prefix` within `max` reader
@@ -108,12 +112,14 @@ impl<A: Addon> LocalNode<A> {
     /// `commit_position` at the reader's `generation`: every node keeps the join of a group's
     /// commits of its highest generation (`join_positions`, the Resume model's rule A), so a
     /// commit behind the group's, a late or retried one, moves nothing, and a rewind (the next
-    /// generation) moves it anywhere.
+    /// generation) moves it anywhere. `missed`: the events its reader missed, of the logs
+    /// `cursor` names (the others are dropped: a position is no larger than its stream's logs).
     pub async fn commit_ranked(
         self: &Arc<Self>,
         group: &str,
         stream: &str,
         cursor: &Cursor,
+        missed: Missed,
         generation: u64,
     ) -> Result<()> {
         let entries: Vec<(String, u64, u64)> = cursor
@@ -121,7 +127,7 @@ impl<A: Addon> LocalNode<A> {
             .filter(|(l, _)| l.stream == stream)
             .map(|(l, s)| (l.writer.clone(), l.epoch, *s))
             .collect();
-        let payload = encode_position(generation, &entries);
+        let payload = encode_position(generation, &entries, &missed.of(&entries));
         // before the commit takes its number: one refused after it would leave a sequence of
         // this node's log that nobody wrote, which feeds and repair then wait for
         let name = |n: &str| !n.is_empty() && n.len() <= MAX_NAME && !n.contains('\0');
@@ -180,7 +186,7 @@ mod props {
             let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
         }
-        let all = node.store.frontiers(None);
+        let all = node.store.frontiers(None).unwrap();
         let cut = node.status_capped(2);
         assert_eq!((cut.logs.as_slice(), cut.logs_total), (&all[..2], 3));
         let whole = node.status();

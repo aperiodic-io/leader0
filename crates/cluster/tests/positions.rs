@@ -77,7 +77,7 @@ fn commit_batch(id: u32, seq: u64, time_us: u64, c: &[(&str, u64)]) -> bytes::By
         epoch: 1,
     };
     let entries: Vec<(String, u64, u64)> = c.iter().map(|&(w, s)| (w.into(), 1, s)).collect();
-    let payload = leader0_node::node::encode_position(0, &entries);
+    let payload = leader0_node::node::encode_position(0, &entries, &Default::default());
     Batch::encode_keyed(&log, seq, &[(time_us, b"archiver\0raw.trades.x", &payload)]).unwrap()
 }
 
