@@ -10199,6 +10199,7 @@ mod props_reask {
         let node = Node::open(c).await.unwrap();
         let m = node.members();
         let r = ControlResp::Placement {
+            logged: None,
             before: None,
             version: 1,
             nodes: m.nodes.iter().cloned().chain([added]).collect(),
