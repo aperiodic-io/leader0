@@ -1092,12 +1092,12 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// a hello answer of 9 to 11 is still taken.
 /// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
 /// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
-/// 14: it names the logs whose batch before that position retention took (`taken`), by which a
+/// 16: it names the logs whose batch before that position retention took (`taken`), by which a
 /// reader that starts at a time goes by another node's answer; a node of 13 names none.
 /// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 14;
+pub const PEER_PROTOCOL: u32 = 16;
 
 /// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
 /// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
@@ -2169,7 +2169,7 @@ pub enum ControlResp {
         /// To `CursorAt` of a time, the logs whose batch just below the position it answers, or
         /// below the gap it names, the node's retention took, each with that place: it cannot say
         /// that the batch was logged before the time, and a reader that starts there goes by the
-        /// others (rule `taken` of crates/models/src/start_time.rs). Sent from peer protocol 14.
+        /// others (rule `taken` of crates/models/src/start_time.rs). Sent from peer protocol 16.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         taken: WireCursor,
     },

@@ -387,8 +387,8 @@ block by its reading), so a format change without a new version fails. After an 
 bump the last version's entries may read as refused, naming their version, and nowhere else
 (`an_old_entry_may_read_as_refused_only_where_its_test_allows`).
 
-A node or a client says peer protocol 14 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`) and
-takes 9 to 12, 9 the stand-in release's (`OLDEST_PEER_PROTOCOL` 9; a peer of 9 or 10 is sent an owner's `Control::Own` in JSON,
+A node or a client says peer protocol 16 (12: an ack that names its nodes by id, `HOLDERS_PROTOCOL`) and
+takes 9 to 15, 9 the stand-in release's (`OLDEST_PEER_PROTOCOL` 9; a peer of 9 or 10 is sent an owner's `Control::Own` in JSON,
 `OWNER_PROTOCOL`; until 1.0 each format and protocol keeps its current version and the one
 before, for the upgrade test): a node of 9 speaks every kind this release sends (each replicate
 with its batch's accept time, `Kind::ReplicateTimed`,

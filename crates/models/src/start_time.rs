@@ -280,3 +280,19 @@ pub fn cases() -> Vec<Case> {
         }),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why: each rule's config fails with the invariant it keeps, and all of them on hold (the
+    /// models' `pr` run checks the same; here a change to the model that turns a config green or
+    /// red fails a test too), over the states spec/README states no fewer of.
+    #[test]
+    fn each_config_gives_its_expected_outcome() {
+        for c in cases().into_iter().filter(|c| !c.nightly) {
+            assert_eq!((c.run)().violated, c.expect, "{}", c.name);
+        }
+        assert_eq!(run(3, "").distinct, 460_393);
+    }
+}

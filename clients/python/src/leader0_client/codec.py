@@ -46,7 +46,7 @@ K_TIMED_BATCHES = 17
 K_OWNER = 19
 
 #: the peer protocol this client speaks, and the oldest it takes (the Go SDK's wire.go)
-PEER_PROTOCOL = 14
+PEER_PROTOCOL = 16
 OLDEST_PEER_PROTOCOL = 9
 MAX_FRAME_BYTES = 16 << 20
 MAX_BATCH_BYTES = 8 << 20
