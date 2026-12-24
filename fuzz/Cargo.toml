@@ -1,5 +1,5 @@
 # Fuzz targets for the codecs, the archive chunk's and pack's decoders, the
-# decoders of what the network sends a node (frames, batches, control JSON), the object-store
+# decoders of the node's store, those of what the network sends a node (frames, batches, control JSON), the object-store
 # export files (Iceberg metadata and Avro manifests, Delta commits and checkpoints), the Kafka
 # listener's (headers, primitives, record sets, envelopes), and the trace codec and the
 # agents' extents reader (cargo-fuzz, a nightly toolchain):
@@ -20,6 +20,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 leader0-client = { path = "../clients/rust" }
 leader0-wire = { path = "../crates/wire" }
+leader0-db = { path = "../crates/db", features = ["fuzz"] }
 leader0-node = { path = "../crates/node", default-features = false, features = ["fuzz"] }
 leader0-kafka = { path = "../crates/kafka" }
 leader0-wire-agents = { path = "../crates/wire-agents" }
@@ -98,6 +99,13 @@ bench = false
 [[bin]]
 name = "delta_log"
 path = "fuzz_targets/delta_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "db"
+path = "fuzz_targets/db.rs"
 test = false
 doc = false
 bench = false

@@ -95,8 +95,9 @@ in the pull request.
 | Acceptance scenarios | `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones); the agents': `cargo build && cargo build -p leader0-cluster --features agents --bin leader0-node-core-agents && cargo test -p leader0-acceptance-agents --test acceptance` (the `@cluster` ones start three nodes; CI runs the others on `leader0-node-single-agents`) |
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
-| The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
-| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
+| The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-db -p leader0-node --lib model_shuttle` |
+| The store on the simulated disk | `cargo test -p leader0-db --features sim --test sim_disk` (`LEADER0_SIM_SEEDS=<n>`) |
+| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-db -Z stubbing`, `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
@@ -135,6 +136,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | Path | What |
 |---|---|
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
+| `crates/db` | `leader0-db`: the node's own ordered store, in place of redb (docs/proposals/dependency-rewrites.md); nothing uses it yet |
 | `crates/object` | `leader0-object`: the object store (S3, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup), the one-node binary `leader0-node-single` and the export's compactor beside the nodes, `leader0-export-compactor` |

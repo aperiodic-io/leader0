@@ -40,6 +40,8 @@ fi
 [ "$#" -gt 0 ] || set -- lcov.info
 # measured at 96.5% when the gate was set; raise it as tests grow
 gate 'crates/storage/src/' leader0-storage 95 "$@"
+# the node's own store (crates/db)
+gate 'crates/db/src/' leader0-db 98 "$@"
 # the CLI binary is exercised by the acceptance suite only (85% overall when set)
 gate 'crates/cluster/src/' leader0-cluster 83 "$@"
 # the local node, out of the mesh (crates/node): at the mesh's level, which it was part of

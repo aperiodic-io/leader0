@@ -123,7 +123,8 @@ jobs:
           scripts/formal-gate.py formal.lcov "origin/${{ github.base_ref || 'main' }}"
       - run: scripts/coverage-gate.sh lcov-{1,2,3}/all
 
-  # The WAL's and the segment log's real threads under shuttle's scheduler
+  # The WAL's, the segment log's and the store's real threads under shuttle's scheduler, and the
+  # store on the simulated disk (crates/db/tests/sim_disk.rs)
   shuttle:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -132,7 +133,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: shuttle }
       - env: { RUSTFLAGS: "-D warnings --cfg shuttle", SHUTTLE_ITERATIONS: "1000" }
-        run: cargo test --locked -p leader0-storage -p leader0-node --lib model_shuttle
+        run: cargo test --locked -p leader0-storage -p leader0-db -p leader0-node --lib model_shuttle
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p leader0-db --features sim --test sim_disk
 
   # Kani's proofs, a crate's harnesses two at a time (two have taken 10.7 GB
   # of the runner's 16), in three jobs
@@ -144,7 +147,7 @@ jobs:
       matrix:
         include:
           - { name: kafka, crates: "leader0-kafka -Z stubbing" }
-          - { name: "storage, node, codec", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export;leader0-codec" }
+          - { name: "storage, db, node, codec", crates: "leader0-storage -Z stubbing;leader0-db -Z stubbing;leader0-node --lib --features export;leader0-codec" }
           - { name: "otlp, cluster, wire", crates: "leader0-otlp --lib;leader0-cluster --lib;leader0-wire" }
     name: kani (${{ matrix.name }})
     env: { KANI: 0.68.0, CRATES: "${{ matrix.crates }}" }

@@ -1150,6 +1150,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader0-db"
+version = "0.9.0"
+dependencies = [
+ "crc32c",
+ "leader0-storage",
+ "rustix",
+]
+
+[[package]]
 name = "leader0-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -1157,6 +1166,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "leader0-client",
+ "leader0-db",
  "leader0-kafka",
  "leader0-node",
  "leader0-wire",
@@ -1204,17 +1214,16 @@ dependencies = [
  "clap",
  "crc32c",
  "futures",
+ "leader0-object",
  "leader0-storage",
  "leader0-wire",
  "libc",
  "litemap",
  "miniz_oxide",
- "object_store",
  "parking_lot",
  "parquet",
  "rand 0.9.5",
  "redb",
- "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -1223,6 +1232,15 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "xxhash-rust",
+]
+
+[[package]]
+name = "leader0-object"
+version = "0.9.0"
+dependencies = [
+ "object_store",
+ "reqwest",
+ "tokio-rustls",
 ]
 
 [[package]]

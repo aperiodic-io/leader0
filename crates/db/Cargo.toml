@@ -1,0 +1,40 @@
+[package]
+name = "leader0-db"
+description = "The node's own ordered store: a write-ahead log, a sorted table in RAM and sorted files (Linux only)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[features]
+# Dev-only, for the deterministic simulation: the store's files on the simulated host's disk, as
+# leader0-storage's `sim`. Never on in a build that ships.
+sim = ["leader0-storage/sim", "dep:turmoil"]
+# Dev-only: `fuzz`, the decoders of the store's files, for the fuzz target
+fuzz = []
+
+[dependencies]
+crc32c = "0.6"
+leader0-storage = { path = "../storage" }
+# fadvise and getrandom, safely; `use-libc` as leader0-storage has it
+rustix = { version = "1", features = ["fs", "rand", "use-libc"] }
+turmoil = { version = "0.7.2", optional = true, features = ["unstable-fs"] }
+
+[dev-dependencies]
+proptest = "1"
+rand = "0.9"
+tempfile = "3"
+
+# The store on the simulated disk, crashed at random (the `sim` feature's seam)
+[[test]]
+name = "sim_disk"
+required-features = ["sim"]
+
+# The concurrency models' engine (`model_shuttle`), built only for them (`--cfg shuttle`)
+[target.'cfg(shuttle)'.dev-dependencies]
+shuttle = "0.9.10"
+
+[lints]
+workspace = true
