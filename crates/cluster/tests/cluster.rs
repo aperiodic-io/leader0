@@ -5848,6 +5848,57 @@ mod props_move {
         assert_eq!(metric(&n0, "leader0_looked"), 1);
     }
 
+    /// Why (ListChange rule `still_on`): a node down while a list dropped it from a stream
+    /// adopts that list as it serves its first read, after it chose to answer that read itself:
+    /// it said "nothing more" of a stream no longer its own, without an acknowledged batch, and
+    /// was settled by then, so nothing refused it. The next read is passed on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_learns_during_a_read_that_it_was_dropped_does_not_say_nothing_more() {
+        let mut c = cluster(4, &DOMAINS);
+        for cfg in &mut c.cfgs {
+            cfg.repair_interval_ms = 0;
+        }
+        let mut nodes = start_all(&c).await;
+        nodes.push(start(&c, 3).await);
+        let stream = (0..100)
+            .map(|i| format!("session-{i}"))
+            .find(|s| placed(s, &[0, 1, 2, 3]).contains(&0))
+            .unwrap();
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &[0, 1, 2, 3])).await.unwrap());
+        }
+        settle(&nodes).await;
+        // (another node takes its place: on fewer nodes, `fewer_silent` refuses the read)
+        nodes[0].shutdown().await;
+        for n in &nodes[1..] {
+            assert!(n.adopt(2, list(&c, &[1, 2, 3])).await.unwrap());
+        }
+        settle(&nodes[1..]).await;
+        let mc = client(&c).await;
+        let ack = mc.append(1, &batch(&stream, 0), 2).await.unwrap().ack;
+        assert!(ack.is_success(), "{ack:?}");
+        nodes[0] = start(&c, 0).await;
+        assert_eq!(nodes[0].placement().0, 1, "it has yet to hear of list 2");
+        let read = Control::ReadCursor {
+            stream: stream.clone(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let read = Bytes::from(serde_json::to_vec(&read).unwrap());
+        let first = mc.call(0, Kind::Control, read.clone()).await;
+        assert_eq!(nodes[0].placement().0, 2, "it heard of it by that read");
+        let why = first
+            .map(|f| f.body.len())
+            .expect_err("the end, without the batch");
+        assert!(
+            format!("{why:#}").contains("no longer this node's"),
+            "{why:#}"
+        );
+        let next = mc.call(0, Kind::Control, read).await.unwrap();
+        assert!(!next.body.is_empty(), "the batch, passed on");
+    }
+
     /// Why (Placement rule `own_end`, `MC_move_end_passed_on`): a node that does not hold a
     /// stream by its list passes a read of it on, and another node answers. That node's
     /// "nothing more" is not the passing node's: a reader that counted it would count one

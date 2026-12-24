@@ -246,7 +246,7 @@ mod tests {
                 ("identity", identity::cases().len(), 5),
                 ("kafka", kafka::cases().len(), 9),
                 ("list_log", list_log::cases().len(), 11),
-                ("lists", lists::cases().len(), 15),
+                ("lists", lists::cases().len(), 18),
                 ("list_pull", list_pull::cases().len(), 8),
                 ("parallel_repair", parallel_repair::cases().len(), 7),
                 ("list_streams", list_streams::cases().len(), 11),
