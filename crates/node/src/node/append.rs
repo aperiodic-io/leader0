@@ -29,7 +29,7 @@ impl<A: Addon> LocalNode<A> {
         }
         let mut batch = batch;
         let mut claims = vec![];
-        let compacted = self.compact.contains_key(&batch.id.log.stream);
+        let compacted = self.compacts(&batch.id.log.stream);
         if let Some(d) = g.as_deref_mut().filter(|_| !compacted) {
             self.release_stranded(
                 d,
@@ -139,7 +139,7 @@ impl<A: Addon> LocalNode<A> {
     /// accepting node's client append asks (`append_here`, the cluster's `append_timed`), not a
     /// peer's copy or repair, which carry what a node accepted. Limitation: asked before
     /// `begin_local`, not under its lock, so appends that open logs at once may pass it
-    /// together, a few over the cap (as many as are in flight); take the dedup lock if exact.
+    /// together, a few over the cap (as many as are in flight); ask as it is reserved if exact.
     pub fn logs_full(&self, batch: &Batch) -> bool {
         let max = self.cfg.max_writer_logs_per_stream;
         let Some(n) = self.store.opens_past(&batch.id.log, max) else {

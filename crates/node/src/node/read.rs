@@ -162,11 +162,14 @@ impl<A: Addon> LocalNode<A> {
 
     pub(super) fn compacted_durable(&self, batch: &Batch, lsn: u64) {
         let log = &batch.id.log;
-        // (not one of a deleted log, reserved before its stream's floor arrived)
-        if let Some(m) = self.compact.get(&log.stream)
-            && log.epoch >= self.store.floor(&log.stream)
-        {
-            apply_compacted(&mut m.lock(), batch, lsn);
+        let Some(m) = self.compact.get(&log.stream) else {
+            return;
+        };
+        // (not one of a deleted log, reserved before its stream's floor arrived: asked with the
+        // values held, or a delete's sweep of them could go by in between)
+        let mut m = m.lock();
+        if log.epoch >= self.store.floor(&log.stream) {
+            apply_compacted(&mut m, batch, lsn);
         }
     }
 

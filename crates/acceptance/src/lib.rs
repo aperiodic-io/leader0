@@ -5699,6 +5699,24 @@ pub async fn gauge(w: &Mesh, node: usize, name: &str) -> f64 {
     line[name.len() + 1..].parse().unwrap()
 }
 
+#[then(
+    regex = r"^within (\d+) seconds node (\d+)'s metrics count (\d+) open connections to peers and (\d+) peers up$"
+)]
+pub async fn peer_links(w: &mut Mesh, secs: u64, i: usize, open: f64, up: usize) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let links = gauge(w, i, "leader0_peer_links").await;
+        let m = scrape(w, i).await;
+        let ups = m.lines().filter(|l| l.starts_with("leader0_peer_up{"));
+        let ups = ups.filter(|l| l.ends_with(" 1")).count();
+        if (links, ups) == (open, up) {
+            return;
+        }
+        assert!(Instant::now() < end, "{links} open connections, {ups} up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// `leader0_control_stopped`: this node's part of the control plane stopped for good.
 #[then(
     regex = r"^within (\d+) seconds the metrics of node (\d+) say its control plane (stopped|runs)$"
@@ -5759,13 +5777,20 @@ pub async fn control_commit_wait(w: &mut Mesh) {
 
 #[then(regex = r"^the number of series in node (\d+)'s metrics is noted$")]
 pub async fn note_series(w: &mut Mesh, node: usize) {
-    w.noted = series_of(&scrape(w, node).await).len();
+    w.noted = standing_series(&scrape(w, node).await);
 }
 
 #[then(regex = r"^node (\d+)'s metrics have as many series as noted$")]
 pub async fn same_series(w: &mut Mesh, node: usize) {
     let m = scrape(w, node).await;
-    assert_eq!(series_of(&m).len(), w.noted, "{m}");
+    assert_eq!(standing_series(&m), w.noted, "{m}");
+}
+
+/// The series of every scrape: not the long holds of a lock since the last one, which are one a
+/// place in the code that had any (`leader0_lock_hold_max_seconds`).
+fn standing_series(m: &str) -> usize {
+    let held = |l: &&str| l.starts_with("leader0_lock_hold_max_seconds{");
+    series_of(m).into_iter().filter(|l| !held(l)).count()
 }
 
 #[then(

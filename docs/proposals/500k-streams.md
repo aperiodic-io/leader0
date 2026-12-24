@@ -279,7 +279,9 @@ spoiling it, and 15 and 16 are for owned streams.
   scenarios tagged `@memory`, `@stress` or `@nightly`, which nothing ran before it, and the table of the
   definition for one node and three (`bench/scale/run.py`). A row fails past its limit: the target
   with a margin for the runner where it is met, and what a node does today where it is not, which
-  the PR that a row waits for lowers.
+  the PR that a row waits for lowers. A limit guards against a regression on GitHub's shared
+  runners and is not the target: one node's ack p99 without feeds may take 450 ms there (the first
+  run took 223) and its target stays 25.
 
 **2. The append path's locks.** node-scale-up's PR 7 as written there: whether a stream is compacted
 is answered from the config's names, so an append no longer waits for a walk of the positions. That

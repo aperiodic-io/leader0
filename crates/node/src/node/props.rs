@@ -185,7 +185,7 @@ fn a_client_s_batch_that_does_not_decompress_is_unreadable() {
 }
 
 /// Why: an operator who leaves a node's timings out gets a peer a second to answer, a
-/// repair pass every second, 10 s for a drain (a supervisor's grace is longer), and
+/// repair pass every second, a connection to a peer closed a minute after its last request, 10 s for a drain (a supervisor's grace is longer), and
 /// a native connection's bounds: 5 minutes for a client to take an answer (an SDK feed's
 /// app may stop reading while it works on a batch), and 16,384 connections at once, the
 /// gateway's.
@@ -196,6 +196,7 @@ fn a_config_without_its_timings_waits_a_second_for_a_peer_and_between_repairs() 
     let fields = [
         "rpc_timeout_ms",
         "repair_interval_ms",
+        "peer_idle_ms",
         "drain_timeout_ms",
         "write_timeout_ms",
         "max_conns",
@@ -205,7 +206,7 @@ fn a_config_without_its_timings_waits_a_second_for_a_peer_and_between_repairs() 
     }
     let c: NodeConfig = serde_json::from_value(v).unwrap();
     assert_eq!((c.rpc_timeout_ms, c.repair_interval_ms), (1000, 1000));
-    assert_eq!(c.drain_timeout_ms, 10_000);
+    assert_eq!((c.drain_timeout_ms, c.peer_idle_ms), (10_000, 60_000));
     assert_eq!((c.write_timeout_ms, c.max_conns), (300_000, 16_384));
 }
 
