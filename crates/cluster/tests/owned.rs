@@ -3143,6 +3143,330 @@ mod model_owner_shrunk {
         let took = c.nodes[i].adopt_list(l.version, l.nodes, l.rules).await;
         assert!(took.unwrap());
     }
+
+    /// Three nodes of five hold `stream`, all settled under list 1; the two others.
+    async fn three(stream: &str) -> (Cluster, Vec<usize>, Vec<usize>) {
+        let c = cluster_of(5, 3).await;
+        let on = c.mc.nodes_of(stream, 0).await.unwrap();
+        let on: Vec<usize> = on.iter().map(|n| n.1 as usize).collect();
+        place(&c, 1, 3).await;
+        settle(&c, &[0, 1, 2, 3, 4]).await;
+        let others = (0..5).filter(|i| !on.contains(i)).collect();
+        (c, on, others)
+    }
+
+    /// Node `i` takes the stream's first owner's log, with no event yet.
+    async fn own(c: &Cluster, i: usize, stream: &str) {
+        let own = Control::Own {
+            stream: stream.into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: None,
+            gone: 0,
+            acked: 0,
+            ckpt: None,
+            handed: false,
+        };
+        assert_eq!(ask(c, i, own).await.3, None, "node {i}");
+    }
+
+    /// A plain writer's batch, for one copy, through node `i`.
+    async fn plain(c: &Cluster, i: usize, stream: &str) -> AckStatus {
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        let b = Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap();
+        c.nodes[i].append(1, b).await.status
+    }
+
+    fn acked(s: AckStatus) -> bool {
+        matches!(s, AckStatus::Ok | AckStatus::Duplicate)
+    }
+
+    /// Why (OwnedConfig rule `pull_fence`, `MC_owned_config_plain_unfenced`): a stream an owner
+    /// has and wrote no event to yet leaves no log by which a settle finds it, and one only
+    /// promised no owner's log at all. The nodes a list adds knew nothing of it: one that took a
+    /// plain write alone acknowledged it beside the owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_added_to_a_claimed_stream_with_no_event_acknowledges_no_plain_write() {
+        for took in [true, false] {
+            let stream = "shrunk/claimed";
+            let (c, on, others) = three(stream).await;
+            // (an owner that stopped as it had the stream: one still running tells them)
+            for &i in &on {
+                promise(&c, i, stream, 1).await;
+                if took {
+                    own(&c, i, stream).await;
+                }
+            }
+            place(&c, 2, 5).await;
+            settle(&c, &[0, 1, 2, 3, 4]).await;
+            for &i in &others {
+                let copy = c.nodes[i].local.owned.get(stream).unwrap();
+                let said = plain(&c, i, stream).await;
+                assert!(!acked(said), "node {i}, {copy:?}: {said:?} beside an owner");
+            }
+            // (and the owner's next takeover goes through)
+            let o = Owner::takeover_on(c.mc.clone(), others[0], stream, 9).await;
+            assert_eq!(o.unwrap().len(), 0);
+        }
+    }
+
+    /// Why (OwnedConfig rule `gained_waits`, `MC_owned_config_plain_gained_takes`): a node new to
+    /// the stream takes a batch it knows of no reason to refuse, repair brings it to a node the
+    /// owner fenced, which is asked again and says it holds it: a copy on each list, and an
+    /// acknowledgement beside the owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_new_to_a_stream_answers_for_no_plain_write_till_it_settled() {
+        let stream = "shrunk/new";
+        let (c, on, others) = three(stream).await;
+        for &i in &on {
+            promise(&c, i, stream, 1).await;
+            own(&c, i, stream).await;
+        }
+        place(&c, 2, 5).await;
+        for _ in 0..3 {
+            for &i in &others {
+                let said = plain(&c, i, stream).await;
+                assert!(!acked(said), "node {i}: {said:?} beside an owner");
+            }
+            c.nodes[on[0]].repair_pass().await;
+        }
+    }
+
+    /// Why (OwnedConfig rule `fence_judged`, `MC_owned_config_plain_unjudged`): a claim one of the
+    /// stream's nodes never promised owns nothing. A node a list adds that took its fence would
+    /// refuse the plain writers for good, for an owner there is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_added_takes_no_fence_of_a_claim_that_failed() {
+        let stream = "shrunk/failed";
+        let (c, on, others) = three(stream).await;
+        for &i in &on[..2] {
+            promise(&c, i, stream, 1).await;
+        }
+        place(&c, 2, 5).await;
+        settle(&c, &[0, 1, 2, 3, 4]).await;
+        for &i in &others {
+            assert_eq!(c.nodes[i].local.owned.get(stream).unwrap().fence, 0);
+            assert!(acked(plain(&c, i, stream).await), "node {i}");
+        }
+    }
+
+    /// Why (OwnedConfig rule `ask_by_list`, `MC_owned_config_plain_asks_any`): one of the nodes
+    /// before says it promised no claim. Going by the list before, it may promise one after that
+    /// no node the list added hears of; going by the new node's list, it may not without them. And
+    /// that one's word is enough: with a node down none settles, and the stream's plain writers
+    /// would be refused by its new nodes till it is back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_new_to_a_stream_takes_plain_writes_once_one_that_goes_by_its_list_has_no_claim()
+    {
+        let stream = "shrunk/unclaimed";
+        let (c, on, others) = three(stream).await;
+        c.nodes[on[2]].shutdown().await;
+        adopt(&c, others[0], 2, 5).await;
+        let said = plain(&c, others[0], stream).await;
+        assert_eq!(said, AckStatus::Unknown, "on the word of a node of list 1");
+        adopt(&c, on[1], 2, 5).await;
+        let said = plain(&c, others[0], stream).await;
+        assert!(acked(said), "{said:?} with node {} on list 2", on[1]);
+    }
+
+    /// Why: a cluster's first list comes after its nodes' configs'. Were each new to every stream
+    /// by its config's list, every plain write of the cluster would wait till its nodes settled,
+    /// which one node down keeps them from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_first_list_of_a_cluster_with_a_node_down_holds_up_no_plain_write() {
+        let stream = "shrunk/first";
+        let c = cluster_of(5, 3).await;
+        let on = c.mc.nodes_of(stream, 0).await.unwrap();
+        let on: Vec<usize> = on.iter().map(|n| n.1 as usize).collect();
+        for n in &c.nodes {
+            n.repair_pass().await;
+        }
+        c.nodes[on[2]].shutdown().await;
+        for &i in &on[..2] {
+            adopt(&c, i, 1, 3).await;
+        }
+        for &i in &on[..2] {
+            assert!(acked(plain(&c, i, stream).await), "node {i}");
+        }
+    }
+
+    /// Node `i` goes by a list of the nodes `on` alone, on 3 copies.
+    async fn adopt_of(c: &Cluster, i: usize, version: u64, on: &[usize]) {
+        let members = on.iter().map(|&i| Member {
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
+            group: None,
+        });
+        let rules = Rules {
+            target_copies: 3,
+            ..c.cfgs[i].rules()
+        };
+        let took = c.nodes[i].adopt_list(version, members.collect(), rules);
+        assert!(took.await.unwrap(), "node {i}");
+    }
+
+    /// Why (OwnedConfig rule `ask_by_list`): a list that puts a stream back where it was names the
+    /// same nodes as the one before the last. A node still on the last one names those too, of a
+    /// list it has not settled from; once it settles, a claim it promises is by the last list
+    /// alone, without the node that asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_a_stream_comes_back_to_goes_by_no_word_of_the_list_between() {
+        let stream = "shrunk/back";
+        let c = cluster_of(4, 3).await;
+        for i in 0..4 {
+            adopt_of(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &[0, 1, 2, 3]).await;
+        for i in 0..4 {
+            adopt_of(&c, i, 2, &[0, 1, 3]).await;
+        }
+        adopt_of(&c, 2, 3, &[0, 1, 2]).await;
+        let said = plain(&c, 2, stream).await;
+        assert_eq!(said, AckStatus::Unknown, "on the word of nodes on list 2");
+        adopt_of(&c, 0, 3, &[0, 1, 2]).await;
+        assert!(acked(plain(&c, 2, stream).await), "node 0 is on list 3");
+    }
+
+    /// Why (rule `pull_meets`, of an owner's log): a claim one node promised, whose others are gone
+    /// for good, is of a stream there may be nothing of. Were half of its earlier nodes needed,
+    /// no node the list adds would ever settle, for a promise it alone was told of.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_promise_on_one_node_left_holds_up_no_settle() {
+        let stream = "shrunk/lost";
+        let (c, on, others) = three(stream).await;
+        promise(&c, on[2], stream, 1).await;
+        c.nodes[on[0]].shutdown().await;
+        c.nodes[on[1]].shutdown().await;
+        let left = [on[2], others[0], others[1]];
+        for &i in &left {
+            adopt_of(&c, i, 2, &left).await;
+        }
+        // (its first pass finds the others down)
+        for &i in &left {
+            c.nodes[i].repair_pass().await;
+        }
+        for &i in &others {
+            let (_, errors) = c.nodes[i].hand_off().await;
+            assert!(errors.is_empty(), "node {i}: {errors:?}");
+            // (the two gone may have promised it too)
+            assert_eq!(c.nodes[i].local.owned.get(stream).unwrap().fence, 1);
+        }
+    }
+
+    /// Why: a node new to a stream that has its owner's own word refuses the plain writers at once.
+    /// Asking the others, which are fenced alike, it would answer "unknown" and be sent the batch
+    /// again for as long as a node down keeps it from settling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_new_to_a_stream_with_its_owner_s_fence_refuses_a_plain_write_at_once() {
+        let stream = "shrunk/told";
+        let (c, on, others) = three(stream).await;
+        for &i in &on {
+            promise(&c, i, stream, 1).await;
+        }
+        place(&c, 2, 5).await;
+        own(&c, others[0], stream).await;
+        assert_eq!(plain(&c, others[0], stream).await, AckStatus::Rejected);
+    }
+
+    /// Why (OwnedConfig rule `new_unsaid`, `MC_owned_config_plain_new_silent`): `place` gives a list
+    /// while one node has not settled under the one before. New to the stream by that one, it
+    /// knows of no claim and holds no fence. Taken for "no claim", its silence hid the owner's
+    /// from the node the next list adds, as it was asked and as that node settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_new_to_a_stream_goes_by_no_word_of_one_as_new_that_has_not_settled() {
+        let stream = "shrunk/twice";
+        let c = cluster_of(5, 3).await;
+        let every = [0, 1, 2, 3, 4];
+        for i in every {
+            adopt_of(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &every).await;
+        for i in [0, 1, 2] {
+            promise(&c, i, stream, 1).await;
+        }
+        for i in every {
+            adopt_of(&c, i, 2, &[0, 1, 3]).await;
+        }
+        settle(&c, &[0, 1, 2, 4]).await;
+        for i in every {
+            adopt_of(&c, i, 3, &[0, 3, 4]).await;
+        }
+        let holds = |i: usize| {
+            let held = c.nodes[i].local.store.frontiers(None);
+            held.iter().any(|f| f.log.stream == stream)
+        };
+        plain(&c, 4, stream).await;
+        assert!(!holds(4), "node 4 took a plain batch on node 3's word");
+        settle(&c, &[4]).await;
+        assert_eq!(plain(&c, 4, stream).await, AckStatus::Rejected);
+    }
+
+    /// Why: an earlier node that takes connections and answers nothing keeps the new one from
+    /// settling, so every plain batch of the stream asks it again. Each waited out a request's
+    /// whole patience, and held the room of the node's other appends meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_earlier_node_that_hangs_holds_a_plain_write_up_a_second_alone() {
+        let c = cluster_of(1, 1).await;
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let member = |id: u32, addr: std::net::SocketAddr| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://{addr}"),
+            group: None,
+        };
+        let gone = member(7, mute.local_addr().unwrap());
+        let me = member(0, c.cfgs[0].listen_tcp.unwrap());
+        let rules = c.cfgs[0].rules();
+        for (version, nodes) in [(1, vec![gone]), (2, vec![me])] {
+            let took = c.nodes[0].adopt_list(version, nodes, rules.clone()).await;
+            assert!(took.unwrap());
+        }
+        let t = std::time::Instant::now();
+        assert_eq!(plain(&c, 0, "shrunk/mute").await, AckStatus::Unknown);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    /// Why (OwnedConfig rule `left_pulls`, `MC_owned_config_plain_passed_silent`): a list adds a node
+    /// and the next takes it out before it settled. It settles by a list that has it hold none of
+    /// the stream; with no fence, it then says no owner claimed what it never asked about, and the
+    /// node that came in its place took its word, as it was asked and as that one settled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_a_stream_passed_through_has_word_of_its_owner_once_it_settled() {
+        for took in [false, true] {
+            let stream = "shrunk/passed";
+            let c = cluster_of(5, 3).await;
+            let every = [0, 1, 2, 3, 4];
+            for i in every {
+                adopt_of(&c, i, 1, &[0, 1, 2]).await;
+            }
+            settle(&c, &every).await;
+            for i in [0, 1, 2] {
+                promise(&c, i, stream, 1).await;
+                if took {
+                    own(&c, i, stream).await;
+                }
+            }
+            for i in every {
+                adopt_of(&c, i, 2, &[0, 1, 3]).await;
+            }
+            settle(&c, &[0, 1, 2, 4]).await;
+            for i in every {
+                adopt_of(&c, i, 3, &[0, 1, 4]).await;
+            }
+            settle(&c, &[3]).await;
+            plain(&c, 4, stream).await;
+            let held = c.nodes[4].local.store.frontiers(None);
+            let holds = held.iter().any(|f| f.log.stream == stream);
+            assert!(!holds, "node 4 took a plain batch on node 3's word");
+            settle(&c, &[4]).await;
+            assert_eq!(plain(&c, 4, stream).await, AckStatus::Rejected);
+        }
+    }
 }
 
 /// An addon's fork over a cluster's nodes (`ForkHost`, which `owner::Forks` is there).
@@ -3872,5 +4196,34 @@ mod model_wiped_fence {
         assert!(!n.local.store.db().unfenced().unwrap());
         let ack = append(&nodes, 2, "wiped/s").await;
         assert_eq!((ack.status, ack.copies), (AckStatus::Ok, 2));
+    }
+
+    /// Why: a node on an empty disk has no fence of any stream, for all it promised. A node a list
+    /// adds that took its word for it took a plain batch beside the owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_new_to_a_stream_goes_by_no_word_of_one_that_lost_its_disk() {
+        let mut c = cluster_of(4, 3).await;
+        let s = placed(&c, 2, 3).await;
+        let mut nodes = nodes_of(&mut c);
+        list(&c, &nodes, &[0, 1, 2, 3], 1, &[0, 1, 2, 3], 3).await;
+        for _ in 0..2 {
+            for n in nodes.iter().flatten() {
+                n.repair_pass().await;
+                n.hand_off().await;
+            }
+        }
+        let _o = Owner::takeover_on(c.mc.clone(), 0, &s, 1).await.unwrap();
+        wipe(&c, &mut nodes, 2).await;
+        stop(&mut nodes, 0).await;
+        stop(&mut nodes, 1).await;
+        start(&c, &mut nodes, 2).await;
+        nodes[2].as_ref().unwrap().repair_pass().await;
+        list(&c, &nodes, &[2, 3], 2, &[0, 1, 2, 3], 4).await;
+        let joins = nodes[3].as_ref().unwrap();
+        let ack = joins.append(1, plain(&s, 0)).await;
+        assert_eq!(ack.status, AckStatus::Unknown, "{ack:?}");
+        // (held here, repair takes it on to a node the owner fenced, which then says it has it)
+        let held = joins.local.store.frontiers(None);
+        assert!(held.iter().all(|f| f.log.stream != s), "it took the batch");
     }
 }

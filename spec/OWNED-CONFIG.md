@@ -58,6 +58,15 @@ The design maps those sources onto owned streams:
   to the stream.
 - **Plain writes across a list change.** A node not settled acknowledges a plain batch only
   once it is also on `copies` nodes of each list it went by since (`joint_ack`, `Node::joint`).
+- **Plain writes at a node new to the stream.** The model has them step by step, beside two rival
+  claims (the `plain_*` configs): a node a list adds answers for no plain batch, one repair
+  brought it included, till it settled, or till one node of each list by which it was not one of
+  the stream's says it promised no claim (`gained_waits`), and goes by the new node's list as it
+  says so (`ask_by_list`; `Node::hears_unclaimed`). One new to the stream itself, with no fence, says
+  nothing of claims, here or as a node settles (`new_unsaid`); and it takes the stream's fence as it
+  settles, though a later list has taken it out again (`left_pulls`). A settle takes the fences its sources hold
+  with no owner's log too (`pull_fence`, `Node::fence_pulled`), if every node of one of those
+  lists promised that claim or did not answer (`fence_judged`, `fences::newest_claim`).
 - **Retirement.** A claim retires the configurations below its own only once its log is
   adopted by a majority of `C_c` (`retire_after_adopt`; Matchmaker Paxos's first scenario). The
   command reaches each node at its own time, and carries `C_c`, as GarbageA's `(i, C_i)` does
@@ -76,7 +85,8 @@ lists changing meanwhile; and an unclaimed stream with a plain writer acknowledg
 Claim 1 starts once claim 0 is established (rival rounds are `OwnedStreams`'s). Adopting and
 settling a list, each node's retirement, the old owner's append at each node, each plain write
 (refused by a node's own fence) and each release are steps of their own. It checks `NoLostAck`,
-`Agreement`, `AckKept` (an acknowledged X stays on a majority of `C_0`, or of `C_1` once claim 1
+`Agreement`, `StaysOpen` (a stream takes a plain write or a claim again) and `NeedlessFence` (a
+settle raises a fence only for a claim that may own the stream) in the `plain_*` configs, `AckKept` (an acknowledged X stays on a majority of `C_0`, or of `C_1` once claim 1
 took it: a claim that must meet the configuration finds it among the nodes that serve it) and
 `ExclusiveMode`, and one reachability check for progress (`ClaimEstablished`: claim 1
 established on a shrink below a majority of the old list after the leaving nodes went by the
@@ -92,25 +102,39 @@ rule `settle_hears`, whose settle counts them). It merges states and takes no st
 |---|---|---|---|
 | `MC_owned_config_grow` | A → ABC | none | holds, 48,072 states |
 | `MC_owned_config_three_raise` | AB → ABC | none | holds, 61,776 |
-| `MC_owned_config_three_writer_shrink` | ABC → AB, a plain writer, claims from AB | none | holds, 30,809 |
-| `MC_owned_config_raise_one` | ABC → ABCD | none | holds, 1,354,276 |
-| `MC_owned_config_shrink_one` | ABCD → ABC | none | holds, 1,731,768 |
+| `MC_owned_config_three_writer_shrink` | ABC → AB, a plain writer, claims from AB | none | holds, 31,449 |
+| `MC_owned_config_raise_one` | ABC → ABCD | none | holds, 1,362,106 |
+| `MC_owned_config_shrink_one` | ABCD → ABC | none | holds, 1,739,148 |
 | `MC_owned_config_shrink_half` | ABCD → AB | none | holds, 1,585,942 |
 | `MC_owned_config_shrink_half_unclaimed` | ABCD → AB, claim 0's round to run | none | holds, 1,586,409 |
-| `MC_owned_config_skip_one` | ABC → ABCD → ABC, A and B skipping | none | holds, 10,579,976 |
-| `MC_owned_config_raise_five` | ABC → ABCDE | none | holds, 5,675,276 |
+| `MC_owned_config_skip_one` | ABC → ABCD → ABC, A and B skipping | none | holds, 10,722,654 |
+| `MC_owned_config_raise_five` | ABC → ABCDE | none | holds, 5,772,457 |
 | `MC_owned_config_writer` | ABC, a plain writer | none | holds, 5,262 |
-| `MC_owned_config_writer_raise` | ABC → ABCD, a plain writer | none | holds, 1,245,356 |
-| `MC_owned_config_writer_shrink` | ABCD → ABC, a plain writer, claims from ABC | none | holds, 518,110 |
+| `MC_owned_config_writer_raise` | ABC → ABCD, a plain writer | none | holds, 1,340,920 |
+| `MC_owned_config_writer_shrink` | ABCD → ABC, a plain writer, claims from ABC | none | holds, 574,466 |
 | `MC_owned_config_shrink_five` (nightly) | ABCDE → ABC | none | holds, 31,285,002 (178 s) |
 | `MC_owned_config_shrink_minority` (nightly) | ABCDE → AB | none | holds, 65,478,118 (430 s) |
 | `MC_owned_config_raise_back` (nightly) | ABC → ABCDE, claim 0's round to run by a node on ABCDE, claim 1 by one on ABC | none | holds, 116,094,125 (833 s) |
 | `MC_owned_config_down_three` | ABC → AB, C down at any time and back | none | holds, 1,649,170 |
-| `MC_owned_config_down_writer` | ABCD → ABC, a plain writer, claims from ABC, D down at any time and back | none | holds, 3,156,840 |
+| `MC_owned_config_down_writer` | ABCD → ABC, a plain writer, claims from ABC, D down at any time and back | none | holds, 3,624,222 |
 | `MC_owned_config_down_shrink` (nightly) | ABCD → ABC, D down at any time and back | none | holds, 10,294,292 (67 s) |
 | `MC_owned_config_down_forgotten` | `down_writer`'s | `forget_refuses` (the code as it was) | `ExclusiveMode` |
 | `MC_owned_config_down_met_early` | `down_writer`'s | `meet_waits` | `ExclusiveMode` |
 | `MC_owned_config_dropped_unfollowed` | the writer's shrink, no node down | `follow_dropped` (the code as it was) | `ExclusiveMode` |
+| `MC_owned_config_plain_replace` | ABC → ABD, a plain write step by step, two rival claims, one of each view | none | holds, 154,117 |
+| `MC_owned_config_plain_replace_new_view` | the same, both claims by nodes on ABD | none | holds, 143,401 |
+| `MC_owned_config_plain_raise` | ABC → ABCDE, the same | none | holds, 432,199 |
+| `MC_owned_config_plain_back` (nightly) | ABC → ABD → ABC, the same; as `place` gives lists; `StaysOpen` not checked (below) | none | holds, 30,566,026 |
+| `MC_owned_config_plain_twice` | A → AB → BC, the same, as `place` gives lists: with one node at most not settled | none | holds, 177,547 |
+| `MC_owned_config_plain_twice_pair` | AB → AC → CD, the same | none | holds, 1,559,429 |
+| `MC_owned_config_plain_new_silent` | `plain_twice`'s | `new_unsaid` | `ExclusiveMode` |
+| `MC_owned_config_plain_passed` | AB → AC → AD, the same | none | holds, 1,723,823 |
+| `MC_owned_config_plain_passed_silent` | `plain_passed`'s | `left_pulls` | `ExclusiveMode` |
+| `MC_owned_config_plain_gained_takes` | `plain_replace`'s | `gained_waits` (the code as it was) | `ExclusiveMode` |
+| `MC_owned_config_plain_asks_any` | `plain_replace`'s | `ask_by_list` | `ExclusiveMode` |
+| `MC_owned_config_plain_unfenced` | `plain_replace`'s | `pull_fence` (the code as it was) | `ExclusiveMode` |
+| `MC_owned_config_plain_unjudged` | `plain_replace`'s | `fence_judged` | `NeedlessFence` |
+| `MC_owned_config_plain_shrink_shut` | ABCDE → ABC, the same | none (a known limit) | `StaysOpen` |
 | `MC_owned_config_shrink_half_live` | ABCD → AB, the leaving nodes gone by AB first | none | claim 1 established (reached) |
 | `MC_owned_config_shrink_half_stuck` | the same | `serve_until_retired` | claim 1 never established, 1,320,704 states |
 | `MC_owned_config_phase1_view` | A → ABC | `phase1_all` | `NoLostAck` |
@@ -125,13 +149,13 @@ rule `settle_hears`, whose settle counts them). It merges states and takes no st
 | `MC_owned_config_lists_unnamed` | the writer's shrink | `lists_in_replies` | `ExclusiveMode` |
 | `MC_owned_config_retire_early` | ABCD → AB | `retire_after_adopt` | `AckKept` |
 | `MC_owned_config_release_unretired` | ABCD → AB | `release_after_retire` | `AckKept` |
-| `MC_owned_config_code_shrink_five` | ABCDE → ABC, by the rules the code has (`CODE`: no configuration kept) | none of them | holds, 427,289 |
-| `MC_owned_config_code_shrink_single` | ABC → A, `CODE` | none of them | holds, 4,831 |
-| `MC_owned_config_code_shrink_five_writer` | ABCDE → ABC, `CODE`, a plain writer, claims from ABC | none of them | holds, 24,558 |
-| `MC_owned_config_code_shrink_five_writer_old` | the same, claim 0 from ABCDE | none of them | holds, 259,254 |
+| `MC_owned_config_code_shrink_five` | ABCDE → ABC, by the rules the code has (`CODE`: no configuration kept) | none of them | holds, 589,682 |
+| `MC_owned_config_code_shrink_single` | ABC → A, `CODE` | none of them | holds, 5,641 |
+| `MC_owned_config_code_shrink_five_writer` | ABCDE → ABC, `CODE`, a plain writer, claims from ABC | none of them | holds, 33,545 |
+| `MC_owned_config_code_shrink_five_writer_old` | the same, claim 0 from ABCDE | none of them | holds, 372,055 |
 | `MC_owned_config_copies_unpulled` | `code_shrink_five`'s | `pull_copies` (the code as it was) | `NoLostAck` |
 | `MC_owned_config_copies_unpulled_single` | `code_shrink_single`'s | `pull_copies` (the code as it was) | `NoLostAck` |
-| `MC_owned_config_copies_unpulled_writer` | `code_shrink_five_writer`'s | `pull_copies` (the code as it was) | `ExclusiveMode` holds, 24,919 |
+| `MC_owned_config_copies_unpulled_writer` | `code_shrink_five_writer`'s | `pull_copies` (the code as it was) | `ExclusiveMode` holds, 31,383 |
 
 What the model found, each with its config:
 
@@ -409,6 +433,64 @@ skipped") and `a_node_an_owner_died_at_takes_the_checkpoint_of_the_owner_before`
 (crates/cluster/tests/owned.rs), `a_node_an_owner_died_at_takes_the_marks_of_the_log_before`
 (crates/node/src/node/props_edition.rs), and "A node that was down while a list came and went takes
 the log of the node that list named" (crates/cluster/tests/acceptance/features/owned.feature).
+
+**A plain write beside an owner that wrote nothing yet.** An owner that has a stream and wrote no
+event to it left nothing a settle finds the stream by: no event of it is anywhere, and the settle
+looked at the owner's logs and at what the settling node itself had promised. A node a list added
+knew of no owner, before it settled or after, and acknowledged a plain writer's batch, unless the
+owner was still there to tell it. Two ways, each with a config:
+
+- **After it settled** (`MC_owned_config_plain_unfenced`): the stream's copies go from 3 to 5, and
+  the two new nodes settle with no fence. Now a settle asks its sources for every fence
+  they hold, and takes that of the newest claim that may own the stream. A claim that failed at one
+  of the nodes that answered owns nothing, and its fence is not taken.
+- **Before** (`MC_owned_config_plain_gained_takes`): it took a batch, repair brought that to a node
+  the owner had fenced, and the batch sent again was answered there as one it holds: a copy on each
+  list. Now it asks first. One node of the stream by the list before with no claim promised is
+  enough, as any claim it promises from then on names the new list and needs the new node's
+  promise. So with a node down, when none settles, a stream nobody claimed takes plain writes at its
+  new nodes as before. It must go by the list as it says so: `MC_owned_config_plain_asks_any`.
+
+A peer's look (`Control::Owned`) is answered with the list the node went by before it read its fence
+(`under`, its version and what tells two of one version apart): the stream's nodes by it would not do,
+as a list may put a stream back where it was two lists ago. A node that may have lost its fences with
+its disk, and has not heard its peers' yet, names none, and its word counts for nothing (tests alone:
+no node of `OwnedConfig` loses its disk). Nor does a node new to the stream that has not settled and
+holds no fence: `place` gives a list while one node has not settled under the one before, and that
+one's silence hid the owner from the node the next list adds
+(`MC_owned_config_plain_new_silent`). If that next list takes it out again, it settles by a list
+that has it hold none of the stream: it takes the fence all the same (`left_pulls`,
+`MC_owned_config_plain_passed_silent`), else its word, settled, would hide the owner from then on. A claim known by the peers' promises alone, no owner's log
+anywhere, holds up no settle for the nodes that do not answer: they are counted as having promised it.
+A node that holds the owner's fence itself refuses the batch at once.
+
+Tests, each failed first ("Ok beside an owner", "Duplicate beside an owner"):
+`model_owner_shrunk::a_node_added_to_a_claimed_stream_with_no_event_acknowledges_no_plain_write`,
+`a_node_new_to_a_stream_answers_for_no_plain_write_till_it_settled` (crates/cluster/tests/owned.rs),
+`a_node_a_stream_comes_back_to_goes_by_no_word_of_the_list_between`,
+`a_promise_on_one_node_left_holds_up_no_settle`,
+`a_node_new_to_a_stream_with_its_owner_s_fence_refuses_a_plain_write_at_once`,
+`a_node_new_to_a_stream_goes_by_no_word_of_one_as_new_that_has_not_settled`,
+`a_node_a_stream_passed_through_has_word_of_its_owner_once_it_settled`,
+`model_wiped_fence::a_node_new_to_a_stream_goes_by_no_word_of_one_that_lost_its_disk`,
+and "The nodes more copies put a stream on refuse a plain writer beside an owner that wrote
+nothing" (owned.feature). `the_fence_a_settle_takes_is_the_newest_claim_every_node_may_have_promised`
+(crates/cluster/src/node/fences.rs) holds `newest_claim` to the model's `could_own`.
+
+What it costs: a stream's first plain write at a node new to it, while the node has not settled,
+waits for one answer of an earlier node, and a settle pages through its sources' fences.
+
+**Known limits** of these, each there before:
+
+- **A stream may shut** (`MC_owned_config_plain_shrink_shut`): copies go from 5 to 3, every node
+  that stays promised a claim that failed, and the one that did not took a plain batch, hands it
+  on and leaves. The three refuse plain writers for their fences and claims for the batch, till the
+  stream is deleted (docs/runbooks/owned-streams.md). Nothing acknowledged is lost.
+- **Several lists in a row** are checked where each keeps a node of the stream from the one before it
+  (`plain_back`, `plain_twice`, `plain_twice_pair`, `plain_passed`), three of them, given as `place` gives them. Not where lists
+  replace every node of a stream at a time, nor with `--force`: let the cluster settle between those. Nor
+  with an earlier node of the stream down as a list leaves it out: `holders_silent`'s gap, below. And a stream that
+  comes back to a node may shut as above (`plain_back` looks at `ExclusiveMode` alone).
 
 **Known gaps**; none has a test of the code, and all were there before:
 

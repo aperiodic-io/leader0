@@ -2687,12 +2687,50 @@ mod model_settle_order {
         let sources = n.members().peers.clone();
         peer.gone.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
-        assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (asked for its fences first, the list before being another)
+        assert!(e.contains("peer 1's fences"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         // (the peer is still gone: asked, it would fail the pull)
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+    }
+
+    /// Why: a plain batch may wait seconds for what the peers say of its stream's fence, and a list
+    /// that comes meanwhile may move the stream. The node found itself one of the stream's by the
+    /// list before: it answers "unknown" and stores nothing, and the batch sent again goes by the
+    /// new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_batch_that_waited_while_the_list_changed_is_not_stored() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let nodes = n.members().nodes.clone();
+        // (looked already: the look asks for the fences too, and comes before the list is read)
+        assert!(n.look(false).await);
+        // (a node that may have lost its fences and heard no peer's, its ask held up by another's)
+        n.fences_from.lock().1.clear();
+        n.unfenced.store(true, Ordering::Release);
+        let asks = n.fencing.lock().await;
+        let log = LogId {
+            stream: "plain/1".into(),
+            writer: "w".into(),
+            epoch: 0,
+        };
+        let b = Batch::encode(&log, 0, &[(0, &b"e"[..])]).unwrap();
+        let sent = tokio::spawn({
+            let (n, b) = (n.clone(), b.clone());
+            async move { n.append(1, b).await.status }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!sent.is_finished(), "it waits for the peers' fences");
+        let version = n.members().version + 1;
+        assert!(n.adopt(version, nodes).await.unwrap());
+        n.unfenced.store(false, Ordering::Release);
+        drop(asks);
+        assert_eq!(sent.await.unwrap(), AckStatus::Unknown);
+        let held = n.local.store.frontiers(None);
+        assert!(held.iter().all(|f| f.log != log), "it stored the batch");
+        assert_eq!(n.append(1, b).await.status, AckStatus::Ok);
     }
 
     /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
@@ -10962,6 +11000,7 @@ mod props_counted {
                                             acked: 0,
                                             lists: says.lists.clone(),
                                             floor: 0,
+                                            under: None,
                                         }),
                                     )
                                 }

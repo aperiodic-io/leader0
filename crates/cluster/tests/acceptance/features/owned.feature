@@ -145,6 +145,26 @@ Feature: An owned stream has one owner, who numbers its events densely
     And owner "second" takes stream "session-8" over
     Then owner "second" reads every acknowledged event of stream "session-8" at its number, 10 of them
 
+  # (crates/models/src/owned_config.rs, MC_owned_config_plain_unfenced)
+  @cluster
+  Scenario: The nodes more copies put a stream on refuse a plain writer beside an owner that wrote nothing
+    An owner takes the stream over, and the nodes restart before its first event: it is no longer
+    there to tell a node the stream comes to. The operator raises its copies from 3 to 5: the two
+    nodes that adds find no event of it to take, only the word of the others that an owner has
+    it. A plain writer they acknowledged would be beside that owner.
+    Given a 5-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 5 nodes, with 3 copies of the streams "wide/*"
+    And the cluster has settled
+    And owner "first" takes stream "wide/15" over
+    And owner "first" is done with stream "wide/15"
+    And the nodes still up are killed, and every node is started
+    And the operator gives every node the list of all 5 nodes, with 5 copies of the streams "wide/*"
+    And the cluster has settled
+    Then a new writer of stream "wide/15" is refused by every node
+    When owner "second" takes stream "wide/15" over
+    And owner "second" appends 3 events to stream "wide/15"
+    Then owner "second" reads every acknowledged event of stream "wide/15" at its number, 3 of them
+
   # (crates/models/src/owned_config.rs, MC_owned_config_copies_unpulled)
   @cluster
   Scenario: A stream's copies go from 5 to 3, and no event acknowledged on the nodes that leave is lost

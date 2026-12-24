@@ -37,8 +37,8 @@ impl<T: Tenancy> NodeOf<T> {
         }
         // (nor one an owner may have fenced before this node lost its disk: `take_fences`)
         let plain = fenced && batch.id.log.writer != OWNER;
-        if plain && !self.knows_fence(&batch.id.log.stream).await {
-            ack.status = AckStatus::Unknown;
+        if plain && let Some(status) = self.plain_refused(&batch).await {
+            ack.status = status;
             return ack;
         }
         // (one it takes by an earlier list alone is one it hands off again, though it handed the
@@ -219,27 +219,33 @@ impl<T: Tenancy> NodeOf<T> {
             };
             return unknown;
         }
-        // (nor a plain batch of a stream an owner may have fenced before this node lost its
-        // disk: `take_fences`)
-        let plain = batch.id.log.writer != OWNER;
-        if plain && !self.knows_fence(&batch.id.log.stream).await {
-            let unknown = Ack {
-                status: AckStatus::Unknown,
-                ..reject
-            };
-            return unknown;
-        }
         // (accepted now: the time its every copy is logged with, here and on its peers)
         batch.accept_ms = Some(leader0_node::store::now_ms());
         // (the Placement model in crates/models/src/mesh_b.rs, Confine: a client's append reaches here through `serve`,
         // which passes it to one of the stream's nodes; this is a peer whose list of nodes
         // differs, or a caller in this process)
+        let under = self.members();
         if !self.holds(&batch.id.log.stream) {
             let unknown = Ack {
                 status: AckStatus::Unknown,
                 ..reject.clone()
             };
             return unknown;
+        }
+        // (nor a plain batch of a stream an owner may have fenced before this node lost its
+        // disk, or the nodes before it promised one: `knows_fence`. After the look at its list,
+        // which one adopted meanwhile may have just given it the stream by)
+        let plain = batch.id.log.writer != OWNER;
+        if plain && let Some(status) = self.plain_refused(&batch).await {
+            return Ack { status, ..reject };
+        }
+        // (nor under another list than it was found one of the stream's nodes by: that wait may
+        // be long, and the list may have moved the stream meanwhile; the client sends it again)
+        if !Arc::ptr_eq(&under, &self.members()) {
+            return Ack {
+                status: AckStatus::Unknown,
+                ..reject
+            };
         }
         if copies == 0
             || copies as usize > targets.len() + 1

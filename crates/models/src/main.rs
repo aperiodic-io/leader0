@@ -248,7 +248,7 @@ mod tests {
                 ("latest", latest::cases().len(), 4),
                 ("manifest_chain", manifest_chain::cases().len(), 8),
                 ("owned", owned::cases().len(), 68),
-                ("owned_config", owned_config::cases().len(), 51),
+                ("owned_config", owned_config::cases().len(), 65),
                 ("owned_coordinator", owned_coordinator::cases().len(), 4),
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),

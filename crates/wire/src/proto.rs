@@ -2383,6 +2383,13 @@ pub enum ControlResp {
         /// it, and of a stream never deleted.
         #[serde(default, skip_serializing_if = "is_zero")]
         floor: u64,
+        /// To a peer's look (`Control::Owned`), the list of nodes the node went by before it read
+        /// its fence (`ControlResp::Fences`' `list`): a claim it promises after is by that list
+        /// or a newer one. None if its fence, or that it has none, is no word of what the stream's
+        /// nodes promised: it may have lost one with its disk and did not hear its peers' yet, or
+        /// it is new to the stream, has not settled and holds none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<(u64, u64)>,
     },
 }
 
@@ -3537,7 +3544,7 @@ mod props {
         /// reads back as sent, is left out when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_says_what_was_acknowledged_only_when_it_is_not_0(acked in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked, lists: vec![], floor: 0, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("acked"), acked != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3575,7 +3582,7 @@ mod props {
         /// when 0, and an answer of a node before it reads as 0.
         #[test]
         fn a_copy_s_floor_reads_back_and_is_left_out_when_0(floor in prop_oneof![Just(0u64), any::<u64>()]) {
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: vec![], floor, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("floor"), floor != 0);
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3611,7 +3618,7 @@ mod props {
                 #[serde(default)]
                 lists: Vec<u32>,
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked: 0, lists: lists.clone(), floor: 0, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("lists"), !lists.is_empty());
             let old = serde_json::from_str::<Old>(&json).ok().map(|o| o.lists);
@@ -3619,6 +3626,20 @@ mod props {
             prop_assert_eq!(old, lists.iter().map(mask).collect::<Option<Vec<u32>>>());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
                 ControlResp::Copy { lists: back, .. } => prop_assert_eq!(back, lists),
+                r => prop_assert!(false, "{r:?}"),
+            }
+        }
+
+        /// Why (OwnedConfig rule `ask_by_list`): a node new to a stream goes by a peer's word that it
+        /// promised no claim only if the peer names the list it went by. One that names none must
+        /// not read as naming one, nor a list as another.
+        #[test]
+        fn a_copy_names_the_list_its_node_went_by_or_none(under in any::<Option<(u64, u64)>>()) {
+            let r = ControlResp::Copy { fence: 0, log: vec![], held: 0, refused: None, ckpt: None, acked: 0, lists: vec![], floor: 0, under };
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("under"), under.is_some());
+            match serde_json::from_str::<ControlResp>(&json).unwrap() {
+                ControlResp::Copy { under: back, .. } => prop_assert_eq!(back, under),
                 r => prop_assert!(false, "{r:?}"),
             }
         }
@@ -3689,7 +3710,7 @@ mod props {
                 Control::Own { ckpt: back, .. } => prop_assert_eq!(back, ckpt),
                 c => prop_assert!(false, "{c:?}"),
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0 };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0, lists: vec![], floor: 0, under: None };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {

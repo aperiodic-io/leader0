@@ -1751,7 +1751,7 @@ the nodes the list adds, and off the nodes it leaves out.
   (`PlacementFile::since`, format 3); a node not one of a stream's nodes by one of them
   refuses a promise (`Node::owned_control`).
 - **A node takes the owner's log as it settles, whether it is new to the stream or stays**: of
-  each owned stream it promised or holds some of and whose nodes the list changed, the copies of half or more
+  each owned stream it promised, holds some of or finds an owner's log of, and whose nodes the list changed, the copies of half or more
   of the stream's nodes by each list since it last settled (one new to the stream: by
   each list the nodes with an owner's log name too), the best as a hand-off's word
   (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`). A
@@ -1782,6 +1782,16 @@ the nodes the list adds, and off the nodes it leaves out.
   admission: they copy a batch a peer already holds, are never refused by a fence and never
   count toward an acknowledgement, so a batch acknowledged before a promise still reaches a
   fenced node that missed it (OwnedWriter `Repaired`).
+- **A node new to a stream takes no plain writer's batch before it heard that no owner has it**:
+  an owner that wrote nothing yet left only its fence, on the nodes the list before had. Till the
+  node settled it asks those nodes, once a stream and list (`Control::Owned`,
+  `NodeOf::hears_unclaimed`), and answers Unknown till one of each list it was not on says it
+  promised no claim, and went by the node's own list or a newer one as it looked. As it settles it takes the
+  fences its peers hold with no owner's log too (`Control::Fences`), of the newest claim every one
+  of a list's nodes may have promised (`fences::newest_claim`; OwnedConfig rules `gained_waits`,
+  `ask_by_list`, `new_unsaid`, `left_pulls`, `pull_fence`, `fence_judged`, crates/models/src/owned_config.rs). An earlier node
+  that does not answer is taken to have promised the claim, and holds up no settle for it where no
+  owner's log is found.
 - **A node that lost its disk takes no plain writer's batch before it took its peers' fences**:
   back on an empty data directory it has forgotten which owners it promised, till one
   writes to it again or it settles, which waits for every peer. It records that it
