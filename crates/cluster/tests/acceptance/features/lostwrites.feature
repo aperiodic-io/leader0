@@ -1,4 +1,4 @@
-@lostwrites
+@storage @lostwrites
 Feature: Nothing acknowledged is lost when machines lose power
   Killing a node's process loses nothing it wrote: the kernel still holds it. A machine that
   loses power loses every write its disk was not told to keep. These nodes run on a
