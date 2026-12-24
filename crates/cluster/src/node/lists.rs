@@ -238,6 +238,24 @@ mod model_list_pull {
         assert!(!said.as_new_as(&node.members()));
     }
 
+    /// Why (ListChange rule `checks_first`): a read that found nothing is read again if the node
+    /// goes by another list than as it began, one of the same nodes too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_s_list_key_is_another_by_each_list() {
+        let d = tempfile::tempdir().unwrap();
+        let (node, nodes, _asked) = scripted(d.path()).await;
+        let mut keys = vec![leader0_node::node::ext::Ext::list_key(&*node)];
+        for version in [1, 2] {
+            assert!(
+                node.adopt_list(version, nodes.clone(), rules())
+                    .await
+                    .unwrap()
+            );
+            keys.push(leader0_node::node::ext::Ext::list_key(&*node));
+        }
+        assert!(keys.is_sorted_by(|a, b| a < b), "{keys:?}");
+    }
+
     /// Why: a peer of the release before answers its list to any ask, and one that answers
     /// something else says nothing of its list (`heard_list` must not keep what it said last).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
