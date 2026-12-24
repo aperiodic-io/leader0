@@ -2424,6 +2424,13 @@ mod model_place {
         }
     }
 
+    /// A client that waits as long as a node may take to give a list, as the command does.
+    fn patient(f: &Four) -> MeshClient {
+        let mut c = std::sync::Arc::into_inner(client_from(&f.file).unwrap()).unwrap();
+        c.rpc_timeout = Duration::from_secs(60);
+        c
+    }
+
     fn place(f: &Four, version: u64, target_copies: u8) -> Control {
         Control::Place {
             version,
@@ -2471,7 +2478,8 @@ mod model_place {
         assert_eq!(goes(&took), [None; 4], "every node goes by it");
 
         // another operator's list of version 2, that node 3 has not heard of yet
-        assert!(hand(&c, 0, &place(&f, 2, 3)).await.is_ok());
+        let took = hand(&patient(&f), 0, &place(&f, 2, 3)).await;
+        assert!(took.is_ok(), "{}", took.unwrap_err().why);
         let t = crate::clock::now();
         let took = give(place(&f, 2, 2)).await;
         assert_eq!(goes(&took)[..3], [Some(true); 3]);
@@ -2538,8 +2546,7 @@ mod model_place {
         for n in &f.nodes {
             held.push(n.adopting.lock().await);
         }
-        let mut slow = std::sync::Arc::into_inner(client_from(&f.file).unwrap()).unwrap();
-        slow.rpc_timeout = Duration::from_secs(60);
+        let slow = patient(&f);
         let first = place(&f, 1, 3);
         let nodes = f.file.with_file_name("nodes.json");
         std::fs::write(&nodes, serde_json::to_vec(&f.list).unwrap()).unwrap();
@@ -2607,7 +2614,8 @@ mod model_place {
     async fn a_list_that_lost_and_a_log_with_no_majority_are_each_said_to_be() {
         let f = four().await;
         let c = client_from(&f.file).unwrap();
-        assert!(hand(&c, 0, &place(&f, 1, 3)).await.is_ok());
+        let took = hand(&patient(&f), 0, &place(&f, 1, 3)).await;
+        assert!(took.is_ok(), "{}", took.unwrap_err().why);
         let other = place(&f, 1, 2);
         let said = tokio::time::timeout(LEARN, learn(&c, 0, &other)).await;
         let not = said.expect("asked on and on").expect_err("it lost");
