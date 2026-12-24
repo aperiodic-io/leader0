@@ -148,6 +148,8 @@ pub struct Field<'a> {
     pub def: u8,
     /// Its leaves.
     pub leaves: Range<usize>,
+    /// A group's own fields (of one that is no list, no map and not repeated).
+    pub members: Vec<Field<'a>>,
 }
 
 impl<'a> File<'a> {
@@ -244,16 +246,24 @@ impl<'a> File<'a> {
     /// (recursion: a group a level, `DEPTH`)
     fn field(&self, node: usize) -> Field<'a> {
         let n = &self.nodes[node];
+        let members = match (n.physical, n.mark) {
+            (None, Mark::None) if n.repetition != REPEATED => {
+                self.members(node).map(|m| self.field(m)).collect()
+            }
+            _ => vec![],
+        };
         let end = (self.nodes.get(n.end)).map_or(self.leaves.len(), |n| n.leaf);
         Field {
             name: n.name,
-            kind: self.kind(node),
+            kind: self.kind(node, &members),
             def: n.def,
             leaves: n.leaf..end,
+            members,
         }
     }
 
-    fn kind(&self, node: usize) -> Option<Kind> {
+    /// (`of`: a group's members)
+    fn kind(&self, node: usize, of: &[Field<'a>]) -> Option<Kind> {
         let n = &self.nodes[node];
         if n.repetition == REPEATED {
             return None;
@@ -263,14 +273,14 @@ impl<'a> File<'a> {
         }
         let mut members = self.members(node);
         if n.mark == Mark::None {
-            let field = |m| {
-                let f = self.field(m);
+            let field = |(f, m): (&Field<'a>, usize)| {
                 Some(crate::schema::Field {
                     optional: self.nodes[m].repetition == OPTIONAL,
-                    ..crate::schema::Field::required(f.name, f.kind?)
+                    ..crate::schema::Field::required(f.name, f.kind.clone()?)
                 })
             };
-            return members.map(field).collect::<Option<_>>().map(Kind::Group);
+            let fields = of.iter().zip(members).map(field).collect::<Option<_>>();
+            return fields.map(Kind::Group);
         }
         // (a list's or a map's one member, repeated)
         let items = members.next().filter(|_| members.next().is_none())?;

@@ -1601,6 +1601,103 @@ fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
     w.finish()
 }
 
+/// A cell of a checkpoint that says something: its row, its leaf, and its value as JSON (one of a
+/// type no table of ours has is `true`: there).
+type JsonCell = (usize, usize, Cell<serde_json::Value>);
+
+/// A checkpoint's cells, a row's together and by their leaves: those where nothing is there are
+/// left out, as most are.
+fn cells_of(file: &mut reader::File<'_>, fields: &[reader::Field<'_>]) -> Result<Vec<JsonCell>> {
+    let mut cells: Vec<JsonCell> = vec![];
+    let mut todo: Vec<&reader::Field<'_>> = fields.iter().rev().collect();
+    while let Some(f) = todo.pop() {
+        if !f.members.is_empty() {
+            todo.extend(f.members.iter().rev());
+            continue;
+        }
+        let text = matches!(
+            f.kind,
+            Some(Parquet::Text | Parquet::Map | Parquet::List { .. })
+        );
+        for leaf in f.leaves.clone() {
+            let before = cells.len();
+            file.column(leaf, |row, c| {
+                let value = match c.value {
+                    None if c.def == 0 => return Ok(()),
+                    None => None,
+                    Some(Value::Bool(v)) => Some(v.into()),
+                    Some(Value::Int(v)) => Some(v.into()),
+                    Some(Value::Long(v)) => Some(v.into()),
+                    Some(Value::Bytes(_)) if text => c.text()?.map(Into::into),
+                    Some(_) => Some(true.into()),
+                };
+                let (rep, def) = (c.rep, c.def);
+                cells.push((row, leaf, Cell { rep, def, value }));
+                Ok(())
+            })?;
+            // (what they take past what reading them was charged, and what sorting them does)
+            file.charge(cells.len() - before, size_of::<JsonCell>() as u64)?;
+        }
+        if f.kind == Some(Parquet::Map) {
+            // (a key and its value are a cell each: one without the other would be another map)
+            let of = |leaf| {
+                let own = cells
+                    .iter()
+                    .rev()
+                    .take_while(move |c| c.1 >= f.leaves.start);
+                own.filter(move |c| c.1 == leaf)
+                    .map(|c| (c.0, c.2.rep, c.2.def.min(f.def + 1)))
+            };
+            ensure!(
+                of(f.leaves.start).eq(of(f.leaves.start + 1)),
+                "column {}: a map whose keys and values are not as many",
+                f.name
+            );
+        }
+    }
+    // (stable: a row's stay by their leaves)
+    cells.sort_by_key(|c| c.0);
+    Ok(cells)
+}
+
+fn json_row(fields: &[reader::Field<'_>], row: &[JsonCell]) -> serde_json::Value {
+    let of = fields.iter().map(|f| (f.name.into(), json_of(f, row)));
+    of.collect::<serde_json::Map<_, _>>().into()
+}
+
+/// A row's field, as Delta's commits have it in JSON (`checkpoint_action`), of the row's cells.
+/// (recursion: a group a level, which the reader bounds)
+fn json_of(f: &reader::Field<'_>, row: &[JsonCell]) -> serde_json::Value {
+    let of = |leaves: std::ops::Range<usize>| {
+        let at = |leaf| row.partition_point(|c| c.1 < leaf);
+        &row[at(leaves.start)..at(leaves.end)]
+    };
+    let own = of(f.leaves.clone());
+    let value = |(_, _, c): &JsonCell| c.value.clone().unwrap_or_default();
+    // (an empty list or map is a cell of its own, and none past it)
+    let items = |leaf| of(leaf..leaf + 1).iter().filter(|c| c.2.def > f.def);
+    if !own.iter().any(|c| c.2.def >= f.def) {
+        return serde_json::Value::Null;
+    }
+    match &f.kind {
+        _ if !f.members.is_empty() => (f.members.iter())
+            .map(|m| (m.name.to_string(), json_of(m, own)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Some(Parquet::Map) => (items(f.leaves.start).zip(items(f.leaves.start + 1)))
+            .filter_map(|(k, v)| Some((k.2.value.as_ref()?.as_str()?.to_string(), value(v))))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Some(Parquet::List { .. }) => items(f.leaves.start).map(value).collect::<Vec<_>>().into(),
+        Some(_) => own.first().map(value).unwrap_or_default(),
+        // (of a kind that is not ours: whether anything is there)
+        None => match own.iter().any(|c| c.2.value.is_some()) {
+            true => true.into(),
+            false => serde_json::Value::Null,
+        },
+    }
+}
+
 impl Table {
     /// The table a checkpoint of version `v` says (`checkpoint`), its actions applied as one
     /// commit (`apply`'s checks), next to commit `v + 1`; or why it is none.
@@ -1609,11 +1706,10 @@ impl Table {
             .checked_add(1)
             .context("a Delta checkpoint at the last version")?;
         let mut actions = vec![];
-        // (a row's rendering is the `parquet` crate's, and panics on a value out of chrono's
-        // range: inside the reader's boundary)
-        let json = |row: parquet::record::Row| parquet_step(|| row.to_json_value());
-        for a in parquet_rows(bytes, |row| checkpoint_action(&json(row)?))? {
-            actions.extend(a);
+        let mut file = reader::File::open(&bytes, limits(bytes.len()))?;
+        let fields = file.fields();
+        for row in cells_of(&mut file, &fields)?.chunk_by(|a, b| a.0 == b.0) {
+            actions.extend(checkpoint_action(&json_row(&fields, row))?);
         }
         // Checkpoints are snapshots: rows may put adds before metaData/protocol (Kernel/delta-rs
         // write them that way). Put the table's layout and protocol first, preserving the data
@@ -3320,172 +3416,6 @@ fn iceberg_fields(cols: &[Column], layout: &Layout) -> Result<Vec<Field>> {
     Ok((1..).zip(fields).map(|(id, f)| f.id(id)).collect())
 }
 
-/// Each row of a Parquet file read from the store, as `each` takes it, or why it is none.
-///
-/// The `parquet` crate's reader panics on some damaged files (an assertion on a length one
-/// flipped byte changed: `props::every_bit_flip_of_a_data_file_is_refused_or_read`, and
-/// `a_damaged_checkpoint_panic_is_an_error`, the `delta_log` fuzz target's find). Its panic is
-/// this read's error, so the export's pass fails and the next one goes on, where its task
-/// ended for good. Sound: a release build unwinds (`crate::panics`), the reader holds nothing
-/// but `bytes` and no lock, and once it panicked it is dropped, never asked again. Only the
-/// reader's own steps are inside: `each` is this module's code, and its panic stays a panic
-/// (the fuzz targets find it). The panic hook still reports the reader's panic in the log.
-/// Every reader of a table's Parquet files reads them here (a build's own tables too), under
-/// `bounds`.
-fn parquet_rows<T>(
-    bytes: Bytes,
-    each: impl FnMut(parquet::record::Row) -> Result<T>,
-) -> Result<Vec<T>> {
-    let limits = limits(bytes.len());
-    parquet_rows_within(bytes, limits, each)
-}
-
-fn parquet_rows_within<T>(
-    bytes: Bytes,
-    limits: Limits,
-    mut each: impl FnMut(parquet::record::Row) -> Result<T>,
-) -> Result<Vec<T>> {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
-    use parquet::record::reader::RowIter;
-    // (the schema's elements bound how deep it nests: the `parquet` crate builds it by a
-    // recursion a level, on a thread whose stack holds `PARQUET_ELEMENTS` levels)
-    let (n, footer) = parquet_elements(&bytes)?;
-    ensure!(
-        n <= PARQUET_ELEMENTS,
-        "a Parquet schema of {n} elements, past the {PARQUET_ELEMENTS} it can have"
-    );
-    // (and each leaf's path is copied into it: at most its elements' names, the footer's bytes)
-    ensure!(
-        n.saturating_mul(footer) <= PARQUET_SCHEMA_BYTES,
-        "a Parquet schema of {n} elements in a footer of {footer} bytes, past the \
-         {PARQUET_SCHEMA_BYTES} its paths can take"
-    );
-    let file = bytes.clone();
-    let open = std::thread::scope(|s| {
-        let open = std::thread::Builder::new()
-            .stack_size(PARQUET_STACK)
-            .spawn_scoped(s, || parquet_step(|| SerializedFileReader::new(bytes)))?;
-        open.join()
-            .map_err(|_| anyhow::anyhow!("a Parquet file's reader ended"))
-    })??;
-    let r = open?;
-    // (no page is read before every page's header is held to its bounds)
-    bounds::check_pages(
-        &file,
-        r.metadata(),
-        limits.page,
-        &mut bounds::Budget::new(limits.decoded),
-    )?;
-    // (its readers of rows are built and read by a recursion a level too, on this thread)
-    let depth = parquet_depth(r.metadata().file_metadata().schema());
-    ensure!(
-        depth <= PARQUET_DEPTH,
-        "a Parquet schema nested {depth} levels, past the {PARQUET_DEPTH} it can be"
-    );
-    let mut rows = parquet_step(move || RowIter::from_file_into(Box::new(r)))?;
-    let mut out = vec![];
-    let mut budget = bounds::Budget::new(limits.decoded);
-    // (on a panic the reader is dropped at once: nothing reads its half-made state)
-    while let Some(row) = parquet_step(|| rows.next())? {
-        let row = row?;
-        budget.row(&row)?;
-        out.push(each(row)?);
-    }
-    Ok(out)
-}
-
-/// The most elements a Parquet file's schema may have (this module's files have tens), and the
-/// stack its reader is opened on: the `parquet` crate builds a schema by a recursion a level of
-/// it, about 5 KB a level in a debug build, and a footer nesting 100000 groups (700 KB, within
-/// any bound on a file's size) overflowed the stack, which aborts the process: no panic for
-/// `parquet_step` to contain (code review of this change:
-/// `a_parquet_schema_nested_past_its_bound_is_refused_before_it_is_read`). A schema nests no
-/// deeper than its elements, so 4096 of them need about 20 MB; the stack is reserved, and only
-/// what a file's schema uses of it is touched.
-const PARQUET_ELEMENTS: usize = 4096;
-const PARQUET_STACK: usize = 64 << 20;
-/// What a schema's paths may take as the `parquet` crate builds it: it copies a leaf's whole
-/// path into the leaf, so a schema's elements times its footer's bytes (every name is in the
-/// footer) bound it (a second code review of this change:
-/// `a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built`; this
-/// module's files are tens of elements in footers of kilobytes).
-const PARQUET_SCHEMA_BYTES: usize = 256 << 20;
-/// How deep a schema may nest (this module's nest 4 deep): its readers of rows are built and
-/// read by a recursion a level too, on the caller's stack.
-const PARQUET_DEPTH: usize = 64;
-
-/// How many elements the schema in a Parquet file's footer has, read as the `parquet` crate
-/// reads it: the footer's `FileMetaData` (thrift's compact encoding) begins with its version
-/// (field 1, an i32) and then the schema (field 2, a list of structs), as every writer puts
-/// them; a footer that does not is refused. The crate reads the same bytes the same way, so its
-/// schema has these many elements.
-fn parquet_elements(file: &[u8]) -> Result<(usize, usize)> {
-    footer_elements(file).context(
-        "not a Parquet file, or one whose footer does not begin with its version and schema",
-    )
-}
-
-/// `parquet_elements`, by the bytes alone (no allocation: Kani's, `proofs`), with the
-/// footer's length.
-fn footer_elements(file: &[u8]) -> Option<(usize, usize)> {
-    let n = file.len();
-    if n < 12 || file[n - 4..] != *b"PAR1" || file[..4] != *b"PAR1" {
-        return None;
-    }
-    let len = u32::from_le_bytes([file[n - 8], file[n - 7], file[n - 6], file[n - 5]]) as usize;
-    let mut b = file.get((n - 8).checked_sub(len)?..n - 8)?.iter().copied();
-    let varint = |b: &mut dyn Iterator<Item = u8>| -> Option<u64> {
-        let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
-            let byte = b.next()?;
-            v |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(v);
-            }
-        }
-        None
-    };
-    // (field 1, delta 1, an i32; field 2, delta 1, a list)
-    (b.next()? == 0x15).then_some(())?;
-    varint(&mut b)?;
-    (b.next()? == 0x19).then_some(())?;
-    let head = b.next()?;
-    // (a list of no elements, as some writers put it)
-    if head == 0 {
-        return Some((0, len));
-    }
-    // (of structs)
-    (head & 0x0f == 12).then_some(())?;
-    let n = match head >> 4 {
-        15 => usize::try_from(i32::try_from(varint(&mut b)?).ok()?).ok()?,
-        n => usize::from(n),
-    };
-    Some((n, len))
-}
-
-/// How deep a schema nests (its root 0, a leaf under it 1), walked without a recursion.
-fn parquet_depth(root: &parquet::schema::types::Type) -> usize {
-    let mut todo = vec![(root, 0)];
-    let mut deepest = 0;
-    while let Some((t, depth)) = todo.pop() {
-        deepest = deepest.max(depth);
-        if t.is_group() {
-            todo.extend(t.get_fields().iter().map(|f| (f.as_ref(), depth + 1)));
-        }
-    }
-    deepest
-}
-
-/// One step of the `parquet` crate's reader (`parquet_rows`), its panic an error.
-fn parquet_step<T>(step: impl FnOnce() -> T) -> Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).map_err(|p| {
-        let why = (p.downcast_ref::<&str>().map(|s| s.to_string()))
-            .or_else(|| p.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        anyhow::anyhow!("a damaged Parquet file: its reader failed ({why})")
-    })
-}
-
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
 pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
     rows_of_n(bytes, None)
@@ -4053,8 +3983,10 @@ mod props {
         }
     }
 
+    /// Why: a byte like this one (the `delta_log` fuzz target's find) made the `parquet` crate's
+    /// reader panic, which ended the export's task for good.
     #[test]
-    fn a_damaged_checkpoint_panic_is_an_error() {
+    fn a_checkpoint_whose_page_has_no_dictionary_is_refused() {
         let l = Layout {
             key: None,
             hour: false,
@@ -4074,16 +4006,12 @@ mod props {
         let at = bytes.windows(7).position(|w| w == plain).unwrap();
         bytes[at + 1] = 4;
         let e = Table::of_checkpoint(Bytes::from(bytes), 0).unwrap_err();
-        assert!(format!("{e:#}").contains("its reader failed"), "{e:#}");
-        // (the `delta_log` fuzz target's find, one bit of a checkpoint of the crate's writer: the
-        // walk of the pages refuses it before the reader panics)
+        assert!(format!("{e:#}").contains("dictionary"), "{e:#}");
+        // (the find was one bit of a checkpoint of the crate's writer)
         let mut bytes = include_bytes!("../../../fuzz/seeds/delta_log/checkpoint.parquet").to_vec();
         bytes[12] ^= 8;
         let e = Table::of_checkpoint(Bytes::from(bytes), 0).unwrap_err();
-        assert!(
-            format!("{e:#}").contains("a dictionary page of 0 bytes"),
-            "{e:#}"
-        );
+        assert!(format!("{e:#}").contains("dictionary"), "{e:#}");
     }
 
     /// The schema of a checkpoint, as Delta's protocol has it.
@@ -4124,9 +4052,8 @@ mod props {
         assert_eq!(got, wanted);
     }
 
-    /// Why (review of this change): a data file is read by the same Parquet reader as a
-    /// checkpoint (a compaction's merge), and a panic there
-    /// ended the export's task for good, the node exporting nothing until it restarted. Every
+    /// Why (review of this change): a panic of a data file's reader (a compaction's
+    /// merge) ended the export's task for good, the node exporting nothing until it restarted. Every
     /// one-bit flip of a file is refused or read; none panics.
     #[test]
     fn every_bit_flip_of_a_data_file_is_refused_or_read() {
@@ -4153,22 +4080,6 @@ mod props {
         }
     }
 
-    /// A file is Parquet by both its ends (`footer_elements`): the `parquet` crate reads only
-    /// its tail, so a file whose head is damaged is refused here, and one too short for both
-    /// ends and a footer's length.
-    #[test]
-    fn a_parquet_file_is_refused_unless_both_its_ends_say_par1() {
-        let file = nested_parquet(1);
-        assert!(parquet_elements(&file).is_ok());
-        for at in [0, 3, file.len() - 4, file.len() - 1] {
-            let mut damaged = file.clone();
-            damaged[at] ^= 1;
-            assert!(parquet_elements(&damaged).is_err(), "byte {at}");
-        }
-        assert!(parquet_elements(b"PAR1\0\0\0\0PAR1").is_err());
-        assert!(parquet_elements(b"PAR1PAR1").is_err());
-    }
-
     /// A Parquet file of `schema`, one row group, each leaf column written by `leaf`.
     fn parquet_of(
         schema: &str,
@@ -4189,10 +4100,9 @@ mod props {
         w.into_inner().unwrap()
     }
 
-    /// Why (code review of this change): a row is rendered by the `parquet` crate
-    /// (`to_json_value`), which unwraps a timestamp out of chrono's range: a checkpoint of
-    /// another writer, or one whose footer's type was damaged, panicked past the reader's
-    /// boundary. It is refused.
+    /// Why (code review of this change): a checkpoint of another writer, or one whose
+    /// footer's type was damaged, may hold a time out of any calendar's range, which made the
+    /// `parquet` crate's rendering of a row panic. It is refused.
     #[test]
     fn a_checkpoint_its_reader_cannot_render_is_refused() {
         use parquet::column::writer::ColumnWriter;
@@ -4309,9 +4219,8 @@ mod props {
         );
     }
 
-    /// Why (code review of this change): a list column's elements were rendered by the
-    /// `parquet` crate (`to_json_value`, which panics on a timestamp out of chrono's range) and
-    /// kept where they rendered as text. This module writes a list's elements as strings
+    /// Why (code review of this change): a list column's elements were kept where they
+    /// rendered as text, whatever they were. This module writes a list's elements as strings
     /// (`schema`); a file with any other is not one of its, and is refused.
     #[test]
     fn a_data_file_whose_list_holds_no_strings_is_refused() {
@@ -4403,135 +4312,6 @@ mod props {
                 .unwrap();
             let back = Table::of_checkpoint(Bytes::from(checkpoint(&got).unwrap()), got.next - 1);
             assert_eq!(back.unwrap(), got, "{n}");
-        }
-    }
-
-    /// A Parquet file whose footer's schema is a root and `depth` groups, one in the other,
-    /// around one INT32 leaf: thrift's compact encoding, written by hand (the `parquet`
-    /// crate's writer builds the schema by recursion too).
-    fn nested_parquet(depth: usize) -> Vec<u8> {
-        fn varint(out: &mut Vec<u8>, mut v: u64) {
-            while v >= 0x80 {
-                out.push(v as u8 | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        let mut f = vec![0x15, 0x02]; // 1: version 1
-        f.push(0x19); // 2: list<SchemaElement>
-        f.push(0xfc);
-        varint(&mut f, depth as u64 + 2);
-        f.extend([0x48, 0x01, b'm', 0x15, 0x02, 0x00]); // the root: 4 name, 5 one child
-        for _ in 0..depth {
-            // 3 REQUIRED, 4 name, 5 one child
-            f.extend([0x35, 0x00, 0x18, 0x01, b'g', 0x15, 0x02, 0x00]);
-        }
-        f.extend([0x15, 0x02, 0x25, 0x00, 0x18, 0x01, b'x', 0x00]); // 1 INT32, 3, 4
-        f.extend([0x16, 0x00, 0x19, 0x0c, 0x00]); // 3: no rows, 4: no row groups, stop
-        let mut file = b"PAR1".to_vec();
-        file.extend(&f);
-        file.extend((f.len() as u32).to_le_bytes());
-        file.extend(b"PAR1");
-        file
-    }
-
-    /// A Parquet file whose footer's schema is a root, one group named `name` bytes long, and
-    /// `leaves` INT32 leaves under it (`nested_parquet`'s encoding).
-    fn wide_parquet(name: usize, leaves: usize) -> Vec<u8> {
-        fn varint(out: &mut Vec<u8>, mut v: u64) {
-            while v >= 0x80 {
-                out.push(v as u8 | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        let mut f = vec![0x15, 0x02, 0x19, 0xfc];
-        varint(&mut f, leaves as u64 + 2);
-        f.extend([0x48, 0x01, b'm', 0x15, 0x02, 0x00]);
-        f.extend([0x35, 0x00, 0x18]);
-        varint(&mut f, name as u64);
-        f.extend(std::iter::repeat_n(b'g', name));
-        f.push(0x15);
-        varint(&mut f, (leaves as u64) << 1);
-        f.push(0x00);
-        for _ in 0..leaves {
-            f.extend([0x15, 0x02, 0x25, 0x00, 0x18, 0x01, b'x', 0x00]);
-        }
-        f.extend([0x16, 0x00, 0x19, 0x0c, 0x00]);
-        let mut file = b"PAR1".to_vec();
-        file.extend(&f);
-        file.extend((f.len() as u32).to_le_bytes());
-        file.extend(b"PAR1");
-        file
-    }
-
-    /// Why (a second code review of this change): the `parquet` crate copies a leaf's whole
-    /// path into it as it builds a schema, so a footer of 4000 leaves under one group of a
-    /// 100 KB name took 400 MB, and a 3 MB footer about 10 GB. A schema's elements times its
-    /// footer's bytes bound what that takes, and past `PARQUET_SCHEMA_BYTES` the file is refused
-    /// before the reader builds it; the same schema with a short name reads.
-    #[test]
-    fn a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built() {
-        let wide = parquet_rows(Bytes::from(wide_parquet(100_000, 3000)), Ok);
-        assert!(format!("{:#}", wide.unwrap_err()).contains("past the"));
-        assert!(
-            parquet_rows(Bytes::from(wide_parquet(10, 3000)), Ok)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    /// Why (code review of this change): the `parquet` crate builds a file's schema by a
-    /// recursion a level a group, unbounded: a footer of groups nested 100000 deep (700 KB,
-    /// within any bound on a file's size) overflowed the stack, which aborts the process (no
-    /// panic for the reader's boundary to contain). A schema nested past `PARQUET_DEPTH` is
-    /// refused before the reader sees it; the same file nested a few levels reads.
-    #[test]
-    fn a_parquet_schema_nested_past_its_bound_is_refused_before_it_is_read() {
-        let deep = Bytes::from(nested_parquet(100_000));
-        assert!(rows_of(deep.clone()).is_err());
-        assert!(Table::of_checkpoint(deep, 0).is_err());
-        // (within the elements' bound, past the depth's: refused once the schema is built)
-        let past = format!(
-            "{:#}",
-            parquet_rows(Bytes::from(nested_parquet(1000)), Ok).unwrap_err()
-        );
-        assert!(past.contains("nested 1001 levels"), "{past}");
-        let file = nested_parquet(3);
-        assert_eq!(parquet_elements(&file).unwrap().0, 5);
-        let r = parquet::file::reader::SerializedFileReader::new(Bytes::from(file)).unwrap();
-        use parquet::file::reader::FileReader;
-        assert_eq!(parquet_depth(r.metadata().file_metadata().schema()), 4);
-    }
-
-    proptest! {
-        /// Why: the count of a footer's schema elements is what bounds the `parquet` crate's
-        /// recursion, so it must be the count the crate reads: a footer of any nesting counts
-        /// as its elements, one with a version past 64 bits or no list of structs after its
-        /// version counts as none, and an empty list as no elements.
-        #[test]
-        fn a_footer_s_schema_counts_as_the_parquet_crate_reads_it(depth in 0usize..300, cut in any::<prop::sample::Index>()) {
-            let file = nested_parquet(depth);
-            prop_assert_eq!(footer_elements(&file).map(|(n, _)| n), Some(depth + 2));
-            let r = parquet::file::reader::SerializedFileReader::new(Bytes::from(file.clone())).unwrap();
-            use parquet::file::reader::FileReader;
-            prop_assert_eq!(r.metadata().file_metadata().schema_descr().root_schema().get_fields().len(), 1);
-            prop_assert_eq!(parquet_depth(r.metadata().file_metadata().schema()), depth + 1);
-            let i = cut.index(file.len());
-            prop_assert!(footer_elements(&file[..i]).is_none_or(|_| i == file.len()));
-            let wrap = |footer: &[u8]| {
-                let mut f = b"PAR1".to_vec();
-                f.extend(footer);
-                f.extend((footer.len() as u32).to_le_bytes());
-                f.extend(b"PAR1");
-                f
-            };
-            let long = [vec![0x15], vec![0x80; 10], vec![0x01, 0x19, 0x1c]].concat();
-            prop_assert_eq!(footer_elements(&wrap(&long)), None);
-            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x00])), Some((0, 4)));
-            prop_assert!(parquet_rows(Bytes::from(wrap(&[0x15, 0x02, 0x19, 0x00])), Ok).is_err());
-            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x19, 0x15])), None);
-            prop_assert_eq!(footer_elements(&wrap(&[0x15, 0x02, 0x16, 0x1c])), None);
         }
     }
 
@@ -4906,13 +4686,180 @@ mod props {
         fn a_checkpoint_holds_every_field_of_its_actions(
             actions in prop::collection::vec(action(), 1..12),
         ) {
+            use parquet::file::reader::{FileReader, SerializedFileReader};
             let file = Bytes::from(checkpoint_actions(&actions).unwrap());
-            let json = |row: parquet::record::Row| row.to_json_value();
-            let back = parquet_rows(file, |row| {
-                Ok(serde_json::from_value::<Action>(without_nulls(json(row)))?)
-            });
-            prop_assert_eq!(back.unwrap(), actions);
+            let r = SerializedFileReader::new(file.clone()).unwrap();
+            let library: Vec<_> = (r.get_row_iter(None).unwrap())
+                .map(|row| row.unwrap().to_json_value())
+                .collect();
+            // (this node's reader says of each row what the library's does)
+            prop_assert_eq!(&checkpoint_rows(&file).unwrap(), &library);
+            let back: Vec<Action> = library
+                .into_iter()
+                .map(|row| serde_json::from_value(without_nulls(row)).unwrap())
+                .collect();
+            prop_assert_eq!(back, actions);
         }
+    }
+
+    /// Why: Spark, Kernel and delta-rs checkpoint what this node writes none of. What only
+    /// repeats (statistics as columns, of any type) is passed over, and what changes the
+    /// table's rows (a deletion vector) is refused by name where a row has one, not where its
+    /// column is empty.
+    #[test]
+    fn a_checkpoint_s_columns_that_are_not_ours_are_passed_over_or_refused() {
+        use parquet::column::writer::ColumnWriter as W;
+        use parquet::data_type::ByteArray;
+        let schema = "message spark_schema { OPTIONAL group add {
+            OPTIONAL BYTE_ARRAY path (UTF8);
+            OPTIONAL group partitionValues (MAP) { REPEATED group key_value {
+                REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } }
+            OPTIONAL INT64 size; OPTIONAL INT64 modificationTime; OPTIONAL BOOLEAN dataChange;
+            OPTIONAL group stats_parsed { OPTIONAL INT64 numRecords; OPTIONAL group minValues {
+                OPTIONAL INT32 day (DATE); OPTIONAL FLOAT f;
+                OPTIONAL group l (LIST) { REPEATED group list { OPTIONAL INT64 element; } } } }
+            OPTIONAL group deletionVector { OPTIONAL BYTE_ARRAY storageType (UTF8); }
+        } }";
+        let read = |vector: bool| {
+            // (each leaf, in order: how deep it is where it is there)
+            let file = parquet_of(schema, |i, c| match c {
+                W::ByteArrayColumnWriter(c) => {
+                    let (value, def) = match i {
+                        0 => (Some("f"), 2),
+                        1 => (Some("k"), 3),
+                        2 => (Some("v"), 4),
+                        _ if vector => (Some("u"), 3),
+                        _ => (None, 1),
+                    };
+                    let value: Vec<ByteArray> = value.into_iter().map(Into::into).collect();
+                    c.write_batch(&value, Some(&[def]), Some(&[0])).unwrap();
+                }
+                W::Int64ColumnWriter(c) => {
+                    let def = [2, 2, 0, 3, 0, 0, 6][i - 3];
+                    c.write_batch(&[7], Some(&[def]), Some(&[0])).unwrap();
+                }
+                W::BoolColumnWriter(c) => {
+                    c.write_batch(&[true], Some(&[2]), None).unwrap();
+                }
+                W::Int32ColumnWriter(c) => {
+                    c.write_batch(&[7], Some(&[4]), None).unwrap();
+                }
+                W::FloatColumnWriter(c) => {
+                    c.write_batch(&[7.0], Some(&[4]), None).unwrap();
+                }
+                _ => unreachable!(),
+            });
+            let rows = checkpoint_rows(&file)?;
+            rows.iter()
+                .map(checkpoint_action)
+                .collect::<Result<Vec<_>>>()
+        };
+        let add = read(false).unwrap().remove(0).unwrap().add.unwrap();
+        assert_eq!(
+            (&add.path[..], add.size, add.modification_time),
+            ("f", 7, 7)
+        );
+        assert_eq!(
+            add.partition_values,
+            [("k".into(), Some("v".into()))].into()
+        );
+        let e = format!("{:#}", read(true).unwrap_err());
+        assert!(e.contains("deletionVector"), "{e}");
+    }
+
+    /// Why (independent review): Spark's writer lays a file out as no other here does, and its
+    /// checkpoints were refused. Each row of one is what the library says it is, but for what is
+    /// passed over (`stats_parsed`).
+    #[test]
+    fn a_checkpoint_spark_wrote_is_read_as_the_library_reads_it() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let file = include_bytes!("../../tables/tests/files/spark.zstd.parquet");
+        let ours = |mut row: serde_json::Value| {
+            if let Some(add) = row["add"].as_object_mut() {
+                add.remove("stats_parsed");
+            }
+            row
+        };
+        let r = SerializedFileReader::new(Bytes::from_static(file)).unwrap();
+        let library: Vec<_> = (r.get_row_iter(None).unwrap())
+            .map(|row| ours(row.unwrap().to_json_value()))
+            .collect();
+        let rows: Vec<_> = checkpoint_rows(file)
+            .unwrap()
+            .into_iter()
+            .map(ours)
+            .collect();
+        assert_eq!(rows, library);
+        let actions = rows.iter().map(|r| checkpoint_action(r).unwrap().unwrap());
+        assert_eq!(actions.filter(|a| a.add.is_some()).count(), 9);
+    }
+
+    /// Why (independent review): a partition value or a setting whose map's columns are not as
+    /// long was left out, silently; and cells that say only that nothing is there took seven
+    /// times what they were charged.
+    #[test]
+    fn a_checkpoint_s_cells_are_paired_and_charged() {
+        use parquet::column::writer::ColumnWriter as W;
+        use parquet::data_type::ByteArray;
+        let schema = "message m { OPTIONAL group add {
+            OPTIONAL group tags (MAP) { REPEATED group key_value {
+                REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } } }";
+        let read = |keys: &[i16], values: &[i16]| {
+            let file = parquet_of(schema, |i, c| {
+                let W::ByteArrayColumnWriter(c) = c else {
+                    unreachable!()
+                };
+                let (defs, there) = [(keys, 3), (values, 4)][i];
+                let x = vec![ByteArray::from("x"); defs.iter().filter(|&&d| d == there).count()];
+                let mut reps = vec![1; defs.len()];
+                reps[0] = 0;
+                c.write_batch(&x, Some(defs), Some(&reps)).unwrap();
+            });
+            checkpoint_rows(&file).map(|r| r[0]["add"]["tags"].clone())
+        };
+        assert_eq!(read(&[1], &[1]).unwrap(), serde_json::json!(null));
+        assert_eq!(read(&[2], &[2]).unwrap(), serde_json::json!({}));
+        assert_eq!(read(&[3], &[4]).unwrap(), serde_json::json!({"x": "x"}));
+        assert_eq!(read(&[3], &[3]).unwrap(), serde_json::json!({"x": null}));
+        for (keys, values) in [
+            (&[3, 3][..], &[4][..]),
+            (&[3], &[4, 4]),
+            (&[3], &[2]),
+            (&[2], &[1]),
+            (&[2], &[4]),
+        ] {
+            let e = format!("{:#}", read(keys, values).unwrap_err());
+            assert!(e.contains("column tags: "), "{e}");
+            assert!(e.contains("not as many"), "{e}");
+        }
+        let n = 1000;
+        let file = parquet_of(
+            "message m { OPTIONAL group add { OPTIONAL INT64 size; } }",
+            |_, c| {
+                let W::Int64ColumnWriter(c) = c else {
+                    unreachable!()
+                };
+                c.write_batch(&[], Some(&vec![1; n]), None).unwrap();
+            },
+        );
+        let decoded = (n * size_of::<JsonCell>()) as u64;
+        let limits = Limits {
+            decoded,
+            ..limits(file.len())
+        };
+        let mut f = reader::File::open(&file, limits).unwrap();
+        let fields = f.fields();
+        let e = cells_of(&mut f, &fields).unwrap_err().to_string();
+        assert!(e.contains("decodes past"), "{e}");
+    }
+
+    /// A checkpoint's rows as the node reads them.
+    fn checkpoint_rows(file: &[u8]) -> Result<Vec<serde_json::Value>> {
+        let mut file = reader::File::open(file, limits(file.len()))?;
+        let fields = file.fields();
+        let cells = cells_of(&mut file, &fields)?;
+        let rows = cells.chunk_by(|a, b| a.0 == b.0);
+        Ok(rows.map(|r| json_row(&fields, r)).collect())
     }
 
     /// (a field that is not there, and one that is null)
@@ -7923,28 +7870,6 @@ mod proofs {
         assert!(!e[..n].contains(&b'/'));
         assert!((n == 3) == (e[0] == b'%'));
         assert!(unescaped(&e[..n]) == Ok((c, n)));
-    }
-
-    /// The count of a Parquet footer's schema elements (`footer_elements`, what bounds how
-    /// deep the `parquet` crate's recursion goes): it never panics on any file of up to 24
-    /// bytes, and counts only a file whose ends are `PAR1`, whose footer (the length it says,
-    /// within the file) begins with field 1, and whose count fits an i32. (That the count is
-    /// the crate's: `props::a_footer_s_schema_counts_as_the_parquet_crate_reads_it`.)
-    #[kani::proof]
-    #[kani::unwind(25)]
-    fn footer_elements_never_panics_and_counts_only_a_version_then_a_schema() {
-        let b: [u8; 24] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= b.len());
-        let f = &b[..len];
-        if let Some((n, footer)) = footer_elements(f) {
-            assert!(len >= 12 && f[..4] == *b"PAR1" && f[len - 4..] == *b"PAR1");
-            let at = len
-                - 8
-                - u32::from_le_bytes([f[len - 8], f[len - 7], f[len - 6], f[len - 5]]) as usize;
-            assert!(f[at] == 0x15);
-            assert!(n <= i32::MAX as usize && at + footer == len - 8);
-        }
     }
 
     /// The directory decoder (`unescape`, a byte at a time): it never panics, on any bytes,

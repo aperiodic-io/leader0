@@ -135,10 +135,10 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     When a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
     And within 30 seconds the export table holds 20 events of stream "raw.trades.binance"
     And node 0 is stopped
-    And one byte of the export table's newest checkpoint is damaged where the Parquet reader panicked on it
+    And one byte of the export table's newest checkpoint says a dictionary holds what it holds
     And node 0 is started
     And the writer appends 20 more batches within 30 seconds
-    Then node 0's log says "a damaged Parquet file" at 3 passes within 30 seconds
+    Then node 0's log says ".checkpoint.parquet: column txn.appId: a page of indices before its dictionary" at 3 passes within 30 seconds
     And the export table's Delta log holds what it held when its checkpoint was damaged
 
   Scenario: A node whose export table holds a file that says it inflates to gigabytes refuses it by name, and goes on serving

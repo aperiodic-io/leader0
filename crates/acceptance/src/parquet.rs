@@ -262,12 +262,12 @@ fn delta_log_names(w: &Mesh) -> Vec<String> {
     names
 }
 
-/// The encoding in the newest checkpoint's first PLAIN page's header, made a dictionary's: the
-/// `parquet` crate's reader panics on a column that has none
-/// (`export::props::a_damaged_checkpoint_panic_is_an_error`). The log's names are kept for the
+/// The encoding in the newest checkpoint's first PLAIN page's header, made a dictionary's, of a
+/// column that has none
+/// (`export::props::a_checkpoint_whose_page_has_no_dictionary_is_refused`). The log's names are kept for the
 /// step that says the table is as it was.
 #[when(
-    regex = r"^one byte of the export table's newest checkpoint is damaged where the Parquet reader panicked on it$"
+    regex = r"^one byte of the export table's newest checkpoint says a dictionary holds what it holds$"
 )]
 pub async fn checkpoint_damaged(w: &mut Mesh) {
     let names = delta_log_names(w);
