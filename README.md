@@ -304,7 +304,7 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
 | `crates/otlp`, `crates/proxy`, `crates/durable`, `crates/agents` | What the gateway serves above streams: OTLP/HTTP, the model providers' proxy, Durable Streams, MCP and A2A |
 | `crates/router` | Agent trace router: spans delivered to OTLP/HTTP destinations |
 | `crates/cli` | `leader0`: the HTTP door from a shell |
-| `crates/models` | Protocol models and model checker |
+| `crates/models` | Protocol models and model checker ([how we check them](spec/MODELS.md)) |
 | `clients/` | Rust, Go, Python, TypeScript, C and C++ SDKs, the Rust SDK's agent features and the trace codec |
 | `fuzz/`, `jepsen/` | Decoder fuzz targets and the Jepsen suite |
 
