@@ -584,7 +584,17 @@ impl<A: Addon> LocalNode<A> {
             return Ok(Err(Refused::Malformed));
         }
         match self.store_local(&batch, false).await? {
-            Local::Stored | Local::Duplicate => Ok(Ok(())),
+            Local::Stored | Local::Duplicate => {
+                // (a claim promised while it was on its way may have counted the log without it:
+                // it is not said to be held, nor refused, which says it is held nowhere.
+                // OwnedCoordinator rules `fence_again`, `late_unknown`)
+                let fence = self.owned.get(stream)?.fence;
+                anyhow::ensure!(
+                    fence <= copy.fence,
+                    "owned stream {stream:?}: epoch {fence} was promised as a batch was stored"
+                );
+                Ok(Ok(()))
+            }
             // (another batch there: not one of the log's owner, or below a trim; `Closed` is
             // only a fenced store's)
             Local::Conflict(_) | Local::Expired(_) | Local::Closed(_) => {

@@ -404,3 +404,42 @@ async fn an_owners_request_with_nothing_gone_syncs_nothing() {
     }
     assert!(!node.is_fatal() && fails.load(Ordering::Acquire));
 }
+
+/// Why (OwnedCoordinator rule `fence_again`): a claim's promise answers how far the node holds the
+/// log while an older owner's batch is still on its way to the disk. The claim goes by that answer
+/// and numbers its own events from there: the older owner's is not acknowledged after it.
+#[allow(clippy::await_holding_lock)] // the lock is the test's disk, held while others wait on it
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_stored_after_a_newer_promise_counted_the_log_is_not_acknowledged() {
+    let d = tempfile::tempdir().unwrap();
+    let hold = Arc::new(std::sync::Mutex::new(()));
+    let mut c = community(d.path());
+    c.storage_failpoints.hold_data_sync = Some(hold.clone());
+    let node = LocalNode::start(c).await.unwrap();
+    let batch = |seq: u64| Batch::encode(&owner("s"), seq, &[(seq, &b"x"[..])]).unwrap();
+    let append = |seq| own("s", vec![(1, 0)], Some(batch(seq).to_vec()), 0, None);
+    node.owned_control(append(0)).await.unwrap();
+    let held = hold.lock().unwrap();
+    let late = tokio::spawn({
+        let (node, own) = (node.clone(), append(1));
+        async move { node.owned_control(own).await }
+    });
+    // (its batch is written, and waits for its fsync)
+    let end = |n: &LocalNode| n.store.ends("s").unwrap().0[&owner("s")].1;
+    while end(&node) < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let promise = Control::Promise {
+        stream: "s".into(),
+        epoch: 2,
+    };
+    let ControlResp::Copy { held: counted, .. } = node.owned_control(promise).await.unwrap() else {
+        panic!("not a copy");
+    };
+    assert_eq!(counted, 1);
+    drop(held);
+    // (nor refused as fenced: a refusal says that it is held nowhere, and it is held here)
+    let late = late.await.unwrap();
+    assert!(late.is_err(), "answered {late:?}");
+    node.shutdown().await;
+}
