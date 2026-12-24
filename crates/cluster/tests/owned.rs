@@ -3241,10 +3241,9 @@ mod model_owner_shrunk {
     }
 
     /// Why (OwnedSettle rule `asks_streams`, `MC_owned_settle_trims_older_handed`): retention took every
-    /// event, so repair brings two nodes new
-    /// to the stream nothing of it, and one that leaves has an older owner's log. Did they not ask the
-    /// others for the stream's as they settle, they would go by that one, and the next owner, with the
-    /// node that stays down, number over an acknowledged event.
+    /// event, so repair brings two nodes new to the stream nothing of it, and one that leaves has an
+    /// older owner's log. Did they not ask the others for the stream's as they settle, they would go by
+    /// that one, and the next owner, with the node that stays down, number over an acknowledged event.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_older_owner_s_log_handed_on_is_not_the_newest_to_nodes_new_to_a_stream() {
         let stream = "shrunk/leaver";
@@ -3551,6 +3550,42 @@ mod model_owner_shrunk {
                 Ok(o) => return assert_eq!(o.len(), len, "numbers over an event"),
                 Err(e) => assert!(std::time::Instant::now() < end, "{e:#}"),
             }
+        }
+    }
+
+    /// Why (OwnedSettle rule `hands_held`, `MC_owned_settle_trims_mark_lags`): an owner tells how far
+    /// its log is acknowledged with its next request, so the nodes that hold the last events may not
+    /// know, and retention may take those too. They hand on how far they held the log all the same:
+    /// the next owner numbers past every event, and appends, whether they were acknowledged (on a
+    /// majority) or not (on one node).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_log_retention_emptied_is_handed_on_as_far_as_it_was_held_past_its_mark() {
+        for holders in [&[1, 2][..], &[1]] {
+            let stream = "shrunk/lags";
+            let c = cluster_of(5, 3).await;
+            for i in 0..5 {
+                on_nodes(&c, i, 1, &[0, 1, 2], 3).await;
+            }
+            settle(&c, &[0, 1, 2, 3, 4]).await;
+            for i in 0..3 {
+                promise(&c, i, stream, 1).await;
+            }
+            write(&c, &[0, 1, 2], stream, 1, &[(1, 0)], 0).await;
+            for seq in 1..3 {
+                write(&c, holders, stream, 1, &[(1, 0)], seq).await;
+            }
+            for &i in holders {
+                trimmed(&c, i, stream, &[(1, 0)], 0).await;
+            }
+            for i in 0..5 {
+                on_nodes(&c, i, 2, &[0, 3, 4], 3).await;
+            }
+            settle(&c, &[0, 1, 2, 3, 4]).await;
+            let mut next = Owner::takeover_on(c.mc.clone(), 0, stream, 9)
+                .await
+                .unwrap();
+            assert_eq!(next.len(), 3, "numbers over an event of nodes {holders:?}");
+            next.append(&[(0, b"d")]).await.unwrap();
         }
     }
 

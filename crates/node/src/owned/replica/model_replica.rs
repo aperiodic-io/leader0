@@ -113,9 +113,10 @@ fn old_accept(
     }))
 }
 
-fn old_go(copy: &Copy, gone: u64) -> Result<(bool, u64), Refused> {
+fn old_go(copy: &Copy, gone: u64, handed: bool) -> Result<(bool, u64), Refused> {
     let bound = copy.log.last().map_or(0, |r| r.1).max(copy.acked);
-    if gone == u64::MAX || gone > bound {
+    // (a copy handed off or pulled says how far its source held the log)
+    if gone == u64::MAX || gone > bound && !handed {
         return Err(Refused::Malformed);
     }
     Ok((gone > copy.gone, copy.gone.max(gone)))
@@ -655,7 +656,7 @@ impl OldHost {
                 let told_gone = old_told_gone(write_mark, gone);
                 let mut went = false;
                 if told_gone > 0 {
-                    match old_go(&staged, told_gone) {
+                    match old_go(&staged, told_gone, handed) {
                         Ok((grew, gone)) => {
                             went = grew;
                             staged.gone = gone;

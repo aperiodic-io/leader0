@@ -172,8 +172,8 @@ async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
         epoch: 1,
         log: vec![(1, 0)],
         batch: None,
-        // (held to 4, no further than the mark: `Copy::go` takes no more of an owner's word)
-        gone: 3,
+        // (held to 4, which the owner has not said is acknowledged: OwnedSettle rule `hands_held`)
+        gone: 4,
         acked: 3,
         ckpt: None,
         // (no owner's write: taken under a newer claim's fence, OwnedSettle rule `under_fence`)
@@ -194,7 +194,7 @@ async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
     ask(&other, promise).await;
     assert_eq!(
         ask(&other, handed).await,
-        3,
+        4,
         "the node handed to holds it as far"
     );
 }

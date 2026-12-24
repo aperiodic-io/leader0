@@ -216,10 +216,12 @@ pub(crate) fn older_marks(
 
 /// A catch-up's gone point for this copy (model `skip_trimmed`, `gone_durable`): refused past
 /// what the owner inherited at its takeover (below its own run) or knows acknowledged, or at
-/// `u64::MAX`; else whether it grew and the new gone point.
-pub(crate) fn go(copy: &Replica, gone: u64) -> Result<(bool, u64), Refused> {
+/// `u64::MAX`; else whether it grew and the new gone point. A copy `handed` off or pulled says how
+/// far a node held the log, which may be past what its owner had told it (OwnedSettle rule
+/// `hands_held`).
+pub(crate) fn go(copy: &Replica, gone: u64, handed: bool) -> Result<(bool, u64), Refused> {
     let bound = copy.log.last().map_or(0, |r| r.1).max(copy.acked);
-    if gone == u64::MAX || gone > bound {
+    if gone == u64::MAX || gone > bound && !handed {
         return Err(Refused::Malformed);
     }
     let grew = gone > copy.gone;
@@ -336,23 +338,6 @@ pub(crate) fn carried_mark(
     (mark, mark > old_mark)
 }
 
-/// A hand-off copy's epoch, start and gone point (model `HandOff`, rules `handoff_copy`,
-/// `handoff_gone`). None when the copy took no log.
-pub(crate) struct Handoff {
-    pub epoch: u64,
-    pub gone: u64,
-}
-
-/// The copy's hand-off word: its last run's epoch, and how far it is held as gone, no further
-/// than an owner's word may go (`Copy::go`: what it inherited, or acknowledged).
-pub(crate) fn handoff(log: &[(u64, u64)], held: u64, acked: u64) -> Option<Handoff> {
-    let &(epoch, start) = log.last()?;
-    Some(Handoff {
-        epoch,
-        gone: held.min(start.max(acked)),
-    })
-}
-
 /// The owner-log ranges a node marks gone below `gone` (model `skip_trimmed`, `gone_durable`):
 /// each run starting below it to its end or `gone`, whichever is first.
 /// (An iterator, not a list: the node's loop allocated none before the extraction.)
@@ -403,8 +388,8 @@ pub struct Looked {
     pub ckpt: Option<u64>,
 }
 
-/// The copy a settling node takes of those its peers answered, in a hand-off's words (`handoff`),
-/// `held` its gone point: the best as an owner ranks it, by the last of its runs and then by how
+/// The copy a settling node takes of those its peers answered, in a hand-off's words
+/// (`LocalNode::handed_copy`), `held` its gone point: the best as an owner ranks it, by the last of its runs and then by how
 /// far it is held; with the mark and the checkpoint any of them was told, where that copy's log
 /// agrees with it below (`carry`: the best may be of a node that was down as they were told,
 /// OwnedSettle rule `keeps_ckpt`). None: none took a log.
@@ -417,7 +402,6 @@ pub fn pulled(copies: &[Looked]) -> Option<Looked> {
     let ckpt = past.max().unwrap_or(0);
     let acked = copies.iter().map(|c| of(c, c.acked)).max();
     (to.acked, to.ckpt) = (acked.unwrap_or(0).max(ckpt), ckpt.checked_sub(1));
-    to.held = handoff(&to.log, to.held, to.acked)?.gone;
     Some(to)
 }
 

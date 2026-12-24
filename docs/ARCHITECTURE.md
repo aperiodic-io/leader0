@@ -1714,8 +1714,8 @@ the nodes the list adds, and off the nodes it leaves out.
   (`Store::release`): only if it still holds exactly what it handed off, and no write of it
   is in flight.
 - **An owned stream's copy goes with its batches**: after them, the node tells each of
-  the stream's nodes the log it took and how far it holds it (`LocalNode::handed_copy`, a
-  `Control::Own` at that log's epoch), so a node that got the stream by hand-off alone says it
+  the stream's nodes the log it took and how far it holds it, past its mark too (`LocalNode::handed_copy`,
+  a `Control::Own` at that log's epoch), so a node that got the stream by hand-off alone says it
   holds what it took, and a takeover from such nodes numbers on from there.
 - **A node new to an owned stream promises nothing until it has settled**: a takeover
   while the stream moves, with the one node the list kept down before the others hand off,

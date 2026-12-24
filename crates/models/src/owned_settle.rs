@@ -87,6 +87,10 @@
 //!   one whose every event retention took settles with nothing of it. A majority of such claims a
 //!   stream of an owned class (`classed`: no plain writer's batch is on a node alone, so a claim told
 //!   of no log needs no other), and one handed an older owner's log after goes by that.
+//! - `hands_held` (only with `trims`): a copy handed off or pulled says how far it is held
+//!   (`LocalNode::handed_copy`, `decide::pulled`). Off, as the code was, it says no further than its owner's mark, which comes
+//!   with the owner's next request and here never does: once the nodes that leave let go, no node says it
+//!   holds an event retention took (`AckHeld`), and a claim numbers over it.
 //! - `emptied_waits` (only with `wipes`): a node that lost its disk and has not settled since is no
 //!   witness of what the list's nodes held: half of them without it, or every one, answered.
 //! - `emptied_looks` (only with `wipes`): it takes no owner's write before it goes by the newest
@@ -153,6 +157,7 @@ struct Rules {
     asks_streams: bool,
     forgets_blank: bool,
     fresh_forgets: bool,
+    hands_held: bool,
 }
 
 const ALL: Rules = Rules {
@@ -176,6 +181,7 @@ const ALL: Rules = Rules {
     asks_streams: true,
     forgets_blank: true,
     fresh_forgets: true,
+    hands_held: true,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -349,7 +355,7 @@ impl OwnedSettle {
     fn take_marks(&self, to: &mut Node, was: &Node, newest: bool, dead: bool, held: bool) {
         if (self.dies || self.trims) && newest && (dead || !was.dead || self.r.older_marks) {
             to.dead |= dead;
-            to.went |= held && !to.batch;
+            to.went |= held && !to.batch && (!self.trims || self.r.hands_held);
         }
     }
 
@@ -560,9 +566,10 @@ impl Model for OwnedSettle {
                 (d.stray, d.log, d.dead) = (true, true, true);
                 out.push(t);
             }
-            // Trim(n): retention takes X, acknowledged
+            // Trim(n): retention takes X, acknowledged (with `classed`, or not: a fault
+            // the other bounds grow too large with)
             if (self.dies && !self.ckpts || self.trims)
-                && s.acked
+                && (s.acked || self.classed)
                 && c.batch
                 && c.log
                 && !c.released
@@ -1105,6 +1112,9 @@ pub fn cases() -> Vec<Case> {
                 classed(ALL, ABC, 0b11001)
             })
         },
+        gone("owned_settle/MC_owned_settle_trims_mark_lags", || {
+            trims(off(|r| r.hands_held = false), A, BC)
+        }),
         lost("owned_settle/MC_owned_settle_classed_unasked", || {
             classed(off(|r| r.asks_streams = false), A, BC)
         }),
@@ -1384,9 +1394,10 @@ mod tests {
         ("owned_settle/MC_owned_settle_lost_config_named", 197),
         ("owned_settle/MC_owned_settle_trims_raise_single", 3100),
         ("owned_settle/MC_owned_settle_trims_raise", 55596),
-        ("owned_settle/MC_owned_settle_classed_replace_all", 7148),
-        ("owned_settle/MC_owned_settle_classed_raise", 55694),
-        ("owned_settle/MC_owned_settle_classed_unasked", 4945),
+        ("owned_settle/MC_owned_settle_trims_mark_lags", 182),
+        ("owned_settle/MC_owned_settle_classed_replace_all", 18636),
+        ("owned_settle/MC_owned_settle_classed_raise", 135342),
+        ("owned_settle/MC_owned_settle_classed_unasked", 14685),
         ("owned_settle/MC_owned_settle_away_single", 73106),
         ("owned_settle/MC_owned_settle_away_forgot", 21149),
         ("owned_settle/MC_owned_settle_away_joiner_forgot", 31271),
@@ -1431,7 +1442,7 @@ mod tests {
         ("owned_settle/MC_owned_settle_trims_raise_pair", 101536),
         ("owned_settle/MC_owned_settle_trims_replace_pair", 73868),
         ("owned_settle/MC_owned_settle_trims_older_handed", 4323297),
-        ("owned_settle/MC_owned_settle_classed_raise_pair", 1245372),
+        ("owned_settle/MC_owned_settle_classed_raise_pair", 3799724),
         ("owned_settle/MC_owned_settle_away_even", 845188),
         ("owned_settle/MC_owned_settle_away_emptied", 584820),
         ("owned_settle/MC_owned_settle_away_emptied_counts", 1),

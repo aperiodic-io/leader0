@@ -159,9 +159,9 @@ impl Copy {
     /// the node lacks below it is gone (model `skip_trimmed`). True if the gone point grew.
     /// Malformed (and the copy as it was) past what the owner inherited at its takeover (below
     /// its own run) or knows acknowledged: past that its word is no source's; and no log ends
-    /// at u64::MAX.
-    pub fn go(&mut self, gone: u64) -> Result<bool, Refused> {
-        let (grew, next) = decide::go(self, gone)?;
+    /// at u64::MAX. (One `handed` off or pulled says how far its source held the log.)
+    pub fn go(&mut self, gone: u64, handed: bool) -> Result<bool, Refused> {
+        let (grew, next) = decide::go(self, gone, handed)?;
         self.gone = next;
         Ok(grew)
     }
@@ -246,8 +246,8 @@ impl Copy {
             gone,
         };
         let below = c.ckpt.is_none_or(|k| k < c.acked);
-        // (a gone point `go` would take: `held_copy` counts from it)
-        let gone_ok = c.gone == 0 || c.clone().go(c.gone).is_ok();
+        // (a gone point `go` would take, of a copy handed off: `held_copy` counts from it)
+        let gone_ok = c.gone < u64::MAX;
         let log_ok = c.log.is_empty() || is_log(&c.log);
         (log_ok && c.rank() <= c.fence && below && gone_ok).then_some(c)
     }
@@ -1167,36 +1167,35 @@ mod props_owned {
             prop_assert_eq!(Copy::decode(&v), None);
         }
 
-        /// Why: a node counts how far it holds the log from its copy's gone point, so a record
-        /// whose gone point `go` would refuse (past the last run's start and the mark, or at
-        /// u64::MAX), whatever its CRC, is not one `encode` wrote, and would make the node say
-        /// it held numbers no node had: it reads as nothing.
+        /// Why: a node counts how far it holds the log from its copy's gone point. A copy handed
+        /// off leaves it past the last run's start and the mark, and must read back so after a
+        /// restart; at u64::MAX, where no log ends, the record reads as nothing.
         #[test]
-        fn a_record_whose_gone_point_go_would_refuse_reads_as_nothing(c in copy(), past in 1u64..4) {
-            let bound = c.log.last().map_or(0, |r| r.1).max(c.acked);
-            let gone = bound.saturating_add(past);
-            for gone in [gone, u64::MAX] {
-                prop_assert_eq!(Copy::decode(&Copy { gone, ..c.clone() }.encode()), None);
-            }
+        fn a_record_s_gone_point_reads_back_past_the_mark_and_never_at_the_end(c in copy(), past in 1u64..4) {
+            let bound = c.log.last().map_or(0, |r| r.1).max(c.acked).min(u64::MAX - 5);
+            let held = Copy { gone: bound + past, ..c.clone() };
+            prop_assert_eq!(Copy::decode(&held.encode()), Some(held));
+            prop_assert_eq!(Copy::decode(&Copy { gone: u64::MAX, ..c }.encode()), None);
         }
 
         /// Why: what an owner says is gone below makes the node say it holds the log that far
         /// (F1-2), so it is taken only up to what the owner inherited or knows acknowledged
         /// (past that its word is no source's, and a node would say it held numbers no node
-        /// had), never at u64::MAX, and never moves back; refused, the copy is as it was.
+        /// had), never at u64::MAX, and never moves back; refused, the copy is as it was. What a
+        /// copy handed off says is how far its source held the log: taken past that too.
         #[test]
-        fn a_gone_point_is_taken_only_where_the_owner_may_say_it(c in copy(), gone in prop_oneof![0u64..12, Just(u64::MAX), any::<u64>()]) {
+        fn a_gone_point_is_taken_only_where_the_owner_may_say_it(c in copy(), handed in any::<bool>(), gone in prop_oneof![0u64..12, Just(u64::MAX), any::<u64>()]) {
             let mut m = c.clone();
             let bound = c.log.last().map_or(0, |r| r.1).max(c.acked);
-            match m.go(gone) {
+            match m.go(gone, handed) {
                 Ok(grew) => {
-                    prop_assert!(gone < u64::MAX && gone <= bound);
+                    prop_assert!(gone < u64::MAX && (handed || gone <= bound));
                     prop_assert_eq!(grew, gone > c.gone);
                     prop_assert_eq!(m.gone, c.gone.max(gone));
                 }
                 Err(r) => {
                     prop_assert_eq!(r, Refused::Malformed);
-                    prop_assert!(gone == u64::MAX || gone > bound);
+                    prop_assert!(gone == u64::MAX || !handed && gone > bound);
                     prop_assert_eq!(&m, &c);
                 }
             }
@@ -2042,7 +2041,7 @@ mod model_owned {
                             .max();
                         let Some(gone) = gone else { break };
                         node.copy
-                            .go(gone)
+                            .go(gone, false)
                             .map_err(|r| format!("{s:?}: gone {gone} refused: {r:?}"))?;
                         node.gone_below(gone);
                     }
@@ -2361,8 +2360,7 @@ mod proofs {
             }
             assert!(c.rank() <= c.fence);
             assert!(c.ckpt.is_none_or(|k| k < c.acked));
-            let bound = c.log.last().map_or(0, |r| r.1).max(c.acked);
-            assert!(c.gone < u64::MAX && c.gone <= bound);
+            assert!(c.gone < u64::MAX);
             if let Some(&(e, s)) = c.log.first() {
                 assert!(e > 0 && s == 0);
             }

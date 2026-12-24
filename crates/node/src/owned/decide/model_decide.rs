@@ -233,9 +233,9 @@ impl OldCopy {
         self.log = log.to_vec();
         Ok(true)
     }
-    fn go(&mut self, gone: u64) -> Result<bool, Refused> {
+    fn go(&mut self, gone: u64, handed: bool) -> Result<bool, Refused> {
         let bound = self.log.last().map_or(0, |r| r.1).max(self.acked);
-        if gone == u64::MAX || gone > bound {
+        if gone == u64::MAX || gone > bound && !handed {
             return Err(Refused::Malformed);
         }
         let grew = gone > self.gone;
@@ -369,11 +369,6 @@ fn old_acked_of(copy: &Replica, mark: Option<&(Vec<(u64, u64)>, u64)>) -> u64 {
     mark.map_or(0, |m| m.1).max(copy.acked)
 }
 
-fn old_handoff(log: &[(u64, u64)], held: u64, acked: u64) -> Option<(u64, u64)> {
-    let &(epoch, start) = log.last()?;
-    Some((epoch, held.min(start.max(acked))))
-}
-
 fn old_gone_ranges(log: &[(u64, u64)], gone: u64) -> Vec<(u64, u64)> {
     let mut out = vec![];
     for (i, &(epoch, start)) in log.iter().enumerate() {
@@ -446,7 +441,7 @@ enum Ev {
     Promise(u64, u64),
     Accept(u64, Vec<(u64, u64)>, u64, bool),
     AcceptSame(u64),
-    Go(u64),
+    Go(u64, bool),
     Mark {
         told_acked: u64,
         told_ckpt: Option<u64>,
@@ -460,7 +455,7 @@ fn events() -> impl Strategy<Value = Ev> {
         (0u64..12, 0u64..8).prop_map(|(e, f)| Ev::Promise(e, f)),
         (accept_event(), any::<bool>()).prop_map(|((e, l, f), h)| Ev::Accept(e, l, f, h)),
         (0u64..6).prop_map(Ev::AcceptSame),
-        prop_oneof![0u64..24, Just(u64::MAX)].prop_map(Ev::Go),
+        (prop_oneof![0u64..24, Just(u64::MAX)], any::<bool>()).prop_map(|(g, h)| Ev::Go(g, h)),
         (
             0u64..24,
             prop::option::of(0u64..24),
@@ -515,9 +510,9 @@ proptest! {
                         prop_assert_eq!(&old, &OldCopy::from(&seed));
                     }
                 }
-                Ev::Go(gone) => {
-                    let old_r = old.go(gone);
-                    let new_r = seed.go(gone);
+                Ev::Go(gone, handed) => {
+                    let old_r = old.go(gone, handed);
+                    let new_r = seed.go(gone, handed);
                     prop_assert_eq!(old_r, new_r);
                     prop_assert_eq!(&old, &OldCopy::from(&seed));
                 }
@@ -690,7 +685,6 @@ proptest! {
     fn adapter_decisions_match_the_old_inline_logic(
         copy in copies(),
         held in 0u64..16,
-        acked in 0u64..16,
         gone in 0u64..16,
         own in any::<bool>(),
         mark in prop::option::of((valid_log(), 0u64..16)),
@@ -732,9 +726,6 @@ proptest! {
         });
         let mark_ref = mark.as_ref();
         prop_assert_eq!(decide::acked_of(&copy, mark_ref), old_acked_of(&copy, mark_ref));
-        let copy_for_handoff = copy.clone();
-        let new_handoff = decide::handoff(&copy.log, held, acked).map(|h| (h.epoch, h.gone));
-        prop_assert_eq!(new_handoff, old_handoff(&copy_for_handoff.log, held, acked));
         prop_assert_eq!(
             decide::gone_ranges(&copy.log, gone).collect::<Vec<_>>(),
             old_gone_ranges(&copy.log, gone)
@@ -994,7 +985,7 @@ fn looked(log: &[(u64, u64)], held: u64, acked: u64, ckpt: Option<u64>) -> decid
 /// Why (OwnedSettle rule `keeps_ckpt`): the best copy may be of a node that was down as the owner
 /// told the others its mark and its checkpoint, or of an owner that took the stream over on that
 /// node alone and told nothing. A mark cut to that one's refuses the checkpoint (it lies past
-/// it), and says the log is held no further than it.
+/// it).
 #[test]
 fn a_pulled_copy_has_the_mark_and_the_checkpoint_of_the_others_that_agree() {
     let log = [(1, 0)];
@@ -1009,7 +1000,10 @@ fn a_pulled_copy_has_the_mark_and_the_checkpoint_of_the_others_that_agree() {
     // (one whose runs part from the older's below the checkpoint takes neither)
     let parted = [(1, 0), (3, 4)];
     let copies = [told, looked(&parted, 6, 2, None)];
-    assert_eq!(decide::pulled(&copies), Some(looked(&parted, 4, 2, None)));
+    assert_eq!(decide::pulled(&copies), Some(looked(&parted, 6, 2, None)));
+    // (OwnedSettle rule `hands_held`: the mark lags what the copy holds)
+    let ahead = looked(&log, 9, 1, None);
+    assert_eq!(decide::pulled(std::slice::from_ref(&ahead)), Some(ahead));
     assert_eq!(decide::pulled(&[looked(&[], 0, 0, None)]), None);
 }
 
@@ -1045,7 +1039,6 @@ proptest! {
         let newest = copies.iter().map(|c| decide::rank(&c.log)).max().unwrap();
         prop_assert_eq!(decide::rank(&to.log), newest);
         let of = |c: &&decide::Looked| c.log == to.log;
-        let start = to.log.last().unwrap().1;
         // (what a copy says of the first `n` numbers holds where the logs agree on each of them)
         let agrees = |c: &decide::Looked, n: u64| {
             !c.log.is_empty() && (0..n).all(|k| writer(&c.log, k) == writer(&to.log, k))
@@ -1063,6 +1056,9 @@ proptest! {
             prop_assert!(copies.iter().any(|c| c.ckpt == Some(k) && agrees(c, k + 1)));
         }
         let most = copies.iter().filter(of).map(|c| c.held).max().unwrap_or(0);
-        prop_assert!(to.held <= most && to.held <= start.max(to.acked));
+        // (held as far as a copy of those runs is, whatever its mark)
+        let runs = |c: &decide::Looked| c.log.iter().copied().filter(|r| r.1 <= c.held).collect::<Vec<_>>();
+        prop_assert!(to.held >= most);
+        prop_assert!(copies.iter().any(|c| c.held == to.held && runs(c) == runs(&to)));
     }
 }

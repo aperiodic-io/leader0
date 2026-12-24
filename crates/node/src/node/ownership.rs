@@ -330,7 +330,8 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// The copy a hand-off hands over after the stream's batches (`Node::hand_off_stream`;
-    /// crates/models/src/owned.rs, OwnedLists rules `handoff_copy`, `handoff_gone`): the log
+    /// crates/models/src/owned.rs, OwnedLists rules `handoff_copy`, `handoff_gone`; OwnedSettle rule
+    /// `hands_held`): the log
     /// this node took, at its owner's epoch, with how far it holds it as `gone`, a catch-up's
     /// word (what the node handed to lacks below it went here with retention), its mark and its
     /// checkpoint (OwnedSettle rule `keeps_ckpt`).
@@ -338,19 +339,17 @@ impl<A: Addon> LocalNode<A> {
     /// none of it, and a takeover from such nodes starts at 0.
     pub fn handed_copy(&self, stream: &str) -> Result<Option<Control>> {
         let copy = self.owned.get(stream)?;
-        if copy.log.last().is_none() {
+        let Some(&(epoch, _)) = copy.log.last() else {
             return Ok(None);
-        }
+        };
         let held = self.held_copy(stream, &copy);
         let acked = self.acked_of(stream, &copy);
-        // (no further than an owner's word may go, `Copy::go`: what it inherited, or acked)
-        let handoff = crate::owned::decide::handoff(&copy.log, held, acked).expect("a log");
         Ok(Some(Control::Own {
             stream: stream.into(),
-            epoch: handoff.epoch,
+            epoch,
             log: copy.log,
             batch: None,
-            gone: handoff.gone,
+            gone: held,
             acked,
             ckpt: copy.ckpt,
             handed: true,

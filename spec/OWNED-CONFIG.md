@@ -439,6 +439,11 @@ What a node that settles goes by, and what it says to others that do, has five m
   event retention took. Its settle takes that stream's log all the same, so a claim of a majority of new
   nodes, all a stream of an owned class needs, numbers on from it, and an older owner's log a node hands
   on later is not the newest it has.
+- **A copy handed off or pulled says how far the log was held** (`hands_held`,
+  `MC_owned_settle_trims_mark_lags`; `LocalNode::handed_copy`, `decide::pulled`), past what its owner had
+  told the node is acknowledged: the owner tells that with its next request, and retention may take the
+  last events before it. The next owner numbers past every one of them, whether it was acknowledged or
+  only stored. An owner's own word for what is gone is taken only as far as its mark (`decide::go`).
 
 Before the first `place` every list is a config's, and a node cannot tell the cluster's from its own. So
 give a cluster its list with `leader0-node place`, and let it settle, before a disk of it is replaced

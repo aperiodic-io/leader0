@@ -717,7 +717,6 @@ quorum's, a claim's and a catch-up's are `owner::decide`'s own.)
 | Reply runs: whole log for an owner's request, held runs for a look | `reply_log` | `Promise`, `Read`, `Own`; `rank_held` |
 | Newer acknowledged mark from RAM when it is of the same log, else the copy's | `acked_of` | `Promise`, `Read`; `reads_committed` |
 | Carry a mark to a new log and whether it grew | `carried_mark` | `Adopt`, `Append`; `reads_committed` |
-| Hand-off copy epoch, start and gone point (bounded by inherited start/acknowledged mark) | `handoff` | `HandOff`; `handoff_copy`, `handoff_gone` |
 | Owner-log ranges to mark gone below a catch-up's gone point | `gone_ranges` | `CatchUp`, `Adopt`; `skip_trimmed`, `gone_durable` |
 | Whether a stored batch belongs to the copy's current log and run | `batch_fits` | `Adopt`, `Own` batch; `identity_conflict`, `gone_durable` |
 | Whether a gone point in an `Own` request is applied (only with no batch) | `told_gone` | `CatchUp`, `Adopt`; `skip_trimmed`, `gone_durable` |
@@ -1025,7 +1024,7 @@ the `@owned` acceptance scenarios run the real node binaries.
 
 The differential's nodes answer as the replica's decisions do where the coordinator can tell:
 a promise of a copy whose log names a deleted owner hands the blank copy (`decide::live`), a
-gone point past the log's last run and its mark is refused malformed (`decide::go`), a batch
+owner's gone point past the log's last run and its mark is refused malformed (`decide::go`), a batch
 past a gap is stored when it fits its run (`decide::batch_fits`), and a node taking the stream
 afresh keeps its source's checkpoint below its mark; answers may complete a few polls late, so
 a round's answers come back in any order. Its appends include a tail that is no batch at all.

@@ -667,7 +667,7 @@ impl Replica {
         p.told_gone = told_gone;
         let mut went = false;
         if told_gone > 0 {
-            match decide::go(&staged, told_gone) {
+            match decide::go(&staged, told_gone, p.handed_in) {
                 Ok((grew, gone)) => {
                     went = grew;
                     staged.gone = gone;
