@@ -1888,7 +1888,7 @@ mod model_append_many {
         let ask = serde_json::to_vec(&Control::ReadEvent { log, seq: 0 }).unwrap();
         let (c, _) = open_door(&format!("{gone}\", \"{holds}")).await;
         let t = Duration::from_secs(10);
-        let got = c.raw(Kind::Control, Bytes::from(ask), t).await.unwrap();
+        let got = c.raw(Kind::Control, ask.into(), t).await.unwrap();
         assert_eq!(got.kind, Kind::Batches, "{:?}", got.body);
     }
 

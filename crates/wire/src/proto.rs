@@ -1178,30 +1178,6 @@ where
     b.freeze()
 }
 
-/// `encode_replicate_timed`'s body in parts, to be written one after another: each batch is the
-/// caller's own buffer, shared and not copied, and what goes before each is one buffer's.
-pub fn encode_replicate_timed_parts<'a, I>(origin: u32, batches: I) -> Vec<Bytes>
-where
-    I: IntoIterator<Item = (&'a Bytes, u64)>,
-    I::IntoIter: ExactSizeIterator,
-{
-    let batches = batches.into_iter();
-    let mut heads = BytesMut::with_capacity(4 + 12 * batches.len());
-    let mut parts = Vec::with_capacity(2 * batches.len());
-    heads.put_u32_le(origin);
-    for (x, t) in batches {
-        heads.put_u32_le(8 + x.len() as u32);
-        heads.put_u64_le(t);
-        parts.push(heads.split().freeze());
-        parts.push(x.clone());
-    }
-    // (a frame of no batch is its origin alone)
-    if parts.is_empty() {
-        parts.push(heads.freeze());
-    }
-    parts
-}
-
 /// `encode_replicate_timed`'s origin and each batch with its accept time, each a slice of `body`.
 pub fn decode_replicate_timed(body: Bytes) -> Result<(u32, Vec<(u64, Bytes)>)> {
     let (origin, parts) = replicate_timed_parts(&body).context("a damaged replicate frame")?;
@@ -3224,22 +3200,6 @@ mod props {
             prop_assert_eq!(parsed.sent_ident(), batch_ident(&b));
             prop_assert_eq!(parsed.ident(), forged.unwrap_or(batch_ident(&b)));
             prop_assert_eq!(parsed.sent_ident(), batch_ident(&b));
-        }
-
-        /// Why: a node writes a replicate frame's parts to a peer without putting them
-        /// together: what the peer reads is the frame of one buffer, and no batch is copied.
-        #[test]
-        fn a_replicate_frame_s_parts_are_its_body_and_share_its_batches(
-            origin in any::<u32>(),
-            batches in prop::collection::vec((prop::collection::vec(any::<u8>(), 1..60), any::<u64>()), 0..6),
-        ) {
-            let batches: Vec<(Bytes, u64)> = batches.into_iter().map(|(b, t)| (b.into(), t)).collect();
-            let of = || batches.iter().map(|(b, t)| (b, *t));
-            let parts = encode_replicate_timed_parts(origin, of().collect::<Vec<_>>());
-            prop_assert_eq!(&parts.concat()[..], &encode_replicate_timed(origin, of())[..]);
-            for (b, _) in &batches {
-                prop_assert!(parts.iter().any(|p| p.as_ptr() == b.as_ptr() && p.len() == b.len()));
-            }
         }
 
         /// Why: a list that lost the one before it on the way has a node that skipped that one

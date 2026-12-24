@@ -5,7 +5,6 @@
 
 use crate::proto::{Frame, Kind, MAX_FRAME_BYTES};
 use anyhow::{Result, anyhow, bail, ensure};
-use bytes::Bytes;
 use bytes::{Buf, BufMut, BytesMut};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -252,97 +251,16 @@ impl Out {
     }
 }
 
-/// A request's body: one buffer, or several written one after another as one, so buffers held
-/// elsewhere (a batch on its way to every peer) are not copied to put them together.
-pub struct Body(Parts);
-
-enum Parts {
-    One(Bytes),
-    Many(Vec<Bytes>),
-}
-
-impl From<Bytes> for Body {
-    fn from(b: Bytes) -> Body {
-        Body(Parts::One(b))
-    }
-}
-
-impl From<Vec<Bytes>> for Body {
-    fn from(parts: Vec<Bytes>) -> Body {
-        Body(Parts::Many(parts))
-    }
-}
-
-impl Body {
-    fn parts(&self) -> &[Bytes] {
-        match &self.0 {
-            Parts::One(b) => std::slice::from_ref(b),
-            Parts::Many(p) => p,
-        }
-    }
-
-    /// The body's bytes, in all.
-    pub fn size(&self) -> usize {
-        self.parts().iter().map(Bytes::len).sum()
-    }
-}
-
-/// A request's frame on its way out (`RpcClient`).
-struct Request {
-    kind: Kind,
-    req_id: u64,
-    body: Body,
-}
-
-fn request(kind: Kind, req_id: u64, body: impl Into<Body>) -> Request {
-    Request {
-        kind,
-        req_id,
-        body: body.into(),
-    }
-}
-
-/// What `write_loop` writes: a frame's header fields and its body's buffers.
-pub trait Outgoing {
-    fn head(&self) -> (Kind, u64);
-    fn parts(&self) -> &[Bytes];
-}
-
-impl Outgoing for Frame {
-    fn head(&self) -> (Kind, u64) {
-        (self.kind, self.req_id)
-    }
-    fn parts(&self) -> &[Bytes] {
-        std::slice::from_ref(&self.body)
-    }
-}
-
-impl Outgoing for Request {
-    fn head(&self) -> (Kind, u64) {
-        (self.kind, self.req_id)
-    }
-    fn parts(&self) -> &[Bytes] {
-        self.body.parts()
-    }
-}
-
-fn body_len(f: &impl Outgoing) -> usize {
-    f.parts().iter().map(Bytes::len).sum()
-}
-
 /// Writer task: drains `rx`, coalescing all immediately available frames.
-pub async fn write_loop<W: AsyncWrite + Unpin, F: Outgoing>(
-    w: W,
-    rx: mpsc::Receiver<F>,
-) -> Result<()> {
+pub async fn write_loop<W: AsyncWrite + Unpin>(w: W, rx: mpsc::Receiver<Frame>) -> Result<()> {
     write_loop_metered(w, rx, None).await
 }
 
 /// `write_loop` for a connection whose frames were counted by `Out::send`: each is released
 /// once written.
-pub async fn write_loop_metered<W: AsyncWrite + Unpin, F: Outgoing>(
+pub async fn write_loop_metered<W: AsyncWrite + Unpin>(
     w: W,
-    rx: mpsc::Receiver<F>,
+    rx: mpsc::Receiver<Frame>,
     meter: Option<Meter>,
 ) -> Result<()> {
     let r = write_frames(w, rx, &meter).await;
@@ -355,17 +273,16 @@ pub async fn write_loop_metered<W: AsyncWrite + Unpin, F: Outgoing>(
 
 /// A frame's header; a frame longer than a reader takes (`MAX_FRAME_BYTES`) is an error, never
 /// a length that wraps (the reader would take its body for frames).
-pub(crate) fn encode_header(f: &impl Outgoing) -> Result<[u8; 13]> {
-    let len = 1 + 8 + body_len(f);
+pub(crate) fn encode_header(f: &Frame) -> Result<[u8; 13]> {
+    let len = 1 + 8 + f.body.len();
     ensure!(
         frame_len_ok(len, MAX_FRAME_BYTES),
         "a frame of {len} bytes to write"
     );
     let mut h = [0u8; 13];
     h[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-    let (kind, req_id) = f.head();
-    h[4] = kind as u8;
-    h[5..13].copy_from_slice(&req_id.to_le_bytes());
+    h[4] = f.kind as u8;
+    h[5..13].copy_from_slice(&f.req_id.to_le_bytes());
     Ok(h)
 }
 
@@ -379,8 +296,7 @@ async fn write_all_vectored<W: AsyncWrite + Unpin>(
     while idx < bufs.len() {
         slices.clear();
         slices.push(std::io::IoSlice::new(&bufs[idx][off..]));
-        // (the kernel takes 1024 at most: more are not worth listing)
-        for b in bufs[idx + 1..].iter().take(1023) {
+        for b in &bufs[idx + 1..] {
             slices.push(std::io::IoSlice::new(b));
         }
         let mut n = w.write_vectored(&slices).await?;
@@ -408,21 +324,21 @@ async fn write_all_vectored<W: AsyncWrite + Unpin>(
 const MAX_WRITE_FRAMES: usize = 32;
 const MAX_WRITE_BYTES: usize = 4 << 20;
 
-async fn write_frames<W: AsyncWrite + Unpin, F: Outgoing>(
+async fn write_frames<W: AsyncWrite + Unpin>(
     mut w: W,
-    mut rx: mpsc::Receiver<F>,
+    mut rx: mpsc::Receiver<Frame>,
     meter: &Option<Meter>,
 ) -> Result<()> {
     if w.is_write_vectored() {
-        let mut batch: Vec<F> = Vec::with_capacity(MAX_WRITE_FRAMES);
+        let mut batch: Vec<Frame> = Vec::with_capacity(MAX_WRITE_FRAMES);
         let mut hdrs: Vec<[u8; 13]> = Vec::with_capacity(MAX_WRITE_FRAMES);
         while let Some(f) = rx.recv().await {
-            let mut bytes = 13 + body_len(&f);
+            let mut bytes = 13 + f.body.len();
             batch.push(f);
             while batch.len() < MAX_WRITE_FRAMES && bytes < MAX_WRITE_BYTES {
                 match rx.try_recv() {
                     Ok(f) => {
-                        bytes += 13 + body_len(&f);
+                        bytes += 13 + f.body.len();
                         batch.push(f);
                     }
                     Err(_) => break,
@@ -435,11 +351,13 @@ async fn write_frames<W: AsyncWrite + Unpin, F: Outgoing>(
             let mut bufs: Vec<&[u8]> = Vec::with_capacity(batch.len() * 2);
             for (f, h) in batch.iter().zip(&hdrs) {
                 bufs.push(&h[..]);
-                bufs.extend((f.parts().iter().filter(|p| !p.is_empty())).map(|p| &p[..]));
+                if !f.body.is_empty() {
+                    bufs.push(&f.body);
+                }
             }
             write_all_vectored(&mut w, &bufs).await?;
             w.flush().await?;
-            Meter::release_batch(meter, batch.drain(..).map(|f| body_len(&f)));
+            Meter::release_batch(meter, batch.drain(..).map(|f| f.body.len()));
         }
         let _ = w.shutdown().await;
         return Ok(());
@@ -447,15 +365,15 @@ async fn write_frames<W: AsyncWrite + Unpin, F: Outgoing>(
     let mut out = BytesMut::with_capacity(256 * 1024);
     let mut sizes = vec![];
     while let Some(f) = rx.recv().await {
-        sizes.push(body_len(&f));
+        sizes.push(f.body.len());
         out.put_slice(&encode_header(&f)?);
-        f.parts().iter().for_each(|p| out.put_slice(p));
+        out.put_slice(&f.body);
         while out.len() < 4 * 1024 * 1024 {
             match rx.try_recv() {
                 Ok(f) => {
-                    sizes.push(body_len(&f));
+                    sizes.push(f.body.len());
                     out.put_slice(&encode_header(&f)?);
-                    f.parts().iter().for_each(|p| out.put_slice(p));
+                    out.put_slice(&f.body);
                 }
                 Err(_) => break,
             }
@@ -510,7 +428,7 @@ impl<T> Drop for Unregister<'_, T> {
 
 /// Client side of a multiplexed connection.
 pub struct RpcClient {
-    tx: mpsc::Sender<Request>,
+    tx: mpsc::Sender<Frame>,
     pending: Pending,
     subs: Subs,
     next_id: AtomicU64,
@@ -547,7 +465,7 @@ impl std::error::Error for Remote {}
 
 impl RpcClient {
     pub fn start(r: BoxRead, w: BoxWrite) -> RpcClient {
-        let (tx, rx) = mpsc::channel::<Request>(4096);
+        let (tx, rx) = mpsc::channel::<Frame>(4096);
         let pending: Pending = Default::default();
         let subs: Subs = Default::default();
         let closed = Arc::new(AtomicBool::new(false));
@@ -708,11 +626,6 @@ impl RpcClient {
 
     /// Sends a frame on a feed's req_id (`feed`).
     pub async fn again(&self, f: Frame) -> Result<()> {
-        let f = Request {
-            kind: f.kind,
-            req_id: f.req_id,
-            body: f.body.into(),
-        };
         (self.tx.send(f).await).map_err(|_| anyhow!("connection closed"))
     }
 
@@ -731,7 +644,7 @@ impl RpcClient {
 
     /// A request and its answer as the node sent it, `Kind::Error` included (a node that
     /// passes the answer on does not read it): an error here is the connection's.
-    pub async fn raw(&self, kind: Kind, body: impl Into<Body>, timeout: Duration) -> Result<Frame> {
+    pub async fn raw(&self, kind: Kind, body: bytes::Bytes, timeout: Duration) -> Result<Frame> {
         let start = crate::clock::now();
         let sent = tokio::time::timeout(timeout, self.enqueue(kind, body)).await;
         let (id, rx) = sent.map_err(|_| {
@@ -758,7 +671,7 @@ impl RpcClient {
     pub async fn enqueue(
         &self,
         kind: Kind,
-        body: impl Into<Body>,
+        body: bytes::Bytes,
     ) -> Result<(u64, oneshot::Receiver<Frame>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -766,7 +679,7 @@ impl RpcClient {
         let mut guard = Unregister(Some((&self.pending, id)));
         // (registered, then checked: the reader marks the connection closed before it lets go
         // of those waiting, so one that ends after this check drops this one too)
-        if self.is_closed() || self.tx.send(request(kind, id, body)).await.is_err() {
+        if self.is_closed() || self.tx.send(Frame::new(kind, id, body)).await.is_err() {
             return Err(anyhow::Error::new(crate::client::NotSent(anyhow!(
                 "connection closed"
             ))));
@@ -1644,84 +1557,6 @@ mod props {
                 assert!(writer.await.unwrap().is_err());
                 tokio::time::timeout(Duration::from_secs(5), sender).await.expect("let go").unwrap();
             });
-        }
-
-        /// Why: a request whose body is several buffers (a batch written to a peer from its own
-        /// bytes) is one frame on the wire, whichever way the socket is written: with empty
-        /// parts, more parts than one `writev` takes, and writes that stop anywhere.
-        #[test]
-        fn a_body_of_parts_is_written_as_the_one_buffer_it_makes(
-            requests in prop::collection::vec(
-                prop::collection::vec(prop::collection::vec(any::<u8>(), 0..4), 0..6), 1..6),
-            many in prop::sample::select(vec![0usize, 1100, 2100]),
-            cap in 1usize..5000,
-            vectored in any::<bool>(),
-        ) {
-            struct Sink {
-                out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-                cap: usize,
-                vectored: bool,
-            }
-            impl tokio::io::AsyncWrite for Sink {
-                fn poll_write(
-                    self: std::pin::Pin<&mut Self>,
-                    _: &mut std::task::Context<'_>,
-                    buf: &[u8],
-                ) -> std::task::Poll<std::io::Result<usize>> {
-                    let n = buf.len().min(self.cap);
-                    self.out.lock().unwrap().extend_from_slice(&buf[..n]);
-                    std::task::Poll::Ready(Ok(n))
-                }
-                fn poll_write_vectored(
-                    self: std::pin::Pin<&mut Self>,
-                    _: &mut std::task::Context<'_>,
-                    bufs: &[std::io::IoSlice<'_>],
-                ) -> std::task::Poll<std::io::Result<usize>> {
-                    assert!(bufs.len() <= 1024, "more than a writev takes");
-                    let mut out = self.out.lock().unwrap();
-                    let mut left = self.cap;
-                    for b in bufs {
-                        let n = b.len().min(left);
-                        out.extend_from_slice(&b[..n]);
-                        left -= n;
-                    }
-                    std::task::Poll::Ready(Ok(self.cap - left))
-                }
-                fn is_write_vectored(&self) -> bool {
-                    self.vectored
-                }
-                fn poll_flush(
-                    self: std::pin::Pin<&mut Self>,
-                    _: &mut std::task::Context<'_>,
-                ) -> std::task::Poll<std::io::Result<()>> {
-                    std::task::Poll::Ready(Ok(()))
-                }
-                fn poll_shutdown(
-                    self: std::pin::Pin<&mut Self>,
-                    _: &mut std::task::Context<'_>,
-                ) -> std::task::Poll<std::io::Result<()>> {
-                    std::task::Poll::Ready(Ok(()))
-                }
-            }
-            let mut want = BytesMut::new();
-            let (tx, rx) = mpsc::channel(requests.len());
-            for (id, parts) in requests.into_iter().enumerate() {
-                let mut parts: Vec<Bytes> = parts.into_iter().map(Bytes::from).collect();
-                parts.extend((0..many).map(|i| Bytes::from(vec![i as u8])));
-                let whole = Bytes::from(parts.concat());
-                Frame::new(Kind::Replicate, id as u64, whole.clone()).encode_into(&mut want);
-                let r = request(Kind::Replicate, id as u64, parts);
-                prop_assert_eq!(r.body.size(), whole.len());
-                prop_assert!(tx.try_send(r).is_ok());
-            }
-            drop(tx);
-            let out = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-            // (a small cap over thousands of parts is a long test for nothing)
-            let cap = if many > 0 { cap.max(500) } else { cap };
-            let sink = Sink { out: out.clone(), cap, vectored };
-            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            rt.block_on(write_loop(sink, rx)).unwrap();
-            prop_assert_eq!(&out.lock().unwrap()[..], &want[..]);
         }
 
         /// Why: vectored writes must put the exact same bytes on the wire as `Frame::encode_into`,
