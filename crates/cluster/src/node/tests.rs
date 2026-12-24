@@ -2708,7 +2708,13 @@ mod model_settle_order {
                     addr: "tcp://127.0.0.1:1".into(),
                 }];
             }
-            let mut n = Node::open(cfg.clone()).await.unwrap();
+            // (as if it had its peers' fences: without, it takes no plain batch while none answers)
+            let open = async |cfg: &NodeConfig| {
+                let n = Node::open(cfg.clone()).await.unwrap();
+                n.unfenced.store(false, Ordering::Release);
+                n
+            };
+            let mut n = open(&cfg).await;
             let write = async |n: &Arc<Node>| {
                 let log = LogId {
                     stream: "plain".into(),
@@ -2726,7 +2732,7 @@ mod model_settle_order {
                 "a batch before it started" => {
                     write(&n).await;
                     drop(n);
-                    n = Node::open(cfg).await.unwrap();
+                    n = open(&cfg).await;
                 }
                 "an owner's log" => {
                     n.local.owned_control(own(None, 1)).await.unwrap();
