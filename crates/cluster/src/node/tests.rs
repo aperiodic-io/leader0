@@ -10528,7 +10528,9 @@ mod props_counted {
                                 (Kind::Ack, encode_acks(&[a]))
                             }
                             _ => match serde_json::from_slice(&f.body) {
-                                Ok(Control::Placement { .. }) => (Kind::ControlResp, list_answer()),
+                                Ok(Control::Placement { .. } | Control::Fences { .. }) => {
+                                    (Kind::ControlResp, empty_peer_answer(&f.body).unwrap())
+                                }
                                 Ok(Control::CursorAt { .. }) if says.answers[0] => {
                                     let r = json(ControlResp::Cursor {
                                         cursor: Some(vec![]),
