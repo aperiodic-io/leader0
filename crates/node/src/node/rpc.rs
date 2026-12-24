@@ -242,6 +242,11 @@ impl<A: Addon> LocalNode<A> {
         let cluster = self.cluster;
         if f.kind != Kind::Control {
             edition_serves(f.kind, None, cluster)?;
+            if f.kind == Kind::Import {
+                self.allow(ident, Need::All)?;
+                let room = out.room(import::BYTES).await;
+                return Ok((self.import(f).await?, room));
+            }
             // an ack: a line, whatever was sent
             return Ok((self.serve_write(f, ident, body.map(Arc::new)).await?, None));
         }
@@ -920,6 +925,7 @@ impl<A: Addon> LocalNode<A> {
             | Control::Suspend { .. }
             | Control::Suspension { .. }
             | Control::Lacks { .. }
+            | Control::Fences { .. }
             | Control::Inventory { .. }) => {
                 let x = self
                     .ext()
