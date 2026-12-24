@@ -4331,6 +4331,10 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
             || !self.config_agrees()
     }
 
+    fn list_key(&self) -> (u64, u64) {
+        self.members().key
+    }
+
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
         Box::pin(async move { Self::look(&self, true).await })
     }

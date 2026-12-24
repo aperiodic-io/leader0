@@ -88,6 +88,65 @@ async fn a_cursor_read_that_finds_nothing_looks_first_and_each_read_counts_what_
     assert_eq!(x.looks.load(Ordering::Relaxed), 1, "it found nothing");
 }
 
+/// Why (ListChange rule `checks_first`: crates/models/src/lists.rs): a node that settles between
+/// a read that found nothing and its answer gave the "nothing more" of the store before its
+/// repair, and it counted toward a reader's end without an acknowledged batch. It reads again,
+/// one that had settled under the list before too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_settles_during_a_read_answers_with_what_it_settled_with() {
+    for relists in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let x = Fake {
+            settles_with: Some(batch("s", 0)).into(),
+            relists,
+            stores_on: Some(Arc::downgrade(&node)).into(),
+            ..Default::default()
+        }
+        .attach(&node);
+        let f = control(&node, Ident::Client, &read("s")).await.unwrap();
+        assert_eq!(f.body.len(), 4 + batch("s", 0).len(), "relists: {relists}");
+        assert!(!ext::Ext::unsettled(&*x, "s"));
+        // (settled before the read: read once)
+        let looks = x.looks.load(Ordering::Relaxed);
+        let f = control(&node, Ident::Client, &read("t")).await.unwrap();
+        assert!(f.body.is_empty());
+        assert_eq!(x.looks.load(Ordering::Relaxed), looks + 1);
+    }
+}
+
+/// Why (ListChange rule `still_on`: crates/models/src/lists.rs): a node that had settled took a list that
+/// dropped it from the stream while it served a read, and still answered for the stream: its
+/// "nothing more" and its end counted as those of one of the stream's nodes. One new to the stream
+/// took such a list between the two checks, and passed both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_dropped_from_a_stream_during_a_request_does_not_answer_for_it() {
+    let end = Control::CursorAt {
+        stream: "s".into(),
+        time_ms: u64::MAX,
+        settled: true,
+    };
+    let latest = Control::Latest { stream: "s".into() };
+    let each = [read("s"), end, latest];
+    for (c, late) in each.iter().flat_map(|c| [(c, false), (c, true)]) {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let _x = Fake {
+            drops: !late,
+            drops_late: late,
+            ..Default::default()
+        }
+        .attach(&node);
+        let e = control(&node, Ident::Client, c).await.expect_err("refused");
+        let why = if late {
+            "it is new to it"
+        } else {
+            "no longer this node's"
+        };
+        assert!(format!("{e:#}").contains(why), "{c:?}: {e:#}");
+    }
+}
+
 /// Why (Placement rule `own_end`): a client counts one answer a node toward a stream's end and its
 /// newest values. A node that does not hold the stream passed `latest` on, and the answer of the
 /// one node that had missed a put was counted twice, as two nodes'. It answers neither.
