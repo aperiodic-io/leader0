@@ -449,7 +449,11 @@ take 140 to 149 MiB of RAM instead of 236 to 258, and a claim takes 9.2 ms inste
 test:* owned writes with a stream woken before them leave the file within a bound. A wake then opens
 a read each time: 1.5 µs instead of 0.8, of the 10 µs it takes, and PR 1's row is no slower for it
 (p99 10.1 ms, 11.4 before). A read that starts while the file grows waits for that growth's sync, under
-the store's lock; the file at least doubles each time, so this is rare.
+the store's lock; the file at least doubles each time, so this is rare. Pages used again are
+scattered, where a file that only grew was written end to end: an owned append takes more writes of the
+disk's own, 17.7 for 14.4, and 15.5 with the freed pages used again eight commits' at a time
+(`Db::durable_in_runs`). A fast disk does a third more owned appends than before; one held to 4,000
+writes a second does 15% fewer.
 
 **16. Owned streams.** Most of what stays in RAM is a copy of a record in the database, and can be
 read back when the stream wakes. Not all of it: the mark of what was acknowledged is newer in RAM
