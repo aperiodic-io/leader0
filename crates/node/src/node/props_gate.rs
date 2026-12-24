@@ -76,3 +76,25 @@ fn batch_log() -> LogId {
         epoch: 1,
     }
 }
+
+/// Why: a client's batch is checked as it comes off the wire, not only where the check is
+/// called by hand: one under the last epoch, which no delete reaches, is refused and not
+/// stored, and the ack names its bytes. A peer's was checked where its client sent it.
+#[tokio::test]
+async fn a_client_s_batch_under_the_last_epoch_is_refused_on_the_wire() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+    c.segment_size = 1 << 20;
+    let node = Arc::new(LocalNode::open(c).await.unwrap());
+    let log = LogId {
+        epoch: u64::MAX,
+        ..batch_log()
+    };
+    let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+    let f = Frame::new(Kind::Append, 1, encode_append(1, &b));
+    let said = node.serve_write(f, Ident::Client, None).await.unwrap();
+    let ack = Ack::decode(said.body).unwrap();
+    assert_eq!((ack.status, ack.copies), (AckStatus::Rejected, 0));
+    assert_eq!(ack.crc, ack_crc(batch_ident(&b)));
+    assert!(node.store.ids(&log, 0, 10).unwrap().is_empty());
+}

@@ -420,10 +420,7 @@ impl<A: Addon> LocalNode<A> {
                     },
                     None => None,
                 };
-                // (a peer's was checked where its client sent it)
-                if parsed.is_none() && !matches!(ident, Ident::Peer(..)) {
-                    parsed = Batch::parse(batch.clone()).ok();
-                }
+                let parsed = parsed.or_else(|| Batch::parse(batch.clone()).ok());
                 if let Some((crc, why)) = parsed.as_ref().and_then(|b| client_refuses(ident, b)) {
                     tracing::debug!("append refused: {why}");
                     return reject(crc);
