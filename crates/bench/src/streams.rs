@@ -524,8 +524,15 @@ mod tests {
         );
         // the mix's too: all but one stream then end where the kept sequences say
         (args.steps, args.active) = (vec![Step::Mix], 40);
-        once(args.clone()).await.unwrap().unwrap_err();
-        let mut ends = kept(&path, 40).unwrap();
+        // (one of 40 begins with the stream that is refused, and is acknowledged nothing: another)
+        let mut ends = now.clone();
+        for _ in 0..5 {
+            once(args.clone()).await.unwrap().unwrap_err();
+            ends = kept(&path, 40).unwrap();
+            if ends != now {
+                break;
+            }
+        }
         assert!(ends.iter().sum::<u32>() > now.iter().sum(), "{ends:?}");
         ends[7] = seven;
         keep(

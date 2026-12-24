@@ -4847,7 +4847,7 @@ mod props_move {
     use super::*;
     use leader0_cluster::node::StreamConfig;
     use leader0_cluster::placement::nodes_of;
-    use leader0_cluster::proto::{PLACEMENT_SCHEME, Rules};
+    use leader0_cluster::proto::{PLACEMENT_SCHEME, PLACEMENT_SCHEME_KEYS, Rules};
 
     const DOMAINS: [&str; 5] = ["a", "b", "c", "d", "e"];
 
@@ -4881,6 +4881,7 @@ mod props_move {
             copies: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         }
     }
 
@@ -5060,6 +5061,15 @@ mod props_move {
             nodes: list(&c, &all),
             rules: unknown,
         };
+        // (3 is another release's; 4 without the keys it says it has was passed on by a node that
+        // does not know them)
+        for scheme in [3, PLACEMENT_SCHEME_KEYS] {
+            let r = Rules {
+                scheme,
+                ..rules(3, &[])
+            };
+            n.adopt_list(3, list(&c, &all), r).await.unwrap_err();
+        }
         let e = mc.control(0, &place).await.unwrap_err().to_string();
         assert!(
             e.contains("placement scheme 2"),
@@ -7047,7 +7057,8 @@ mod props_move {
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
         assert!(text.contains("\"format\": 4"), "{text}");
-        for other in [1, 7] {
+        // (99: past any format so far; `props_since` has the one after the newest)
+        for other in [1, 99] {
             let other_text = text.replace("\"format\": 4", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -7518,8 +7529,10 @@ mod props_move {
                         (version, newest) = (version + 1, LISTS[l]);
                         for (i, n) in nodes.iter().enumerate() {
                             if to & (1 << i) != 0 {
-                                let took = n.adopt(version, list(&c, newest));
-                                prop_assert!(took.await.unwrap(), "node {} at {}", i, version);
+                                // (or it has heard the list from a node given it before)
+                                let took = n.adopt(version, list(&c, newest)).await.unwrap();
+                                let goes_by = n.placement() == (version, list(&c, newest));
+                                prop_assert!(took || goes_by, "node {} at {}", i, version);
                             }
                         }
                     }
@@ -7546,7 +7559,20 @@ mod props_move {
             for n in &nodes {
                 let _ = n.adopt(version, list(&c, newest)).await.unwrap();
             }
-            settle(&nodes).await;
+            // (a batch whose append gave up may be stored after a round that moved nothing: the
+            // next rounds hand it off, or bring it to the stream's other nodes)
+            let settled = |stream: &&str| {
+                let its = placed(stream, newest);
+                let held: Vec<usize> = nodes.iter().map(|n| held(n, stream)).collect();
+                (0..5).all(|i| held[i] == if its.contains(&i) { held[its[0]] } else { 0 })
+            };
+            for _ in 0..40 {
+                settle(&nodes).await;
+                if streams.iter().all(settled) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             for (s, stream) in streams.iter().enumerate() {
                 let its = placed(stream, newest);
                 for (i, n) in nodes.iter().enumerate() {
@@ -9801,6 +9827,7 @@ mod model_voter_replaced {
                 owned: Default::default(),
                 groups: Default::default(),
                 zones: false,
+                keys: Default::default(),
             },
             before: None,
         };

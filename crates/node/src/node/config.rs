@@ -19,6 +19,15 @@ pub struct NodeConfig {
     /// unscoped token can also replicate. Unset: `token`.
     #[serde(default)]
     pub peer_token: Option<String>,
+    /// This node's own key (`leader0-node node-key` makes one): it signs its hellos to its peers
+    /// with it, and they check them against its public half in the list of nodes (`Rules::keys`).
+    #[serde(default)]
+    pub node_key: Option<String>,
+    /// Refuse a peer whose id has no key in the list of nodes. Off, the change-over: the peers'
+    /// token makes a peer of any id without one. Turn it on once every node goes by a list with
+    /// every node's key: a node that goes by none takes no peer.
+    #[serde(default)]
+    pub require_node_keys: bool,
     pub listen_tcp: Option<SocketAddr>,
     /// Prometheus `/metrics` and `/health` (503 once storage is fenced) over plain HTTP.
     #[serde(default)]
@@ -485,6 +494,8 @@ impl NodeConfig {
             token,
             tokens: vec![],
             peer_token: None,
+            node_key: None,
+            require_node_keys: false,
             listen_tcp: None,
             listen_metrics: None,
             tls: None,
@@ -665,6 +676,7 @@ impl NodeConfig {
             copies: self.streams.iter().filter_map(copies).collect(),
             owned,
             groups: vec![],
+            keys: Default::default(),
         };
         rules.scheme = rules.scheme_of();
         rules
