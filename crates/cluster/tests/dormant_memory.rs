@@ -117,7 +117,7 @@ async fn ram_per_dormant_stream_stays_within_budget() {
     );
     // still served: a read wakes the stream from disk
     let last = format!("many/m{:08}", 3 * N - 1);
-    let c = node.local.store.cursor_at(&last, 0);
+    let c = node.local.store.cursor_at(&last, 0).unwrap();
     assert_eq!(
         node.local
             .store

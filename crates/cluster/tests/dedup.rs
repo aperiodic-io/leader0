@@ -63,7 +63,7 @@ async fn a_second_replicas_copy_is_dropped_and_its_own_events_kept() {
     assert_eq!(payloads(&node), ["a:t1", "a:t2", "b:t3"]);
     // b's sequence stays contiguous: its next batch starts at 2
     append(&node, &keyed("b", 2, &["t4"])).await;
-    let f = node.local.store.frontiers(None);
+    let f = node.local.store.frontiers(None).unwrap();
     let fb = f.iter().find(|f| f.log.writer == "b").unwrap();
     assert_eq!((fb.contiguous, fb.high), (3, 3));
     // b's retry of the bytes it sent is acknowledged (a duplicate copy), not refused as a conflict

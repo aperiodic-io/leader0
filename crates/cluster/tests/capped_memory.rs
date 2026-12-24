@@ -305,6 +305,7 @@ async fn a_capped_cluster_with_a_reader_holds_its_heap() {
             stream: "fast".into(),
             cursor: tail.cursor(),
             generation: 0,
+            missed: vec![],
         };
         mc.control(0, &commit).await.unwrap();
         for n in &nodes {

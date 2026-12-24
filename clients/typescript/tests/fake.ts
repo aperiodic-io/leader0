@@ -3,7 +3,7 @@
 // connection the client must handle can be made to happen.
 import * as net from "node:net";
 
-import { encodeFrame, frameHeader, K } from "../src/wire.ts";
+import { encodeFrame, frameHeader, K, PEER_PROTOCOL } from "../src/wire.ts";
 
 export interface Req {
   kind: number;
@@ -39,7 +39,7 @@ export class FakeNode {
   addr = "";
   port = 0;
   /** the protocol its hello answer says (0: an empty ack, as before AppendMany) */
-  proto = 11;
+  proto = PEER_PROTOCOL;
   /** the token it takes (any other closes the connection, as a node does) */
   token: string | undefined;
   handler: Handler;

@@ -38,6 +38,7 @@ impl Said {
                 settled,
                 waits,
                 before,
+                ..
             } => (Some((version, nodes, rules, before)), settled, waits),
             ControlResp::PlacementSame {
                 settled,
@@ -123,11 +124,13 @@ mod model_list_pull {
 
     fn rules() -> Rules {
         Rules {
+            zones: false,
             groups: vec![],
             scheme: PLACEMENT_SCHEME,
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         }
     }
 
@@ -196,6 +199,7 @@ mod model_list_pull {
             let (_, answer) = asked.recv().await.unwrap();
             let said = ControlResp::Placement {
                 before: None,
+                logged: None,
                 version: 1,
                 nodes: peer_s.clone(),
                 rules: rules(),
@@ -256,6 +260,7 @@ mod model_list_pull {
                 rules: rules(),
                 settled: true,
                 waits: vec![1],
+                logged: None,
             },
             ControlResp::PlacementSame {
                 before: None,
@@ -481,6 +486,7 @@ mod model_list_pull {
                 rules: rules(),
                 settled: false,
                 waits: vec![0, 1, 40],
+                logged: None,
             },
             ControlResp::PlacementSame {
                 before: None,

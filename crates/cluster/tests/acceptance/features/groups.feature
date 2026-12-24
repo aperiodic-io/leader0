@@ -61,3 +61,22 @@ Feature: The nodes of a larger cluster are laid out in placement groups, and a s
     And the cluster has settled
     And node 2 is killed
     Then within 60 seconds every node up goes by list 2, of nodes 0, 1, 3 and 4
+
+  # LabelPlace rule zones_first (crates/models/src/labels.rs)
+  @cluster
+  Scenario: A zone lost whole takes no stream with it where the operator names zones
+    Given a 5-node cluster with 1 MiB segments
+    When the operator gives every node a list of one group, nodes 0, 1, 2 and 3 in zone "eu/a" and node 4 in zone "eu/b", with streams on 2 nodes
+    And the cluster has settled
+    And 24 streams each get a batch of 1000 bytes with 2 copies
+    And nodes 0, 1, 2 and 3 are killed
+    Then node 4 alone still has the batch of each of the 24 streams
+
+  @cluster
+  Scenario: A list of zones is refused if a group is in two regions, and taken with a word if its zones are few
+    Given a 5-node cluster with 1 MiB segments
+    When the operator gives every node a list of one group, nodes 0, 1 and 2 in zone "eu/a" and nodes 3 and 4 in zone "eu/b", with streams on 3 nodes and is told "group 0 has nodes in 2 zones: of a stream on 3 nodes, some share a zone"
+    And the cluster has settled
+    Then the operator giving a list of one group, nodes 0, 1 and 2 in zone "eu/a" and nodes 3 and 4 in zone "us/a", is refused, told "group 0 has nodes in regions eu and us"
+    And the operator giving a list of one group, nodes 0, 1 and 2 in zone "eu/a" and nodes 3 and 4 in zone "b", is refused, told "gives each as region/zone/rack"
+    And every node up goes by list 1

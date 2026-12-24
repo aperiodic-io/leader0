@@ -448,10 +448,8 @@ async fn a_read_with_times_is_answered_without_them_to_a_connection_before_them(
     let timed = ask(Some(PEER_PROTOCOL)).await;
     assert_eq!(timed.kind, Kind::TimedBatches);
     let (_, batches) = decode_timed_batches(timed.body).unwrap();
-    for protocol in [None, Some(6)] {
-        let f = ask(protocol).await;
-        assert_eq!((f.kind, &f.body), (Kind::Batches, &batches), "{protocol:?}");
-    }
+    let f = ask(None).await;
+    assert_eq!((f.kind, &f.body), (Kind::Batches, &batches));
 }
 
 /// Why: what streams retain in the segments the cap drops is written again at the head,

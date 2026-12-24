@@ -56,6 +56,28 @@ leader0-node voters --cluster cluster.json --replace 2 --with 4
 leader0-node place --cluster cluster.json --nodes nodes.json
 ```
 
+With `place_through_log` set the list is committed to the control plane's log, so this needs a majority of
+the voters up (step 2 first); nodes that are down take it when they are back. If it says that no node took
+the list, or that the control plane does not answer, nothing was given or it may be given yet: look at
+what the nodes go by (`leader0_placement_version`), and run it again.
+
+**Most of the voters are gone for good**, or the control plane never had its first start as a node died
+before it, with `place_through_log` set: no list can be committed. Nor can one be while the voters that are
+up include a node the list leaves out, if the others are no majority: the nodes of the list do not dial it. The streams need not wait. Restart each
+node that is up with `control` off (and `place_through_log`, `replace_after_ms`,
+`replace_voters_after_ms`, `audit` out of its config),
+give the list, `--force` if more than one node is down, and it is handed to each node with no log.
+Meanwhile no tenant's key is taken, and the control plane stays without a leader, `control` on again, until
+a majority of its voters is back (or, for a first start, until every node of the config and the list is up).
+
+**Turning `place_through_log` on, or off again:** every node up, on one list and settled, and
+none saying in its log that it cannot go by a list (give another first, with `--force`: no node settles while
+one answers with an older list). The version (`leader0_placement_version`) does not tell two lists of one
+version apart: if `place` may have been run twice at once, give one list more and wait until the nodes settle.
+Then set it (or take it out) in each node's config and restart them one at a time, each once the
+one before is back. Until the last one is, `place` refuses and names the nodes that differ. A node added
+later has it in its config from the start.
+
 `nodes.json` lists the nodes that stay and any added. The streams the dead node held move to
 the others, and the leader removes it from the control plane's learners. A new node in the
 list joins the control plane as a learner by itself; promote it if it is to vote. With
@@ -109,6 +131,15 @@ held, if no owner has held the stream and the earlier list did not have it in an
 claim fails as needing every node's promise. Plain appends and reads are not affected. Two limits:
 an owned class counts only if a list given by `place` had it, not the nodes' config alone; and a
 stream an owner has held is claimed only while a node that has that owner's log answers.
+
+One case more, of any stream and class: at one change of the list, more than half of a stream's nodes
+were down and left out. They may hold an owner's events that no node that stays was up for, so those
+promise no claim of it till half are back, or empty nodes in their place. A stream with 1 copy is such
+a case whenever its node is lost. Nodes lost and replaced one after the other are not, except to a
+node started on an empty disk with a config that still names them all: it asks the nodes its config
+names, so bring `peers` up to date first (4). Only a node the earlier list named refuses: one that
+joined after the nodes were lost need not know of them, so have them back, or empty ones in their
+place, before an owner claims a stream that is on such nodes alone.
 
 - The node still has its disk: start it again, on no list. It hands off what it holds, and within a few
   repair passes the gauge is gone and the claim goes through, or is refused as the stream is a writer's.

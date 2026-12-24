@@ -42,10 +42,10 @@ fn write(log: &mut leader0_storage::Log, b: &Batch, replacing: bool) -> Lsn {
 fn answers(s: &Store) -> Vec<String> {
     let mut v = vec![
         format!("{:?}", s.totals()),
-        format!("{:?}", s.frontiers(None)),
+        format!("{:?}", s.frontiers(None).unwrap()),
     ];
     v.extend((0..3).map(|w| format!("{:?}", s.ids(&log_id(w), 0, 1000))));
-    v.push(format!("{:?}", s.lsns("s")));
+    v.push(format!("{:?}", s.lsns("s").unwrap()));
     v
 }
 
@@ -129,7 +129,7 @@ proptest! {
         // a restored batch is served from its restore after a replay, not from the copy
         // it took the place of
         for lsn in restored.values() {
-            prop_assert!(whole.lsns("s").contains(lsn), "lsn {} {:?}", lsn, whole.lsns("s"));
+            prop_assert!(whole.lsns("s").unwrap().contains(lsn), "lsn {} {:?}", lsn, whole.lsns("s").unwrap());
         }
         // the replay's overlap, its runs kept, is `overlap`'s (the reference) wherever asked
         let g = chunked.inner.lock();

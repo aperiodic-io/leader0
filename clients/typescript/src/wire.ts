@@ -2,13 +2,15 @@
 // C client's wire.c):
 //
 //   frame := u32 len | u8 kind | u64 req_id | body           (len covers kind..body)
-//   batch := "PCB3" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
+//   batch := "PCB4" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
 //          | u32 count | u64 ident | count * (u64 time | u16 key_len | u32 payload_len | key | payload)
 //          | u32 crc32c(everything before)
-//   PCZ4:  header as PCB3 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
+//   PCZ6:  header as PCB4 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
 //          | u32 block_len | lz4 block of every payload | u32 crc32c
-//   PCZ5:  PCZ4 with the block one zstd frame
-//   PCB2, PCZ2, PCZ3: the same with a u32 ident; PCB1: no keys and no ident.
+//   PCZ7:  PCZ6 with the block one zstd frame
+//   An event dropped as a duplicate keeps its key: in a PCB4, payload_len 2^32-1 and no payload;
+//   in a compressed batch, payload_len's top bit set, its bytes still in the block.
+//   The formats before (PCB1 to PCB3, PCZ2 to PCZ5) are refused, naming their version.
 //
 // All integers are little-endian. Every length read is the sender's claim: it is checked
 // against the bytes there before anything is sized from it. Control requests and answers are
@@ -41,18 +43,18 @@ export const K = {
 } as const;
 
 /** The peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go). */
-export const PEER_PROTOCOL = 13;
-export const OLDEST_PEER_PROTOCOL = 9;
+export const PEER_PROTOCOL = 18;
+export const OLDEST_PEER_PROTOCOL = 18;
 export const MAX_FRAME_BYTES = 16 << 20;
 export const MAX_BATCH_BYTES = 8 << 20;
 export const MAX_EVENTS = 65536;
 export const MAX_NAME = 255;
 export const MAX_PARTS_PER_FRAME = 4096;
 export const MAX_CURSOR_LOGS = 4096;
-const TOMBSTONE = 0xffffffff; // PCB2: a dropped event
-const DROPPED = 0x80000000; // PCZ2..5: a dropped event's payload length flag
+const TOMBSTONE = 0xffffffff; // PCB4: a dropped event
+const DROPPED = 0x80000000; // PCZ6, PCZ7: a dropped event's payload length flag
 
-/** How a batch's payloads are compressed: none (PCB3), LZ4 (PCZ4) or zstd (PCZ5). */
+/** How a batch's payloads are compressed: none (PCB4), LZ4 (PCZ6) or zstd (PCZ7). */
 export const Codec = { None: 0, Lz4: 1, Zstd: 2 } as const;
 export type Codec = (typeof Codec)[keyof typeof Codec];
 
@@ -196,7 +198,7 @@ export function encodeBatch(
   size += block ? 8 + block.length : total;
   if (size > MAX_BATCH_BYTES) throw new InvalidArgumentError(`leader0: batch too large (${size} bytes)`);
   const w = new Writer(size);
-  w.bytes(utf8(codec === Codec.Zstd ? "PCZ5" : codec === Codec.Lz4 ? "PCZ4" : "PCB3"));
+  w.bytes(utf8(codec === Codec.Zstd ? "PCZ7" : codec === Codec.Lz4 ? "PCZ6" : "PCB4"));
   w.u16(sb.length).bytes(sb).u16(wb.length).bytes(wb);
   w.u64(e).u64(first).u32(n).u64(0n); // ident 0: the batch is its own identity
   if (block) w.u32(total);
@@ -255,6 +257,17 @@ const name = (b: Uint8Array): string => {
   }
 };
 
+/** The format of each magic before 4's. */
+const OLD_FORMATS = new Map([
+  ["PCB1", 1],
+  ["PCB2", 2],
+  ["PCZ2", 2],
+  ["PCZ3", 2],
+  ["PCB3", 3],
+  ["PCZ4", 3],
+  ["PCZ5", 3],
+]);
+
 /**
  * Reads batch b: its header and its events, without dropped ones and those before `pos`'s
  * position of its log (none: all). Checksum and every bound checked.
@@ -265,19 +278,18 @@ function readBatch(b: Uint8Array, pos?: Cursor): Batch {
   const bl = len - 4;
   if (crc32c(b, 0, bl) !== view(b).getUint32(bl, true)) throw new ProtocolError("leader0: batch checksum mismatch");
   const m = String.fromCharCode(b[0], b[1], b[2], b[3]);
-  const v1 = m === "PCB1";
-  const zst = m === "PCZ3" || m === "PCZ5";
-  const z = zst || m === "PCZ2" || m === "PCZ4";
-  const wide = m === "PCB3" || m === "PCZ4" || m === "PCZ5";
-  if (!v1 && !z && !wide && m !== "PCB2") throw new ProtocolError(`leader0: bad batch magic ${JSON.stringify(m)}`);
+  const old = OLD_FORMATS.get(m);
+  if (old) throw new ProtocolError(`leader0: batch format ${old}: this version reads format 4`);
+  const zst = m === "PCZ7";
+  const z = zst || m === "PCZ6";
+  if (!z && m !== "PCB4") throw new ProtocolError(`leader0: bad batch magic ${JSON.stringify(m)}`);
   const r = new Reader(b, 4, bl);
   const streamB = r.take(r.u16());
   const writerB = r.take(r.u16());
   const epoch = r.u64();
   const first = r.u64();
   const count = r.u32();
-  if (wide) r.u64(); // ident
-  else if (!v1) r.u32();
+  r.u64(); // ident
   // (refused before anything is sized from count)
   if (
     streamB.length === 0 ||
@@ -301,10 +313,10 @@ function readBatch(b: Uint8Array, pos?: Cursor): Batch {
   if (!z) {
     for (let i = 0; i < count; i++) {
       const t = r.u64();
-      const k = v1 ? 0 : r.u16();
+      const k = r.u16();
       const n = r.u32();
-      if (n === TOMBSTONE && !v1) continue;
       const key = r.take(k).slice();
+      if (n === TOMBSTONE) continue;
       const payload = r.take(n).slice();
       push(i, t, key, payload);
     }
@@ -338,7 +350,7 @@ function readBatch(b: Uint8Array, pos?: Cursor): Batch {
   return { stream, writer, epoch, firstSeq: first, count, events };
 }
 
-/** Reads a batch (PCB1..3, PCZ2/PCZ4 lz4, PCZ3/PCZ5 zstd), its checksum and every bound checked. */
+/** Reads a batch (PCB4, PCZ6 lz4, PCZ7 zstd), its checksum and every bound checked. */
 export function decodeBatch(b: Uint8Array): Batch {
   return readBatch(b);
 }
@@ -509,6 +521,41 @@ function orderCmp(a: Order, b: Order): number {
   if (a.epoch !== b.epoch) return a.epoch < b.epoch ? -1 : 1;
   if (a.seq !== b.seq) return a.seq < b.seq ? -1 : 1;
   return 0;
+}
+
+/**
+ * A node's answer to a time: its position; the first sequence it lacks of each log it lacks the one
+ * just before that of; and the logs whose batch before either place its retention took.
+ */
+export interface StartAnswer {
+  at: Cursor;
+  gaps: Cursor;
+  taken: Cursor;
+}
+
+/**
+ * The start from several nodes' answers to a time (Rust's `start_at`, the StartTime model in
+ * crates/models/src/start_time.rs). Per writer log the furthest a node vouches for: all up to its
+ * position was sent before that time, or up to the first of the gap that ends there (rules
+ * `furthest`, `gaps`); nothing, if retention took the batch before it, logged whenever (rule
+ * `taken`). But no less than the least position answered, which an acknowledged batch logged since
+ * is at or past, on the node asked that holds it (rule `held`: a gap retention made everywhere never
+ * fills).
+ */
+export function startAt(answers: readonly StartAnswer[]): Cursor {
+  const [far, least] = [new Cursor(), new Cursor()];
+  const max = (c: Cursor, w: string, e: bigint, seq: bigint) => {
+    if (seq >= (c.get(w, e) ?? 0n)) c.set(w, e, seq);
+  };
+  for (const { at, gaps, taken } of answers) {
+    for (const { writer: w, epoch: e, seq } of at) {
+      const gap = taken.get(w, e) === undefined ? (gaps.get(w, e) ?? seq) : 0n;
+      max(far, w, e, gap < seq ? gap : seq);
+      if (seq <= (least.get(w, e) ?? seq)) least.set(w, e, seq);
+    }
+  }
+  for (const { writer: w, epoch: e, seq } of least) max(far, w, e, seq);
+  return far;
 }
 
 /**

@@ -21,8 +21,8 @@ fn hex(b: &[u8]) -> String {
     hex_encode(b)
 }
 
-/// `good` (a PCZ3 batch) with its block replaced by blocks of its payloads that libzstd
-/// decompresses and a PCZ3 reader refuses (as `proto::props::odd_zstd_blocks`): both SDKs
+/// `good` (a PCZ7 batch) with its block replaced by blocks of its payloads that libzstd
+/// decompresses and a PCZ7 reader refuses (as `proto::props::odd_zstd_blocks`): both SDKs
 /// must refuse every one.
 fn odd_zstd(good: &Bytes, raw: &[u8]) -> serde_json::Value {
     let frame = |r: &[u8]| zstd::bulk::compress(r, 3).unwrap();
@@ -149,16 +149,16 @@ fn golden() -> serde_json::Value {
                 stream: "s".into(), time_ms: u64::MAX, settled: false }).unwrap(),
             "commit": serde_json::to_string(&Control::Commit {
                 group: "g".into(), stream: "s".into(), cursor: cursor.clone(),
-                generation: 0, }).unwrap(),
+                generation: 0, missed: vec![] }).unwrap(),
             "position": serde_json::to_string(&Control::Position {
                 group: "g".into(), stream: "s".into() }).unwrap(),
             "latest": serde_json::to_string(&Control::Latest { stream: "s".into() }).unwrap(),
         });
     let resps = json!({
-        "cursor": serde_json::to_string(&ControlResp::Cursor {
+        "cursor": serde_json::to_string(&ControlResp::Cursor { taken: vec![],
             cursor: Some(cursor), order: vec![(9, "w".into(), 1, 2)],
-            generation: 0, gaps: vec![] }).unwrap(),
-        "no_cursor": serde_json::to_string(&ControlResp::Cursor { order: vec![], cursor: None, generation: 0, gaps: vec![] }).unwrap(),
+            generation: 0, gaps: vec![], missed: vec![] }).unwrap(),
+        "no_cursor": serde_json::to_string(&ControlResp::Cursor { taken: vec![], order: vec![], cursor: None, generation: 0, gaps: vec![], missed: vec![] }).unwrap(),
         "committed": serde_json::to_string(&ControlResp::Committed).unwrap(),
         "latest": serde_json::to_string(&ControlResp::Latest {
             entries: vec![(b"k1".to_vec(), b"v\xff".to_vec())],
@@ -216,7 +216,7 @@ fn go_client_golden_fixture_matches_the_rust_encoders() {
     }
 }
 
-/// The Go producer's PCZ5 batches (its zstd is klauspost's, not libzstd): the nodes' readers
+/// The Go producer's PCZ7 batches (its zstd is klauspost's, not libzstd): the nodes' readers
 /// take them, payloads and a frame of nothing alike (`clients/go`'s `TestGoZstdBatchesForRust`
 /// writes them).
 #[test]
@@ -237,7 +237,7 @@ fn the_go_producer_s_zstd_batches_read_here() {
             .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
             .collect();
         let b = Batch::parse(Bytes::from(b)).unwrap();
-        assert_eq!(&b.bytes[..4], b"PCZ5", "{k}");
+        assert_eq!(&b.bytes[..4], b"PCZ7", "{k}");
         b.readable().unwrap();
         let got: Vec<Vec<u8>> = b.events().map(|e| e.payload.to_vec()).collect();
         assert_eq!(got, payloads, "{k}");

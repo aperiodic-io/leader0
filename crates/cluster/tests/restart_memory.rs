@@ -130,7 +130,7 @@ async fn a_restart_peaks_near_what_the_writes_did() {
     );
     // still served
     let last = format!("m/{:08}", n - 1);
-    let c = node.local.store.cursor_at(&last, 0);
+    let c = node.local.store.cursor_at(&last, 0).unwrap();
     assert_eq!(
         node.local
             .store

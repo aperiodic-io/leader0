@@ -25,7 +25,7 @@ def small_events() -> list[EventIn]:
 
 
 def is_zstd(name: str) -> bool:
-    return name.startswith(("PCZ3", "PCZ5"))
+    return name.startswith("PCZ7")
 
 
 @pytest.mark.parametrize("name", sorted(fixture("batch.json")))
@@ -47,9 +47,29 @@ def test_batch_corpus_reads_as_its_entry_says(name: str) -> None:
     got = [[ev.seq, ev.time_us, ev.key.hex(), ev.payload.hex()] for ev in b.events]
     assert got == r["events"]
     assert all(ev.stream == b.stream and ev.writer == b.writer and ev.epoch == b.epoch for ev in b.events)
-    if name == "PCB3":
+    if name == "PCB4":
         ins = [EventIn(ev.time_us, ev.key, ev.payload) for ev in b.events]
         assert codec.encode_batch(b.stream, b.writer, b.epoch, b.first_seq, ins) == raw
+
+
+@pytest.mark.parametrize(
+    ("magic", "said"),
+    [
+        (b"PCB1", "batch format 1: this version reads format 4"),
+        (b"PCB2", "batch format 2: this version reads format 4"),
+        (b"PCZ2", "batch format 2: this version reads format 4"),
+        (b"PCZ3", "batch format 2: this version reads format 4"),
+        (b"PCB3", "batch format 3: this version reads format 4"),
+        (b"PCZ4", "batch format 3: this version reads format 4"),
+        (b"PCZ5", "batch format 3: this version reads format 4"),
+        (b"PCB9", "bad batch magic"),
+    ],
+)
+def test_a_batch_of_an_earlier_format_is_refused_by_name(magic: bytes, said: str) -> None:
+    body = magic + codec.encode_batch(STREAM, WRITER, EPOCH, 42, small_events())[4:-4]
+    with pytest.raises(errors.ProtocolError) as e:
+        codec.decode_batch(body + codec.crc32c(body).to_bytes(4, "little"))
+    assert str(e.value) == f"leader0: {said}"
 
 
 def test_encoder_writes_rust_and_go_bytes(wire_json: Any) -> None:

@@ -43,7 +43,7 @@ static void batch_corpus(void) {
     char *text = fixture("batch.json");
     jdoc d;
     REQUIRE(json_parse(text, strlen(text), &d));
-    REQUIRE(d.root.t == J_OBJ && d.root.n > 10);
+    REQUIRE(d.root.t == J_OBJ && d.root.n >= 6);
     for (size_t i = 0; i < d.root.n; i++) {
         const char *name = d.root.keys[i];
         const jval *e = &d.root.kids[i], *r = json_get(e, "reads");
@@ -51,7 +51,7 @@ static void batch_corpus(void) {
         uint8_t *b = unhex(str_of(e, "hex"), &len);
         l0_batch got = {0};
         l0_status st = l0_batch_decode(b, len, &got);
-        bool zstd = strncmp(name, "PCZ3", 4) == 0 || strncmp(name, "PCZ5", 4) == 0;
+        bool zstd = strncmp(name, "PCZ7", 4) == 0;
         if (zstd && !(l0_features() & L0_FEATURE_ZSTD)) {
             CHECK(st == L0_UNSUPPORTED);
             free(b);
@@ -82,8 +82,8 @@ static void batch_corpus(void) {
             CHECK(bytes_is(g->payload, g->payload_len, json_str(&w->kids[3])));
             CHECK(strcmp(g->stream, got.stream) == 0 && strcmp(g->writer, got.writer) == 0);
         }
-        /* today's encoder writes PCB3 exactly: an entry's bytes from its reading */
-        if (strcmp(name, "PCB3") == 0) {
+        /* today's encoder writes PCB4 exactly: an entry's bytes from its reading */
+        if (strcmp(name, "PCB4") == 0) {
             l0_event_in in[3];
             REQUIRE(got.events.n == 3);
             for (size_t k = 0; k < 3; k++)
@@ -353,7 +353,7 @@ static void wire_corpus(void) {
     free(text);
 }
 
-/* go_zstd.json: the Go producer's PCZ5 batches (klauspost's zstd) read here as they do in Rust */
+/* go_zstd.json: the Go producer's PCZ7 batches (klauspost's zstd) read here as they do in Rust */
 static void go_zstd(void) {
     if (!(l0_features() & L0_FEATURE_ZSTD)) return;
     char *text = fixture("go_zstd.json");

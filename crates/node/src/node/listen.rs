@@ -193,11 +193,27 @@ impl<A: Addon> LocalNode<A> {
             Ok(Ok(Some(f))) if f.kind == Kind::Hello => f,
             _ => return,
         };
+        let rekeyed = self.rekeyed.subscribe(); // (before the look at the list's keys)
         let ident = match self.authenticate(&hello.body) {
             Ok(i) => i,
             Err(e) => {
                 tracing::warn!("rejected connection: {e}");
                 self.requests[HELLO][3].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        // (an SDK or a node of a release before: told so once, not at each request)
+        let protocol = match hello_protocol(&hello.body) {
+            Ok(p) => p,
+            Err(old) => {
+                tracing::warn!("rejected connection: {old}");
+                self.requests[HELLO][3].fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = mpsc::channel(1);
+                let said = Frame::new(Kind::Error, hello.req_id, old.to_string().into());
+                let _ = tx.try_send(said);
+                drop(tx);
+                let after = Duration::from_secs(5);
+                let _ = tokio::time::timeout(after, write_loop_metered(w, rx, None)).await;
                 return;
             }
         };
@@ -208,19 +224,23 @@ impl<A: Addon> LocalNode<A> {
         // (a client that takes none of its answers is dropped: `write_timeout_ms`)
         let after = Duration::from_millis(self.cfg.write_timeout_ms.max(1));
         let w = Box::new(crate::stalled::Stalled::new(w, after));
-        self.clone().serve_frames(r, buf, w, hello, ident).await;
+        (self.clone())
+            .serve_frames(r, buf, w, (hello, protocol), ident, rekeyed)
+            .await;
         self.connections[role].fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// A connection's frames after its hello.
+    /// A connection's frames after its hello (its request, and the protocol it says).
     async fn serve_frames(
         self: Arc<Self>,
         mut r: BoxRead,
         mut buf: BytesMut,
         w: BoxWrite,
-        hello: Frame,
+        (hello, protocol): (Frame, u32),
         ident: Ident,
+        mut rekeyed: tokio::sync::watch::Receiver<()>,
     ) {
+        let peer = matches!(ident, Ident::Peer(..));
         let (tx, rx) = mpsc::channel::<Frame>(4096);
         let meter = Meter::new(CONN_OUT_BYTES);
         let tx = Out::metered(tx, meter.clone());
@@ -235,13 +255,8 @@ impl<A: Addon> LocalNode<A> {
         let speaks = Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes());
         let ack = Frame::new(Kind::Ack, hello.req_id, speaks);
         let _ = tx.send(ack, &mut None).await;
-        // (a connection whose hello says no protocol with times, a relay of a version before
-        // them among others, is answered a read's batches without them: an earlier change)
-        // (and one that says none with acks by id is answered the acks of before: `acks_for`)
-        let protocol = serde_json::from_slice::<Hello>(&hello.body)
-            .ok()
-            .and_then(|h| h.protocol)
-            .unwrap_or(0);
+        // (a connection whose hello says no protocol, as no SDK's or node's does, is answered a
+        // read's batches without their times and the acks without ids: `acks_for`)
         let timed = protocol >= TIMED_PROTOCOL;
         let admitted = &self.admitted[matches!(ident, Ident::Peer(..)) as usize];
         let per_conn = Arc::new(Semaphore::new(4096));
@@ -252,13 +267,24 @@ impl<A: Addon> LocalNode<A> {
         loop {
             // (room for a frame's bytes before they are read: its sender waits for it, and the
             // next frame is not read until then; a drain takes none after it began)
-            let read = tokio::select! {
-                biased;
-                _ = draining.wait_for(|d| *d) => break,
-                // (its writer ended: the client took nothing for `write_timeout_ms`, or left)
-                () = tx.closed() => break,
-                read = read_frame_admitted(&mut r, &mut buf, admitted) => read,
+            let mut next = std::pin::pin!(read_frame_admitted(&mut r, &mut buf, admitted));
+            let read = loop {
+                tokio::select! {
+                    biased;
+                    _ = draining.wait_for(|d| *d) => break None,
+                    // (its writer ended: the client took nothing for `write_timeout_ms`, or left)
+                    () = tx.closed() => break None,
+                    // (a peer whose key the list took away; the read goes on otherwise)
+                    _ = rekeyed.changed(), if peer => {
+                        if let Err(e) = self.authenticate(&hello.body) {
+                            tracing::warn!("closed a peer's connection: {e}");
+                            break None;
+                        }
+                    }
+                    read = &mut next => break Some(read),
+                }
             };
+            let Some(read) = read else { break };
             let (f, body) = match read {
                 Ok(Some(f)) => f,
                 _ => break,

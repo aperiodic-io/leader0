@@ -82,6 +82,35 @@ pub async fn put_index_back(w: &mut Mesh, i: usize) {
     std::fs::write(&idx, std::fs::read(&copy).unwrap()).unwrap();
 }
 
+/// A consumer that starts at a time asks for its cursor there (`Control::CursorAt`).
+async fn seek_first(w: &Mesh, i: usize) -> anyhow::Result<Vec<(String, u64, u64)>> {
+    let first = Control::CursorAt {
+        stream: w.writers.last().unwrap().stream.clone(),
+        time_ms: 0,
+        settled: false,
+    };
+    let at = w.client().control(i, &first).await?;
+    Ok(at.cursor().unwrap_or_default())
+}
+
+#[then(
+    regex = r#"^a consumer that seeks to the first batch by time on node (\d+) is refused, saying "([^"]+)"$"#
+)]
+pub async fn seek_refused(w: &mut Mesh, i: usize, why: String) {
+    let e = seek_first(w, i)
+        .await
+        .expect_err("placed past what it was never given");
+    assert!(format!("{e:#}").contains(&why), "{e:#}");
+}
+
+#[then(
+    regex = r"^a consumer that seeks to the first batch by time on node (\d+) starts at the first batch$"
+)]
+pub async fn seek_starts(w: &mut Mesh, i: usize) {
+    let at = seek_first(w, i).await.unwrap();
+    assert!(at.len() == 1 && at[0].2 == 0, "{at:?}");
+}
+
 /// A consumer's read of the writer's stream from its start (`Control::ReadCursor`).
 async fn read_start(w: &Mesh, i: usize) -> anyhow::Result<Frame> {
     let read = Control::ReadCursor {

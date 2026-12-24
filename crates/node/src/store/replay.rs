@@ -210,7 +210,9 @@ impl Store {
     /// could hold the LSN they are applied up to if starts get slow.
     fn reapply_floors(&self, rec: &Recovery) -> anyhow::Result<()> {
         let mut seen = HashMap::new();
-        let lsns = self.lsns(FLOORS);
+        let why = "the deletes' summary in streams.redb does not read (remove the file to rebuild \
+                   it from the log)";
+        let lsns = self.lsns(FLOORS).context(why)?;
         rec.phase("deletes", "records", lsns.len() as u64);
         for (i, lsn) in lsns.into_iter().enumerate() {
             rec.at(i as u64 + 1);
