@@ -208,10 +208,8 @@ pub fn synced_writes(dir: &Path) -> io::Result<Duration> {
     let file = std::fs::File::create(&path)?;
     let block = [0x5a; 4096];
     let (start, mut took) = (clock::now(), vec![]);
-    let wrote = (0..WRITES).try_for_each(|i| {
-        if spent(i, clock::now() - start) {
-            return Ok(());
-        }
+    let mut due = (0..WRITES).take_while(|&i| !spent(i, clock::now() - start));
+    let wrote = due.try_for_each(|i| {
         file.write_all_at(&block, u64::from(i) * block.len() as u64)?;
         let t = clock::now();
         file.sync_data()?;
