@@ -2695,6 +2695,20 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    /// Why: a base too small for a digit carries into the next node's, which only the nightly
+    /// config of two numbers has a digit high enough to show.
+    #[test]
+    fn where_each_node_s_batch_is_reads_back_as_set() {
+        let mut o = Owner::default();
+        for i in 0..125 {
+            let digits = [i % 5, i / 5 % 5, i / 25];
+            for (n, &d) in digits.iter().enumerate() {
+                o.set_at(n, d);
+            }
+            assert_eq!([o.at(0), o.at(1), o.at(2)], digits);
+        }
+    }
+
     /// Why: where each node's batch is, is digits of one number (`Owner::in_flight`): one read or
     /// written wrong is steps lost, or a batch of another node's, and changes the count even where
     /// no invariant notices.
