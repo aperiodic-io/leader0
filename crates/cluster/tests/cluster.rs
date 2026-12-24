@@ -3758,21 +3758,41 @@ mod props_placement {
             nodes[1] = Some(start(&c, 1).await);
             let n0 = nodes[0].as_ref().unwrap();
             // (a peer that stopped is marked down for a while)
-            let mut errors = vec![];
-            for _ in 0..200 {
-                errors = n0.repair_pass().await.1;
-                if errors.is_empty() {
-                    break;
+            let clean = async || {
+                let mut errors = vec![];
+                for _ in 0..200 {
+                    errors = n0.repair_pass().await.1;
+                    if errors.is_empty() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                panic!("{errors:?}");
+            };
+            clean().await;
+            // (rule `tells_first`: a peer back between the pass's two follows had not heard of
+            // the start as the second began, and the pass has no error all the same. It had by
+            // the end of it, so the next pass counts)
+            let mut got = try_events(&mc, 0, "feed").await;
+            if got.is_err() {
+                clean().await;
+                got = try_events(&mc, 0, "feed").await;
             }
-            assert!(errors.is_empty(), "{errors:?}");
-            assert_eq!(events(&mc, 0, "feed").await, 1, "cut: {cut}");
+            assert_eq!(
+                got.expect("two passes that heard every peer"),
+                1,
+                "cut: {cut}"
+            );
         }
     }
 
     /// The events of the stream a node serves from the start (a dropped one is not one).
     async fn events(mc: &MeshClient, node: usize, stream: &str) -> usize {
+        try_events(mc, node, stream).await.unwrap()
+    }
+
+    /// `events`, or why the node does not say that there are no more.
+    async fn try_events(mc: &MeshClient, node: usize, stream: &str) -> anyhow::Result<usize> {
         let (mut cursor, mut total): (WireCursor, usize) = (vec![], 0);
         loop {
             let c = Control::ReadCursor {
@@ -3782,9 +3802,9 @@ mod props_placement {
                 times: false,
             };
             let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-            let f = mc.call(node, Kind::Control, body).await.unwrap();
+            let f = mc.call(node, Kind::Control, body).await?;
             if f.body.is_empty() {
-                return total;
+                return Ok(total);
             }
             let mut body = &f.body[..];
             while body.len() >= 4 {
