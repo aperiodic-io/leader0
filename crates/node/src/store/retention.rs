@@ -231,6 +231,11 @@ impl Store {
     /// the node then says less than it holds (which no owner takes for more) until an owner
     /// tells it again.
     pub fn gone_below(&self, log: &LogId, seq: u64) {
+        self.gone_between(log, 0, seq);
+    }
+
+    /// `gone_below`, of what the log lacks of `lo..hi`.
+    pub fn gone_between(&self, log: &LogId, lo: u64, hi: u64) {
         let mut g = self.inner.lock();
         let inner = &mut *g;
         if inner.wake_log(&self.db, &self.reader, log, false).is_err()
@@ -240,16 +245,22 @@ impl Store {
         }
         let ix = inner.intern(log);
         inner.join(ix);
+        let mut at = lo;
         loop {
-            let lo = inner.logs[ix as usize].contiguous();
-            // up to the next batch it holds (`trim_log` moves the log's end on past it); an
-            // index that does not read: nothing more goes, and the node says what it holds
-            let next = inner.overlap(&self.reader, ix, lo, seq);
-            let hi = next.map_or(lo, |n| n.map_or(seq, |(first, _)| first));
-            if hi <= lo {
+            at = at.max(inner.logs[ix as usize].contiguous());
+            if at >= hi {
                 return;
             }
-            inner.trim_log(&self.reader, ix, lo, hi);
+            // up to the next batch it holds, and on past it; an index that does not read:
+            // nothing more goes, and the node says what it holds
+            let Ok(next) = inner.overlap(&self.reader, ix, at, hi) else {
+                return;
+            };
+            let (first, end) = next.map_or((hi, hi), |(s, e)| (s, s + e.count as u64));
+            if first > at {
+                inner.trim_log(&self.reader, ix, at, first);
+            }
+            at = end;
         }
     }
 
@@ -323,6 +334,34 @@ impl Store {
         self.db
             .after(from, &mut visit)
             .map_err(anyhow::Error::msg)?;
+        let more = names.len() > limit;
+        Ok((names.into_iter().take(limit).collect(), more))
+    }
+
+    /// The streams with `prefix` this node knows, in order, after `after`: at most `limit`, and
+    /// whether there are more. Those it holds nothing of any more too, and deleted ones
+    /// (`streams` leaves both out).
+    pub fn known(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<String>, bool)> {
+        let wanted = |n: &str| n > after && n.starts_with(prefix);
+        let mut names: BTreeSet<String> = {
+            let g = self.inner.lock();
+            (g.streams.keys().filter(|n| wanted(n)).cloned()).collect()
+        };
+        // (the scan starts after a name, and the prefix may itself be one)
+        let own = self.db.stream(prefix).map_err(anyhow::Error::msg)?;
+        names.extend(own.filter(|_| wanted(prefix)).map(|_| prefix.into()));
+        let mut found = 0;
+        let mut visit = |n: &str, _| {
+            found += names.insert(n.to_string()) as usize;
+            n.starts_with(prefix) && found <= limit
+        };
+        (self.db.after(prefix.max(after), &mut visit)).map_err(anyhow::Error::msg)?;
+        names.retain(|n| wanted(n));
         let more = names.len() > limit;
         Ok((names.into_iter().take(limit).collect(), more))
     }

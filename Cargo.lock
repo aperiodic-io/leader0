@@ -1724,9 +1724,11 @@ dependencies = [
  "clap",
  "leader0-client",
  "leader0-cluster",
+ "leader0-node",
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

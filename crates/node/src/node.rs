@@ -17,9 +17,11 @@ mod delete;
 mod feed;
 mod feeds;
 pub use feeds::Feeds;
+mod import;
 mod listen;
 mod metrics;
 mod ownership;
+mod peer_answers;
 mod read;
 mod repair;
 mod retention;
@@ -137,6 +139,7 @@ pub fn kind_edition(k: Kind) -> Edition {
         | Kind::AppendMany
         | Kind::HashOnly
         | Kind::Owner
+        | Kind::Import
         | Kind::Push => Edition::Community,
     }
 }
@@ -147,7 +150,10 @@ pub fn control_edition(c: &Control) -> Edition {
         Control::Tenant { .. } | Control::Tenants => {
             Edition::Enterprise("the tenants' control plane")
         }
-        Control::Repair | Control::Inventory { .. } | Control::Lacks { .. } => {
+        Control::Repair
+        | Control::Inventory { .. }
+        | Control::Lacks { .. }
+        | Control::Fences { .. } => {
             Edition::Cluster("repair between nodes")
         }
         Control::Placement { .. } | Control::Place { .. } => {
@@ -220,6 +226,9 @@ fn repair_ms() -> u64 {
     1000
 }
 
+fn peer_idle_ms() -> u64 {
+    60_000
+}
 fn drain_ms() -> u64 {
     10_000
 }
@@ -327,7 +336,7 @@ pub mod ext {
         fn class_unknown(&self, stream: &str) -> bool;
         /// What is suspended of the stream (`control::Command::Suspend`), as far as this node
         /// knows.
-        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Level> {
+        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Suspension> {
             None
         }
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
@@ -558,6 +567,9 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// The requests held in memory, in bytes: clients', and peers' (`NodeConfig::inflight_bytes`
     /// each: a peer's replicate never waits behind the clients' appends that wait for it).
     pub admitted: [Meter; 2],
+    /// The batches queued for peers' sockets, of all of them, in bytes, beside each connection's
+    /// own bound. Not the live feeds it relays to a peer, each a page ahead at most.
+    pub peer_answers: peer_answers::PeerAnswers,
     /// Held while a client batch is deduplicated and queued to the log, so ids are claimed in
     /// log order: a batch whose duplicates were dropped is durable only after the batches that
     /// claimed them (the log commits in order and fences on any write error).
@@ -709,7 +721,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// Whether a plain writer batch of `stream` is refused here: the node has a live owner
     /// fence for it above the stream's delete floor.
-    fn plain_write_refused(&self, stream: &str) -> bool {
+    pub fn plain_write_refused(&self, stream: &str) -> bool {
         let fence = self
             .owned_fences
             .read()
@@ -961,6 +973,21 @@ pub fn answer_bound(c: &Control) -> usize {
         | Control::Repair => 0,
         _ => MAX_FRAME_BYTES,
     }
+}
+
+/// Whether a request is answered with batches, or a stream's newest values: what a peer's takes
+/// `LocalNode::peer_answers` for. The rest are lines or a page, and the control plane's messages among them wait for no peer
+/// that takes nothing.
+fn bulk(c: &Control) -> bool {
+    matches!(
+        c,
+        Control::FetchLog { .. }
+            | Control::ReadCursor { .. }
+            | Control::Fetch { .. }
+            | Control::Read { .. }
+            | Control::ReadEvent { .. }
+            | Control::Latest { .. }
+    )
 }
 
 /// Applies a stream's own retention now: how many batches it forgot.
@@ -1675,6 +1702,7 @@ pub fn need(c: &Control) -> Need<'_> {
         | Control::Scope { .. }
         | Control::ScopeOf { .. }
         | Control::Admit { .. }
+        | Control::Fences { .. }
         | Control::Lacks { .. } => Need::All,
     }
 }
@@ -1719,6 +1747,7 @@ fn on_its_nodes(c: &Control) -> Option<&str> {
         | Control::Suspend { .. }
         | Control::Suspension { .. }
         | Control::Voters { .. }
+        | Control::Fences { .. }
         | Control::Lacks { .. } => None,
     }
 }

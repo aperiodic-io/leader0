@@ -45,6 +45,7 @@ How to read the last column:
 | Requests in flight | before: 4,096 a connection and 16,384 appends a node, counted in requests of up to 16 MiB each (64 GiB a connection). Now: `inflight_bytes` (256 MiB) of request bodies for clients, and as much for peers. A client's append is charged its compressed batches' raw lengths too (the node decompresses each once to refuse a block that does not read, `client_refuses`): before, a ~1 KiB block of zeros held 32 MiB on a charge of its frame | `inflight_bytes` | **waits**: the connection is not read until there is room (finding 2) |
 | Connections | clients (a peer's connection gives its place back after its hello) | `max_conns` (16,384) | **refused**: past it a new connection is closed at once. Each costs its tasks, a 64 KiB read buffer, and at most one frame not yet admitted |
 | A connection's answers and pushes queued for its socket | before: 4,096 frames of up to 16 MiB. Now: `CONN_OUT_BYTES` (64 MiB) | `CONN_OUT_BYTES`; `write_timeout_ms` (5 min) | **waits**: a handler or a feed holds nothing while it waits its turn (finding 3). A client that takes none of it for `write_timeout_ms` is dropped, and gives it all back |
+| The batches queued for peers (`LocalNode::peer_answers`): what they asked for by `FetchLog`, `Fetch` and reads passed on (`Latest` among them); not the live feeds relayed to them, each a page ahead within its connection's 64 MiB | before: 64 MiB for each connection of each peer | `inflight_bytes` for all of them, 128 MiB at least; 64 MiB of it for one peer | **waits**: the request, holding of it at most its peer's 64 MiB; acks and the control plane's messages do not wait for another peer |
 | Live feeds | `MAX_FEEDS_PER_CONN` (1,024) a connection | the constant | **refused** (`Kind::Error`) |
 | A live feed's read ahead (`many_feed`: a `tail` of ~1 MiB plus a batch; `cursor_feed`: a chunk) | before: every feed held one, whether its connection was read or not (1 GiB a connection). Now: read only once the connection has room for it | `CONN_OUT_BYTES` a connection | **waits** (finding 3) |
 | A live feed's `next` (the sequence due per log) | the logs of its streams (there is no feed of every stream: refused since `PEER_PROTOCOL` 6) | nothing | **weak**: per member, its stream's logs |
@@ -107,6 +108,7 @@ How to read the last column:
 | The scan after a list changes (`hand_off`): `frontiers(None)` | every writer log on the node | nothing | **unbounded**, as `Status` is |
 | The hand-off's pages (`HAND_OFF_PAGE`) | 4,096 batch ids a page | the constant | a next page |
 | `Control::Lacks { batches }` | the ids in one request | the frame (about a million) | by the frame |
+| The peers' fences a node that started empty takes (`take_fences`) | the owned streams of each peer, once a start until each answered | nothing (a page is 4,096) | **unbounded** in owned streams (a name and two numbers each) |
 
 ## The memory plan
 
@@ -120,12 +122,14 @@ measured under a large one):
 |---|---|---|
 | `tail_cache_bytes` | a sixteenth | 64 MiB |
 | `inflight_bytes` (clients', as much for peers, and as much for copies after an ack) | a sixteenth each | 256 MiB each |
+| the batches queued for peers (none on a node with no peers) | as `inflight_bytes`, 128 MiB at least | 256 MiB |
 | `dedup_max_total_entries` (~28 bytes an id) | an eighth | 32,000,000 ids |
 | `memory_reserve_bytes` (the write gate's memory half) | a tenth | none |
 
 The rest (`hot_streams_bytes`, `summary_cache_bytes`, `CONN_OUT_BYTES`) keeps its fixed default.
 The start logs what the budgets come to (`memory plan: limit ... MiB; ...`), and warns when they
-add up to more than the limit: a config that sets them by hand past it. The write gate's memory
+add up to more than the limit: a config that sets them by hand past it, or a node with peers under a
+limit too small for the fixed ones (about 700 MiB, or 850 with a dedup window). The write gate's memory
 half (docs/ARCHITECTURE.md, "The write gate") refuses clients' appends while the limit less what
 the node holds resident is under its reserve, so a node near its limit refuses new writes, with
 the answer a client retries, rather than be killed by the kernel with them in flight.
@@ -264,10 +268,10 @@ answers, and no node's peak resident memory (`VmHWM`, the kernel's high-water ma
 a scenario's restarts) passed the stated bound. Limit and bound are two things: the cgroup
 counts the page cache too, the bound is the process's own memory.
 
-- Every pull request runs the scenarios not tagged `@stress` (about 30 s; without root there is no
-  cgroup, and they check the peak alone).
-- `nightly.yml`, dispatched by hand, runs all of them as root, release build, with
+- No pull request runs them: `ci.yml` leaves out `@memory`, which is the whole feature.
+- `scale.yml`, dispatched by hand, runs all of them as root, release build, with
   `LEADER0_MEMORY_CGROUP=require`.
+- By hand without root there is no cgroup, and they check the peak alone.
 
 Run on a 4-vCPU, 15 GiB VM (Linux 6.18, cgroup v1 memory controller, release build), limit
 enforced in every row. "Before" is the same scenario (or the smaller one named) on the node
@@ -282,6 +286,7 @@ before this change.
 | Frames claiming 4 GiB; 100 first frames of 15 MiB; a read of everything; a cursor, a fetch and a position of 100,000 entries | 256 | 160 | 1,486 MiB (the first frames alone) | passed, 109; the position refused |
 | A 4 MiB cap turned over ten times by 4 writers that start 30 times each (240 writer logs), one stream kept through the cap by the cleaner | 256 | 96 | (no count of the index) | passed, 32; 240 writer logs, 102 entries for the segments kept |
 | `@stress` 1,000,000 streams of one batch, 200,000 read in random order, a restart | 1,024 | 640 | 908 MiB at 300,000 streams | passed, 452; 577 after the restart. Since then: 274 MiB, then killed restarting (2,868 MiB without a limit); passed, 275 with the restart |
+| `@stress` 500,000 streams of a class, 5,000 appends/s to 50,000 of them for 30 s, a kill, every stream's end and 50,000 streams' batches read back | 2,048 | 1,024 | (new) | passed, 812 to 871 |
 | `@stress` one stream of 300,000 writer logs, hostile reads of it, `Status`, a restart | 2,048 | 1,024 | 674 | passed, 691 (not a bound: finding 8) |
 | `@stress` 8 writers appending 3,000 batches each in reverse order, 4 live feeds | 256 | 192 | 987 MiB | passed, 72 |
 | `@stress` 16 connections × 64 batches of 8,000 KiB (8 GiB in flight), `inflight_bytes` 64 MiB | 512 | 448 | **killed** | passed, 387 |
@@ -305,8 +310,8 @@ Not run, and why:
 - **Tens of millions of streams**, and retention of the 74 GiB a market-data deployment keeps: the
   largest run is a million streams and a few GiB of log.
 - **Relayed feeds and the hand-off** (an earlier change to an earlier change): read, not run.
-- **A cgroup v2 host**: the suite's v2 path (`memory.max`, `memory.events`) is what the nightly
-  job on GitHub's runners uses; it was written against the kernel's documentation and has not
+- **A cgroup v2 host**: the suite's v2 path (`memory.max`, `memory.events`) is what `scale.yml`
+  on GitHub's runners uses; it was written against the kernel's documentation and has not
   run yet.
 
 ## A log at its cap (finding 16)

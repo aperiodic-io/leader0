@@ -227,7 +227,7 @@ pub fn short_logs(cfg: &NodeConfig) -> Option<String> {
     let w = (cfg.export.as_ref()?.dedup_window_ms).or(cfg.dedup_window_ms)?;
     let node = cfg.retention_ms;
     let short: Vec<&str> = (cfg.streams.iter())
-        .filter(|(_, c)| c.export)
+        .filter(|(_, c)| c.export && !c.compacted)
         .filter(|(_, c)| c.retention_ms.into_iter().chain(node).any(|r| r < w))
         .map(|(k, _)| k.as_str())
         .collect();
@@ -337,7 +337,10 @@ impl<X: Ext> Exporter<X> {
         let Some(w) = self.window(node).filter(|_| !logs.is_empty()) else {
             return Ok(());
         };
-        let streams: BTreeSet<String> = logs.iter().map(|l| l.stream.clone()).collect();
+        // (a compacted stream's puts are looked up under no id: it waits for none)
+        let streams: BTreeSet<String> = (logs.iter().map(|l| l.stream.clone()))
+            .filter(|s| !node.compacts(s))
+            .collect();
         // (a stream another node exported meanwhile: the ids swept here since may be those of
         // a copy it did not read)
         let back: Vec<String> = {
@@ -820,6 +823,25 @@ mod model_ids {
         full.store(true, Relaxed);
         copies(&node, 1).await;
         assert_eq!(x.stats.rows.load(Relaxed), 0);
+    }
+
+    /// Why: a compacted stream has no dedup window, so none of its puts waits for the ids of a
+    /// log its node does not hold yet.
+    #[tokio::test]
+    async fn a_wiped_node_waits_for_no_log_of_a_compacted_stream() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let wiped = tempfile::tempdir().unwrap();
+        for (dir, writer) in [(&data, "a"), (&wiped, "b")] {
+            let mut c = cfg(dir.path(), table.path(), "delta");
+            c.streams.get_mut("s").unwrap().compacted = true;
+            let node = LocalNode::open(c).await.unwrap();
+            let x = node.exporter.as_ref().unwrap();
+            _ = x.filled.set(Box::new(|| false));
+            append(&node, writer, b"k").await;
+            copies(&node, 0).await;
+            assert_eq!(x.stats.rows.load(Relaxed), 1, "{writer}");
+            node.shutdown().await;
+        }
     }
 
     /// What this thread's node logs from here on.
@@ -1562,6 +1584,9 @@ mod model_ids {
         c.streams.get_mut("s").unwrap().export = false;
         assert_eq!(short_logs(&c), None);
         c.streams.get_mut("s").unwrap().export = true;
+        c.streams.get_mut("s").unwrap().compacted = true;
+        assert_eq!(short_logs(&c), None, "no window, no copy");
+        c.streams.get_mut("s").unwrap().compacted = false;
         c.export.as_mut().unwrap().dedup_window_ms = None;
         assert_eq!(short_logs(&c), None);
         c.dedup_window_ms = Some(2);
