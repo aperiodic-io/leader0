@@ -1739,7 +1739,10 @@ the nodes the list adds, and off the nodes it leaves out.
   (`Node::takes`), so an append through nodes that disagree may not be acknowledged until
   they agree; nothing is stored where no list puts it. During a move an append also goes to
   the stream's nodes by each list since (`Node::fan_also`), the nodes it leaves
-  included, so appends are acknowledged throughout the move.
+  included, so appends are acknowledged throughout the move. One in flight as its node takes
+  a list is acknowledged only with its copies on the stream's nodes by that list too
+  (`Node::by_lists_now`); short of them it is answered unknown, and sent again by the client
+  (each one in flight, where the lists share fewer nodes than the copies asked).
 - **A node that is no longer one of a stream's nodes hands it off, then gives it up**
   (`Node::hand_off`, after every repair pass). It asks each of the stream's nodes, by its list,
   which of its batches the node lacks (`Control::Lacks`, by identity), and hands it those. A
