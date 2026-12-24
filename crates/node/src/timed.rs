@@ -154,7 +154,7 @@ mod props {
         /// of its own holds since the last scrape, none below 1 ms, and a scrape starts again.
         #[test]
         fn a_scrape_has_each_callers_longest_hold_since_the_one_before(
-            scrapes in prop::collection::vec(prop::collection::vec((0usize..2, 0u64..3_000), 0..12), 1..4),
+            scrapes in prop::collection::vec(prop::collection::vec((0usize..2, prop_oneof![Just(1_000u64), Just(999), 0u64..3_000]), 0..12), 1..4),
         ) {
             let w = Waits::default();
             let callers = [Location::caller(), here()];
