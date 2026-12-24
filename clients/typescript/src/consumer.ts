@@ -2,8 +2,7 @@
 // node, from the stream's nodes, the one read last first; an empty poll is the end only when
 // enough of them say so (EndCoversAcked).
 
-import type { Client, Readers } from "./client.ts";
-import { needOf } from "./client.ts";
+import type { Client, Quorum } from "./client.ts";
 import { Cursor } from "./cursor.ts";
 import { ClosedError, InvalidArgumentError, Leader0Error, ProtocolError, TransportError } from "./errors.ts";
 import { asU64 } from "./json.ts";
@@ -36,7 +35,7 @@ export class Consumer {
   #cursor: Cursor;
   #node: number;
   #gen: bigint | undefined;
-  #nodes: Readers | undefined;
+  #nodes: Quorum | undefined;
   #nodesUntil = 0;
 
   /** @internal use Client.consumer or Client.consumerAt */
@@ -95,16 +94,19 @@ export class Consumer {
     if (this.#cursor.size > MAX_CURSOR_LOGS) {
       throw new InvalidArgumentError(`leader0: a cursor of ${this.#cursor.size} writer logs: more than a node reads from`);
     }
-    if (!this.#nodes || Date.now() >= this.#nodesUntil) {
-      this.#nodes = await c.readers(this.stream, this.#node);
+    let kept = Date.now() < this.#nodesUntil ? this.#nodes : undefined;
+    const asked = !kept;
+    if (!kept) {
+      kept = this.#nodes = c.quorum(await c.readers(this.stream, this.#node));
       this.#nodesUntil = Date.now() + NODES_AGE_MS;
     }
-    const nodes = this.#nodes.its;
+    const nodes = kept.its;
     const req = ctlReadCursor(this.stream, this.#cursor, maxBytes, false);
-    const need = needOf(nodes.length);
+    const need = kept.need;
     let answered = 0;
     let last: unknown;
-    for (const i of nodes) {
+    for (const [at, i] of nodes.entries()) {
+      if (at >= kept.known && answered >= need) break; // (the client's others: asked only for want of the stream's own)
       let f;
       try {
         f = await c.call(i, K.Control, req);
@@ -131,9 +133,12 @@ export class Consumer {
         return got;
       }
     }
-    this.#nodes = undefined; // (a node that did not answer may be one the stream has left: asked for again)
-    if (answered >= need) return { events: [], batches: 0 };
-    const why = `leader0: a read of ${this.stream} needs ${need} nodes, ${answered} answered: ${(last as Error)?.message}`;
+    // (the next read asks where the stream is. Caught up by nodes it was told of before this read, it
+    // reads on, by one batch: the stream may be on more by now, and one of these be enough without
+    // an acknowledged batch, ListChange rule asks_again in crates/models/src/lists.rs)
+    this.#nodes = undefined;
+    if (answered >= need) return { events: [], batches: asked ? 0 : 1 };
+    const why = `leader0: a read of ${this.stream} needs ${need} nodes, ${answered} answered${kept.short}: ${(last as Error)?.message}`;
     if (last instanceof Leader0Error) {
       last.message = why;
       throw last;

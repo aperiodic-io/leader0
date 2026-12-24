@@ -440,9 +440,10 @@ impl Lease {
         let mut fence = 0;
         loop {
             fence = fence.max(look(client, stream).await?);
-            let before = client.end(stream).await?;
+            // (only whether it moved: a node that has not settled can say, `Client::end_unsettled`)
+            let before = client.end_unsettled(stream).await?;
             tokio::time::sleep(t.lease_ttl).await;
-            if client.end(stream).await? != before {
+            if client.end_unsettled(stream).await? != before {
                 continue;
             }
             let mut owner = match claim(client, stream, fence + 1).await? {
@@ -1866,6 +1867,53 @@ mod model {
             .unwrap();
         assert_eq!(taken.status(), 200);
         assert_eq!(d.spans(), ids(1..=1));
+    }
+
+    /// Why (`lease`): the end tells a holder's heartbeats, and a claim fences: neither needs every
+    /// acknowledged batch. A worker that waited for nodes that have not settled under a new list
+    /// (`Client::end`) took no lease, and delivered nothing, for as long as one of them was down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lease_is_taken_from_nodes_that_have_not_settled() {
+        use leader0_node::proto::{Control, Frame, Kind, PEER_PROTOCOL};
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, client) = node(dir.path()).await;
+        // before the node, one that answers for it, but for a settled end
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let mc = client.mesh().clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mc = mc.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = leader0_node::rpc::read_frame(&mut c, &mut buf).await {
+                        let settled = matches!(
+                            serde_json::from_slice(&f.body),
+                            Ok(Control::CursorAt { settled: true, .. })
+                        );
+                        let mut out = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Ack,
+                                0,
+                                PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            _ if settled => Frame::new(Kind::Error, 0, "not settled".into()),
+                            k => mc.raw(0, k, f.body).await.unwrap(),
+                        };
+                        out.req_id = f.req_id;
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        c.write_all(&b).await.unwrap();
+                    }
+                });
+            }
+        });
+        let client = Client::connect(&[at], "tok").unwrap();
+        let stream = lease_stream("acme", "d", 0);
+        assert!(client.end(&stream).await.is_err());
+        let lease = Lease::take(&client, &stream, &FAST).await.unwrap();
+        lease.held().await.unwrap();
     }
 
     /// Why (`lease`): a lease another took is held no more: its heartbeats are refused and

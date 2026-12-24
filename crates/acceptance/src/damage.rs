@@ -81,6 +81,7 @@ async fn seek_first(w: &Mesh, i: usize) -> anyhow::Result<Vec<(String, u64, u64)
     let first = Control::CursorAt {
         stream: w.writers.last().unwrap().stream.clone(),
         time_ms: 0,
+        settled: false,
     };
     let at = w.client().control(i, &first).await?;
     Ok(at.cursor().unwrap_or_default())

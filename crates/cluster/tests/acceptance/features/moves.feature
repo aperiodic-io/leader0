@@ -182,6 +182,36 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     Then a consumer of stream "scratch/a" reading while the cluster settles is caught up only once it delivered every acknowledged batch
     And stream "scratch/a" is stored on exactly 2 nodes
 
+  # ListChange rule asks_again (crates/models/src/lists.rs, MC_lists_raised_kept)
+  @cluster
+  Scenario: A consumer open since before its stream's copies were raised is caught up only once it has every acknowledged batch
+    Given a 4-node cluster with 1 MiB segments
+    When the operator gives every node the list of all 4 nodes, with 2 copies of the streams "scratch/*"
+    And the cluster has settled
+    And a writer appends 1 batches of 1000 bytes to stream "scratch/a" with 2 copies
+    And a consumer of stream "scratch/a" reads its first event
+    And the operator gives every node the list of all 4 nodes, with 3 copies of the streams "scratch/*"
+    And the cluster has settled
+    And the second node of stream "scratch/a" is stopped
+    And a writer appends 1 batches of 1000 bytes to stream "scratch/a" with 2 copies
+    And the second node of stream "scratch/a" is started and has heard its peers
+    And the first node of stream "scratch/a" is stopped
+    Then that consumer is caught up only once it delivered every acknowledged batch
+
+  # ListChange rule fewer_silent, of answers that are not a consumer's
+  @cluster
+  Scenario: The newest values and the end of a stream lowered to two copies are given only once the cluster has settled
+    Given a 4-node cluster with 4 MiB segments, where stream "state" is compacted
+    When the operator gives every node the list of all 4 nodes
+    And the cluster has settled
+    And the SDK puts key 0 = 10 to stream "state"
+    And node 3 is stopped
+    And the operator gives the list of all 4 nodes, with 2 copies of the streams "state*", while nodes 3 are down
+    Then the SDK is told neither the newest values nor the end of stream "state", as its nodes have not settled
+    When node 3 is started
+    Then within 60 seconds the SDK is told the newest values and the end of stream "state" again
+    And the SDK reads the newest values of stream "state" as 0 = 10
+
   # (an earlier change) acme/session-1 is on nodes 1, 3 and 4 of the four nodes other than node 2, and
   # with 4 copies on nodes 1, 3, 4 and 2 of all five
   @cluster
