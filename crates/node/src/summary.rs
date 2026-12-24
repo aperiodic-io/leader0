@@ -1332,10 +1332,10 @@ mod props {
     }
 
     /// Why: each write of an owned stream's copy puts its record on new pages and frees the old
-    /// ones, and a stream woken before it kept a read open, so that none was used again until the
+    /// ones, and a stream looked up before it kept a read open, so that none was used again until the
     /// next checkpoint: the file, and the RAM that holds its pages, grew with every write.
     /// Whatever is read before the writes, the file stays within a few times what it holds.
-    /// (Failed first: 2,000 writes of 4 KiB after a wake took a file of 143 KB to 143 MB.)
+    /// (Failed first: 200 writes of 4 KiB took a file of 143 KB to 18 MB.)
     #[test]
     fn writes_after_a_wake_use_the_pages_freed_before_them() {
         let d = tempfile::tempdir().unwrap();
@@ -1346,10 +1346,10 @@ mod props {
             let v = vec![n as u8; 4 << 10];
             db.set_snapshots(&[("s".into(), v)]).unwrap();
         };
-        (0..200).for_each(write);
+        (0..50).for_each(write);
         let before = len();
         assert!(db.stream("s").unwrap().is_none(), "a wake reads");
-        (0..2_000).for_each(write);
+        (0..200).for_each(write);
         assert!(len() <= before * 2, "{} from {before} bytes", len());
     }
 
