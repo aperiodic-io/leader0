@@ -1985,3 +1985,24 @@ async fn a_messages_file_the_store_failed_to_give_is_merged_later() {
     assert_eq!(live_files(&url).await.unwrap().len(), 1, "all three merged");
     assert_eq!(trace_tables(table.path()).await.0.len(), 3);
 }
+
+/// Why (mutants): the messages of a conversation share most of their text, which only a page
+/// that holds them together removes; a page of the writer's own size held eight times fewer.
+#[test]
+fn messages_share_a_page_of_eight_mebibytes() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let rows: Vec<Message> = (0..12)
+        .map(|i| Message {
+            hash: i,
+            role: None,
+            content: char::from(b'a' + i as u8).to_string().repeat(1 << 20),
+            first_seen_ns: 1,
+            conversation_id: None,
+        })
+        .collect();
+    let file = Bytes::from(write_messages(&rows).unwrap());
+    let r = SerializedFileReader::new(file).unwrap();
+    let pages = r.get_row_group(0).unwrap().get_column_page_reader(2);
+    let values: Vec<_> = (pages.unwrap()).map(|p| p.unwrap().num_values()).collect();
+    assert_eq!(values, [8, 4]);
+}
