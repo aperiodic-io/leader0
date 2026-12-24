@@ -520,6 +520,13 @@ fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
     )
 }
 
+/// How long after a pass that went on past a page that did not read, and took `took`, the next
+/// goes on past it: ten times as long, at most a minute (a pass that fetched for an hour does
+/// not keep the logs after that page waiting for ten).
+fn past_unread_wait(took: Duration) -> Duration {
+    (took * 10).min(Duration::from_secs(60))
+}
+
 /// `placed_by`, as the list's members.
 fn members_on(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<Member> {
     (placed_by(stream, nodes, rules).into_iter())
@@ -845,6 +852,9 @@ pub struct NodeOf<T: Tenancy> {
     inventory_frontiers: AtomicU64,
     dropped_frontiers: AtomicU64,
     repair_lock: tokio::sync::Mutex<()>,
+    /// By peer: when a pass next goes on past a page of its log that did not read
+    /// (`repair_peer`).
+    past_unread: parking_lot::Mutex<HashMap<u32, std::time::Instant>>,
     /// Held while a follow fetches a writer log (`fetch_missing`), by a hash of the log.
     fetching: [tokio::sync::Mutex<()>; 64],
     /// Batches this node accepted that a peer it sent them to has not confirmed, by log and
@@ -1090,6 +1100,7 @@ impl<T: Tenancy> NodeOf<T> {
             inventory_frontiers: Default::default(),
             dropped_frontiers: Default::default(),
             repair_lock: Default::default(),
+            past_unread: Default::default(),
             fetching: std::array::from_fn(|_| Default::default()),
             under: Default::default(),
             tail: Arc::new(tokio::sync::Semaphore::new(
@@ -3861,12 +3872,21 @@ impl<T: Tenancy> NodeOf<T> {
         }
         let id = p.cfg.id;
         let mut fetched = 0;
+        // A log the peer could not read keeps the position kept (`save_cursor`) where it is, so
+        // that the next pass asks again (the RepairSkip model, `whole_answers`), and not this
+        // pass from the logs after it: the error, and where the pass goes on in the peer's log
+        let mut failed: Option<(anyhow::Error, (u64, u64))> = None;
+        // (all of the peer's log after it, at every pass for as long as it does not read: not
+        // again before its time, until which a pass ends at the page that failed)
+        let started = crate::clock::now();
+        let go_on = (self.past_unread.lock().get(&id)).is_none_or(|at| started >= *at);
         loop {
             // Adoption can rewind every peer. Read the cursor and list as one snapshot,
             // then release the lock before any network or fetch work.
             let (snapshot, incarnation, from, lists) = {
                 let _g = self.adopting.lock().await;
-                let (boot, from) = self.local.store.peer(id).unwrap_or((0, 0));
+                let kept = self.local.store.peer(id).unwrap_or((0, 0));
+                let (boot, from) = failed.as_ref().map_or(kept, |f| f.1);
                 let m = self.members();
                 let mut lists = vec![m.key];
                 lists.extend(
@@ -3893,7 +3913,27 @@ impl<T: Tenancy> NodeOf<T> {
             self.inventory_frontiers
                 .fetch_add(inv.logs.len() as u64, Ordering::Relaxed);
             self.confirm(id, &inv.logs);
-            fetched += self.fetch_missing(p, inv.logs).await?;
+            let unread = match self.fetch_missing(p, inv.logs).await {
+                Ok(n) => {
+                    fetched += n;
+                    None
+                }
+                Err(e) if e.is::<crate::rpc::Remote>() => Some(e),
+                Err(e) => return Err(e),
+            };
+            if let Some(e) = failed.take().map(|f| f.0).or(unread) {
+                if !go_on || !Arc::ptr_eq(&self.members(), &snapshot) {
+                    return Err(e);
+                }
+                if inv.next >= inv.end {
+                    let now = crate::clock::now();
+                    let next = now + past_unread_wait(now - started);
+                    self.past_unread.lock().insert(id, next);
+                    return Err(e);
+                }
+                failed = Some((e, (inv.incarnation, inv.next)));
+                continue;
+            }
             if self
                 .save_cursor(&snapshot, id, inv.incarnation, inv.next)
                 .await
@@ -3910,8 +3950,18 @@ impl<T: Tenancy> NodeOf<T> {
     /// for, and looked at again, as the other's peer may fail (the ParallelRepair model,
     /// crates/models/src/parallel_repair.rs, rules `wait`, `release`); the first let go of goes
     /// first, and one not let go of in time is fetched all the same (rule `patience`).
+    /// A log the peer answers with an error is not in the others' way: the first such error
+    /// comes at the end. Any other (no answer, this node's own) ends it at once.
     async fn fetch_missing(&self, p: &Peer, theirs: Vec<Frontier>) -> Result<u64> {
-        let (mut fetched, mut later) = (0, Vec::new());
+        let (mut fetched, mut later, mut failed) = (0, Vec::new(), None);
+        let mut done = |r: Result<u64>| {
+            match r {
+                Ok(n) => fetched += n,
+                Err(e) if e.is::<crate::rpc::Remote>() => _ = failed.get_or_insert(e),
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        };
         for t in theirs {
             // (the Placement model in crates/models/src/mesh_b.rs, Confine: a peer's log holds streams this node does not)
             if !self.holds(&t.log.stream) {
@@ -3922,7 +3972,7 @@ impl<T: Tenancy> NodeOf<T> {
                 continue; // (nothing to fetch, so none to wait for)
             }
             match self.fetching_of(&t.log).try_lock() {
-                Ok(held) => fetched += self.fetch_log(p, t, Some(held)).await?,
+                Ok(held) => done(self.fetch_log(p, t, Some(held)).await)?,
                 Err(_) => later.push(t),
             }
         }
@@ -3934,9 +3984,9 @@ impl<T: Tenancy> NodeOf<T> {
                 Err(_) => (0, None),
             };
             let t = later.remove(i);
-            fetched += self.fetch_log(p, t, held).await?;
+            done(self.fetch_log(p, t, held).await)?;
         }
-        Ok(fetched)
+        failed.map_or(Ok(fetched), Err)
     }
 
     /// Fetches from the peer what it holds of one log (its frontier `t`) that this node lacks,
