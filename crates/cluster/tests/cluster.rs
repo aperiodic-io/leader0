@@ -7205,6 +7205,171 @@ mod props_move {
         }
     }
 
+    /// Five nodes gone by one list of `rules` that every one of them settled under.
+    async fn settled_five(c: &Cluster, rules: &Rules) -> Vec<Arc<Node>> {
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(c, i).await);
+        }
+        for n in &nodes {
+            let l = n.adopt_list(1, list(c, &[0, 1, 2, 3, 4]), rules.clone());
+            assert!(l.await.unwrap());
+        }
+        for _ in 0..4 {
+            pass_all(&nodes).await;
+        }
+        assert!((0..5).all(|i| says_settled(c, i)));
+        nodes
+    }
+
+    /// A repair pass and a hand-off of each of `nodes`.
+    async fn pass_all(nodes: &[Arc<Node>]) {
+        for n in nodes {
+            n.repair_pass().await;
+            n.hand_off().await;
+        }
+    }
+
+    fn says_settled(c: &Cluster, i: usize) -> bool {
+        placement_of(&c.cfgs[i]).contains("\"handed_off\": true")
+    }
+
+    /// The nodes `stream` is on, `target` of five.
+    fn on_five(stream: &str, target: u8) -> Vec<usize> {
+        let all = [0, 1, 2, 3, 4].map(|i| (i, DOMAINS[i as usize]));
+        let on = nodes_of(stream, &all, target as usize);
+        on.into_iter().map(|i| i as usize).collect()
+    }
+
+    /// `stream`'s two nodes and the three others, which the next list has; the first of the two goes
+    /// by the list before till it is gone for good, once it acknowledged a batch on both.
+    async fn leave_after<F: Future<Output = ()>>(
+        c: &Cluster,
+        nodes: Vec<Arc<Node>>,
+        stream: &str,
+        acked: impl FnOnce(Arc<Node>, Arc<Node>, Vec<Member>) -> F,
+    ) {
+        let on = on_five(stream, 2);
+        let rest: Vec<u32> = (0..5u32).filter(|&i| !on.contains(&(i as usize))).collect();
+        let (from, n) = (nodes[on[0]].clone(), nodes[on[1]].clone());
+        acked(from.clone(), n.clone(), list(c, &rest)).await;
+        assert!(!says_settled(c, on[1]));
+        from.shutdown().await;
+        for &i in &rest {
+            // (or it did already)
+            nodes[i as usize].adopt(2, list(c, &rest)).await.unwrap();
+        }
+        for _ in 0..200 {
+            pass_all(std::slice::from_ref(&n)).await;
+            if says_settled(c, on[1]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(says_settled(c, on[1]));
+        let now = (rest.iter()).filter(|&&i| held(&nodes[i as usize], stream) > 0);
+        assert_eq!(now.count(), 2, "on the stream's nodes");
+        assert_eq!(n.local.store.held(stream).map(|h| h.0), Some(0), "given up");
+    }
+
+    /// Why (Placement rule `puts_back`, `mesh/MC_move_write_as_admitted`): a copy is admitted by the
+    /// list its node goes by, and may wait to be written while the node takes one that leaves
+    /// the stream elsewhere, and looks at what it holds. It hands that copy off too before it
+    /// says it settled: the node that sent it may be gone for good by then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_admitted_before_its_node_took_a_list_is_handed_off_before_it_settles() {
+        let mut c = cluster(5, &DOMAINS);
+        c.cfgs.iter_mut().for_each(|c| c.rpc_timeout_ms = 10_000);
+        let nodes = settled_five(&c, &rules(2, &[])).await;
+        let stream = "session-1";
+        leave_after(&c, nodes, stream, async |from, n, next| {
+            let held_up = n.local.hold_plain_writes().await;
+            let app = tokio::spawn(async move { from.append(2, batch(stream, 0)).await });
+            // (the copy is past its node's list, and waits)
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(n.adopt(2, next).await.unwrap());
+            pass_all(std::slice::from_ref(&n)).await;
+            drop(held_up);
+            assert!(app.await.unwrap().is_success());
+        })
+        .await;
+    }
+
+    /// Why (Placement rule `forgets_at_once`, `mesh/MC_move_write_forgotten`): a copy written just
+    /// after its stream was given up is one more to hand off, before the node settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn a_copy_written_as_its_stream_is_given_up_is_handed_off_too() {
+        let mut c = cluster(5, &DOMAINS);
+        c.cfgs.iter_mut().for_each(|c| c.rpc_timeout_ms = 10_000);
+        let nodes = settled_five(&c, &rules(2, &[])).await;
+        let stream = "session-1";
+        let others = nodes.clone();
+        leave_after(&c, nodes, stream, async |from, n, next| {
+            assert!(from.append(2, batch(stream, 0)).await.is_success());
+            // (the nodes it hands it to take the list; `from` does not)
+            for o in others.iter().filter(|o| !Arc::ptr_eq(o, &from)) {
+                assert!(o.adopt(2, next.clone()).await.unwrap());
+            }
+            // the node stops between giving the stream up and the end of its pass (on a thread
+            // of its own, and waited for with no timer: a worker that waits for the lock may be
+            // the one that drives them)
+            n.repair_pass().await;
+            let kept = || n.local.store.held(stream).map(|h| h.0);
+            let wait = |what: &str, is: &dyn Fn() -> bool| {
+                let is = (0..2000).any(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    is()
+                });
+                assert!(is, "not in 10 s: {what}");
+            };
+            let ids = n.local.dedup.as_ref().unwrap().lock();
+            let handing = {
+                let (n, on) = (n.clone(), tokio::runtime::Handle::current());
+                std::thread::spawn(move || on.block_on(n.hand_off()))
+            };
+            wait("given up", &|| kept() == Some(0));
+            let app = tokio::spawn(async move { from.append(2, batch(stream, 1)).await });
+            wait("a copy came", &|| kept() == Some(1));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(ids);
+            tokio::task::spawn_blocking(move || handing.join().unwrap())
+                .await
+                .unwrap();
+            assert!(app.await.unwrap().is_success());
+        })
+        .await;
+        let on = on_five(stream, 2);
+        let two = (0..5).filter(|i| !on.contains(i) && held(&others[*i], stream) == 2);
+        assert_eq!(two.count(), 2, "both batches");
+    }
+
+    /// Why: a stream its node was leaving, and is on again by a newer list before it was handed
+    /// off, stays there, and no longer holds the settle up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_given_back_before_it_was_handed_off_stays_and_its_node_settles() {
+        let c = cluster(5, &DOMAINS);
+        let by = rules(1, &[]);
+        let nodes = settled_five(&c, &by).await;
+        let stream = "session-1";
+        let out = on_five(stream, 1)[0];
+        let n = &nodes[out];
+        assert!(n.append(1, batch(stream, 0)).await.is_success());
+        let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
+        // (its new node goes by the list before, and takes no batch of it)
+        assert!(n.adopt_list(2, list(&c, &rest), by.clone()).await.unwrap());
+        let (gave, errors) = n.hand_off().await;
+        assert!(gave == 0 && !errors.is_empty(), "{gave}: {errors:?}");
+        for n in &nodes {
+            let l = n.adopt_list(3, list(&c, &[0, 1, 2, 3, 4]), by.clone());
+            assert!(l.await.unwrap());
+        }
+        for _ in 0..3 {
+            pass_all(&nodes).await;
+        }
+        assert!(says_settled(&c, out));
+        assert_eq!(held(n, stream), 1);
+    }
+
     /// Why (Placement rule `whole_look`, `mesh/MC_move_retire_unread`): once a node says its
     /// list is handed off, an operator may take it away with its disk. One whose look at what
     /// it holds failed listed no stream, handed none off and said so, with a stream on it. It

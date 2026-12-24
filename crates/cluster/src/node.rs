@@ -782,6 +782,14 @@ fn rate_order(nodes: &[Member], key: &str) -> Vec<u32> {
 /// A node of this build's edition (`control::Edition`).
 pub type Node = NodeOf<crate::control::Edition>;
 
+/// What a node hands off before it settles.
+struct Leaving {
+    /// The streams it holds and is no longer a node of.
+    streams: BTreeSet<String>,
+    /// It settled, or is about to say so: a copy it stores of such a stream now is none.
+    settled: bool,
+}
+
 /// A node of a cluster: the local node (`local`) and what the cluster adds, of an edition `T`
 /// (its tenants, or none: `control::Tenancy`). No `Deref` to it: each call down names `local`
 /// (§6.3).
@@ -821,7 +829,7 @@ pub struct NodeOf<T: Tenancy> {
     /// Streams the node holds and is no longer a node of: handed off, then given up
     /// (`hand_off`). `look`: the list changed, or the node started before it had handed all of
     /// them off, and its streams are looked through for them.
-    leaving: parking_lot::Mutex<BTreeSet<String>>,
+    leaving: parking_lot::Mutex<Leaving>,
     look: std::sync::atomic::AtomicBool,
     /// The last such look, if it did not read every stream.
     unread: parking_lot::Mutex<crate::store::Unread>,
@@ -1114,7 +1122,10 @@ impl<T: Tenancy> NodeOf<T> {
             forgot: parking_lot::Mutex::new(forgot),
             asked_by: Default::default(),
             adopting: Default::default(),
-            leaving: Default::default(),
+            leaving: parking_lot::Mutex::new(Leaving {
+                streams: Default::default(),
+                settled: handed_off,
+            }),
             look: std::sync::atomic::AtomicBool::new(!handed_off),
             unread: Default::default(),
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
@@ -2632,6 +2643,21 @@ impl<T: Tenancy> NodeOf<T> {
                 .any(|l| placed_by(stream, &l.nodes, &l.rules).contains(&me))
     }
 
+    /// Whether a peer's copy this node just stored counts, by a list that may be newer than the
+    /// one it was admitted by. One of a stream it leaves is handed off (again, if the stream was
+    /// before: `hand_off` goes by `leaving`), and holds the settle up till then (Placement rule
+    /// `puts_back`). False: the node settled before, may be taken away, and is no copy (rule
+    /// `refuses_settled`).
+    pub(super) fn still_takes(&self, stream: &str) -> bool {
+        self.holds(stream) || {
+            let mut leaving = self.leaving.lock();
+            if !leaving.settled {
+                leaving.streams.insert(stream.to_string());
+            }
+            !leaving.settled
+        }
+    }
+
     /// The peers an append of `stream` also goes to, past `targets` (its nodes by the list):
     /// its nodes by each list since this node settled (Placement rule `joint_fanout`), so that
     /// `joint_ack`'s count by an earlier list is met with no wait for a settle. Bounded: they
@@ -2854,6 +2880,7 @@ impl<T: Tenancy> NodeOf<T> {
         let rekeyed = new.keys != old.keys;
         // (before the list, which an answer reads first: Replace rule `clears_first`)
         self.handed_off.store(false, Ordering::Release);
+        self.leaving.lock().settled = false;
         // (and it looks at what it holds under it: `hand_off` takes both as one)
         self.go_by(new, || self.look.store(true, Ordering::Release));
         if rekeyed {
@@ -3249,11 +3276,22 @@ impl<T: Tenancy> NodeOf<T> {
         let m = self.members();
         // (the very list: two may have one version, `adopt_list`; and what the node holds looked at
         // since it took the list, the Replace model's Settled: else the next pass settles)
-        if Arc::ptr_eq(&m, under) && !self.look.load(Ordering::Acquire) {
+        let looked = Arc::ptr_eq(&m, under) && !self.look.load(Ordering::Acquire);
+        // (from here a copy of a stream it leaves is none, `still_takes`: one before is in
+        // `leaving`, and handed off first. Not locked while the placement is written)
+        let settles = looked && {
+            let mut leaving = self.leaving.lock();
+            leaving.settled = leaving.streams.is_empty();
+            leaving.settled
+        };
+        if settles {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             let mut forgot = self.forgot.lock().clone();
             forgot.add(silent, &self.since.lock());
-            self.save_placement(&m, true, &[], &forgot)?;
+            if let Err(e) = self.save_placement(&m, true, &[], &forgot) {
+                self.leaving.lock().settled = false;
+                return Err(e);
+            }
             // (before `since` goes: a promise names the one or refuses by the other)
             *self.forgot.lock() = forgot;
             self.asked_by.lock().retain(|id| !silent.contains(id));
@@ -3337,7 +3375,7 @@ impl<T: Tenancy> NodeOf<T> {
             let (held, unread) = self.unread.lock().look(&self.local.store);
             let held = held.into_iter().map(|f| f.log.stream);
             let held: BTreeSet<String> = held.filter(|s| !self.holds(s)).collect();
-            self.leaving.lock().extend(held);
+            self.leaving.lock().streams.extend(held);
             if let Some(e) = unread {
                 self.look.store(true, Ordering::Release);
                 let e = format!("looking for the streams to hand off: {e}");
@@ -3345,23 +3383,19 @@ impl<T: Tenancy> NodeOf<T> {
                 errors.push(e);
             }
         }
-        let leaving: Vec<String> = self.leaving.lock().iter().cloned().collect();
+        let leaving: Vec<String> = self.leaving.lock().streams.iter().cloned().collect();
         let (mut gave, mut waits) = (0, Ids::new());
         for stream in leaving {
             // (a newer list may have made the stream this node's again)
-            let done = match self.holds(&stream) {
-                true => Ok(true),
-                false => self.hand_off_stream(&stream, &under).await,
-            };
+            if self.holds(&stream) {
+                self.leaving.lock().streams.remove(&stream);
+                continue;
+            }
+            let done = self.hand_off_stream(&stream, &under).await;
             // (not done: a write of it is in flight, or it changed meanwhile; the next pass)
             waits.extend(hand_off_waits(&done, self.local.cfg.id));
             match done {
-                Ok(done) => {
-                    if done {
-                        gave += !self.holds(&stream) as u64;
-                        self.leaving.lock().remove(&stream);
-                    }
-                }
+                Ok(done) => gave += done as u64,
                 Err(e) => errors.push(format!("handing off stream {stream:?}: {e:#}")),
             }
         }
@@ -3375,7 +3409,7 @@ impl<T: Tenancy> NodeOf<T> {
         // it stands in its peers' logs is on disk before the file says so
         let m = self.members();
         let done = m.version == version
-            && self.leaving.lock().is_empty()
+            && self.leaving.lock().streams.is_empty()
             && !self.look.load(Ordering::Acquire)
             && self.followed.load(Ordering::Acquire);
         // (and every peer goes by this list or a newer one: one that settled acknowledges by
@@ -3657,7 +3691,17 @@ impl<T: Tenancy> NodeOf<T> {
             if gives {
                 self.local.released(stream).await?;
             }
-            let gave = gives && self.local.store.release(stream, found);
+            // (off `leaving` in one step with it: a copy stored before is why it is not given up,
+            // and one stored right after puts the stream there again, Placement rule
+            // `forgets_at_once`. No settle comes between: one holds `adopting`)
+            let gave = gives && {
+                let mut leaving = self.leaving.lock();
+                let gave = self.local.store.release(stream, found);
+                if gave {
+                    leaving.streams.remove(stream);
+                }
+                gave
+            };
             self.gave_up.fetch_add(gave as u64, Ordering::AcqRel);
             gave
         };
@@ -4549,7 +4593,7 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         }
         T::metrics(&self.tenancy, out);
         // the list of nodes the node goes by, and the streams it is handing off under it
-        let (version, leaving) = (self.members().version, self.leaving.lock().len());
+        let (version, leaving) = (self.members().version, self.leaving.lock().streams.len());
         let released = self.released.load(Ordering::Relaxed);
         out.push_str(&format!(
             "# TYPE leader0_placement_version gauge\nleader0_placement_version {version}\n\

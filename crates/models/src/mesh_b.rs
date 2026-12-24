@@ -38,6 +38,13 @@ struct PlacementState {
     /// With `in_flight`: each batch's append in flight, as `Placement::fan_of` packs it (its
     /// node, and the lists it went by as the append began); 0: none.
     fan: [u8; MAX_P_BATCHES],
+    /// The nodes that looked at what they hold since they took their list (`Node::look` off),
+    /// and those a stream they leave is still on, as they know (`Node::leaving`). This and the
+    /// next only where nodes are retired (`Placement::retire`).
+    seen: u8,
+    leaving: u8,
+    /// Without `forgets_at_once`: the nodes that gave the stream up and have not taken it off yet.
+    gave: u8,
 }
 
 /// How an append in flight is acknowledged, with `copies` of its nodes by the lists it began by.
@@ -47,6 +54,33 @@ struct InFlight {
     /// (`Node::by_lists_now`). Off: a reader by a list taken since misses the batch.
     list_at_ack: bool,
 }
+
+/// The rules of a node's look at what it holds, before it says it settled.
+#[derive(Clone, Copy)]
+struct LookRules {
+    /// `whole_look`: a node says it settled only once it holds nothing of the streams it leaves
+    /// (`Node::hand_off`, whose look at what it holds is an error where that does not read). Off:
+    /// a look that could not be read passes for one that found nothing.
+    whole: bool,
+    /// `puts_back`: a node asks whether the stream is its own once a peer's copy is stored
+    /// (`Node::still_takes`), and hands off one of a stream it is leaving. Off: it asked as it
+    /// admitted the copy, by the list before.
+    puts_back: bool,
+    /// `refuses_settled`: a peer's copy stored once the node settled without the stream is
+    /// confirmed to no one (`Leaving::settled`).
+    refuses_settled: bool,
+    /// `forgets_at_once`: a stream leaves the node's list of those it leaves in the step that
+    /// gives it up (`Node::hand_off_stream`), so a batch stored right after puts it back. Off: it
+    /// is taken off in a later one.
+    forgets_at_once: bool,
+}
+
+const LOOK: LookRules = LookRules {
+    whole: true,
+    puts_back: true,
+    refuses_settled: true,
+    forgets_at_once: true,
+};
 
 #[derive(Clone, Copy)]
 struct PlacementInvs {
@@ -159,11 +193,9 @@ struct Placement {
     /// old node its joiners name up; `MC_move_join_two_down`, the known limit, lets it go).
     steady: u8,
     /// `Retire(n)`: a node the newest list leaves out that says it settled under it is taken
-    /// away by an operator, disk and all. Some: whether rule `whole_look` is kept: a node says
-    /// so only once it holds nothing of the streams it leaves (`Node::hand_off`, whose look at
-    /// what it holds is an error where that does not read). Off (`Some(false)`): a look that
-    /// could not be read passed for one that found nothing.
-    retire: Option<bool>,
+    /// away by an operator, disk and all. Some: by which rules a node looks at what it holds
+    /// before it says so.
+    retire: Option<LookRules>,
     invs: PlacementInvs,
     sym_perms: Vec<[u8; MAX_P_NODES]>,
 }
@@ -392,6 +424,9 @@ impl Placement {
             cut: Self::permute_mask(s.cut, perm, self.n_nodes),
             agreed: Self::permute_mask(s.agreed, perm, self.n_nodes),
             fan: s.fan, // (no config has both `in_flight` and alike nodes)
+            seen: Self::permute_mask(s.seen, perm, self.n_nodes),
+            leaving: Self::permute_mask(s.leaving, perm, self.n_nodes),
+            gave: Self::permute_mask(s.gave, perm, self.n_nodes),
         };
         for (i, &dst_u8) in perm.iter().enumerate().take(self.n_nodes) {
             let dst = dst_u8 as usize;
@@ -470,6 +505,31 @@ fn heap_perms(k: usize, a: &mut [u8], out: &mut Vec<Vec<u8>>) {
     }
 }
 
+impl Placement {
+    /// The steps of a node's look at what it holds, once a list, and of what it leaves.
+    fn look_steps(&self, s: &PlacementState, rules: LookRules, out: &mut Vec<PlacementState>) {
+        for n in (0..self.n_nodes).filter(|&n| Self::is_up(s, n)) {
+            let n_bit = 1u8 << n;
+            // LookOver(n): `Node::hand_off`'s look, once a list
+            if !self.mine(s, n) && s.base[n] < s.ver[n] && s.seen & n_bit == 0 {
+                let mut ns = *s;
+                ns.seen |= n_bit;
+                if rules.whole && s.has[n] != 0 {
+                    ns.leaving |= n_bit;
+                }
+                out.push(ns);
+            }
+            // Forget(n): without `forgets_at_once`, once it gave the stream up
+            if s.gave & n_bit != 0 {
+                let mut ns = *s;
+                ns.gave &= !n_bit;
+                ns.leaving &= !n_bit;
+                out.push(ns);
+            }
+        }
+    }
+}
+
 impl Model for Placement {
     type State = PlacementState;
 
@@ -491,6 +551,9 @@ impl Model for Placement {
             // (the cluster's nodes ran before: they heard their list agree; a joiner has not)
             agreed: ((1u8 << self.n_nodes) - 1) & !self.joiners,
             fan: [0; MAX_P_BATCHES],
+            seen: 0,
+            leaving: 0,
+            gave: 0,
         }]
     }
 
@@ -529,6 +592,9 @@ impl Model for Placement {
                 if accepts_n && ((s.has[n] | s.pend[n]) & b_bit) == 0 && taken == 0 {
                     let mut ns = *s;
                     ns.pend[n] |= b_bit;
+                    if self.retire.is_some_and(|r| !r.puts_back) && !self.mine(s, n) {
+                        ns.leaving |= n_bit;
+                    }
                     out.push(ns);
                 }
                 // Durable(n, b)
@@ -536,7 +602,16 @@ impl Model for Placement {
                     let mut ns = *s;
                     ns.pend[n] &= !b_bit;
                     ns.has[n] |= b_bit;
-                    ns.conf[b] |= n_bit;
+                    // (the node's own append counts itself: `list_at_ack` answers for it)
+                    let own = s.fan[b] != 0 && (s.fan[b] - 1) / 9 == n as u8;
+                    let copy = self.retire.filter(|_| !own && !self.mine(s, n));
+                    let settled = s.base[n] == s.ver[n];
+                    if copy.is_some_and(|r| r.puts_back) && !settled {
+                        ns.leaving |= n_bit;
+                    }
+                    if !(settled && copy.is_some_and(|r| r.refuses_settled)) {
+                        ns.conf[b] |= n_bit;
+                    }
                     if self.recompare {
                         ns.vouched[n] = 0;
                     }
@@ -575,6 +650,10 @@ impl Model for Placement {
             }
         }
 
+        if let Some(rules) = self.retire {
+            self.look_steps(s, rules, out);
+        }
+
         // Crash(n, kept), Restart(n), Lose(n), Release(n)
         for n in 0..self.n_nodes {
             let n_bit = 1u8 << n;
@@ -590,6 +669,10 @@ impl Model for Placement {
                         ns.vouched[n] = 0;
                         ns.agreed &= !n_bit;
                         Self::fans_end(&mut ns, n);
+                        // (one that had not settled looks again: `look` starts as not handed off)
+                        ns.seen &= !n_bit;
+                        ns.leaving &= !n_bit;
+                        ns.gave &= !n_bit;
                         if self.invs.end_moved && self.restart_looks {
                             ns.looked &= !n_bit;
                         }
@@ -604,12 +687,17 @@ impl Model for Placement {
                 // Release(n)
                 if !self.mine(s, n)
                     && s.has[n] != 0
+                    && (self.retire.is_none() || s.leaving & n_bit != 0)
                     && (!self.vouch || (self.placed_at(s.ver[n]) & !s.vouched[n]) == 0)
                     && (!self.quiesce || s.pend[n] == 0)
                 {
                     let mut ns = *s;
                     ns.has[n] = 0;
                     ns.pend[n] = 0;
+                    match self.retire.is_some_and(|r| !r.forgets_at_once) {
+                        true => ns.gave |= n_bit,
+                        false => ns.leaving &= !n_bit,
+                    }
                     for b in 0..self.n_batches {
                         if (s.pend[n] & (1 << b)) != 0 {
                             ns.conf[b] |= n_bit;
@@ -658,6 +746,7 @@ impl Model for Placement {
                     ns.vouched[n] = 0;
                     // (`agreed` is of version 0's list, the config's)
                     ns.agreed &= !(1 << n);
+                    ns.seen &= !(1 << n);
                     // (the lists since it last settled: kept where a reader's end is checked)
                     if !self.invs.end_moved && self.retire.is_none() {
                         ns.base[n] = w;
@@ -685,7 +774,9 @@ impl Model for Placement {
                 heard(n)
                     && s.base[n] < s.ver[n]
                     && (!self.mine(s, n) || s.has[n] & all == all)
-                    && (self.retire != Some(true) || self.mine(s, n) || s.has[n] | s.pend[n] == 0)
+                    && (self.retire.is_none()
+                        || self.mine(s, n)
+                        || s.seen & !s.leaving & !s.gave & (1 << n) != 0)
                     && (!self.settle_waits
                         || (0..self.n_nodes)
                             .all(|m| (gone(m) && !heard(m)) || given(s.ver[m]) >= given(s.ver[n])))
@@ -704,6 +795,9 @@ impl Model for Placement {
             }) {
                 let mut ns = *s;
                 (ns.has[n], ns.pend[n], ns.vouched[n]) = (0, 0, 0);
+                for gone in [&mut ns.seen, &mut ns.leaving, &mut ns.gave] {
+                    *gone &= !(1 << n);
+                }
                 ns.up &= !(1 << n);
                 ns.forgot |= 1 << n;
                 out.push(ns);
@@ -764,7 +858,7 @@ impl Model for Placement {
         // Forget(m): an operator's list that drops a node down at the time records it gone
         // (`place`, the control plane's Replace); rule `forget_dropped`: only a node the newest
         // list leaves out
-        if self.invs.end_moved && self.forgets {
+        if (self.invs.end_moved || self.retire.is_some() && self.cuts) && self.forgets {
             for m in (0..self.n_nodes).filter(|&m| !heard(m) && !gone(m)) {
                 if self.forget_dropped && self.placed_at(s.latest) & (1 << m) != 0 {
                     continue;
@@ -2294,7 +2388,7 @@ fn placement_cases() -> Vec<Case> {
                     joint_ack: true,
                     own_copy: true,
                     in_flight: None,
-                    joint_fanout: false,
+                    joint_fanout: true,
                     settle_waits: true,
                     joiners: 0,
                     config_unsettled: true,
@@ -2307,7 +2401,7 @@ fn placement_cases() -> Vec<Case> {
                     config_majority: true,
                     steady: 0,
                     by_rank: true,
-                    retire: Some(true),
+                    retire: Some(LOOK),
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2341,7 +2435,7 @@ fn placement_cases() -> Vec<Case> {
                     joint_ack: true,
                     own_copy: true,
                     in_flight: None,
-                    joint_fanout: false,
+                    joint_fanout: true,
                     settle_waits: true,
                     joiners: 0,
                     config_unsettled: true,
@@ -2354,7 +2448,350 @@ fn placement_cases() -> Vec<Case> {
                     config_majority: true,
                     steady: 0,
                     by_rank: true,
-                    retire: Some(false),
+                    retire: Some(LookRules {
+                        whole: false,
+                        ..LOOK
+                    }),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // without `puts_back`: a copy stored after the look, admitted by the list before
+        Case {
+            name: "mesh/MC_move_write_as_admitted",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("AckedDurable"),
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: true,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(LookRules {
+                        puts_back: false,
+                        ..LOOK
+                    }),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // as MC_move_retire, and a node may be cut off, dropped from the list as gone, and still get
+        // the answer of a peer that settled without it
+        Case {
+            name: "mesh/Nightly_move_retire_cut",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: true,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: true,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: true,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(LOOK),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // without `refuses_settled`
+        Case {
+            name: "mesh/MC_move_write_settled",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("AckedDurable"),
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: true,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: true,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(LookRules {
+                        refuses_settled: false,
+                        ..LOOK
+                    }),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // as MC_move_retire, each batch an append in flight at one of the stream's nodes, whose own
+        // copy no rule of `LookRules` asks of
+        Case {
+            name: "mesh/MC_move_retire_own",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: Some(InFlight { list_at_ack: true }),
+                    joint_fanout: true,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(LOOK),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // without `list_at_ack`
+        Case {
+            name: "mesh/MC_move_retire_begun",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("AckedDurable"),
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: Some(InFlight { list_at_ack: false }),
+                    joint_fanout: true,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(LOOK),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // {a, b} becoming {b, c}, two batches: one stored as the stream is given up with the other
+        Case {
+            name: "mesh/MC_move_retire_two",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 3,
+                    n_batches: 2,
+                    placed: [0b011, 0b110, 0b110],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: true,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(LOOK),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // without `forgets_at_once`
+        Case {
+            name: "mesh/MC_move_write_forgotten",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("AckedDurable"),
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 3,
+                    n_batches: 2,
+                    placed: [0b011, 0b110, 0b110],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: true,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(LookRules {
+                        forgets_at_once: false,
+                        ..LOOK
+                    }),
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -4620,6 +5057,101 @@ mod tests {
             (Some("AckedDurable"), Some("AckedDurable"))
         );
         let (on, want) = run("mesh/MC_move_retire");
-        assert_eq!((on.violated, on.distinct, want), (None, 475_235, None));
+        assert_eq!((on.violated, on.distinct, want), (None, 2_203_163, None));
+    }
+
+    /// Why: the steps of a node that leaves a stream, one by one. The configs say what the rules
+    /// are for; a step that does a little less than its rule leaves some of their outcomes as
+    /// they are (a copy of the node's own append taken for a peer's, a crash that keeps a mark).
+    #[test]
+    fn a_leaving_nodes_steps_each_follow_their_rule() {
+        let model = |rules: LookRules| Placement {
+            n_batches: 2,
+            placed: [AB, CD, CD],
+            quiesce: false,
+            vouch: false,
+            joint_fanout: true,
+            in_flight: Some(InFlight { list_at_ack: true }),
+            retire: Some(rules),
+            invs: NO_P_INVS,
+            sym_perms: Vec::new(),
+            ..move_fanout(1)
+        };
+        let step = |m: &Placement, s: &PlacementState, is: &dyn Fn(&PlacementState) -> bool| {
+            let mut out = Vec::new();
+            m.next(s, &mut out);
+            let mut found = out.into_iter().filter(is);
+            let one = found.next();
+            assert!(found.next().is_none(), "one step at most");
+            one
+        };
+        let on = model(LOOK);
+        // node 0 took the list that leaves the stream to others
+        let mut left = on.init()[0];
+        (left.latest, left.ver[0]) = (1, 1);
+
+        // Reserve: only without `puts_back` is the stream noted here, and at no node it is on
+        let as_admitted = model(LookRules {
+            puts_back: false,
+            ..LOOK
+        });
+        for (m, n, leaving) in [(&on, 0, 0), (&as_admitted, 0, 1), (&as_admitted, 1, 0)] {
+            let s = step(m, &left, &|s| s.pend[n] == 1).unwrap();
+            assert_eq!(s.leaving, leaving, "node {n}");
+        }
+
+        // Durable: a peer's copy is put back, or, once settled, confirmed to no one; the copy of
+        // an append of the node's own (`fan` 1 to 9 is node 0's) is neither
+        for fan in 0..=36 {
+            let own = (1..=9).contains(&fan);
+            for settled in [false, true] {
+                let mut s = left;
+                (s.pend[0], s.fan[0], s.base[0]) = (1, fan, u8::from(settled));
+                let s = step(&on, &s, &|s| s.up & 1 != 0 && s.has[0] == 1).unwrap();
+                let want = (u8::from(!own && !settled), u8::from(own || !settled));
+                assert_eq!((s.leaving, s.conf[0]), want, "fan {fan}, settled {settled}");
+            }
+        }
+
+        // Release: of a stream the node knows it leaves, off that list before or after
+        let mut holds = left;
+        holds.has[0] = 1;
+        let released = |s: &PlacementState| s.up & 1 != 0 && s.has[0] == 0;
+        assert!(step(&on, &holds, &released).is_none());
+        holds.leaving = 0b01;
+        let s = step(&on, &holds, &released).unwrap();
+        assert_eq!((s.leaving, s.gave), (0, 0));
+        let forgets_after = model(LookRules {
+            forgets_at_once: false,
+            ..LOOK
+        });
+        let s = step(&forgets_after, &holds, &released).unwrap();
+        assert_eq!((s.leaving, s.gave), (0b01, 0b01));
+
+        // Crash and Learn: the node's marks go, the others' stay
+        let mut marked = left;
+        (marked.seen, marked.leaving, marked.gave) = (0b11, 0b11, 0b11);
+        let s = step(&on, &marked, &|s| s.up & 1 == 0).unwrap();
+        assert_eq!((s.seen, s.leaving, s.gave), (0b10, 0b10, 0b10));
+        let s = step(&on, &marked, &|s| s.ver[1] == 1).unwrap();
+        assert_eq!(s.seen, 0b01);
+    }
+
+    /// Why (Placement rules `puts_back`, `refuses_settled`, `list_at_ack`, `forgets_at_once`):
+    /// `mesh/MC_move_retire` and, with two batches, `mesh/MC_move_retire_two` hold by them; without
+    /// any one they do not.
+    #[test]
+    fn a_write_a_settle_does_not_wait_for_gives_its_outcome() {
+        for name in [
+            "mesh/MC_move_write_as_admitted",
+            "mesh/MC_move_write_settled",
+            "mesh/MC_move_retire_begun",
+            "mesh/MC_move_write_forgotten",
+        ] {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            let r = (c.run)();
+            let want = Some("AckedDurable");
+            assert_eq!((r.violated, c.expect), (want, want), "{name}");
+        }
     }
 }

@@ -8926,9 +8926,61 @@ mod model_acked {
             let [_, last] = rules.clone();
             assert!(of.adopt_list(1, list.clone(), last).await.unwrap());
         }
+        let leaves = || n.leaving.lock().streams.contains("s");
+        n.leaving.lock().streams.insert("s".into());
         assert!(!n.hand_off_stream("s", &first).await.unwrap());
         assert!(n.local.store.held("s").is_some());
+        assert!(leaves());
         assert!(n.hand_off_stream("s", &n.members()).await.unwrap());
+        // (off as it is given up, not by the pass after: a copy stored since puts it back,
+        // Placement rule `forgets_at_once`)
+        assert!(!leaves());
+    }
+
+    /// Why (Placement rules `puts_back` and `refuses_settled`): a peer's copy waits to be written
+    /// as its node takes a list that leaves the stream elsewhere. Written before the node
+    /// settles, it is a copy, and one to hand off first; after, the node may be taken away, and
+    /// it is none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_written_after_its_node_settled_without_it_is_none() {
+        for settles in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = linked_pair(dir.path()).await;
+            let n = nodes[0].clone();
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+            let held_up = n.local.hold_plain_writes().await;
+            let mut copy = std::pin::pin!(n.replicate(b, true, (1, 0), None));
+            let waits = tokio::time::timeout(Duration::from_millis(100), &mut copy).await;
+            assert!(waits.is_err(), "{waits:?}");
+            let mut list = n.members().nodes.clone();
+            list.retain(|m| m.id == 1);
+            for of in &nodes {
+                assert!(of.adopt(1, list.clone()).await.unwrap());
+            }
+            for _ in 0..200 {
+                if !settles || n.handed_off.load(Ordering::Acquire) {
+                    break;
+                }
+                n.repair_pass().await;
+                n.hand_off().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(n.handed_off.load(Ordering::Acquire), settles);
+            drop(held_up);
+            let ack = copy.await;
+            assert_eq!(n.local.store.held("s").map(|h| h.0), Some(1), "written");
+            let leaves = n.leaving.lock().streams.contains("s");
+            let want = match settles {
+                true => (AckStatus::Unknown, 0, false),
+                false => (AckStatus::Ok, 1, true),
+            };
+            assert_eq!((ack.status, ack.copies, leaves), want);
+        }
     }
 
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
