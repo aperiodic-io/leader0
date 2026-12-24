@@ -1218,6 +1218,33 @@ async fn a_merge_sets_aside_a_messages_file_that_is_gone() {
     assert_eq!(t.files.len(), 2, "the others merged");
 }
 
+/// Why: the messages table commits a pass of its own only for files it removes (`due`): spans
+/// that wait for `max_delay_ms` wait on, or every pass would write a small file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spans_wait_while_no_messages_file_is_due() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let more = serde_json::json!({ "kind": "otel_traces", "max_delay_ms": 3_600_000 });
+    let class = StreamConfig {
+        export: true,
+        extents: true,
+        ..Default::default()
+    };
+    let node = open_with(data.path(), table.path(), None, &[("acme/*", class)], more).await;
+    let log = LogId {
+        stream: "acme/c-9".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let m = serde_json::json!({ "role": "user", "content": "a" });
+    append_spans(&node, &log, 0, &[call_span_of("c-9", 1, &[m], &[])]).await;
+    let url = format!("file://{}/spans", table.path().display());
+    let now = now_ms();
+    for (at, spans) in [(now, 0), (now + 1, 0), (now + 3_600_000, 1)] {
+        node.export_pass_at(at).await.unwrap();
+        assert_eq!(scan(&url).await.unwrap().len(), spans);
+    }
+}
+
 /// Why (E5): `compact_files: 0` never compacts, `checkpoint_interval: 0` never checkpoints,
 /// and a compaction a delete overtook (the
 /// stream deleted after its files were read: `overtaken`) is dropped, its files still
