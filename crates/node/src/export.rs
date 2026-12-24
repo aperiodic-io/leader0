@@ -5891,6 +5891,40 @@ mod model_export {
         assert_eq!(scan(&url).await.unwrap().len(), 1, "good's event");
     }
 
+    /// Why (the ExportShared model, `note_held`): a pass that fails forgets what it had read and
+    /// not committed, and those logs are noted no more. The next looks at everything the node
+    /// holds, or their events are in no table until a restart. One whose table is loaded does
+    /// not: a look walks every stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_failed_pass_had_read_is_read_again_and_no_other_pass_looks_at_everything() {
+        let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let class = StreamConfig {
+            export: true,
+            ..Default::default()
+        };
+        let more = serde_json::json!({ "max_delay_ms": 10_000 });
+        let node = open_with(data.path(), table.path(), None, &[("s", class)], more).await;
+        crate::test_util::put(&node, "s", 0).await;
+        let x = node.exporter.as_ref().unwrap();
+        let url = format!("file://{}", table.path().display());
+        // read, and too little waits for a commit
+        let now = crate::store::now_ms();
+        node.export_pass_at(now).await.unwrap();
+        assert!(x.dirty.noted().1.is_empty());
+        // (a look would find that every stream reads)
+        let hour = std::time::Duration::from_secs(3600);
+        *x.unread.lock().await = crate::store::Unread::until(crate::clock::now() + hour);
+        node.export_pass_at(now).await.unwrap();
+        assert!(x.unread.lock().await.waits(), "a look, of a loaded table");
+        *x.unread.lock().await = Default::default();
+        x.faults.lock().fail_commit = true;
+        assert!(node.export_pass_at(now + 20_000).await.is_err());
+        for i in 0..2 {
+            node.export_pass_at(now + 20_000 * (i + 2)).await.unwrap();
+        }
+        assert_eq!(scan(&url).await.unwrap().len(), 1);
+    }
+
     const AGE: u64 = 60_000;
 
     /// Why: a `tier: false` class's sequences that local retention took before the export read
