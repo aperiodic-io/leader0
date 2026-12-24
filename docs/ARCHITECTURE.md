@@ -1060,6 +1060,13 @@ answers "ask again later" until then. The Suspend model (`crates/models/src/susp
   other request with an error, "is suspended: ask again later". A reader's commit of its position
   and an owner's claim are writes. A tenant's audit records, the nodes' repair, retention and the
   upload to the object store go on.
+- **A tenant that is suspended whole stands still, its keys and class too.** While a suspension
+  holds the prefix `<tenant>/`, the control plane refuses every command about that tenant, or one
+  revoked after an operator read its keys to take them to another cluster would be good there. The
+  run that suspended it changes it with `Command::Under { token, command }`, taken under that run's
+  suspension only (the Frozen model, `crates/models/src/frozen.rs`). It is recorded in no audit
+  stream: the tenant's own is brought with it, whose numbers a record written here would take, and
+  `Command::Audited` says how far that goes. Audit records already on their way are still written. (Core has no tenants: an edition's.)
 - **A run has a number**, `--token` (the time in milliseconds unless given): a command of a lower
   one than a prefix has seen is refused, so one that an operator's lost command line sent and
   that arrives late lifts nothing. Within a run a prefix goes only onward, writes, reads,
@@ -1145,7 +1152,8 @@ the machine the command runs on.
 Off until configured (`audit: true`, with `control: true`, on every node). Each command of
 the control plane about a tenant (`create_tenant`, `issue_key`, `revoke_key`, `set_class`
 (its retention and other rules, rate and quota), `delete_tenant`) and each delete of one of its
-streams (`stream_deleted`) is recorded once in the stream `<tenant>/_audit`, in the order the
+streams (`stream_deleted`) is recorded once, unless it is a run's that has the tenant suspended
+(`Command::Under`, above), in the stream `<tenant>/_audit`, in the order the
 cluster took them. The tenant reads it with its keys like any of its streams. Nobody writes or
 deletes it but the cluster: an append to it from a client, a scoped token, a key or the
 unscoped token is rejected, a delete is `forbidden`. A record is one event, JSON: the command
@@ -1196,7 +1204,8 @@ What it does not see. Operators' access to production as far as a node sees it i
 control-plane commands and deletes above: the node cannot tell an operator's unscoped token
 from a gateway's, which carries every tenant's reads and appends, so neither's reads or
 appends are recorded. Naming operators (a token each, recorded by name) and recording their
-reads is not built. A client cannot send `Logged`, `Drained` or `StreamDeleted` itself (`not a
+reads is not built. Nor is what an operator does to a tenant under a suspension of their own
+(`Command::Under`: the cluster's unscoped token alone may send it). A client cannot send `Logged`, `Drained` or `StreamDeleted` itself (`not a
 command about a tenant`). Upgrading: turn `audit` on only once every node runs a release that
 has it (an older node does not know the new commands, and stops applying the log). The
 control plane's snapshot formats are cumulative (a reader of one reads every one before it)
@@ -1718,7 +1727,8 @@ the nodes the list adds, and off the nodes it leaves out.
   `{"nodes": [...], "target_copies": 3, "copies": {"scratch/*": 2}}`, with
   `"owned": {"sessions/*": true}` for the owned classes (below; a list naming any is of
   scheme 2, which a node of a release before refuses), and a `group` for each node of a
-  larger cluster (scheme 3: "Placement groups", below). A node refuses a list of a scheme it
+  larger cluster (scheme 3: "Placement groups", below), spread over zones if it says so
+  (`"zones": true`, scheme 5). A node refuses a list of a scheme it
   does not know, of 0 copies, or whose groups cannot hold a stream's copies: it stays on its own list and takes nothing that list does not
   give it. A node's config still names its classes' retention.
 - **The command says which nodes did not take the list**: one that did not answer (it takes
@@ -2012,6 +2022,18 @@ and GroupMove, `crates/models/src/groups.rs`). Off unless a list names groups; h
   streams go to fewer nodes: with three domains, to the three others of its own domain in the
   group, a third more each, where a group of 24 has seven. A cluster kept fuller than three
   quarters wants larger groups.
+- **Zones** (`"zones": true` in the list, `Rules::zones`, scheme 5; LabelPlace,
+  `crates/models/src/labels.rs`). Each node's domain is then `region/zone/rack`, all three. Each
+  next copy of a stream goes to a zone of its group with the fewest of its copies so far, there to the
+  node its name weighs most, and never to a rack that has one. So the copies are in as many zones
+  as they can be, where racks alone can put them all in one. A node added or lost still moves no copy between
+  the others. **A group is in one region**: `place` and every node refuse another, as a write
+  would wait for the other region. A group of fewer zones than a stream has copies is taken, and
+  `place` says so. `--groups-of` lays each region out by itself.
+- **Zones of one size.** A small zone takes more of the copies than its share of the nodes, so its
+  nodes hold more: with 8 racks in one zone and 4 in another at 3 copies, nodes hold
+  0.87 to 1.25 of the average, against 0.99 to 1.02 by racks alone. Placing by the zones' sizes
+  instead would move other streams when a node comes or goes (rule `no_sizes`).
 - **Growing**: a node added to a group takes streams from that group; a group added takes its
   weight's share from every group. **Groups of uneven sizes** are allowed: a group that gained
   a node keeps its weight, so its nodes each hold less until the operator raises it.
@@ -2031,7 +2053,7 @@ Limits.
 
 Tests: `placement::props_groups` (a stream changes groups only as weights let it; a node that
 comes or goes moves streams of its group alone; every layout holds; the answers this version
-gives, which every version must), `node::props_lists` (what a node refuses, the format it
+gives, which every version must), `placement::props_zones` (the same for zones), `node::props_lists` (what a node refuses, the format it
 writes), `props_core` in `crates/cluster/src/control.rs` (the snapshot's format) and `features/groups.feature` (real
 node processes).
 
@@ -2848,8 +2870,8 @@ What Iggy's VSR provides and the mesh deliberately does not:
   read from it while the cluster runs.
 * Placement ("A stream's nodes", "Changing the list of nodes"): a stream is on 3 nodes chosen
   by a hash, one per failure domain, and moves when an operator changes the list. There is no
-  controller that moves streams by load or size, and no rack/zone awareness beyond labels.
-  Nodes may be laid out in placement groups ("Placement groups"); a move still waits for
+  controller that moves streams by load or size. Zones are looked at only in a list with
+  placement groups that says so, and no stream is then in two regions ("Placement groups"); a move still waits for
   every node.
   A node that stays unreachable is replaced by the control plane's leader when `replace_after_ms`
   is set ("Replacing a node that stays unreachable").

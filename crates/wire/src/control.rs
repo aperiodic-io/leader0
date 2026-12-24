@@ -81,6 +81,20 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         take: bool,
     },
+    /// The tenant's audit stream goes to `seq` already (it was brought from another cluster): the
+    /// next record of it is numbered from there, or from where it is if that is further.
+    Audited {
+        tenant: String,
+        seq: u64,
+    },
+    /// `command` about a tenant whose prefix `<tenant>/` the run `token` has suspended: applied
+    /// under that run's suspension only (the Frozen model, `under` and `by_token`:
+    /// crates/models/src/frozen.rs), where the command alone is refused under any. It is in no
+    /// audit stream: what a run puts there was recorded where it was first done.
+    Under {
+        token: u64,
+        command: Box<Command>,
+    },
     /// One part of the state restored (`State::restore_commands`): a tenant's commands, or
     /// the deleted ids' (each created and deleted), applied as one, all or none. A pass of the
     /// archive then sees the part whole or not at all.
@@ -93,10 +107,13 @@ impl Command {
     /// Whether a client may send this (an operator's command): not one of the audit log's own,
     /// which a node sends (`Logged`, `Drained`, `StreamDeleted`).
     pub fn from_clients(&self) -> bool {
-        !matches!(
-            self,
-            Command::Logged { .. } | Command::Drained { .. } | Command::StreamDeleted { .. }
-        )
+        match self {
+            Command::Logged { .. } | Command::Drained { .. } | Command::StreamDeleted { .. } => {
+                false
+            }
+            Command::Under { command, .. } => command.from_clients(),
+            _ => true,
+        }
     }
 
     /// The tenant a command recorded in an audit stream is about.
@@ -106,6 +123,7 @@ impl Command {
             Command::IssueKey { tenant, .. }
             | Command::RevokeKey { tenant, .. }
             | Command::SetClass { tenant, .. }
+            | Command::Audited { tenant, .. }
             | Command::SetArchive { tenant, .. } => Some(tenant),
             Command::StreamDeleted { stream } => stream.split_once('/').map(|s| s.0),
             // (the deleted ids' is no tenant's)
@@ -120,7 +138,8 @@ impl Command {
             Command::Logged { .. }
             | Command::Drained { .. }
             | Command::Replace { .. }
-            | Command::Suspend { .. } => None,
+            | Command::Suspend { .. }
+            | Command::Under { .. } => None,
         }
     }
 }

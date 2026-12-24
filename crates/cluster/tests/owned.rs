@@ -1905,6 +1905,7 @@ mod model_owner_copies {
                 })
                 .collect();
             let five = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
@@ -2045,6 +2046,7 @@ mod model_owner_copies {
                 })
                 .collect();
             let rules = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: Default::default(),
@@ -2111,6 +2113,7 @@ mod model_owner_copies {
                 })
                 .collect();
             let five = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 5,
                 copies: Default::default(),
@@ -2200,6 +2203,7 @@ mod model_owner_dropped {
             })
             .collect();
         let rules = Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
             copies: Default::default(),
@@ -2662,6 +2666,7 @@ mod model_owner_shrunk {
             })
             .collect();
         let rules = Rules {
+            zones: false,
             groups: vec![],
             scheme: PLACEMENT_SCHEME,
             target_copies: copies,
@@ -2852,6 +2857,7 @@ mod model_owner_shrunk {
         });
         let members: Vec<Member> = members.collect();
         let rules = Rules {
+            zones: false,
             groups: Default::default(),
             scheme: PLACEMENT_SCHEME,
             target_copies: on.len() as u8,
@@ -3126,6 +3132,7 @@ mod model_owner_shrunk {
             version,
             nodes: on.iter().map(member).collect(),
             rules: Rules {
+                zones: false,
                 groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: copies,
@@ -3511,6 +3518,7 @@ mod model_wiped_fence {
             addr: format!("tcp://{}", c.cfgs[i].listen_tcp.unwrap()),
         });
         let rules = Rules {
+            zones: false,
             groups: Default::default(),
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
@@ -3556,6 +3564,7 @@ mod model_wiped_fence {
         });
         let list: Vec<Member> = list.collect();
         let rules = Rules {
+            zones: false,
             groups: Default::default(),
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
@@ -3588,6 +3597,7 @@ mod model_wiped_fence {
         });
         let members: Vec<Member> = members.collect();
         let rules = Rules {
+            zones: false,
             groups: Default::default(),
             scheme: PLACEMENT_SCHEME,
             target_copies: copies,

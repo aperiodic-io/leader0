@@ -121,6 +121,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A reader's empty poll (caught up: the Rust and Go SDKs' `Consumer::poll`, and every reader built on it, the gateway's reads and a fork's look at the stream it would take over) | model test at the code, Go integration test, acceptance | The claim an empty poll makes is the end's (`EndCoversAcked`: the answers of any n - copies + 1 of the stream's nodes hold a copy of every acknowledged batch, copies = min(n, 2)): caught up only when that many answered and none had more, else the poll says how many answered. Found from a Go SDK fork that took over a plain stream (owned_test's `ForkExists`, CI on an earlier change): the poll took one empty answer, from a node that missed the batch, for the end, the two that held it not answering. `sdk::model_poll::a_poll_is_caught_up_only_when_enough_of_the_stream_s_nodes_answered` (failed first: an empty poll with the batch on the two nodes down) and the Go SDK's `TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered` (failed first: 0 events, no error); `features/mesh.feature` (a reader with only the node that missed a batch is told, and reads it once another node is back; failed first with the old poll). Not verified: a producer that asks for one copy (`copies` = 1 on a stream of several nodes): its batch can be on a node that does not answer, and a poll of the others' n - 1 is caught up past it, as `Client::end` is | `sdk::model_poll` (`crates/cluster/tests`), `clients/go/integration_test.go`, `features/mesh.feature` |
 | A stream's nodes at the code: the choice (one per failure domain, the same from any order of the list, a node added moves no stream between the others), and a five-node cluster against the model's invariants | proptest, model-based | The choice is a pure function every node and version must agree on; the cluster test takes the model's steps (appends through any node, repair) | `placement::props`, `props_placement` in `crates/cluster/tests/cluster.rs` |
 | Placement groups at the code (`Rules::groups`, scheme 3): a stream's group by weight, its nodes among the group's, the lists refused, the layout, the floor of a replacement by group, and a node's placement file and list key with groups and without | proptest, acceptance | The models take the hash as any choice: these hold the code to what they take of it (`flows`: a stream changes groups only as weights let it; `spans`; a node that comes or goes moves streams of its group alone), and pin the answers every version must give | `placement::props_groups`, `node::props_lists`, `control::props_core`, `features/groups.feature` |
+| Copies spread over the zones of a group, a failure domain being `region/zone/rack` (`Rules::zones`, scheme 5) | `leader0-models`, proptest, acceptance | Whether a node that comes or goes can move a copy between two others is a question about every layout and every order of the scores. At the code, the choice against a reference one, the lists refused, the layout by region, the answers every version must give, and a zone killed whole | `LabelPlace` (`crates/models/src/labels.rs`), `placement::props_zones`, `features/groups.feature` |
 | Scoped tokens: what a token reaches, what each request needs, who a connection is | proptest | The scope rule against the rule spelled out (the node's own `__` streams and the usage ledgers `_usage/` reached by no token); the handshake against a table of every token as a client and as a peer, with and without a peers' token | `node::props_tokens` |
 | A tenant's reader position through the frames gateway (finding 2): it names only writer logs its stream has, as a node holds a scoped token's commit to; the gateway sends it under the nodes' own token, which a node holds to nothing | model test at the code, acceptance | `names_its_writers` is the one rule, at the node (a scoped token, a key) and at the gateway (a tenant, from the stream's ends as its nodes answer them): through a gateway, a writer and a read-only tenant each commit their writer's position and are refused a writer the stream does not have, another epoch of its writer and a stream nobody wrote; `features/gateway.feature`. Not verified: a budget of group names a tenant may hold (none is built; each commit is still a name's length and its stream's writers, kept until its stream's age limit, `LocalNode::expire_positions`; a stream with none keeps it: accepted risk) | `props_gateway::a_tenant_s_requests_reach_its_streams_through_the_gateway_and_nothing_else_does` (`private:tenant-suite/tests/gateway_frames.rs`) |
 | A stream's class is decided once (simplification review §3): its own entry or longest class in the config, else its tenant's class in the control plane (`classed`, with where it comes from, `ClassKey`), for the appends, the passes, the listing and the scrape; a tenant's class's readers are one series however many streams (the design notes) | proptest, acceptance | any config of exact names and prefix classes, a name, and a tenant's class or none: the config's precedence first, else the tenant's under `<tenant>/*`, a stream's own entry no class; `features/metrics.feature` (a tenant's class's sessions under one series as they grow from 5 to 25). Not changed: `leader0_stream_*`'s `count` label keeps its own lookup (a compatibility decision); a node counts a tenant's stream under its class once it has learnt the tenants' classes (`plane.asked`) | `node::props_classes::a_stream_is_kept_by_the_config_first_then_its_tenant_s_class` |
@@ -1490,6 +1491,25 @@ owned streams' copies (`OwnedLists`); a list adopted while a peer's logs are fet
 (`save_cursor` refuses the position: `RepairSkip` has it for one peer, and the code keeps it for each);
 and a batch that a peer named and no longer has for good (retention, a conflict settled another way):
 the code must count it as followed, as `fetch_missing` does.
+
+## Copies over zones: `LabelPlace` (`crates/models/src/labels.rs`)
+
+A group of six nodes in every layout over four zones, one of them in a region of its own, of two
+racks each; a stream of two or three copies; then one node leaves the list. A node that joins is the
+same step read backwards. The scores are the nodes' numbers: with every layout there, so is every
+order of them.
+
+| Config | Checks |
+|---|---|
+| `MC_label_place` | `Placed` (as many nodes as the class says), `RackLossKeeps` (a rack has one copy at most), `ZonesUsed` (copies in as many zones as can be), `OneRegion`, `StaysPut` (only the node that left is no longer one of the stream's): 728,464 distinct states |
+| `MC_label_place_regions` | `one_region` off: a group in two regions is taken. Expects `OneRegion` to fail |
+| `MC_label_place_by_rack` | `zones_first` off: by score alone, one a rack, as scheme 3. Expects `ZonesUsed` to fail |
+| `MC_label_place_one_rack` | `per_rack` off. Expects `RackLossKeeps` to fail |
+| `MC_label_place_rack_name` | `whole_path` off: racks of one name in two zones are taken for one. Expects `Placed` to fail |
+| `MC_label_place_sizes` | `no_sizes` off: of zones with as few copies, the larger first. Expects `StaysPut` to fail: a node that leaves turns the zones round for streams that were not on it |
+
+Not in the model: more than one group (`GroupPlace`), a node that dies or is on an older list
+(`Placement`, `GroupMove`: they take a stream's nodes as any choice), and how evenly nodes are filled.
 
 ## The cleaner's copy and a batch forgotten meanwhile: `Cleaner` (`crates/models/src/store.rs`)
 
@@ -3661,6 +3681,30 @@ on two clusters of three nodes.
 Not verified: a batch acknowledged by one node alone (a writer that asks for one copy) in a gap that
 the stream's other nodes took for gone, which the target refuses (the copy counts it); and an owned stream copied while its owner writes: the last copy is
 under a suspension.
+
+## A suspended tenant stands still: `Frozen` (`crates/models/src/frozen.rs`)
+
+**Model.** The control plane's log taking commands one at a time: a run suspends a tenant's prefix,
+reads the tenant, gives it commands of its own and lifts the suspension, while somebody else's
+command about the tenant is on its way; the run may die with one of its own on its way, and another
+begins. **Invariants** `Still` (from the read to the lift nobody else changes the tenant) and `Own`
+(a run's command changes it under that run's suspension only). `MC_frozen`: 135 states.
+
+**Rules, each a switch with a config that turns it off and fails:**
+
+| Rule | Fails | Code |
+|---|---|---|
+| `frozen`: a command about a suspended tenant is refused | `Still` | `StateOf::thawed` |
+| `applied`: as the log takes it, not as it is sent | `Still` | `StateOf::apply` calls it |
+| `under`: a run's command is taken under a suspension only | `Own` | `Command::Under` in `StateOf::thawed` |
+| `by_token`: under its own run's | `Own` | the same |
+
+**The code against it.** `control::props_core`
+(`a_suspended_tenant_changes_by_its_run_s_commands_alone`: random suspensions, prefixes that hold
+several tenants, commands and runs, against an edition's part that is asked only what the rules let
+through). Core has no tenant, so no scenario of its suite can see it.
+
+Not verified: that a reader of the tenant asks after its suspension is committed (whoever copies does).
 
 ## The control plane's voters: `Voters` (`crates/models/src/voters.rs`)
 

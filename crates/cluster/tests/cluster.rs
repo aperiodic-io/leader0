@@ -4795,6 +4795,7 @@ mod props_move {
     /// How a list places streams: `target` nodes each, but for the classes named.
     fn rules(target: u8, classes: &[(&str, u8)]) -> Rules {
         Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
@@ -9799,6 +9800,7 @@ mod model_voter_replaced {
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: Default::default(),
+                zones: false,
             },
             before: None,
         };
