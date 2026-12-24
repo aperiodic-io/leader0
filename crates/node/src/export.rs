@@ -1410,59 +1410,58 @@ impl Table {
     }
 }
 
-/// The Delta checkpoint's Parquet schema: an action a row, the fields this node writes.
-const CHECKPOINT: &str = "message spark_schema {
-  OPTIONAL group txn { OPTIONAL BYTE_ARRAY appId (UTF8); OPTIONAL INT64 version; OPTIONAL INT64 lastUpdated; }
-  OPTIONAL group add { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL group partitionValues (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 size; OPTIONAL INT64 modificationTime; OPTIONAL BOOLEAN dataChange; OPTIONAL group tags (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } }
-  OPTIONAL group remove { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL INT64 deletionTimestamp; OPTIONAL BOOLEAN dataChange; }
-  OPTIONAL group metaData { OPTIONAL BYTE_ARRAY id (UTF8); OPTIONAL group format { OPTIONAL BYTE_ARRAY provider (UTF8); OPTIONAL group options (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } } OPTIONAL BYTE_ARRAY schemaString (UTF8); OPTIONAL group partitionColumns (LIST) { REPEATED group list { OPTIONAL BYTE_ARRAY element (UTF8); } } OPTIONAL group configuration (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 createdTime; OPTIONAL BYTE_ARRAY name (UTF8); OPTIONAL BYTE_ARRAY description (UTF8); }
-  OPTIONAL group protocol { OPTIONAL INT32 minReaderVersion; OPTIONAL INT32 minWriterVersion; }
-}";
-
-/// One leaf of a checkpoint's column: each row's value (or none) at its definition and
-/// repetition levels.
-#[derive(Default)]
-struct Leaf {
-    vals: Vec<Scalar>,
-    defs: Vec<i16>,
-    reps: Vec<i16>,
-}
-
-enum Scalar {
-    Str(String),
-    Long(i64),
-    Int(i32),
-    Bool(bool),
-}
-
-impl Leaf {
-    /// A scalar `d` deep (its groups and itself optional), of an action present or not.
-    fn scalar(&mut self, present: bool, v: Option<Scalar>, d: i16) {
-        let def = match (present, &v) {
-            (false, _) => 0,
-            (true, Some(_)) => d,
-            (true, None) => d - 1,
-        };
-        self.vals.extend(v.filter(|_| present));
-        self.defs.push(def);
-        self.reps.push(0);
-    }
-
-    /// A collection's leaf `d` deep (the collection's own group): of an absent action, an
-    /// empty collection, or each item repeated after the first; a map's key is required
-    /// (`opt` false), a value or a list's element optional.
-    fn items(&mut self, present: bool, items: Vec<Option<String>>, d: i16, opt: bool) {
-        if !present || items.is_empty() {
-            self.defs.push(if present { d } else { 0 });
-            self.reps.push(0);
-            return;
-        }
-        for (j, v) in items.into_iter().enumerate() {
-            self.defs.push(d + 1 + i16::from(opt && v.is_some()));
-            self.reps.push(i16::from(j > 0));
-            self.vals.extend(v.map(Scalar::Str));
-        }
-    }
+/// The Delta checkpoint's Parquet fields: an action a row, the fields this node writes.
+fn checkpoint_fields() -> Vec<Field> {
+    use Parquet::{Bool, Group, Int, Long, Map, Text};
+    let group = |members: &[(&str, Parquet)]| {
+        let fields = members.iter().map(|(n, k)| Field::optional(n, k.clone()));
+        Group(fields.collect())
+    };
+    let actions = [
+        (
+            "txn",
+            group(&[("appId", Text), ("version", Long), ("lastUpdated", Long)]),
+        ),
+        (
+            "add",
+            group(&[
+                ("path", Text),
+                ("partitionValues", Map),
+                ("size", Long),
+                ("modificationTime", Long),
+                ("dataChange", Bool),
+                ("tags", Map),
+            ]),
+        ),
+        (
+            "remove",
+            group(&[
+                ("path", Text),
+                ("deletionTimestamp", Long),
+                ("dataChange", Bool),
+            ]),
+        ),
+        (
+            "metaData",
+            group(&[
+                ("id", Text),
+                ("format", group(&[("provider", Text), ("options", Map)])),
+                ("schemaString", Text),
+                ("partitionColumns", Parquet::List { nulls: true }),
+                ("configuration", Map),
+                ("createdTime", Long),
+                ("name", Text),
+                ("description", Text),
+            ]),
+        ),
+        (
+            "protocol",
+            group(&[("minReaderVersion", Int), ("minWriterVersion", Int)]),
+        ),
+    ];
+    (actions.into_iter())
+        .map(|(name, kind)| Field::optional(name, kind))
+        .collect()
 }
 
 /// A table as a Delta checkpoint (a Parquet file, an action a row: its protocol, metaData,
@@ -1524,107 +1523,81 @@ fn checkpoint_table_actions(t: &Table) -> Result<Vec<Action>> {
 }
 
 fn checkpoint_actions(actions: &[Action]) -> Result<Vec<u8>> {
-    use parquet::data_type::{BoolType, ByteArray, ByteArrayType, Int32Type, Int64Type};
-    use parquet::file::properties::WriterProperties;
-    use parquet::file::writer::SerializedFileWriter;
-    let schema = Arc::new(parquet::schema::parser::parse_message_type(CHECKPOINT)?);
-    let mut leaf: Vec<Leaf> = (0..27).map(|_| Leaf::default()).collect();
-    let s = |v: &str| Some(Scalar::Str(v.to_string()));
-    let l = |v: u64| Some(Scalar::Long(v as i64));
-    let keys = |m: &BTreeMap<String, Option<String>>| m.keys().cloned().map(Some).collect();
-    let vals = |m: &BTreeMap<String, Option<String>>| m.values().cloned().collect();
-    let some = |m: &BTreeMap<String, String>| -> BTreeMap<String, Option<String>> {
-        m.iter()
-            .map(|(k, v)| (k.clone(), Some(v.clone())))
-            .collect()
+    type Strings = BTreeMap<String, String>;
+    let schema = Schema::new("spark_schema", &checkpoint_fields());
+    let mut w = Writer::new(schema, actions.len())?;
+    let o = Options {
+        zstd: None,
+        page: PAGE_BYTES,
+        dictionary: true,
+        bloom: false,
     };
-    for a in actions {
-        let (tx, ad, r, m, p) = (&a.txn, &a.add, &a.remove, &a.meta, &a.protocol);
-        let (t, ad_, r_, m_) = (tx.is_some(), ad.is_some(), r.is_some(), m.is_some());
-        leaf[0].scalar(t, tx.as_ref().and_then(|x| s(&x.app_id)), 2);
-        leaf[1].scalar(t, tx.as_ref().and_then(|x| l(x.version)), 2);
-        leaf[2].scalar(t, tx.as_ref().and_then(|x| x.last_updated.and_then(l)), 2);
-        leaf[3].scalar(ad_, ad.as_ref().and_then(|x| s(&x.path)), 2);
-        let pv = ad
-            .as_ref()
-            .map(|x| x.partition_values.clone())
-            .unwrap_or_default();
-        leaf[4].items(ad_, keys(&pv), 2, false);
-        leaf[5].items(ad_, vals(&pv), 2, true);
-        leaf[6].scalar(ad_, ad.as_ref().and_then(|x| l(x.size)), 2);
-        leaf[7].scalar(ad_, ad.as_ref().and_then(|x| l(x.modification_time)), 2);
-        leaf[8].scalar(ad_, ad.as_ref().map(|x| Scalar::Bool(x.data_change)), 2);
-        let tags = ad.as_ref().map(|x| some(&x.tags)).unwrap_or_default();
-        leaf[9].items(ad_, keys(&tags), 2, false);
-        leaf[10].items(ad_, vals(&tags), 2, true);
-        leaf[11].scalar(r_, r.as_ref().and_then(|x| s(&x.path)), 2);
-        leaf[12].scalar(r_, r.as_ref().and_then(|x| l(x.deletion_timestamp)), 2);
-        leaf[13].scalar(r_, r.as_ref().map(|x| Scalar::Bool(x.data_change)), 2);
-        leaf[14].scalar(m_, m.as_ref().and_then(|x| s(&x.id)), 2);
-        leaf[15].scalar(m_, m.as_ref().and_then(|x| s(&x.format.provider)), 3);
-        let opts = m
-            .as_ref()
-            .map(|x| some(&x.format.options))
-            .unwrap_or_default();
-        leaf[16].items(m_, keys(&opts), 3, false);
-        leaf[17].items(m_, vals(&opts), 3, true);
-        leaf[18].scalar(m_, m.as_ref().and_then(|x| s(&x.schema_string)), 2);
-        let cols = m
-            .as_ref()
-            .map(|x| x.partition_columns.clone())
-            .unwrap_or_default();
-        leaf[19].items(m_, cols.into_iter().map(Some).collect(), 2, true);
-        let conf = m
-            .as_ref()
-            .map(|x| some(&x.configuration))
-            .unwrap_or_default();
-        leaf[20].items(m_, keys(&conf), 2, false);
-        leaf[21].items(m_, vals(&conf), 2, true);
-        leaf[22].scalar(m_, m.as_ref().and_then(|x| x.created_time.and_then(l)), 2);
-        leaf[23].scalar(
-            m_,
-            m.as_ref().and_then(|x| x.name.as_ref().and_then(|v| s(v))),
-            2,
-        );
-        leaf[24].scalar(
-            m_,
-            m.as_ref()
-                .and_then(|x| x.description.as_ref().and_then(|v| s(v))),
-            2,
-        );
-        let pr = |f: fn(&Protocol) -> u32| p.as_ref().map(|x| Scalar::Int(f(x) as i32));
-        leaf[25].scalar(p.is_some(), pr(|x| x.min_reader_version), 2);
-        leaf[26].scalar(p.is_some(), pr(|x| x.min_writer_version), 2);
+    // (a member of the action `$of`, of each row: at 0 where the row's is another action, else
+    // `$def` deep, the groups it is in, and its value one deeper)
+    macro_rules! member {
+        ($of:ident, $def:expr, $value:expr) => {
+            w.column(
+                o,
+                actions.iter().map(|a| {
+                    let value = a.$of.as_ref().map($value);
+                    Cell {
+                        rep: 0,
+                        def: value.map_or(0, |v| $def + u8::from(v.is_some())),
+                        value: value.flatten(),
+                    }
+                }),
+            )?
+        };
     }
-    let props = WriterProperties::builder().build();
-    let mut w = SerializedFileWriter::new(vec![], schema, Arc::new(props))?;
-    let mut g = w.next_row_group()?;
-    let mut leaves = leaf.into_iter();
-    while let Some(mut col) = g.next_column()? {
-        let x = leaves
-            .next()
-            .context("a checkpoint leaf more than written")?;
-        let (d, r) = (Some(&x.defs[..]), Some(&x.reps[..]));
-        macro_rules! put {
-            ($t:ty, $p:pat => $v:expr) => {{
-                let of = |c| if let $p = c { Some($v) } else { None };
-                let v: Vec<_> = x.vals.into_iter().filter_map(of).collect();
-                col.typed::<$t>().write_batch(&v, d, r)?;
-            }};
-        }
-        use parquet::column::writer::ColumnWriter as W;
-        match col.untyped() {
-            W::ByteArrayColumnWriter(_) => {
-                put!(ByteArrayType, Scalar::Str(v) => ByteArray::from(v.into_bytes()))
-            }
-            W::Int64ColumnWriter(_) => put!(Int64Type, Scalar::Long(v) => v),
-            W::Int32ColumnWriter(_) => put!(Int32Type, Scalar::Int(v) => v),
-            _ => put!(BoolType, Scalar::Bool(v) => v),
-        }
-        col.close()?;
+    macro_rules! items {
+        ($of:ident, $def:expr, $nulls:expr, $items:expr) => {
+            w.column(
+                o,
+                (actions.iter())
+                    .flat_map(|a| Cell::items(a.$of.as_ref().map($items), $def, $nulls)),
+            )?
+        };
     }
-    g.close()?;
-    Ok(w.into_inner()?)
+    fn text(s: &str) -> Option<&[u8]> {
+        Some(s.as_bytes())
+    }
+    fn keys<V>(m: &BTreeMap<String, V>) -> impl ExactSizeIterator<Item = Option<&[u8]>> {
+        m.keys().map(|k| text(k))
+    }
+    fn values(m: &Strings) -> impl ExactSizeIterator<Item = Option<&[u8]>> {
+        m.values().map(|v| text(v))
+    }
+    let long = |v: u64| Some(v as i64);
+    member!(txn, 1, |t| text(&t.app_id));
+    member!(txn, 1, |t| long(t.version));
+    member!(txn, 1, |t| t.last_updated.and_then(long));
+    member!(add, 1, |x| text(&x.path));
+    items!(add, 2, false, |x| keys(&x.partition_values));
+    items!(add, 2, true, |x| (x.partition_values.values())
+        .map(|v| v.as_deref().and_then(text)));
+    member!(add, 1, |x| long(x.size));
+    member!(add, 1, |x| long(x.modification_time));
+    member!(add, 1, |x| Some(x.data_change));
+    items!(add, 2, false, |x| keys(&x.tags));
+    items!(add, 2, true, |x| values(&x.tags));
+    member!(remove, 1, |r| text(&r.path));
+    member!(remove, 1, |r| long(r.deletion_timestamp));
+    member!(remove, 1, |r| Some(r.data_change));
+    member!(meta, 1, |m| text(&m.id));
+    member!(meta, 2, |m| text(&m.format.provider));
+    items!(meta, 3, false, |m| keys(&m.format.options));
+    items!(meta, 3, true, |m| values(&m.format.options));
+    member!(meta, 1, |m| text(&m.schema_string));
+    items!(meta, 2, true, |m| (m.partition_columns.iter())
+        .map(|c| text(c)));
+    items!(meta, 2, false, |m| keys(&m.configuration));
+    items!(meta, 2, true, |m| values(&m.configuration));
+    member!(meta, 1, |m| m.created_time.and_then(long));
+    member!(meta, 1, |m| m.name.as_deref().and_then(text));
+    member!(meta, 1, |m| m.description.as_deref().and_then(text));
+    member!(protocol, 1, |p| Some(p.min_reader_version as i32));
+    member!(protocol, 1, |p| Some(p.min_writer_version as i32));
+    w.finish()
 }
 
 impl Table {
@@ -4018,9 +3991,59 @@ mod props {
         };
         t.apply(&encode(&[add_of(&part, 0, 10, 2, 1)])).unwrap();
         let mut bytes = checkpoint(&t).unwrap();
-        assert_eq!(bytes[12], 0);
-        bytes[12] = 8;
-        assert!(Table::of_checkpoint(Bytes::from(bytes), 0).is_err());
+        // (a PLAIN page's header says its values are a dictionary's, and its column has none)
+        let plain = [0x15, 0, 0x15, 6, 0x15, 6, 0];
+        let at = bytes.windows(7).position(|w| w == plain).unwrap();
+        bytes[at + 1] = 4;
+        let e = Table::of_checkpoint(Bytes::from(bytes), 0).unwrap_err();
+        assert!(format!("{e:#}").contains("its reader failed"), "{e:#}");
+        // (the `delta_log` fuzz target's find, one bit of a checkpoint of the crate's writer: the
+        // walk of the pages refuses it before the reader panics)
+        let mut bytes = include_bytes!("../../../fuzz/seeds/delta_log/checkpoint.parquet").to_vec();
+        bytes[12] ^= 8;
+        let e = Table::of_checkpoint(Bytes::from(bytes), 0).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("a dictionary page of 0 bytes"),
+            "{e:#}"
+        );
+    }
+
+    /// The schema of a checkpoint, as Delta's protocol has it.
+    #[rustfmt::skip]
+    const CHECKPOINT: &str = "message spark_schema {
+      OPTIONAL group txn { OPTIONAL BYTE_ARRAY appId (UTF8); OPTIONAL INT64 version; OPTIONAL INT64 lastUpdated; }
+      OPTIONAL group add { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL group partitionValues (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 size; OPTIONAL INT64 modificationTime; OPTIONAL BOOLEAN dataChange; OPTIONAL group tags (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } }
+      OPTIONAL group remove { OPTIONAL BYTE_ARRAY path (UTF8); OPTIONAL INT64 deletionTimestamp; OPTIONAL BOOLEAN dataChange; }
+      OPTIONAL group metaData { OPTIONAL BYTE_ARRAY id (UTF8); OPTIONAL group format { OPTIONAL BYTE_ARRAY provider (UTF8); OPTIONAL group options (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } } OPTIONAL BYTE_ARRAY schemaString (UTF8); OPTIONAL group partitionColumns (LIST) { REPEATED group list { OPTIONAL BYTE_ARRAY element (UTF8); } } OPTIONAL group configuration (MAP) { REPEATED group key_value { REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } } OPTIONAL INT64 createdTime; OPTIONAL BYTE_ARRAY name (UTF8); OPTIONAL BYTE_ARRAY description (UTF8); }
+      OPTIONAL group protocol { OPTIONAL INT32 minReaderVersion; OPTIONAL INT32 minWriterVersion; }
+    }";
+
+    /// Why (independent review): the values of a checkpoint read back alike whatever its schema
+    /// says may be null, and an engine goes by the schema.
+    #[test]
+    fn a_checkpoint_s_schema_is_delta_s() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::schema::types::Type;
+        fn said(t: &Type, depth: usize, out: &mut Vec<String>) {
+            let i = t.get_basic_info();
+            let of = (!t.is_group()).then(|| t.get_physical_type());
+            let repetition = i.has_repetition().then(|| i.repetition());
+            out.push(format!(
+                "{depth} {} {repetition:?} {of:?} {}",
+                i.name(),
+                i.converted_type()
+            ));
+            if t.is_group() {
+                t.get_fields().iter().for_each(|f| said(f, depth + 1, out));
+            }
+        }
+        let file = Bytes::from(checkpoint_actions(&[]).unwrap());
+        let r = SerializedFileReader::new(file).unwrap();
+        let want = parquet::schema::parser::parse_message_type(CHECKPOINT).unwrap();
+        let (mut got, mut wanted) = (vec![], vec![]);
+        said(r.metadata().file_metadata().schema(), 0, &mut got);
+        said(&want, 0, &mut wanted);
+        assert_eq!(got, wanted);
     }
 
     /// Why (review of this change): a data file is read by the same Parquet reader as a
@@ -4612,6 +4635,113 @@ mod props {
         ] {
             assert_eq!(version_of(bad), None);
         }
+    }
+
+    fn text() -> impl Strategy<Value = String> {
+        "[a-zé]{0,3}"
+    }
+
+    fn strings() -> impl Strategy<Value = BTreeMap<String, String>> {
+        prop::collection::btree_map(text(), text(), 0..4)
+    }
+
+    /// An action of any kind, each of its fields any value it takes.
+    fn action() -> impl Strategy<Value = Action> {
+        let long = || prop_oneof![Just(0), Just(i64::MAX as u64), 0..9u64];
+        let txn = (text(), long(), prop::option::of(long())).prop_map(|(app_id, version, at)| {
+            let last_updated = at;
+            Action {
+                txn: Some(Txn {
+                    app_id,
+                    version,
+                    last_updated,
+                }),
+                ..Default::default()
+            }
+        });
+        let values = prop::collection::btree_map(text(), prop::option::of(text()), 0..4);
+        let add = (text(), values, long(), long(), any::<bool>(), strings()).prop_map(
+            |(path, partition_values, size, modification_time, data_change, tags)| Action {
+                add: Some(Add {
+                    path,
+                    partition_values,
+                    size,
+                    modification_time,
+                    data_change,
+                    tags,
+                }),
+                ..Default::default()
+            },
+        );
+        let remove =
+            (text(), long(), any::<bool>()).prop_map(|(path, deletion_timestamp, data_change)| {
+                Action {
+                    remove: Some(Remove {
+                        path,
+                        deletion_timestamp,
+                        data_change,
+                    }),
+                    ..Default::default()
+                }
+            });
+        let texts = (text(), text(), text());
+        let maps = (strings(), strings(), prop::collection::vec(text(), 0..4));
+        let maybe = (
+            prop::option::of(text()),
+            prop::option::of(text()),
+            prop::option::of(long()),
+        );
+        let meta = (texts, maps, maybe).prop_map(|(texts, maps, maybe)| Action {
+            meta: Some(Meta {
+                id: texts.0,
+                name: maybe.0,
+                description: maybe.1,
+                format: Format {
+                    provider: texts.1,
+                    options: maps.0,
+                },
+                schema_string: texts.2,
+                partition_columns: maps.2,
+                configuration: maps.1,
+                created_time: maybe.2,
+            }),
+            ..Default::default()
+        });
+        let version = || 0..=i32::MAX as u32;
+        let protocol =
+            (version(), version()).prop_map(|(min_reader_version, min_writer_version)| Action {
+                protocol: Some(Protocol {
+                    min_reader_version,
+                    min_writer_version,
+                }),
+                ..Default::default()
+            });
+        prop_oneof![txn, add, remove, meta, protocol]
+    }
+
+    proptest! {
+        /// Why: a checkpoint is the table once the log before it is deleted: a field written
+        /// to another's column, or left out, is lost for good. Every field of every action is
+        /// read back as it was, whatever the others are.
+        #[test]
+        fn a_checkpoint_holds_every_field_of_its_actions(
+            actions in prop::collection::vec(action(), 1..12),
+        ) {
+            let file = Bytes::from(checkpoint_actions(&actions).unwrap());
+            let json = |row: parquet::record::Row| row.to_json_value();
+            let back = parquet_rows(file, |row| {
+                Ok(serde_json::from_value::<Action>(without_nulls(json(row)))?)
+            });
+            prop_assert_eq!(back.unwrap(), actions);
+        }
+    }
+
+    /// (a field that is not there, and one that is null)
+    fn without_nulls(mut v: serde_json::Value) -> serde_json::Value {
+        if let Some(o) = v.as_object_mut() {
+            o.retain(|_, v| !v.is_null());
+        }
+        v
     }
 
     /// Why: Delta logs written by delta-rs omit the trailing newline, and checkpoint rows may

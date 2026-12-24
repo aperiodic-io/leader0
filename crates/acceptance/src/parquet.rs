@@ -262,8 +262,8 @@ fn delta_log_names(w: &Mesh) -> Vec<String> {
     names
 }
 
-/// Bit 3 of byte 12 of the newest checkpoint: inside its first page's header, where the
-/// `delta_log` fuzz target found the `parquet` crate's reader asserting on a length
+/// The encoding in the newest checkpoint's first PLAIN page's header, made a dictionary's: the
+/// `parquet` crate's reader panics on a column that has none
 /// (`export::props::a_damaged_checkpoint_panic_is_an_error`). The log's names are kept for the
 /// step that says the table is as it was.
 #[when(
@@ -276,7 +276,9 @@ pub async fn checkpoint_damaged(w: &mut Mesh) {
         .expect("the table has a checkpoint");
     let at = table(w).join("_delta_log").join(newest);
     let mut b = std::fs::read(&at).unwrap();
-    b[12] ^= 8;
+    let plain = [0x15, 0, 0x15, 6, 0x15, 6, 0];
+    let i = b.windows(7).position(|w| w == plain).expect("a PLAIN page");
+    b[i + 1] = 4;
     std::fs::write(&at, b).unwrap();
     w.delta_log_at_damage = names;
     w.log_from.insert(0, w.node_log(0).len());
