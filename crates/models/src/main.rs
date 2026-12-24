@@ -252,7 +252,7 @@ mod tests {
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("peer_link", peer_link::cases().len(), 6),
                 ("rebalance", rebalance::cases().len(), 15),
-                ("repairskip", repairskip::cases().len(), 39),
+                ("repairskip", repairskip::cases().len(), 41),
                 ("replicate_many", replicate_many::cases().len(), 9),
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),

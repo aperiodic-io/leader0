@@ -7784,6 +7784,100 @@ mod model_acked {
         reserving_pair(dir, Some(0)).await
     }
 
+    /// Why (the RepairSkip model, `whole_answers`): repair moves its position in a peer's log
+    /// past what the peer answered for. A peer that could not read its index, or a dormant
+    /// stream's summary, answered with nothing, and the position went past batches this node
+    /// lacks: nothing named them again. The peer answers an error, the position stays, and
+    /// repair brings them once the peer reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_does_not_pass_what_its_peer_could_not_read() {
+        for damage in ["index", "summary"] {
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = linked_pair(dir.path()).await;
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            for seq in 0..3 {
+                let b = Batch::parse(Batch::encode(&log, seq, &[(1, b"x")]).unwrap()).unwrap();
+                assert_eq!(nodes[1].local.take(&[b]).await.unwrap(), [Ok(true)]);
+            }
+            nodes[1].local.wal.seal_when_ready().await.unwrap();
+            let sealed = nodes[1].local.wal.reader.next_lsn() as usize;
+            // (other streams' past them, more than a page names: what does not read is not in
+            // their way)
+            let other = |i: usize| LogId {
+                stream: format!("t{i}"),
+                ..log.clone()
+            };
+            let others = INVENTORY_FEW + 1;
+            let b = |i| Batch::encode(&other(i), 0, &[(1, b"x")]).unwrap();
+            let b: Vec<_> = (0..others).map(|i| Batch::parse(b(i)).unwrap()).collect();
+            let took = nodes[1].local.take(&b).await.unwrap();
+            assert!(took.iter().all(|r| *r == Ok(true)));
+            nodes[1].local.store.absorb(); // (out of RAM: a fetch walks the segment's index)
+            nodes[1].local.checkpoint().await.unwrap();
+            // (its index is written behind the seal, under another name until it is whole)
+            let written = || {
+                (std::fs::read_dir(dir.path().join("n1/log")).unwrap())
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.to_string_lossy().ends_with(".idx"))
+            };
+            for _ in 0..2000 {
+                if written().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let idx = written().expect("the sealed segment's index");
+            let whole = std::fs::read(&idx).unwrap();
+            if damage == "index" {
+                // its entries by key: each names a record the segment does not have. Those by
+                // LSN, which the inventory reads, are whole (the header, 40 bytes; 52 an entry)
+                let n = sealed;
+                let mut b = whole.clone();
+                b[40 + n * 52..40 + 2 * n * 52].fill(0xff);
+                std::fs::write(&idx, b).unwrap();
+            } else {
+                let idle = leader0_node::store::Dormancy {
+                    idle_ms: 0,
+                    budget: 0,
+                };
+                nodes[1].local.store.evict(idle, 0);
+                (nodes[1].local.store).set_failpoint(Some("summary:read"));
+            }
+            let held = || nodes[0].local.store.frontier(&log).contiguous;
+            let (_, errors) = nodes[0].repair_pass().await;
+            assert_eq!(held(), 0, "{damage}: the peer read none");
+            assert!(!errors.is_empty(), "{damage}: a pass that missed batches");
+            let lacks = |i: &usize| nodes[0].local.store.frontier(&other(*i)).contiguous == 0;
+            let lacks: Vec<_> = (0..others).filter(lacks).collect();
+            assert!(lacks.is_empty(), "{damage}: not repaired: {lacks:?}");
+            // (a pass soon after asks for the page that failed, not for the peer's whole log
+            // again; once its time has come it asks for all of it)
+            let pages = |n: &Node| n.inventory_requests.load(Ordering::Relaxed);
+            let peer = nodes[0].members().peers[0].cfg.id;
+            let soon = crate::clock::now() + Duration::from_secs(3600);
+            nodes[0].past_unread.lock().insert(peer, soon);
+            let was = pages(&nodes[0]);
+            assert!(!nodes[0].repair_pass().await.1.is_empty());
+            assert_eq!(pages(&nodes[0]) - was, 1, "{damage}: the peer's log again");
+            assert_eq!(held(), 0, "{damage}");
+            nodes[0].past_unread.lock().clear();
+            let from = crate::clock::now();
+            assert!(!nodes[0].repair_pass().await.1.is_empty());
+            assert!(pages(&nodes[0]) - was > 2, "{damage}: never past it");
+            assert!(nodes[0].past_unread.lock()[&peer] > from, "due at once");
+            let wait = |s| past_unread_wait(Duration::from_secs(s)).as_secs();
+            assert_eq!([wait(0), wait(2), wait(3600)], [0, 20, 60]);
+            nodes[1].local.store.set_failpoint(None);
+            std::fs::write(&idx, &whole).unwrap();
+            assert_eq!(nodes[0].repair_pass().await.1, Vec::<String>::new());
+            assert_eq!(held(), 3, "{damage}: passed for good");
+        }
+    }
+
     /// Why (review of the export's list of ids): a node on an empty disk has no list to hand
     /// off, and says it followed its peers before it asked one; its export must wait for the
     /// first pass that follows them all (`Exporter::filled`, the Export model's `wait_fill`).
@@ -9393,6 +9487,16 @@ mod model_replicate_many {
                 None,
                 "nothing logged"
             );
+        }
+        // (an answer this node does not take, as none at all, ends it: a peer that hangs would
+        // be waited for once a log; one that answers an error is asked for the next)
+        for (kind, asked) in [(Kind::Ack, 1), (Kind::Error, 2)] {
+            *answer.lock() = (kind, a.clone(), 0);
+            let before = node.fetch_requests.load(Ordering::Relaxed);
+            let both = vec![frontier(&a), frontier(&b)];
+            assert!(node.fetch_missing(&p, both).await.is_err());
+            let after = node.fetch_requests.load(Ordering::Relaxed);
+            assert_eq!(after - before, asked, "{kind:?}");
         }
         // with its time: logged with it; with 0, as accepted now
         let before = crate::store::now_ms();
