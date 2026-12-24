@@ -1166,17 +1166,23 @@ pub async fn append_frames(w: &mut Mesh, node: usize) {
 }
 
 /// Each writer's stream read from its start on every node: each writer's acknowledged batches,
-/// each once, in order (an append sent again is stored once).
+/// each once, in order (an append sent again is stored once). A batch is acknowledged at its copies:
+/// a node that is not one of them yet has the last ones a moment later.
 #[then(regex = r"^every writer's acknowledged batches are read once each from every node$")]
 pub async fn read_once(w: &mut Mesh) {
     let streams: std::collections::BTreeSet<String> =
         w.writers.iter().map(|ws| ws.stream.clone()).collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
     for stream in streams {
         for node in 0..w.n {
             // (each writer log's batches, and where the cursor stands in it)
             let mut seqs: std::collections::HashMap<(String, u64), Vec<u64>> = Default::default();
             let mut at: std::collections::HashMap<(String, u64), u64> = Default::default();
             loop {
+                let short = |ws: &&WriterState| {
+                    let log = (ws.name.clone(), ws.epoch);
+                    ws.stream == stream && (seqs.get(&log).map_or(0, Vec::len) as u64) < ws.acked
+                };
                 let req = Control::ReadCursor {
                     stream: stream.clone(),
                     cursor: (at.iter()).map(|((w, e), n)| (w.clone(), *e, *n)).collect(),
@@ -1187,6 +1193,10 @@ pub async fn read_once(w: &mut Mesh) {
                 let f = w.client().call(node, Kind::Control, body).await.unwrap();
                 assert_eq!(f.kind, Kind::Batches);
                 if f.body.is_empty() {
+                    if Instant::now() < deadline && w.writers.iter().any(|ws| short(&ws)) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
                     break;
                 }
                 let mut b = &f.body[..];
