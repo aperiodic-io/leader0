@@ -29,7 +29,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import gate  # noqa: E402
 
 PORT = 17900
-# name: (target, limit) on one node, and on three. A time's limit has room for a runner twice as
+# name: (target, limit) on one node, and on three. The target is the plan's; the limit only guards
+# against a regression, on a shared runner. A time's limit has room for a runner twice as
 # slow; the plan's pull requests that lower a limit over its target are after it
 ROWS = {
     "ack p99 ms, no feeds or positions": ((25, 450), (50, 1000)),  # 4, 5, 17
