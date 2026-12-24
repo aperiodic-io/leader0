@@ -1797,13 +1797,13 @@ dependencies = [
  "leader0-client",
  "leader0-node",
  "leader0-node-agents",
+ "leader0-object",
  "leader0-storage",
  "leader0-wire",
  "libc",
  "libmimalloc-sys",
  "lz4_flex",
  "mimalloc",
- "object_store",
  "openraft",
  "parking_lot",
  "proptest",
@@ -1979,18 +1979,17 @@ dependencies = [
  "clap",
  "crc32c",
  "futures",
+ "leader0-object",
  "leader0-storage",
  "leader0-wire",
  "libc",
  "litemap",
  "miniz_oxide",
- "object_store",
  "parking_lot",
  "parquet",
  "proptest",
  "rand 0.9.5",
  "redb",
- "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -2017,10 +2016,10 @@ dependencies = [
  "leader0-cluster",
  "leader0-codec",
  "leader0-node",
+ "leader0-object",
  "leader0-storage",
  "leader0-wire",
  "leader0-wire-agents",
- "object_store",
  "parquet",
  "proptest",
  "rand 0.9.5",
@@ -2031,6 +2030,18 @@ dependencies = [
  "tracing-subscriber",
  "xxhash-rust",
  "zstd 0.14.4",
+]
+
+[[package]]
+name = "leader0-object"
+version = "0.9.0"
+dependencies = [
+ "object_store",
+ "proptest",
+ "reqwest",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
