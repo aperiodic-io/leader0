@@ -1621,11 +1621,11 @@ impl<X: Ext> Exporter<X> {
             let data = (self.get_object(&at, f.size).await).and_then(|got| {
                 got.with_context(|| format!("{}: a data file not in the store", f.rel))
             });
-            let read = |data: Bytes| rows_of_n(data, Some(self.cfg.columns.len()));
+            let read = data.and_then(|d| rows_of_n(d.1, Some(self.cfg.columns.len())));
             let charge = |rows: &[Row]| bounds::events_bytes(rows, &self.cfg.columns);
             let file = match least {
-                1 => Some(Some(self.read_alone(&p, data.and_then(|d| read(d.1)))?)),
-                _ => self.mergeable(&p, read(data?.1), &mut bytes, charge),
+                1 => Some(Some(self.read_alone(&p, read)?)),
+                _ => self.mergeable(&p, of_the_file(read)?, &mut bytes, charge),
             };
             let Some(file) = file else { continue };
             let Some(file) = file else { break };

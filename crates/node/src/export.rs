@@ -1666,6 +1666,14 @@ pub fn unreadable(e: &anyhow::Error) -> bool {
     !e.chain().any(|c| c.is::<object_store::Error>())
 }
 
+/// A read of a table's file, or what the file itself is refused for; a store's failure fails.
+pub fn of_the_file<T>(read: Result<T>) -> Result<Result<T>> {
+    match read {
+        Err(e) if !unreadable(&e) => Err(e),
+        read => Ok(read),
+    }
+}
+
 /// Whether a file holds rows of both sides of `floor`, by its oldest and newest epochs, and may
 /// be written again (`Exporter::mixed`).
 fn two_sided(
@@ -3005,10 +3013,8 @@ impl<X: Ext> Exporter<X> {
                 let read = self.read_file(&prefix, &path, f.size).await;
                 Some(Some(self.read_alone(&path, read)?))
             } else {
-                let at = Self::at(&prefix, &un_uri(&path).map_err(anyhow::Error::msg)?)?;
-                let (_, data) = (self.get_object(&at, f.size).await?)
-                    .with_context(|| format!("{path}: a file of the table not in the store"))?;
-                self.mergeable(&path, rows_of(data), &mut bytes, charge)
+                let read = of_the_file(self.read_file(&prefix, &path, f.size).await)?;
+                self.mergeable(&path, read, &mut bytes, charge)
             };
             let Some(file) = file else { continue };
             let Some(file) = file else { break };
@@ -5537,12 +5543,13 @@ mod model_export {
     /// waiting row again, the other files' deleted rows go, and other rows are exported.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_file_with_deleted_rows_that_does_not_read_is_left() {
-        for (format, how) in [("delta", 0), ("delta", 1), ("delta", 2)]
+        // (and where the node merges files too, once the partition holds enough)
+        for (format, how, compact) in ["delta", "iceberg"]
             .into_iter()
-            .chain([("iceberg", 0), ("iceberg", 1), ("iceberg", 2)])
+            .flat_map(|f| (0..3).flat_map(move |how| [(f, how, 0), (f, how, 3)]))
         {
             let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-            let node = open_merging(&dirs, format, 0).await;
+            let node = open_merging(&dirs, format, compact).await;
             // (two days: a file each, of both epochs)
             let append = async |epoch: u64, seq: u64| {
                 let log = LogId {
@@ -5571,13 +5578,13 @@ mod model_export {
                 _ => std::fs::remove_file(&bad).unwrap(),
             }
             node.deleted("s", 5, crate::store::now_ms());
-            for seq in [2, 4] {
+            for seq in [2, 4, 6, 8] {
                 append(5, seq).await;
                 node.export_pass_at(crate::store::now_ms()).await.unwrap();
             }
             std::fs::write(&bad, whole).unwrap();
-            let want = [1, 5, 5, 5, 5, 5, 5];
-            assert_eq!(epochs(dir, format).await, want, "{format} {how}");
+            let want = [vec![1], vec![5; 10]].concat();
+            assert_eq!(epochs(dir, format).await, want, "{format} {how} {compact}");
         }
     }
 

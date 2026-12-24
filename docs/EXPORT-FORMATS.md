@@ -89,8 +89,10 @@ is written again without the deleted ones, at the next pass, whatever `export.co
 (the file it replaces is deleted `compact_grace_ms` later). The agents' messages table does the
 same with a file of messages that deleted spans and others name. If a file it must read for this is
 damaged or gone, the node says so in its log once and leaves what it would replace as it is, deleted
-rows and all, until it restarts; the export goes on. In a cluster, the node that exports the stream
-does it.
+rows and all, until it restarts; the export goes on (the agents' export aside, where a damaged spans
+file shares its topic and day with a messages file of deleted or expired spans alone: as above, that
+stops the table). In a cluster, the node that exports the stream does it, so the rows wait while no
+node does.
 
 ## A compactor beside the nodes (Delta, prototype)
 

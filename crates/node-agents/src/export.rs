@@ -10,7 +10,8 @@ use bytes::Bytes;
 use leader0_node::addon::Addon;
 use leader0_node::export::{
     Action, Add, Column, ExportConfig, ExportKind, Exporter, File, KeyConfig, Kind, Layout,
-    Message, Part, Remove, Row, Source, State, Table, Val, encode, un_uri, unreadable, uri,
+    Message, Part, Remove, Row, Source, State, Table, Val, encode, of_the_file, un_uri, unreadable,
+    uri,
 };
 use leader0_node::node::{LocalNode, StreamConfig};
 use leader0_node::obj::Bucket;
@@ -534,15 +535,10 @@ async fn carried<A: Addon>(
 
 /// The messages of the file at `path` of the messages table at `prefix`.
 async fn read_messages(x: &X, prefix: &Path, path: &str, size: u64) -> Result<Vec<Message>> {
-    messages_of(messages_bytes(x, prefix, path, size).await?)
-}
-
-/// The bytes of the messages file at `path`, of `size` bytes, as the store gives them.
-async fn messages_bytes(x: &X, prefix: &Path, path: &str, size: u64) -> Result<Bytes> {
     let at = X::at(prefix, &un_uri(path).map_err(anyhow::Error::msg)?)?;
     let (_, bytes) = (x.get_object(&at, size).await?)
         .with_context(|| format!("{path}: a file of the table not in the store"))?;
-    Ok(bytes)
+    messages_of(bytes)
 }
 
 /// The messages the spans of `parts` name that their partitions (a topic and day each) do
@@ -786,8 +782,7 @@ pub async fn merge<A: Addon>(
         }
         // (as the spans' compaction: a file not read, or too big, left as it is)
         // (a store's failure fails the pass, which the next one tries again)
-        let bytes_of = messages_bytes(x, &prefix, &path, f.size).await?;
-        let read = messages_of(bytes_of);
+        let read = of_the_file(read_messages(x, &prefix, &path, f.size).await)?;
         let charge = |m: &[Message]| m.iter().map(message_bytes).sum();
         let Some(file) = x.mergeable(&path, read, &mut bytes, charge) else {
             continue;

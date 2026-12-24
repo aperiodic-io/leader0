@@ -1190,6 +1190,34 @@ async fn a_file_of_both_sides_that_does_not_read_stops_no_pass() {
     }
 }
 
+/// Why: a messages file that is gone is set aside by a merge as a damaged one is, and stops no
+/// pass: the node holds its hashes, and exports on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_sets_aside_a_messages_file_that_is_gone() {
+    let (data, table) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node = open_traces(data.path(), table.path()).await;
+    let url = format!("file://{}/messages", table.path().display());
+    let x = X::open_as(&serde_json::from_value(serde_json::json!({ "url": url })).unwrap());
+    let x = x.unwrap();
+    for n in 0..4 {
+        let log = LogId {
+            stream: "acme/c-9".into(),
+            writer: format!("w{n}"),
+            epoch: 1,
+        };
+        let m = serde_json::json!({ "role": "user", "content": format!("m{n}") });
+        append_spans(&node, &log, 0, &[call_span_of("c-9", n, &[m], &[])]).await;
+        node.export_pass_at(now_ms()).await.unwrap();
+        if n == 0 {
+            let t = x.read_log_table(x.prefix()).await.unwrap();
+            let first = un_uri(t.files.keys().next().unwrap()).unwrap();
+            std::fs::remove_file(table.path().join("messages").join(first)).unwrap();
+        }
+    }
+    let t = x.read_log_table(x.prefix()).await.unwrap();
+    assert_eq!(t.files.len(), 2, "the others merged");
+}
+
 /// Why (E5): `compact_files: 0` never compacts, `checkpoint_interval: 0` never checkpoints,
 /// and a compaction a delete overtook (the
 /// stream deleted after its files were read: `overtaken`) is dropped, its files still
