@@ -47,6 +47,7 @@ use crate::store::{
     Cursor, FLOORS, Kept, Recovery, Reserve, State, Store, encode_floor, floors_in,
 };
 
+use crate::timed::{Timed, Waits};
 use crate::wal::Wal;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -573,14 +574,17 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// Held while a client batch is deduplicated and queued to the log, so ids are claimed in
     /// log order: a batch whose duplicates were dropped is durable only after the batches that
     /// claimed them (the log commits in order and fences on any write error).
-    pub dedup: parking_lot::Mutex<Option<Streams>>,
+    /// None: no `dedup_window_ms`, and an append takes no lock for it.
+    pub dedup: Option<Timed<Streams>>,
     pub dedup_dropped: AtomicU64,
     /// Each log held at a gap, and when this node first saw it so (`leader0_logs_held_at_gap`).
     gaps: parking_lot::Mutex<HashMap<LogId, u64>>,
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
-    /// Compacted streams: key -> its newest event (see `Compacted`).
-    pub compact: parking_lot::Mutex<HashMap<String, Compact>>,
+    /// Compacted streams: key -> its newest event (see `Compacted`), each behind a lock of its
+    /// own. Which they are is the config's, fixed at the start: whether a stream is one is asked
+    /// without a lock, so an append to any other waits for no walk of the readers' positions.
+    pub compact: HashMap<String, Timed<Compact>>,
     /// This node's writer log for consumer-position commits (a new epoch per boot).
     pub pos_log: LogId,
     pub pos_seq: AtomicU64,
@@ -1961,6 +1965,11 @@ mod model_append_many;
 
 #[cfg(test)]
 mod props_private;
+
+/// Two threads appending at once, under shuttle's schedules: the dedup window's lock, the store's
+/// and the log's.
+#[cfg(all(test, shuttle))]
+mod model_shuttle;
 
 /// A standby collector's hash-only append (frame kind 15), removed in peer protocol 4.
 #[cfg(test)]

@@ -34,6 +34,7 @@ pub mod summary;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tier;
+pub mod timed;
 mod to_end;
 pub use leader0_wire::transport;
 pub mod wal;
