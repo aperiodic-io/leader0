@@ -620,9 +620,10 @@ const RUN: u32 = 8;
 
 /// What the handles of one database share.
 struct Shared {
-    db: redb::Database,
     /// The read that keeps the pages the last commits freed, and how many (`durable_in_runs`).
+    /// (Before `db`, so it ends before the database closes, which frees what it can.)
     freed: Mutex<Option<(u32, redb::ReadTransaction)>>,
+    db: redb::Database,
     /// Test fault injection: "summary:before_commit" fails a commit before it writes anything,
     /// "summary:after_commit" right after it is durable, "summary:read" every read.
     fail_at: Mutex<Option<&'static str>>,
@@ -888,15 +889,18 @@ impl Db {
         &self,
         tx: redb::WriteTransaction,
     ) -> std::result::Result<(), redb::CommitError> {
+        let r = self.fenced(tx.commit());
+        // (after it: a small write that committed before this one may begin its read only now)
         *lock(&self.s().freed) = None;
-        self.fenced(tx.commit())
+        r
     }
 
     /// `durable`, of a small write that comes again and again (an owned stream's copy): the
     /// pages the last `RUN` of them freed are used again all at once. A page freed is the next
     /// one written, one here and one there, each a write of the disk's own; many freed one
-    /// after the other are written side by side, in fewer. What it keeps is `RUN` small
-    /// writes' pages: a larger write (`durable`) lets them go.
+    /// after the other are written side by side, in fewer. What it keeps is the pages of `RUN`
+    /// commits, each of up to a group of streams' records: any other write (`durable`) lets
+    /// them go.
     pub(crate) fn durable_in_runs(
         &self,
         tx: redb::WriteTransaction,
@@ -906,7 +910,7 @@ impl Db {
         match &mut *freed {
             Some((n, _)) if *n < RUN => *n += 1,
             f => {
-                // (the one before ends first: its pages are free from the next write on)
+                // (the one before ends first: a read as old as it would keep its pages)
                 *f = None;
                 *f = self.redb().begin_read().ok().map(|r| (1, r));
             }
@@ -1407,7 +1411,7 @@ mod props {
     /// Why: a volume is sold by its writes a second, and an owned append's commit on the pages
     /// the one before it freed, scattered, took a quarter more of them than one at the file's
     /// end. Commits in runs write fewer stretches of the file than as many alone, keep the file
-    /// as bounded, and leave nothing kept to the next larger write.
+    /// bounded, and leave nothing kept past any other write.
     #[test]
     fn small_writes_in_runs_write_fewer_stretches_and_keep_the_file_bounded() {
         let written = |runs: bool| {
@@ -1442,12 +1446,15 @@ mod props {
                 "{} from {start} bytes",
                 before.len()
             );
+            let size = before.len();
             assert_eq!(lock(&db.s().freed).is_some(), runs);
             db.set_snapshots(&[("s".into(), vec![1])]).unwrap();
-            assert!(lock(&db.s().freed).is_none(), "a larger write keeps none");
-            stretches
+            assert!(lock(&db.s().freed).is_none(), "another write keeps none");
+            (stretches, size)
         };
-        let (alone, runs) = (written(false), written(true));
+        let ((alone, size), (runs, kept)) = (written(false), written(true));
+        // (561 KB, 143 alone; 18 MB with a read that never ends)
+        assert!(kept <= 1 << 20, "{kept} bytes in runs, {size} alone");
         assert!(
             runs * 10 <= alone * 9,
             "{runs} stretches in runs, {alone} alone"
