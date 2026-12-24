@@ -15,7 +15,7 @@ on:
 # (a labelled pull request's gate is perf-label.yml's: the run its `paths` start here skips its
 # job, in a group of its own, so it cancels nothing)
 concurrency:
-  group: perf-gate-${{ github.ref }}${{ !inputs.labelled && contains(github.event.pull_request.labels.*.name, 'perf') && '-skipped' || '' }}
+  group: perf-gate-${{ github.ref }}${{ !inputs.labelled && contains(github.event.pull_request.labels.*.name, 'perf') && '-skipped' || !inputs.labelled && github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 permissions: { contents: read }
 env:

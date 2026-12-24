@@ -143,6 +143,9 @@ def undrafted(text, light=()):
         left.append("types: ready_for_review")
     if "run-name: \"${{ github.event.pull_request.draft && 'draft: " not in text:
         left.append("run-name")
+    # (a run of a draft that is run again would end the whole run of the same head, now ready)
+    if not re.search(r"^  group: .*github\.event\.pull_request\.draft && '-draft'", text, re.M):
+        left.append("concurrency: a draft's group")
     return left
 
 
