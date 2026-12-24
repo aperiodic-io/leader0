@@ -3408,16 +3408,9 @@ mod model_owner_shrunk {
     async fn nodes_new_to_a_stream_take_the_log_of_one_retention_emptied() {
         let stream = "shrunk/emptied";
         let c = cluster_of(5, 3).await;
-        let adopt = async |v: u64, on: &[usize]| {
-            for i in 0..5 {
-                let mut l = listed(&c, v, on, 3);
-                l.rules.scheme = 2;
-                l.rules.owned = [("shrunk/*".to_string(), true)].into();
-                let took = c.nodes[i].adopt_list(l.version, l.nodes, l.rules).await;
-                assert!(took.unwrap());
-            }
-        };
-        adopt(1, &[0, 1, 2]).await;
+        for i in 0..5 {
+            on_owned(&c, i, 1, &[0, 1, 2]).await;
+        }
         settle(&c, &[0, 1, 2, 3, 4]).await;
         for i in 0..3 {
             promise(&c, i, stream, 1).await;
@@ -3426,11 +3419,139 @@ mod model_owner_shrunk {
         for i in 0..3 {
             trimmed(&c, i, stream, &[(1, 0)], 1).await;
         }
-        adopt(2, &[0, 3, 4]).await;
+        for i in 0..5 {
+            on_owned(&c, i, 2, &[0, 3, 4]).await;
+        }
         settle(&c, &[3, 4]).await;
         c.nodes[0].shutdown().await;
         let next = Owner::takeover_on(c.mc.clone(), 3, stream, 9).await;
         assert_eq!(next.unwrap().len(), 1, "numbers over event 0");
+    }
+
+    /// Why (OwnedSettle rule `forgets_blank`, `MC_owned_settle_away_emptied_counts`): the one node
+    /// that has a stream's event is silent, another lost it with its disk, and the third was down for
+    /// all of it: no node that answers names the stream, of an owned class, so the settle waits for
+    /// nothing. A claim is refused all the same till the silent one is back, and then numbers on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_no_node_that_answers_heard_of_is_not_claimed_without_the_one_that_has_it() {
+        let stream = "shrunk/unheard";
+        let mut c = cluster_of(4, 3).await;
+        for i in 0..4 {
+            on_owned(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &[0, 1, 2, 3]).await;
+        c.nodes[0].shutdown().await;
+        for i in [1, 2] {
+            promise(&c, i, stream, 1).await;
+        }
+        write(&c, &[1, 2], stream, 1, &[(1, 0)], 0).await;
+        for i in [1, 2] {
+            c.nodes[i].shutdown().await;
+        }
+        c.cfgs[1].data_dir = c.cfgs[1].data_dir.with_extension("new");
+        for i in [0, 1] {
+            reopen(&mut c, i).await;
+            c.nodes[i].repair_pass().await;
+        }
+        for i in [0, 1, 3] {
+            on_owned(&c, i, 2, &[0, 1, 3]).await;
+        }
+        settle_in_time(&c, &[0, 1, 3]).await;
+        let next = Owner::takeover_on(c.mc.clone(), 3, stream, 9).await;
+        assert!(next.is_err(), "claimed beside node 2's event 0");
+        reopen(&mut c, 2).await;
+        claimed_at(&c, &[2, 0, 1, 3], 3, stream, 1).await;
+    }
+
+    /// Why (OwnedSettle rule `fresh_forgets`, `MC_owned_settle_away_joiner_forgot`): both nodes of a
+    /// stream are silent as two empty ones take their place. Those were told the list before, so they
+    /// claim no stream of its silent nodes till these are back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nodes_that_join_claim_no_stream_whose_nodes_are_all_silent() {
+        let mut c = cluster_of(5, 2).await;
+        for i in 0..5 {
+            on_nodes(&c, i, 1, &[0, 1, 2], 2).await;
+        }
+        settle(&c, &[0, 1, 2, 3, 4]).await;
+        let (list, before) = (listed(&c, 2, &[2, 3, 4], 2), listed(&c, 1, &[0, 1, 2], 2));
+        // (each list places the stream on two of its three nodes)
+        let on = |of: &[u32], s: &str| {
+            let nodes: Vec<(u32, &str)> = of
+                .iter()
+                .map(|&i| (i, &*c.cfgs[i as usize].domain))
+                .collect();
+            let mut on = leader0_cluster::placement::nodes_of(s, &nodes, 2);
+            on.sort_unstable();
+            on
+        };
+        let stream = (0..500)
+            .map(|k| format!("shrunk/{k}"))
+            .find(|s| on(&[0, 1, 2], s) == [0, 1] && on(&[2, 3, 4], s) == [3, 4]);
+        let stream = &stream.unwrap();
+        for i in [0, 1] {
+            promise(&c, i, stream, 1).await;
+        }
+        write(&c, &[0, 1], stream, 1, &[(1, 0)], 0).await;
+        for i in [0, 1, 3, 4] {
+            c.nodes[i].shutdown().await;
+        }
+        for i in [3, 4] {
+            c.cfgs[i].data_dir = c.cfgs[i].data_dir.with_extension("new");
+            c.cfgs[i].peers.retain(|p| p.id >= 2);
+            reopen(&mut c, i).await;
+        }
+        let place = Control::Place {
+            version: 2,
+            nodes: list.nodes,
+            rules: list.rules,
+            before: Some(Box::new(before)),
+        };
+        for i in [2, 3, 4] {
+            c.mc.control(i, &place).await.unwrap();
+        }
+        settle_in_time(&c, &[2, 3, 4]).await;
+        let next = Owner::takeover_on(c.mc.clone(), 3, stream, 9).await;
+        assert!(next.is_err(), "claimed beside event 0 of nodes 0 and 1");
+        for i in [0, 1] {
+            reopen(&mut c, i).await;
+        }
+        claimed_at(&c, &[0, 1, 2, 3, 4], 3, stream, 1).await;
+    }
+
+    /// Node `i` goes by list `v` of the nodes `on`, three copies, the streams `shrunk/` of an owned class.
+    async fn on_owned(c: &Cluster, i: usize, v: u64, on: &[usize]) {
+        let mut l = listed(c, v, on, 3);
+        l.rules.scheme = leader0_cluster::proto::PLACEMENT_SCHEME_OWNED;
+        l.rules.owned = [("shrunk/*".to_string(), true)].into();
+        let took = c.nodes[i].adopt_list(l.version, l.nodes, l.rules).await;
+        assert!(took.unwrap());
+    }
+
+    /// `settle`, of nodes just started again: a peer's connection may need another pass.
+    async fn settle_in_time(c: &Cluster, on: &[usize]) {
+        let end = std::time::Instant::now() + PATIENCE;
+        for &i in on {
+            while !settles(c, i).await {
+                assert!(std::time::Instant::now() < end, "node {i} has not settled");
+                c.nodes[i].repair_pass().await;
+                c.nodes[i].hand_off().await;
+            }
+        }
+    }
+
+    /// Node `by` claims `stream` once the nodes `up` have met, and numbers on from `len`.
+    async fn claimed_at(c: &Cluster, up: &[usize], by: usize, stream: &str, len: u64) {
+        let end = std::time::Instant::now() + PATIENCE;
+        for epoch in 10.. {
+            for &i in up {
+                c.nodes[i].repair_pass().await;
+                c.nodes[i].hand_off().await;
+            }
+            match Owner::takeover_on(c.mc.clone(), by, stream, epoch).await {
+                Ok(o) => return assert_eq!(o.len(), len, "numbers over an event"),
+                Err(e) => assert!(std::time::Instant::now() < end, "{e:#}"),
+            }
+        }
     }
 
     /// Nodes 1 and 2, left out by list 2, handed all they held off and are gone for good.

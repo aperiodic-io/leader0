@@ -97,6 +97,13 @@
 //!   once as many of the stream's other nodes settled as are in every majority with it
 //!   (`Node::before_ended`). Off, it names that list to owners, whose appends then need nodes that
 //!   may be gone for good (`Serves`).
+//! - `forgets_blank` (only with `away` and `wipes`): a node that settles without some of the old list
+//!   counts with them those that lost their disks, till every one of the former is back (`Forgot`).
+//!   Off, two that stay, one that never heard of the stream and one that lost it, settle as no node
+//!   that answers names it, and own it beside what the silent one holds.
+//! - `fresh_forgets` (only with `away`): so does a node that came with nothing, of the list before it
+//!   came, unless every other settled already (`Node::settled_without`). Off, a joiner claims a stream most
+//!   of whose nodes are silent.
 //! - `sources_go_by`: a copy is taken only of a node heard to go by the list: one still on the
 //!   old list may take the owner's next write after.
 
@@ -144,6 +151,8 @@ struct Rules {
     emptied_looks: bool,
     before_ends: bool,
     asks_streams: bool,
+    forgets_blank: bool,
+    fresh_forgets: bool,
 }
 
 const ALL: Rules = Rules {
@@ -165,6 +174,8 @@ const ALL: Rules = Rules {
     emptied_looks: true,
     before_ends: true,
     asks_streams: true,
+    forgets_blank: true,
+    fresh_forgets: true,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -203,8 +214,11 @@ struct Node {
     dead: bool,
     went: bool,
     saw_dead: bool,
-    /// With `away`: the nodes it settled without.
+    /// With `away`: the nodes it settled without, and those it heard that came with nothing.
     forgot: u8,
+    blanks: u8,
+    /// With `away`: it lost its disk (`emptied`, and once it settled).
+    lost_disk: bool,
     /// With `trims`: a node new to the stream was handed a log, whichever owner's.
     handed: bool,
     /// Its disk was lost, and it came back empty, on its config's list; till it settled.
@@ -349,15 +363,17 @@ impl OwnedSettle {
     /// Whether node `n` knows the stream: it promised it, or holds some of it.
     fn knows(&self, s: &State, n: usize) -> bool {
         let c = &s.nodes[n];
-        let older = (self.old & !self.away) & 1 << n != 0 && !c.released;
+        let lost = c.emptied || c.lost_disk;
+        let older = (self.old & !self.away) & 1 << n != 0 && !c.released && !lost;
         older || c.batch || c.log || c.fenced()
     }
 
     /// Node `n` settled without more than half of the stream's earlier nodes, and they are not
     /// back (`Node::meet_forgotten`: a node that is has handed off what it held).
     fn forgot_most(&self, s: &State, n: usize) -> bool {
-        let gone = nodes(s.nodes[n].forgot).filter(|&m| !s.nodes[m].released);
-        gone.count() as u32 * 2 > self.old.count_ones()
+        let c = &s.nodes[n];
+        let gone = nodes(c.forgot).filter(|&m| !s.nodes[m].released).count() as u32;
+        gone > 0 && (gone + c.blanks.count_ones()) * 2 > self.old.count_ones()
     }
 
     /// The nodes node `n` takes for the stream's earlier ones, and those it asks.
@@ -375,8 +391,10 @@ impl OwnedSettle {
     /// `Node::forgot_none_of` keeps claims off, which is not here (OwnedConfig `forget_refuses`).
     fn heard_enough(&self, s: &State, n: usize, from: u8, of: u8) -> bool {
         let bit = 1u8 << n;
-        // (it asks no one for a stream it does not know: every node of its list goes by it)
-        if self.away != 0 && !self.knows(s, n) {
+        // (it asks no one for a stream that neither it nor any that answers knows: every node of its
+        // list goes by it)
+        let named = self.r.asks_streams && nodes(from).any(|m| self.knows(s, m));
+        if self.away != 0 && !self.knows(s, n) && !named {
             return self.new & !bit & !from == 0;
         }
         if !self.r.asks_unheld && !self.gained(n) && !s.nodes[n].batch {
@@ -452,6 +470,7 @@ impl Model for OwnedSettle {
         if self.away != 0 {
             for c in &mut t.nodes {
                 c.forgot = nodes(c.forgot).fold(0, |a, n| a | 1 << now[n]);
+                c.blanks = nodes(c.blanks).fold(0, |a, n| a | 1 << now[n]);
             }
         }
         t
@@ -484,6 +503,7 @@ impl Model for OwnedSettle {
                 t.wiped = true;
                 t.nodes[n] = Node {
                     emptied: true,
+                    lost_disk: self.away != 0,
                     adopted: c.adopted && self.r.emptied_looks,
                     took: c.took && s.acked,
                     marked: c.marked && s.ckpt,
@@ -654,9 +674,16 @@ impl Model for OwnedSettle {
                 }
                 let has = |f: fn(&Node) -> bool| nodes(from).any(|m| f(&s.nodes[m]));
                 let mut t = *s;
-                // (one that joins knows none of the earlier lists)
-                if self.away != 0 && !self.gained(n) {
-                    t.nodes[n].forgot = self.old & !self.new & !from;
+                // (one that joins knows the list before by what it was given)
+                let others = Self::mask(s, |c| c.settled) & self.new;
+                let last = others != 0 && others | bit == self.new;
+                let fresh = self.gained(n) || c.emptied;
+                if self.away != 0 && (!fresh || self.r.fresh_forgets && !last) {
+                    let d = &mut t.nodes[n];
+                    d.forgot = self.old & !self.new & !from;
+                    if self.r.forgets_blank && d.forgot != 0 {
+                        d.blanks = self.old & (from | bit) & Self::mask(s, |c| c.lost_disk);
+                    }
                 }
                 if self.r.look_first {
                     let d = &mut t.nodes[n];
@@ -808,6 +835,16 @@ fn away(r: Rules, old: u8, new: u8, away: u8) -> CheckResult {
         old,
         new,
         away,
+    })
+}
+
+/// `away`, where a node of the old list may lose its disk too.
+fn away_wipes(r: Rules, old: u8, new: u8, away: u8) -> CheckResult {
+    let run = plain(r, old, new);
+    check_safety(&OwnedSettle {
+        wipes: true,
+        away,
+        ..run
     })
 }
 
@@ -1142,11 +1179,26 @@ pub fn cases() -> Vec<Case> {
         lost("owned_settle/MC_owned_settle_away_forgot", || {
             away(off(|r| r.forgot_most = false), ABC, A, A)
         }),
-        // (one that joins knows of no node the others settled without, and claims without it: not
-        // covered, spec/OWNED-CONFIG.md §4)
-        lost("owned_settle/MC_owned_settle_away_joiner", || {
+        // (one that joins alone, B and C silent)
+        holds("owned_settle/MC_owned_settle_away_joiner", || {
             away(ALL, ABC, 0b01000, A)
         }),
+        lost("owned_settle/MC_owned_settle_away_joiner_forgot", || {
+            away(off(|r| r.fresh_forgets = false), ABC, 0b01000, A)
+        }),
+        // (and B lost its disk since)
+        holds("owned_settle/MC_owned_settle_away_emptied", || {
+            away_wipes(ALL, ABC, AB, A)
+        }),
+        lost("owned_settle/MC_owned_settle_away_emptied_counts", || {
+            away_wipes(off(|r| r.forgets_blank = false), ABC, AB, A)
+        }),
+        Case {
+            nightly: true,
+            ..holds("owned_settle/MC_owned_settle_away_emptied_replace", || {
+                away_wipes(ALL, ABC, ABD, A)
+            })
+        },
     ]
 }
 
@@ -1318,7 +1370,7 @@ mod tests {
 
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
-    const FAST: [(&str, usize); 41] = [
+    const FAST: [(&str, usize); 42] = [
         ("owned_settle/MC_owned_settle_late_replace_all", 9216),
         ("owned_settle/MC_owned_settle_late_replace_pair", 79028),
         ("owned_settle/MC_owned_settle_late_before_named", 1178),
@@ -1337,7 +1389,8 @@ mod tests {
         ("owned_settle/MC_owned_settle_classed_unasked", 4945),
         ("owned_settle/MC_owned_settle_away_single", 73106),
         ("owned_settle/MC_owned_settle_away_forgot", 21149),
-        ("owned_settle/MC_owned_settle_away_joiner", 33033),
+        ("owned_settle/MC_owned_settle_away_joiner_forgot", 31271),
+        ("owned_settle/MC_owned_settle_away_joiner", 352944),
         ("owned_settle/MC_owned_settle_unheld", 16390),
         ("owned_settle/MC_owned_settle_dies_replace_all", 19934),
         ("owned_settle/MC_owned_settle_dies_replace_all_ckpt", 21802),
@@ -1370,7 +1423,7 @@ mod tests {
 
     /// The others (CI's models job runs them, built with optimisation:
     /// `cargo test --release -p leader0-models -- --include-ignored`).
-    const BIG: [(&str, usize); 26] = [
+    const BIG: [(&str, usize); 28] = [
         ("owned_settle/MC_owned_settle_late_raise_pair", 1123842),
         ("owned_settle/MC_owned_settle_emptied_shrink", 151258),
         ("owned_settle/MC_owned_settle_emptied_raise", 84334),
@@ -1380,7 +1433,9 @@ mod tests {
         ("owned_settle/MC_owned_settle_trims_older_handed", 4323297),
         ("owned_settle/MC_owned_settle_classed_raise_pair", 1245372),
         ("owned_settle/MC_owned_settle_away_even", 845188),
-        ("owned_settle/MC_owned_settle_away_replace", 785000),
+        ("owned_settle/MC_owned_settle_away_emptied", 584820),
+        ("owned_settle/MC_owned_settle_away_emptied_counts", 1),
+        ("owned_settle/MC_owned_settle_away_replace", 1747668),
         ("owned_settle/MC_owned_settle_dies_trimmed", 373127),
         ("owned_settle/MC_owned_settle_dies_ckpt", 440913),
         ("owned_settle/MC_owned_settle_dies_older_refused", 222492),

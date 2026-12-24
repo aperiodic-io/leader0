@@ -533,7 +533,9 @@ mod model_list_streams {
         // (what it holds looked at since, or it does not settle: `record_handed_off`)
         n.look.store(false, Ordering::Release);
         for _ in 0..2 {
-            n.record_handed_off(&now, &[1]).await.unwrap();
+            n.record_handed_off(&now, &[1], &Default::default())
+                .await
+                .unwrap();
             assert!(named(now.ask_key, true).await.is_empty());
             assert!(n.goes_by(false).before.is_none());
             assert_eq!(ids(&n.goes_by(true).before.unwrap()), [0, 1]);
@@ -562,7 +564,9 @@ mod model_list_streams {
         );
         assert_eq!(n.goes_by(true).lists[1].version, 0, "its config's");
         n.look.store(false, Ordering::Release);
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], &Default::default())
+            .await
+            .unwrap();
         assert_eq!(ids(&n.goes_by(true).before.unwrap()), [0, 1]);
     }
 

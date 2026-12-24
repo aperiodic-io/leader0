@@ -2037,7 +2037,7 @@ mod props_since {
                    Listed { version: 6, nodes, rules }
                };
                let mut lost = Forgot::default();
-               lost.add(&[40], &[listed(forgot)]);
+               lost.add(&[40], &BTreeMap::from([(1, 7)]), &[listed(forgot)]);
                let list = listed(now);
                let f = PlacementFile {
     came: None,
@@ -2098,19 +2098,22 @@ mod props_since {
            /// config's list, version 0, says nothing by its classes).
            #[test]
            fn a_node_keeps_which_nodes_it_settled_without_till_it_hears_them(
-               steps in prop::collection::vec(
+               steps in prop::collection::vec((
                    // (a settle's lists, one or two; the nodes silent, or met)
                    (prop::collection::vec((0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>()), 1..3), 0u32..64, any::<bool>()),
-                   1..8,
+                   // (a node that came with nothing, and `Came::until`, by the nodes that answer)
+                   prop::collection::btree_map(0u32..6, prop_oneof![0u64..4, Just(u64::MAX)], 0..4),
+                   ), 1..8,
                ),
            ) {
                let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
                let mut forgot = Forgot::default();
                // (the reference: each list settled from with a silent node of it, and the silent)
                let (mut kept, mut silent) = (Vec::<Listed>::new(), BTreeSet::<u32>::new());
-               // (and each settle's own: its list, and which of its silent are not heard since)
-               let mut each = Vec::<(Listed, BTreeSet<u32>)>::new();
-               for (lists, bits, settles) in steps {
+               // (and each settle's own: its list, and which of its silent are not heard since, and
+               // those that came with nothing after it)
+               let mut each = Vec::<(Listed, BTreeSet<u32>, BTreeSet<u32>)>::new();
+               for ((lists, bits, settles), came) in steps {
                    let some: Vec<u32> = (0..6).filter(|i| bits >> i & 1 == 1).collect();
                    if settles {
                        let since: Vec<Listed> = lists.iter().map(|(version, on, classed)| {
@@ -2125,15 +2128,20 @@ mod props_since {
                        // (a node asks only those its lists name)
                        let named = |id: &u32| lists.iter().any(|l| l.1.contains(id));
                        let some: Vec<u32> = some.into_iter().filter(named).collect();
-                       forgot.add(&some, &since);
+                       forgot.add(&some, &came, &since);
                        for (l, (_, on, _)) in since.into_iter().zip(&lists) {
                            let gone: BTreeSet<u32> = some.iter().copied().filter(|id| on.contains(id)).collect();
                            if gone.is_empty() {
                                continue;
                            }
-                           match each.iter_mut().find(|(k, _)| *k == l) {
-                               Some((_, of)) => of.extend(&gone),
-                               None => each.push((l.clone(), gone)),
+                           let after = |id: &&u32| l.version > 0 && came.get(id).is_some_and(|v| *v > l.version);
+                           let blank: BTreeSet<u32> = on.iter().filter(after).copied().collect();
+                           match each.iter_mut().find(|(k, ..)| *k == l) {
+                               Some((_, of, blanks)) => {
+                                   of.extend(&gone);
+                                   blanks.extend(&blank);
+                               }
+                               None => each.push((l.clone(), gone, blank)),
                            }
                            kept.push(l);
                        }
@@ -2142,7 +2150,8 @@ mod props_since {
                        forgot.strike(&some);
                        silent.retain(|id| !some.contains(id));
                        kept.retain(|l| l.nodes.iter().any(|n| silent.contains(&n.id)));
-                       each.iter_mut().for_each(|(_, of)| of.retain(|id| !some.contains(id)));
+                       each.retain(|(l, ..)| l.nodes.iter().any(|n| silent.contains(&n.id)));
+                       each.iter_mut().for_each(|(_, of, _)| of.retain(|id| !some.contains(id)));
                    }
                    prop_assert_eq!(forgot.nodes.iter().copied().collect::<BTreeSet<_>>(), silent.clone());
                    prop_assert_eq!(forgot.lists.is_empty(), silent.is_empty(), "lists kept for no node");
@@ -2154,11 +2163,12 @@ mod props_since {
                        prop_assert_eq!(got.is_some(), want, "{}", stream);
                        prop_assert!(got.is_none_or(|id| silent.contains(&id)));
                        // (OwnedSettle rule `forgot_most`: whatever the list owns, and of one settle's
-                       // silent nodes alone)
-                       let most = each.iter().find(|(l, of)| {
-                           let on = placed_by(stream, &l.nodes, &l.rules);
-                           let gone = on.iter().filter(|id| of.contains(id)).count();
-                           gone > on.len() - gone
+                       // silent nodes alone; `forgets_blank`: beside one, of those that lost their
+                       // disks)
+                       let most = each.iter().find(|(l, of, blanks)| {
+                           let on: BTreeSet<u32> = placed_by(stream, &l.nodes, &l.rules).into_iter().collect();
+                           let gone = on.iter().filter(|id| of.union(blanks).any(|g| g == *id)).count();
+                           !on.is_disjoint(of) && gone > on.len() - gone
                        });
                        prop_assert_eq!(forgot.most_of(stream).is_some(), most.is_some(), "{}", stream);
                    }
@@ -2282,9 +2292,20 @@ mod model_forgot {
         let (n, _back) = node(d.path()).await;
         *n.asked_by.lock() = Ids::from([1, 2]);
         let said = || buf.text().contains("settled without nodes");
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], &BTreeMap::new())
+            .await
+            .unwrap();
         assert!(!said() && asked(&n) == Ids::from([1, 2]));
-        n.record_handed_off(&n.members(), &[2]).await.unwrap();
+        // (from a list that names it: its config's)
+        let m = n.members();
+        *n.since.lock() = vec![Listed {
+            version: 0,
+            nodes: m.nodes.clone(),
+            rules: m.rules.clone(),
+        }];
+        n.record_handed_off(&n.members(), &[2], &BTreeMap::new())
+            .await
+            .unwrap();
         assert!(said(), "{}", buf.text());
         assert_eq!(asked(&n), Ids::from([1]));
     }
@@ -2640,9 +2661,11 @@ mod model_settle_order {
         assert!(e.contains("peer 1's owned streams"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], &BTreeMap::new())
+            .await
+            .unwrap();
         // (the peer is still gone: asked, it would fail the pull)
-        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        assert!(n.pull_copies(&sources).await.unwrap().0.is_empty());
     }
 
     /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
@@ -2683,10 +2706,12 @@ mod model_settle_order {
         };
         // (a list since that placed the stream on the same two nodes)
         *n.since.lock() = listed(1, nodes.clone());
-        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        assert!(n.pull_copies(&sources).await.unwrap().0.is_empty());
         // (now on node 0 alone, and before on it and node 6)
         let me: Vec<Member> = nodes.into_iter().filter(|m| m.id == 0).collect();
-        assert!(n.adopt(2, me.clone()).await.unwrap());
+        for n in [&n, &peer.node] {
+            assert!(n.adopt(2, me.clone()).await.unwrap());
+        }
         let six = Member {
             group: None,
             id: 6,
@@ -2695,7 +2720,7 @@ mod model_settle_order {
         };
         let before: Vec<Member> = me.into_iter().chain([six]).collect();
         *n.since.lock() = listed(1, before.clone());
-        assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+        assert!(n.pull_copies(&sources).await.unwrap().0.is_empty());
         assert!(!peer.gone.load(Ordering::Acquire), "asked for a copy");
         *n.since.lock() = listed(0, before);
         let _ = n.pull_copies(&sources).await;
@@ -3373,7 +3398,7 @@ mod model_settle_order {
         *peer.node.since.lock() = of(&[1, 6, 7]);
         let sources = n.members().peers.clone();
         *n.since.lock() = of(&[0]);
-        let took = n.pull_copies(&sources).await.unwrap();
+        let took = n.pull_copies(&sources).await.unwrap().0;
         assert!(
             matches!(&took[..], [Control::Own { acked: 2, .. }]),
             "{took:?}"
@@ -3424,14 +3449,18 @@ mod model_settle_order {
         assert!(e.to_string().contains("the list of nodes changed"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
-        n.record_handed_off(&other, &[]).await.unwrap();
+        n.record_handed_off(&other, &[], &BTreeMap::new())
+            .await
+            .unwrap();
         let copy = n.local.owned_control(Control::Owned {
             stream: STREAM.into(),
         });
         let acked = matches!(copy.await, Ok(ControlResp::Copy { acked: 0, .. }));
         assert!(acked, "took a copy asked for under another list");
         assert!(!n.handed_off.load(Ordering::Acquire), "settled");
-        n.record_handed_off(&m, &[]).await.unwrap();
+        n.record_handed_off(&m, &[], &BTreeMap::new())
+            .await
+            .unwrap();
         assert!(n.handed_off.load(Ordering::Acquire));
     }
 }
@@ -8873,11 +8902,15 @@ mod model_acked {
         let n = linked_pair(dir.path()).await.swap_remove(0);
         let nodes = n.members().nodes.clone();
         assert!(n.adopt(1, nodes).await.unwrap());
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], &BTreeMap::new())
+            .await
+            .unwrap();
         assert!(!n.handed_off.load(Ordering::Acquire), "settled unlooked");
         // (what a pass does first)
         n.look.store(false, Ordering::Release);
-        n.record_handed_off(&n.members(), &[]).await.unwrap();
+        n.record_handed_off(&n.members(), &[], &BTreeMap::new())
+            .await
+            .unwrap();
         assert!(n.handed_off.load(Ordering::Acquire));
     }
 
@@ -10957,6 +10990,7 @@ pub(crate) fn empty_peer_answer(asked: &[u8]) -> Option<Bytes> {
                 since: vec![],
                 // (newer than the asker's: it does not know that one's digest)
                 list: (u64::MAX, 0),
+                came: 0,
                 next: None,
             };
             Some(Bytes::from(serde_json::to_vec(&none).unwrap()))

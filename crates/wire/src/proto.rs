@@ -2174,6 +2174,9 @@ pub enum ControlResp {
         /// another list than the asker's, and no newer one, may be new to a stream by the
         /// asker's, and does not say so.
         list: (u64, u64),
+        /// The node came with nothing, joined or on an empty disk, and is no witness of what the
+        /// nodes of a list of a version below this one held (0: it is one of every list).
+        came: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<String>,
     },

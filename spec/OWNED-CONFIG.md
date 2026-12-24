@@ -206,10 +206,14 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_gained_only_single` | ABC → A | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_unheld` | ABC → A | `asks_unheld` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_away_single` | ABC → A, A down for the older claims | none | holds, 73,106 |
-| `MC_owned_settle_away_replace` | ABC → AD, A down for the older claims | none | holds, 785,000 |
+| `MC_owned_settle_away_replace` | ABC → AD, A down for the older claims | none | holds, 1,747,668 |
 | `MC_owned_settle_away_even` | ABCD → A, A down for the older claims | none | holds, 845,188 |
 | `MC_owned_settle_away_forgot` | ABC → A, A down for the older claims | `forgot_most` (the code as it was) | `NoLostAck` |
-| `MC_owned_settle_away_joiner` | ABC → D, A down for the older claims | none: a known limit (§4) | `NoLostAck` |
+| `MC_owned_settle_away_joiner` | ABC → D, A down for the older claims | none | holds, 352,944 |
+| `MC_owned_settle_away_joiner_forgot` | ABC → D, A down for the older claims | `fresh_forgets` | `NoLostAck` |
+| `MC_owned_settle_away_emptied` | ABC → AB, A down for the older claims, a disk lost | none | holds, 584,820 |
+| `MC_owned_settle_away_emptied_replace` (nightly) | ABC → ABD, the same | none | holds, 17,856,760 |
+| `MC_owned_settle_away_emptied_counts` | ABC → AB, the same | `forgets_blank` | `NoLostAck` |
 | `MC_owned_settle_early_pull` | ABC → A | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_raise` | ABC → ABCDE | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_one_new` | ABC → D | `fresh_pull` (the code as it was) | `NoLostAck` |
@@ -389,9 +393,19 @@ settled from that list, are not back (`Node::forgot_none_of`, `Forgot::most_of`)
 alone: nodes replaced one after the other were each heard enough of
 (`nodes_replaced_one_after_the_other_keep_no_claim_out`). It costs such a stream its claims till half
 of its nodes, empty ones in the lost ones' place included, are back; the settle waits for none. Of a
-stream with one copy its lost node is all of them. Two limits. A node that joined after knows no list
-but its config's, by which the stream may have been elsewhere: a claim whose every promise is of
-such nodes still misses the events (`MC_owned_settle_away_joiner`). And a config's list counts as any
+stream with one copy its lost node is all of them.
+
+No node that answers need name the stream, so the settle records two things more. Beside the silent nodes
+of a list, those that answered and came with nothing after it, by their own word (`Fences`' `came`,
+`Came::until`): they count with the silent ones till every one of these is back (`forgets_blank`,
+`MC_owned_settle_away_emptied_counts`). And a node that came with nothing itself records the silent nodes
+of the list before it came (`fresh_forgets`, `MC_owned_settle_away_joiner_forgot`;
+`Node::settles_from`), unless every other node of its list has settled: enough of those refuse then,
+where there was reason to.
+
+Two limits. A node that joins once the others settled does not know whom they settled without: a claim
+whose every promise is of such nodes, as of a stream of one copy on the last to join, misses what the
+silent ones hold. And a config's list counts as any
 other (`Forgot::most_of`), though it may be older than the cluster's: before the first `place` it is
 the cluster's, and a node cannot tell. An empty node started on a config that names nodes replaced
 since refuses their streams till it hears them, or empty ones in their place.
