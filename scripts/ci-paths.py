@@ -2,13 +2,17 @@
 """The workflows' `paths` (ci.yml, models.yml) leave no file of the repository unchecked: ci.yml
 runs for every file that scripts/docs-only.sh does not call documentation, but the models' own
 sources, which models.yml runs for, and the scripts that pr.yml alone runs; perf-gate.yml runs for every crate its binaries are built
-from; and release.yml's dry run is left out only for what no release ships.
+from; release.yml's dry run is left out only for what no release ships; and a draft pull request
+runs none of them but ci.yml's lint.
 
 usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py test            # and its own check: a pattern that leaves a file out is caught
        scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
+       scripts/ci-paths.py packages <range>  # the packages whose build holds a change
+       scripts/ci-paths.py inputs <package>  # a hash of what decides its proofs' result
        scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
 """
+import hashlib
 import json
 import re
 import subprocess
@@ -54,9 +58,9 @@ def unchecked(ci, models, files):
     return [f for f in files if not is_docs(f) and not runs(ci, f) and not runs(models, f) and not by_pr(f)]
 
 
-def closure(roots, dev=()):
+def closure(roots, dev=(), optional=False):
     """The directories of the crates that a default-feature build of `roots` compiles (of `dev`'s
-    too: their dev-dependencies)."""
+    too: their dev-dependencies; `optional`: with whatever features)."""
 
     def on(features):
         """The optional dependencies that the default feature turns on."""
@@ -77,7 +81,7 @@ def closure(roots, dev=()):
             elif name in ("dependencies", "build-dependencies") or dev and name == "dev-dependencies":
                 for n, d in table.items():
                     d = d if isinstance(d, dict) else {}
-                    if not d.get("optional") or n in enabled:
+                    if optional or not d.get("optional") or n in enabled:
                         yield d.get("package", n)
 
     files = subprocess.run(["git", "ls-files", "crates/*/Cargo.toml", "clients/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split()
@@ -108,11 +112,72 @@ def released(file):
         return any(file.startswith(d) for d in shipped)
     if file.startswith(".github/"):
         return file in (".github/workflows/release.yml", ".github/workflows/cut-release.yml")
-    return not by_pr(file) and not file.startswith(("changelog.d/", "docs/", "spec/", "jepsen/", "fuzz/", "bench/", "integrations/"))
+    return not by_pr(file) and not file.startswith(("AGENTS.md", "CONTRIBUTING.md", "changelog.d/", "docs/", "spec/", "jepsen/", "fuzz/", "bench/", "integrations/"))
 
 
 def changed(range):
     return subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", range], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
+
+
+def packages(files):
+    """The packages to test for a change: those whose build, their tests' too, compiles a changed
+    crate's directory; every one for what decides them all. (Not the models: models.yml's.)"""
+    names = {}
+    for f in subprocess.run(["git", "ls-files", "crates/*/Cargo.toml", "clients/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split():
+        if f.count("/") > 2:
+            continue  # (the S3 stand-in, a workspace of its own)
+        names[tomllib.load(open(f, "rb"))["package"]["name"]] = f.removesuffix("Cargo.toml")
+    names.pop("leader0-models", None)
+    if any(f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or f.startswith(".config/") for f in files):
+        return sorted(names)
+    return sorted(n for n in names if any(f.startswith(d) for d in closure([n], dev=[n]) for f in files))
+
+
+def undrafted(text, light=()):
+    """What a workflow runs for a draft that it should not: its jobs that neither ask whether the
+    pull request is one nor need a job that does (but the `light` ones); and what it lacks to run
+    whole once the draft is ready."""
+    jobs = dict(re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n|  +#.*\n)*)", text[text.index("\njobs:\n") :] + "\n", re.M))
+    asks = {j for j, body in jobs.items() if re.search(r"^    if: .*!github\.event\.pull_request\.draft", body, re.M)}
+    left = [j for j in jobs if j not in asks and j not in light]
+    left = [j for j in left if not asks & set(re.findall(r"[\w-]+", (re.search(r"^    needs: (.*)", jobs[j], re.M) or ["", ""])[1]))]
+    if "types: [opened, synchronize, reopened, ready_for_review]" not in text:
+        left.append("types: ready_for_review")
+    if "run-name: \"${{ github.event.pull_request.draft && 'draft: " not in text:
+        left.append("run-name")
+    # (a run of a draft that is run again would end the whole run of the same head, now ready)
+    if not re.search(r"^  group: .*github\.event\.pull_request\.draft && '-draft'", text, re.M):
+        left.append("concurrency: a draft's group")
+    return left
+
+
+def locked(package, lock):
+    """The entries of Cargo.lock that a package resolves to, its own among them."""
+    entries = {}
+    for p in lock["package"]:
+        entries.setdefault(p["name"], []).append(p)
+    todo, seen = [package], {}
+    while todo:
+        name, _, version = todo.pop().partition(" ")
+        for p in entries[name]:
+            if version.split(" ")[0] in ("", p["version"]) and (name, p["version"]) not in seen:
+                seen[name, p["version"]] = p
+                todo += p.get("dependencies", [])
+    return [seen[k] for k in sorted(seen)]
+
+
+def inputs(package):
+    """What decides a deterministic check of a package's library (its Kani proofs): the sources of
+    every crate that any build of it compiles (but their `tests/`), what it locks, the workspace's
+    manifest but for its list of members, and the toolchain, as they are in HEAD. One hash: a
+    check that passed on it passes on it again."""
+    show = lambda f: tomllib.loads(subprocess.run(["git", "show", f"HEAD:{f}"], check=True, capture_output=True, text=True).stdout)
+    what = [*closure([package], dev=[package], optional=True), "clients/fixtures/corpus.rs", "rust-toolchain.toml"]
+    tree = subprocess.run(["git", "ls-tree", "-r", "HEAD", "--", *what], check=True, capture_output=True, text=True).stdout
+    tree = [line for line in tree.splitlines() if not re.search(r"\t(crates|clients)/[^/]+/(tests|benches|examples)/", line)]
+    manifest = show("Cargo.toml")
+    manifest["workspace"].pop("members", None)
+    return hashlib.sha256(json.dumps([tree, manifest, locked(package, show("Cargo.lock"))], sort_keys=True).encode()).hexdigest()[:16]
 
 
 def unmeasured(perf):
@@ -124,6 +189,12 @@ def main():
         files = changed(sys.argv[2])
         print(*(w for w in ("ci", "models", "perf-gate") if any(runs(paths(w), f) for f in files)))
         return
+    if sys.argv[1:2] == ["packages"]:
+        print(*packages(changed(sys.argv[2])), sep="\n")
+        return
+    if sys.argv[1:2] == ["inputs"]:
+        print(inputs(sys.argv[2]))
+        return
     if sys.argv[1:2] == ["released"]:
         print(str(any(map(released, changed(sys.argv[2])))).lower())
         return
@@ -131,6 +202,8 @@ def main():
     files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
     left = unchecked(ci, models, files)
     slow = unmeasured(perf)
+    text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release")}
+    drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"]}.get(w, ()))]
     idle = [f for f in files if is_docs(f) and runs(ci, f)]
     if sys.argv[1:] == ["test"]:
         # a filter that leaves the storage crate out, and one with no exception for the pages the
@@ -143,22 +216,44 @@ def main():
         assert not runs(ci, "scripts/train-check.sh") and "scripts/train-check.sh" not in unchecked(ci, models, files)
         assert unchecked(ci + ["!scripts/tmpdir.sh"], models, files) == ["scripts/tmpdir.sh"]
         assert runs(ci, "scripts/acceptance.py") and runs(ci, "scripts/formal-gate.py")
+        # a change is tested by its crate and what is built from it, not by what is not
+        assert {"leader0-storage", "leader0-node", "leader0-cluster"} <= set(packages(["crates/storage/src/log.rs"]))
+        assert "leader0-otlp" in packages(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in packages(["crates/otlp/src/lib.rs"])
+        assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
+        # a proof's inputs hold the crates that only a feature builds in, and its own
+        assert "crates/node/" in closure(["leader0-kafka"], dev=["leader0-kafka"], optional=True)
+        assert {"crates/node-agents/", "crates/cluster/"} <= set(closure(["leader0-cluster"], optional=True)) > set(closure(["leader0-cluster"]))
+        assert len({inputs(p) for p in ("leader0-storage", "leader0-node", "leader0-codec")}) == 3
+        lock = {"package": [{"name": "a", "version": "1", "dependencies": ["b 2", "c"]}, {"name": "b", "version": "1"}, {"name": "b", "version": "2"},
+                            {"name": "c", "version": "1", "dependencies": ["a"]}, {"name": "d", "version": "1"}]}
+        assert [(p["name"], p["version"]) for p in locked("a", lock)] == [("a", "1"), ("b", "2"), ("c", "1")]
         # perf-gate.yml runs for what its binaries are built from, not for the agents' crates,
         # which no default feature builds into them, nor for a crate's own tests
         assert all(runs(perf, f) for f in ("crates/cluster/src/lib.rs", "crates/bench/src/main.rs", "bench/perf-gate/gate.py"))
         assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cluster/tests/cluster.rs", "clients/codec/src/lib.rs"))
+        # a job that does not ask whether the pull request is a draft is found, one that needs a
+        # job that asks is not
+        assert undrafted(text["ci"]) == ["lint"] and "gates" in text["ci"]
+        assert undrafted(text["models"].replace("if: ${{ !github.event.pull_request.draft }}", "", 1)) == ["tests"]
+        assert undrafted(text["perf-gate"].replace(", ready_for_review", "")) == ["types: ready_for_review"]
         # release.yml's dry run builds for what a release ships, not for the gateway's products
         assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/c/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
-        assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md")))
+        assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md", "AGENTS.md", "CONTRIBUTING.md")))
     for d in slow:
         print(f"::error::{d} is built into the perf gate's binaries, and perf-gate.yml's paths leave it out")
     for f in left:
         print(f"::error file={f}::a change to {f} runs neither ci.yml nor models.yml, and it is no documentation, nor a script whose own check pr.yml runs")
     for f in idle:
         print(f"::error file={f}::{f} is documentation (scripts/docs-only.sh), and ci.yml runs for it")
-    if left or idle or slow:
+    for w, j in drafts:
+        print(f"::error::{w}.yml: `{j}`: a draft pull request runs ci.yml's lint alone, and everything once it is ready")
+    # (merges come faster than runs end: a run of main that the next push ends never says anything)
+    ended = [w for w in ("ci", "models") if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
+    for w in ended:
+        print(f"::error::{w}.yml: a push to main ends the run of the one before it")
+    if left or idle or slow or drafts or ended:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 

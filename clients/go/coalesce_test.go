@@ -351,7 +351,7 @@ func TestAFlushAfterTheCodecChangesGoesInItsCodec(t *testing.T) {
 	for _, b := range sent() {
 		got = append(got, string(b[:4]))
 	}
-	if fmt.Sprint(got) != "[PCB3 PCB3 PCZ5]" {
-		t.Fatalf("batches went as %v; want [PCB3 PCB3 PCZ5]", got)
+	if fmt.Sprint(got) != "[PCB4 PCB4 PCZ7]" {
+		t.Fatalf("batches went as %v; want [PCB4 PCB4 PCZ7]", got)
 	}
 }

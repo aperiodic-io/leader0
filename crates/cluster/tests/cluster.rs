@@ -96,8 +96,8 @@ async fn start(c: &Cluster, i: usize) -> Arc<Node> {
     node
 }
 
-/// Node `n` of `c`, once it heard a peer: a node whose config names peers acknowledges nothing
-/// till one answered its list (OwnedWriter rule `restart_looks`, `MC_owned_writer_class_wiped`).
+/// Node `n` of `c` (three nodes), once it heard a peer: a node whose config names peers acknowledges nothing
+/// till more than half of its list's nodes did (here a peer of three: OwnedWriter rule `restart_looks`, `MC_owned_writer_class_wiped`).
 /// A peer is started for that and stopped again, its port held: the test goes on with `n` as
 /// the only node up.
 async fn heard(c: &Cluster, n: &Arc<Node>) {
@@ -440,7 +440,7 @@ async fn restart_recovers_from_wal() {
     tokio::time::sleep(Duration::from_millis(100)).await; // WAL thread releases lock
     let node = Node::open(cfg).await.unwrap();
     assert_eq!(node.local.store.totals().1, 5);
-    assert_eq!(node.local.store.frontiers(None)[0].contiguous, 5);
+    assert_eq!(node.local.store.frontiers(None).unwrap()[0].contiguous, 5);
 }
 
 /// A live feed starts when `subscribe` returns, not whenever the node gets round to it: the
@@ -1104,8 +1104,8 @@ async fn a_batch_copied_forward_is_not_new_to_feeds_or_peers() {
         21
     );
     assert_eq!(
-        n0.local.store.frontiers(Some("low")),
-        n1.local.store.frontiers(Some("low"))
+        n0.local.store.frontiers(Some("low")).unwrap(),
+        n1.local.store.frontiers(Some("low")).unwrap()
     );
 }
 
@@ -3477,6 +3477,91 @@ mod props_placement {
         }
     }
 
+    /// Why (rule `dropped`, crates/models/src/chunked_read.rs): a producer's batch may be whole on
+    /// one node and with a duplicate dropped on the others (its outcome was unknown, and it was
+    /// sent again to a node that held the event's other copy). A group whose reader had it
+    /// without the event, and goes on where it is whole, still delivers the event, from the copy
+    /// that was kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_event_dropped_where_a_group_read_it_is_delivered_from_the_copy_kept() {
+        let (whole, kept, late) = (0, 1, 2);
+        let mut c = cluster(3, &DOMAINS[..3]);
+        let (link, cut) = freezing_proxy(c.cfgs[kept].listen_tcp.unwrap()).await;
+        let direct = c.cfgs[whole].peers.clone();
+        for p in c.cfgs[whole].peers.iter_mut() {
+            if p.id as usize == kept {
+                p.addr = link.clone();
+            }
+        }
+        let n0 = start(&c, whole).await;
+        let _n1 = start(&c, kept).await;
+        let mc = client(&c).await;
+        looked(&mc, whole, &n0).await;
+        let send = async |node: usize, writer: &str, events: &[(u64, &[u8], &[u8])], tries| {
+            let log = LogId {
+                stream: "feed".into(),
+                writer: writer.into(),
+                epoch: 1,
+            };
+            let b = Batch::encode_keyed(&log, 0, events).unwrap();
+            for _ in 0..tries {
+                let f = mc.call(node, Kind::Append, encode_append(2, &b)).await;
+                let ack = f
+                    .ok()
+                    .and_then(|f| leader0_cluster::node::parse_frame_ack(&f).ok());
+                if ack.is_some_and(|a| a.is_success()) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        };
+        assert!(send(kept, "k", &[(1, b"x", b"x of k")], 50).await);
+        // the other copy, on a node cut off: stored there alone
+        cut.store(true, Ordering::Relaxed);
+        let d: [(u64, &[u8], &[u8]); 2] = [(1, b"x", b"x of d"), (2, b"y", b"y")];
+        assert!(!send(whole, "d", &d, 1).await);
+        n0.shutdown().await;
+        let n2 = start(&c, late).await;
+        looked(&mc, late, &n2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await; // (node 1's mark of it as down)
+        assert!(send(kept, "d", &d, 50).await);
+        // (a client that asks `node` first)
+        let sdk = |node: usize| {
+            let at = placed_in("feed", 3, 3)[0];
+            let addrs: Vec<String> = (0..3)
+                .map(|i| c.addrs[(node + i + 3 - at) % 3].to_string())
+                .collect();
+            leader0_client::Client::connect(&addrs, "secret-token").unwrap()
+        };
+        let beginning = || leader0_client::Start::Committed {
+            or: Box::new(leader0_client::Start::Beginning),
+        };
+        let read = async |node: usize, once: bool| {
+            let mut r = sdk(node).consumer("feed", "g", beginning()).await.unwrap();
+            let mut got = vec![];
+            loop {
+                let evs = r.poll(if once { 1 } else { 1 << 20 }).await.unwrap();
+                let end = evs.is_empty();
+                got.extend(evs.into_iter().map(|e| e.payload));
+                if end || once {
+                    break;
+                }
+            }
+            r.commit().await.unwrap();
+            got
+        };
+        assert_eq!(read(late, true).await, [&b"y"[..]], "x dropped there");
+        c.cfgs[whole].peers = direct;
+        let _n0 = start(&c, whole).await;
+        assert_eq!(
+            read(whole, false).await,
+            [&b"x of k"[..]],
+            "x, yet to be had"
+        );
+        assert!(read(whole, false).await.is_empty(), "had before");
+    }
+
     /// Why (crates/models/src/dedup_read.rs, rule `window`): the log may hold a dedup
     /// id twice, and a consumer delivers it once, whichever of the stream's nodes it reads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3604,6 +3689,86 @@ mod props_placement {
             r.poll(1 << 20).await.unwrap().is_empty(),
             "the other copy skipped"
         );
+    }
+
+    /// Why (Caching rule `follows`, `caching_restart/MC_caching_restart_unfollowed`): with write
+    /// caching a power loss takes what a node had not fsynced, batches it confirmed among them. A
+    /// reader that asks it and an empty node, while the one that holds the batch does not answer,
+    /// is not told that it has all of the stream: the node says so again once it followed its peers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_caching_node_back_from_a_power_cut_tells_no_reader_it_is_caught_up() {
+        for cut in [false, true] {
+            let mut c = cluster(3, &DOMAINS[..3]);
+            for cfg in &mut c.cfgs {
+                (cfg.flush_delay_ms, cfg.flush_bytes) = (60_000, 1 << 30);
+            }
+            let mc = client(&c).await;
+            let mut nodes: Vec<Option<Arc<Node>>> = vec![];
+            for i in 0..3 {
+                nodes.push(Some(start(&c, i).await));
+            }
+            for (i, n) in nodes.iter().enumerate() {
+                looked(&mc, i, n.as_ref().unwrap()).await;
+            }
+            // (node 0's disk as it is before the append: what a power cut leaves of it)
+            nodes[0].take().unwrap().shutdown().await;
+            let dir = c.cfgs[0].data_dir.clone();
+            let kept = dir.with_extension("kept");
+            let cp = |from: &std::path::Path, to: &std::path::Path| {
+                let ok = std::process::Command::new("cp")
+                    .arg("-a")
+                    .arg(from)
+                    .arg(to)
+                    .status();
+                assert!(ok.unwrap().success());
+            };
+            cp(&dir, &kept);
+            nodes[0] = Some(start(&c, 0).await);
+            looked(&mc, 0, nodes[0].as_ref().unwrap()).await;
+            nodes[2].take().unwrap().shutdown().await;
+            let log = LogId {
+                stream: "feed".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode_keyed(&log, 0, &[(1, b"k", b"x")]).unwrap();
+            let f = mc.call(0, Kind::Append, encode_append(2, &b)).await;
+            let ack = leader0_cluster::node::parse_frame_ack(&f.unwrap()).unwrap();
+            assert_eq!((ack.status, ack.nodes), (AckStatus::Ok, vec![0, 1]));
+            nodes[0].take().unwrap().shutdown().await;
+            if cut {
+                std::fs::remove_dir_all(&dir).unwrap();
+                cp(&kept, &dir);
+            }
+            for i in [0, 2] {
+                nodes[i] = Some(start(&c, i).await);
+                looked(&mc, i, nodes[i].as_ref().unwrap()).await;
+            }
+            // (the one node that holds it does not answer for a while)
+            nodes[1].take().unwrap().shutdown().await;
+            let addrs: Vec<String> = c.addrs.iter().map(|a| a.to_string()).collect();
+            let sdk = leader0_client::Client::connect(&addrs, "secret-token").unwrap();
+            let mut r = sdk.consumer_at("feed", leader0_client::Cursor::new());
+            let got = r.poll(1 << 20).await.map(|e| e.len());
+            match cut {
+                false => assert_eq!(got.unwrap(), 1, "node 0 holds it"),
+                true => assert!(got.is_err(), "told it has all: {got:?}"),
+            }
+            // (it answers again, and node 0 follows both others)
+            nodes[1] = Some(start(&c, 1).await);
+            let n0 = nodes[0].as_ref().unwrap();
+            // (a peer that stopped is marked down for a while)
+            let mut errors = vec![];
+            for _ in 0..200 {
+                errors = n0.repair_pass().await.1;
+                if errors.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(events(&mc, 0, "feed").await, 1, "cut: {cut}");
+        }
     }
 
     /// The events of the stream a node serves from the start (a dropped one is not one).
@@ -4050,6 +4215,7 @@ mod props_placement {
             stream: stream.into(),
             cursor: vec![(writer.into(), 1, seq)],
             generation: 0,
+            missed: vec![],
         };
         let e = mc.control(out, &commit("nobody", 2)).await.unwrap_err();
         assert!(e.to_string().contains("names only writer logs"), "{e}");
@@ -4767,7 +4933,7 @@ mod props_move {
     use super::*;
     use leader0_cluster::node::StreamConfig;
     use leader0_cluster::placement::nodes_of;
-    use leader0_cluster::proto::{PLACEMENT_SCHEME, Rules};
+    use leader0_cluster::proto::{PLACEMENT_SCHEME, PLACEMENT_SCHEME_KEYS, Rules};
 
     const DOMAINS: [&str; 5] = ["a", "b", "c", "d", "e"];
 
@@ -4801,6 +4967,7 @@ mod props_move {
             copies: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         }
     }
 
@@ -4980,6 +5147,15 @@ mod props_move {
             nodes: list(&c, &all),
             rules: unknown,
         };
+        // (3 is another release's; 4 without the keys it says it has was passed on by a node that
+        // does not know them)
+        for scheme in [3, PLACEMENT_SCHEME_KEYS] {
+            let r = Rules {
+                scheme,
+                ..rules(3, &[])
+            };
+            n.adopt_list(3, list(&c, &all), r).await.unwrap_err();
+        }
         let e = mc.control(0, &place).await.unwrap_err().to_string();
         assert!(
             e.contains("placement scheme 2"),
@@ -5670,6 +5846,57 @@ mod props_move {
         }
         assert!(ok, "it heard a peer and acknowledges");
         assert_eq!(metric(&n0, "leader0_looked"), 1);
+    }
+
+    /// Why (ListChange rule `still_on`): a node down while a list dropped it from a stream
+    /// adopts that list as it serves its first read, after it chose to answer that read itself:
+    /// it said "nothing more" of a stream no longer its own, without an acknowledged batch, and
+    /// was settled by then, so nothing refused it. The next read is passed on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_learns_during_a_read_that_it_was_dropped_does_not_say_nothing_more() {
+        let mut c = cluster(4, &DOMAINS);
+        for cfg in &mut c.cfgs {
+            cfg.repair_interval_ms = 0;
+        }
+        let mut nodes = start_all(&c).await;
+        nodes.push(start(&c, 3).await);
+        let stream = (0..100)
+            .map(|i| format!("session-{i}"))
+            .find(|s| placed(s, &[0, 1, 2, 3]).contains(&0))
+            .unwrap();
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &[0, 1, 2, 3])).await.unwrap());
+        }
+        settle(&nodes).await;
+        // (another node takes its place: on fewer nodes, `fewer_silent` refuses the read)
+        nodes[0].shutdown().await;
+        for n in &nodes[1..] {
+            assert!(n.adopt(2, list(&c, &[1, 2, 3])).await.unwrap());
+        }
+        settle(&nodes[1..]).await;
+        let mc = client(&c).await;
+        let ack = mc.append(1, &batch(&stream, 0), 2).await.unwrap().ack;
+        assert!(ack.is_success(), "{ack:?}");
+        nodes[0] = start(&c, 0).await;
+        assert_eq!(nodes[0].placement().0, 1, "it has yet to hear of list 2");
+        let read = Control::ReadCursor {
+            stream: stream.clone(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let read = Bytes::from(serde_json::to_vec(&read).unwrap());
+        let first = mc.call(0, Kind::Control, read.clone()).await;
+        assert_eq!(nodes[0].placement().0, 2, "it heard of it by that read");
+        let why = first
+            .map(|f| f.body.len())
+            .expect_err("the end, without the batch");
+        assert!(
+            format!("{why:#}").contains("no longer this node's"),
+            "{why:#}"
+        );
+        let next = mc.call(0, Kind::Control, read).await.unwrap();
+        assert!(!next.body.is_empty(), "the batch, passed on");
     }
 
     /// Why (Placement rule `own_end`, `MC_move_end_passed_on`): a node that does not hold a
@@ -6378,7 +6605,7 @@ mod props_move {
         // (the Jepsen suite's reads were a consumer's, through one node)
         let held = |n: &Node| {
             let store = &n.local.store;
-            (store.frontiers(Some(stream)).iter())
+            (store.frontiers(Some(stream)).unwrap().iter())
                 .map(|f| store.ids(&f.log, 0, usize::MAX).unwrap().len() as u64)
                 .sum::<u64>()
         };
@@ -6395,7 +6622,7 @@ mod props_move {
             // (the batches of every owner log: each one's run starts where its owner took
             // over, which a cursor read from 0 takes for a gap)
             let store = &n.local.store;
-            let h: u64 = (store.frontiers(Some(stream)).iter())
+            let h: u64 = (store.frontiers(Some(stream)).unwrap().iter())
                 .map(|f| store.ids(&f.log, 0, usize::MAX).unwrap().len() as u64)
                 .sum();
             let r = read(&mc, i, stream).await as u64;
@@ -6966,9 +7193,9 @@ mod props_move {
         // node must not start on its config's list)
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
-        assert!(text.contains("\"format\": 4"), "{text}");
-        for other in [1, 7] {
-            let other_text = text.replace("\"format\": 4", &format!("\"format\": {other}"));
+        assert!(text.contains("\"format\": 9"), "{text}");
+        for other in [1, 6, 10] {
+            let other_text = text.replace("\"format\": 9", &format!("\"format\": {other}"));
             set_placement(&cfg, other_text.as_bytes());
             tokio::time::sleep(Duration::from_millis(100)).await;
             let e = format!("{:#}", Node::open(cfg.clone()).await.err().unwrap());
@@ -7192,6 +7419,251 @@ mod props_move {
             let o = &others[rest.iter().position(|&r| r as usize == i).unwrap()];
             assert_eq!(held(o, stream), 3, "node {i}");
         }
+    }
+
+    /// Five nodes gone by one list of `rules` that every one of them settled under.
+    async fn settled_five(c: &Cluster, rules: &Rules) -> Vec<Arc<Node>> {
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(c, i).await);
+        }
+        for n in &nodes {
+            let l = n.adopt_list(1, list(c, &[0, 1, 2, 3, 4]), rules.clone());
+            assert!(l.await.unwrap());
+        }
+        for _ in 0..4 {
+            pass_all(&nodes).await;
+        }
+        assert!((0..5).all(|i| says_settled(c, i)));
+        nodes
+    }
+
+    /// A repair pass and a hand-off of each of `nodes`.
+    async fn pass_all(nodes: &[Arc<Node>]) {
+        for n in nodes {
+            n.repair_pass().await;
+            n.hand_off().await;
+        }
+    }
+
+    fn says_settled(c: &Cluster, i: usize) -> bool {
+        placement_of(&c.cfgs[i]).contains("\"handed_off\": true")
+    }
+
+    /// The nodes `stream` is on, `target` of five.
+    fn on_five(stream: &str, target: u8) -> Vec<usize> {
+        let all = [0, 1, 2, 3, 4].map(|i| (i, DOMAINS[i as usize]));
+        let on = nodes_of(stream, &all, target as usize);
+        on.into_iter().map(|i| i as usize).collect()
+    }
+
+    /// `stream`'s two nodes and the three others, which the next list has; the first of the two goes
+    /// by the list before till it is gone for good, once it acknowledged a batch on both.
+    async fn leave_after<F: Future<Output = ()>>(
+        c: &Cluster,
+        nodes: Vec<Arc<Node>>,
+        stream: &str,
+        acked: impl FnOnce(Arc<Node>, Arc<Node>, Vec<Member>) -> F,
+    ) {
+        let on = on_five(stream, 2);
+        let rest: Vec<u32> = (0..5u32).filter(|&i| !on.contains(&(i as usize))).collect();
+        let (from, n) = (nodes[on[0]].clone(), nodes[on[1]].clone());
+        acked(from.clone(), n.clone(), list(c, &rest)).await;
+        assert!(!says_settled(c, on[1]));
+        from.shutdown().await;
+        for &i in &rest {
+            // (or it did already)
+            nodes[i as usize].adopt(2, list(c, &rest)).await.unwrap();
+        }
+        for _ in 0..200 {
+            pass_all(std::slice::from_ref(&n)).await;
+            if says_settled(c, on[1]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(says_settled(c, on[1]));
+        let now = (rest.iter()).filter(|&&i| held(&nodes[i as usize], stream) > 0);
+        assert_eq!(now.count(), 2, "on the stream's nodes");
+        assert_eq!(n.local.store.held(stream).map(|h| h.0), Some(0), "given up");
+    }
+
+    /// Why (Placement rule `puts_back`, `mesh/MC_move_write_as_admitted`): a copy is admitted by the
+    /// list its node goes by, and may wait to be written while the node takes one that leaves
+    /// the stream elsewhere, and looks at what it holds. It hands that copy off too before it
+    /// says it settled: the node that sent it may be gone for good by then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_admitted_before_its_node_took_a_list_is_handed_off_before_it_settles() {
+        let mut c = cluster(5, &DOMAINS);
+        c.cfgs.iter_mut().for_each(|c| c.rpc_timeout_ms = 10_000);
+        let nodes = settled_five(&c, &rules(2, &[])).await;
+        let stream = "session-1";
+        leave_after(&c, nodes, stream, async |from, n, next| {
+            let held_up = n.local.hold_plain_writes().await;
+            let app = tokio::spawn(async move { from.append(2, batch(stream, 0)).await });
+            // (the copy is past its node's list, and waits)
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(n.adopt(2, next).await.unwrap());
+            pass_all(std::slice::from_ref(&n)).await;
+            drop(held_up);
+            assert!(app.await.unwrap().is_success());
+        })
+        .await;
+    }
+
+    /// Why (Placement rule `forgets_at_once`, `mesh/MC_move_write_forgotten`): a copy written just
+    /// after its stream was given up is one more to hand off, before the node settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn a_copy_written_as_its_stream_is_given_up_is_handed_off_too() {
+        let mut c = cluster(5, &DOMAINS);
+        c.cfgs.iter_mut().for_each(|c| c.rpc_timeout_ms = 10_000);
+        let nodes = settled_five(&c, &rules(2, &[])).await;
+        let stream = "session-1";
+        let others = nodes.clone();
+        leave_after(&c, nodes, stream, async |from, n, next| {
+            assert!(from.append(2, batch(stream, 0)).await.is_success());
+            // (the nodes it hands it to take the list; `from` does not)
+            for o in others.iter().filter(|o| !Arc::ptr_eq(o, &from)) {
+                assert!(o.adopt(2, next.clone()).await.unwrap());
+            }
+            // the node stops between giving the stream up and the end of its pass (on a thread
+            // of its own, and waited for with no timer: a worker that waits for the lock may be
+            // the one that drives them)
+            n.repair_pass().await;
+            let kept = || n.local.store.held(stream).map(|h| h.0);
+            let wait = |what: &str, is: &dyn Fn() -> bool| {
+                let is = (0..2000).any(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    is()
+                });
+                assert!(is, "not in 10 s: {what}");
+            };
+            let ids = n.local.dedup.as_ref().unwrap().lock();
+            let handing = {
+                let (n, on) = (n.clone(), tokio::runtime::Handle::current());
+                std::thread::spawn(move || on.block_on(n.hand_off()))
+            };
+            wait("given up", &|| kept() == Some(0));
+            let app = tokio::spawn(async move { from.append(2, batch(stream, 1)).await });
+            wait("a copy came", &|| kept() == Some(1));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(ids);
+            tokio::task::spawn_blocking(move || handing.join().unwrap())
+                .await
+                .unwrap();
+            assert!(app.await.unwrap().is_success());
+        })
+        .await;
+        let on = on_five(stream, 2);
+        let two = (0..5).filter(|i| !on.contains(i) && held(&others[*i], stream) == 2);
+        assert_eq!(two.count(), 2, "both batches");
+    }
+
+    /// Why: a stream its node was leaving, and is on again by a newer list before it was handed
+    /// off, stays there, and no longer holds the settle up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_given_back_before_it_was_handed_off_stays_and_its_node_settles() {
+        let c = cluster(5, &DOMAINS);
+        let by = rules(1, &[]);
+        let nodes = settled_five(&c, &by).await;
+        let stream = "session-1";
+        let out = on_five(stream, 1)[0];
+        let n = &nodes[out];
+        assert!(n.append(1, batch(stream, 0)).await.is_success());
+        let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
+        // (its new node goes by the list before, and takes no batch of it)
+        assert!(n.adopt_list(2, list(&c, &rest), by.clone()).await.unwrap());
+        let (gave, errors) = n.hand_off().await;
+        assert!(gave == 0 && !errors.is_empty(), "{gave}: {errors:?}");
+        for n in &nodes {
+            let l = n.adopt_list(3, list(&c, &[0, 1, 2, 3, 4]), by.clone());
+            assert!(l.await.unwrap());
+        }
+        for _ in 0..3 {
+            pass_all(&nodes).await;
+        }
+        assert!(says_settled(&c, out));
+        assert_eq!(held(n, stream), 1);
+    }
+
+    /// Why (Placement rule `whole_look`, `mesh/MC_move_retire_unread`): once a node says its
+    /// list is handed off, an operator may take it away with its disk. One whose look at what
+    /// it holds failed listed no stream, handed none off and said so, with a stream on it. It
+    /// says what failed, and looks again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_cannot_read_what_it_holds_does_not_say_it_handed_it_off() {
+        let c = cluster(5, &DOMAINS);
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let stream = "session-1";
+        let out = placed(stream, &[0, 1, 2, 3, 4])[0];
+        for seq in 0..3 {
+            mc.append(out, &batch(stream, seq), 3).await.unwrap();
+        }
+        let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &rest)).await.unwrap());
+        }
+        let n = &nodes[out];
+        assert_eq!(n.repair_pass().await.1, Vec::<String>::new());
+        leader0_node::test_util::dormant(&n.local).await;
+        let settled = || placement_of(&c.cfgs[out]).contains("\"handed_off\": true");
+        n.local.store.set_failpoint(Some("summary:read"));
+        let (gave, errors) = n.hand_off().await;
+        n.local.store.set_failpoint(None);
+        assert!(!settled(), "it holds {stream} still");
+        assert!(gave == 0 && !errors.is_empty(), "{gave} {errors:?}");
+        // (once 50 times what that look took is out)
+        let mut gave = 0;
+        for _ in 0..200 {
+            let (n, errors) = n.hand_off().await;
+            assert_eq!(errors, Vec::<String>::new());
+            gave += n;
+            if settled() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gave == 1 && settled(), "it looks again");
+        assert_eq!(held(n, stream), 0);
+    }
+
+    /// Why: a node being drained gives its streams to others. One whose summary never reads
+    /// again must not keep every other on it: they go, and the node says it is not done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_that_never_reads_again_keeps_no_other_on_a_node_that_leaves() {
+        let c = cluster(5, &DOMAINS);
+        let mut nodes = vec![];
+        for i in 0..5 {
+            nodes.push(start(&c, i).await);
+        }
+        let mc = client(&c).await;
+        let out = placed("session-1", &[0, 1, 2, 3, 4])[0];
+        let of = |s: &String| placed(s, &[0, 1, 2, 3, 4]).contains(&out);
+        let mut streams = (1..).map(|i| format!("session-{i}")).filter(of);
+        let (bad, good) = (streams.next().unwrap(), streams.next().unwrap());
+        for s in [&bad, &good] {
+            mc.append(out, &batch(s, 0), 3).await.unwrap();
+        }
+        let rest: Vec<u32> = (0..5u32).filter(|&i| i as usize != out).collect();
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &rest)).await.unwrap());
+        }
+        let n = &nodes[out];
+        assert_eq!(n.repair_pass().await.1, Vec::<String>::new());
+        leader0_node::test_util::unreadable(&n.local, &bad).await;
+        let (gave, errors) = n.hand_off().await;
+        assert_eq!(gave, 1, "{good} went: {errors:?}");
+        assert!(errors.concat().contains(&bad), "{errors:?}");
+        assert_eq!(held(n, &good), 0);
+        for _ in 0..3 {
+            n.hand_off().await;
+        }
+        let placement = placement_of(&c.cfgs[out]);
+        assert!(!placement.contains("\"handed_off\": true"), "{placement}");
     }
 
     /// Why: the placement saying a list is handed off lets a restart skip following its
@@ -7438,8 +7910,10 @@ mod props_move {
                         (version, newest) = (version + 1, LISTS[l]);
                         for (i, n) in nodes.iter().enumerate() {
                             if to & (1 << i) != 0 {
-                                let took = n.adopt(version, list(&c, newest));
-                                prop_assert!(took.await.unwrap(), "node {} at {}", i, version);
+                                // (or it has heard the list from a node given it before)
+                                let took = n.adopt(version, list(&c, newest)).await.unwrap();
+                                let goes_by = n.placement() == (version, list(&c, newest));
+                                prop_assert!(took || goes_by, "node {} at {}", i, version);
                             }
                         }
                     }
@@ -7466,7 +7940,20 @@ mod props_move {
             for n in &nodes {
                 let _ = n.adopt(version, list(&c, newest)).await.unwrap();
             }
-            settle(&nodes).await;
+            // (a batch whose append gave up may be stored after a round that moved nothing: the
+            // next rounds hand it off, or bring it to the stream's other nodes)
+            let settled = |stream: &&str| {
+                let its = placed(stream, newest);
+                let held: Vec<usize> = nodes.iter().map(|n| held(n, stream)).collect();
+                (0..5).all(|i| held[i] == if its.contains(&i) { held[its[0]] } else { 0 })
+            };
+            for _ in 0..40 {
+                settle(&nodes).await;
+                if streams.iter().all(settled) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             for (s, stream) in streams.iter().enumerate() {
                 let its = placed(stream, newest);
                 for (i, n) in nodes.iter().enumerate() {
@@ -8639,6 +9126,7 @@ mod props_list {
             stream: acme[0].clone(),
             cursor: vec![("w".into(), 1, 1)],
             generation: 0,
+            missed: vec![],
         };
         all.control(0, &commit).await.unwrap();
         let tenant = patient("acme");
@@ -9571,6 +10059,495 @@ mod model_accept {
     }
 }
 
+/// The operator's list through the control plane's log, on real nodes over TCP
+/// (`Node::place_logged`, `Node::go_by_log`; ListLog in crates/models/src/list_log.rs). No
+/// repair pass runs by itself: a node that goes by a list it was not handed has it from the log.
+mod model_place_logged {
+    use super::*;
+    use leader0_cluster::proto::{PLACEMENT_SCHEME, Rules};
+
+    fn control_cluster() -> Cluster {
+        let mut c = cluster(3, &["a", "b", "c"]);
+        for cfg in &mut c.cfgs {
+            (cfg.control, cfg.place_through_log) = (true, true);
+            cfg.rpc_timeout_ms = 5_000;
+        }
+        c
+    }
+
+    /// The list of `version` that gives the streams "x/*" `copies` nodes: lists of one version
+    /// that differ.
+    fn place(c: &Cluster, version: u64, copies: u8) -> Control {
+        let member = |i: usize| Member {
+            group: None,
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: c.addrs[i].to_string(),
+        };
+        Control::Place {
+            version,
+            nodes: (0..3).map(member).collect(),
+            rules: Rules {
+                keys: Default::default(),
+                zones: false,
+                groups: vec![],
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 3,
+                copies: [("x/*".to_string(), copies)].into(),
+                owned: Default::default(),
+            },
+            before: None,
+        }
+    }
+
+    /// The list node `i` goes by: its version and its copies of "x/*" (0: its config's).
+    async fn list(mc: &MeshClient, i: usize) -> (u64, u8) {
+        match mc
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ControlResp::Placement {
+                version,
+                rules,
+                logged,
+                ..
+            } => {
+                assert!(logged.is_some(), "node {i} keeps the control plane");
+                (version, rules.copies.get("x/*").copied().unwrap_or(0))
+            }
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn all_go_by(mc: &MeshClient, nodes: &[usize], want: (u64, u8)) {
+        let t = std::time::Instant::now();
+        for &i in nodes {
+            while list(mc, i).await != want {
+                assert!(t.elapsed() < PATIENCE, "node {i}: {:?}", list(mc, i).await);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    async fn patient(c: &Cluster) -> Arc<MeshClient> {
+        let mut mc = Arc::into_inner(client(c).await).unwrap();
+        mc.rpc_timeout = PATIENCE;
+        Arc::new(mc)
+    }
+
+    /// Why (ListLog rules `from`, `again`): two givers of lists of one version, each
+    /// at a node of its own, were both told that theirs was taken. Whatever lists are given at
+    /// whatever nodes, the node asked ends on the log's last list, as a reference that takes a
+    /// list one newer than its last and no other says, and the same list given again is no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_asked_goes_by_the_log_s_last_list_as_the_reference_does() {
+        let c = control_cluster();
+        let _n = start_all(&c).await;
+        let mc = patient(&c).await;
+        let mut last = (0, 0);
+        let steps = [
+            (0, 1, 1), // given
+            (1, 1, 1), // the same at another node
+            (2, 1, 2), // another of its version: refused, whatever its rank
+            (0, 1, 3),
+            (1, 2, 2),
+            (2, 1, 1), // older
+            (0, 4, 1), // made from one that nobody gave: refused
+            (0, 2, 2),
+            (0, 3, 1),
+            (1, 3, 3),
+        ];
+        for (at, version, copies) in steps {
+            let was = list(&mc, at).await;
+            if version == last.0 + 1 {
+                last = (version, copies);
+            }
+            let r = mc.control(at, &place(&c, version, copies)).await;
+            let adopted = match r {
+                Ok(ControlResp::Placed { adopted }) => adopted,
+                r => {
+                    assert!(version > last.0 + 1, "{version}/{copies}: {r:?}");
+                    false
+                }
+            };
+            let now = list(&mc, at).await;
+            assert_eq!(now, last, "after {version}/{copies} at node {at}");
+            assert!(
+                !adopted || (now == (version, copies) && now != was),
+                "{adopted}"
+            );
+        }
+        all_go_by(&mc, &[0, 1, 2], last).await;
+        // two at once, each at a node of its own: one is the log's, and all end on it
+        let (one, two) = (place(&c, 4, 1), place(&c, 4, 2));
+        let (a, b) = tokio::join!(mc.control(0, &one), mc.control(1, &two));
+        let took = |r| matches!(r, ControlResp::Placed { adopted: true });
+        let (a, b) = (took(a.unwrap()), took(b.unwrap()));
+        assert!(a != b, "both or neither given: {a} {b}");
+        all_go_by(&mc, &[0, 1, 2], (4, if a { 1 } else { 2 })).await;
+    }
+
+    /// Why (ListLog rule `applied`): a node that was not handed the list, or was down when it
+    /// was given, waited for a peer that had it. It has it from the log, whichever node is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_down_when_the_list_is_given_has_it_from_the_log() {
+        let c = control_cluster();
+        // (a control plane's first start takes every node of the config)
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+        nodes[2].shutdown().await;
+        let r = mc.control(0, &place(&c, 2, 2)).await.unwrap();
+        assert!(matches!(r, ControlResp::Placed { adopted: true }), "{r:?}");
+        all_go_by(&mc, &[1], (2, 2)).await;
+        nodes[0].shutdown().await; // (the node that was asked)
+        let _n2 = start(&c, 2).await;
+        all_go_by(&mc, &[2], (2, 2)).await;
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): a node down for a list has the newer one from the log,
+    /// and settles under it only once it knows the one it skipped, whose nodes may hold what it was
+    /// given since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_has_a_list_from_the_log_hears_of_the_one_it_skipped_before_it_settles() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+        nodes[2].shutdown().await;
+        for version in [2, 3] {
+            mc.control(0, &place(&c, version, 2)).await.unwrap();
+            all_go_by(&mc, &[0, 1], (version, 2)).await;
+        }
+        let back = start(&c, 2).await;
+        all_go_by(&mc, &[2], (3, 2)).await;
+        let t = std::time::Instant::now();
+        loop {
+            let ask = Control::Placement {
+                have: None,
+                last: None,
+            };
+            let Ok(ControlResp::Placement {
+                settled, before, ..
+            }) = mc.control(2, &ask).await
+            else {
+                panic!("no list")
+            };
+            let before = before.map(|b| b.version);
+            assert!(
+                !settled || before == Some(2),
+                "settled, having heard of {before:?}"
+            );
+            if settled {
+                break;
+            }
+            assert!(
+                t.elapsed() < PATIENCE,
+                "never settled, having heard of {before:?}"
+            );
+            back.repair_pass().await;
+            back.hand_off().await;
+        }
+    }
+
+    /// `place`, of a list that makes "o/*" owned.
+    fn owning(c: &Cluster, version: u64) -> Control {
+        let Control::Place {
+            nodes, mut rules, ..
+        } = place(c, version, 2)
+        else {
+            unreachable!()
+        };
+        rules.scheme = leader0_cluster::proto::PLACEMENT_SCHEME_OWNED;
+        rules.owned = [("o/*".to_string(), true)].into();
+        Control::Place {
+            version,
+            nodes,
+            rules,
+            before: None,
+        }
+    }
+
+    /// The version of the last list the log gave, as node `i` says it.
+    async fn given(mc: &MeshClient, i: usize) -> Option<u64> {
+        match mc
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ControlResp::Placement { logged, .. } => logged,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Why (review): the node asked looked at the list against the one it held when it was
+    /// asked. One just back, on a list that owned no class, committed one that dropped a class
+    /// the cluster's list owns, which the other nodes can never go by, and took plain writes
+    /// of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        nodes[2].shutdown().await;
+        mc.control(0, &owning(&c, 2)).await.unwrap();
+        let _n2 = start(&c, 2).await;
+        let r = mc.control(2, &place(&c, 3, 2)).await;
+        let e = format!("{:#}", r.map(|r| format!("{r:?}")).unwrap_err());
+        assert!(e.contains("drops the owned class"), "{e}");
+        assert_eq!((list(&mc, 2).await.0, given(&mc, 0).await), (2, Some(2)));
+    }
+
+    /// Why (review): a node of a rollout may go by a list it was handed with no log. Asked for
+    /// another of its version, it committed that one, and the cluster had two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_gives_no_other_list_of_the_version_it_goes_by() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: n, rules, ..
+        } = place(&c, 1, 1)
+        else {
+            unreachable!()
+        };
+        assert!(nodes[0].adopt_list(1, n, rules).await.unwrap());
+        for copies in [2, 3] {
+            let r = mc.control(0, &place(&c, 1, copies)).await.unwrap();
+            assert!(matches!(r, ControlResp::Placed { adopted: false }), "{r:?}");
+        }
+        assert_eq!((list(&mc, 0).await, given(&mc, 0).await), ((1, 1), Some(0)));
+        // (its own is given to the others)
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+    }
+
+    /// Why: with `place_through_log` off a node still goes by the last list of the log where
+    /// `replace_after_ms` is set, as before the setting: the leader that replaced a node may stop
+    /// before any peer had the list to pass on. It does as its controller looks, and says no list
+    /// of the log's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_replaces_goes_by_the_log_s_list_with_the_setting_off() {
+        let mut c = control_cluster();
+        for cfg in &mut c.cfgs {
+            cfg.replace_after_ms = Some(4_000_000); // (no node is replaced meanwhile)
+        }
+        c.cfgs[1].place_through_log = false;
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 2], (1, 1)).await;
+        let version = async || match mc
+            .control(
+                1,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ControlResp::Placement { version, .. } => version,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(version().await, 0, "handed a list, or confirmed");
+        let t = std::time::Instant::now();
+        while version().await != 1 {
+            assert!(
+                t.elapsed() < PATIENCE,
+                "node 1 never goes by the log's list"
+            );
+            nodes[1].replace().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(given(&mc, 1).await, None);
+    }
+
+    /// Why: the leader gives a list too, without a node that stays silent, and the nodes go by it
+    /// from the log as by an operator's. (That it names the list before: `replaces`'s own test.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_leader_s_list_without_a_silent_node_is_gone_by_from_the_log() {
+        let mut c = cluster(4, &["a", "b", "c", "d"]);
+        for cfg in &mut c.cfgs {
+            (cfg.control, cfg.place_through_log) = (true, true);
+            (cfg.repair_interval_ms, cfg.replace_after_ms) = (300, Some(4_000));
+        }
+        let up = start_all(&c).await;
+        let silent = start(&c, 3).await;
+        let mc = patient(&c).await;
+        let mut first = place(&c, 1, 2);
+        let Control::Place { nodes: n, .. } = &mut first else {
+            unreachable!()
+        };
+        n.push(Member {
+            id: 3,
+            addr: c.addrs[3].to_string(),
+            domain: "d".into(),
+            group: None,
+        });
+        mc.control(0, &first).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2, 3], (1, 2)).await;
+        let ask = Control::Placement {
+            have: None,
+            last: None,
+        };
+        // (the leader replaces a node only once the others have settled under the list)
+        let settled = async || {
+            let mut all = true;
+            for i in 0..4 {
+                let r = mc.control(i, &ask).await.unwrap();
+                all &= matches!(r, ControlResp::Placement { settled, .. } if settled);
+            }
+            all
+        };
+        let t = std::time::Instant::now();
+        while !settled().await {
+            assert!(t.elapsed() < PATIENCE, "the nodes never settle");
+            for n in up.iter().chain([&silent]) {
+                n.repair_step().await;
+            }
+        }
+        for n in &up {
+            n.spawn_controller();
+        }
+        silent.shutdown().await;
+        all_go_by(&mc, &[0, 1, 2], (2, 2)).await;
+        for i in 0..3 {
+            let ControlResp::Placement { nodes, .. } = mc.control(i, &ask).await.unwrap() else {
+                panic!("node {i} says no list");
+            };
+            assert!(nodes.iter().map(|n| n.id).eq(0..3));
+            assert_eq!(given(&mc, i).await, Some(2));
+        }
+    }
+
+    /// Why: a list is looked at against the one before it, which a node just back may not know
+    /// of (it was handed to the others with no log). It gives none made from that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_gives_no_list_made_from_one_it_does_not_know_of() {
+        let mut c = control_cluster();
+        for cfg in &mut c.cfgs {
+            cfg.repair_interval_ms = 1_000_000;
+        }
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: n, rules, ..
+        } = place(&c, 2, 1)
+        else {
+            unreachable!()
+        };
+        assert!(nodes[0].adopt_list(2, n, rules).await.unwrap());
+        let r = mc.control(1, &place(&c, 3, 2)).await;
+        let e = format!("{:#}", r.map(|r| format!("{r:?}")).unwrap_err());
+        assert!(e.contains("made from list 2"), "{e}");
+        assert_eq!((list(&mc, 1).await.0, given(&mc, 1).await), (0, Some(0)));
+        // (the node that goes by it gives the next)
+        mc.control(0, &place(&c, 3, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (3, 2)).await;
+    }
+
+    /// Why (review): a list the log gave that nodes cannot go by (they hold plain writes of a
+    /// class it makes owned) left every later one refused, as each was asked for at its version
+    /// again. The nodes say what the log gave last, and one above it is given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_nodes_cannot_go_by_holds_up_no_later_one() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        // (each heard the others before one goes down: `Node::take_fences`)
+        for n in &nodes {
+            n.repair_pass().await;
+        }
+        nodes[0].shutdown().await;
+        let mut w = Writer::new(mc.clone(), "o/1", "w", 1, 1, 2);
+        w.append(&[(0, b"plain")]).await.unwrap();
+        let _n0 = start(&c, 0).await;
+        // (node 0 lacks the batch, and gives a list the two others refuse)
+        mc.control(0, &owning(&c, 2)).await.unwrap();
+        let t = std::time::Instant::now();
+        while given(&mc, 1).await != Some(2) {
+            assert!(t.elapsed() < PATIENCE, "node 1 never says the log's list");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(list(&mc, 1).await.0, 1, "it goes by a list it cannot");
+        mc.control(1, &place(&c, 3, 2)).await.unwrap();
+        all_go_by(&mc, &[1, 2], (3, 2)).await;
+    }
+
+    /// Why: a list no node could go by, once in the log, would hold every later one up at that
+    /// version; and one no majority agreed must be gone by nowhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_cannot_be_given_is_gone_by_nowhere() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: good, rules, ..
+        } = place(&c, 1, 2)
+        else {
+            unreachable!()
+        };
+        let mut twice = good.clone();
+        twice[1].addr = twice[0].addr.clone();
+        let mut unknown = rules.clone();
+        unknown.scheme = 99;
+        let mut long = rules.clone();
+        for i in 0..2_000 {
+            long.copies.insert(format!("class-{i}/*"), 2);
+        }
+        for (version, nodes, rules, why) in [
+            (0, good.clone(), rules.clone(), "version 0"),
+            (1, vec![], rules.clone(), "no nodes"),
+            (1, twice, rules.clone(), "given twice"),
+            (1, good.clone(), unknown, "placement scheme 99"),
+            (1, good, long, "too long"),
+        ] {
+            let bad = Control::Place {
+                version,
+                nodes,
+                rules,
+                before: None,
+            };
+            let e = match mc.control(0, &bad).await {
+                Err(e) => format!("{e:#}"),
+                Ok(r) => panic!("{why}: {r:?}"),
+            };
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        // (the version is still free)
+        mc.control(1, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        for n in &nodes[1..] {
+            n.shutdown().await;
+        }
+        let r = mc.control(0, &place(&c, 2, 1)).await;
+        let e = r.map(|r| format!("{r:?}")).unwrap_err();
+        assert!(format!("{e:#}").contains("the control plane"), "{e:#}");
+        assert_eq!(list(&mc, 0).await, (1, 2));
+    }
+}
+
 /// Why (the Import model, `agreed`): retention runs on each node by itself, and one that drops the
 /// batches around a gap forgets the gap with them. Its word alone taken for the stream's, the
 /// target refused as gone a batch that the others still took, and that was acknowledged: the
@@ -9721,6 +10698,7 @@ mod model_voter_replaced {
                 owned: Default::default(),
                 groups: Default::default(),
                 zones: false,
+                keys: Default::default(),
             },
             before: None,
         };

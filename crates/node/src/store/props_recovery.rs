@@ -143,5 +143,5 @@ fn a_replay_says_how_many_records_it_read_from_nothing_and_from_a_checkpoint() {
         stream: "gone".into(),
         ..id.clone()
     };
-    assert_eq!(live.begins(&gone), (0, 3), "deleted below 3");
+    assert_eq!(live.begins(&gone).unwrap(), (0, 3), "deleted below 3");
 }

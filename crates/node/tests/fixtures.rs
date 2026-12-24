@@ -17,16 +17,15 @@ const FILE: &str = concat!(
     "/../../clients/fixtures/archive.json"
 );
 
-/// Each entry's pin (`digest`): an entry is never changed or removed.
+/// Each entry's pin (`digest`): an entry is never changed, and goes only with its format or that
+/// of the batches it holds.
 const PINS: &[(&str, &str)] = &[
-    ("PCAP v1 refused", "23fff27dc7bcbe1c"),
-    ("PCAP v2", "c3c7a8d9e652b33b"),
-    ("PCAP v3", "1772914021fff0c5"),
-    ("PCAP v3 split", "03eaef334cd9e186"),
-    ("PCAP v4 refused", "05801ea405473f4d"),
-    ("PCAR v2 refused", "f5f09f2c7f995b65"),
-    ("PCAR v3 raw", "d7d27e215708434f"),
-    ("PCAR v3 zstd", "1955bf507432254c"),
+    ("PCAP v3", "ae62204cdfcc6c78"),
+    ("PCAP v3 split", "c1c668e076a31db8"),
+    ("PCAP v4 refused", "958f9d866117feb2"),
+    ("PCAR v2 refused", "f8e8bcf4e2a50748"),
+    ("PCAR v3 raw", "454e64fd56419521"),
+    ("PCAR v3 zstd", "8af6adfb8d736851"),
 ];
 
 fn chunk(b: &[u8]) -> anyhow::Result<Value> {

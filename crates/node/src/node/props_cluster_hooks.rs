@@ -88,6 +88,65 @@ async fn a_cursor_read_that_finds_nothing_looks_first_and_each_read_counts_what_
     assert_eq!(x.looks.load(Ordering::Relaxed), 1, "it found nothing");
 }
 
+/// Why (ListChange rule `checks_first`: crates/models/src/lists.rs): a node that settles between
+/// a read that found nothing and its answer gave the "nothing more" of the store before its
+/// repair, and it counted toward a reader's end without an acknowledged batch. It reads again,
+/// one that had settled under the list before too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_settles_during_a_read_answers_with_what_it_settled_with() {
+    for relists in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let x = Fake {
+            settles_with: Some(batch("s", 0)).into(),
+            relists,
+            stores_on: Some(Arc::downgrade(&node)).into(),
+            ..Default::default()
+        }
+        .attach(&node);
+        let f = control(&node, Ident::Client, &read("s")).await.unwrap();
+        assert_eq!(f.body.len(), 4 + batch("s", 0).len(), "relists: {relists}");
+        assert!(!ext::Ext::unsettled(&*x, "s"));
+        // (settled before the read: read once)
+        let looks = x.looks.load(Ordering::Relaxed);
+        let f = control(&node, Ident::Client, &read("t")).await.unwrap();
+        assert!(f.body.is_empty());
+        assert_eq!(x.looks.load(Ordering::Relaxed), looks + 1);
+    }
+}
+
+/// Why (ListChange rule `still_on`: crates/models/src/lists.rs): a node that had settled took a list that
+/// dropped it from the stream while it served a read, and still answered for the stream: its
+/// "nothing more" and its end counted as those of one of the stream's nodes. One new to the stream
+/// took such a list between the two checks, and passed both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_dropped_from_a_stream_during_a_request_does_not_answer_for_it() {
+    let end = Control::CursorAt {
+        stream: "s".into(),
+        time_ms: u64::MAX,
+        settled: true,
+    };
+    let latest = Control::Latest { stream: "s".into() };
+    let each = [read("s"), end, latest];
+    for (c, late) in each.iter().flat_map(|c| [(c, false), (c, true)]) {
+        let d = tempfile::tempdir().unwrap();
+        let node = Node::open(config(d.path())).await.unwrap();
+        let _x = Fake {
+            drops: !late,
+            drops_late: late,
+            ..Default::default()
+        }
+        .attach(&node);
+        let e = control(&node, Ident::Client, c).await.expect_err("refused");
+        let why = if late {
+            "it is new to it"
+        } else {
+            "no longer this node's"
+        };
+        assert!(format!("{e:#}").contains(why), "{c:?}: {e:#}");
+    }
+}
+
 /// Why (Placement rule `own_end`): a client counts one answer a node toward a stream's end and its
 /// newest values. A node that does not hold the stream passed `latest` on, and the answer of the
 /// one node that had missed a put was counted twice, as two nodes'. It answers neither.
@@ -518,4 +577,48 @@ async fn batches_for_a_peer_hold_the_peers_budget_until_they_are_written_and_not
     assert!(node.peer_answers.held() > 0);
     drop(part);
     assert_eq!(node.peer_answers.held(), 0);
+}
+
+/// Why: a cluster that says nothing of keys (`Ext::peer_key`) has none, so its peers' token makes
+/// a peer as before; unless this node is told to take no peer without one.
+#[tokio::test]
+async fn a_cluster_that_gives_no_key_goes_by_the_peers_token() {
+    for (require, want) in [(false, Some(Ident::Peer(1, 0))), (true, None)] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.require_node_keys = require;
+        c.node_key = Some(crate::node_key::NodeKey::generate().unwrap());
+        let node = LocalNode::open(c).await.unwrap();
+        let _x = Fake::default().attach(&node);
+        let hello = |token| serde_json::json!({ "token": token, "node_id": 1 }).to_string();
+        assert_eq!(node.authenticate(hello("peers").as_bytes()).ok(), want);
+        assert!(node.authenticate(hello("other").as_bytes()).is_err());
+    }
+}
+
+/// Why: a node that signs its hellos but takes peers without a key revokes none, and an operator
+/// reads that in its log. A node with no key, and one that requires them, say nothing of it.
+#[test]
+fn a_node_says_it_has_a_key_and_still_takes_peers_without_one() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (key, require, says) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = config(d.path());
+        c.require_node_keys = require;
+        c.node_key = key.then(|| crate::node_key::NodeKey::generate().unwrap());
+        let (node, said) = crate::test_util::logged(|| rt.block_on(LocalNode::open(c)));
+        node.unwrap();
+        assert_eq!(
+            said.contains("none is revoked"),
+            says,
+            "{key} {require}: {said}"
+        );
+    }
 }

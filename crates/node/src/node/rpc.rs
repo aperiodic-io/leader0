@@ -91,6 +91,7 @@ impl<A: Addon> LocalNode<A> {
             .collect()
     }
 
+    /// Who a hello's body says the connection is, if it may be.
     pub fn authenticate(&self, body: &[u8]) -> Result<Ident> {
         let h: Hello = serde_json::from_slice(body)?;
         let is = |t: &str| constant_time_eq(h.token.as_bytes(), t.as_bytes());
@@ -114,7 +115,24 @@ impl<A: Addon> LocalNode<A> {
                 // the node's list does not have yet, or no longer has, is a peer all the same
                 // (a node that joins asks before the others go by the list that has it; one
                 // that leaves hands its streams off after they do).
-                anyhow::ensure!(is(self.peer_token()), "bad token");
+                // One the list has a key of signs its hello with it, and the token makes no
+                // peer of that id (crates/models/src/node_keys.rs).
+                match self.ext().and_then(|x| x.peer_key(id)) {
+                    Some(key) => {
+                        let s: Signed = serde_json::from_slice(body)?;
+                        let ok = s
+                            .signed
+                            .is_some_and(|s| crate::node_key::signed_by(&key, id, self.cfg.id, &s));
+                        anyhow::ensure!(ok, "a hello of node {id} not signed with its key");
+                    }
+                    None => {
+                        anyhow::ensure!(
+                            !self.cfg.require_node_keys,
+                            "node {id} has no key in the list of nodes"
+                        );
+                        anyhow::ensure!(is(self.peer_token()), "bad token");
+                    }
+                }
                 anyhow::ensure!(id < HANDOFF && id != self.cfg.id, "bad peer id {id}");
                 Ok(Ident::Peer(id, h.incarnation.unwrap_or(0)))
             }
@@ -762,6 +780,9 @@ impl<A: Addon> LocalNode<A> {
             cursor_fits(cursor)?;
             let mut cursor = crate::store::cursor_from_wire(cursor.clone(), stream);
             self.owner_starts(stream, &mut cursor);
+            // (the list it had settled under, if any)
+            let settled = |x: &dyn ext::Ext| (!x.unsettled(stream)).then(|| x.list_key());
+            let was = self.ext().map(|x| settled(&*x));
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             self.expire(stream, crate::store::now_ms());
             // (an owner log is read as far as its owner said, by one look: `owner_ends`)
@@ -808,6 +829,11 @@ impl<A: Addon> LocalNode<A> {
             // crates/models/src/lists.rs)
             if n == 0 {
                 self.has_all(stream, "says nothing more of").await?;
+                // (settled since the read began, or under another list, it may have been repaired
+                // after it found nothing: it reads again, ListChange rule `checks_first`)
+                if was.is_some_and(|w| w.is_none() || w != self.ext().and_then(|x| settled(&*x))) {
+                    return Box::pin(self.serve_control(c, id, ident)).await;
+                }
             }
             self.count(stream, |c| c.read_bytes += read as u64);
             return Ok(Frame::new(kind, id, body));
@@ -839,11 +865,20 @@ impl<A: Addon> LocalNode<A> {
             return Ok(());
         };
         x.clone().look().await;
+        // (this before the next: a list taken between the two that drops the stream leaves the node
+        // new to nothing)
         ensure!(
             !x.unsettled(stream),
             "this node {says} stream {stream:?}: it is new to it since it last settled, or the \
-             stream was on more nodes then; or it has heard no peer since it started, or goes by \
-             its config's list of nodes and has not heard a majority of that list go by it"
+             stream was on more nodes then; or it has not heard more than half of its list's nodes \
+             since it started, or goes by its config's list and has not heard a majority of that \
+             list go by it; or it ran with write caching (flush_delay_ms) and has not followed \
+             each other node of the stream since it started"
+        );
+        // (a list taken since the request came, by that look or meanwhile: ListChange rule `still_on`)
+        ensure!(
+            x.holds(stream),
+            "this node {says} stream {stream:?}: it is no longer this node's by its list of nodes"
         );
         Ok(())
     }
@@ -985,9 +1020,10 @@ impl<A: Addon> LocalNode<A> {
                 self.expire(&stream, crate::store::now_ms());
                 let mut gaps = match time_ms {
                     u64::MAX => vec![],
-                    _ => self.store.frontiers(Some(&stream)),
+                    _ => self.store.frontiers(Some(&stream))?,
                 };
                 let c = self.store.cursor_at(&stream, time_ms);
+                let c = c.with_context(|| format!("reading the index of stream {stream:?}"))?;
                 // (rule `named` of crates/models/src/dedup_read.rs: a gap up to the position. One
                 // that ends before it is none of what is read from there, and one that fills as
                 // this looks is named, as the position is past it. Limitation: not one that fills
@@ -998,13 +1034,22 @@ impl<A: Addon> LocalNode<A> {
                     c.get(&f.log)
                         .is_some_and(|&at| at > f.contiguous && up_to(at))
                 });
+                let gaps: crate::store::Cursor =
+                    gaps.into_iter().map(|f| (f.log, f.contiguous)).collect();
+                // (rule `taken` of crates/models/src/start_time.rs; the end is past every batch,
+                // whenever it was logged)
+                let taken = match time_ms {
+                    u64::MAX => Default::default(),
+                    _ => self.store.taken(&stream, &c, &gaps),
+                };
+                let wire = |c| crate::store::cursor_to_wire(c, &stream);
                 ControlResp::Cursor {
                     order: vec![],
-                    cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
+                    cursor: Some(wire(&c)),
                     generation: 0,
-                    gaps: (gaps.into_iter())
-                        .map(|f| (f.log.writer, f.log.epoch, f.contiguous))
-                        .collect(),
+                    gaps: wire(&gaps),
+                    taken: wire(&taken),
+                    missed: vec![],
                 }
             }
             Control::Commit {
@@ -1012,6 +1057,7 @@ impl<A: Addon> LocalNode<A> {
                 stream,
                 cursor,
                 generation,
+                missed,
             } => {
                 // (a position no read would take is refused now, not by every read after)
                 cursor_fits(&cursor)?;
@@ -1022,7 +1068,7 @@ impl<A: Addon> LocalNode<A> {
                     // (positions are on every node, so any node takes the commit; the
                     // stream's writers are known to its nodes)
                     let has: HashSet<(String, u64)> = if self.holds(&stream) {
-                        (self.store.frontiers(Some(&stream)).into_iter())
+                        (self.store.frontiers(Some(&stream))?.into_iter())
                             .map(|f| (f.log.writer, f.log.epoch))
                             .collect()
                     } else {
@@ -1053,24 +1099,29 @@ impl<A: Addon> LocalNode<A> {
                     &group,
                     &stream,
                     &crate::store::cursor_from_wire(cursor, &stream),
+                    Missed::from_wire(missed),
                     generation,
                 )
                 .await?;
                 ControlResp::Committed
             }
             // (with its record's order: a client keeps the newest of several nodes' answers)
-            Control::Position { group, stream } => match self.position_ordered(&group, &stream) {
-                Some((o, generation, c)) => ControlResp::Cursor {
+            Control::Position { group, stream } => match self.position_ordered(&group, &stream)? {
+                Some((o, generation, c, missed)) => ControlResp::Cursor {
+                    taken: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
                     generation,
                     gaps: vec![],
+                    missed: missed.to_wire(),
                 },
                 None => ControlResp::Cursor {
+                    taken: vec![],
                     cursor: None,
                     order: vec![],
                     generation: 0,
                     gaps: vec![],
+                    missed: vec![],
                 },
             },
             Control::Floor { stream } => ControlResp::Deleted {

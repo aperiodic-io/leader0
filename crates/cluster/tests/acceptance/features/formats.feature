@@ -1,5 +1,5 @@
 @formats @community
-Feature: A node refuses data of a newer format than it reads, before it writes anything
+Feature: A node refuses data of another format than it reads, before it writes anything
   A release that changes a format bumps its version. A node rolled back onto a log
   a newer release wrote, or sent a batch of a newer format, refuses it and says so: which file,
   its format, and the one the node reads, not that it is damaged. It writes nothing on the way,
@@ -25,6 +25,25 @@ Feature: A node refuses data of a newer format than it reads, before it writes a
       | MANIFEST      | 4     | 2     | MANIFEST is format 4: this node reads format 3  |
       | MANIFEST      | 4     | 1     | MANIFEST is format 4: this node reads format 3  |
       | first segment | 4     | 3     | segment 1 is format 4: this node reads format 3 |
+
+  # The log's files keep their format where only the batches in them changed theirs: a node that
+  # did not look would start, and fail each read of what it holds.
+  Scenario Outline: A node refuses to start on a log whose batches are of another format, and changes nothing in its data directory
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 10 batches of 1000 bytes with 1 copy
+    And node 0 is stopped
+    And the first batch in node 0's log is rewritten as format <format>, under valid checksums
+    Then node 0 refuses to start, saying "<said>", and writes nothing in its data directory
+    When the first batch in node 0's log is rewritten as format 4, under valid checksums
+    And node 0 is started
+    Then every acknowledged batch is readable from node 0
+
+    Examples:
+      | format | said                                        |
+      | 1      | batch format 1: this version reads format 4 |
+      | 2      | batch format 2: this version reads format 4 |
+      | 3      | batch format 3: this version reads format 4 |
+      | 5      | bad batch magic                             |
 
   Scenario: A node refuses a batch of a newer format and stores nothing of it
     Given a 1-node cluster with 1 MiB segments

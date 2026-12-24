@@ -35,7 +35,7 @@ struct List {
 /// durably (`Node::takes`); `Acknowledge(n)` counts the stream's nodes by the list and by each
 /// list since the node settled (`Node::joint`); `Release(n)` is `Node::hand_off_stream`, every
 /// vouch in one step; `Settle(n)` is `Node::peers_go_by`, the follow after it and
-/// `Node::record_handed_off`; `Look(n)` is `Node::look`, which hears one peer. Nodes crash and
+/// `Node::record_handed_off`; `Look(n)` is `Node::look`, here of one peer (the code: `heard_half`). Nodes crash and
 /// start again.
 ///
 /// Invariants: `EndCoversAcked` (a reader asks any node that is up which nodes the stream is on,
@@ -68,6 +68,13 @@ struct List {
 ///   now before it is caught up (`Consumer::poll_batches`, in every SDK). Off: copies raised since,
 ///   it needs one answer by the nodes it kept (`State::kept`), and has it from one that lacks the
 ///   batch.
+/// - `checks_first`: a node's "nothing more" is of a read begun once it had settled
+///   under the list it goes by (`LocalNode::serve_control`, `ReadCursor`). Off: it finds nothing (`State::found`), is repaired
+///   and settles, and answers what it found.
+/// - `still_on`: a node says "nothing more" only of a stream that is its own by the list it goes by
+///   when it answers (`LocalNode::has_all`). Off: it takes a list that drops it while it serves the
+///   read, hands the batch off and lets it go, and its answer is all a reader needs that a node
+///   on the list before told of it.
 struct ListChange {
     lists: [List; LISTS],
     latest: u8,
@@ -83,6 +90,8 @@ struct Rules {
     look_names: bool,
     out_names: bool,
     asks_again: bool,
+    checks_first: bool,
+    still_on: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -103,6 +112,9 @@ struct State {
     fell: u8,
     /// The nodes a reader was told of and goes by still; 0: none (always, by rule `asks_again`).
     kept: u8,
+    /// The nodes that found nothing for a reader since the batch was acknowledged, and have not
+    /// answered; 0 by rule `checks_first`: one that has settled finds what it then answers.
+    found: u8,
 }
 
 impl ListChange {
@@ -143,11 +155,14 @@ impl ListChange {
         says.then_some(self.stream(s, n) | more)
     }
 
-    /// Whether `n` tells a reader "nothing more" holding no batch: it is up, looked, holds the
-    /// stream, and is not new to it (`Ext::unsettled`).
+    /// Whether `n` tells a reader "nothing more", holding no batch or before it did: it is up,
+    /// looked, holds the stream, and is not new to it (`Ext::unsettled`).
     fn ends(&self, s: &State, n: usize) -> bool {
-        has(s.up & s.looked & !s.has, n)
-            && has(self.stream(s, n), n)
+        // (by rule `still_on` off, one a list before its own placed the stream on too: the others
+        // pass the read on)
+        let was_on = |n| (0..=s.ver[n]).any(|v| has(self.list(v).stream, n));
+        has(s.up & s.looked & (!s.has | s.found), n)
+            && (has(self.stream(s, n), n) || !self.rules.still_on && was_on(n))
             && self.since(s, n).all(|l| has(l.stream, n))
             && (!self.rules.fewer_silent || self.fewer(s, n) == 0)
     }
@@ -249,6 +264,7 @@ impl Model for ListChange {
             looked: self.nodes(),
             fell: 0,
             kept: 0,
+            found: 0,
         }]
     }
 
@@ -279,6 +295,7 @@ impl Model for ListChange {
                     up: s.up & !bit,
                     looked: s.looked & !bit,
                     fell: s.fell | fell,
+                    found: s.found & !bit,
                     ..*s
                 });
             }
@@ -304,6 +321,13 @@ impl Model for ListChange {
             // Keep: a reader is told
             if let Some(named) = self.named(s, n).filter(|_| self.keeps(s)) {
                 out.push(State { kept: named, ..*s });
+            }
+            // Find: a read finds nothing
+            if !self.rules.checks_first && s.acked && !has(s.has | s.found, n) {
+                out.push(State {
+                    found: s.found | bit,
+                    ..*s
+                });
             }
             // Look: one peer's list, of those it knows
             if !has(s.looked, n) {
@@ -397,6 +421,12 @@ const HOLDERS: [List; LISTS] = [
     list(C | D, C | D),
 ];
 
+/// a, one of the two the stream is on, taken out: {a, b} becomes {b, c}.
+const ONE_OUT: [List; LISTS] = [
+    list(A | B | C, A | B),
+    list(B | C, B | C),
+    list(B | C, B | C),
+];
 /// Both of the stream's nodes taken out: {a, b} becomes {c, d}.
 const BOTH: [List; LISTS] = [
     list(A | B | C | D, A | B),
@@ -412,6 +442,8 @@ const ALL: Rules = Rules {
     look_names: true,
     out_names: true,
     asks_again: true,
+    checks_first: true,
+    still_on: true,
 };
 
 fn go(lists: [List; LISTS], latest: u8, rules: Rules) -> CheckResult {
@@ -463,6 +495,27 @@ pub fn cases() -> Vec<Case> {
                 1,
                 Rules {
                     fewer_silent: false,
+                    ..ALL
+                },
+            )
+        }),
+        fails("lists/MC_lists_lowered_settled_since", || {
+            go(
+                LOWERED,
+                1,
+                Rules {
+                    checks_first: false,
+                    ..ALL
+                },
+            )
+        }),
+        holds("lists/MC_lists_one_out", || go(ONE_OUT, 1, ALL)),
+        fails("lists/MC_lists_one_out_answers", || {
+            go(
+                ONE_OUT,
+                1,
+                Rules {
+                    still_on: false,
                     ..ALL
                 },
             )
@@ -627,6 +680,55 @@ mod tests {
         };
         assert_eq!(on([abc, abc, list(15, A | B)], 0b11), A | B | C);
         assert_eq!(on([list(15, A | C), abc, list(15, A | B)], 0b01), 0);
+    }
+
+    /// Why: `MC_lists_lowered_settled_since` fails with its find step wrong too. A node finds
+    /// nothing once, only of an acknowledged batch it lacks, and only without rule `checks_first`;
+    /// it answers so with the batch since, and a crash loses its own answer and no other's.
+    #[test]
+    fn a_node_that_found_nothing_answers_so_till_it_stops() {
+        let m = |checks_first| ListChange {
+            lists: LOWERED,
+            latest: 1,
+            rules: Rules {
+                checks_first,
+                ..ALL
+            },
+        };
+        let finds = |checks_first, s: &State| -> Vec<u8> {
+            let mut out = vec![];
+            m(checks_first).next(s, &mut out);
+            (out.iter().filter(|t| t.found & !s.found != 0))
+                .map(|t| t.found)
+                .collect()
+        };
+        let start = m(false).init()[0];
+        assert!(finds(false, &start).is_empty(), "nothing is acknowledged");
+        let acked = State {
+            acked: true,
+            has: A,
+            found: B,
+            ..start
+        };
+        let lacks = start.up & !(A | B);
+        let each: Vec<u8> = members(lacks).map(|n| B | 1 << n).collect();
+        assert_eq!(finds(false, &acked), each);
+        assert!(finds(true, &acked).is_empty());
+        // (one that has the batch since finds no more, and still answers what it found)
+        let both = State {
+            has: A | B,
+            ..acked
+        };
+        assert_eq!(finds(false, &both), each);
+        let b = B.trailing_zeros() as usize;
+        assert!(m(false).ends(&acked, b) && m(false).ends(&both, b));
+        assert!(!m(false).ends(&State { found: 0, ..both }, b));
+        // (a crash of `b`, and of `a`)
+        let mut out = vec![];
+        m(false).next(&both, &mut out);
+        assert!(!out.contains(&both), "it finds nothing once");
+        let down = |bit: u8| out.iter().find(|t| t.up == both.up & !bit).unwrap().found;
+        assert_eq!((down(B), down(A)), (0, B));
     }
 
     /// Why: `SettlesAgain` is an invariant only if a state that never settles breaks it.

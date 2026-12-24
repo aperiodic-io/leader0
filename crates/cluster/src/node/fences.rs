@@ -174,7 +174,7 @@ impl<T: Tenancy> NodeOf<T> {
     /// a plain writer's batch of a stream is taken only then, or answered for as one it holds.
     /// And once it asked for their lists (`Node::look`, rule `restart_looks`): which nodes to
     /// hear is by the newest, and a peer's batch may come first.
-    async fn knows_fence(&self, stream: &str) -> bool {
+    pub(super) async fn knows_fence(&self, stream: &str) -> bool {
         if self.unfenced.load(Ordering::Acquire) && !self.look(false).await {
             return false;
         }

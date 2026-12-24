@@ -434,3 +434,81 @@ async fn a_feed_ends_with_the_error_at_a_held_batch_that_stopped_reading() {
     assert_eq!(got.last().map(|f| f.kind), Some(Kind::Error));
     feed.await.unwrap();
 }
+
+/// The batch as one that says format 3, its checksum right.
+fn of_format_3(mut b: Vec<u8>) -> Vec<u8> {
+    let end = b.len() - 4;
+    b[..4].copy_from_slice(b"PCB3");
+    let crc = crc32c::crc32c(&b[..end]);
+    b[end..].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+/// Why: whoever starts a node on an earlier release's directory reads, in the one error it
+/// stops with, which directory it is, what the batches are, and what to do.
+#[tokio::test]
+async fn a_start_on_another_release_s_log_is_refused_naming_the_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("log");
+    let mut log = leader0_storage::Log::open(leader0_storage::Config::new(&dir)).unwrap();
+    let meta = leader0_storage::record::Meta {
+        count: 1,
+        ..Default::default()
+    };
+    log.append(&[(meta, &of_format_3(batch(0).to_vec())[..])])
+        .unwrap();
+    drop(log);
+    let c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+    let e = format!("{:#}", Node::open(c).await.err().expect("refused"));
+    for said in [
+        dir.to_str().unwrap(),
+        "run that release on them, or start this one on an empty data directory",
+        "batch format 3: this version reads format 4",
+    ] {
+        assert!(e.contains(said), "no `{said}` in: {e}");
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    /// Why: batches changed their format where the log's files kept theirs, so a node on an
+    /// earlier release's data opened its log, started, and failed each read of it. A start
+    /// looks at the oldest batch and is refused naming its format; one that does not read (a
+    /// disk's damage) is passed over for the next, and tells nothing of the others.
+    #[test]
+    fn the_oldest_batch_that_reads_says_whether_the_log_is_this_release_s(
+        olds in proptest::collection::vec(proptest::bool::ANY, 0..5),
+        bad in proptest::collection::vec(proptest::bool::ANY, 5),
+    ) {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_storage::Config::new(d.path().join("log"));
+        (c.segment_size, c.tail_cache_bytes) = (1 << 20, 0);
+        let mut log = leader0_storage::Log::open(c).unwrap();
+        for (seq, &old) in olds.iter().enumerate() {
+            let mut b = batch(seq as u64).to_vec();
+            if old {
+                b = of_format_3(b);
+            }
+            log.append(&[(leader0_storage::record::Meta { count: 1, ..Default::default() }, &b[..])]).unwrap();
+        }
+        let path = d.path().join("log/seg-0000000000000001.log");
+        let seg = std::fs::read(&path).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for seq in (0..olds.len()).filter(|&s| bad[s]) {
+            let p = payload(seq as u64);
+            let at = seg.windows(p.len()).position(|w| w == p).unwrap();
+            f.write_all_at(b"!", at as u64).unwrap();
+        }
+        let told = (0..olds.len()).find(|&s| !bad[s]).is_some_and(|s| olds[s]);
+        let said = oldest_batch_reads(&log.reader()).map_err(|e| e.to_string());
+        let want = match told {
+            true => Err("batch format 3: this version reads format 4".to_string()),
+            false => Ok(()),
+        };
+        proptest::prop_assert_eq!(said, want);
+        // (a disk that does not read them: damage too, and no word of another release's)
+        f.set_len(4096).unwrap();
+        proptest::prop_assert!(oldest_batch_reads(&log.reader()).is_ok());
+    }
+}

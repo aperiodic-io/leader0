@@ -155,6 +155,8 @@ pub struct WalStats {
     /// and the bytes (`leader0_recovery_truncated_records`, `leader0_recovery_truncated_bytes`).
     pub recovery_truncated_records: AtomicU64,
     pub recovery_truncated_bytes: AtomicU64,
+    /// The run before this start wrote with write caching (`leader0_storage::Stats`).
+    pub was_caching: AtomicBool,
     /// Bytes of records in the log now (what the node cap bounds).
     pub log_bytes: AtomicU64,
     /// The newest append time given (ms): no record is stamped before it.
@@ -300,6 +302,7 @@ impl Wal {
         stats
             .recovery_scanned_bytes
             .store(s.recovery_scanned_bytes, Ordering::Relaxed);
+        stats.was_caching.store(s.was_caching, Ordering::Relaxed);
         say_truncated(&s, &stats);
         say_uncached(caching, &s, log.would_sync::<&[u8]>(&[]));
         let fatal = Arc::new(AtomicBool::new(false));

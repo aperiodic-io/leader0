@@ -519,9 +519,11 @@ mod model_copy {
                 let of = (whole(from.store.frontier(&l)), whole(to.store.frontier(&l)));
                 assert_eq!(of.0, of.1, "{l:?} is whole as far: {theirs:?} {ours:?}");
             }
-            let at = |p: Option<(_, u64, _)>| p.map(|p: (crate::node::Order, _, _)| (p.1, p.2));
-            let theirs = at(from.position_ordered("g", &s));
-            assert_eq!(theirs, at(to.position_ordered("g", &s)), "{s}");
+            // (and what its readers missed)
+            let theirs = from.position_ordered("g", &s).unwrap();
+            let theirs = theirs.map(|p| (p.1, p.2, p.3));
+            let ours = to.position_ordered("g", &s).unwrap();
+            assert_eq!(theirs, ours.map(|p| (p.1, p.2, p.3)), "{s}");
         }
     }
 
@@ -594,9 +596,13 @@ mod model_copy {
                 }
                 Op::Commit(i) => {
                     let s = format!("a/{i}");
-                    let cursor = from.store.cursor_at(&s, u64::MAX);
+                    let cursor = from.store.cursor_at(&s, u64::MAX).unwrap();
                     generation += 1;
-                    from.commit_ranked("g", &s, &cursor, generation / 2)
+                    let mut missed = leader0_node::node::Missed::default();
+                    for (l, at) in cursor.iter().filter(|c| *c.1 > 0) {
+                        missed.add(&l.writer, l.epoch, at - 1);
+                    }
+                    from.commit_ranked("g", &s, &cursor, missed, generation / 2)
                         .await
                         .unwrap();
                 }
@@ -995,8 +1001,10 @@ mod model_copy {
         let (to, b) = alone(&dir.path().join("b")).await;
         for s in ["a/s", "a/_audit"] {
             assert!(append(&from, &log(s, 1), 0).await);
-            let cursor = from.store.cursor_at(s, u64::MAX);
-            from.commit_ranked("g", s, &cursor, 0).await.unwrap();
+            let cursor = from.store.cursor_at(s, u64::MAX).unwrap();
+            from.commit_ranked("g", s, &cursor, Default::default(), 0)
+                .await
+                .unwrap();
         }
         let did = copy(&a, &b, "a/", None).await.unwrap();
         assert_eq!((did.streams, did.positions), (1, 1));

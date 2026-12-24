@@ -4208,6 +4208,23 @@ mod props_page_cache {
 mod props_caching_mode {
     use super::*;
 
+    /// Why: a node back from a run with write caching follows its peers before it says that it has
+    /// all of a stream (crates/models/src/caching_restart.rs, rule `follows`), whatever its config
+    /// says now: what it acknowledged in that run may be lost. One back from any other run does not.
+    #[test]
+    fn an_open_says_whether_the_run_before_it_wrote_with_caching() {
+        let d = tempfile::tempdir().unwrap();
+        let mut was = false; // (a new log: no run before)
+        for caching in [false, true, true, false, false, true] {
+            let c = match caching {
+                true => deferred(d.path(), 1 << 20, 1 << 20),
+                false => cfg(d.path(), 1 << 20),
+            };
+            assert_eq!(Log::open(c).unwrap().stats().was_caching, was);
+            was = caching;
+        }
+    }
+
     /// Why: a log that fsynced and acknowledged every group, damaged, then started with write
     /// caching on (the operator turned it on) took the damage for a lost unsynced tail and
     /// dropped every group after it: 50 acknowledged, fsynced records gone with no error

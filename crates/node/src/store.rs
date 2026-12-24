@@ -641,6 +641,7 @@ pub enum Reserve {
 
 /// A reader's position in a stream, valid on every node: per writer log, the next sequence to
 /// read. A log missing from it is read from its start, or not at all under a fold (`position`).
+pub use frontier::Unread;
 pub use leader0_wire::cursor::{
     Cursor, Ends, FOLDED, cursor_from_wire, cursor_to_wire, now_ms, position,
 };
@@ -783,11 +784,13 @@ fn unsure_log(l: &Log, bases: &[Lsn]) -> bool {
 
 /// Whether a log with these ranges holds a batch outside the segments at `bases` below the end
 /// of its range in one of them: in another range there, or where `held_below` says.
+/// (The lowest range outside says it for all: `vacate_ram` asks at one hold of the store's lock.)
 fn unsure_ranges(cold: &[Cold], bases: &[Lsn], held_below: impl Fn(u64) -> bool) -> bool {
-    let out = |c: &Cold| cold.iter().any(|d| !bases.contains(&d.base) && d.lo < c.hi);
+    let outside = cold.iter().filter(|d| !bases.contains(&d.base));
+    let lowest = outside.map(|d| d.lo).min();
     (cold.iter())
         .filter(|c| bases.contains(&c.base))
-        .any(|c| out(c) || held_below(c.hi))
+        .any(|c| lowest.is_some_and(|lo| lo < c.hi) || held_below(c.hi))
 }
 
 /// What a stream in RAM costs, about (bytes): what `Store::evict` holds to its budget. Its
@@ -1670,6 +1673,9 @@ mod late_below_floor;
 mod props_doomed;
 
 #[cfg(test)]
+mod props_unsure;
+
+#[cfg(test)]
 mod props_damage;
 
 /// Model test of what the store keeps of its peers' logs and its own boots (`PeerState`, under
@@ -1680,6 +1686,11 @@ mod model_peers;
 
 #[cfg(test)]
 mod model_news;
+
+/// Model-based test of logs read as far as an end (`LocalNode::owner_ends`), their batches
+/// logged in any order, against a reference of what the node holds.
+#[cfg(test)]
+mod model_ends;
 
 /// Retention against an owner's checkpoint under shuttle (`--cfg shuttle`, ci.yml's `shuttle`
 /// job), on the real store: a retention pass (`trim_stream`, `cut`) on one thread, and on
