@@ -13,7 +13,12 @@ export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=true CARGO_PROF
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 export RUSTFLAGS="--remap-path-prefix=$root=/leader0 --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 target=$root/target/sdk-codec
-rustup target add wasm32-unknown-unknown > /dev/null 2>&1 || true
+# (this may be what installs the toolchain. An install that died partway leaves files that refuse
+# every later one, `detected conflict: 'bin/cargo-clippy'`: on CI, once more from nothing)
+if command -v rustup > /dev/null && ! rustup target add wasm32-unknown-unknown && [ "${CI:-}" = true ]; then
+  rustup toolchain uninstall "$(sed -nE 's/^channel = "(.*)"$/\1/p' "$root/rust-toolchain.toml")"
+  rustup target add wasm32-unknown-unknown
+fi
 # zstd-sys compiles libzstd's C for wasm32 with clang (gcc has no wasm32 target; Apple's clang
 # neither: LLVM's from Homebrew has). On CI (GitHub's CI=true) this installs it with apt.
 if ! command -v clang > /dev/null && [ "${CI:-}" = true ]; then

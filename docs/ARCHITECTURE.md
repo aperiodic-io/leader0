@@ -652,7 +652,11 @@ the node's clock is ahead of the writer's.
 like any batch. The delete returns once each node the accepting node replicates to (one per
 failure domain) has applied it (a reader asks any node, and one a moment behind would still
 serve the stream); with one of them down, once a majority has, and repair brings the rest
-along. Only nodes write `__` streams: a client's append to one is refused (`Node::handle`), so a
+along. Two of the stream's nodes (its one node, if it has one) must have it by each list of nodes
+the accepting node goes by at that moment: the list now, one taken while the record was on its
+way, and those since it last settled. A delete that one of them leaves short is an error, though
+its record is stored and may still take effect (`Control::Delete` sent again deletes a writer that
+started since, too: below). Only nodes write `__` streams: a client's append to one is refused (`Node::handle`), so a
 floor is only ever what `Control::Delete` computed. Each node applies it when the record becomes
 durable there (`Inner::settle`, under the lock the record is indexed under):
 
@@ -1716,7 +1720,7 @@ and `/metrics` has no such series (the design notes).
 
 An operator adds nodes to a cluster that holds data, or takes one out, by giving every node a
 new list of the cluster's nodes: `leader0-node place --cluster cluster.json --nodes nodes.json`
-(`Control::Place`, `Node::adopt`; Placement (crates/models/src/mesh_b.rs)). Streams then move by themselves: to
+(`Control::Place`, `Node::adopt_list`; Placement (crates/models/src/mesh_b.rs)). Streams then move by themselves: to
 the nodes the list adds, and off the nodes it leaves out.
 
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
@@ -1730,6 +1734,42 @@ the nodes the list adds, and off the nodes it leaves out.
   reads; another release's is refused by name;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
+- **The list given through the control plane's log**, if `place_through_log` is set (off by default;
+  needs `control`; `Node::place_logged`; ListLog, `crates/models/src/list_log.rs`). Off, the command
+  hands the list to each node, as above. On, a node sent a list looks
+  whether it could go by it, commits it (`Command::Replace`, the command the leader replaces a
+  node with), and only then goes by it. The log takes a list made from its last one or newer, so
+  of two lists given one version, by two operators or by one and the leader, one is the
+  cluster's and the other is refused everywhere. A list asked for again is answered as given.
+  Every node goes by the list its copy of the log holds, looked at after each confirmation
+  (2.5 s): a node that was down has it once it is back, whichever nodes are up. The log says which
+  list each was made from, the leader's replacements too, so that node counts one it skipped as it would by
+  a peer's answer (SkippedLists rule `log_says`); a state that holds one is snapshot format 11.
+  A leader that stops meanwhile costs an election: the node asks again for up to 15 s. A node that knows
+  of no list as new as the one before the list asked for declines, and learns that one first.
+  - **It needs a majority of the voters.** Without one no node takes the list, forced or not, nor
+    before the control plane's first start (it takes every node of the config). A cluster that lost its
+    majority for good is given one with `control` off (docs/runbooks/replace-a-node.md, step 3).
+  - **A voter that the list leaves out does not count towards that majority for long.** A node dials its
+    list's nodes alone, so of three voters with one left out, the other two must be up: the third, back, is not
+    asked for its vote. So the voters change before the list does (docs/runbooks/replace-a-node.md, step 2).
+  - **It is on at every node or at none.** A node with it off takes a list
+    handed to it that the log may have refused, so while the nodes that answer differ (the `logged` of a
+    `Placement` answer) `place` names them and gives nothing, forced or not. It is turned on or off by a
+    rolling restart, begun once every node goes by one list and has settled; no list is given
+    until it is over. Turned off, the next list is made
+    above the ones the nodes go by, which must be the log's last: a list that they refuse is left behind
+    by giving another, with the setting still on, before it is turned off.
+  - **A list some nodes cannot go by** (they hold plain writes of a class it makes owned) stays the log's
+    last: they say so in their log and stay on their own. The next list is given above it (the
+    `logged` of an answer is the version the log gave last), with `--force`, as no node settles while one
+    answers with an older list, and the leader replaces no node till then.
+  - **The log's last list counts before any node goes by it.** A node goes by it at its next confirmation,
+    and says until then that it settled under the one before. So the `logged` of the answers counts as the
+    newest list where `place` looks who has settled (`unsettled`, ListLog rule `gate`): a list that no node
+    goes by yet stands in the way of the next.
+  - A list is at most 16 KiB in the log for each 32 of its nodes (`control::list_bound`), and so is the one
+    before it.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no
   longer come from each node's config once a list is given. `place` takes the nodes alone
@@ -1742,8 +1782,8 @@ the nodes the list adds, and off the nodes it leaves out.
   does not know, of 0 copies, or whose groups cannot hold a stream's copies: it stays on its own list and takes nothing that list does not
   give it. A node's config still names its classes' retention.
 - **The command says which nodes did not take the list**: one that did not answer (it takes
-  the list from a peer), and one that goes by another list as new, for which the command
-  fails: of two lists given one version the cluster ends on one.
+  the list from a peer, or the log), and one that goes by another list as new, for which the
+  command fails: of two lists given one version the cluster ends on one.
 - **Nodes disagree for a while**, each going by the list it has. A node takes a stream's
   batches only if the stream is its own by its own list or by one since it last settled
   (`Node::takes`), so an append through nodes that disagree may not be acknowledged until
@@ -2128,11 +2168,12 @@ Limits.
   (`Command::SetArchive`) makes it format 5, with a list or audit records or not: a node of a
   version before 5 refuses it rather than read it without the destination. Each format holds
   what those below it hold, and a snapshot is written in the oldest one that holds it.
-- **Do not run `place` while `replace_after_ms` is set.** An operator's list is not in the
-  control plane's log: one given at the moment the leader commits a replacement can make two
-  different lists of one version, and the cluster ends on one of them by its rank (the
-  operator's command says which nodes did not take it). Remove `replace_after_ms` (a rolling
-  restart), then `place`, then set it again. Routing `place` through the log is not built.
+- **Do not run `place` while `replace_after_ms` is set, unless `place_through_log` is too.** Without it an
+  operator's list is not in the control plane's log: one given at the moment the leader commits a
+  replacement can make two different lists of one version, and the cluster ends on one of them by its
+  rank (the operator's command says which nodes did not take it). Set `place_through_log`, or remove
+  `replace_after_ms` (a rolling restart), then `place`, then set it again. With it, the list or the
+  replacement is refused: look at the list the nodes go by, and give it again.
 
 Tests: `node::model_replace` (`replacement` and the commands on a simulated cluster of 4 to 6
 nodes that stop, start and pass their lists in any order, any node deciding as if it led,
@@ -2153,7 +2194,8 @@ Left as they are, each for a reason:
   nodes, and grows with them. A ring's one advantage, that a node shares streams with few
   others, does not appear below about 300 nodes.
 - **An operator's versioned list, spread by pull.** Every node asks every peer for its list
-  each repair pass, so a list given to one node reaches all within a repair interval. No
+  each repair pass, so a list given to one node reaches all within a repair interval (with
+  `place_through_log` every node has it from the control plane's log too). No
   failure detector evicts a node by default: with acks on 2 of 3, a false positive would
   start copying a node's data. `replace_after_ms` turns one on, with a grace (below).
 - **The newest version wins.** Lists are not merged: a merged list is one no operator wrote,

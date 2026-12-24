@@ -9763,6 +9763,495 @@ mod model_accept {
     }
 }
 
+/// The operator's list through the control plane's log, on real nodes over TCP
+/// (`Node::place_logged`, `Node::go_by_log`; ListLog in crates/models/src/list_log.rs). No
+/// repair pass runs by itself: a node that goes by a list it was not handed has it from the log.
+mod model_place_logged {
+    use super::*;
+    use leader0_cluster::proto::{PLACEMENT_SCHEME, Rules};
+
+    fn control_cluster() -> Cluster {
+        let mut c = cluster(3, &["a", "b", "c"]);
+        for cfg in &mut c.cfgs {
+            (cfg.control, cfg.place_through_log) = (true, true);
+            cfg.rpc_timeout_ms = 5_000;
+        }
+        c
+    }
+
+    /// The list of `version` that gives the streams "x/*" `copies` nodes: lists of one version
+    /// that differ.
+    fn place(c: &Cluster, version: u64, copies: u8) -> Control {
+        let member = |i: usize| Member {
+            group: None,
+            id: i as u32,
+            domain: c.cfgs[i].domain.clone(),
+            addr: c.addrs[i].to_string(),
+        };
+        Control::Place {
+            version,
+            nodes: (0..3).map(member).collect(),
+            rules: Rules {
+                keys: Default::default(),
+                zones: false,
+                groups: vec![],
+                scheme: PLACEMENT_SCHEME,
+                target_copies: 3,
+                copies: [("x/*".to_string(), copies)].into(),
+                owned: Default::default(),
+            },
+            before: None,
+        }
+    }
+
+    /// The list node `i` goes by: its version and its copies of "x/*" (0: its config's).
+    async fn list(mc: &MeshClient, i: usize) -> (u64, u8) {
+        match mc
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ControlResp::Placement {
+                version,
+                rules,
+                logged,
+                ..
+            } => {
+                assert!(logged.is_some(), "node {i} keeps the control plane");
+                (version, rules.copies.get("x/*").copied().unwrap_or(0))
+            }
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn all_go_by(mc: &MeshClient, nodes: &[usize], want: (u64, u8)) {
+        let t = std::time::Instant::now();
+        for &i in nodes {
+            while list(mc, i).await != want {
+                assert!(t.elapsed() < PATIENCE, "node {i}: {:?}", list(mc, i).await);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    async fn patient(c: &Cluster) -> Arc<MeshClient> {
+        let mut mc = Arc::into_inner(client(c).await).unwrap();
+        mc.rpc_timeout = PATIENCE;
+        Arc::new(mc)
+    }
+
+    /// Why (ListLog rules `from`, `again`): two givers of lists of one version, each
+    /// at a node of its own, were both told that theirs was taken. Whatever lists are given at
+    /// whatever nodes, the node asked ends on the log's last list, as a reference that takes a
+    /// list one newer than its last and no other says, and the same list given again is no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_asked_goes_by_the_log_s_last_list_as_the_reference_does() {
+        let c = control_cluster();
+        let _n = start_all(&c).await;
+        let mc = patient(&c).await;
+        let mut last = (0, 0);
+        let steps = [
+            (0, 1, 1), // given
+            (1, 1, 1), // the same at another node
+            (2, 1, 2), // another of its version: refused, whatever its rank
+            (0, 1, 3),
+            (1, 2, 2),
+            (2, 1, 1), // older
+            (0, 4, 1), // made from one that nobody gave: refused
+            (0, 2, 2),
+            (0, 3, 1),
+            (1, 3, 3),
+        ];
+        for (at, version, copies) in steps {
+            let was = list(&mc, at).await;
+            if version == last.0 + 1 {
+                last = (version, copies);
+            }
+            let r = mc.control(at, &place(&c, version, copies)).await;
+            let adopted = match r {
+                Ok(ControlResp::Placed { adopted }) => adopted,
+                r => {
+                    assert!(version > last.0 + 1, "{version}/{copies}: {r:?}");
+                    false
+                }
+            };
+            let now = list(&mc, at).await;
+            assert_eq!(now, last, "after {version}/{copies} at node {at}");
+            assert!(
+                !adopted || (now == (version, copies) && now != was),
+                "{adopted}"
+            );
+        }
+        all_go_by(&mc, &[0, 1, 2], last).await;
+        // two at once, each at a node of its own: one is the log's, and all end on it
+        let (one, two) = (place(&c, 4, 1), place(&c, 4, 2));
+        let (a, b) = tokio::join!(mc.control(0, &one), mc.control(1, &two));
+        let took = |r| matches!(r, ControlResp::Placed { adopted: true });
+        let (a, b) = (took(a.unwrap()), took(b.unwrap()));
+        assert!(a != b, "both or neither given: {a} {b}");
+        all_go_by(&mc, &[0, 1, 2], (4, if a { 1 } else { 2 })).await;
+    }
+
+    /// Why (ListLog rule `applied`): a node that was not handed the list, or was down when it
+    /// was given, waited for a peer that had it. It has it from the log, whichever node is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_down_when_the_list_is_given_has_it_from_the_log() {
+        let c = control_cluster();
+        // (a control plane's first start takes every node of the config)
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+        nodes[2].shutdown().await;
+        let r = mc.control(0, &place(&c, 2, 2)).await.unwrap();
+        assert!(matches!(r, ControlResp::Placed { adopted: true }), "{r:?}");
+        all_go_by(&mc, &[1], (2, 2)).await;
+        nodes[0].shutdown().await; // (the node that was asked)
+        let _n2 = start(&c, 2).await;
+        all_go_by(&mc, &[2], (2, 2)).await;
+    }
+
+    /// Why (OwnedConfig rule `skip_learns`): a node down for a list has the newer one from the log,
+    /// and settles under it only once it knows the one it skipped, whose nodes may hold what it was
+    /// given since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_has_a_list_from_the_log_hears_of_the_one_it_skipped_before_it_settles() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+        nodes[2].shutdown().await;
+        for version in [2, 3] {
+            mc.control(0, &place(&c, version, 2)).await.unwrap();
+            all_go_by(&mc, &[0, 1], (version, 2)).await;
+        }
+        let back = start(&c, 2).await;
+        all_go_by(&mc, &[2], (3, 2)).await;
+        let t = std::time::Instant::now();
+        loop {
+            let ask = Control::Placement {
+                have: None,
+                last: None,
+            };
+            let Ok(ControlResp::Placement {
+                settled, before, ..
+            }) = mc.control(2, &ask).await
+            else {
+                panic!("no list")
+            };
+            let before = before.map(|b| b.version);
+            assert!(
+                !settled || before == Some(2),
+                "settled, having heard of {before:?}"
+            );
+            if settled {
+                break;
+            }
+            assert!(
+                t.elapsed() < PATIENCE,
+                "never settled, having heard of {before:?}"
+            );
+            back.repair_pass().await;
+            back.hand_off().await;
+        }
+    }
+
+    /// `place`, of a list that makes "o/*" owned.
+    fn owning(c: &Cluster, version: u64) -> Control {
+        let Control::Place {
+            nodes, mut rules, ..
+        } = place(c, version, 2)
+        else {
+            unreachable!()
+        };
+        rules.scheme = leader0_cluster::proto::PLACEMENT_SCHEME_OWNED;
+        rules.owned = [("o/*".to_string(), true)].into();
+        Control::Place {
+            version,
+            nodes,
+            rules,
+            before: None,
+        }
+    }
+
+    /// The version of the last list the log gave, as node `i` says it.
+    async fn given(mc: &MeshClient, i: usize) -> Option<u64> {
+        match mc
+            .control(
+                i,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ControlResp::Placement { logged, .. } => logged,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Why (review): the node asked looked at the list against the one it held when it was
+    /// asked. One just back, on a list that owned no class, committed one that dropped a class
+    /// the cluster's list owns, which the other nodes can never go by, and took plain writes
+    /// of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_just_back_gives_no_list_that_the_log_s_last_one_rules_out() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        nodes[2].shutdown().await;
+        mc.control(0, &owning(&c, 2)).await.unwrap();
+        let _n2 = start(&c, 2).await;
+        let r = mc.control(2, &place(&c, 3, 2)).await;
+        let e = format!("{:#}", r.map(|r| format!("{r:?}")).unwrap_err());
+        assert!(e.contains("drops the owned class"), "{e}");
+        assert_eq!((list(&mc, 2).await.0, given(&mc, 0).await), (2, Some(2)));
+    }
+
+    /// Why (review): a node of a rollout may go by a list it was handed with no log. Asked for
+    /// another of its version, it committed that one, and the cluster had two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_gives_no_other_list_of_the_version_it_goes_by() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: n, rules, ..
+        } = place(&c, 1, 1)
+        else {
+            unreachable!()
+        };
+        assert!(nodes[0].adopt_list(1, n, rules).await.unwrap());
+        for copies in [2, 3] {
+            let r = mc.control(0, &place(&c, 1, copies)).await.unwrap();
+            assert!(matches!(r, ControlResp::Placed { adopted: false }), "{r:?}");
+        }
+        assert_eq!((list(&mc, 0).await, given(&mc, 0).await), ((1, 1), Some(0)));
+        // (its own is given to the others)
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 1)).await;
+    }
+
+    /// Why: with `place_through_log` off a node still goes by the last list of the log where
+    /// `replace_after_ms` is set, as before the setting: the leader that replaced a node may stop
+    /// before any peer had the list to pass on. It does as its controller looks, and says no list
+    /// of the log's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_replaces_goes_by_the_log_s_list_with_the_setting_off() {
+        let mut c = control_cluster();
+        for cfg in &mut c.cfgs {
+            cfg.replace_after_ms = Some(4_000_000); // (no node is replaced meanwhile)
+        }
+        c.cfgs[1].place_through_log = false;
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 1)).await.unwrap();
+        all_go_by(&mc, &[0, 2], (1, 1)).await;
+        let version = async || match mc
+            .control(
+                1,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ControlResp::Placement { version, .. } => version,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(version().await, 0, "handed a list, or confirmed");
+        let t = std::time::Instant::now();
+        while version().await != 1 {
+            assert!(
+                t.elapsed() < PATIENCE,
+                "node 1 never goes by the log's list"
+            );
+            nodes[1].replace().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(given(&mc, 1).await, None);
+    }
+
+    /// Why: the leader gives a list too, without a node that stays silent, and the nodes go by it
+    /// from the log as by an operator's. (That it names the list before: `replaces`'s own test.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_leader_s_list_without_a_silent_node_is_gone_by_from_the_log() {
+        let mut c = cluster(4, &["a", "b", "c", "d"]);
+        for cfg in &mut c.cfgs {
+            (cfg.control, cfg.place_through_log) = (true, true);
+            (cfg.repair_interval_ms, cfg.replace_after_ms) = (300, Some(4_000));
+        }
+        let up = start_all(&c).await;
+        let silent = start(&c, 3).await;
+        let mc = patient(&c).await;
+        let mut first = place(&c, 1, 2);
+        let Control::Place { nodes: n, .. } = &mut first else {
+            unreachable!()
+        };
+        n.push(Member {
+            id: 3,
+            addr: c.addrs[3].to_string(),
+            domain: "d".into(),
+            group: None,
+        });
+        mc.control(0, &first).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2, 3], (1, 2)).await;
+        let ask = Control::Placement {
+            have: None,
+            last: None,
+        };
+        // (the leader replaces a node only once the others have settled under the list)
+        let settled = async || {
+            let mut all = true;
+            for i in 0..4 {
+                let r = mc.control(i, &ask).await.unwrap();
+                all &= matches!(r, ControlResp::Placement { settled, .. } if settled);
+            }
+            all
+        };
+        let t = std::time::Instant::now();
+        while !settled().await {
+            assert!(t.elapsed() < PATIENCE, "the nodes never settle");
+            for n in up.iter().chain([&silent]) {
+                n.repair_step().await;
+            }
+        }
+        for n in &up {
+            n.spawn_controller();
+        }
+        silent.shutdown().await;
+        all_go_by(&mc, &[0, 1, 2], (2, 2)).await;
+        for i in 0..3 {
+            let ControlResp::Placement { nodes, .. } = mc.control(i, &ask).await.unwrap() else {
+                panic!("node {i} says no list");
+            };
+            assert!(nodes.iter().map(|n| n.id).eq(0..3));
+            assert_eq!(given(&mc, i).await, Some(2));
+        }
+    }
+
+    /// Why: a list is looked at against the one before it, which a node just back may not know
+    /// of (it was handed to the others with no log). It gives none made from that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_gives_no_list_made_from_one_it_does_not_know_of() {
+        let mut c = control_cluster();
+        for cfg in &mut c.cfgs {
+            cfg.repair_interval_ms = 1_000_000;
+        }
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: n, rules, ..
+        } = place(&c, 2, 1)
+        else {
+            unreachable!()
+        };
+        assert!(nodes[0].adopt_list(2, n, rules).await.unwrap());
+        let r = mc.control(1, &place(&c, 3, 2)).await;
+        let e = format!("{:#}", r.map(|r| format!("{r:?}")).unwrap_err());
+        assert!(e.contains("made from list 2"), "{e}");
+        assert_eq!((list(&mc, 1).await.0, given(&mc, 1).await), (0, Some(0)));
+        // (the node that goes by it gives the next)
+        mc.control(0, &place(&c, 3, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (3, 2)).await;
+    }
+
+    /// Why (review): a list the log gave that nodes cannot go by (they hold plain writes of a
+    /// class it makes owned) left every later one refused, as each was asked for at its version
+    /// again. The nodes say what the log gave last, and one above it is given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_nodes_cannot_go_by_holds_up_no_later_one() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        mc.control(0, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        // (each heard the others before one goes down: `Node::take_fences`)
+        for n in &nodes {
+            n.repair_pass().await;
+        }
+        nodes[0].shutdown().await;
+        let mut w = Writer::new(mc.clone(), "o/1", "w", 1, 1, 2);
+        w.append(&[(0, b"plain")]).await.unwrap();
+        let _n0 = start(&c, 0).await;
+        // (node 0 lacks the batch, and gives a list the two others refuse)
+        mc.control(0, &owning(&c, 2)).await.unwrap();
+        let t = std::time::Instant::now();
+        while given(&mc, 1).await != Some(2) {
+            assert!(t.elapsed() < PATIENCE, "node 1 never says the log's list");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(list(&mc, 1).await.0, 1, "it goes by a list it cannot");
+        mc.control(1, &place(&c, 3, 2)).await.unwrap();
+        all_go_by(&mc, &[1, 2], (3, 2)).await;
+    }
+
+    /// Why: a list no node could go by, once in the log, would hold every later one up at that
+    /// version; and one no majority agreed must be gone by nowhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_list_that_cannot_be_given_is_gone_by_nowhere() {
+        let c = control_cluster();
+        let nodes = start_all(&c).await;
+        let mc = patient(&c).await;
+        let Control::Place {
+            nodes: good, rules, ..
+        } = place(&c, 1, 2)
+        else {
+            unreachable!()
+        };
+        let mut twice = good.clone();
+        twice[1].addr = twice[0].addr.clone();
+        let mut unknown = rules.clone();
+        unknown.scheme = 99;
+        let mut long = rules.clone();
+        for i in 0..2_000 {
+            long.copies.insert(format!("class-{i}/*"), 2);
+        }
+        for (version, nodes, rules, why) in [
+            (0, good.clone(), rules.clone(), "version 0"),
+            (1, vec![], rules.clone(), "no nodes"),
+            (1, twice, rules.clone(), "given twice"),
+            (1, good.clone(), unknown, "placement scheme 99"),
+            (1, good, long, "too long"),
+        ] {
+            let bad = Control::Place {
+                version,
+                nodes,
+                rules,
+                before: None,
+            };
+            let e = match mc.control(0, &bad).await {
+                Err(e) => format!("{e:#}"),
+                Ok(r) => panic!("{why}: {r:?}"),
+            };
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        // (the version is still free)
+        mc.control(1, &place(&c, 1, 2)).await.unwrap();
+        all_go_by(&mc, &[0, 1, 2], (1, 2)).await;
+        for n in &nodes[1..] {
+            n.shutdown().await;
+        }
+        let r = mc.control(0, &place(&c, 2, 1)).await;
+        let e = r.map(|r| format!("{r:?}")).unwrap_err();
+        assert!(format!("{e:#}").contains("the control plane"), "{e:#}");
+        assert_eq!(list(&mc, 0).await, (1, 2));
+    }
+}
+
 /// Why (the Import model, `agreed`): retention runs on each node by itself, and one that drops the
 /// batches around a gap forgets the gap with them. Its word alone taken for the stream's, the
 /// target refused as gone a batch that the others still took, and that was acknowledged: the

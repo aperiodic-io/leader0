@@ -609,7 +609,7 @@ pub fn patch(path: &Path, offset: u64, bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "([\w/*-]+)" (?:retains (\d+) MiB|keeps (\d+) seconds|has (\d+) copies|is (compacted|owned)))?((?:, where (?:a batch is acknowledged once written|idle streams leave RAM|the nodes keep the control plane|the nodes give lists through the control plane's log|every node votes in the control plane|the nodes keep an audit log|the nodes serve TLS|its copies are not bounded|a log held at a gap counts after a second|the nodes keep a dedup window|only a scenario's repair runs|a stream holds at most \d+ writer logs|a feed holds at most \d+ batches behind gaps|a compacted stream holds at most \d+ bytes))*)(?:, with (\d+) KiB for streams in RAM)?(?:, where a ((?:node|voter) unreachable for \d+) seconds is replaced)?(?:, where tenant "(\w+)" holds a token for "([\w/]+)"(?: at (\d+) KiB a second)? and peers have their own token)?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn cluster(
@@ -723,6 +723,9 @@ pub async fn cluster(
         }
         if control {
             v["control"] = true.into();
+        }
+        if flags.contains("give lists through the control plane's log") {
+            v["place_through_log"] = true.into();
         }
         // (five: every node of a cluster of five, as a cluster before the fixed set had)
         if flags.contains("every node votes in the control plane") {
@@ -4080,6 +4083,30 @@ pub async fn place_ids_up(w: &mut Mesh, which: String) {
         said.contains(&format!("with {up} of {} nodes", w.n)),
         "{said}"
     );
+}
+
+#[when(regex = r"^the operator forces the list of nodes ([\d, and]+) on the nodes that are up$")]
+pub async fn place_ids_up_forced(w: &mut Mesh, which: String) {
+    let (ok, said, err) = try_place(w, members(w, ids(&which).into_iter()), true);
+    let up = (0..w.n).filter(|&i| w.is_up(i)).count();
+    assert!(
+        ok && said.contains(&format!("with {up} of {} nodes", w.n)),
+        "{said}{err}"
+    );
+}
+
+/// As docs/runbooks/replace-a-node.md has it, for a cluster that lost most of its voters.
+#[when(regex = r"^each node that is up is restarted without the control plane$")]
+pub async fn restart_without_control(w: &mut Mesh) {
+    for i in (0..w.n).filter(|&i| w.is_up(i)).collect::<Vec<_>>() {
+        let (p, mut v) = node_config(w, i);
+        v["control"] = false.into();
+        v["place_through_log"] = false.into();
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        w.kill(i);
+        w.start(i);
+        w.wait_ready(i).await;
+    }
 }
 
 #[when(regex = r"^nodes ([\d, and]+) are killed$")]
@@ -8029,6 +8056,20 @@ pub async fn rolling_setting(w: &mut Mesh, field: String, to: String) {
     }
 }
 
+#[then(
+    regex = r"^the operator forcing the list of all \d+ nodes is refused, as nodes ([\d, and]+) give lists through the log and nodes ([\d, and]+) do not$"
+)]
+pub async fn place_two_modes(w: &mut Mesh, on: String, off: String) {
+    let (ok, said, err) = try_place(w, members(w, 0..w.n), true);
+    assert!(!ok, "{said}");
+    let named = format!(
+        "nodes {:?} give lists through the control plane's log (place_through_log) and nodes {:?} do not",
+        ids(&on),
+        ids(&off)
+    );
+    assert!(err.contains(&named), "{err}");
+}
+
 #[when(regex = r#"^the tenant "(\w+)" follows (\d+) streams under "([\w/-]+)" with one feed$"#)]
 pub async fn tenant_follows(w: &mut Mesh, tenant: String, n: usize, prefix: String) {
     let streams: Vec<String> = (0..n).map(|i| format!("{prefix}{i}")).collect();
@@ -8673,6 +8714,19 @@ pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
         said.contains(&format!("with {} of {} nodes", w.n - 1, w.n)),
         "{said}"
     );
+}
+
+#[when(regex = r"^the operator gives the list of all (\d+) nodes while the killed node is down$")]
+pub async fn place_with_killed_down(w: &mut Mesh, all: usize) {
+    let down = w.killed.expect("a node was killed");
+    place_with_one_down(w, all, down).await;
+}
+
+#[then(regex = r"^the operator forcing the list of all (\d+) nodes is told that no node took it$")]
+pub async fn place_taken_by_none(w: &mut Mesh, all: usize) {
+    assert_eq!(all, w.n);
+    let (ok, said, err) = try_place(w, members(w, 0..w.n), true);
+    assert!(!ok && err.contains("no node took the list"), "{said}{err}");
 }
 
 /// Runs `leader0-node place` with `list`, `--force` if `force`: whether it succeeded, and what
