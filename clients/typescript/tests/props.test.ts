@@ -33,6 +33,7 @@ import {
   endsNewest,
   ownerRequest,
   splitAcks,
+  startAt,
   takeBatches,
 } from "../src/wire.ts";
 import { oneZstdFrame, zstdDecode, zstdEncode } from "../src/zstd.ts";
@@ -325,6 +326,43 @@ test("model: nodes' newest values merged as a reference merges them", () => {
   const old = parseJson('{"op":"latest","entries":[[[107],[1]]]}');
   const now = parseJson('{"op":"latest","entries":[[[107],[2]],[[108],[3]]],"order":[[1,"w",1,1],[1,"w",1,2]],"floor":0}');
   assert.deepEqual(mergeLatest([old, now]).map((e) => [...e.value]), [[1]]);
+});
+
+// Why (SkipsNone and StartsAtTime of crates/models/src/start_time.rs, at the code): whatever two of
+// three nodes hold of a log, and whenever they logged it, a start skips no event on two nodes
+// (acknowledged) that may have been sent since (no node logged it, or a later one of its writer's,
+// before that time), and reads none older that two logged before it, if both nodes asked took theirs in order. And (rule held) a gap that every node names, which
+// retention made and nothing fills, is not where a reader starts.
+test("props: a start at a time skips nothing logged since and reads nothing older", () => {
+  const [lacks, before, after] = [0, 1, 2];
+  const c = (seq?: number) => (seq === undefined ? new Cursor() : new Cursor().set("w", 1n, seq));
+  const answer = (node: number[]) => {
+    const past = Math.max(node.lastIndexOf(before), node.lastIndexOf(after)) + 1;
+    if (past === 0) return { at: c(), gaps: c() };
+    const since = node.indexOf(after);
+    const at = since < 0 ? past : since;
+    const gap = node.slice(0, at).indexOf(lacks);
+    return { at: c(at), gaps: c(gap >= 0 && node[at - 1] === lacks ? gap : undefined) };
+  };
+  const of = (x: Cursor) => Number(x.get("w", 1n) ?? 0n);
+  const node = fc.array(fc.constantFrom(lacks, before, after), { minLength: 5, maxLength: 5 });
+  fc.assert(
+    fc.property(node, node, node, (x, y, z) => {
+      const start = of(startAt([answer(x), answer(y)]));
+      assert.equal(start, of(startAt([answer(y), answer(x)])));
+      const inOrder = [x, y].every((n) => n.lastIndexOf(before) < (n.findIndex((v) => v !== before) + 6) % 6);
+      for (let i = 0; i < 5; i++) {
+        const on = [x[i], y[i], z[i]];
+        const old = on.filter((v) => v === before).length;
+        const acked = on.filter((v) => v !== lacks).length >= 2;
+        if (i < start) assert.ok(!acked || [x, y, z].some((n) => n.lastIndexOf(before) >= i), `${i} skipped, from ${start}`);
+        else assert.ok(!inOrder || old < 2, `${i} is older, from ${start}`);
+      }
+    }),
+    params,
+  );
+  assert.equal(of(startAt([{ at: c(50), gaps: c(0) }, { at: c(60), gaps: c(0) }])), 50);
+  assert.equal(of(startAt([{ at: c(50), gaps: c(0) }, { at: c(55), gaps: c() }])), 55);
 });
 
 test("props: frames round-trip their header; acks of both layouts split back, one an append", () => {

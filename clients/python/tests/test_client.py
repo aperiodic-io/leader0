@@ -720,6 +720,48 @@ def reader(store: list[bytes]) -> Callable[[FakeNode, int, bytes], Reply]:
     return on
 
 
+@pytest.mark.parametrize("behind", [[], [["a", 1, 2]], None])
+def test_a_reader_starts_past_what_a_node_behind_missed(behind: list[list[Any]] | None) -> None:
+    """Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+    stream, or not its last batches, answers a time with less than the others, and a reader that
+    asked it alone read events logged before that time. Enough of the stream's nodes are asked and
+    the furthest taken, wherever the node behind is, for the end too; with too few that answer,
+    opening fails rather than starting anywhere."""
+    held = [["a", 1, 7], ["b", 1, 3]]
+
+    async def go() -> None:
+        ns: list[FakeNode] = []
+
+        def on(cursor: list[list[Any]] | None) -> Callable[[FakeNode, int, bytes], Reply]:
+            def answer(_n: FakeNode, _kind: int, body: bytes) -> Reply:
+                if json.loads(body)["op"] == "nodes":
+                    return [
+                        ctl(
+                            {
+                                "op": "nodes",
+                                "nodes": [{"id": i, "domain": "", "addr": m.addr} for i, m in enumerate(ns)],
+                            }
+                        )
+                    ]
+                return [(codec.K_ERROR, b"no")] if cursor is None else [ctl({"op": "cursor", "cursor": cursor})]
+
+            return answer
+
+        for i in range(3):
+            ns[:] = [(await nodes(1, on(behind if k == i else held)))[0] for k in range(3)]
+            async with client(ns) as c:
+                for start in (Start.TIME, Start.END):
+                    r = await c.consumer("s", None, start, time_ms=5)
+                    assert r.cursor.to_json() == held, f"node {i} behind"
+        for bad in (None, 7):
+            ns[:] = [(await nodes(1, on(held if k == 0 else bad)))[0] for k in range(3)]  # type: ignore[arg-type]
+            async with client(ns) as c:
+                with pytest.raises(errors.Leader0Error):
+                    await c.consumer("s", None, Start.TIME, time_ms=5)
+
+    run(go)
+
+
 def test_r11_consumer_reads_from_enough_nodes() -> None:
     async def go() -> None:
         store = [batch(0, 2), batch(2, 3)]

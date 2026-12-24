@@ -705,6 +705,23 @@ def _bytes_of(v: Any) -> bytes:
     return bytes(v)
 
 
+def start_at(answers: Iterable[tuple[Cursor, Cursor]]) -> Cursor:
+    """The start from several nodes' answers to a time (Rust's ``start_at``, the StartTime model in
+    crates/models/src/start_time.rs), each its position and the first sequence it lacks of the logs
+    it lacks the one just before it of. Per writer log the furthest a node vouches for: all up to
+    its position was sent before that time, or up to the first of the gap that ends there (rules
+    ``furthest``, ``gaps``); but no less than the least position answered, which an acknowledged
+    batch logged since is at or past, on the node asked that holds it (rule ``held``: a gap
+    retention made everywhere never fills)."""
+    logs: dict[tuple[str, int], tuple[int, int]] = {}
+    for cursor, gaps in answers:
+        for w, e, at in cursor:
+            vouched = min(at, gaps.get(w, e)) if (w, e) in gaps else at
+            far, least = logs.get((w, e), (vouched, at))
+            logs[w, e] = (max(far, vouched), min(least, at))
+    return Cursor({log: max(x) for log, x in logs.items()})
+
+
 def merge_latest(answers: Sequence[Mapping[str, Any]]) -> list[tuple[bytes, bytes]]:
     """Nodes' answers to latest merged (Go's mergeLatest, crates/models/src/latest.rs): each key's
     newest by the order its node answers with it, the smaller value of two of one order, none

@@ -1219,20 +1219,64 @@ void l0_consumer_free(l0_consumer *r) {
 
 const l0_cursor *l0_consumer_cursor(const l0_consumer *r) { return &r->cursor; }
 
-/* the cursor at a time (`resolve`): the first batch logged at or after time_ms (UINT64_MAX: the end) */
+/* Where a reader that starts at a time starts (UINT64_MAX: the end; Rust's Client::cursor_at), from
+ * as many of the stream's nodes as meet every two that acknowledged a batch: one node behind, or that
+ * holds nothing of the stream yet, answers a start before events logged long before that time
+ * (crates/models/src/start_time.rs, rule `quorum`). */
 static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l0_cursor *out) {
-    buf req = {0};
-    jdoc d;
+    size_t *its = calloc(c->n, sizeof *its), k = 0, total, answered = 0;
+    /* (each answer's position and gaps) */
+    l0_cursor *at = calloc(c->n, sizeof *at), *gaps = calloc(c->n, sizeof *gaps);
+    buf req = {0}, resp = {0};
+    l0_status st = L0_NOMEM, last = L0_IO;
     ctl_cursor_at(&req, stream, time_ms);
-    l0_status st = control(c, l0_preferred(c, stream), &req, &d, NULL);
-    buf_free(&req);
-    if (st) return st;
-    const jval *cur = json_get(&d.root, "cursor");
-    if (!op_of(&d) || strcmp(op_of(&d), "cursor") != 0 || !cursor_from_json(cur, out)) {
+    if (!its || !at || !gaps || req.oom) goto done;
+    readers(c, stream, l0_preferred(c, stream), its, &k, &total, NULL);
+    size_t need = need_of(k);
+    for (size_t i = 0; i < k && answered < need; i++) {
+        uint8_t kind;
+        bool sent;
+        jdoc d;
+        l0_status asked = call(c, its[i], K_CONTROL, req.p, req.len, &kind, &resp, &sent);
+        if (asked) {
+            last = asked;
+            continue;
+        }
+        bool read = false;
+        if (kind == K_CONTROL_RESP && json_parse((const char *)resp.p, resp.len, &d)) {
+            const jval *g = json_get(&d.root, "gaps");
+            read = op_of(&d) && strcmp(op_of(&d), "cursor") == 0 &&
+                   cursor_from_json(json_get(&d.root, "cursor"), &at[answered]) &&
+                   (!g || cursor_from_json(g, &gaps[answered]));
+            json_free(&d);
+        }
+        if (read) {
+            answered++;
+            continue;
+        }
+        cursor_clear(&at[answered]);
+        cursor_clear(&gaps[answered]);
         seterr(c, "leader0: unexpected answer to cursor_at");
-        st = L0_PROTOCOL;
+        last = L0_PROTOCOL;
     }
-    json_free(&d);
+    if (answered == need) {
+        st = start_at(at, gaps, answered, out);
+    } else {
+        char why[sizeof c->err];
+        memcpy(why, c->err, sizeof why);
+        seterr(c, "leader0: a start in %s needs %zu nodes, %zu answered: %s", stream, need, answered, why);
+        st = last;
+    }
+done:
+    for (size_t i = 0; at && gaps && i < c->n; i++) {
+        cursor_clear(&at[i]);
+        cursor_clear(&gaps[i]);
+    }
+    free(at);
+    free(gaps);
+    free(its);
+    buf_free(&req);
+    buf_free(&resp);
     return st;
 }
 

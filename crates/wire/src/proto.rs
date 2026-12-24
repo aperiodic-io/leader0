@@ -2158,9 +2158,10 @@ pub enum ControlResp {
         /// To `CursorAt` of a time, the logs the node lacks the batches of just before the position
         /// it answers, each with the first sequence it lacks: a reader that rebuilds its dedup
         /// window from there takes another node first (rule `named` of
-        /// crates/models/src/dedup_read.rs). It is no refusal: the gap may never fill, on a node
-        /// that never held a log's start, which retention took elsewhere. Left out if there is
-        /// none, and by a node before it.
+        /// crates/models/src/dedup_read.rs), and one that starts at the time goes by the node no
+        /// further than the first it lacks (rule `gaps` of crates/models/src/start_time.rs). It is
+        /// no refusal: the gap may never fill, on a node that never held a log's start, which
+        /// retention took elsewhere. Left out if there is none, and by a node before it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gaps: WireCursor,
     },

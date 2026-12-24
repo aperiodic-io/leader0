@@ -673,6 +673,35 @@ describe("reads", () => {
     await assert.rejects(c.consumer("s", null, Start.committed(Start.beginning())), /group/);
   });
 
+  // Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+  // stream, or not its last batches, answers a time with less than the others, and a reader that
+  // asked it alone read events logged before that time. Enough of the stream's nodes are asked and
+  // the furthest taken, wherever the node behind is, for the end too; with too few that answer,
+  // opening fails rather than starting anywhere.
+  test("a reader starts at a time past what a node behind missed", async () => {
+    const held = [["a", 1, 7], ["b", 1, 3]];
+    const open = async (answers: unknown[]) => {
+      const ns = await cluster(3);
+      ns.forEach((n, i) => {
+        n.handler = (r) => {
+          if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
+          return answers[i] === null ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", cursor: answers[i] });
+        };
+      });
+      const c = client(ns);
+      return [await c.consumer("s", null, Start.atTime(5n)), await c.consumer("s", null, Start.end())];
+    };
+    for (const behind of [[], [["a", 1, 2]], null]) {
+      for (let i = 0; i < 3; i++) {
+        for (const r of await open([0, 1, 2].map((k) => (k === i ? behind : held)))) {
+          assert.deepEqual([r.cursor.get("a", 1n), r.cursor.get("b", 1n)], [7n, 3n], `node ${i} behind`);
+        }
+      }
+    }
+    await assert.rejects(open([held, null, null]), /needs 2 nodes/);
+    await assert.rejects(open([held, 7, 7]), ProtocolError);
+  });
+
   test("a position merges nodes' answers: the higher generation's whole, else per log the furthest", async () => {
     const ns = await cluster(3);
     const answers = [

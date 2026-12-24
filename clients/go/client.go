@@ -1018,32 +1018,73 @@ func (cl *Client) ConsumerAt(stream string, cursor Cursor) *Consumer {
 }
 
 func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (Cursor, error) {
-	req := control{Op: "cursor_at", Stream: stream}
 	switch s.kind {
 	case startBeginning:
 		return Cursor{}, nil
 	case startEnd:
-		t := ^uint64(0)
-		req.TimeMs = &t
+		return cl.cursorAt(ctx, stream, ^uint64(0))
 	case startTime:
-		req.TimeMs = &s.timeMs
-	case startCommitted:
-		switch w, err := cl.position(ctx, stream, group); {
-		case err != nil:
-			return nil, err
-		case w != nil:
-			return cursorFromWire(*w.Cursor), nil
-		}
-		return cl.resolve(ctx, stream, group, *s.or)
+		return cl.cursorAt(ctx, stream, s.timeMs)
 	}
-	_, r, err := cl.control(ctx, cl.preferred(stream), req)
-	switch {
+	switch w, err := cl.position(ctx, stream, group); {
 	case err != nil:
 		return nil, err
-	case r.Op == "cursor" && r.Cursor != nil:
-		return cursorFromWire(*r.Cursor), nil
+	case w != nil:
+		return cursorFromWire(*w.Cursor), nil
 	}
-	return nil, fmt.Errorf("leader0: unexpected %s response", r.Op)
+	return cl.resolve(ctx, stream, group, *s.or)
+}
+
+// cursorAt is where a reader of stream that starts at timeMs starts (^uint64(0): the end), from
+// as many of the stream's nodes as meet every two that acknowledged a batch (a consumer's need):
+// one node behind, or that holds nothing of the stream yet, answers a start before events logged
+// long before that time (crates/models/src/start_time.rs, rule quorum; Rust's Client::cursor_at).
+func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (Cursor, error) {
+	start := cl.preferred(stream)
+	its, _, err := cl.nodesOf(ctx, stream, start)
+	nodes := readers(its, err, len(cl.addrs), start)
+	need := len(nodes) - min(len(nodes), 2) + 1 // the producers' copies: two at most
+	req := control{Op: "cursor_at", Stream: stream, TimeMs: &timeMs}
+	answers, err := cl.askQuorum(ctx, nodes, need, req, "cursor")
+	if err != nil {
+		return nil, fmt.Errorf("leader0: where a reader of %s starts: %w", stream, err)
+	}
+	as := make([]startAnswer, len(answers))
+	for i, a := range answers {
+		if a.r.Cursor == nil {
+			return nil, errors.New("leader0: an answer to cursor_at of no cursor")
+		}
+		as[i] = startAnswer{cursorFromWire(*a.r.Cursor), cursorFromWire(a.r.Gaps)}
+	}
+	return startAt(as), nil
+}
+
+// startAnswer is a node's answer to cursor_at: its position, and the first sequence it lacks of
+// each log it lacks the one just before it of.
+type startAnswer struct{ at, gaps Cursor }
+
+// startAt is the start from several nodes' answers (Rust's start_at, the StartTime model in
+// crates/models/src/start_time.rs). Per writer log the furthest a node vouches for: all
+// up to its position was sent before that time, or up to the first of the gap that ends there
+// (rules furthest, gaps); but no less than the least position answered, which an acknowledged batch logged since is at or past, on
+// the node asked that holds it (rule held: a gap retention made everywhere never fills).
+func startAt(answers []startAnswer) Cursor {
+	out, least := Cursor{}, Cursor{}
+	for _, a := range answers {
+		for l, at := range a.at {
+			if x, ok := least[l]; !ok || at < x {
+				least[l] = at
+			}
+			if gap, ok := a.gaps[l]; ok {
+				at = min(at, gap)
+			}
+			out[l] = max(out[l], at)
+		}
+	}
+	for l, at := range least {
+		out[l] = max(out[l], at)
+	}
+	return out
 }
 
 // Latest is a compacted stream's newest value of every key.

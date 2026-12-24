@@ -178,6 +178,50 @@ def test_r15_latest_merge_agrees_with_a_reference(
     assert codec.merge_latest(list(reversed(docs))) == codec.merge_latest(docs)
 
 
+LACKS, BEFORE, AFTER = range(3)
+
+
+def start_answer(node: list[int]) -> tuple[Cursor, Cursor]:
+    """What a node that logged a log's events so answers a time with (``Store::cursor_at``, and the
+    gap named with it): its position, and the first sequence it lacks if it lacks the one before."""
+    held = [i for i, c in enumerate(node) if c != LACKS]
+    if not held:
+        return Cursor(), Cursor()
+    at = node.index(AFTER) if AFTER in node else held[-1] + 1
+    gap = [("w", 1, i) for i in range(at) if node[i] == LACKS and node[at - 1] == LACKS][:1]
+    return Cursor([("w", 1, at)]), Cursor(gap)
+
+
+@given(st.lists(st.lists(st.integers(0, 2), min_size=5, max_size=5), min_size=3, max_size=3))
+def test_a_start_skips_nothing_logged_since_and_reads_nothing_older(nodes: list[list[int]]) -> None:
+    """Why (SkipsNone and StartsAtTime of crates/models/src/start_time.rs, at the code): whatever
+    two of three nodes hold of a log, and whenever they logged it, a start skips no event on two
+    nodes (acknowledged) that may have been sent since (no node logged it, or a later one of its
+    writer's, before that time), and reads none older that two logged before it, if both nodes asked took theirs in order."""
+    answers = [start_answer(n) for n in nodes[:2]]
+    start = codec.start_at(answers)
+    assert start == codec.start_at(reversed(answers))
+    in_order = all(BEFORE not in n[next((i for i, c in enumerate(n) if c != BEFORE), 5) :] for n in nodes[:2])
+    for i in range(5):
+        on = [n[i] for n in nodes]
+        acked = on.count(LACKS) <= 1
+        if i < start.get("w", 1):
+            assert not acked or any(BEFORE in n[i:] for n in nodes), f"{i} skipped"
+        else:
+            assert not in_order or on.count(BEFORE) < 2, f"{i} is older"
+
+
+def test_a_start_is_not_a_gap_that_every_node_names() -> None:
+    """Why (rule held): retention took a log's start everywhere, and nodes that never held it name
+    a gap that never fills: a reader starts where they hold the log, not at the gap."""
+
+    def c(seq: int) -> Cursor:
+        return Cursor([("w", 1, seq)])
+
+    assert codec.start_at([(c(50), c(0)), (c(60), c(0))]) == c(50)
+    assert codec.start_at([(c(50), c(0)), (c(55), Cursor())]) == c(55)
+
+
 def test_latest_merge_takes_one_answer_without_its_order() -> None:
     a = {"entries": [[[1], [2]]]}
     b = {"entries": [[[1], [3]]], "order": [[9, "w", 1, 1]]}

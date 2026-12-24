@@ -399,11 +399,31 @@ class Mesh:
             raise ProtocolError(f"leader0: unexpected {d.get('op')!r} answer to a commit")
 
     async def _cursor_at(self, stream: str, time_ms: int) -> Cursor:
-        """The cursor at a time (``resolve``): the first batch logged at or after it (U64: the end)."""
-        _, d = await self._control(self.preferred(stream), codec.ctl_cursor_at(stream, time_ms))
-        if d.get("op") != "cursor":
-            raise ProtocolError("leader0: unexpected answer to cursor_at")
-        return Cursor.from_json(d.get("cursor"))
+        """Where a reader that starts at a time starts (U64: the end; Rust's ``Client::cursor_at``),
+        from as many of the stream's nodes as meet every two that acknowledged a batch: one node
+        behind, or that holds nothing of the stream yet, answers a start before events logged long
+        before that time (crates/models/src/start_time.rs, rule ``quorum``)."""
+        its, _, _, _ = await self._readers(stream, self.preferred(stream))
+        need = need_of(len(its))
+        req = codec.ctl_cursor_at(stream, time_ms)
+        answers: list[tuple[Cursor, Cursor]] = []
+        last: Leader0Error | None = None
+        for i in its:
+            try:
+                kind, b = await self._call(i, codec.K_CONTROL, req)
+                d = codec.parse_json(b) if kind == codec.K_CONTROL_RESP else None
+                if not isinstance(d, dict) or d.get("op") != "cursor":
+                    raise ProtocolError("leader0: unexpected answer to cursor_at")
+                answers.append((Cursor.from_json(d.get("cursor")), Cursor.from_json(d.get("gaps", []))))
+            except Closed:
+                raise
+            except Leader0Error as e:
+                last = e
+            if len(answers) == need:
+                return codec.start_at(answers)
+        if isinstance(last, ProtocolError):
+            raise last
+        raise TransportError(f"leader0: a start in {stream} needs {need} nodes, {len(answers)} answered: {last}")
 
     @staticmethod
     def _deleted_epoch(d: dict[str, Any]) -> int:

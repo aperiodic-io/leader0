@@ -511,6 +511,35 @@ function orderCmp(a: Order, b: Order): number {
   return 0;
 }
 
+/** A node's answer to a time: its position, and the first sequence it lacks of each log it lacks the one just before it of. */
+export interface StartAnswer {
+  at: Cursor;
+  gaps: Cursor;
+}
+
+/**
+ * The start from several nodes' answers to a time (Rust's `start_at`, the StartTime model in
+ * crates/models/src/start_time.rs). Per writer log the furthest a node vouches for: all up to its
+ * position was sent before that time, or up to the first of the gap that ends there (rules `furthest`,
+ * `gaps`); but no less than the least position answered, which an acknowledged batch logged since is at or past, on the node
+ * asked that holds it (rule `held`: a gap retention made everywhere never fills).
+ */
+export function startAt(answers: readonly StartAnswer[]): Cursor {
+  const [far, least] = [new Cursor(), new Cursor()];
+  const max = (c: Cursor, w: string, e: bigint, seq: bigint) => {
+    if (seq >= (c.get(w, e) ?? 0n)) c.set(w, e, seq);
+  };
+  for (const { at, gaps } of answers) {
+    for (const { writer: w, epoch: e, seq } of at) {
+      const gap = gaps.get(w, e) ?? seq;
+      max(far, w, e, gap < seq ? gap : seq);
+      if (seq <= (least.get(w, e) ?? seq)) least.set(w, e, seq);
+    }
+  }
+  for (const { writer: w, epoch: e, seq } of least) max(far, w, e, seq);
+  return far;
+}
+
 /**
  * Nodes' answers to latest merged (Go's mergeLatest, crates/models/src/latest.rs): each key's
  * newest by the order its node answers with it, the smaller value of two of one order, none below

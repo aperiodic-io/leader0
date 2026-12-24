@@ -112,6 +112,7 @@ void cursor_json(buf *b, const l0_cursor *c);
 /* a cursor from JSON (an array of [writer, epoch, seq]) */
 bool cursor_from_json(const jval *v, l0_cursor *out);
 void cursor_clear(l0_cursor *c);
+l0_status start_at(const l0_cursor *at, const l0_cursor *gaps, size_t n, l0_cursor *out);
 
 /* ---- batches ---- */
 /* Reads the batches of a Batches body (repeated u32 len | batch), or of a TimedBatches body

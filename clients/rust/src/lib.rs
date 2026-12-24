@@ -19,6 +19,7 @@
 
 mod clock;
 pub mod owned;
+mod start;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
@@ -557,24 +558,14 @@ impl Client {
     }
 
     async fn resolve(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Cursor> {
-        let at = |time_ms| Control::CursorAt {
-            stream: stream.into(),
-            time_ms,
-        };
-        let c = match start {
-            Start::Beginning => return Ok(Cursor::new()),
-            Start::End => return self.end_(stream).await,
-            Start::Time(t) => at(t),
+        match start {
+            Start::Beginning => Ok(Cursor::new()),
+            Start::End => self.cursor_at_(stream, u64::MAX).await,
+            Start::Time(t) => self.cursor_at_(stream, t).await,
             Start::Committed { or } => match self.position_(group, stream).await?.0 {
-                Some(w) => return Ok(cursor_from_wire(w, stream)),
-                None => return Box::pin(self.resolve(stream, group, *or)).await,
+                Some(w) => Ok(cursor_from_wire(w, stream)),
+                None => Box::pin(self.resolve(stream, group, *or)).await,
             },
-        };
-        match self.control(self.preferred(stream), &c).await?.1 {
-            ControlResp::Cursor {
-                cursor: Some(w), ..
-            } => Ok(cursor_from_wire(w, stream)),
-            r => bail!("unexpected {r:?}"),
         }
     }
 
@@ -709,10 +700,19 @@ impl Client {
     /// (2 of 3 nodes, 3 of 4). A node that lost its disk can make the end short until repair:
     /// a reader starting there then reads a few acked events again (crates/models/src/mesh_b.rs, EndCoversAcked).
     pub async fn end(&self, stream: &str) -> Result<Cursor> {
-        self.end_(stream).await.map_err(Error)
+        self.cursor_at(stream, u64::MAX).await
     }
 
-    async fn end_(&self, stream: &str) -> anyhow::Result<Cursor> {
+    /// Where a reader of `stream` that starts at `time_ms` starts (`Start::Time`; `u64::MAX`: the
+    /// end, as `end`): what a door that is one node to its clients answers them (the gateway's
+    /// frames door). From as many of the stream's nodes as `end` asks: one node behind, or that
+    /// holds nothing of the stream yet, answers a start before events logged long before that
+    /// time (the StartTime model in crates/models/src/start_time.rs, rule `quorum`; `start_at`).
+    pub async fn cursor_at(&self, stream: &str, time_ms: u64) -> Result<Cursor> {
+        self.cursor_at_(stream, time_ms).await.map_err(Error)
+    }
+
+    async fn cursor_at_(&self, stream: &str, time_ms: u64) -> anyhow::Result<Cursor> {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
         // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
@@ -720,31 +720,23 @@ impl Client {
         let its: Vec<usize> = its.into_iter().map(|n| n.0).collect();
         let n = its.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
-        let q = Control::CursorAt {
+        let c = Control::CursorAt {
             stream: stream.into(),
-            time_ms: u64::MAX,
+            time_ms,
         };
-        let (mut end, mut answered, mut last) = (Cursor::new(), 0, None);
-        for node in its {
-            match self.mc.control(node, &q).await {
-                Ok(ControlResp::Cursor {
-                    cursor: Some(w), ..
-                }) => {
-                    for (log, seq) in cursor_from_wire(w, stream) {
-                        let e = end.entry(log).or_insert(0);
-                        *e = (*e).max(seq);
-                    }
-                    answered += 1;
-                    if answered == need {
-                        return Ok(end);
-                    }
-                }
-                Ok(r) => last = Some(anyhow::anyhow!("unexpected {r:?}")),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no nodes")))
-            .with_context(|| format!("the end of {stream} needs {need} nodes, {answered} answered"))
+        let answers = (self.ask_quorum(its, (need, need), &c, |r| match r {
+            ControlResp::Cursor {
+                cursor: Some(w),
+                gaps,
+                ..
+            } => Some((cursor_from_wire(w, stream), cursor_from_wire(gaps, stream))),
+            _ => None,
+        }))
+        .await
+        .with_context(|| format!("where a reader of {stream} starts"))?;
+        Ok(start::start_at(
+            answers.into_iter().map(|(_, a)| a).collect(),
+        ))
     }
 
     /// What a fold of a cursor of `stream` goes by (`Control::Ends`): the answer of each of the
@@ -5257,7 +5249,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest`, `Position` and `CursorAt`.
+    /// `answer` to `Latest` and `Position`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -5286,9 +5278,7 @@ mod props_latest {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice(&f.body).unwrap() {
-                                Control::Latest { .. }
-                                | Control::Position { .. }
-                                | Control::CursorAt { .. } => {
+                                Control::Latest { .. } | Control::Position { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
@@ -5499,24 +5489,6 @@ mod props_latest {
             generation: 0,
             gaps: vec![],
         }
-    }
-
-    /// Why: a consumer opened at a time starts at the cursor its node answers for that time
-    /// (`CursorAt`), and an answer of no cursor fails rather than starting anywhere.
-    #[tokio::test]
-    async fn a_consumer_opened_at_a_time_starts_at_the_cursor_answered_for_it() {
-        let node = latest_node(at(7, None)).await;
-        let client = Client::connect(&[node], "tok").unwrap();
-        let c = client.consumer("s", "g", Start::Time(5)).await.unwrap();
-        assert_eq!(c.cursor().values().copied().collect::<Vec<_>>(), [7]);
-        let node = latest_node(ControlResp::Committed).await;
-        let client = Client::connect(&[node], "tok").unwrap();
-        let e = client
-            .consumer("s", "g", Start::Time(5))
-            .await
-            .err()
-            .unwrap();
-        assert!(format!("{e:#}").contains("unexpected"), "{e:#}");
     }
 
     /// Why: a commit is acknowledged on two of three nodes, and the third, just restarted and
