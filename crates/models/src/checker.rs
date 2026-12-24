@@ -29,6 +29,11 @@ pub trait Model: Sized {
     fn init(&self) -> Vec<Self::State>;
     fn next(&self, state: &Self::State, out: &mut Vec<Self::State>);
 
+    /// The state that stands for `state` and every state like it: two states of one canonical
+    /// form are searched once. The search goes on from the canonical form, so what this changes
+    /// must be what no action or invariant can tell: nodes alike renamed, a field nothing reads
+    /// any more cleared. A rule of the protocol belongs in `next`: one kept here alone is a rule
+    /// of the search, and a form that forgets something still read hides the states behind it.
     fn canonicalize(&self, state: Self::State) -> Self::State {
         state
     }
