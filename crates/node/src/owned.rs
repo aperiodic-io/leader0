@@ -15,7 +15,7 @@
 
 use crate::summary::Db;
 use anyhow::{Context, Result, bail};
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::TableDefinition;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +36,9 @@ const OLDEST: u8 = 3;
 /// The copies, a table of `streams.redb` (`summary::VERSION` 11; before, of `owned.redb`, under
 /// the same name).
 pub(crate) const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
+
+/// The copies' table in the node's store.
+const OWNED: u8 = 0;
 
 /// A node's copy of one owned stream (the model's `Replica`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -310,7 +313,7 @@ const GROUP_MAX: usize = 256;
 #[derive(Default)]
 pub(crate) struct Group {
     /// The open group's transaction, from its first write to its commit.
-    tx: Option<redb::WriteTransaction>,
+    tx: Option<leader0_db::Tx>,
     /// The records inserted into it.
     staged: usize,
     /// The open group's generation (the next commit's), from 1.
@@ -398,8 +401,23 @@ impl Copies {
         self.db.fence_now();
     }
 
-    fn db(&self) -> &redb::Database {
-        self.db.redb()
+    fn db(&self) -> &leader0_db::Db {
+        self.db.owned()
+    }
+
+    /// Every stream's record, in order.
+    fn each(&self, mut f: impl FnMut(&str, Copy)) -> Result<()> {
+        let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+        let mut refused = None;
+        self.db().snapshot().scan(OWNED, all, false, |k, v| {
+            let read = std::str::from_utf8(k).map_err(anyhow::Error::from);
+            match read.and_then(|k| Ok((k, decode_named(k, v)?))) {
+                Ok((k, c)) => f(k, c),
+                Err(e) => refused = Some(e),
+            }
+            Ok(refused.is_none())
+        })?;
+        refused.map_or(Ok(()), Err)
     }
 
     /// Every stream's copy that has taken a log (`LocalNode::committed` starts from their
@@ -407,16 +425,12 @@ impl Copies {
     /// readers would read past its mark. Limitation: a read of every record at a node's start;
     /// by stream on first use if owned streams grow to millions a node.
     pub fn all(&self) -> Result<Vec<(String, Copy)>> {
-        let tx = self.db().begin_read()?;
-        let t = tx.open_table(TABLE)?;
         let mut out = vec![];
-        for r in t.iter()? {
-            let (k, v) = r?;
-            let c = decode_named(k.value(), v.value())?;
+        self.each(|k, c| {
             if !c.log.is_empty() {
-                out.push((k.value().to_string(), c));
+                out.push((k.to_string(), c));
             }
-        }
+        })?;
         Ok(out)
     }
 
@@ -426,24 +440,19 @@ impl Copies {
     /// left out, it forgot the fence, and the node took a plain writer's batch on the stream
     /// (features/damage.feature).
     pub fn fences(&self) -> Result<Vec<(String, u64)>> {
-        let tx = self.db().begin_read()?;
-        let t = tx.open_table(TABLE)?;
         let mut out = vec![];
-        for r in t.iter()? {
-            let (k, v) = r?;
-            let c = decode_named(k.value(), v.value())?;
+        self.each(|k, c| {
             if c.fence != 0 {
-                out.push((k.value().to_string(), c.fence));
+                out.push((k.to_string(), c.fence));
             }
-        }
+        })?;
         Ok(out)
     }
 
     /// The node's copy of the stream (an empty one if it has none). A record that does not
     /// decode is an error, never an empty copy: that would forget a fence.
     pub fn get(&self, stream: &str) -> Result<Copy> {
-        let tx = self.db().begin_read()?;
-        read(stream, tx.open_table(TABLE)?.get(stream)?)
+        read(stream, self.db().get(OWNED, stream.as_bytes())?)
     }
 
     /// Runs a replica request's engine while holding the copies write lock (`wait`: block for
@@ -546,10 +555,10 @@ impl Copies {
         let old = match wait {
             true => {
                 if g.tx.is_none() {
-                    g.tx = Some(self.db.write()?);
+                    g.tx = Some(self.db().write()?);
                 }
                 let tx = g.tx.as_ref().context("the open group's transaction")?;
-                read(stream, tx.open_table(TABLE)?.get(stream)?)?
+                read(stream, tx.get(OWNED, stream.as_bytes())?)?
             }
             false => self.get(stream)?,
         };
@@ -648,9 +657,8 @@ impl Copies {
     /// `record` into the open group's transaction (opened by the read of its copy).
     fn insert(&self, g: &mut Group, stream: &str, record: &Copy) -> Result<()> {
         self.db.fault("owned:insert").map_err(anyhow::Error::msg)?;
-        let tx = g.tx.as_ref().context("the open group's transaction")?;
-        tx.open_table(TABLE)?
-            .insert(stream, record.encode().as_slice())?;
+        let tx = g.tx.as_mut().context("the open group's transaction")?;
+        tx.put(OWNED, stream.as_bytes(), &record.encode());
         g.staged += 1;
         Ok(())
     }
@@ -677,7 +685,7 @@ impl Copies {
         // (a group commits only with a write in it: its transaction is open)
         let r = (g.tx.take())
             .context("the open group's transaction")
-            .and_then(|tx| Ok(self.db.durable(tx)?));
+            .and_then(|tx| Ok(tx.commit()?));
         match r {
             Ok(()) => {
                 g.staged = 0;
@@ -921,11 +929,11 @@ fn finish_actions(
     }
 }
 
-fn read(stream: &str, v: Option<redb::AccessGuard<'_, &[u8]>>) -> Result<Copy> {
+fn read(stream: &str, v: Option<Vec<u8>>) -> Result<Copy> {
     let Some(v) = v else {
         return Ok(Copy::default());
     };
-    decode_named(stream, v.value())
+    decode_named(stream, &v)
 }
 
 /// `Copy::decode` of `stream`'s record, or an error that says why it does not read.
@@ -1031,14 +1039,11 @@ mod props_owned {
             let mut d = c.encode();
             let i = at.index(d.len());
             d[i] ^= 1 << bit;
-            let tx = copies.db().begin_write().unwrap();
-            {
-                let mut t = tx.open_table(TABLE).unwrap();
-                for i in 0..others {
-                    t.insert(format!("ok-{i}").as_str(), &c.encode()[..]).unwrap();
-                }
-                t.insert("damaged", &d[..]).unwrap();
+            let mut tx = copies.db().write().unwrap();
+            for i in 0..others {
+                tx.put(OWNED, format!("ok-{i}").as_bytes(), &c.encode());
             }
+            tx.put(OWNED, b"damaged", &d);
             tx.commit().unwrap();
             for e in [copies.fences().map(|_| ()), copies.all().map(|_| ()), copies.get("damaged").map(|_| ())] {
                 let e = format!("{:#}", e.expect_err("a damaged record read"));
@@ -1591,11 +1596,8 @@ mod props_owned {
     fn a_damaged_record_is_an_error_not_an_empty_copy() {
         let dir = tempfile::tempdir().unwrap();
         let c = Copies::open_dir(dir.path()).unwrap();
-        let tx = c.db().begin_write().unwrap();
-        tx.open_table(TABLE)
-            .unwrap()
-            .insert("s", &[VERSION + 1, 0][..])
-            .unwrap();
+        let mut tx = c.db().write().unwrap();
+        tx.put(OWNED, b"s", &[VERSION + 1, 0]);
         tx.commit().unwrap();
         assert!(c.get("s").is_err());
         assert!(c.promise("s", 1, 0).is_err());

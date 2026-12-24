@@ -140,7 +140,7 @@ fn a_copy_is_read_in_the_same_write_that_replaces_it() {
         ..Default::default()
     };
     // (as `drive`'s read does: the group's transaction, opened before its first record)
-    g.tx = Some(db.write().unwrap());
+    g.tx = Some(db.owned().write().unwrap());
     a.insert(&mut g, "s", &promised).unwrap();
     let late = {
         let b = b.clone();

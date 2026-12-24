@@ -1,0 +1,25 @@
+[package]
+name = "leader0-db"
+description = "The node's own ordered store: a write-ahead log, a sorted table in RAM and sorted files (Linux only)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+# the clock, and `drop_cached` of a file read back at an open
+leader0-storage = { path = "../storage" }
+crc32c = "0.6"
+parking_lot = "0.12"
+# getrandom, safely; `use-libc` as leader0-storage has it
+rustix = { version = "1", features = ["rand", "use-libc"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+redb = "4.6.0"
+rustix = { version = "1", features = ["time", "process"] }
+
+[lints]
+workspace = true
