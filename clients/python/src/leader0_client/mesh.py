@@ -354,7 +354,7 @@ class Mesh:
                 d = codec.parse_json(b) if kind == codec.K_CONTROL_RESP else None
             except Exception:
                 return 0
-            newest = d.get("newest") if isinstance(d, dict) and d.get("op") == "ends" else None
+            newest = d.get("newest") if isinstance(d, dict) and d.get("op") in ("ends", "ends_of") else None
             if not isinstance(newest, list):
                 return 0
             mine = [e[1] for e in newest if isinstance(e, list) and len(e) == 2 and e[0] == writer]

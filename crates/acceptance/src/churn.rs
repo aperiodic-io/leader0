@@ -2,6 +2,7 @@
 //! again and again, as one that crash-loops does, and a reader of its stream throughout.
 
 use super::*;
+use leader0_wire::proto::MAX_CURSOR_LOGS;
 
 /// The reader of a scenario's churning writer, what was sent and read, and the polls refused.
 #[derive(Default)]
@@ -239,4 +240,81 @@ pub async fn churn_kept(w: &mut Mesh, stream: String, i: usize, writer: String) 
     }
     assert_eq!(read, ["meanwhile"]);
     assert!(c.cursor().len() < 8, "{} logs", c.cursor().len());
+}
+
+/// An event of `writer`'s `epoch` at `seq`, durable on `copies` nodes.
+async fn one_event(w: &Mesh, stream: &str, writer: &str, epoch: u64, seq: u64, copies: u8) {
+    let mut p = Writer::new(w.client(), stream, writer, epoch, 0, copies);
+    p.next_seq = seq;
+    let id = format!("{writer}-{epoch}-{seq}");
+    p.append(&[(0, id.as_bytes())]).await.unwrap();
+}
+
+#[when(
+    regex = r#"^group "(\w+)" of tenant "(\w+)" reads and commits an event each of writer "([\w-]+)" and (\d+) others of stream "([\w/-]+)"$"#
+)]
+pub async fn long_position(
+    w: &mut Mesh,
+    group: String,
+    tenant: String,
+    writer: String,
+    others: usize,
+    stream: String,
+) {
+    // (as many logs as a reader folds at, before its first poll once it is resumed)
+    assert!(others >= MAX_CURSOR_LOGS / 4);
+    one_event(w, &stream, &writer, 1, 0, w.n as u8).await;
+    for i in 0..others {
+        one_event(w, &stream, &format!("other-{i}"), 1, 0, w.n as u8).await;
+    }
+    let client = sdk_of(w, &tenant);
+    let c = client.consumer(&stream, &group, leader0_client::Start::Beginning);
+    let mut ch = Churn {
+        reader: Some(c.await.unwrap()),
+        ..Default::default()
+    };
+    ch.drain().await;
+    assert_eq!((ch.read.len(), ch.refused), (others + 1, vec![]));
+    let c = ch.reader.unwrap();
+    assert_eq!(c.cursor().len(), others + 1);
+    c.commit().await.unwrap();
+}
+
+#[when(
+    regex = r#"^writer "([\w-]+)" of stream "([\w/-]+)" sends a second event, which (\d+) nodes take$"#
+)]
+pub async fn second_event(w: &mut Mesh, writer: String, stream: String, copies: u8) {
+    one_event(w, &stream, &writer, 1, 1, copies).await;
+}
+
+#[when(
+    regex = r#"^writer "([\w-]+)" of stream "([\w/-]+)" starts again and sends an event, which (\d+) nodes take$"#
+)]
+pub async fn starts_again(w: &mut Mesh, writer: String, stream: String, copies: u8) {
+    one_event(w, &stream, &writer, 2, 0, copies).await;
+}
+
+#[then(
+    regex = r#"^group "(\w+)" of tenant "(\w+)", resumed, reads writer "([\w-]+)"'s second event of stream "([\w/-]+)" and the one after its start$"#
+)]
+pub async fn resumed_reads_both(
+    w: &mut Mesh,
+    group: String,
+    tenant: String,
+    writer: String,
+    stream: String,
+) {
+    let client = sdk_of(w, &tenant);
+    let start = leader0_client::Start::Committed {
+        or: Box::new(leader0_client::Start::Beginning),
+    };
+    let c = client.consumer(&stream, &group, start);
+    let mut ch = Churn {
+        reader: Some(c.await.unwrap()),
+        ..Default::default()
+    };
+    ch.drain().await;
+    ch.read.sort();
+    let want = [format!("{writer}-1-1"), format!("{writer}-2-0")];
+    assert_eq!((ch.read, ch.refused), (want.to_vec(), vec![]));
 }

@@ -829,7 +829,9 @@ static uint64_t newest(l0_client *c, const char *stream, const char *writer) {
             !json_parse((const char *)resp.p, resp.len, &d))
             continue; /* (a node that does not answer names nothing) */
         const jval *nw = json_get(&d.root, "newest");
-        if (op_of(&d) && strcmp(op_of(&d), "ends") == 0 && nw && nw->t == J_ARR)
+        /* (ends_of: a gateway's, the newest of the stream's nodes') */
+        const char *op = op_of(&d);
+        if (op && (!strcmp(op, "ends") || !strcmp(op, "ends_of")) && nw && nw->t == J_ARR)
             for (size_t i = 0; i < nw->n; i++) {
                 const jval *e = &nw->kids[i];
                 uint64_t at;

@@ -193,7 +193,7 @@ A marker the Enterprise build writes when it opens with peers would close it.
 Run them:
 
 ```sh
-cargo run --release --locked -p leader0-models -- pr       # all 610 PR model configs
+cargo run --release --locked -p leader0-models -- pr       # every PR model config
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
@@ -399,7 +399,7 @@ block by its reading), so a format change without a new version fails. After an 
 bump the last version's entries may read as refused, naming their version, and nowhere else
 (`an_old_entry_may_read_as_refused_only_where_its_test_allows`).
 
-A node or a client says peer protocol 18 and takes none before it (`OLDEST_PEER_PROTOCOL`): 18 is
+A node or a client says peer protocol 21 and takes none before 18 (`OLDEST_PEER_PROTOCOL`),
 the first that reads batch format 4, and one before it reads nothing a node of 18 stores. Each
 side refuses the other's by name: a hello answer below 18
 (`proto::props::a_hello_answer_older_than_this_release_is_refused_naming_it`,
@@ -3359,6 +3359,18 @@ below a mark that the cursor does not name is read to its end (a cursor entry at
 `store::FOLDED`; `store::position` reads it). A cursor then names, per writer, the mark, its
 newest epoch and any older one not at its end: bounded by writer names, not starts.
 
+`Whole` in the code: `Client::ends` is an error unless every node of the stream answered. A gateway's
+door, one node to a tenant's SDK, merges every node's answer into one, or says that one is missing
+(`Gateway::ends`, `ControlResp::ends_of`), and the SDK folds by it as by each node's
+(`ControlResp::ends`, Go's `eachEnds`; that it is the same fold is the property
+`a_gateway_s_one_answer_folds_as_each_node_s_own`); the Go client folds nothing if it was not given the address
+of every node of the stream. Tested by `frames::model_latest::a_reader_through_the_door_folds_by_every_node_s_ends`
+(a node behind, each in turn, and another that refuses or is frozen), the acceptance scenario of a
+long position through the gateway, and Go's
+`TestAFoldGoesByEveryNodeOfTheStream`, which failed first. Not verified: that a forget's rounds are of
+the same nodes. Client and model compare how many answered, so a list that swaps a node for another
+between two rounds counts as unchanged.
+
 One writer on three nodes, two epochs, every epoch sending at any time (a zombie that did not
 die, a clock behind that starts an older epoch later, a retry of a dropped producer); batches
 land, are replicated and repaired in any order; a node's reply counts as a copy, and a batch
@@ -3376,6 +3388,7 @@ reads any node, and a fold asks each node in turn while all that goes on, then d
 | Config | Rule turned off | Result |
 |---|---|---|
 | `MC_cursorbound` (4,352,749 states, 117 s; a node starts with nothing once), `Nightly_cursorbound` (2 batches an epoch) | none | holds |
+| `MC_cursorbound_two_batches` (6,275,424 states, 19 s; 2 nodes, 2 batches an epoch) | none | holds: the newest epoch every node names is not folded, as a batch may follow it. With `>=` for `>` in the rule `NoAckedSkipped` fails, which one batch an epoch does not show |
 | `MC_cursorbound_delete` (1,665,488 states, 44 s) | none; the stream deleted below epoch 2 | holds: epoch 2 is the name's next incarnation, which the deleted epochs do not fence (`Inner::set_floor` clears the cache, `Inner::newest` counts no epoch below the floor) |
 | `MC_cursorbound_trim` (234,035 states, 5 s; 2 nodes, 1 copy) | none; retention on each node in its own time | holds |
 | `MC_cursorbound_no_fence` | `Fence`: a node takes a batch of an epoch below the newest of its writer it holds durable (`Store::reserve_fenced`, for a client's append and a peer's replication) | `NoAckedSkipped` fails: a zombie's batch acknowledged after the fold is never read |
@@ -3383,6 +3396,8 @@ reads any node, and a fold asks each node in turn while all that goes on, then d
 | `MC_cursorbound_two_wipes` | none; two nodes start with nothing after a fold (`Copies` of them) | `NoAckedSkipped` fails: the rule's bound. That many nodes losing what they made durable loses acknowledged batches anyway |
 | `MC_cursorbound_newer_here` | `AllNewer`: the newer epoch on the node read from only | `NoAckedSkipped` fails: the other nodes take the older epoch's batch |
 | `MC_cursorbound_ends_here` | `AllEnds`: the end on the node read from only | `NoAckedSkipped` fails: a batch acknowledged on the two others is passed over |
+| `MC_cursorbound_not_whole` | `Whole`: a fold by the nodes that answered, not every node of the stream | `NoAckedSkipped` fails: as `MC_cursorbound_newer_here` and `MC_cursorbound_ends_here`, for a node that gave no answer (its counterexample is one of a single answer) |
+| `MC_cursorbound_forget_not_whole` | `Whole`, with `Forget` alone (one epoch, nothing fenced) | `Once` fails: as `MC_cursorbound_forget_here` |
 | `MC_cursorbound_durable_ends` | `Pending`: a node's end without the batches it has reserved (`Store::ends`) | `NoAckedSkipped` fails: a batch reserved before the fence and durable after it is counted (the fence is checked at the reservation) and acknowledged after the fold |
 | `MC_cursorbound_unnamed` | `NameUnread`: an epoch under the mark not at its end is not named | `NoAckedSkipped` fails: it falls under the mark unread |
 | `MC_cursorbound_trim_named` | `TrimDone`: past the end by the reader's position alone, not the node's trim | `NoDead` fails: an epoch retention took is named at 0 for good |

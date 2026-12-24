@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -303,6 +304,57 @@ func TestAForgetDropsExactlyWhatEveryRoundSaysRetentionTook(t *testing.T) {
 			if _, ok := old[l]; !ok {
 				t.Fatalf("%v named anew", l)
 			}
+		}
+	}
+}
+
+// Why (the CursorBound model, Whole): a fold goes by what every node of the stream says. A client
+// given the addresses of some of them folded by those alone, and one that asks a gateway by one
+// node's answer: past a batch another node still holds. A gateway's one answer for all of them counts
+// as each of them; one that lacks a node's, or a node this client was not given, is an error, and
+// nothing is folded.
+func TestAFoldGoesByEveryNodeOfTheStream(t *testing.T) {
+	says := func(nodes, answer string) *Client {
+		addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+			if strings.Contains(string(body), `"nodes"`) {
+				return kindControlResp, []byte(`{"op":"nodes","nodes":[` + nodes + `]}`), true
+			}
+			return kindControlResp, []byte(answer), true
+		})
+		cl, err := Connect([]string{addr}, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cl.Close() })
+		return cl
+	}
+	here := `{"id":0,"domain":"","addr":""}`
+	one := `{"op":"ends","ends":[["w",1,0,5]],"newest":[["w",2]]}`
+	for _, tc := range []struct {
+		nodes, answer string
+		ends          []uint64 // (of w's epoch 1, by node; none: an error)
+		newest        uint64
+	}{
+		{here, one, []uint64{5}, 2},
+		{here + `,{"id":1,"domain":"","addr":"tcp://10.0.0.9:1"}`, one, nil, 2},
+		{here, `{"op":"ends_of","of":2,"ends":[["w",1,0,6]],"fences":[["w",2]],"newest":[["w",3]]}`, []uint64{6, 6}, 3},
+		{here, `{"op":"ends_of","of":0,"ends":[],"fences":[],"newest":[["w",3]]}`, nil, 3},
+		{here, `{"op":"ends_of","of":257,"ends":[],"fences":[],"newest":[]}`, nil, 0},
+	} {
+		cl := says(tc.nodes, tc.answer)
+		got, err := cl.ends(context.Background(), "s")
+		var at []uint64
+		for _, a := range got {
+			at = append(at, a.logs[Log{Writer: "w", Epoch: 1}][1])
+			if a.fences["w"] != 2 {
+				t.Errorf("%s: %v", tc.answer, a.fences)
+			}
+		}
+		if (err != nil) != (tc.ends == nil) || !reflect.DeepEqual(at, tc.ends) {
+			t.Errorf("%s of nodes %s: %v, %v", tc.answer, tc.nodes, got, err)
+		}
+		if top := cl.newest(context.Background(), "s", "w"); top != tc.newest {
+			t.Errorf("%s: newest %d", tc.answer, top)
 		}
 	}
 }

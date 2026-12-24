@@ -2461,7 +2461,13 @@ Kubernetes' backoff starts that often in about two weeks.
   and a cursor over the cap its reads). A commit of a cursor no read would take is refused when
   it is made.
 - **The Go client folds as the Rust one does** (`Consumer.fold`, the same requests), tested by
-  the Rust fold's tests ported to Go and against a cluster.
+  the Rust fold's tests ported to Go and against a cluster. Give it the address of every node: of a
+  stream on one it was not given, it folds nothing.
+- **Through the gateway a reader folds by every node's answer too.** The frames door, one node to a
+  tenant's SDK, answers `Control::Ends` with one answer merged of every node's, by which a reader folds
+  as by each (`ControlResp::EndsOf`): the furthest end of a node that holds some of a log, the lowest
+  fence. A node that gives none within five sixths of the gateway's `rpc_timeout_ms` leaves it with
+  nothing to fold by, as an answer past a frame does.
 - **A live feed is opened from a folded cursor.** A feed's position (`Tail::cursor`) names a
   log per writer start it has seen; `Client::tail` folds a cursor of a quarter of the cap or
   more (the same `Control::Ends` and rule) before it opens the feed, so a feed opened again

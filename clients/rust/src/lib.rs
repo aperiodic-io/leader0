@@ -809,16 +809,18 @@ impl Client {
         let mut out = vec![];
         for (node, _) in its {
             let r = self.mc.control(node, &q).await?;
-            let (ends, newest) = r
-                .ends()
-                .context("a node's answer to ends is of another kind")?;
+            let each = (r.ends())
+                .context("an answer to ends is of another kind, or lacks one of the nodes'")?;
             let log = |writer, epoch| LogId {
                 stream: stream.into(),
                 writer,
                 epoch,
             };
-            let ends = (ends.into_iter()).map(|(w, e, t, end)| (log(w, e), (t, end)));
-            out.push((ends.collect(), newest.into_iter().collect()));
+            // (a gateway, one node here, answers for each of the stream's: Whole)
+            for (ends, newest) in each {
+                let ends = (ends.into_iter()).map(|(w, e, t, end)| (log(w, e), (t, end)));
+                out.push((ends.collect(), newest.into_iter().collect()));
+            }
         }
         Ok(out)
     }
@@ -834,7 +836,7 @@ impl Client {
         };
         let mut top = 0;
         for (node, _) in its {
-            if let Ok(Some((_, newest))) = self.mc.control(node, &q).await.map(|r| r.ends()) {
+            if let Ok(newest) = self.mc.control(node, &q).await.map(|r| r.newest()) {
                 let of = newest.into_iter().filter(|(w, _)| w == writer);
                 top = of.fold(top, |top, (_, e)| top.max(e));
             }
@@ -4620,6 +4622,43 @@ mod props {
                     }
                 }
             }
+        }
+
+        /// Why: a gateway merges what a stream's nodes say into one answer, which a reader folds
+        /// and forgets by: exactly as by each node's own, or it drops what one still holds, or
+        /// names for good what none does. With a node's missing, by none.
+        #[test]
+        fn a_gateway_s_one_answer_folds_as_each_node_s_own(
+            named in prop::collection::btree_map((0u8..2, 1u64..7), prop_oneof![0u64..4, Just(FOLDED)], 0..8),
+            nodes in prop::collection::vec((
+                prop::collection::btree_map((0u8..2, 1u64..7), (0u64..4, 0u64..4), 0..8),
+                prop::collection::btree_map(0u8..3, 0u64..8, 0..3),
+            ), 1..4),
+        ) {
+            let old: Cursor = named.iter().map(|(&(w, e), &s)| (log(w, e), s)).collect();
+            let said: Vec<crate::proto::EndsAnswer> = (nodes.iter())
+                .map(|(ends, newest)| {
+                    let ends = ends.iter().map(|(&(w, e), &(t, s))| (format!("w{w}"), e, t.min(s), s));
+                    (ends.collect(), newest.iter().map(|(&w, &e)| (format!("w{w}"), e)).collect())
+                })
+                .collect();
+            let read = |each: Vec<crate::proto::EndsAnswer>| -> Vec<Ends> {
+                (each.into_iter())
+                    .map(|(ends, newest)| {
+                        let at = |(writer, epoch, t, s)| (LogId { stream: "s".into(), writer, epoch }, (t, s));
+                        (ends.into_iter().map(at).collect(), newest.into_iter().collect())
+                    })
+                    .collect()
+            };
+            prop_assert!(ControlResp::ends_of(said.clone(), said.len() + 1).ends().is_none());
+            let one = read(ControlResp::ends_of(said.clone(), said.len()).ends().unwrap());
+            let each = read(said);
+            prop_assert_eq!(one.len(), each.len());
+            let (mut a, mut b) = (old.clone(), old);
+            prop_assert_eq!(gone(&a, &one), gone(&b, &each));
+            fold(&mut a, "s", &one);
+            fold(&mut b, "s", &each);
+            prop_assert_eq!(a, b);
         }
 
         /// Why: a cursor over what a node takes is refused every read, and grows no more, so a

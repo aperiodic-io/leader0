@@ -483,7 +483,8 @@ def test_r18_a_producer_refused_goes_past_the_newest_epoch_its_writer_has() -> N
 
 def test_r18_the_newest_is_the_largest_of_the_nodes_that_answer() -> None:
     """Of the stream's nodes, those that answer Control::Ends count: the largest newest of the
-    writer among them; a node whose answer is an error is passed over."""
+    writer among them; a node whose answer is an error is passed over. A gateway's answer is of
+    another op, its newest theirs."""
     ahead = codec.U64 // 2
 
     async def go() -> None:
@@ -504,7 +505,8 @@ def test_r18_the_newest_is_the_largest_of_the_nodes_that_answer() -> None:
                         )
                     ]
                 e = ends[i]
-                return [(codec.K_ERROR, b"no")] if e is None else [ctl({"op": "ends", "ends": [], "newest": e})]
+                more = {"op": "ends", "ends": []} if i == 0 else {"op": "ends_of", "of": 0, "ends": [], "fences": []}
+                return [(codec.K_ERROR, b"no")] if e is None else [ctl({**more, "newest": e})]
 
             return h
 

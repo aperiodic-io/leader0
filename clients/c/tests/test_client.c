@@ -687,6 +687,12 @@ static void producer_fenced(void) {
     /* rejected: past the newest of its own writer */
     e = refused_epoch(c, "w", &mine);
     CHECK(e == ahead + 1);
+    /* (a gateway's answer, of the stream's nodes: the same) */
+    char of[300];
+    snprintf(of, sizeof of, "{\"op\":\"ends_of\",\"of\":0,\"ends\":[],\"fences\":[],%s", strstr(ends, "\"newest\""));
+    f->json = of;
+    CHECK(refused_epoch(c, "w", &mine) == ahead + 1);
+    f->json = ends;
     /* (a writer the node names nothing of: its clock's, past its own) */
     e = refused_epoch(c, "x", &mine);
     CHECK(e > mine && e < ahead);

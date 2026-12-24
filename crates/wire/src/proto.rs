@@ -983,10 +983,12 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// (`missed`); a node before it keeps none of them.
 /// 18: batch format 4, the only one a node or a client reads (`FORMAT`), so none before it is
 /// taken: an answer of one (`peer_protocol`) and a hello (`hello_protocol`) are refused alike.
+/// 21: a gateway answers `Control::Ends` for every node of the stream (`ControlResp::EndsOf`); nodes
+/// answer it and each other as before. (19 and 20 are kept for other changes.)
 /// Protocols 1 to 17 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 18;
+pub const PEER_PROTOCOL: u32 = 21;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
@@ -2137,6 +2139,17 @@ pub enum ControlResp {
         ends: Vec<(String, u64, u64, u64)>,
         newest: Vec<(String, u64)>,
     },
+    /// `Control::Ends`, from a gateway, one node to a tenant's SDK: what all `of` nodes of the stream
+    /// say, merged so that a reader folds by it as by each (`ControlResp::ends_of`); 0 nodes, with
+    /// no ends, if one of them gave no answer: a reader folds by every node's or not at all (the
+    /// CursorBound model in crates/models/src/cursor.rs, Whole). `newest`: per writer the newest
+    /// epoch a node that answered fences below, for a producer refused.
+    EndsOf {
+        of: u64,
+        ends: Vec<(String, u64, u64, u64)>,
+        fences: Vec<(String, u64)>,
+        newest: Vec<(String, u64)>,
+    },
     Committed,
     Latest {
         entries: Vec<(Vec<u8>, Vec<u8>)>,
@@ -2551,14 +2564,68 @@ impl ControlResp {
         }
     }
 
-    /// What a node answered to `Control::Ends`: (its writer logs' ends, its writers' fences).
-    pub fn ends(self) -> Option<EndsAnswer> {
+    /// The answer to `Control::Ends` of a stream's `nodes` nodes, of what those that answered said:
+    /// per writer log the furthest end of a node that holds some of it, or, retention having taken
+    /// all of it on each, trimmed to its end (a node past whose trim nothing is left asks nothing
+    /// of a reader); per writer the lowest fence, if every node fences it.
+    pub fn ends_of(said: Vec<EndsAnswer>, nodes: usize) -> ControlResp {
+        let whole = said.len() == nodes;
+        let mut ends = std::collections::BTreeMap::<(String, u64), (u64, u64)>::new();
+        let mut fences = std::collections::BTreeMap::<String, (usize, u64, u64)>::new();
+        for (logs, newest) in said {
+            for (writer, epoch, trim, end) in logs.into_iter().filter(|_| whole) {
+                // (what is held of it: from 0, as no reader's place below its trim is past its end)
+                let (held, at) = (trim < end, ends.entry((writer, epoch)).or_default());
+                match (held, at.0 < at.1) {
+                    (true, false) => *at = (0, end),
+                    (false, true) => {}
+                    (true, true) => at.1 = at.1.max(end),
+                    (false, false) => *at = (at.1.max(end), at.1.max(end)),
+                }
+            }
+            for (writer, epoch) in newest {
+                let (n, low, top) = fences.entry(writer).or_insert((0, epoch, epoch));
+                (*n, *low, *top) = (*n + 1, epoch.min(*low), epoch.max(*top));
+            }
+        }
+        let all = fences.iter().filter(|(_, f)| whole && f.0 == nodes);
+        ControlResp::EndsOf {
+            of: if whole { nodes as u64 } else { 0 },
+            ends: (ends.into_iter())
+                .map(|((w, e), (trim, end))| (w, e, trim, end))
+                .collect(),
+            fences: all.map(|(w, f)| (w.clone(), f.1)).collect(),
+            newest: fences.into_iter().map(|(w, f)| (w, f.2)).collect(),
+        }
+    }
+
+    /// What a reader folds by, of an answer to `Control::Ends`, for each node it is of: (its writer
+    /// logs' ends, its writers' fences). None: another answer, or one that lacks a node's.
+    pub fn ends(self) -> Option<Vec<EndsAnswer>> {
         match self {
-            ControlResp::Ends { ends, newest } => Some((ends, newest)),
+            ControlResp::Ends { ends, newest } => Some(vec![(ends, newest)]),
+            ControlResp::EndsOf {
+                of: n @ 1..=MAX_ENDS_NODES,
+                ends,
+                fences,
+                ..
+            } => Some(vec![(ends, fences); n as usize]),
             _ => None,
         }
     }
+
+    /// The newest epoch of each writer an answer to `Control::Ends` names, whoever did not answer.
+    pub fn newest(self) -> Vec<(String, u64)> {
+        match self {
+            ControlResp::Ends { newest, .. } | ControlResp::EndsOf { newest, .. } => newest,
+            _ => vec![],
+        }
+    }
 }
+
+/// The most nodes an answer to `Control::Ends` is taken to be of (`ControlResp::EndsOf`): more than
+/// a stream is on, two lists' nodes counted.
+pub const MAX_ENDS_NODES: u64 = 256;
 
 /// `ControlResp::Ends`'s fields: per writer log (writer, epoch, trimmed, end); per writer the
 /// epoch it fences below.
@@ -4040,15 +4107,14 @@ mod props {
     }
 
     /// Why: a node of an earlier release reads no batch this one writes: a hello answer of a
-    /// protocol before this one's is refused naming it, never spoken to with frames it cannot
+    /// protocol before the oldest that does is refused naming it, never spoken to with frames it cannot
     /// read (`OLDEST_PEER_PROTOCOL`).
     #[test]
     fn a_hello_answer_older_than_this_release_is_refused_naming_it() {
-        assert_eq!(
-            peer_protocol(&PEER_PROTOCOL.to_le_bytes()).unwrap(),
-            PEER_PROTOCOL
-        );
-        for v in [8, 9, PEER_PROTOCOL - 1] {
+        for v in OLDEST_PEER_PROTOCOL..=PEER_PROTOCOL {
+            assert_eq!(peer_protocol(&v.to_le_bytes()).unwrap(), v);
+        }
+        for v in [8, 9, OLDEST_PEER_PROTOCOL - 1] {
             let e = peer_protocol(&v.to_le_bytes()).unwrap_err().to_string();
             assert!(e.contains(&format!("peer protocol {v} ")), "{e}");
         }
@@ -4316,8 +4382,53 @@ mod props {
         let wire: ControlResp =
             serde_json::from_slice(&serde_json::to_vec(&said).unwrap()).unwrap();
         let want: EndsAnswer = (vec![("w".into(), 2, 1, 5)], vec![("w".into(), 2)]);
-        assert_eq!(wire.ends(), Some(want));
+        assert_eq!(wire.ends(), Some(vec![want.clone()]));
         assert_eq!(ControlResp::Committed.ends(), None);
+        // (a gateway's: of every node, or no answer to fold by; the newest epochs of those that
+        // answered hold all the same)
+        let other: EndsAnswer = (vec![("w".into(), 2, 1, 6)], vec![("w".into(), 3)]);
+        let wire = |said: &[&EndsAnswer], nodes| -> ControlResp {
+            let r = ControlResp::ends_of(said.iter().map(|&a| a.clone()).collect(), nodes);
+            serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap()
+        };
+        let both: EndsAnswer = (vec![("w".into(), 2, 0, 6)], vec![("w".into(), 2)]);
+        assert_eq!(wire(&[&want, &other], 2).ends(), Some(vec![both; 2]));
+        assert_eq!(wire(&[&want, &other], 3).ends(), None);
+        assert_eq!(wire(&[], 0).ends(), None);
+        assert_eq!(wire(&[&want, &other], 3).newest(), [("w".to_string(), 3)]);
+        // (per log the furthest end of those that hold some of it; one all of which retention took,
+        // here or there, counts only where none holds any)
+        let log = |trim, end| -> EndsAnswer { (vec![("w".into(), 1, trim, end)], vec![]) };
+        for (a, b, want) in [
+            (log(0, 3), log(1, 5), (0, 5)),
+            (log(1, 5), log(9, 9), (0, 5)),
+            (log(3, 3), log(9, 9), (9, 9)),
+            (log(0, 0), log(0, 2), (0, 2)),
+            (log(0, 2), (vec![], vec![]), (0, 2)),
+        ] {
+            for said in [[&a, &b], [&b, &a]] {
+                let merged = wire(&said, 2).ends().unwrap().pop().unwrap();
+                assert_eq!(merged, log(want.0, want.1), "{a:?} and {b:?}");
+            }
+        }
+        // (a writer one of the nodes does not fence is not fenced: that one takes its older epochs)
+        let fenced: EndsAnswer = (vec![], vec![("w".into(), 2)]);
+        for said in [[&fenced, &(vec![], vec![])], [&(vec![], vec![]), &fenced]] {
+            assert_eq!(wire(&said, 2).ends(), Some(vec![(vec![], vec![]); 2]));
+            assert_eq!(wire(&said, 2).newest(), [("w".to_string(), 2)]);
+        }
+        // (with one missing no fence is given, as no end is)
+        let one = serde_json::to_string(&ControlResp::ends_of(vec![want.clone()], 2)).unwrap();
+        assert!(one.contains(r#""ends":[],"fences":[]"#), "{one}");
+        let many = ControlResp::EndsOf {
+            of: MAX_ENDS_NODES + 1,
+            ends: vec![],
+            fences: vec![],
+            newest: vec![],
+        };
+        assert_eq!(many.ends(), None);
+        assert_eq!(said.newest(), [("w".to_string(), 2)]);
+        assert_eq!(ControlResp::Committed.newest(), []);
         assert_eq!(
             ControlResp::Cursor {
                 taken: vec![],

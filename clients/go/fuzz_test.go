@@ -91,7 +91,8 @@ func FuzzDecodeOwner(f *testing.F) {
 func FuzzControlAnswer(f *testing.F) {
 	for _, s := range []string{`{"op":"cursor","cursor":[["w",1,2]],"order":[[9,"w",1,2]],"generation":3}`,
 		`{"op":"latest","entries":[[[107,49],[118,255]]],"order":[[1,"w",7,3]],"floor":9}`,
-		`{"op":"ends","ends":[["w",1,0,5]],"newest":[["w",1]]}`, `{"op":"nodes","nodes":[{"id":0,"domain":"a","addr":""}],"dedup":[1,2]}`} {
+		`{"op":"ends","ends":[["w",1,0,5]],"newest":[["w",1]]}`, `{"op":"ends_of","of":2,"ends":[["w",1,0,5]],"fences":[["w",1]],"newest":[["w",1]]}`,
+		`{"op":"nodes","nodes":[{"id":0,"domain":"a","addr":""}],"dedup":[1,2]}`} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
@@ -101,6 +102,7 @@ func FuzzControlAnswer(f *testing.F) {
 		}
 		_ = r.entries()
 		_, _ = r.ends()
+		_, _ = r.eachEnds()
 		if r.Cursor != nil {
 			_ = cursorFromWire(*r.Cursor)
 		}

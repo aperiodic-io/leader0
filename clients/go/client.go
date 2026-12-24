@@ -1398,11 +1398,15 @@ func (cl *Client) quorum(its []int, total int) ([]int, int, string) {
 }
 
 // ends is what a fold of a cursor of `stream` goes by (Control::Ends): the answer of each of
-// the stream's nodes. An error if one does not answer, or is of a version before it.
+// the stream's nodes. An error if one does not answer, is of a version before it, or is one this
+// client was not given (the CursorBound model in crates/models/src/cursor.rs, Whole).
 func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
-	its, _, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
+	its, total, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
 	if err != nil {
 		return nil, err
+	}
+	if len(its) < total {
+		return nil, fmt.Errorf("leader0: stream %q has %d nodes, and this client was given the addresses of %d", stream, total, len(its))
 	}
 	body, err := json.Marshal(control{Op: "ends", Stream: stream})
 	if err != nil {
@@ -1421,11 +1425,11 @@ func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
 		if err := json.Unmarshal(f.body, &r); err != nil {
 			return nil, err
 		}
-		a, err := r.ends()
+		each, err := r.eachEnds()
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, a)
+		out = append(out, each...)
 	}
 	return out, nil
 }
@@ -1450,6 +1454,9 @@ func (cl *Client) newest(ctx context.Context, stream, writer string) uint64 {
 		}
 		var r controlResp
 		if json.Unmarshal(f.body, &r) != nil {
+			continue
+		}
+		if r.Op != "ends" && r.Op != "ends_of" {
 			continue
 		}
 		if a, err := r.ends(); err == nil {

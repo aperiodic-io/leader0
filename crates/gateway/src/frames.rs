@@ -272,6 +272,26 @@ fn says_nothing_more(f: &Frame) -> Option<bool> {
     }
 }
 
+/// The longest merged answer to `Control::Ends`: a frame's body, its kind and request id beside it.
+const MAX_ENDS_BYTES: usize = MAX_FRAME_BYTES - 1024;
+const _: () = assert!(MAX_ENDS_BYTES + 1 + 8 <= MAX_FRAME_BYTES);
+
+/// The frame of a merged answer to `Control::Ends`. One longer than `most` bytes says a node's is
+/// missing, with the newest epochs: they are the nodes' own, which each fitted.
+fn ends_frame(r: ControlResp, id: u64, most: usize) -> Result<Frame> {
+    let mut body = serde_json::to_vec(&r)?;
+    if body.len() > most {
+        let (of, ends, fences, newest) = (0, vec![], vec![], r.newest());
+        body = serde_json::to_vec(&ControlResp::EndsOf {
+            of,
+            ends,
+            fences,
+            newest,
+        })?;
+    }
+    Ok(Frame::new(Kind::ControlResp, id, body.into()))
+}
+
 /// The next connection: a failed accept (out of descriptors, a connection reset before it
 /// was taken) is tried again, after a pause (`retried`).
 pub async fn accepted(l: &tokio::net::TcpListener) -> tokio::net::TcpStream {
@@ -683,6 +703,11 @@ impl Gateway {
                     Control::ReadCursor { ref stream, .. } => {
                         self.poll(stream, first, f.body, id).await?
                     }
+                    // (and what a reader folds its cursor by: every node's, or it folds nothing)
+                    Control::Ends { ref stream } => {
+                        let r = self.ends(stream, first, &c).await?;
+                        ends_frame(r, id, MAX_ENDS_BYTES)?
+                    }
                     // applied again, a delete forgets a writer that started in between: sent
                     // to one node at most
                     Control::Delete { .. } => {
@@ -801,6 +826,31 @@ impl Gateway {
         refused.with_context(|| {
             format!("a read of {stream} needs {need} nodes, {answered} answered: try again")
         })
+    }
+
+    /// What the nodes of the stream say they hold (`Control::Ends`), for a tenant's reader to fold
+    /// by: every node's, or it folds nothing (`ControlResp::ends_of`). A node that has not answered
+    /// within five sixths of an `rpc_timeout` is one that did not: a tenant's SDK that waits one for
+    /// this door hears so. Its request goes on, by which a node that never answers is found so.
+    async fn ends(&self, stream: &str, first: usize, ask: &Control) -> Result<ControlResp> {
+        let by = (crate::clock::now() + self.mc.rpc_timeout * 5 / 6).into();
+        let its = self.mc.nodes_of(stream, first).await?;
+        let nodes = its.len();
+        let asked = its.into_iter().map(|(node, _)| {
+            let (mc, ask) = (self.mc.clone(), ask.clone());
+            let r = tokio::spawn(async move { mc.control(node, &ask).await });
+            async move {
+                match tokio::time::timeout_at(by, r).await.ok()?.ok()?.ok()? {
+                    ControlResp::Ends { ends, newest } => Some((ends, newest)),
+                    _ => None, // (`EndsOf` too: a node's own answer is of one)
+                }
+            }
+        });
+        let said = futures_util::future::join_all(asked).await;
+        Ok(ControlResp::ends_of(
+            said.into_iter().flatten().collect(),
+            nodes,
+        ))
     }
 
     /// An append: the ack the tenant gets. Refused before any side effect when the token
@@ -1834,12 +1884,36 @@ mod model_latest {
         assert!(got.as_ref().is_ok_and(|e| e.is_empty()), "{got:?}");
     }
 
+    /// Why: the nodes' answers in one hold each writer's name once more than a node's own, and the
+    /// logs only one of them has: past what a frame takes, the door's connection to the tenant
+    /// ended, and every request on it with it. The reader is told that a node's is missing, and a
+    /// refused producer still the newest epochs.
+    #[test]
+    fn ends_past_a_frame_are_said_missing_with_the_newest_epochs() {
+        let said = || (vec![("w".into(), 1, 0, 5)], vec![("w".into(), 1)]);
+        let whole = || ControlResp::ends_of(vec![said(), said()], 2);
+        let len = serde_json::to_vec(&whole()).unwrap().len();
+        for (most, of) in [(len, Some(2)), (len - 1, None)] {
+            let f = ends_frame(whole(), 7, most).unwrap();
+            assert!(f.req_id == 7 && f.body.len() <= most);
+            let r: ControlResp = serde_json::from_slice(&f.body).unwrap();
+            assert_eq!(r.clone().ends().map(|e| e.len()), of);
+            assert_eq!(r.newest(), [("w".to_string(), 1)]);
+        }
+    }
+
     /// Why: a poll returns once enough nodes answered, or its time is up, and gave up on the others'
     /// requests with it: a node whose host vanished was never found dead, and each poll left a
     /// request on its dead connection. The third node takes a connection and answers nothing on it:
-    /// the door gives the connection up and dials the node again.
+    /// the door gives the connection up and dials the node again. As for what a reader folds by.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_silent_to_polls_is_dialled_again() {
+        for ends in [false, true] {
+            a_silent_node_is_dialled_again(ends).await;
+        }
+    }
+
+    async fn a_silent_node_is_dialled_again(ends: bool) {
         use tokio::io::AsyncWriteExt;
         let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
         let mut nodes = vec![];
@@ -1857,6 +1931,11 @@ mod model_latest {
                     Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
                 }
                 Control::ReadCursor { .. } => Some((Kind::Batches, Bytes::new())),
+                Control::Ends { .. } => {
+                    let (ends, newest) = (vec![], vec![]);
+                    let r = ControlResp::Ends { ends, newest };
+                    Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
+                }
                 _ => None,
             });
             nodes.push(node.await);
@@ -1891,8 +1970,17 @@ mod model_latest {
         let mut c = sdk.consumer_at("acme/s", Default::default());
         let until = crate::clock::now() + Duration::from_secs(10);
         while dials.load(Ordering::Relaxed) < 2 {
-            assert!(crate::clock::now() < until, "never dialled again");
-            assert!(c.poll(1 << 20).await.unwrap().is_empty());
+            assert!(
+                crate::clock::now() < until,
+                "never dialled again, ends: {ends}"
+            );
+            if ends {
+                let stream = "acme/s".into();
+                let r = sdk.mesh().control(0, &Control::Ends { stream }).await;
+                assert!(r.unwrap().ends().is_none(), "a node did not answer");
+            } else {
+                assert!(c.poll(1 << 20).await.unwrap().is_empty());
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -1943,6 +2031,111 @@ mod model_latest {
         let body = Bytes::from(serde_json::to_vec(&read).unwrap());
         let e = sdk.mesh().call(0, Kind::Control, body).await.unwrap_err();
         assert_eq!(format!("{e:#}"), "remote error: no");
+    }
+
+    /// Why (the CursorBound model, crates/models/src/cursor.rs, Whole): a reader folds a long
+    /// cursor by what every node of the stream says it holds, and the door gave it one node's
+    /// answer for all of them: past the end of a writer's old epoch there, the reader dropped it,
+    /// with a batch the other nodes hold still to read. The node that missed the batch is each in
+    /// turn; with another that refuses or is frozen, nothing is folded, and the batch is read all the
+    /// same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reader_through_the_door_folds_by_every_node_s_ends() {
+        const OTHERS: u64 = 1100; // (past where a reader folds)
+        let log = |writer: String, epoch| LogId {
+            stream: "acme/s".into(),
+            writer,
+            epoch,
+        };
+        let missed = Batch::encode(&log("w".into(), 1), 5, &[(0, &b"acked"[..])]).unwrap();
+        let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for down in [None, Some(false), Some(true)] {
+            for behind in 0..3 {
+                let its = Arc::new(std::sync::OnceLock::<Vec<Member>>::new());
+                let mut nodes = vec![];
+                for i in 0..3 {
+                    let (its, missed) = (its.clone(), missed.clone());
+                    let node = node_of_frames(move |c| {
+                        let json = |r: ControlResp| {
+                            Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
+                        };
+                        match c {
+                            Control::Nodes { .. } => json(ControlResp::Nodes {
+                                nodes: its.get()?.clone(),
+                                dedup: None,
+                                earlier: 0,
+                            }),
+                            Control::Ends { .. } if down.is_some() && i == (behind + 1) % 3 => None,
+                            Control::Ends { .. } => {
+                                // (one slow to answer, within the time the door has, is waited for)
+                                if down.is_none() && i == (behind + 1) % 3 {
+                                    std::thread::sleep(Duration::from_millis(200));
+                                }
+                                let end = if i == behind { 5 } else { 6 };
+                                let mut ends = vec![("w".into(), 1, 0, end), ("w".into(), 2, 0, 1)];
+                                ends.extend((0..OTHERS).map(|k| (format!("f{k}"), 1, 0, 1)));
+                                let newest = vec![("w".into(), 2)];
+                                json(ControlResp::Ends { ends, newest })
+                            }
+                            Control::ReadCursor { cursor, stream, .. } => {
+                                let c = leader0_wire::cursor::cursor_from_wire(cursor, &stream);
+                                let log = LogId {
+                                    stream,
+                                    writer: "w".into(),
+                                    epoch: 1,
+                                };
+                                let at = leader0_wire::cursor::position(&c, &log).unwrap_or(0);
+                                let mut b = BytesMut::new();
+                                if i != behind && at <= 5 {
+                                    b.put_u32_le(missed.len() as u32);
+                                    b.put_slice(&missed);
+                                }
+                                Some((Kind::Batches, b.freeze()))
+                            }
+                            _ => None,
+                        }
+                    });
+                    let node = node.await;
+                    nodes.push(match down {
+                        // (never accepted: a frozen node)
+                        Some(true) if i == (behind + 1) % 3 => {
+                            format!("tcp://{}", frozen.local_addr().unwrap())
+                        }
+                        _ => node,
+                    });
+                }
+                let member = |(addr, id): (&String, u32)| Member {
+                    id,
+                    domain: String::new(),
+                    addr: addr.clone(),
+                    group: None,
+                };
+                its.set(nodes.iter().zip(0..).map(member).collect())
+                    .unwrap();
+                let sdk = sdk_of(&nodes).await;
+                let mut at = leader0_client::Cursor::new();
+                at.insert(log("w".into(), 1), 5);
+                at.insert(log("w".into(), 2), 1);
+                at.extend((0..OTHERS).map(|k| (log(format!("f{k}"), 1), 1)));
+                let mut c = sdk.consumer_at("acme/s", at.clone());
+                at.insert(log("w".into(), 1), 6);
+                let got = c.poll(1 << 20).await.unwrap();
+                let got: Vec<_> = got.iter().map(|e| &e.payload[..]).collect();
+                let case = format!("node {behind} behind, one not answering, frozen: {down:?}");
+                assert_eq!(got, [b"acked"], "{case}");
+                // (all of `w`'s first epoch read, it is folded, or not)
+                let mut c = sdk.consumer_at("acme/s", at);
+                assert!(c.poll(1 << 20).await.unwrap().is_empty(), "{case}");
+                let folded = c.cursor()[&log("w".into(), 1)] == leader0_wire::cursor::FOLDED;
+                assert_eq!(folded, down.is_none(), "{case}");
+                // (a producer refused goes past the newest epoch of the nodes that answer)
+                let ends = Control::Ends {
+                    stream: "acme/s".into(),
+                };
+                let said = sdk.mesh().control(0, &ends).await.unwrap();
+                assert_eq!(said.newest(), [("w".to_string(), 2)], "{case}");
+            }
+        }
     }
 
     /// Why: a commit names only writer logs its stream has, and the door asked one node which

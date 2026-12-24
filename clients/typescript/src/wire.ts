@@ -43,7 +43,7 @@ export const K = {
 } as const;
 
 /** The peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go). */
-export const PEER_PROTOCOL = 18;
+export const PEER_PROTOCOL = 21;
 export const OLDEST_PEER_PROTOCOL = 18;
 export const MAX_FRAME_BYTES = 16 << 20;
 export const MAX_BATCH_BYTES = 8 << 20;
@@ -616,10 +616,11 @@ export function mergeLatest(answers: readonly JsonValue[]): Entry[] {
 /**
  * A node's answer to Control::Ends (proto's ControlResp::Ends): the newest epoch of `writer` it
  * takes no batch below (0: none), refused unless the answer is whole: per writer log
- * [writer, epoch, trimmed, end], per writer [writer, epoch] (R18).
+ * [writer, epoch, trimmed, end], per writer [writer, epoch] (R18). A gateway's (ControlResp::EndsOf)
+ * names the newest of the stream's nodes' in the same field.
  */
 export function endsNewest(doc: JsonValue, writer: string): bigint {
-  const ends = isObject(doc) && doc.op === "ends" ? doc.ends : undefined;
+  const ends = isObject(doc) && (doc.op === "ends" || doc.op === "ends_of") ? doc.ends : undefined;
   const newest = isObject(doc) ? doc.newest : undefined;
   if (!Array.isArray(ends) || !Array.isArray(newest)) throw new ProtocolError("leader0: an answer to ends that is not one");
   for (const e of ends) {

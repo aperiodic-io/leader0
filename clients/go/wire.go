@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"slices"
 	"sort"
 
 	"github.com/klauspost/compress/zstd"
@@ -55,8 +56,9 @@ const (
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
 	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
 	// stream's operation is one kindOwner request (owned.go); 12, an ack names its nodes by id
-	// (ackLen); 17, a position says the events a reader missed; 18, batch format 4
-	peerProtocol = 18
+	// (ackLen); 17, a position says the events a reader missed; 18, batch format 4;
+	// 21, a gateway answers a request for a stream's ends for every node of it (eachEnds)
+	peerProtocol = 21
 	// the oldest it takes, the first whose batches it reads, as leader0's OLDEST_PEER_PROTOCOL;
 	// one below is refused (ErrOldProtocol)
 	oldestPeerProtocol = 18
@@ -549,6 +551,10 @@ type controlResp struct {
 	// fences below]
 	Ends   [][4]json.RawMessage `json:"ends"`
 	Newest [][2]json.RawMessage `json:"newest"`
+	// ends_of, a gateway's answer to ends, for all the nodes of the stream at once: how many they
+	// are (0: one gave no answer), and per writer the lowest epoch they fence below
+	Of     uint64               `json:"of"`
+	Fences [][2]json.RawMessage `json:"fences"`
 	Nodes  []member             `json:"nodes"`
 	// the nodes' dedup window and cap of ids per stream (ms, ids): a consumer keeps the ids it
 	// delivered for as long; absent from a node without one, or of a version before it
@@ -575,11 +581,29 @@ type ends struct {
 	fences map[string]uint64
 }
 
+// maxEndsNodes is the most nodes an answer to ends is taken to be of (Rust's MAX_ENDS_NODES).
+const maxEndsNodes = 256
+
+// eachEnds is what a reader folds by, for each node the answer is of: a node's own, or a
+// gateway's for all of the stream's (Rust's ControlResp::ends). An error for another answer, or a
+// gateway's that lacks a node's.
+func (r *controlResp) eachEnds() ([]ends, error) {
+	if r.Op == "ends" {
+		a, err := r.ends()
+		return []ends{a}, err
+	}
+	if r.Op != "ends_of" || r.Of == 0 || r.Of > maxEndsNodes {
+		return nil, fmt.Errorf("leader0: an answer to ends is %s, of %d nodes (0: one of the stream's gave none)", r.Op, r.Of)
+	}
+	a, err := (&controlResp{Ends: r.Ends, Newest: r.Fences}).ends()
+	if err != nil {
+		return nil, err
+	}
+	return slices.Repeat([]ends{a}, int(r.Of)), nil
+}
+
 func (r *controlResp) ends() (ends, error) {
 	a := ends{logs: map[Log][2]uint64{}, fences: map[string]uint64{}}
-	if r.Op != "ends" {
-		return a, fmt.Errorf("leader0: a node's answer to ends is %s", r.Op)
-	}
 	for _, e := range r.Ends {
 		var l Log
 		var trim, end uint64

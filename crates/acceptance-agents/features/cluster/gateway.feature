@@ -115,6 +115,26 @@ Feature: Tenants reach the cluster through the gateway and nothing else
       | 1    |
       | 2    |
 
+  # A reader whose position names many writers shortens it by what the stream's nodes say they
+  # hold, and drops a writer's older start once it read all of it: by every node's word.
+  Scenario Outline: Through the gateway, a reader's long position is not shortened past an event node <node> missed
+    Given a 3-node cluster with 4 MiB segments
+    And a gateway where tenant "acme" holds a token for "acme/"
+    When group "g" of tenant "acme" reads and commits an event each of writer "w" and 1100 others of stream "acme/s"
+    And node <node> is stopped
+    And writer "w" of stream "acme/s" sends a second event, which 2 nodes take
+    And the operator sets "repair_interval_ms" to 3600000 in node <node>'s config
+    And node <node> is started
+    And node <node> says it has heard its peers since it started, within 10 seconds
+    And writer "w" of stream "acme/s" starts again and sends an event, which 3 nodes take
+    Then group "g" of tenant "acme", resumed, reads writer "w"'s second event of stream "acme/s" and the one after its start
+
+    Examples:
+      | node |
+      | 0    |
+      | 1    |
+      | 2    |
+
   # A tenant's SDK asks the gateway as one node, and its frames door merges the stream's nodes as
   # the SDK does.
 

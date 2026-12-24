@@ -91,6 +91,10 @@ struct CursorBound {
     name_unread: bool,
     no_fenced_copy: bool,
     trim_done: bool,
+    /// Whole: a fold and a forget go by the answer of every node of the stream, whoever asked them
+    /// for the reader (the client's `ends`; a gateway's door, which says how many it lacks:
+    /// `ControlResp::EndsOf`). Off: by those that answered, as if there were no other.
+    whole: bool,
     /// `Forget`: a named epoch above the mark is dropped from the cursor, no
     /// fence needed, once retention took all of it (the client's `fold`, `gone`).
     forget: bool,
@@ -176,7 +180,7 @@ impl CursorBound {
                 ask.trim[ei] >= ask.ends[ei]
             };
             let ok = if self.forget_all {
-                (0..self.nodes).all(gone)
+                Self::said(s).all(gone)
             } else {
                 gone(r)
             };
@@ -185,6 +189,20 @@ impl CursorBound {
             }
         }
         bits
+    }
+
+    /// The nodes that answered this round.
+    fn said(s: &State) -> impl Iterator<Item = usize> {
+        let asked = s.asked;
+        (0..MAX_N).filter(move |&n| asked[n].is_some())
+    }
+
+    /// Whether the round is one to fold or forget by.
+    fn round(&self, s: &State) -> bool {
+        match self.whole {
+            true => (0..self.nodes).all(|n| s.asked[n].is_some()),
+            false => Self::said(s).next().is_some(),
+        }
     }
 
     fn end(&self, mask: u8, ei: usize) -> u8 {
@@ -501,15 +519,15 @@ impl CursorBound {
         }
 
         // Fold(f, r)
-        if (0..self.nodes).all(|n| s.asked[n].is_some()) {
+        if self.round(s) {
             for fi in 0..E {
                 let f = (fi + 1) as u8;
                 if f <= s.mark {
                     continue;
                 }
-                for r in 0..self.nodes {
+                for r in Self::said(s) {
                     let newer_ok = if self.all_newer {
-                        (0..self.nodes).all(|n| s.asked[n].unwrap().newest > f)
+                        Self::said(s).all(|n| s.asked[n].unwrap().newest > f)
                     } else {
                         s.asked[r].unwrap().newest > f
                     };
@@ -530,7 +548,7 @@ impl CursorBound {
                         let fr = Self::from(s, ei);
                         let done = fr == NONE
                             || if self.all_ends {
-                                (0..self.nodes).all(|n| past(ei, n, fr))
+                                Self::said(s).all(|n| past(ei, n, fr))
                             } else {
                                 past(ei, r, fr)
                             };
@@ -544,7 +562,7 @@ impl CursorBound {
                             s.pos[ei]
                         };
                         if ep <= f && *slot != NONE {
-                            let gone = (0..self.nodes).all(|n| {
+                            let gone = Self::said(s).all(|n| {
                                 let ask = s.asked[n].unwrap();
                                 ask.trim[ei] >= ask.ends[ei]
                             });
@@ -573,8 +591,8 @@ impl CursorBound {
         // took all of, by `forget_rounds` rounds in a row (the client's `forget`).
         // Unnamed, it reads from each node's trim on: what retention took is read by no one
         // again, and a batch after is read.
-        if self.forget && (0..self.nodes).all(|n| s.asked[n].is_some()) {
-            for r in 0..self.nodes {
+        if self.forget && self.round(s) {
+            for r in Self::said(s) {
                 let now = self.gone(s, r);
                 let mut ns = *s;
                 for ei in 0..E {
@@ -663,6 +681,7 @@ fn default_model() -> CursorBound {
         name_unread: true,
         no_fenced_copy: true,
         trim_done: true,
+        whole: true,
         forget: false,
         forget_all: true,
         forget_taken: true,
@@ -916,6 +935,43 @@ pub fn cases() -> Vec<Case> {
             expect: Some("NoAckedSkipped"),
             nightly: false,
             run: || run_with(|m| m.all_newer = false),
+        },
+        // two batches an epoch: the newest a node names is itself not folded, as it takes more
+        Case {
+            name: "cursor/MC_cursorbound_two_batches",
+            spec: "CursorBound",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                run_with(|m| {
+                    m.nodes = 2;
+                    m.max_seq = 2;
+                })
+            },
+        },
+        // the nodes that answered taken for all of them: a gateway that asked one, or lacks one's
+        // answer and does not say so
+        Case {
+            name: "cursor/MC_cursorbound_not_whole",
+            spec: "CursorBound",
+            source_file: file!(),
+            expect: Some("NoAckedSkipped"),
+            nightly: false,
+            run: || run_with(|m| m.whole = false),
+        },
+        Case {
+            name: "cursor/MC_cursorbound_forget_not_whole",
+            spec: "CursorBound",
+            source_file: file!(),
+            expect: Some("Once"),
+            nightly: false,
+            run: || {
+                run_with(|m| {
+                    // (every fence closed to it: forget alone)
+                    (m.trims, m.forget, m.whole, m.epochs) = (true, true, false, 1);
+                })
+            },
         },
         Case {
             name: "cursor/MC_cursorbound_no_fence",

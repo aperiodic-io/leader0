@@ -116,9 +116,11 @@ test("props: an Ends answer names its writer's newest epoch, and any other shape
   const writer = fc.constantFrom("w", "x", "é");
   fc.assert(
     fc.property(fc.array(fc.tuple(writer, u64), { maxLength: 6 }), writer, (newest, w) => {
-      const doc = parseJson(stringify({ op: "ends", ends: [["w", 1n, 0n, 2n]], newest: newest.map(([a, b]) => [a, b]) }));
       const mine = newest.filter(([a]) => a === w).map(([, b]) => b);
-      assert.equal(endsNewest(doc, w), mine.reduce((a, b) => (b > a ? b : a), 0n));
+      for (const says of [{ op: "ends", ends: [["w", 1n, 0n, 2n]] }, { op: "ends_of", of: 0n, ends: [], fences: [] }]) {
+        const doc = parseJson(stringify({ ...says, newest: newest.map(([a, b]) => [a, b]) }));
+        assert.equal(endsNewest(doc, w), mine.reduce((a, b) => (b > a ? b : a), 0n));
+      }
     }),
     params,
   );

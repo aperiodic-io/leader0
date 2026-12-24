@@ -226,7 +226,7 @@ mod tests {
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),
                 ("voter_swap", voter_swap::cases().len(), 9),
-                ("cursor", cursor::cases().len(), 25),
+                ("cursor", cursor::cases().len(), 28),
                 ("db_log", db_log::cases().len(), 19),
                 ("deletes", deletes::cases().len(), 30),
                 ("editions", editions::cases().len(), 4),
