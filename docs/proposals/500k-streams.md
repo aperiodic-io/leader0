@@ -385,10 +385,11 @@ outside a class are named up to 1,000 series, and past that counted together, as
 will say. *Property test:* the counts equal a walk's after any commits, expiries and deletes.
 *Scenario:* `metrics.feature`, 1,001 streams with a position and no class: dormant ones stay dormant
 across a scrape. *Proof:* 1.6 s to under 0.1, and a scrape no longer moves the ack.
-*Built:* a scrape of 500,000 streams with a position each takes 0.03 s where it took 1.0 to 1.4 on the
-same machine; the ack, 143 to 271 ms p99 before and after, is held by other costs. The counts take about 100
-MiB at 500,000 positions, and a start reads those streams' ends, 5.2 s where it took 3.7. The two
-walks of cost 21 stay: the whole scrape is under its target with them, and each hold under its own.
+*Built:* a scrape of 500,000 streams with a position each takes under 0.05 s where it took 1.0 to 1.4 on
+the same machine. The ack with feeds, 137 to 161 ms p99 where it was 165 to 210 (two runs each), is still
+held by other costs. The counts take about 100 MiB at 500,000 positions, and a start reads those
+streams' ends, 4.7 s where it took 3.4. The two walks of cost 21 stay, 5 to 12 ms a hold: the scrape is
+under its target with them.
 
 **11. Positions.** A row a key in `streams.redb`, written for the keys that changed since the last
 pass, in place of one value with all of them, 52 MB each pass at 500,000 positions. "Only if
