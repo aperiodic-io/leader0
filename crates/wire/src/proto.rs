@@ -241,16 +241,22 @@ impl Batch {
     /// says it is a rewrite of another (`without`'s are the nodes' own). Hashes the body only
     /// when the header names one.
     pub fn names_another(&self) -> bool {
-        self.head != 0 && self.head != batch_ident(&self.bytes)
+        self.head != 0 && self.head != self.sent_ident()
     }
 
     /// The batch's identity: the header's (`head`), or its own, `xxh3_64` of its body,
     /// hashed the first time it is asked for. One whose own is 0 is never rewritten (`without`).
     pub fn ident(&self) -> u64 {
         match self.head {
-            0 => *self.own.get_or_init(|| batch_ident(&self.bytes)),
+            0 => self.sent_ident(),
             h => h,
         }
+    }
+
+    /// `batch_ident` of these bytes, which an ack of them names: a hash of the whole body,
+    /// taken once for this and `ident`.
+    pub fn sent_ident(&self) -> u64 {
+        *self.own.get_or_init(|| batch_ident(&self.bytes))
     }
 
     /// Events without dedup keys.
@@ -3078,6 +3084,38 @@ mod props {
     }
 
     proptest! {
+        /// Why: a node takes a batch's identity from the parsed batch, once, where it hashed
+        /// the bytes again: the ack must name the same identity the sender computes of them,
+        /// whatever the batch's header says.
+        #[test]
+        fn a_parsed_batch_names_its_bytes_as_their_sender_does(
+            seq in 0..1000u64,
+            events in prop::collection::vec((any::<u64>(), prop::collection::vec(any::<u8>(), 0..40)), 1..5),
+            compressed in any::<bool>(),
+            forged in prop::option::of(1..u64::MAX),
+        ) {
+            let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+            let kvs: Vec<(u64, &[u8], &[u8])> = events.iter().map(|(t, p)| (*t, &b"k"[..], &p[..])).collect();
+            let plain: Vec<(u64, &[u8])> = events.iter().map(|(t, p)| (*t, &p[..])).collect();
+            let mut b = match compressed {
+                true => Batch::encode_compressed(&log, seq, &kvs).unwrap(),
+                false => Batch::encode(&log, seq, &plain).unwrap(),
+            };
+            // (a header that names another identity, as a rewrite's: magic, two 1-byte
+            // strings, epoch, first_seq, count, then the identity)
+            if let Some(id) = forged {
+                let mut f = b[..b.len() - 4].to_vec();
+                f[30..38].copy_from_slice(&id.to_le_bytes());
+                let crc = crc32c::crc32c(&f);
+                f.extend_from_slice(&crc.to_le_bytes());
+                b = Bytes::from(f);
+            }
+            let parsed = Batch::parse(b.clone()).unwrap();
+            prop_assert_eq!(parsed.sent_ident(), batch_ident(&b));
+            prop_assert_eq!(parsed.ident(), forged.unwrap_or(batch_ident(&b)));
+            prop_assert_eq!(parsed.sent_ident(), batch_ident(&b));
+        }
+
         /// Why: a list that lost the one before it on the way has a node that skipped that one
         /// settle without its nodes (OwnedConfig rule `skip_learns`). The two lists' fields have
         /// one set of names: neither may read as the other's. And while a cluster is upgraded, a

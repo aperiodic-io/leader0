@@ -67,7 +67,7 @@ pub(crate) fn enough(ids: &[u32], took: &[usize], need: usize, lists: &[Vec<u32>
 }
 
 /// The nodes a plain writer's batch may be acknowledged on, at the fewest: a producer's
-/// `copies` of 1 (`Node::append_timed`). Nothing on a stream's nodes records the count a
+/// `copies` of 1 (`Node::append_waiting`). Nothing on a stream's nodes records the count a
 /// writer used, so a claim assumes the fewest.
 pub(crate) const WRITER_COPIES: usize = 1;
 

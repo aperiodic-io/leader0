@@ -971,7 +971,7 @@ pub struct NodeOf<T: Tenancy> {
     /// Limitation: an entry a batch while a peer is down (~50 bytes); a count per log if long
     /// outages at high batch rates make that matter
     under: parking_lot::Mutex<BTreeMap<LogId, Unconfirmed>>,
-    /// Bytes of the batches whose copies go on after their ack (`append_timed`), at most
+    /// Bytes of the batches whose copies go on after their ack (`append_waiting`), at most
     /// `inflight_bytes`: with no room, an append waits for its copies before its ack.
     tail: Arc<tokio::sync::Semaphore>,
     /// What each peer acknowledged of a log, by replicate (`Acked`): what a peer's repair
@@ -1467,7 +1467,7 @@ impl<T: Tenancy> NodeOf<T> {
         let waits = ids.filter(|id| heard.contains(id)).collect();
         let t = crate::clock::now();
         let ack = self
-            .append_waiting(n.min(2) as u8, waits, b, peers, leaving)
+            .append_waiting(n.min(2) as u8, waits, b, None, peers, leaving)
             .await;
         self.local.appended(&ack, t);
         // (durable on two of its nodes now: one that leaves is no copy for long)
@@ -3977,18 +3977,36 @@ impl<T: Tenancy> NodeOf<T> {
 
 impl<T: Tenancy> NodeOf<T> {
     pub async fn append(self: &Arc<Self>, copies: u8, bytes: Bytes) -> Ack {
+        self.append_parsed(copies, bytes, None).await
+    }
+
+    /// `append`, with `bytes` as `parsed` if its caller parsed them.
+    async fn append_parsed(
+        self: &Arc<Self>,
+        copies: u8,
+        bytes: Bytes,
+        parsed: Option<Batch>,
+    ) -> Ack {
         let targets = match Batch::stream_of(&bytes).map(std::str::from_utf8) {
             Some(Ok(stream)) => self.targets(stream),
             _ => vec![], // (it does not parse: rejected below)
         };
-        self.append_to(copies, bytes, targets).await
+        self.append_to(copies, bytes, parsed, targets).await
     }
 
     /// Accepts a batch: this node's copy, and one on each of `targets`, acknowledged at
     /// `copies` of them in distinct failure domains (`leader0_append_seconds` times it).
-    async fn append_to(self: &Arc<Self>, copies: u8, bytes: Bytes, targets: Vec<Arc<Peer>>) -> Ack {
+    async fn append_to(
+        self: &Arc<Self>,
+        copies: u8,
+        bytes: Bytes,
+        parsed: Option<Batch>,
+        targets: Vec<Arc<Peer>>,
+    ) -> Ack {
         let t = crate::clock::now();
-        let ack = self.append_timed(copies, bytes, targets).await;
+        let ack = self
+            .append_waiting(copies, vec![], bytes, parsed, targets, vec![])
+            .await;
         self.local.appended(&ack, t);
         ack
     }
@@ -4599,8 +4617,13 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
         Self::majority(self)
     }
 
-    fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack> {
-        Box::pin(async move { Self::append(&self, copies, bytes).await })
+    fn append(
+        self: Arc<Self>,
+        copies: u8,
+        bytes: Bytes,
+        parsed: Option<Batch>,
+    ) -> BoxFuture<'static, Ack> {
+        Box::pin(async move { self.append_parsed(copies, bytes, parsed).await })
     }
 
     fn streams(

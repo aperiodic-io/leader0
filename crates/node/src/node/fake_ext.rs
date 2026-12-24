@@ -72,7 +72,7 @@ impl ext::Ext for Fake {
         Box::pin(async move {
             let repaired = self.settles_with.lock().clone();
             if let Some(b) = repaired {
-                self.clone().append(1, b).await;
+                self.clone().append(1, b, None).await;
                 *self.settles_with.lock() = None;
             }
             true
@@ -103,7 +103,7 @@ impl ext::Ext for Fake {
     fn majority(&self) -> u8 {
         1
     }
-    fn append(self: Arc<Self>, _: u8, b: Bytes) -> BoxFuture<'static, Ack> {
+    fn append(self: Arc<Self>, _: u8, b: Bytes, _: Option<Batch>) -> BoxFuture<'static, Ack> {
         Box::pin(async move {
             let node = self
                 .stores_on

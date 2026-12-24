@@ -414,8 +414,9 @@ impl<A: Addon> LocalNode<A> {
                 if stream.is_some_and(|s| ext.as_ref().is_some_and(|x| x.class_unknown(s))) {
                     return unknown(&batch);
                 }
-                // Limitation: a scoped token's batch is parsed twice (here for its stream, then by
-                // `append`). One that does not parse is rejected here: its stream cannot be
+                // the batch, parsed here if a check has to read it, and then not again by `append`
+                let mut parsed = None;
+                // One that does not parse is rejected here: its stream cannot be
                 // checked, and passed on it would arrive at the stream's node as a peer's
                 if let Ident::Scoped(_) | Ident::Key(_) = ident {
                     let Ok(b) = Batch::parse(batch.clone()) else {
@@ -425,6 +426,7 @@ impl<A: Addon> LocalNode<A> {
                         tracing::debug!("append refused: {e}");
                         return reject(b.ident());
                     }
+                    parsed = Some(b);
                 }
                 // (a suspended prefix: asked again, of this node or another, until it is lifted. A
                 // tenant's audit record is the cluster's own, and goes on)
@@ -436,7 +438,8 @@ impl<A: Addon> LocalNode<A> {
                     },
                     None => None,
                 };
-                if let Some((crc, why)) = client_refuses(ident, &batch) {
+                let parsed = parsed.or_else(|| Batch::parse(batch.clone()).ok());
+                if let Some((crc, why)) = parsed.as_ref().and_then(|b| client_refuses(ident, b)) {
                     tracing::debug!("append refused: {why}");
                     return reject(crc);
                 }
@@ -483,7 +486,7 @@ impl<A: Addon> LocalNode<A> {
                         let Ok(_admitted) = self.gate.admit(len) else {
                             return unknown(&batch);
                         };
-                        self.append(copies, batch).await
+                        self.append_parsed(copies, batch, parsed).await
                     }
                 };
                 if let Some(t) = traffic.filter(|_| ack.is_success()) {

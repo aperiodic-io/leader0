@@ -273,7 +273,7 @@ impl ext::Ext for ToggleExt {
     fn majority(&self) -> u8 {
         1
     }
-    fn append(self: Arc<Self>, _: u8, _: Bytes) -> BoxFuture<'static, Ack> {
+    fn append(self: Arc<Self>, _: u8, _: Bytes, _: Option<Batch>) -> BoxFuture<'static, Ack> {
         Box::pin(async {
             Ack {
                 status: AckStatus::Ok,

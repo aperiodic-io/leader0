@@ -136,7 +136,7 @@ impl<A: Addon> LocalNode<A> {
 
     /// Whether a client's `batch` would open one writer log too many in its stream
     /// (`max_writer_logs_per_stream`): refused before any side effect, and logged. Only the
-    /// accepting node's client append asks (`append_here`, the cluster's `append_timed`), not a
+    /// accepting node's client append asks (`append_here`, the cluster's `append_waiting`), not a
     /// peer's copy or repair, which carry what a node accepted. Limitation: asked before
     /// `begin_local`, not under its lock, so appends that open logs at once may pass it
     /// together, a few over the cap (as many as are in flight); ask as it is reserved if exact.
@@ -304,6 +304,17 @@ impl<A: Addon> LocalNode<A> {
     /// cluster's append, else this node's copy, which is all there is (`copies` 1). Once polled
     /// it runs to its end, waited for or not (`to_end`), as the append of a client that left.
     pub async fn append(self: &Arc<Self>, copies: u8, bytes: Bytes) -> Ack {
+        self.append_parsed(copies, bytes, None).await
+    }
+
+    /// `append`, with `bytes` as `parsed` if its caller parsed them (a client's frame is, to be
+    /// checked): a batch is checksummed and hashed once on its way in.
+    pub(super) async fn append_parsed(
+        self: &Arc<Self>,
+        copies: u8,
+        bytes: Bytes,
+        parsed: Option<Batch>,
+    ) -> Ack {
         // an owner log takes a batch only through its owner's fence (`Control::Own`), in
         // either edition
         if Batch::writer_of(&bytes) == Some(OWNER.as_bytes()) {
@@ -316,10 +327,10 @@ impl<A: Addon> LocalNode<A> {
         }
         self.to_end(|node| async move {
             if let Some(x) = node.ext() {
-                return x.append(copies, bytes).await;
+                return x.append(copies, bytes, parsed).await;
             }
             let t = crate::clock::now();
-            let ack = node.append_here(copies, bytes).await;
+            let ack = node.append_here(copies, bytes, parsed).await;
             node.appended(&ack, t);
             ack
         })
@@ -339,19 +350,20 @@ impl<A: Addon> LocalNode<A> {
 
     /// One node's append: the batch logged here (`begin_local`, then `finish_local`), `Duplicate`
     /// if the node held it already. A cluster's append runs the same pair beside the peers'
-    /// copies (`Node::append_timed`).
-    async fn append_here(&self, copies: u8, bytes: Bytes) -> Ack {
-        let crc = batch_ident(&bytes);
-        let reject = Ack {
+    /// copies (`Node::append_waiting`).
+    async fn append_here(&self, copies: u8, bytes: Bytes, parsed: Option<Batch>) -> Ack {
+        let rejected = |crc| Ack {
             status: AckStatus::Rejected,
             copies: 0,
             nodes: vec![],
             crc: ack_crc(crc),
         };
         let _permit = self.inflight.acquire().await; // (never closed)
-        let Ok(batch) = Batch::parse(bytes) else {
-            return reject;
+        let Some(batch) = parsed.or_else(|| Batch::parse(bytes.clone()).ok()) else {
+            return rejected(batch_ident(&bytes));
         };
+        let crc = batch.sent_ident();
+        let reject = rejected(crc);
         let held = || self.store.has(&batch.id, batch.ident());
         let Some(_gate) = self.plain_write_gate(&batch.id.log.stream, held).await else {
             return reject;

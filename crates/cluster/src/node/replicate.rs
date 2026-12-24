@@ -175,19 +175,20 @@ impl<T: Tenancy> NodeOf<T> {
         self.askers.lock().get(&peer).copied().unwrap_or(0)
     }
 
-    /// `append_to`, untimed. `Duplicate`, not `Ok`, if a node it counts held the batch
-    /// already (a retry).
+    /// `append_waiting` as most tests call it: unparsed, and waiting for no list's nodes.
+    #[cfg(test)]
     pub(super) async fn append_timed(
         self: &Arc<Self>,
         copies: u8,
         bytes: Bytes,
         targets: Vec<Arc<Peer>>,
     ) -> Ack {
-        self.append_waiting(copies, vec![], bytes, targets, vec![])
+        self.append_waiting(copies, vec![], bytes, None, targets, vec![])
             .await
     }
 
-    /// `append_timed`, acknowledged once each node of `all` holds it, if it names any, in place of
+    /// The append of a client's batch: `Duplicate`, not `Ok`, if a node it counts held it already
+    /// (a retry). Acknowledged once each node of `all` holds it, if it names any, in place of
     /// as many by each list (`joint`). `leaving`: nodes it goes to as well, whose copies are none of
     /// `copies`.
     pub(super) async fn append_waiting(
@@ -195,20 +196,22 @@ impl<T: Tenancy> NodeOf<T> {
         copies: u8,
         all: Vec<u32>,
         bytes: Bytes,
+        parsed: Option<Batch>,
         targets: Vec<Arc<Peer>>,
         leaving: Vec<Arc<Peer>>,
     ) -> Ack {
-        let crc = batch_ident(&bytes);
-        let reject = Ack {
+        let rejected = |crc| Ack {
             status: AckStatus::Rejected,
             copies: 0,
             nodes: vec![],
             crc: ack_crc(crc),
         };
         let _permit = self.local.inflight.acquire().await; // (never closed)
-        let Ok(mut batch) = Batch::parse(bytes) else {
-            return reject;
+        let Some(mut batch) = parsed.or_else(|| Batch::parse(bytes.clone()).ok()) else {
+            return rejected(batch_ident(&bytes));
         };
+        let crc = batch.sent_ident();
+        let reject = rejected(crc);
         // (a node that started acknowledges nothing till it looked: Placement rule
         // `restart_looks`; Unknown, which the client sends again)
         if !self.look(false).await {
@@ -749,7 +752,7 @@ fn domain_bits(domains: &[String]) -> Vec<u64> {
     domains.iter().map(&mut bit).collect()
 }
 
-/// Quorum state machine of an append's fan-out (`append_timed`): its copies counted by
+/// Quorum state machine of an append's fan-out (`append_waiting`): its copies counted by
 /// failure domain (`domain_bits`) and by node.
 struct Fanout {
     my_id: u32,
