@@ -289,11 +289,12 @@ class Mesh:
 
     async def _readers(self, stream: str, start: int) -> tuple[list[int], int, bool, bool]:
         """The stream's nodes as the first node that answers from ``start`` has them (``nodesOf``),
-        as this client's indexes, the one asked first first; how many the stream has; whether they
-        keep a dedup window; whether a node said. Without an answer, every node from start."""
+        as this client's indexes, the one asked first first; how many the stream has (0: no
+        node said); whether they keep a dedup window; whether a node named one this client has. If
+        none did, every node from start."""
         n = len(self._addrs)
         its: list[int] = []
-        total, dedup = n, False
+        total, dedup = 0, False
         try:
             asked, d = await self._control(start, codec.ctl_stream("nodes", stream))
         except Closed:
@@ -314,11 +315,25 @@ class Mesh:
                         its.append(i)
                         break
         if not its:
-            return [(start + i) % n for i in range(n)], n, False, False
+            return [(start + i) % n for i in range(n)], total, False, False
         if start in its:
             k = its.index(start)
             its[0], its[k] = its[k], its[0]
         return its, total, dedup, True
+
+    def _quorum(self, its: list[int], total: int) -> tuple[list[int], int, str]:
+        """The nodes to ask for what every acknowledged batch is in, and how many must answer: of the
+        stream's ``total`` nodes, all but one (0: no node said, and it is on as many as ``its``).
+        ``its`` first; the client's others too, if the stream
+        has more nodes than those (one this client was not given, or knows by another name): one that
+        does not hold the stream passes a read on, and gives no "nothing more" and no newest values.
+        Then an error says so too (the last)."""
+        short = ""
+        total = total or len(its)
+        if len(its) < total:
+            short = f" (the stream has {total} nodes, and this client was given the addresses of {len(its)})"
+            its = its + [i for i in range(len(self._addrs)) if i not in its]
+        return its, need_of(total), short
 
     async def _newest(self, stream: str, writer: str) -> int:
         """The newest epoch of ``writer`` the stream's nodes that answer ``Control::Ends`` name:

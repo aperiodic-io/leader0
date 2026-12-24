@@ -13,6 +13,8 @@
 //!   Abort, SlackCut, Held.
 //! - `Asked`: one delete request on its way to three nodes (finding 9), writers
 //!   starting and appending meanwhile, the request or its answer lost. Rule Once.
+//! - `Counted`: what a node that takes a delete hears of the others, all asked at once, while
+//!   the stream moves. Rules EachList, BothAnswers, Named, Again.
 //!
 //! The code, by action:
 //!   Learn      `Store::set_floor` (`Inner::doom`), its time clamped to the node's clock
@@ -31,6 +33,14 @@
 //!   Lose       the request or its answer lost: Once says the outcome is unknown, without it
 //!              the request goes to the next node
 //!   Start, Ack a writer that starts (its epoch the clock's, above the floor) and appends
+//!
+//! `Counted`, by action:
+//!   Begin      `Node::delete_as` (its own writers and promise first)
+//!   Writers, Promise, Silent  `Node::ask_peers`: one peer's answers, in that order, or none
+//!   HandOff    `Node::hand_off_stream`: the leaving node gives what it holds, then lets go
+//!   Settle     `Node::settle` at the node that took the delete: it follows the others, and
+//!              goes by the earlier list no more
+//!   Finish     `node::unheard` over `Node::owner_lists` and the lists the answers name
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -797,6 +807,163 @@ impl Model for Asked {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Counted
+
+/// The stream's nodes by the list before the move and by the list now, as masks: node 0 leaves,
+/// node 3 is new.
+const LISTS: [u8; 2] = [0b0111, 0b1110];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct CState {
+    /// The nodes that hold a writer's batch, and an owner's promise.
+    held: [u8; 2],
+    /// Whether each was acknowledged before the delete began.
+    before: [bool; 2],
+    /// The node that took the delete (`NONE`: not yet).
+    taker: i8,
+    /// The nodes that answered each question, and those that answer no more.
+    answered: [u8; 2],
+    silent: u8,
+    /// The delete heard of the writer, and of the owner.
+    found: [bool; 2],
+    /// The node that took it settled: it goes by the list now alone.
+    settled: bool,
+    done: bool,
+}
+
+/// `lists`: enough of the stream's nodes answer by the list before (bit 0), and by the one now
+/// (bit 1). `both`: a node counts only once it answered both questions. `named`: a list an
+/// answer names counts, not only those the node that took the delete went by (node 3 is new:
+/// it never went by the one before). `again`: that node looks at what it holds itself once
+/// more after the answers.
+#[derive(Clone, Copy)]
+struct Counted {
+    lists: u8,
+    both: bool,
+    named: bool,
+    again: bool,
+}
+
+const COUNTED: Counted = Counted {
+    lists: 0b11,
+    both: true,
+    named: true,
+    again: true,
+};
+
+impl Model for Counted {
+    type State = CState;
+
+    fn init(&self) -> Vec<CState> {
+        vec![CState {
+            held: [0; 2],
+            before: [false; 2],
+            taker: NONE,
+            answered: [0; 2],
+            silent: 0,
+            found: [false; 2],
+            settled: false,
+            done: false,
+        }]
+    }
+
+    fn next(&self, s: &CState, out: &mut Vec<CState>) {
+        if s.done {
+            return;
+        }
+        for n in 0..4u8 {
+            let bit = 1 << n;
+            // Store: the writer's batch, or the owner's promise, reaches a node
+            for k in 0..2 {
+                if s.held[k] & bit == 0 {
+                    let mut t = *s;
+                    t.held[k] |= bit;
+                    out.push(t);
+                }
+            }
+            if s.taker == NONE {
+                // Begin, at a node of the list now. Either was acknowledged at two nodes of the
+                // list before (by a node that had not heard of the move) or of the one now (by
+                // one that settled)
+                if LISTS[1] & bit != 0 {
+                    let acked = |h: u8| LISTS.iter().any(|l| (h & l).count_ones() >= 2);
+                    out.push(CState {
+                        before: s.held.map(acked),
+                        taker: n as i8,
+                        answered: [bit; 2],
+                        found: s.held.map(|h| h & bit != 0),
+                        ..*s
+                    });
+                }
+                continue;
+            }
+            if s.silent & bit != 0 || s.answered[1] & bit != 0 {
+                continue;
+            }
+            // Writers, then Promise
+            let k = usize::from(s.answered[0] & bit != 0);
+            let mut t = *s;
+            t.answered[k] |= bit;
+            t.found[k] |= s.held[k] & bit != 0;
+            out.push(t);
+            // Silent, at either
+            out.push(CState {
+                silent: s.silent | bit,
+                ..*s
+            });
+        }
+        // HandOff: every node of the list now holds what node 0 does, and it lets go
+        if s.held.iter().any(|h| h & 1 != 0) {
+            let give = |h: u8| if h & 1 != 0 { LISTS[1] } else { h };
+            out.push(CState {
+                held: s.held.map(give),
+                ..*s
+            });
+        }
+        if s.taker == NONE {
+            return;
+        }
+        let me = 1u8 << s.taker;
+        // Settle
+        if !s.settled {
+            out.push(CState {
+                held: s.held.map(|h| if h != 0 { h | me } else { h }),
+                settled: true,
+                ..*s
+            });
+        }
+        // Finish: each answered or is silent, and at most one node of a list is
+        if s.answered[1] | s.silent == 0b1111 {
+            let counted = s.answered[usize::from(self.both)];
+            // (nodes 0 to 2 went by the list before, and have not settled)
+            let own = s.taker != 3 && !s.settled;
+            let before = own || (self.named && counted & !me & LISTS[0] != 0);
+            let by = self.lists & if before { 0b11 } else { 0b10 };
+            let met = |i: usize| (LISTS[i] & counted).count_ones() + 1 >= LISTS[i].count_ones();
+            if (0..2).all(|i| by >> i & 1 == 0 || met(i)) {
+                let mut t = *s;
+                for k in 0..2 {
+                    t.found[k] |= self.again && s.held[k] & me != 0;
+                }
+                t.done = true;
+                out.push(t);
+            }
+        }
+    }
+
+    fn check_inv(&self, s: &CState, _: bool) -> Result<(), &'static str> {
+        // a delete that is done is above what was acknowledged before it began: a writer it did
+        // not hear of brings its batches back, an owner it did not hear of is not deleted, and
+        // an older one's delete is not refused
+        match (0..2).find(|&k| s.done && s.before[k] && !s.found[k]) {
+            Some(0) => Err("WriterDeleted"),
+            Some(_) => Err("OwnerHeard"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// `m` with only the invariants `invs` checked (a config's `INVARIANTS`).
 fn disk(m: FollowedDisk, invs: &'static [&'static str]) -> CheckResult {
     check_safety(&FollowedDisk { check: invs, ..m })
@@ -831,7 +998,54 @@ pub fn cases() -> Vec<Case> {
             || check_safety(&Asked { once: false })
         },
     };
+    let c = |name, expect, run| Case {
+        name,
+        spec: "Counted",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
     vec![
+        c("deletes/MC_counted", None, || check_safety(&COUNTED)),
+        c("deletes/MC_counted_one_list", Some("WriterDeleted"), || {
+            check_safety(&Counted {
+                lists: 0b10,
+                ..COUNTED
+            })
+        }),
+        c("deletes/MC_counted_old_list", Some("WriterDeleted"), || {
+            check_safety(&Counted {
+                lists: 0b01,
+                ..COUNTED
+            })
+        }),
+        c("deletes/MC_counted_one_answer", Some("OwnerHeard"), || {
+            check_safety(&Counted {
+                both: false,
+                ..COUNTED
+            })
+        }),
+        c(
+            "deletes/MC_counted_not_named",
+            Some("WriterDeleted"),
+            || {
+                check_safety(&Counted {
+                    named: false,
+                    ..COUNTED
+                })
+            },
+        ),
+        c(
+            "deletes/MC_counted_not_again",
+            Some("WriterDeleted"),
+            || {
+                check_safety(&Counted {
+                    again: false,
+                    ..COUNTED
+                })
+            },
+        ),
         a("deletes/MC_asked", None, true),
         a("deletes/MC_asked_no_once", Some("Kept"), false),
         f("deletes/MC_followed", None, || check_safety(&FOLLOWED)),

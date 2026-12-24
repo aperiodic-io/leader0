@@ -201,6 +201,12 @@ static action acks_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t
     }
     return REPLY;
 }
+/* (its answer to where a stream is, the test's) */
+static action acks_named(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    if (kind != K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
+    buf_str(out, f->json);
+    return REPLY;
+}
 /* (one ack in each layout) */
 static action acks_old_then_ok(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
     if (kind == K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
@@ -740,6 +746,10 @@ static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uin
     const char *op = json_str(json_get(&d.root, "op"));
     if (!strcmp(op, "nodes")) {
         buf_str(out, f->json);
+    } else if (f->state == 8) { /* it does not hold the stream */
+        f->appends++;
+        *rk = K_ERROR;
+        buf_str(out, "not this one");
     } else if (!strcmp(op, "read_cursor")) {
         *rk = K_BATCHES;
         if (f->state == 1 && json_get(&d.root, "cursor")->n == 0) {
@@ -749,6 +759,8 @@ static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uin
             buf_put(out, bt, len);
             free(bt);
         }
+    } else if (!strcmp(op, "latest")) {
+        buf_str(out, "{\"op\":\"latest\",\"entries\":[],\"order\":[],\"floor\":0}");
     } else if (!strcmp(op, "cursor_at")) {
         /* (3: a node behind; 4: an answer that does not read; 5: one that lacks what the others
          * logged since; 6: one whose retention took it) */
@@ -802,6 +814,96 @@ static void consumers(void) {
     l0_consumer_free(r);
     REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
     CHECK(l0_consumer_commit(r) == L0_INVALID);
+    l0_consumer_free(r);
+    /* copies raised while it keeps where the stream is (ListChange rule asks_again,
+     * crates/models/src/lists.rs): one "nothing more" of the nodes it kept is not the end */
+    char one[256];
+    snprintf(one, sizeof one, "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"a\",\"addr\":\"%s\"}]}", fs[0]->addr);
+    for (int i = 0; i < 3; i++) fs[i]->json = one;
+    fs[0]->state = 1;
+    REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 3);
+    for (int i = 0; i < 3; i++) fs[i]->json = nodes;
+    fs[1]->state = fs[2]->state = 9;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) != L0_OK);
+    fs[1]->state = fs[2]->state = 0;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    l0_consumer_free(r);
+    fs[0]->state = 0;
+    /* a client not given one of the stream's nodes counts it all the same (R11): one of the two it
+     * has is not enough, for the end or for the newest values */
+    l0_client *two = client_of(fs, 2, 200, 1000);
+    l0_entries es = {0};
+    fs[0]->state = 9;
+    REQUIRE(l0_consumer_at(two, "s", NULL, &r) == L0_OK);
+    const char *given = "(the stream has 3 nodes, and this client was given the addresses of 2)";
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) != L0_OK && strstr(l0_errmsg(two), given));
+    CHECK(l0_latest(two, "s", &es) != L0_OK && strstr(l0_errmsg(two), given));
+    fs[0]->state = 0;
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(l0_latest(two, "s", &es) == L0_OK && es.n == 0);
+    l0_consumer_free(r);
+    l0_close(two);
+    /* nodes that name each other as this client does not (inside a network, by a mapped port) say
+     * which is themselves and no address of the others: it asks every node it has */
+    for (int i = 0; i < 3; i++)
+        fs[i]->json = "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"\",\"addr\":\"\"},{\"id\":1,\"domain\":\"\","
+                      "\"addr\":\"tcp://in:1\"},{\"id\":2,\"domain\":\"\",\"addr\":\"tcp://in:2\"}]}";
+    REQUIRE(l0_consumer_at(c, "s", NULL, &r) == L0_OK);
+    CHECK(l0_consumer_poll(r, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(l0_latest(c, "s", &es) == L0_OK && es.n == 0);
+    /* ... or which names none this client has (R11): the stream is on as many nodes as they say. Of
+     * two addresses, one "nothing more" was enough; of five, it waited for two that hold none of it */
+    fake *five[5] = {fs[0], fs[1], fs[2], fake_new(reader_node), fake_new(reader_node)};
+    for (int i = 0; i < 5; i++)
+        five[i]->json = "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"\",\"addr\":\"tcp://in:0\"},{\"id\":1,"
+                        "\"domain\":\"\",\"addr\":\"tcp://in:1\"},{\"id\":2,\"domain\":\"\",\"addr\":\"tcp://in:2\"}]}";
+    l0_consumer *u;
+    two = client_of(five, 2, 200, 1000);
+    five[0]->state = 9;
+    five[3]->state = five[4]->state = 8;
+    REQUIRE(l0_consumer_at(two, "s", NULL, &u) == L0_OK);
+    CHECK(l0_consumer_poll(u, 1 << 20, &ev) != L0_OK);
+    CHECK(l0_latest(two, "s", &es) != L0_OK);
+    l0_consumer_free(u);
+    l0_close(two);
+    five[0]->state = 0;
+    l0_client *all = client_of(five, 5, 200, 1000);
+    REQUIRE(l0_consumer_at(all, "s", NULL, &u) == L0_OK);
+    CHECK(l0_consumer_poll(u, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(l0_latest(all, "s", &es) == L0_OK && es.n == 0);
+    l0_consumer_free(u);
+    /* ... and a producer asks two copies of it, though given one address: a batch on one node alone is
+     * one a reader caught up by the two others never gets */
+    fake *one_of = fake_new(acks_named);
+    one_of->json = five[0]->json;
+    l0_client *alone = client_of(&one_of, 1, 200, 1000);
+    l0_producer *pr;
+    REQUIRE(l0_producer_new(alone, "s", "w", &pr) == L0_OK);
+    CHECK(l0_producer_send(pr, 1, NULL, 0, (const uint8_t *)"x", 1) == L0_OK && l0_producer_flush(pr) == L0_OK);
+    CHECK(l0_producer_sync(pr) == L0_OK && one_of->appends == 1 && one_of->bodies[0].p[0] == 2);
+    one_of->json = "{\"op\":\"none\"}"; /* (and what a node said stands while none says) */
+    CHECK(l0_producer_send(pr, 1, NULL, 0, (const uint8_t *)"x", 1) == L0_OK && l0_producer_flush(pr) == L0_OK);
+    CHECK(l0_producer_sync(pr) == L0_OK && one_of->appends == 2 && one_of->bodies[1].p[0] == 2);
+    l0_producer_free(pr);
+    l0_close(alone);
+    /* its other nodes are asked only while too few of the stream's answered: each may be slow */
+    char some[512];
+    snprintf(some, sizeof some,
+             "{\"op\":\"nodes\",\"nodes\":[{\"id\":0,\"domain\":\"\",\"addr\":\"%s\"},{\"id\":1,\"domain\":\"\",\"addr\":\"%s\"},"
+             "{\"id\":2,\"domain\":\"\",\"addr\":\"tcp://in:2\"}]}",
+             five[0]->addr, five[1]->addr);
+    for (int i = 0; i < 5; i++) five[i]->json = some;
+    five[2]->state = 8;
+    for (int i = 0; i < 5; i++) five[i]->appends = 0;
+    REQUIRE(l0_consumer_at(all, "s", NULL, &u) == L0_OK);
+    CHECK(l0_consumer_poll(u, 1 << 20, &ev) == L0_OK && ev.n == 0);
+    CHECK(five[2]->appends + five[3]->appends + five[4]->appends == 0);
+    l0_consumer_free(u);
+    l0_close(all);
+    five[2]->state = 0;
+    for (int i = 0; i < 3; i++) fs[i]->json = nodes;
+    l0_entries_free(&es);
     l0_consumer_free(r);
     /* the end, a time, a committed position of generation 4, a rewind to 5 */
     REQUIRE(l0_consumer_open(c, "s", "g", L0_START_END, 0, &r) == L0_OK);

@@ -1100,12 +1100,11 @@ func startAt(answers []startAnswer) Cursor {
 // the other two acknowledged.
 func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 	start := cl.preferred(stream)
-	its, _, err := cl.nodesOf(ctx, stream, start)
-	nodes := readers(its, err, len(cl.addrs), start)
-	need := len(nodes) - min(len(nodes), 2) + 1 // the producers' copies: two at most
+	its, total, err := cl.nodesOf(ctx, stream, start)
+	nodes, need, short := cl.quorum(readers(its, err, len(cl.addrs), start), total)
 	answers, err := cl.askQuorum(ctx, nodes, need, control{Op: "latest", Stream: stream}, "latest")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("leader0: the newest values of %s%s: %w", stream, short, err)
 	}
 	as := make([]latestAnswer, len(answers))
 	for i, a := range answers {
@@ -1331,13 +1330,15 @@ func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) (
 			continue
 		}
 		for i, a := range cl.addrs {
-			if a == m.Addr {
+			if a == m.Addr { // (once: an address given twice is one node)
 				its = append(its, i)
+				break
 			}
 		}
 	}
 	if len(its) == 0 {
-		return nil, 0, nil, fmt.Errorf("leader0: no node of stream %q is one this client has", stream)
+		// (known by other names: how many they are, and their window, hold all the same)
+		return nil, len(r.Nodes), r.Dedup, fmt.Errorf("leader0: no node of stream %q is one this client has", stream)
 	}
 	return its, len(r.Nodes), r.Dedup, nil
 }
@@ -1359,6 +1360,27 @@ func readers(its []int, err error, n, last int) []int {
 		}
 	}
 	return append(append([]int(nil), its[at:]...), its[:at]...)
+}
+
+// quorum is the nodes to ask for what every acknowledged batch is in, and how many must answer: of
+// the stream's `total` nodes, all but one (0: no node said, and it is on as many as `its`). `its`
+// first; the client's others too, if the stream has more nodes than those (one this client was not
+// given, or knows by another name): one that does not hold the stream passes a read on, and gives no
+// "nothing more" and no newest values. Then an error says so too (the last return).
+func (cl *Client) quorum(its []int, total int) ([]int, int, string) {
+	if total == 0 {
+		total = len(its)
+	}
+	short := ""
+	if len(its) < total {
+		short = fmt.Sprintf(" (the stream has %d nodes, and this client was given the addresses of %d)", total, len(its))
+		for i := range cl.addrs {
+			if !slices.Contains(its, i) {
+				its = append(its, i)
+			}
+		}
+	}
+	return its, total - min(total, 2) + 1, short // the producers' copies: two at most
 }
 
 // ends is what a fold of a cursor of `stream` goes by (Control::Ends): the answer of each of
@@ -1551,8 +1573,10 @@ type Producer struct {
 	bytes   int
 	copies  byte
 	// the stream's first node, once asked (`home`)
-	home     int
-	asked    bool
+	home  int
+	asked bool
+	// no node said: asked again once an append was acknowledged since (gate.acked)
+	unsaid   bool
 	codec    BatchCodec
 	inFlight []flight // oldest first
 	// the bytes of the batches in flight (MaxInFlightBytes)
@@ -1574,9 +1598,10 @@ type Producer struct {
 // gate counts a producer's appends unanswered (CoalesceAt), shared with their goroutines, and
 // holds the batch Flush fills meanwhile, sent once fewer are unanswered (Producer.hold).
 type gate struct {
-	mu   sync.Mutex
-	busy int
-	held *held
+	mu    sync.Mutex
+	busy  int
+	held  *held
+	acked bool // an append was, since the producer last asked where its stream is
 	// tests: the node's answer to an attempt of b (nil: the client's append)
 	appendFn func(b []byte) error
 }
@@ -1591,6 +1616,9 @@ type held struct {
 	codec  BatchCodec
 	ack    chan error
 	batch  []byte
+	// where it goes first and the copies it asks for, as its producer had them
+	node   int
+	copies byte
 }
 
 // send sends b in the background, its outcome on ch, counted unanswered meanwhile (g.mu held).
@@ -1602,29 +1630,30 @@ type held struct {
 func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) {
 	g.busy++
 	if g.appendFn != nil {
-		go func() { g.answered(cl, node, copies, g.appendFn(b), ch) }()
+		go func() { g.answered(cl, g.appendFn(b), ch) }()
 		return
 	}
 	start := time.Now()
 	queued := cl.queueNow(node%len(cl.addrs), encodeAppend(copies, b), func(a answer) {
 		t := tries{attempt: 1}
 		if done, err := t.settle(a.f, a.err); done {
-			g.answered(cl, node, copies, err, ch)
+			g.answered(cl, err, ch)
 			return
 		}
-		go func() { g.answered(cl, node, copies, cl.appendQueued(cl.ctx, start, node, b, copies, &a), ch) }()
+		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, b, copies, &a), ch) }()
 	})
 	if !queued {
-		go func() { g.answered(cl, node, copies, cl.appendQueued(cl.ctx, start, node, b, copies, nil), ch) }()
+		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, b, copies, nil), ch) }()
 	}
 }
 
 // answered takes an append's outcome: one fewer unanswered, the batch held sent if that leaves
 // fewer than CoalesceAt, and the outcome told.
-func (g *gate) answered(cl *Client, node int, copies byte, err error, ch chan error) {
+func (g *gate) answered(cl *Client, err error, ch chan error) {
 	g.mu.Lock()
+	g.acked = g.acked || err == nil
 	if g.busy--; g.busy < CoalesceAt {
-		g.launch(cl, node, copies)
+		g.launch(cl)
 	}
 	g.mu.Unlock()
 	ch <- err
@@ -1632,7 +1661,7 @@ func (g *gate) answered(cl *Client, node int, copies byte, err error, ch chan er
 
 // launch sends the batch held, if one is (g.mu held): its events encoded once, the bytes every
 // attempt sends.
-func (g *gate) launch(cl *Client, node int, copies byte) {
+func (g *gate) launch(cl *Client) {
 	h := g.held
 	if h == nil {
 		return
@@ -1644,7 +1673,7 @@ func (g *gate) launch(cl *Client, node int, copies byte) {
 		return
 	}
 	h.batch = b
-	g.send(cl, node, copies, b, h.ack)
+	g.send(cl, h.node, h.copies, b, h.ack)
 }
 
 // flight is a batch sent: its outcome, the dedup ids it carried, its epoch, and whether an
@@ -1757,20 +1786,28 @@ func (p *Producer) Flush(ctx context.Context) error {
 	for _, id := range ids {
 		p.flying[id] = true
 	}
-	// once: the stream's nodes, and as many copies as they say, two at most (not the one of a
-	// cluster of one, for a client given one node of many; nor more than a stream on one node
+	// once (again if no node said, once one took a batch: it may say now): the stream's nodes, and
+	// as many copies as they say, two at most (not the one of a cluster of one, for a client given one node of many; nor more than a stream on one node
 	// takes). Without a dedup window, independent writer logs spread across all holders so one
 	// node does not take every origin append; with dedup, all writers stay on its[0].
-	if !p.asked {
+	p.gate.mu.Lock()
+	ask := !p.asked || p.unsaid && p.gate.acked
+	p.gate.acked = p.gate.acked && !ask
+	p.gate.mu.Unlock()
+	if ask {
 		p.home = p.cl.preferred(p.log.Stream)
-		if its, n, dedup, err := p.cl.nodesAndDedup(ctx, p.log.Stream, p.home); err == nil {
+		its, n, dedup, err := p.cl.nodesAndDedup(ctx, p.log.Stream, p.home)
+		if n > 0 { // (by whatever names)
+			p.copies = byte(min(n, 2))
+		}
+		if err == nil {
 			home := its[0]
 			if dedup == nil && len(its) > 1 {
 				home = its[xxh3.HashString(p.log.Stream+"\x00"+p.log.Writer)%uint64(len(its))]
 			}
-			p.home, p.copies = home, byte(min(n, 2))
+			p.home = home
 		}
-		p.asked = true
+		p.asked, p.unsaid = true, n == 0
 	}
 	p.put(ctx, ids, b, p.log.Epoch)
 	p.nextSeq += uint64(len(p.events))
@@ -1793,10 +1830,11 @@ func (p *Producer) hold(ids []uint64) bool {
 		return false // (none is held below CoalesceAt: the answer that drops below sends it)
 	}
 	// (one the encoder may refuse goes as a batch alone, after the one held: its error its own,
-	// and the batch held within the limits, its launch never refused)
+	// and the batch held within the limits, its launch never refused; and so one before which the
+	// producer asks again where its stream is, however steadily it flushes)
 	tooLong := func(e pending) bool { return len(e.key) > maxKey }
-	if len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
-		g.launch(p.cl, p.home, p.copies)
+	if p.unsaid && g.acked || len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
+		g.launch(p.cl)
 		return false
 	}
 	f := flight{ids: ids, epoch: p.log.Epoch, size: p.bytes}
@@ -1807,9 +1845,9 @@ func (p *Producer) hold(ids []uint64) bool {
 		f.ack, f.rider = given, true
 		p.riders++
 	} else {
-		g.launch(p.cl, p.home, p.copies)
+		g.launch(p.cl)
 		f.ack = make(chan error, 1)
-		g.held = &held{log: p.log, first: p.nextSeq, events: append([]pending(nil), p.events...), bytes: p.bytes, codec: p.codec, ack: f.ack}
+		g.held = &held{log: p.log, first: p.nextSeq, events: append([]pending(nil), p.events...), bytes: p.bytes, codec: p.codec, ack: f.ack, node: p.home, copies: p.copies}
 		f.held = g.held
 	}
 	p.inFlight = append(p.inFlight, f)
@@ -1989,6 +2027,9 @@ type Consumer struct {
 	foldAfter time.Time
 	// the nodes it reads from (readers), and until when they are good for (nodesAge)
 	nodes      []int
+	need       int    // how many of them must answer (quorum)
+	known      int    // how many of them, the first, the stream's nodes name
+	short      string // what an error says of nodes the client was not given (quorum)
 	nodesUntil time.Time
 	// the ids it delivered within the stream's dedup window, once a node said the window
 	//: a later copy of one is skipped; rebuilt: it indexed what its cursor is past
@@ -2173,7 +2214,7 @@ func (c *Consumer) Poll(ctx context.Context, maxBytes uint32) ([]Event, error) {
 }
 
 // poll is one read: the events and the number of batches that came back (none: no node had a
-// batch past the cursor).
+// batch past the cursor; one: read on).
 func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, error) {
 	// a cursor that names a log per writer start is folded before a node refuses it, and one
 	// that was kept that long (a group's, a checkpoint's) before it is read from
@@ -2188,18 +2229,20 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	if len(c.cursor) > maxCursorLogs {
 		return nil, 0, nil
 	}
-	nodes := c.nodes
-	if nodes == nil || !time.Now().Before(c.nodesUntil) {
-		its, _, dedup, err := c.cl.nodesAndDedup(ctx, c.stream, c.node)
+	nodes, need := c.nodes, c.need
+	asked := nodes == nil || !time.Now().Before(c.nodesUntil)
+	if asked {
+		its, on, dedup, err := c.cl.nodesAndDedup(ctx, c.stream, c.node)
 		if dedup != nil && c.seen == nil {
 			c.seen = c.newWindow(dedup[0], dedup[1])
 		}
 		// rule known (crates/models/src/dedup_read.rs): no node said whether the stream keeps a
 		// window; read without it, a copy it would skip is delivered
-		if err != nil && c.seen == nil && c.dedupCap > 0 {
+		if on == 0 && c.seen == nil && c.dedupCap > 0 {
 			return nil, 0, fmt.Errorf("leader0: a read of %s waits for a node that says its dedup window: %w", c.stream, err)
 		}
-		nodes, c.nodesUntil = readers(its, err, len(c.cl.addrs), c.node), time.Now().Add(nodesAge)
+		nodes, need, c.short = c.cl.quorum(readers(its, err, len(c.cl.addrs), c.node), on)
+		c.known, c.need, c.nodesUntil = len(its), need, time.Now().Add(nodesAge)
 	}
 	// (before its first delivery: what its cursor is past, indexed, rule rebuild; with no node
 	// up that holds it, it waits, rule whole: an error, as an empty poll says caught up)
@@ -2220,8 +2263,11 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	// holds a copy of every acked batch, as Client.end counts them (EndCoversAcked: any
 	// n - copies + 1; the producers' copies are min(n, 2))
 	var last error
-	answered, need := 0, len(nodes)-min(len(nodes), 2)+1
-	for _, node := range nodes {
+	answered := 0
+	for i, node := range nodes {
+		if i >= c.known && answered >= need {
+			break // (the client's others: asked only for want of the stream's own)
+		}
 		f, err := c.cl.call(ctx, node, kindControl, body)
 		switch {
 		case err != nil:
@@ -2250,15 +2296,18 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 			break
 		}
 	}
-	// (a node that did not answer may be one the stream has left: asked for again)
+	// (the next read asks where the stream is. Caught up by nodes it was told of before this read,
+	// it reads on (Poll, by one batch): the stream may be on more by now, and one of these be
+	// enough without an acknowledged batch, ListChange rule asks_again in
+	// crates/models/src/lists.rs)
 	c.nodes = nil
-	if last == nil {
-		c.nodes = nodes
-	}
 	if answered >= need {
+		if !asked {
+			return nil, 1, nil
+		}
 		return nil, 0, nil
 	}
-	return nil, 0, fmt.Errorf("leader0: a read of %s needs %d nodes, %d answered: %w", c.stream, need, answered, last)
+	return nil, 0, fmt.Errorf("leader0: a read of %s needs %d nodes, %d answered%s: %w", c.stream, need, answered, c.short, last)
 }
 
 // fold folds the cursor by what each of the stream's nodes says (fold): an error, and nothing

@@ -320,6 +320,32 @@ majority with a node down" (`features/owned.feature`) and "With its topics' clas
 topic is created and produced to while a node is down" (`features/kafka.feature`), each of
 which failed first without the class ("a claim needs all 3 of its nodes' promises").
 
+*A node that lost its disk (rules `empty_asks`, `asks_twice`).* A claim no owner's log answered
+needs every node's promise because each then refuses plain writes. A node wiped after its
+promise forgot it: on three nodes, one restarted on an empty directory acknowledged a plain
+batch at one copy while the owner went on appending
+(`owned::model_wiped_fence::a_wiped_node_takes_no_plain_batch_of_an_owned_stream`, failed first).
+`OwnedWriter`'s `wipe_promised` wipes a node that promised, once. The node now asks its peers
+for their fences before it takes a plain batch (`NodeOf::take_fences`), which leaves one case: a
+node wiped before the claim's last promise, whose peers hold no fence yet. So a claim that found
+no owner's log asks each node for its promise a second time, before any node takes its log (one
+that did would let the next claim do with a majority, `owned_log`), and a node that holds a
+writer's batch by then refuses (`Coordinator::stood`, `decide::written_since`). The same step
+refuses a batch repair brought to nodes that had promised, whose first node was wiped and then
+promised too. `MC_owned_writer_wiped_promised` (604,145 states) holds; `_unasked` (`empty_asks`
+off, 478,131) and `_once` (`asks_twice` off, 172,721) fail `ExclusiveMode`.
+The fence taken is the owner's whose log a node took, or with every other node heard the lowest
+(none, if one holds none: the claim that raised the others' owns nothing), or with one silent any
+heard (`fences::fence_of`). A peer not settled under its list, which may be new to the stream, is
+silent unless it names a fence, till every node of the lists since it settled answered. So is one
+on another list that is not newer, which settled under that one and does not say it is new to the
+stream. No model has the lists: `OwnedWriter`'s wipe has no list change. `owned::model_wiped_fence`
+has a test on real nodes for each case, which failed first: a peer on an older list, or whose config
+names other nodes; the wiped node left out by the list, or alone with the stream by it; a peer's batch
+that comes before its first look; and a node that ran alone, which waits for none. Cost: one round trip on a stream's first claim, none of an owned class
+or of a stream that has an owner's log; and an empty node, a new cluster's too, takes plain
+batches of a stream only once one of its other nodes answered.
+
 *A log of the current generation (rule `live_log`, found by the review of this change).* A
 node that missed a stream's delete still hands over the deleted generation's owner's log. Taken
 for a sign the recreated stream was claimed, it let a majority claim a stream a plain writer
@@ -550,6 +576,7 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 | `OwnedWriter` (`owned_writer.rs`) | 3 nodes, one writer batch, up to 2 claims; `MC_owned_writer` 53,257 states; retention config 6,050 states; recreation config 8,099 states; each rule-off config above fails its named invariant. |
 | `OwnedWriter`, fence-set rule | `k` = 1, 2, 3 of 3 nodes, two claims, the owner's-log shortcut; `MC_owned_writer_k1` 30,411, `_k2` 61,841, `_k3` 59,640 states; `_k1_short`, `_k2_short`, `_k1_claimed`, `_k1_look_first`, `_k1_by_fence`, `_k1_fence_as_log` fail `ExclusiveMode` (§4.1); across a delete with a node that missed it, `MC_owned_writer_k1_recreate` 505,585 states, `_k1_stale_log` fails `ExclusiveMode`. |
 | `OwnedWriter`, owned class | each node takes the class at its own step (the list's skew), two claims; `MC_owned_writer_class` 182,119 states; `_class_takes_writes` (`class_refuses` off) 418,067, `_class_over_a_batch` (`adopt_clean` off) 421,058 and `_class_by_promisers` (`class_settled` off: a majority once the claim's promisers go by it) 33,059 fail `ExclusiveMode`; a node wiped and back on a config without the class, `MC_owned_writer_class_wiped` 333,827 states holds, `_class_wiped_fresh` (an empty node taken as looked, `restart_looks` off for it) 406,235 fails `ExclusiveMode` (§4.1). |
+| `OwnedWriter`, a node wiped after it promised | once, not the last with the batch; two claims, a writer at one copy; `MC_owned_writer_wiped_promised` 604,145 states holds; `_unasked` (`empty_asks` off) 478,131 and `_once` (`asks_twice` off) 172,721 fail `ExclusiveMode` (§4.1). Not checked: two nodes wiped at once, a wipe across a delete, a wipe during a change of the stream's nodes (at the node, `model_wiped_fence::a_wiped_node_does_not_go_by_a_peer_new_to_the_stream`), and what a wiped node's lost promise means between two owners |
 | `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE (and ABCDE → ABC), one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`; with the fence-set rule `_copies_k1` 6,522, `_copies_k1_stale` 23,286, `_copies_shrink_k1` 24,880 states, `_copies_k1_short` and `_copies_shrink_stale` fail `ExclusiveMode` (§4.3). |
 | `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
 | `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |
@@ -780,6 +807,12 @@ engine emits `FenceNode` and ignores all later events.
 - **Same look for pin, kept in write order.** The checkpoint pin is taken in the same locked
   look as the record decision and write; `Keep` is executed under the write lock after the
   durable write (or the no-write look), in the order the writes happen.
+- **Batches before a gone point.** For an `Own` with a gone point and no batch the host syncs the
+  log (`Wal::sync`) before it reads the delete floor and drives the engine: under write caching
+  the batches stored before the request are on disk before the record counts them as held. A
+  failed sync fences the node and answers nothing (`sync_before_gone`). Not modelled: a batch of
+  another request stored while this one's record is written, and the failed sync, which
+  `a_handed_copy_whose_batches_do_not_sync_is_not_taken` covers.
 - **Persistence before reply.** `Persist` is written to `streams.redb` and passed through
   `Db::durable` before `Persisted` advances the engine to `Reply`. The engine answers a
   no-write request with the staged copy (including a mark that grew without a write when
@@ -797,7 +830,8 @@ engine emits `FenceNode` and ignores all later events.
 
 `crates/models/src/owned_replica.rs` (`OwnedReplica`) models one replica and its host through
 `Receive`, `Decide`, `PersistStart`, `PersistDone`, `PersistFail`, `Reply`, `Crash`, `Recover`,
-`StaleCompletion` and `Cancel` (the engine action names in the host's table above). It checks:
+`StaleCompletion`, `Sync` and `Cancel` (the engine action names in the host's table
+above, and `Sync`, the log's, §9.2). It checks:
 
 - `ReplyAfterPersist`: no reply before its required persistence completes.
 - `RecoveredFence`: after recovery the effective fence is never below any fence a reply
@@ -808,18 +842,21 @@ engine emits `FenceNode` and ignores all later events.
 - `CancelledFence`: a cancelled request leaves the fence raised in RAM before the durable step.
 - `CancelledNoReply`: a cancelled request releases no reply.
 - `NoWriteAnswer`: an answer that stores nothing is identical to the persisting path's answer.
+- `GoneHeld`: a record that says its log is held (a handed copy's `gone`) is of a node that has the
+  batches, after a power cut too: under write caching the log syncs before the record is written.
 
 Each rule is a switch, and each off configuration fails its named invariant:
-`MC_owned_replica` holds with every rule on (25,192 states); `MC_owned_replica_reply_first`
+`MC_owned_replica` holds with every rule on (87,613 states); `MC_owned_replica_reply_first`
 (`ReplyAfterPersist`), `MC_owned_replica_forgot_fence` (`RecoveredFence`),
 `MC_owned_replica_old_append` (`OlderAppendRefused`),
 `MC_owned_replica_stale_completion` (`StaleNoReply`),
 `MC_owned_replica_failed_answers` (`FailedFences`),
 `MC_owned_replica_late_fence` (`CancelledFence`),
-`MC_owned_replica_cancelled_reply` (`CancelledNoReply`) and
-`MC_owned_replica_no_write_stale` (`NoWriteAnswer`) each violate it. All run in `leader0-models
-pr` in under a second, and a model test pins each config's verdict and state count (25,192
-with every rule on; 90, 557, 2,617, 1,605, 178, 44, 94 and 1,201 for the rule-off configs).
+`MC_owned_replica_cancelled_reply` (`CancelledNoReply`),
+`MC_owned_replica_no_write_stale` (`NoWriteAnswer`) and
+`MC_owned_replica_gone_unsynced` (`GoneHeld`) each violate it. All run in `leader0-models
+pr` in under a second, and a model test pins each config's verdict and state count (87,613
+with every rule on; 113, 838, 4,728, 2,633, 244, 51, 108, 1,842 and 404 for the rule-off configs).
 
 At the code, `owned::replica::model_replica` differentially runs random traces through the new
 engine/adapter action sequence and an independent reference of the previous inline path (its

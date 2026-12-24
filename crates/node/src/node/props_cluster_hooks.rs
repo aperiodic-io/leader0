@@ -88,6 +88,32 @@ async fn a_cursor_read_that_finds_nothing_looks_first_and_each_read_counts_what_
     assert_eq!(x.looks.load(Ordering::Relaxed), 1, "it found nothing");
 }
 
+/// Why (Placement rule `own_end`): a client counts one answer a node toward a stream's end and its
+/// newest values. A node that does not hold the stream passed `latest` on, and the answer of the
+/// one node that had missed a put was counted twice, as two nodes'. It answers neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_does_not_hold_a_stream_gives_no_other_node_s_end_or_newest_values() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let _x = Fake {
+        carried: vec!["s".into()],
+        ..Default::default()
+    }
+    .attach(&node);
+    let end = Control::CursorAt {
+        stream: "s".into(),
+        time_ms: u64::MAX,
+        settled: true,
+    };
+    for c in [end, Control::Latest { stream: "s".into() }] {
+        let e = control(&node, Ident::Client, &c).await.unwrap_err();
+        assert!(
+            e.to_string().contains("does not hold stream"),
+            "{c:?}: {e:#}"
+        );
+    }
+}
+
 /// Why: a tenant's key opens what its scope says at every request, as a token of its
 /// prefix does: reads under its prefix, and no write if the scope takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -423,4 +449,73 @@ async fn while_every_plain_gate_is_held_a_repair_s_plain_batch_waits_and_an_owne
     );
     drop(held);
     assert!(matches!(plain.await.unwrap(), Local::Stored));
+}
+
+/// Why (PeerAnswers, `Bound` and `AcksWaitForOwn`): each peer's connection may queue 64 MiB, so what
+/// a node held for peers that took nothing grew with their number. A peer's request for batches
+/// waits for room in the one budget, holding none of its connection's, and then holds of it what
+/// its answer takes until that is written, and no more; its other requests, and a client's reads, wait for
+/// no peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_for_a_peer_hold_the_peers_budget_until_they_are_written_and_nothing_else_does() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path());
+    c.inflight_bytes = 1 << 20;
+    // (past what one connection may hold: it takes two peers to fill it)
+    assert_eq!(c.peer_answer_bytes(), 2 * CONN_OUT_BYTES);
+    let node = Node::open(c).await.unwrap();
+    assert_eq!(
+        append(&node, Ident::Client, batch("s", 0)).await,
+        AckStatus::Ok
+    );
+    let peer = Ident::Peer(1, 7);
+    let log = Batch::parse(batch("s", 0)).unwrap().id.log;
+    let fetch = Control::FetchLog {
+        log,
+        from_seq: 0,
+        max_bytes: 1 << 10,
+        times: false,
+        end: None,
+    };
+    let (tx, _rx) = mpsc::channel(1);
+    let conn = Meter::new(CONN_OUT_BYTES);
+    let out = Out::metered(tx, conn.clone());
+    let ask = |c: &Control, ident| {
+        let body = Bytes::from(serde_json::to_vec(c).unwrap());
+        let (node, out) = (node.clone(), out.clone());
+        async move {
+            let f = Frame::new(Kind::Control, 1, body);
+            node.answer(f, ident, None, &out).await.unwrap()
+        }
+    };
+    let mut all = vec![];
+    for other in [2, 3] {
+        all.push(node.peer_answers.admit(other, CONN_OUT_BYTES).await);
+    }
+    let mut waits = Box::pin(ask(&fetch, peer));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut waits).await;
+    assert!(early.is_err(), "no room for its batches");
+    assert_eq!(conn.held(), 0, "its peer's acks do not wait with it");
+    // (nor is there for a stream's newest values, which may take a whole frame)
+    let latest = Control::Latest { stream: "s".into() };
+    let early = tokio::time::timeout(Duration::from_millis(200), ask(&latest, peer)).await;
+    assert!(early.is_err(), "no room for its values");
+    let floor = Control::Floor { stream: "s".into() };
+    drop(ask(&floor, peer).await);
+    let t = Duration::from_secs(10);
+    // (nor does an answer with no batches, however long it may be)
+    let status = tokio::time::timeout(t, ask(&Control::Status, peer)).await;
+    drop(status.expect("it waits for the batches' budget"));
+    let client = tokio::time::timeout(t, ask(&read("s"), Ident::Client)).await;
+    assert!(!rpc::no_batches(&client.expect("it waits for no peer").0));
+    drop(all);
+    let (answer, _) = waits.await;
+    assert!(answer.body.len() > 4, "the batch");
+    assert_eq!(node.peer_answers.held(), answer.body.len());
+    // (what is written is a copy of the frame's handle, or a part of it: the last of them)
+    let part = answer.body.slice(1..2);
+    drop(answer);
+    assert!(node.peer_answers.held() > 0);
+    drop(part);
+    assert_eq!(node.peer_answers.held(), 0);
 }

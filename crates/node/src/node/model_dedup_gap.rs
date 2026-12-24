@@ -65,7 +65,11 @@ async fn an_event_stranded_past_a_gap_is_read_once_its_writer_resends_it_in_a_ne
 /// named before them.
 async fn starts(node: &Arc<Node>, time_ms: u64) -> (WireCursor, WireCursor) {
     let stream = "s".into();
-    let at = Control::CursorAt { stream, time_ms };
+    let at = Control::CursorAt {
+        stream,
+        time_ms,
+        settled: false,
+    };
     match node.control(at, Ident::Client).await.unwrap() {
         ControlResp::Cursor { cursor, gaps, .. } => (cursor.unwrap(), gaps),
         r => panic!("{r:?}"),
@@ -126,7 +130,11 @@ async fn a_node_names_the_logs_whose_batches_before_a_time_s_position_retention_
     append(&node, keyed("q", 1, 0, b"d")).await;
     let ask = async |time_ms| {
         let stream = "s".into();
-        let at = Control::CursorAt { stream, time_ms };
+        let at = Control::CursorAt {
+            stream,
+            time_ms,
+            settled: false,
+        };
         match node.control(at, Ident::Client).await.unwrap() {
             ControlResp::Cursor { cursor, taken, .. } => (cursor.unwrap(), taken),
             r => panic!("{r:?}"),

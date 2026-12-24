@@ -865,6 +865,7 @@ async fn no_read_serves_what_is_past_a_stream_s_age_limit_though_no_pass_ran() {
     let at = Control::CursorAt {
         stream: "s/4".into(),
         time_ms: 0,
+        settled: false,
     };
     match node.control(at, Ident::Client).await.unwrap() {
         ControlResp::Cursor { cursor, .. } => assert_eq!(cursor.unwrap(), [("w".into(), 1, 1)]),

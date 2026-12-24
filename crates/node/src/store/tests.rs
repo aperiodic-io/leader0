@@ -1299,6 +1299,25 @@ mod props_log_from {
 mod props_gone {
     use super::*;
 
+    /// Why: what a node lacks is known by what it holds. With an index that does not read, a
+    /// batch it holds would be taken for one that is gone, and be served no more.
+    #[test]
+    fn nothing_goes_by_an_index_that_does_not_read() {
+        let mut t = store_with(TINY);
+        let xs: Vec<Batch> = (3..9).map(|i| on("s", "w", i)).collect();
+        for x in &xs {
+            t.s.reserve(x);
+            t.durable(x);
+        }
+        t.s.absorb();
+        t.log.wait_index().unwrap();
+        no_index(&t);
+        let log = on("s", "w", 0).id.log;
+        let before = t.s.frontier(&log);
+        t.s.gone_between(&log, 0, 9);
+        assert_eq!(t.s.frontier(&log), before);
+    }
+
     proptest::proptest! {
         /// Why: an owner tells a node behind where retention left the log at its source
         /// (F1-2, `Control::Own`'s `gone`; model `skip_trimmed`): each range below it the
@@ -2061,6 +2080,21 @@ fn a_segment_retention_dropped_is_trimmed_before_the_store_hears_of_it() {
     assert_eq!(kinds(&t), want);
 }
 
+/// Every index file of the store's log is emptied: none reads.
+fn no_index(t: &T) {
+    for f in std::fs::read_dir(t._dir.path()).unwrap() {
+        let p = f.unwrap().path();
+        if p.extension().is_some_and(|e| e == "idx") {
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        }
+    }
+}
+
 #[test]
 fn an_unreadable_index_is_no_conflict() {
     // Why: a conflict is final (the producer drops the batch); an index that cannot be read
@@ -2073,17 +2107,7 @@ fn an_unreadable_index_is_no_conflict() {
     }
     t.s.absorb();
     t.log.wait_index().unwrap();
-    for f in std::fs::read_dir(t._dir.path()).unwrap() {
-        let p = f.unwrap().path();
-        if p.extension().is_some_and(|e| e == "idx") {
-            std::fs::File::options()
-                .write(true)
-                .open(&p)
-                .unwrap()
-                .set_len(0)
-                .unwrap();
-        }
-    }
+    no_index(&t);
     assert!(matches!(t.s.reserve(&xs[0]), Reserve::Error(_)));
 }
 

@@ -32,6 +32,10 @@
 //! A node's own file may hold events of both sides too (exported before it learnt of the floor):
 //! it says its oldest epoch as a merged one does, and is repaired as one that landed before.
 //!
+//! The nodes merge too (`inside`; `Exporter::compact`), in the pass that exports or in another
+//! node's beside it: they know of a delete by its record, not by the table, and the same rules
+//! hold, `publish` aside. `repair` is `Exporter::mixed`'s there as well.
+//!
 //! The compactor may crash with a commit in flight, which lands or not, and its next start (or a
 //! second compactor) works beside it.
 //!
@@ -101,6 +105,8 @@ struct St {
 #[allow(clippy::struct_excessive_bools)]
 struct Compactor {
     goal: bool,
+    /// Not a rule: a node merges, which knows what the nodes do.
+    inside: bool,
     publish: bool,
     drop_deleted: bool,
     floor_check: bool,
@@ -114,6 +120,7 @@ struct Compactor {
 impl Compactor {
     const ALL: Self = Self {
         goal: false,
+        inside: false,
         publish: true,
         drop_deleted: true,
         floor_check: true,
@@ -141,9 +148,17 @@ impl Compactor {
             .fold(0, |m, v| m | bit(v))
     }
 
+    /// Whether who merges knows of the delete, the versions below `at` read.
+    fn knows(&self, s: &St, at: u8) -> bool {
+        match self.inside {
+            true => s.known,
+            false => s.floor < at,
+        }
+    }
+
     /// The files of both sides of the floor, by the versions below `at` and the files' tags.
     fn mixed(&self, s: &St, at: u8) -> impl Iterator<Item = u8> {
-        let known = self.repair && self.min_tag && s.floor < at;
+        let known = self.repair && self.min_tag && self.knows(s, at);
         let files = s.files;
         Self::live(s, at).filter(move |&v| {
             known && files[v as usize] & OLD != 0 && files[v as usize] & !OLD != 0
@@ -151,7 +166,7 @@ impl Compactor {
     }
 
     fn merge(&self, s: &St, from: u8, out: &mut Vec<St>) {
-        let floor = s.floor < s.cver;
+        let floor = self.knows(s, s.cver);
         let mut file = (0..V as u8)
             .filter(|&v| from & bit(v) != 0)
             .fold(0, |m, v| m | s.files[v as usize]);
@@ -276,7 +291,7 @@ impl Model for Compactor {
         if let (Some(m), None) = (s.merge, s.fly) {
             let live = Self::live(s, s.cver).fold(0, |l, v| l | bit(v));
             if self.live_check && m.from & !live != 0
-                || self.floor_check && m.floor != (s.floor < s.cver)
+                || self.floor_check && m.floor != self.knows(s, s.cver)
             {
                 out.push(St { merge: None, ..*s });
             } else if (s.cver as usize) < V {
@@ -407,6 +422,19 @@ pub fn cases() -> Vec<Case> {
             false),
         case!("MC_compactor_overwrite", Some("NoLoss"), |m| m.create =
             false),
+        case!("MC_node_merges", None, |m| m.inside = true),
+        case!("MC_node_merges_keeps_deleted", Some("NoResurrect"), |m| {
+            (m.inside, m.drop_deleted) = (true, false)
+        }),
+        case!("MC_node_merges_no_floor_check", Some("NoResurrect"), |m| {
+            (m.inside, m.floor_check) = (true, false)
+        }),
+        case!("MC_node_merges_no_min_tag", Some("DeletesPropagate"), |m| {
+            (m.inside, m.min_tag) = (true, false)
+        }),
+        case!("MC_node_merges_no_repair", Some("DeletesPropagate"), |m| {
+            (m.inside, m.repair) = (true, false)
+        }),
     ]
 }
 
@@ -436,6 +464,11 @@ mod tests {
             ("export_compactor/MC_compactor_followed_once", 1008),
             ("export_compactor/MC_compactor_no_live_check", 1841),
             ("export_compactor/MC_compactor_overwrite", 486),
+            ("export_compactor/MC_node_merges", 161562),
+            ("export_compactor/MC_node_merges_keeps_deleted", 8844),
+            ("export_compactor/MC_node_merges_no_floor_check", 32963),
+            ("export_compactor/MC_node_merges_no_min_tag", 4130),
+            ("export_compactor/MC_node_merges_no_repair", 4130),
         ];
         assert_eq!(got, want);
     }
