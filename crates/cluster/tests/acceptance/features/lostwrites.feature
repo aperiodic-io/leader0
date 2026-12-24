@@ -88,6 +88,29 @@ Feature: Nothing acknowledged is lost when machines lose power
     Then every acknowledged batch is held by all 3 nodes
     And the clients' history checks out against what every node serves
 
+  # Until it is brought back, a node that lost it does not vouch for the stream: with the node that
+  # holds the batches down, a reader is told that too few nodes answered, not that it has them all
+  # (crates/models/src/caching_restart.rs, rule `follows`).
+  @cluster
+  Scenario: With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers
+    Given a filesystem that loses unsynced writes
+    And nodes that acknowledge a write up to 60000 ms before its fsync
+    And a 3-node cluster with 4 MiB segments
+    When node 2 is stopped
+    And a writer appends 2 batches of 2000 bytes to stream "s" with 2 copies
+    And node 0 loses power
+    And node 1 is killed
+    And node 0 is started
+    And node 2 is started
+    And node 0 says it has heard its peers since it started, within 10 seconds
+    And node 2 says it has heard its peers since it started, within 10 seconds
+    Then unsynced writes were lost
+    And node 0's log says "it tells no reader that it has all of a stream till it followed" within 10 seconds
+    And an SDK reader of stream "s" that asks node 0 first is told too few of the stream's nodes answered
+    When node 1 is started
+    And repair has run on every node
+    Then an SDK reader of stream "s" that asks node 0 first reads both of its events
+
   # The trade write caching makes, seen: with one copy there is no replica for durability
   # to rest on, and a power cut takes back batches the node acknowledged. (This is also what
   # shows the filesystem above loses what a node did not sync.) Enterprise: a Community node

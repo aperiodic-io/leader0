@@ -641,6 +641,7 @@ pub enum Reserve {
 
 /// A reader's position in a stream, valid on every node: per writer log, the next sequence to
 /// read. A log missing from it is read from its start, or not at all under a fold (`position`).
+pub use frontier::Unread;
 pub use leader0_wire::cursor::{
     Cursor, Ends, FOLDED, cursor_from_wire, cursor_to_wire, now_ms, position,
 };
@@ -1680,6 +1681,11 @@ mod model_peers;
 
 #[cfg(test)]
 mod model_news;
+
+/// Model-based test of logs read as far as an end (`LocalNode::owner_ends`), their batches
+/// logged in any order, against a reference of what the node holds.
+#[cfg(test)]
+mod model_ends;
 
 /// Retention against an owner's checkpoint under shuttle (`--cfg shuttle`, ci.yml's `shuttle`
 /// job), on the real store: a retention pass (`trim_stream`, `cut`) on one thread, and on

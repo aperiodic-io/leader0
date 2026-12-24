@@ -4,12 +4,12 @@
 use leader0_acceptance::*;
 
 #[then(
-    regex = r"^node (\d+)'s metrics say it settled without (?:node (\d+)|no node), within (\d+) seconds$"
+    regex = r"^node (\d+)'s metrics say it settled without (?:nodes? ([\d, and]+)|no node), within (\d+) seconds$"
 )]
 pub async fn settled_without(w: &mut Mesh, node: usize, without: String, secs: u64) {
-    let want: Vec<String> = (!without.is_empty())
-        .then(|| format!("leader0_settled_without{{node=\"{without}\"}} 1"))
-        .into_iter()
+    let want: Vec<String> = (without.split(|c: char| !c.is_ascii_digit()))
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("leader0_settled_without{{node=\"{id}\"}} 1"))
         .collect();
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {

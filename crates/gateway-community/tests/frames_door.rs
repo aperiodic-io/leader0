@@ -264,6 +264,7 @@ mod props_gateway {
             stream: "acme/session-1".into(),
             cursor: vec![("w".into(), 1, 3)],
             generation: 0,
+            missed: vec![],
         };
         acme.control(0, &commit).await.unwrap();
         // a position names only writer logs its stream has, whoever commits it: one that may
@@ -286,6 +287,7 @@ mod props_gateway {
                     stream: stream.into(),
                     cursor: vec![(cursor.0.into(), cursor.1, 1)],
                     generation: 0,
+                    missed: vec![],
                 };
                 let e = tenant.control(0, &c).await.unwrap_err();
                 assert!(

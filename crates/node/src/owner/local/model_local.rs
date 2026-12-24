@@ -849,7 +849,7 @@ async fn a_read_is_cut_at_the_size_it_is_answered_in() {
     let per = 65_536u64;
     let events: Vec<(u64, &[u8])> = (0..per).map(|_| (0, &b"x"[..])).collect();
     for k in 0..9 {
-        let b = Batch::encode_v1(&log, k * per, &events).unwrap();
+        let b = Batch::encode(&log, k * per, &events).unwrap();
         c.append(&node, &b, (k + 1) * per, (false, true))
             .await
             .unwrap();

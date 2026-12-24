@@ -35,6 +35,17 @@ struct PlacementState {
     /// rule `config_agree`): once a majority of that list went by it, the node is no joiner,
     /// and answers by it with its list's nodes down as it did before an earlier change. A restart forgets.
     agreed: u8,
+    /// With `in_flight`: each batch's append in flight, as `Placement::fan_of` packs it (its
+    /// node, and the lists it went by as the append began); 0: none.
+    fan: [u8; MAX_P_BATCHES],
+}
+
+/// How an append in flight is acknowledged, with `copies` of its nodes by the lists it began by.
+#[derive(Clone, Copy)]
+struct InFlight {
+    /// Rule `list_at_ack`: and by those its node goes by as it acknowledges
+    /// (`Node::by_lists_now`). Off: a reader by a list taken since misses the batch.
+    list_at_ack: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +96,15 @@ struct Placement {
     /// by each list since it last settled (`Node::append_waiting`). Off: a write quorum by the
     /// new list misses a reader's quorum by the old one.
     joint_ack: bool,
+    /// The accepting node's own copy is one of the copies (`Fanout::try_quorum`'s `mine`). Off:
+    /// any `copies` of the stream's nodes acknowledge, by its list and by each since it settled.
+    /// Whichever node goes by those lists acknowledges then, one that took the batch or not:
+    /// more than any append does.
+    own_copy: bool,
+    /// An append is two steps: it begins by the lists its node goes by (`Node::append_waiting`:
+    /// its targets and `Fanout::joint`), and is acknowledged later, whatever list the node took
+    /// meanwhile. None: both at once.
+    in_flight: Option<InFlight>,
     /// Rule `settle_waits`: a node settles only once every node goes by its list or a newer
     /// one (`Node::record_handed_off`). Off: a node that settled acknowledges by its list alone
     /// while a reader goes by the old one.
@@ -138,6 +158,12 @@ struct Placement {
     /// Nodes that never crash in this config (a fault-model bound: `MC_move_join_two` keeps the
     /// old node its joiners name up; `MC_move_join_two_down`, the known limit, lets it go).
     steady: u8,
+    /// `Retire(n)`: a node the newest list leaves out that says it settled under it is taken
+    /// away by an operator, disk and all. Some: whether rule `whole_look` is kept: a node says
+    /// so only once it holds nothing of the streams it leaves (`Node::hand_off`, whose look at
+    /// what it holds is an error where that does not read). Off (`Some(false)`): a look that
+    /// could not be read passed for one that found nothing.
+    retire: Option<bool>,
     invs: PlacementInvs,
     sym_perms: Vec<[u8; MAX_P_NODES]>,
 }
@@ -301,10 +327,38 @@ impl Placement {
                 .all(|v| (s.conf[b] & self.placed_at(v)).count_ones() as u8 >= self.copies);
         let looked = !self.restart_looks || s.looked & (1 << n) != 0;
         self.holds(s, n)
-            && s.conf[b] & (1 << n) != 0
+            && (!self.own_copy || s.conf[b] & (1 << n) != 0)
             && relevant.count_ones() as u8 >= self.copies
             && joint
             && looked
+    }
+
+    /// An append of node `n` begun now: `n` and the lists it goes by.
+    fn fan_of(s: &PlacementState, n: usize) -> u8 {
+        1 + n as u8 * 9 + s.ver[n] * 3 + s.base[n]
+    }
+
+    /// Whether the append of `b` in flight is acknowledged now.
+    fn acks_in_flight(&self, s: &PlacementState, b: usize, rule: InFlight) -> bool {
+        let Some(f) = s.fan[b].checked_sub(1) else {
+            return false;
+        };
+        let (n, ver, base) = ((f / 9) as usize, f / 3 % 3, f % 3);
+        let on = |v: u8| (s.conf[b] & self.placed_at(v)).count_ones() as u8 >= self.copies;
+        let by = |ver: u8, base: u8| on(ver) && (!self.joint_ack || (base..ver).all(on));
+        Self::is_up(s, n)
+            && s.conf[b] & (1 << n) != 0
+            && by(ver, base)
+            && (!rule.list_at_ack || by(s.ver[n], s.base[n]))
+    }
+
+    /// Node `n` stops: its appends in flight are answered to no one.
+    fn fans_end(s: &mut PlacementState, n: usize) {
+        for f in &mut s.fan {
+            if *f != 0 && (*f - 1) / 9 == n as u8 {
+                *f = 0;
+            }
+        }
     }
 
     fn is_up(s: &PlacementState, n: usize) -> bool {
@@ -337,6 +391,7 @@ impl Placement {
             looked: Self::permute_mask(s.looked, perm, self.n_nodes),
             cut: Self::permute_mask(s.cut, perm, self.n_nodes),
             agreed: Self::permute_mask(s.agreed, perm, self.n_nodes),
+            fan: s.fan, // (no config has both `in_flight` and alike nodes)
         };
         for (i, &dst_u8) in perm.iter().enumerate().take(self.n_nodes) {
             let dst = dst_u8 as usize;
@@ -435,6 +490,7 @@ impl Model for Placement {
             cut: 0,
             // (the cluster's nodes ran before: they heard their list agree; a joiner has not)
             agreed: ((1u8 << self.n_nodes) - 1) & !self.joiners,
+            fan: [0; MAX_P_BATCHES],
         }]
     }
 
@@ -492,10 +548,28 @@ impl Model for Placement {
                     ns.conf[b] |= n_bit;
                     out.push(ns);
                 }
-                // Ack(n, b): `acks`, rules `joint_ack` and `restart_looks`
-                if (s.acked & b_bit) == 0 && self.acks(s, n, b) {
+                // Begin(n, b): node `n` accepts the batch from a client, by its lists now
+                if self.in_flight.is_some()
+                    && s.fan[b] == 0
+                    && s.acked & b_bit == 0
+                    && self.holds(s, n)
+                    && (s.has[n] | s.pend[n]) & b_bit != 0
+                    && (!self.restart_looks || s.looked & n_bit != 0)
+                {
+                    let mut ns = *s;
+                    ns.fan[b] = Self::fan_of(s, n);
+                    out.push(ns);
+                }
+                // Ack(n, b): `acks`, rules `joint_ack` and `restart_looks`; `acks_in_flight`,
+                // of the append's own node
+                let acks = match self.in_flight {
+                    None => self.acks(s, n, b),
+                    Some(rule) => self.acks_in_flight(s, b, rule),
+                };
+                if (s.acked & b_bit) == 0 && acks {
                     let mut ns = *s;
                     ns.acked |= b_bit;
+                    ns.fan[b] = 0;
                     out.push(ns);
                 }
             }
@@ -515,6 +589,7 @@ impl Model for Placement {
                         ns.pend[n] = 0;
                         ns.vouched[n] = 0;
                         ns.agreed &= !n_bit;
+                        Self::fans_end(&mut ns, n);
                         if self.invs.end_moved && self.restart_looks {
                             ns.looked &= !n_bit;
                         }
@@ -559,6 +634,7 @@ impl Model for Placement {
                 ns.up |= n_bit;
                 ns.ver[n] = 0;
                 ns.vouched[n] = 0;
+                Self::fans_end(&mut ns, n);
                 out.push(ns);
             }
         }
@@ -583,7 +659,7 @@ impl Model for Placement {
                     // (`agreed` is of version 0's list, the config's)
                     ns.agreed &= !(1 << n);
                     // (the lists since it last settled: kept where a reader's end is checked)
-                    if !self.invs.end_moved {
+                    if !self.invs.end_moved && self.retire.is_none() {
                         ns.base[n] = w;
                     }
                     out.push(ns);
@@ -609,12 +685,27 @@ impl Model for Placement {
                 heard(n)
                     && s.base[n] < s.ver[n]
                     && (!self.mine(s, n) || s.has[n] & all == all)
+                    && (self.retire != Some(true) || self.mine(s, n) || s.has[n] | s.pend[n] == 0)
                     && (!self.settle_waits
                         || (0..self.n_nodes)
                             .all(|m| (gone(m) && !heard(m)) || given(s.ver[m]) >= given(s.ver[n])))
             }) {
                 let mut ns = *s;
                 ns.base[n] = s.ver[n];
+                out.push(ns);
+            }
+        }
+
+        // Retire(n): a node the newest list leaves out, settled under it, is taken away for good
+        if self.retire.is_some() {
+            for n in (0..self.n_nodes).filter(|&n| {
+                let settled = s.ver[n] == s.latest && s.base[n] == s.latest;
+                heard(n) && !gone(n) && settled && !self.mine(s, n)
+            }) {
+                let mut ns = *s;
+                (ns.has[n], ns.pend[n], ns.vouched[n]) = (0, 0, 0);
+                ns.up &= !(1 << n);
+                ns.forgot |= 1 << n;
                 out.push(ns);
             }
         }
@@ -1566,6 +1657,8 @@ fn move_fanout(n_batches: usize) -> Placement {
         gained_unheard: true,
         own_end: true,
         joint_ack: true,
+        own_copy: true,
+        in_flight: None,
         joint_fanout: true,
         settle_waits: true,
         by_rank: true,
@@ -1579,6 +1672,7 @@ fn move_fanout(n_batches: usize) -> Placement {
         config_disagree: true,
         config_majority: true,
         steady: 0,
+        retire: None,
         invs: PlacementInvs {
             end_moved: true,
             acked_durable: true,
@@ -1587,6 +1681,55 @@ fn move_fanout(n_batches: usize) -> Placement {
             ..NO_P_INVS
         },
         sym_perms: Placement::alike_perms(4, [AB, CD, CD]),
+    }
+}
+
+/// {a, b, c} becomes {b, c, d}, the reader's end checked (`MC_move_end`), the ack at any
+/// copies.
+fn any_move() -> Placement {
+    Placement {
+        placed: [ABC, BCD, BCD],
+        joint_fanout: false,
+        forgets: true,
+        own_copy: false,
+        invs: PlacementInvs {
+            type_ok: true,
+            acks_moving: false,
+            ..move_fanout(1).invs
+        },
+        sym_perms: Vec::new(),
+        ..move_fanout(1)
+    }
+}
+
+/// `any_move`, the reader's end not checked.
+fn any_move_held(n_batches: usize) -> Placement {
+    Placement {
+        n_batches,
+        invs: PlacementInvs {
+            type_ok: true,
+            acked_durable: true,
+            settled: true,
+            ..NO_P_INVS
+        },
+        ..any_move()
+    }
+}
+
+/// {a, b, c} becomes {b, c, d}, the reader's end checked, an append begun and acknowledged apart.
+fn in_flight_move(list_at_ack: bool, forgets: bool) -> Placement {
+    Placement {
+        placed: [ABC, BCD, BCD],
+        joint_fanout: false,
+        forgets,
+        in_flight: Some(InFlight { list_at_ack }),
+        invs: PlacementInvs {
+            type_ok: true,
+            end_moved: true,
+            ..NO_P_INVS
+        },
+        sym_perms: Vec::new(),
+        ..move_fanout(1)
     }
 }
 
@@ -1603,6 +1746,61 @@ fn run_replace_fair(m: Replace) -> CheckResult {
 }
 
 pub fn cases() -> Vec<Case> {
+    let mut out = placement_cases();
+    out.extend(any_copies_cases());
+    out
+}
+
+/// The ack at any `copies` of the stream's nodes, the accepting node's own copy one of them or
+/// not, while the list of nodes changes (`own_copy` off; crates/models/src/early_ack.rs has the rest).
+fn any_copies_cases() -> Vec<Case> {
+    let case = |name, expect, nightly, run| Case {
+        name,
+        spec: "Placement",
+        source_file: file!(),
+        expect,
+        nightly,
+        run,
+    };
+    vec![
+        case("mesh/MC_any_move", None, false, || {
+            run_placement(any_move_held(2))
+        }),
+        case("mesh/MC_any_move_lostdisk", None, false, || {
+            run_placement(Placement {
+                max_lost: 1,
+                invs: PlacementInvs {
+                    settled: false,
+                    ..any_move_held(1).invs
+                },
+                ..any_move_held(1)
+            })
+        }),
+        case("mesh/MC_any_move_end", None, false, || {
+            run_placement(any_move())
+        }),
+        case("mesh/MC_any_move_fanout", None, false, || {
+            run_placement(Placement {
+                own_copy: false,
+                ..move_fanout(1)
+            })
+        }),
+        // two copies by the newest list alone: a reader by the list before misses the batch
+        case(
+            "mesh/MC_any_move_single_ack",
+            Some("EndCoversAckedMoved"),
+            false,
+            || {
+                run_placement(Placement {
+                    joint_ack: false,
+                    ..any_move()
+                })
+            },
+        ),
+    ]
+}
+
+fn placement_cases() -> Vec<Case> {
     vec![
         // ---- Placement ----
         Case {
@@ -1627,6 +1825,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1640,6 +1840,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_on_its_nodes: true,
@@ -1672,6 +1873,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1685,6 +1888,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_on_its_nodes: true,
                         ..NO_P_INVS
@@ -1715,6 +1919,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1728,6 +1934,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -1760,6 +1967,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1773,6 +1982,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         settled: true,
@@ -1804,6 +2014,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1817,6 +2029,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         settled: true,
@@ -1848,6 +2061,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1861,6 +2076,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -1891,6 +2107,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1904,6 +2122,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -1934,6 +2153,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1947,6 +2168,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -1977,6 +2199,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1990,6 +2214,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2020,6 +2245,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2033,6 +2260,101 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // {a, b} becoming {c, d}, and a and b taken away once they say they settled
+        Case {
+            name: "mesh/MC_move_retire",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: false,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(true),
+                    invs: PlacementInvs {
+                        acked_durable: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // without `whole_look`: one that could not read what it holds says it settled, with it
+        Case {
+            name: "mesh/MC_move_retire_unread",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("AckedDurable"),
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [AB, CD, CD],
+                    max_version: 1,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
+                    joint_fanout: false,
+                    settle_waits: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    by_rank: true,
+                    retire: Some(false),
                     invs: PlacementInvs {
                         acked_durable: true,
                         ..NO_P_INVS
@@ -2065,6 +2387,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2078,6 +2402,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2114,6 +2439,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2127,6 +2454,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2163,6 +2491,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: false,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2176,6 +2506,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2208,6 +2539,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: false,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2221,6 +2554,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2274,6 +2608,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2287,6 +2623,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         acked_durable: true,
@@ -2321,6 +2658,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: true,
                     settle_waits: true,
                     by_rank: true,
@@ -2334,6 +2673,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         acked_durable: true,
@@ -2368,6 +2708,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: false,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2381,6 +2723,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2388,6 +2731,35 @@ pub fn cases() -> Vec<Case> {
                     sym_perms: Vec::new(),
                 })
             },
+        },
+        // an append in flight as its node takes the list: {a, b, c} becomes {b, c, d} with the
+        // writes at a and b on their way, and c and d settle holding nothing
+        Case {
+            name: "mesh/MC_move_in_flight",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || run_placement(in_flight_move(true, false)),
+        },
+        // ...and with a node down that the list drops forgotten (`forgets`)
+        Case {
+            name: "mesh/Nightly_move_in_flight",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: true,
+            run: || run_placement(in_flight_move(true, true)),
+        },
+        // without `list_at_ack`: a acknowledges on {a, b} by the list it began with alone, and c
+        // and d both tell a reader there is nothing more
+        Case {
+            name: "mesh/MC_move_in_flight_as_begun",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("EndCoversAckedMoved"),
+            nightly: false,
+            run: || run_placement(in_flight_move(false, false)),
         },
         // without `settle_waits`: d settles while a, b, c go by the old list, then acknowledges by
         // the new one alone
@@ -2413,6 +2785,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: false,
                     by_rank: true,
@@ -2426,6 +2800,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2457,6 +2832,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: false,
@@ -2470,6 +2847,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2500,6 +2878,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2513,6 +2893,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2547,6 +2928,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2560,6 +2943,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2594,6 +2978,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2607,6 +2993,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end_moved: true,
                         ..NO_P_INVS
@@ -2639,6 +3026,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2652,6 +3041,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2687,6 +3077,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2700,6 +3092,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2735,6 +3128,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2748,6 +3143,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: false,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2783,6 +3179,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2796,6 +3194,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2832,6 +3231,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2845,6 +3246,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 1 << 2,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2879,6 +3281,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2892,6 +3296,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: false,
                     config_majority: true,
                     steady: 1 << 2,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2927,6 +3332,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2940,6 +3347,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -2975,6 +3383,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2988,6 +3398,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3023,6 +3434,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3036,6 +3449,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         acked_durable: true,
@@ -3070,6 +3484,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3083,6 +3499,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         no_conflicting_acks: true,
                         ..NO_P_INVS
@@ -3114,6 +3531,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3127,6 +3546,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         no_conflicting_acks: true,
                         ..NO_P_INVS
@@ -3158,6 +3578,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3171,6 +3593,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         acked_durable: true,
                         settled: true,
@@ -3203,6 +3626,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3216,6 +3641,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         type_ok: true,
                         end: Some((ADE, true)),
@@ -3247,6 +3673,8 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
+                    in_flight: None,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3260,6 +3688,7 @@ pub fn cases() -> Vec<Case> {
                     config_disagree: true,
                     config_majority: true,
                     steady: 0,
+                    retire: None,
                     invs: PlacementInvs {
                         end: Some((ADE, false)),
                         ..NO_P_INVS
@@ -3833,6 +4262,22 @@ mod tests {
         }
     }
 
+    /// Why (Placement rule `list_at_ack`): an append acknowledged by the lists its node goes by
+    /// at the ack holds, over the space spec/README states, and by those it began with alone
+    /// fails (the `pr` run checks the same; here a mutant of the append in flight fails a test too).
+    #[test]
+    fn the_in_flight_configs_give_their_outcomes() {
+        let run = |name: &str| {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            ((c.run)(), c.expect)
+        };
+        let (on, want) = run("mesh/MC_move_in_flight");
+        assert_eq!((on.violated, on.distinct, want), (None, 3_083_000, None));
+        let (off, want) = run("mesh/MC_move_in_flight_as_begun");
+        let fails = Some("EndCoversAckedMoved");
+        assert_eq!((off.violated, want), (fails, fails));
+    }
+
     /// Why (Placement rule `config_agree`): a joiner on its config's list holds, over
     /// the space spec/README states, while each rule's switch turned off fails
     /// `EndCoversAckedMoved` (the `pr` run checks the same; here a mutant of `agrees`, which
@@ -3906,6 +4351,37 @@ mod tests {
         assert!(!m.acks(&s, 2, 0), "none of {{a, b}} holds it");
         s.conf[0] = CD | AB;
         assert!(m.acks(&s, 2, 0));
+    }
+
+    /// Why (`fan_of`): an append in flight counts by the lists its node went by as it began,
+    /// whichever node, list and lists before it: by others the configs hold, or fail, all the same.
+    #[test]
+    fn an_append_in_flight_counts_by_the_lists_it_began_with() {
+        let mut m = in_flight_move(false, false);
+        m.placed = [AB, CD, 0b0110];
+        for n in 0..4 {
+            for (base, ver) in (0..3u8).flat_map(|v| (0..=v).map(move |b| (b, v))) {
+                let mut s = m.init()[0];
+                (s.base[n], s.ver[n]) = (base, ver);
+                s.fan[0] = Placement::fan_of(&s, n);
+                // (it ends with its own node, and with no other)
+                for stops in 0..4 {
+                    let mut t = s;
+                    Placement::fans_end(&mut t, stops);
+                    assert_eq!(t.fan[0] == 0, stops == n, "node {n}, lists {base}..={ver}");
+                }
+                // (its node goes by others since)
+                (s.base[n], s.ver[n]) = (2 - base, 2 - ver);
+                for conf in 0..16u8 {
+                    s.conf[0] = conf;
+                    let on = |v: u8| (conf & m.placed[v as usize]).count_ones() >= 2;
+                    let want = conf & (1 << n) != 0 && (base..=ver).all(on);
+                    let rule = InFlight { list_at_ack: false };
+                    let got = m.acks_in_flight(&s, 0, rule);
+                    assert_eq!(got, want, "node {n}, lists {base}..={ver}, on {conf:04b}");
+                }
+            }
+        }
     }
 
     /// Why (`AcksDuringMove`, rule `joint_fanout`): the check says a move under way stalls
@@ -4105,5 +4581,45 @@ mod tests {
             (Some("SettledHandedOff"), Some("SettledHandedOff"))
         );
         assert_eq!(r.distinct, 18_796);
+    }
+
+    /// Why (`own_copy` off, `joint_ack`): an acknowledgement at any `copies` of the nodes holds over the spaces
+    /// spec/README states, and fails where a config says so (the `pr` run checks the same; here a
+    /// mutant of the model fails a test too).
+    #[test]
+    fn the_any_copies_configs_give_their_outcomes() {
+        assert_eq!(any_copies_cases().len(), 5);
+        for (name, states) in [
+            ("mesh/MC_any_move_lostdisk", 756_436),
+            ("mesh/MC_any_move_end", 5_433_148),
+            ("mesh/MC_any_move_fanout", 321_643),
+            ("mesh/MC_any_move_single_ack", 0),
+        ] {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            let r = (c.run)();
+            assert_eq!(r.violated, c.expect, "{name}");
+            if c.expect.is_none() {
+                assert_eq!(r.distinct, states, "{name}");
+            }
+        }
+    }
+
+    /// Why (Placement rule `whole_look`): with it off, a node taken away once it says it settled
+    /// takes the only copy of an acknowledged batch with it; with it on, every node that settles
+    /// has given what it leaves, over the space spec/README states. The `pr` run checks the
+    /// same; here a mutant of the rule or of `Retire` fails a test too.
+    #[test]
+    fn a_node_retired_once_settled_gives_its_outcome() {
+        let run = |name: &str| {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            ((c.run)(), c.expect)
+        };
+        let (off, want) = run("mesh/MC_move_retire_unread");
+        assert_eq!(
+            (off.violated, want),
+            (Some("AckedDurable"), Some("AckedDurable"))
+        );
+        let (on, want) = run("mesh/MC_move_retire");
+        assert_eq!((on.violated, on.distinct, want), (None, 475_235, None));
     }
 }

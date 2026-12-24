@@ -84,7 +84,7 @@ describe("connect", () => {
     assert.equal(n.of(K.Append).length, 0);
   });
 
-  test("the ack of a node before peer protocol 12 is read", async () => {
+  test("an ack in the layout before peer protocol 12 is read", async () => {
     const [n] = await cluster(1, () => ({ kind: K.Ack, body: oldAck(0) }));
     await client([n]).append("s", "w", 1n, 0n, [ev("x")]);
     assert.equal(n.of(K.Append).length, 1);
@@ -768,6 +768,51 @@ describe("reads", () => {
     assert.equal((await c.position("s", "g"))?.get("w", 1n), 2n);
     await assert.rejects(c.consumerAt("s").commit(), /no group/);
     await assert.rejects(c.consumer("s", null, Start.committed(Start.beginning())), /group/);
+  });
+
+  // Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+  // stream, or not its last batches, answers a time with less than the others, and a reader that
+  // asked it alone read events logged before that time. Enough of the stream's nodes are asked and
+  // the furthest taken, wherever the node behind is, for the end too; with too few that answer,
+  // opening fails rather than starting anywhere.
+  test("a reader starts at a time past what a node behind missed", async () => {
+    const held = { cursor: [["a", 1, 7], ["b", 1, 3]] };
+    const none = { cursor: [] };
+    const open = async (answers: (object | null)[], given = 3, said = true) => {
+      const ns = await cluster(3);
+      ns.forEach((n, i) => {
+        n.handler = (r) => {
+          if (r.json?.op === "nodes" && said) return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
+          return answers[i] === null || r.json?.op === "nodes" ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
+        };
+      });
+      const c = client(ns.slice(0, given));
+      return [await c.consumer("s", null, Start.atTime(5n)), await c.consumer("s", null, Start.end())];
+    };
+    const past = [["a", 1, 9], ["b", 1, 3]];
+    // (the last two: one that lacks what others logged since, and one whose retention took it)
+    const odd = [none, { cursor: [["a", 1, 2]] }, null, { cursor: past, gaps: [["a", 1, 7]] }, { cursor: past, taken: [["a", 1, 9]] }];
+    for (const behind of odd) {
+      for (let i = 0; i < 3; i++) {
+        for (const r of await open([0, 1, 2].map((k) => (k === i ? behind : held)))) {
+          assert.deepEqual([r.cursor.get("a", 1n), r.cursor.get("b", 1n)], [7n, 3n], `node ${i} behind`);
+        }
+      }
+    }
+    // (no node says which are the stream's: it is on as many as the client's)
+    for (let i = 0; i < 3; i++) {
+      for (const r of await open([0, 1, 2].map((k) => (k === i ? none : held)), 3, false)) {
+        assert.equal(r.cursor.get("a", 1n), 7n, `node ${i} behind, no node said`);
+      }
+    }
+    // (a client given two of the stream's three nodes asks both)
+    for (const answers of [[none, held, held], [held, none, held]]) {
+      for (const r of await open(answers, 2)) assert.equal(r.cursor.get("a", 1n), 7n);
+    }
+    await assert.rejects(open([held, null, held], 2), RemoteError);
+    // (a refusal is told as one: a caller does not try again)
+    await assert.rejects(open([held, null, null]), RemoteError);
+    await assert.rejects(open([held, { cursor: 7 }, { cursor: 7 }]), ProtocolError);
   });
 
   test("a position merges nodes' answers: the higher generation's whole, else per log the furthest", async () => {

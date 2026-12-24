@@ -409,6 +409,8 @@ func TestACommittedPositionResumesOnAnotherNode(t *testing.T) {
 	if err != nil || len(first) == 0 || len(first) >= 40 {
 		t.Fatalf("first poll: %d events, %v", len(first), err)
 	}
+	missed := Missed{{"producer-a", first[0].Epoch}: {Floor: 1, Seqs: []uint64{3}}}
+	r.SetMissed(missed)
 	if err := r.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -419,6 +421,9 @@ func TestACommittedPositionResumesOnAnotherNode(t *testing.T) {
 	r2, err := cl2.Consumer(ctx, "raw.trades.x", "archiver", Committed(Beginning()))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if fmt.Sprint(r2.Missed()) != fmt.Sprint(missed) {
+		t.Fatalf("the position says %v was missed, committed with %v", r2.Missed(), missed)
 	}
 	// (node 0 back, empty: a read is caught up only when two of the three nodes say so, any
 	// two holding a copy of every acked batch; the one left alone cannot say)

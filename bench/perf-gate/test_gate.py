@@ -182,7 +182,7 @@ assert not verdict(ONCE, TWICE, 0.25, lower=True)[0], "an eviction run twice mus
 assert verdict(ONCE, ONCE[::-1], 0.25, lower=True)[0], "the same build's spread must pass"
 print("perf-gate many streams row: ok")
 
-# CI runs the rows in jobs side by side (`--shard k/n`): together they run each row once, and a
+# The rows can be run in parts (`--shard k/n`): together they run each row once, and a
 # shard that is not one, or that would judge nothing, is refused rather than passed
 ROWS = list(range(14))
 for n in (1, 2, 3, 14):

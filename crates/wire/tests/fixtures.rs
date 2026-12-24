@@ -1,5 +1,5 @@
-//! The batch formats in the golden corpus (clients/fixtures/batch.json, which the Go SDK's tests
-//! read too): every format a node and an SDK may meet reads as it always did, and today's
+//! The batch formats in the golden corpus (clients/fixtures/batch.json, which the SDKs' tests
+//! read too): every format a node and an SDK read reads as it always did, and today's
 //! encoders write the bytes pinned under their format's name.
 
 include!("../../../clients/fixtures/corpus.rs");
@@ -12,22 +12,15 @@ const FILE: &str = concat!(
     "/../../clients/fixtures/batch.json"
 );
 
-/// Each entry's pin (`digest`): an entry is never changed or removed.
+/// Each entry's pin (`digest`): an entry is never changed, and goes only with its format (the
+/// ones before 4 are refused: `clients/conformance/damaged.json`).
 const PINS: &[(&str, &str)] = &[
-    ("PCB1", "907b88129b0597f5"),
-    ("PCB2", "c686aac2b80c5963"),
-    ("PCB2 hashed key", "3c9b22a1da640b6d"),
-    ("PCB2 hashed key dropped", "b1a16a533e9f41ee"),
-    ("PCB3", "213032194cc51282"),
-    ("PCB3 dropped", "e4190deb5810a204"),
-    ("PCZ2", "c9790e7a05bc0a52"),
-    ("PCZ2 dropped", "26a333fe5648339d"),
-    ("PCZ3", "0f1f914a9e27a680"),
-    ("PCZ3 dropped", "110e04e76db695e7"),
-    ("PCZ4", "ddfabf9175e700f8"),
-    ("PCZ4 dropped", "80cf4f46e1a224dd"),
-    ("PCZ5", "9bb72dcd10ea3f81"),
-    ("PCZ5 dropped", "8bd66edfa51f7174"),
+    ("PCB4", "04d8e3a1c76a6fdf"),
+    ("PCB4 dropped", "81295635f583eef3"),
+    ("PCZ6", "f2cae6fdbf835134"),
+    ("PCZ6 dropped", "0e2b81b9774a1e1f"),
+    ("PCZ7", "032f66e741f79e8e"),
+    ("PCZ7 dropped", "0fc0c5469ecc65d3"),
 ];
 
 fn read(b: &[u8]) -> Value {
@@ -70,26 +63,21 @@ fn every_batch_format_reads_as_it_did_and_today_s_writes_its_pinned_bytes() {
         let b = Batch::parse(b.clone()).unwrap();
         b.without(&[false, true, false]).unwrap()
     };
-    let pcb3 = Batch::encode_keyed(&log, 42, &small).unwrap();
-    let pcz4 = Batch::encode_with(BatchCodec::Lz4, &log, 0, &matches).unwrap();
-    let pcz5 = Batch::encode_with(BatchCodec::Zstd, &log, 0, &matches).unwrap();
+    let pcb4 = Batch::encode_keyed(&log, 42, &small).unwrap();
+    let pcz6 = Batch::encode_with(BatchCodec::Lz4, &log, 0, &matches).unwrap();
+    let pcz7 = Batch::encode_with(BatchCodec::Zstd, &log, 0, &matches).unwrap();
     let made = [
-        (
-            "",
-            Batch::encode_v1(&log, 42, &[(1, b"t1"), (3, b"hello")]).unwrap(),
-        ),
-        ("", Batch::encode_keyed_v2(&log, 42, &small).unwrap()),
-        ("", pcb3.clone()),
-        (" dropped", dropped(&pcb3)),
-        ("", pcz4.clone()),
-        (" dropped", dropped(&pcz4)),
-        ("", pcz5.clone()),
-        (" dropped", dropped(&pcz5)),
+        ("", pcb4.clone()),
+        (" dropped", dropped(&pcb4)),
+        ("", pcz6.clone()),
+        (" dropped", dropped(&pcz6)),
+        ("", pcz7.clone()),
+        (" dropped", dropped(&pcz7)),
     ];
     let made: Vec<_> = (made.iter())
         .map(|(more, b)| {
             let magic = std::str::from_utf8(&b[..4]).unwrap();
-            (format!("{magic}{more}"), b.to_vec(), magic != "PCZ5")
+            (format!("{magic}{more}"), b.to_vec(), magic != "PCZ7")
         })
         .collect();
     check(FILE, PINS, &made, read, |_, _| false);
@@ -101,7 +89,7 @@ fn every_batch_format_reads_as_it_did_and_today_s_writes_its_pinned_bytes() {
 #[test]
 fn a_corpus_file_that_does_not_parse_is_refused_not_read_as_empty() {
     let file = std::env::temp_dir().join(format!("leader0-corpus-{}.json", std::process::id()));
-    std::fs::write(&file, "{ \"PCB2\": { \"hex\": \"00\" }, }").unwrap();
+    std::fs::write(&file, "{ \"PCB4\": { \"hex\": \"00\" }, }").unwrap();
     let path = file.to_str().unwrap().to_string();
     let e = std::panic::catch_unwind(|| check(&path, &[], &[], |_| json!(null), |_, _| false))
         .unwrap_err();

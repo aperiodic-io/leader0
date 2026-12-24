@@ -205,6 +205,11 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_gained_only` | ABCDE → ABC | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_gained_only_single` | ABC → A | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_unheld` | ABC → A | `asks_unheld` (the code as it was) | `NoLostAck` |
+| `MC_owned_settle_away_single` | ABC → A, A down for the older claims | none | holds, 73,106 |
+| `MC_owned_settle_away_replace` | ABC → AD, A down for the older claims | none | holds, 785,000 |
+| `MC_owned_settle_away_even` | ABCD → A, A down for the older claims | none | holds, 845,188 |
+| `MC_owned_settle_away_forgot` | ABC → A, A down for the older claims | `forgot_most` (the code as it was) | `NoLostAck` |
+| `MC_owned_settle_away_joiner` | ABC → D, A down for the older claims | none: a known limit (§4) | `NoLostAck` |
 | `MC_owned_settle_early_pull` | ABC → A | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_raise` | ABC → ABCDE | `fresh_pull` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_early_pull_one_new` | ABC → D | `fresh_pull` (the code as it was) | `NoLostAck` |
@@ -285,9 +290,9 @@ none. For a machine
 lost for good, an empty node started in its place (its id and address) is heard and struck off:
 the operator's word that what it held is given up (docs/runbooks/replace-a-node.md).
 
-**Record.** The placement's record is of format 5 only while a node is recorded (6 where a list of it names an id past 31), else of format
-4 as before: the release before reads the one and refuses the other by name, so a rollback never
-forgets silently.
+**Record.** The placement's record (`PlacementFile`, format 9) names the nodes, and of each settle's list
+those silent then. A node reads and writes that format alone: another release's record is refused by
+name, so neither an upgrade nor a rollback forgets silently.
 
 **Tests**, each failed first (the claim completed: `Ok(())`):
 `model_owner_dropped::a_claim_waits_for_a_node_the_list_dropped_while_it_was_down` and
@@ -374,6 +379,23 @@ handed off or pulled says so (`Control::Own`'s `handed`): a node takes it over a
 how far its own is held, though a newer claim fenced it, and keeps the fence
 (`owned::decide::accept`). No owner sends it and none counts its answer, so an owner fenced out
 stays so.
+
+A gap found since is closed too: **a node that was down for a claim a majority made**, of an owned
+class or after an earlier owner, has no promise and no event of the stream, so does not know to ask
+for it as it settles (`OwnedSettle`'s `forgot_most`, `MC_owned_settle_away_forgot`). If the nodes that
+have them are down as a list leaves them out, it settles, but records them (`PlacementFile::forgot`), and
+promises no claim of a stream while more than half of its nodes by an earlier list, silent as the node
+settled from that list, are not back (`Node::forgot_none_of`, `Forgot::most_of`). Each settle counts
+alone: nodes replaced one after the other were each heard enough of
+(`nodes_replaced_one_after_the_other_keep_no_claim_out`). It costs such a stream its claims till half
+of its nodes, empty ones in the lost ones' place included, are back; the settle waits for none. Of a
+stream with one copy its lost node is all of them. Two limits. A node that joined after knows no list
+but its config's, by which the stream may have been elsewhere: a claim whose every promise is of
+such nodes still misses the events (`MC_owned_settle_away_joiner`). And a config's list counts as any
+other (`Forgot::most_of`), though it may be older than the cluster's: before the first `place` it is
+the cluster's, and a node cannot tell. An empty node started on a config that names nodes replaced
+since refuses their streams till it hears them, or empty ones in their place. `OwnedSettle` has no
+retention.
 
 Two gaps this section named are closed:
 

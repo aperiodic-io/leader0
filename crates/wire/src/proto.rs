@@ -8,7 +8,7 @@
 //! anything on the hot path.
 //!
 //! ```text
-//! batch := magic "PCB3" | u16 stream_len | stream | u16 writer_len | writer
+//! batch := magic "PCB4" | u16 stream_len | stream | u16 writer_len | writer
 //!        | u64 epoch | u64 first_seq | u32 count | u64 ident
 //!        | count * ( u64 event_time_us | u16 key_len | u32 payload_len | key | payload )
 //!        | u32 crc32c(everything before)
@@ -16,8 +16,8 @@
 //!
 //! A batch's identity (`Batch::ident`) is what a retry is matched by beside its id: the
 //! header's `ident`, or if that is 0 the batch's own, `xxh3_64` of everything before its CRC.
-//! The formats before 3 (PCB1, PCB2, PCZ2, PCZ3) still parse, each named as it was: by its
-//! header's 32-bit `ident`, or its CRC.
+//! A `payload_len` of `u32::MAX` is an event dropped as a duplicate: its key stays, its payload
+//! is gone. The formats before 4 (PCB1 to PCB3, PCZ2 to PCZ5) are refused, by name.
 //!
 //! Event time is carried per event and is *not* used for identity,
 //! deduplication or durability. Readers sort by `(event_time_us, writer,
@@ -27,40 +27,48 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
-/// Batch format 3: every event has an optional dedup key, a dropped event is a tombstone, and
-/// the header's identity is 64 bits.
-pub const BATCH_MAGIC: &[u8; 4] = b"PCB3";
-/// Format 2 (a 32-bit identity) and format 1 (no keys, no identity field) still parse.
-const BATCH_MAGIC_V2: &[u8; 4] = b"PCB2";
-const BATCH_MAGIC_V1: &[u8; 4] = b"PCB1";
-/// A payload length that marks a dropped event (no key, no payload).
+/// Batch format 4: every event has an optional dedup key, an event dropped as a duplicate keeps
+/// its key without its payload, and the header's identity is 64 bits.
+pub const BATCH_MAGIC: &[u8; 4] = b"PCB4";
+/// A payload length that marks a dropped event (its key follows, and no payload).
 const TOMBSTONE: u32 = u32::MAX;
-/// Format 3 with every payload in one lz4 block after the event columns (keys stay outside it,
-/// so the broker deduplicates without decompressing): header as PCB3, raw length u32, then
+/// Format 4 with every payload in one lz4 block after the event columns (keys stay outside it,
+/// so the broker deduplicates without decompressing): header as PCB4, raw length u32, then
 /// (time u64, key len u16, payload len u32, key) per event, block len u32, block, CRC-32C.
-pub const BATCH_MAGIC_Z: &[u8; 4] = b"PCZ4";
-/// PCZ4 with the block one zstd frame (level 3) instead of lz4: about 1.5 times fewer bytes
+pub const BATCH_MAGIC_Z: &[u8; 4] = b"PCZ6";
+/// PCZ6 with the block one zstd frame (level 3) instead of lz4: about 1.5 times fewer bytes
 /// than lz4 on traces and market data, at half its encode speed (results/codecs.md).
-pub const BATCH_MAGIC_ZSTD: &[u8; 4] = b"PCZ5";
-/// PCZ4 and PCZ5 of format 2 (a 32-bit identity), which still parse.
-const BATCH_MAGIC_Z_V2: &[u8; 4] = b"PCZ2";
-const BATCH_MAGIC_ZSTD_V2: &[u8; 4] = b"PCZ3";
+pub const BATCH_MAGIC_ZSTD: &[u8; 4] = b"PCZ7";
 
-/// What a batch's magic says: format 1 (no identity field), its identity 64 bits wide (format
-/// 3), and its block's codec. None: no batch's.
-fn format_of(magic: &[u8]) -> Option<(bool, bool, Option<BatchCodec>)> {
-    Some(match magic {
-        m if m == BATCH_MAGIC => (false, true, None),
-        m if m == BATCH_MAGIC_Z => (false, true, Some(BatchCodec::Lz4)),
-        m if m == BATCH_MAGIC_ZSTD => (false, true, Some(BatchCodec::Zstd)),
-        m if m == BATCH_MAGIC_V2 => (false, false, None),
-        m if m == BATCH_MAGIC_Z_V2 => (false, false, Some(BatchCodec::Lz4)),
-        m if m == BATCH_MAGIC_ZSTD_V2 => (false, false, Some(BatchCodec::Zstd)),
-        m if m == BATCH_MAGIC_V1 => (true, false, None),
-        _ => return None,
-    })
+/// A batch of an earlier format (1 to 3), which no version since 4 reads: whole, not damaged, so
+/// no reader told to go on past damage goes on past it.
+#[derive(Debug)]
+pub struct OldFormat(u8);
+
+impl std::fmt::Display for OldFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "batch format {}: this version reads format 4", self.0)
+    }
 }
-/// How a compressed batch's block is compressed: its magic says which (PCZ2, PCZ3).
+
+impl std::error::Error for OldFormat {}
+
+/// What a batch's magic says: its block's codec, if it is compressed. An earlier format is
+/// refused by name (`OldFormat`).
+fn format_of(magic: &[u8]) -> Result<Option<BatchCodec>> {
+    let old = match magic {
+        m if m == BATCH_MAGIC => return Ok(None),
+        m if m == BATCH_MAGIC_Z => return Ok(Some(BatchCodec::Lz4)),
+        m if m == BATCH_MAGIC_ZSTD => return Ok(Some(BatchCodec::Zstd)),
+        b"PCB1" => 1,
+        b"PCB2" | b"PCZ2" | b"PCZ3" => 2,
+        b"PCB3" | b"PCZ4" | b"PCZ5" => 3,
+        _ => bail!("bad batch magic"),
+    };
+    Err(OldFormat(old).into())
+}
+
+/// How a compressed batch's block is compressed: its magic says which (PCZ6, PCZ7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BatchCodec {
@@ -70,13 +78,10 @@ pub enum BatchCodec {
 }
 
 impl BatchCodec {
-    /// Its magic in format 3, or 2 unless `wide`.
-    fn magic(self, wide: bool) -> &'static [u8; 4] {
-        match (self, wide) {
-            (BatchCodec::Lz4, true) => BATCH_MAGIC_Z,
-            (BatchCodec::Zstd, true) => BATCH_MAGIC_ZSTD,
-            (BatchCodec::Lz4, false) => BATCH_MAGIC_Z_V2,
-            (BatchCodec::Zstd, false) => BATCH_MAGIC_ZSTD_V2,
+    fn magic(self) -> &'static [u8; 4] {
+        match self {
+            BatchCodec::Lz4 => BATCH_MAGIC_Z,
+            BatchCodec::Zstd => BATCH_MAGIC_ZSTD,
         }
     }
 
@@ -111,7 +116,7 @@ impl BatchCodec {
         Ok(raw)
     }
 }
-/// The level of a PCZ5 batch's frame and an archive chunk's.
+/// The level of a PCZ7 batch's frame and an archive chunk's.
 pub const ZSTD_LEVEL: i32 = 3;
 
 std::thread_local! {
@@ -136,17 +141,17 @@ pub fn zstd_decompress(b: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
     ZSTD.with_borrow_mut(|z| z.1.decompress(b, cap))
 }
 
-/// In PCZ2, a payload length with this bit set is a dropped event: its bytes stay in the block
-/// (dropping never recompresses), its key is gone, readers skip it.
+/// In a compressed batch, a payload length with this bit set is a dropped event: its bytes stay
+/// in the block (dropping never recompresses) and its key in its column, and readers skip it.
 const DROPPED: u32 = 1 << 31;
 /// An event as `walk` yields it: (seq, time, key, payload).
 type Walked<'a> = (u64, u64, &'a [u8], Bytes);
 /// An event as `keyed` yields it: (seq, time, key, payload).
 pub type Keyed = (u64, u64, Vec<u8>, Bytes);
-/// A PCZ2 event column: (time, key, payload length, dropped).
+/// A compressed batch's event column: (time, key, payload length, dropped).
 type ZColumn<'a> = (u64, &'a [u8], u32, bool);
-/// `(time, Some((key, payload)))`, or `(time, None)` for a tombstone.
-type RawEvent<'a> = (u64, Option<(&'a [u8], &'a [u8])>);
+/// `(time, key, payload)`; no payload for a dropped event.
+type RawEvent<'a> = (u64, &'a [u8], Option<&'a [u8]>);
 pub const MAX_KEY: usize = 1024;
 pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -216,15 +221,10 @@ pub struct Batch {
     pub bytes: Bytes,
     /// Offset of the first event record inside `bytes`.
     events_off: usize,
-    /// Format 1: events without keys.
-    v1: bool,
-    /// Format 3: a 64-bit identity in the header.
-    wide: bool,
-    /// PCZ2, PCZ3: (offset of the block, uncompressed payload bytes, its codec).
+    /// PCZ6, PCZ7: (offset of the block, uncompressed payload bytes, its codec).
     z: Option<(usize, u32, BatchCodec)>,
     /// The header's identity: the batch it was rewritten from (dedup tombstones), so a
-    /// producer's retry of the original bytes still matches; a format before 3, its CRC if
-    /// the header says 0. 0 in format 3: the batch's own (`ident`).
+    /// producer's retry of the original bytes still matches. 0: the batch's own (`ident`).
     head: u64,
     /// Its own identity, `xxh3_64` of its body, taken when first asked (`ident`): a read that
     /// parses a batch compares none.
@@ -241,95 +241,27 @@ impl Batch {
     /// says it is a rewrite of another (`without`'s are the nodes' own). Hashes the body only
     /// when the header names one.
     pub fn names_another(&self) -> bool {
-        match (self.head, self.wide) {
-            (0, true) => false,
-            (h, _) => h != self.sent_ident(),
-        }
+        self.head != 0 && self.head != self.sent_ident()
     }
 
     /// The batch's identity: the header's (`head`), or its own, `xxh3_64` of its body,
-    /// hashed the first time it is asked for (a format before 3: its CRC). One whose own is 0
-    /// is never rewritten (`without`).
+    /// hashed the first time it is asked for. One whose own is 0 is never rewritten (`without`).
     pub fn ident(&self) -> u64 {
-        match (self.head, self.wide) {
-            (0, true) => self.sent_ident(),
-            (h, _) => h,
+        match self.head {
+            0 => self.sent_ident(),
+            h => h,
         }
     }
 
-    /// `batch_ident` of these bytes, which an ack of them names: a format 3 batch's, a hash of
-    /// its whole body, taken once for this and `ident`.
+    /// `batch_ident` of these bytes, which an ack of them names: a hash of the whole body,
+    /// taken once for this and `ident`.
     pub fn sent_ident(&self) -> u64 {
-        match self.wide {
-            true => *self.own.get_or_init(|| batch_ident(&self.bytes)),
-            false => batch_ident(&self.bytes),
-        }
+        *self.own.get_or_init(|| batch_ident(&self.bytes))
     }
 
     /// Events without dedup keys.
     pub fn encode(log: &LogId, first_seq: u64, events: &[(u64, &[u8])]) -> Result<Bytes> {
-        Self::encode_events(log, first_seq, 0, events, true, |&(t, p)| {
-            (t, Some((&b""[..], p)))
-        })
-    }
-
-    /// Events without dedup keys in format 1, the bytes of the release before format 3's
-    /// `encode`: a record a node builds again elsewhere or later under the same batch id (an
-    /// audit record, `audit_batch`; a delete's floor), which must be the bytes a node of that
-    /// release built (review of an earlier change). Limitation: format 3 once no release before it is a
-    /// peer and no such record is pending.
-    pub fn encode_v1(log: &LogId, first_seq: u64, events: &[(u64, &[u8])]) -> Result<Bytes> {
-        ensure!(!events.is_empty(), "empty batch");
-        ensure!(
-            events.len() as u64 <= MAX_EVENTS_PER_BATCH as u64,
-            "too many events"
-        );
-        ensure!(
-            log.stream.len() <= MAX_NAME && log.writer.len() <= MAX_NAME,
-            "name too long"
-        );
-        ensure!(
-            !log.stream.is_empty() && !log.writer.is_empty(),
-            "empty name"
-        );
-        first_seq
-            .checked_add(events.len() as u64)
-            .context("sequence overflow")?;
-        let payload: usize = events.iter().map(|(_, p)| 12 + p.len()).sum();
-        let len = 4 + 2 + log.stream.len() + 2 + log.writer.len() + 8 + 8 + 4 + payload + 4;
-        ensure!(len <= MAX_BATCH_BYTES, "batch too large ({len} bytes)");
-        let mut b = BytesMut::with_capacity(len);
-        b.put_slice(BATCH_MAGIC_V1);
-        b.put_u16_le(log.stream.len() as u16);
-        b.put_slice(log.stream.as_bytes());
-        b.put_u16_le(log.writer.len() as u16);
-        b.put_slice(log.writer.as_bytes());
-        b.put_u64_le(log.epoch);
-        b.put_u64_le(first_seq);
-        b.put_u32_le(events.len() as u32);
-        for (t, p) in events {
-            b.put_u64_le(*t);
-            b.put_u32_le(p.len() as u32);
-            b.put_slice(p);
-        }
-        let crc = crc32c::crc32c(&b);
-        b.put_u32_le(crc);
-        debug_assert_eq!(b.len(), len);
-        Ok(b.freeze())
-    }
-
-    /// `encode_keyed` in format 2 (a 32-bit identity, its CRC), the bytes of the release before
-    /// format 3's `encode_keyed`: a node's own keyed records (a reader's position), which its
-    /// peers of that release take in a rollout. Limitation: format 3 once no release before it
-    /// is a peer.
-    pub fn encode_keyed_v2(
-        log: &LogId,
-        first_seq: u64,
-        events: &[(u64, &[u8], &[u8])],
-    ) -> Result<Bytes> {
-        Self::encode_events(log, first_seq, 0, events, false, |&(t, k, p)| {
-            (t, Some((k, p)))
-        })
+        Self::encode_events(log, first_seq, 0, events, |&(t, p)| (t, &b""[..], Some(p)))
     }
 
     /// Events of `(time, dedup key, payload)`; an empty key is never deduplicated.
@@ -338,13 +270,10 @@ impl Batch {
         first_seq: u64,
         events: &[(u64, &[u8], &[u8])],
     ) -> Result<Bytes> {
-        Self::encode_events(log, first_seq, 0, events, true, |&(t, k, p)| {
-            (t, Some((k, p)))
-        })
+        Self::encode_events(log, first_seq, 0, events, |&(t, k, p)| (t, k, Some(p)))
     }
 
-    /// `None` is a tombstone.
-    /// `ident` 0: the batch is its own identity. Format 3, or 2 (a 32-bit identity) unless `wide`.
+    /// `ident` 0: the batch is its own identity.
     /// `events` each read as a raw event by `raw` (no vector of them first: `Batch::encode`
     /// is the bench gate's `encode_batch`).
     fn encode_events<'a, E>(
@@ -352,7 +281,6 @@ impl Batch {
         first_seq: u64,
         ident: u64,
         events: &'a [E],
-        wide: bool,
         raw: impl Fn(&'a E) -> RawEvent<'a>,
     ) -> Result<Bytes> {
         ensure!(!events.is_empty(), "empty batch");
@@ -373,19 +301,16 @@ impl Batch {
             .context("sequence overflow")?;
         let mut payload = 0;
         for e in events {
-            if let (_, Some((k, p))) = raw(e) {
-                ensure!(k.len() <= MAX_KEY, "dedup key too long");
-                ensure!(p.len() < TOMBSTONE as usize, "payload too large");
-                payload += k.len() + p.len();
-            }
-            payload += 14;
+            let (_, k, p) = raw(e);
+            let p = p.map_or(0, <[u8]>::len);
+            ensure!(k.len() <= MAX_KEY, "dedup key too long");
+            ensure!(p < TOMBSTONE as usize, "payload too large");
+            payload += 14 + k.len() + p;
         }
-        let id_len = if wide { 8 } else { 4 };
-        let len =
-            4 + 2 + log.stream.len() + 2 + log.writer.len() + 8 + 8 + 4 + id_len + payload + 4;
+        let len = 4 + 2 + log.stream.len() + 2 + log.writer.len() + 8 + 8 + 4 + 8 + payload + 4;
         ensure!(len <= MAX_BATCH_BYTES, "batch too large ({len} bytes)");
         let mut b = BytesMut::with_capacity(len);
-        b.put_slice(if wide { BATCH_MAGIC } else { BATCH_MAGIC_V2 });
+        b.put_slice(BATCH_MAGIC);
         b.put_u16_le(log.stream.len() as u16);
         b.put_slice(log.stream.as_bytes());
         b.put_u16_le(log.writer.len() as u16);
@@ -393,18 +318,10 @@ impl Batch {
         b.put_u64_le(log.epoch);
         b.put_u64_le(first_seq);
         b.put_u32_le(events.len() as u32);
-        match wide {
-            true => b.put_u64_le(ident),
-            false => b.put_u32_le(ident as u32),
-        }
+        b.put_u64_le(ident);
         for e in events {
-            let (t, e) = raw(e);
-            let (k, p) = e.unwrap_or((b"", b""));
-            let len = if e.is_some() {
-                p.len() as u32
-            } else {
-                TOMBSTONE
-            };
+            let (t, k, p) = raw(e);
+            let len = p.map_or(TOMBSTONE, |p| p.len() as u32);
             // (an event's head in one write: time, key length, payload length)
             let mut head = [0u8; 14];
             head[..8].copy_from_slice(&t.to_le_bytes());
@@ -412,7 +329,7 @@ impl Batch {
             head[10..].copy_from_slice(&len.to_le_bytes());
             b.put_slice(&head);
             b.put_slice(k);
-            b.put_slice(p);
+            b.put_slice(p.unwrap_or_default());
         }
         let crc = crc32c::crc32c(&b);
         b.put_u32_le(crc);
@@ -441,12 +358,11 @@ impl Batch {
     /// claiming more is charged no more than the most `parse` would take.
     pub fn raw_len_of(bytes: &[u8]) -> usize {
         // (magic, stream, writer, epoch, first seq, count, identity)
-        let Some((_, wide, Some(_))) = bytes.get(..4).and_then(format_of) else {
+        let Some(Ok(Some(_))) = bytes.get(..4).map(format_of) else {
             return 0;
         };
         let names = Batch::stream_of(bytes).zip(Batch::writer_of(bytes));
-        let head = if wide { 28 } else { 24 };
-        let at = names.map_or(usize::MAX, |(s, w)| 4 + 2 + s.len() + 2 + w.len() + head);
+        let at = names.map_or(usize::MAX, |(s, w)| 4 + 2 + s.len() + 2 + w.len() + 28);
         match bytes.get(at..at.saturating_add(4)) {
             Some(n) => {
                 (u32::from_le_bytes(n.try_into().unwrap()) as usize).min(MAX_BATCH_BYTES * 4)
@@ -463,31 +379,17 @@ impl Batch {
         let crc = u32::from_le_bytes(crc.try_into().unwrap());
         ensure!(crc32c::crc32c(body) == crc, "batch checksum mismatch");
         let mut c = body;
-        let (v1, wide, codec) = format_of(&c[..4]).context("bad batch magic")?;
+        let codec = format_of(&c[..4])?;
         let compressed = codec.is_some();
         c.advance(4);
         let stream = take_str(&mut c)?;
         let writer = take_str(&mut c)?;
-        ensure!(c.remaining() >= 20, "truncated header");
+        ensure!(c.remaining() >= 28, "truncated header");
         let epoch = c.get_u64_le();
         let first_seq = c.get_u64_le();
         let count = c.get_u32_le();
-        let ident = match (v1, wide) {
-            (true, _) => 0,
-            (false, true) => {
-                ensure!(c.remaining() >= 8, "truncated header");
-                c.get_u64_le()
-            }
-            (false, false) => {
-                ensure!(c.remaining() >= 4, "truncated header");
-                c.get_u32_le() as u64
-            }
-        };
-        // (0 is the batch's own identity, taken when asked in format 3: `ident`)
-        let head = match (ident, wide) {
-            (0, false) => crc as u64,
-            (i, _) => i,
-        };
+        // (0 is the batch's own identity, taken when asked: `ident`)
+        let head = c.get_u64_le();
         ensure!(
             count > 0 && count <= MAX_EVENTS_PER_BATCH,
             "bad event count"
@@ -510,10 +412,7 @@ impl Batch {
                 ensure!(c.remaining() >= 14, "truncated event");
                 c.advance(8);
                 let (k, n) = (c.get_u16_le() as usize, c.get_u32_le());
-                ensure!(
-                    k <= MAX_KEY && (n & DROPPED == 0 || k == 0),
-                    "bad event column"
-                );
+                ensure!(k <= MAX_KEY, "bad event column");
                 ensure!(c.remaining() >= k, "truncated key");
                 c.advance(k);
                 sum += (n & !DROPPED) as u64;
@@ -529,28 +428,13 @@ impl Batch {
             z = codec.map(|codec| (body.len() - n, raw_len, codec));
         } else {
             for _ in 0..count {
-                let n = if v1 {
-                    // format 1: time and payload length only
-                    ensure!(c.remaining() >= 12, "truncated event");
-                    c.advance(8);
-                    let n = c.get_u32_le();
-                    ensure!(n != TOMBSTONE, "bad payload length");
-                    kept += 1;
-                    n as usize
-                } else {
-                    // (`take_event`, written out: the bench gate's `parse_batch`)
-                    ensure!(c.remaining() >= 14, "truncated event");
-                    c.advance(8);
-                    let (k, n) = (c.get_u16_le() as usize, c.get_u32_le());
-                    ensure!(k <= MAX_KEY, "dedup key too long");
-                    if n == TOMBSTONE {
-                        ensure!(k == 0, "tombstone with a key");
-                        0
-                    } else {
-                        kept += 1;
-                        k + n as usize
-                    }
-                };
+                // (`take_event`, written out: the bench gate's `parse_batch`)
+                ensure!(c.remaining() >= 14, "truncated event");
+                c.advance(8);
+                let (k, n) = (c.get_u16_le() as usize, c.get_u32_le());
+                ensure!(k <= MAX_KEY, "dedup key too long");
+                kept += (n != TOMBSTONE) as u32;
+                let n = k + if n == TOMBSTONE { 0 } else { n as usize };
                 ensure!(c.remaining() >= n, "truncated payload");
                 c.advance(n);
             }
@@ -568,8 +452,6 @@ impl Batch {
             count,
             bytes,
             events_off,
-            v1,
-            wide,
             z,
             head,
             own: std::sync::OnceLock::new(),
@@ -578,7 +460,7 @@ impl Batch {
         })
     }
 
-    /// Events of `(time, dedup key, payload)` with every payload in one lz4 block (PCZ2).
+    /// Events of `(time, dedup key, payload)` with every payload in one lz4 block (PCZ6).
     pub fn encode_compressed(
         log: &LogId,
         first_seq: u64,
@@ -603,7 +485,7 @@ impl Batch {
             .map(|&(t, k, p)| (t, k, p.len() as u32, false))
             .collect();
         Self::encode_z(
-            codec.magic(true),
+            codec.magic(),
             log,
             first_seq,
             0,
@@ -613,7 +495,7 @@ impl Batch {
         )
     }
 
-    /// `magic`: its codec's in its format (`BatchCodec::magic`).
+    /// `magic`: its codec's (`BatchCodec::magic`).
     fn encode_z(
         magic: &[u8; 4],
         log: &LogId,
@@ -623,7 +505,6 @@ impl Batch {
         raw_len: u32,
         block: &[u8],
     ) -> Result<Bytes> {
-        let wide = format_of(magic).is_some_and(|f| f.1);
         ensure!(
             !cols.is_empty() && cols.len() <= MAX_EVENTS_PER_BATCH as usize,
             "bad event count"
@@ -648,10 +529,7 @@ impl Batch {
         b.put_u64_le(log.epoch);
         b.put_u64_le(first_seq);
         b.put_u32_le(cols.len() as u32);
-        match wide {
-            true => b.put_u64_le(ident),
-            false => b.put_u32_le(ident as u32),
-        }
+        b.put_u64_le(ident);
         b.put_u32_le(raw_len);
         for &(t, k, n, dropped) in cols {
             ensure!(
@@ -659,7 +537,6 @@ impl Batch {
                 "dedup key or payload too long"
             );
             b.put_u64_le(t);
-            let k = if dropped { &b""[..] } else { k };
             b.put_u16_le(k.len() as u16);
             // n < DROPPED (checked above): adding the flag sets its bit
             b.put_u32_le(if dropped { n + DROPPED } else { n });
@@ -673,7 +550,7 @@ impl Batch {
         Ok(b.freeze())
     }
 
-    /// PCZ2 event columns.
+    /// A compressed batch's event columns.
     fn columns(&self) -> impl Iterator<Item = ZColumn<'_>> + '_ {
         let mut c = &self.bytes[self.events_off..];
         (0..self.count).map(move |_| {
@@ -685,15 +562,15 @@ impl Batch {
         })
     }
 
-    /// Every event but dropped ones as (seq, time, key, payload); decompresses a PCZ2 block.
+    /// Every event but dropped ones as (seq, time, key, payload); decompresses a compressed block.
     fn walk(&self) -> Result<Vec<Walked<'_>>> {
         let first = self.id.first_seq;
         let Some((off, raw_len, codec)) = self.z else {
             return Ok(self
                 .raw()
                 .enumerate()
-                .filter_map(|(i, (t, e))| {
-                    e.map(|(k, p)| (first + i as u64, t, k, self.bytes.slice_ref(p)))
+                .filter_map(|(i, (t, k, p))| {
+                    p.map(|p| (first + i as u64, t, k, self.bytes.slice_ref(p)))
                 })
                 .collect());
         };
@@ -744,27 +621,27 @@ impl Batch {
             }
             return Ok(());
         }
-        for (i, (t, e)) in self.raw().enumerate() {
-            if let Some((_, p)) = e {
+        for (i, (t, _, p)) in self.raw().enumerate() {
+            if let Some(p) = p {
                 f(first + i as u64, t, p);
             }
         }
         Ok(())
     }
 
-    /// `(time, key, payload)` of every event, `None` for a tombstone.
+    /// Every event of a batch that is not compressed.
     fn raw(&self) -> impl Iterator<Item = RawEvent<'_>> + '_ {
         let mut c = &self.bytes[self.events_off..self.bytes.len() - 4];
         (0..self.count).map(move |_| {
             let t = u64::from_le_bytes(c[..8].try_into().unwrap());
-            let (k, n) = take_event(&mut c, self.v1).expect("validated by parse");
-            let e = n.map(|n| (&c[..k], &c[k..k + n]));
+            let (k, n) = take_event(&mut c).expect("validated by parse");
+            let (key, p) = (&c[..k], n.map(|n| &c[k..k + n]));
             c.advance(k + n.unwrap_or(0));
-            (t, e)
+            (t, key, p)
         })
     }
 
-    /// `(seq, time, key, payload)` of every event but tombstones; an empty key for keyless
+    /// `(seq, time, key, payload)` of every event but dropped ones; an empty key for keyless
     /// events.
     pub fn keyed(&self) -> Result<Vec<Keyed>> {
         Ok(self
@@ -784,18 +661,31 @@ impl Batch {
         }
         Box::new(
             self.raw()
-                .map(|(_, e)| e.map(|(k, _)| k).filter(|k| !k.is_empty())),
+                .map(|(_, k, p)| Some(k).filter(|k| p.is_some() && !k.is_empty())),
         )
     }
 
-    /// This batch with the flagged events dropped (same identity and sequence numbers), in its
-    /// own format: 3, or 2 for one of a format before 3 (a keyless one of format 1 too, under
-    /// its 32-bit identity), which a node of a release before 3 still reads in a rollout. A compressed block is
-    /// kept as it is: dropping never recompresses. A batch whose own identity is 0 is kept
-    /// whole: a header names it as 0, which says "my own", and its rewrite would be named by
-    /// the rewrite's bytes on the nodes it is copied to (its duplicates are stored instead,
-    /// one batch in 2^64; of a format before 3, whose CRC is 0, in 2^32: the Identity model's
-    /// `whole`).
+    /// `(sequence, dedup key)` of each event dropped as a duplicate: what a reader of this copy
+    /// of the batch did not have here (`cursor::Missed`). Never decompresses.
+    pub fn dropped(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        let first = self.id.first_seq;
+        let keys: Box<dyn Iterator<Item = (&[u8], bool)> + '_> = match self.z {
+            // (none: most batches, and their events are not walked)
+            _ if self.kept == self.count => Box::new(std::iter::empty()),
+            Some(_) => Box::new(self.columns().map(|(_, k, _, dropped)| (k, dropped))),
+            None => Box::new(self.raw().map(|(_, k, p)| (k, p.is_none()))),
+        };
+        (first..)
+            .zip(keys)
+            .filter_map(|(seq, (k, dropped))| dropped.then_some((seq, k)))
+    }
+
+    /// This batch with the flagged events dropped: the same identity and sequence numbers, and
+    /// each dropped event's dedup key, by which a reader knows which event it did not have here
+    /// (`dropped`). A compressed block is kept as it is: dropping never recompresses. A batch
+    /// whose own identity is 0 is kept whole: a header names it as 0, which says "my own", and
+    /// its rewrite would be named by the rewrite's bytes on the nodes it is copied to (its
+    /// duplicates are stored instead, one batch in 2^64: the Identity model's `whole`).
     pub fn without(&self, drop: &[bool]) -> Result<Bytes> {
         ensure!(drop.len() == self.count as usize, "one flag per event");
         if !drop.contains(&true) || self.ident() == 0 {
@@ -808,7 +698,7 @@ impl Batch {
                 .map(|((t, k, n, d), &x)| (t, k, n, d || x))
                 .collect();
             return Self::encode_z(
-                codec.magic(self.wide),
+                codec.magic(),
                 &self.id.log,
                 self.id.first_seq,
                 self.ident(),
@@ -820,20 +710,18 @@ impl Batch {
         let events: Vec<_> = self
             .raw()
             .zip(drop)
-            .map(|((t, e), &d)| (t, e.filter(|_| !d)))
+            .map(|((t, k, p), &d)| (t, k, p.filter(|_| !d)))
             .collect();
         Self::encode_events(
             &self.id.log,
             self.id.first_seq,
             self.ident(),
             &events,
-            self.wide,
             |&e| e,
         )
     }
 
-    /// Events stored with their payload: neither dropped as a duplicate nor a tombstone (a
-    /// PCZ2 block has none).
+    /// Events stored with their payload: not dropped as a duplicate.
     pub fn kept(&self) -> u64 {
         self.kept as u64
     }
@@ -861,25 +749,14 @@ impl Batch {
     }
 }
 
-/// Skips the event time; returns (key length, payload length), `None` for a tombstone.
-fn take_event(c: &mut &[u8], v1: bool) -> Result<(usize, Option<usize>)> {
-    if v1 {
-        ensure!(c.remaining() >= 12, "truncated event");
-        c.advance(8);
-        let n = c.get_u32_le();
-        ensure!(n != TOMBSTONE, "bad payload length");
-        return Ok((0, Some(n as usize)));
-    }
+/// Skips the event time; returns (key length, payload length), no payload for a dropped event.
+fn take_event(c: &mut &[u8]) -> Result<(usize, Option<usize>)> {
     ensure!(c.remaining() >= 14, "truncated event");
     c.advance(8);
     let k = c.get_u16_le() as usize;
     let n = c.get_u32_le();
     ensure!(k <= MAX_KEY, "dedup key too long");
-    if n == TOMBSTONE {
-        ensure!(k == 0, "tombstone with a key");
-        return Ok((0, None));
-    }
-    Ok((k, Some(n as usize)))
+    Ok((k, (n != TOMBSTONE).then_some(n as usize)))
 }
 
 fn take_str(c: &mut &[u8]) -> Result<String> {
@@ -964,7 +841,7 @@ pub enum Kind {
     /// the design notes, complexity audit S5; crates/models/src/owner_rpc.rs), and its
     /// answer (`OwnerResp`), each `encode_owner`'s body: a JSON head, then raw bytes (an
     /// append's batch, a read's batches). A coordinator's `Control::Own` with its batch to a
-    /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11 (`OWNER_PROTOCOL`): a node of
+    /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11: a node of
     /// a version before it refuses the frame (an unknown kind).
     Owner = 19,
     /// What a copy of a prefix's streams into another cluster asks of a node of either
@@ -1097,7 +974,7 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// 10: `ControlResp::Status` names at most `STATUS_LOGS` logs and says how many there are
 /// (`logs_total`); a node of 9 names every log and says none, read as 0, so at 10 a hello answer
 /// of 9 (and of 6 to 8) is still taken.
-/// 11: `Kind::Owner`, an owned stream's owner on a node (`OWNER_PROTOCOL`); a coordinator
+/// 11: `Kind::Owner`, an owned stream's owner on a node; a coordinator
 /// sends a peer of 9 or 10 its `Control::Own` in JSON, as before, so at 11 a hello answer of 9
 /// or 10 is still taken.
 /// 12: an ack names the nodes that hold its batch by their ids (`Ack::encode`,
@@ -1106,14 +983,16 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// a hello answer of 9 to 11 is still taken.
 /// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
 /// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
-/// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
+/// 16: it names the logs whose batch before that position retention took (`taken`), by which a
+/// reader that starts at a time goes by another node's answer; a node of 13 names none.
+/// 17: `Control::Commit` and a `Position`'s answer say the events a group's readers missed
+/// (`missed`); a node before it keeps none of them.
+/// 18: batch format 4, the only one a node or a client reads (`FORMAT`), so none before it is
+/// taken: an answer of one (`peer_protocol`) and a hello (`hello_protocol`) are refused alike.
+/// Protocols 1 to 17 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 13;
-
-/// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
-/// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
-pub const OWNER_PROTOCOL: u32 = 11;
+pub const PEER_PROTOCOL: u32 = 18;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
@@ -1123,12 +1002,9 @@ pub const TIMED_PROTOCOL: u32 = 7;
 /// one only on a connection whose hello says it (`acks_for`).
 pub const HOLDERS_PROTOCOL: u32 = 12;
 
-/// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
-/// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
-/// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
-/// a status of every log without its total, read as 0; so a cluster rolls from 9 or later to 13 a
-/// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
-pub const OLDEST_PEER_PROTOCOL: u32 = 9;
+/// The oldest peer protocol a node or a client takes: the first whose batches it reads. Until
+/// 1.0 no release before is kept.
+pub const OLDEST_PEER_PROTOCOL: u32 = 18;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
 #[derive(Debug)]
@@ -1156,6 +1032,21 @@ pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
         true => Ok(v),
         false => Err(OldProtocol(v).into()),
     }
+}
+
+/// The peer protocol a hello's body says, refused below `OLDEST_PEER_PROTOCOL`; 0 for one that
+/// says none, as no SDK's or node's does, whose client is answered in the layouts before them all.
+pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
+    let hello = serde_json::from_slice::<Hello>(hello).ok();
+    let Some(v) = hello.and_then(|h| h.protocol) else {
+        return Ok(0);
+    };
+    ensure!(
+        v >= OLDEST_PEER_PROTOCOL,
+        "peer protocol {v}: this node takes {OLDEST_PEER_PROTOCOL} to {PEER_PROTOCOL}: upgrade \
+         the side that connects"
+    );
+    Ok(v)
 }
 
 /// `Kind::ReplicateTimed`'s body: `u32 origin | repeated (u32 len | u64 accept_ms | batch)`, at
@@ -1524,16 +1415,13 @@ pub fn id_digest(key: &[u8]) -> u64 {
 }
 
 /// A batch's own identity from its bytes, whatever its header names (`Batch::ident` of a batch
-/// whose header says 0): `xxh3_64` of what precedes its CRC, or its CRC in a format before 3.
+/// whose header says 0): `xxh3_64` of what precedes its CRC.
 /// What an ack of bytes that may not parse names, without validating them (`parse` does). 0 for
 /// bytes too short to hold a CRC (a tenant's, not yet parsed).
 pub fn batch_ident(batch: &Bytes) -> u64 {
-    let Some(at) = batch.len().checked_sub(4) else {
-        return 0;
-    };
-    match batch.get(..4).and_then(format_of) {
-        Some((_, true, _)) => xxhash_rust::xxh3::xxh3_64(&batch[..at]),
-        _ => u32::from_le_bytes(batch[at..].try_into().unwrap()) as u64,
+    match batch.len().checked_sub(4) {
+        Some(at) => xxhash_rust::xxh3::xxh3_64(&batch[..at]),
+        None => 0,
     }
 }
 
@@ -1553,6 +1441,22 @@ pub struct Hello {
     /// a version before them, which says none, is never sent a kind it cannot read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<u32>,
+}
+
+/// A peer's hello, and beside it that hello signed with the node's key (`Rules::keys`): 128 hex
+/// digits, a field a node of a release before does not read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedHello {
+    #[serde(flatten)]
+    pub hello: Hello,
+    #[serde(flatten)]
+    pub signed: Signed,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Signed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<String>,
 }
 
 /// A live feed of one stream from a reader's position (`Node::cursor_feed`): what a cursor read
@@ -1680,6 +1584,10 @@ pub enum Control {
         /// rewind.
         #[serde(default, skip_serializing_if = "is_zero")]
         generation: u64,
+        /// The events the reader passed over without having them whole (`cursor::Missed`), of
+        /// the logs `cursor` names. Sent from peer protocol 17.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missed: crate::cursor::WireMissed,
     },
     /// A reader group's committed position.
     Position {
@@ -2212,11 +2120,21 @@ pub enum ControlResp {
         /// To `CursorAt` of a time, the logs the node lacks the batches of just before the position
         /// it answers, each with the first sequence it lacks: a reader that rebuilds its dedup
         /// window from there takes another node first (rule `named` of
-        /// crates/models/src/dedup_read.rs). It is no refusal: the gap may never fill, on a node
-        /// that never held a log's start, which retention took elsewhere. Left out if there is
-        /// none, and by a node before it.
+        /// crates/models/src/dedup_read.rs), and one that starts at the time goes by the node no
+        /// further than the first it lacks (rule `gaps` of crates/models/src/start_time.rs). It is
+        /// no refusal: the gap may never fill, on a node that never held a log's start, which
+        /// retention took elsewhere. Left out if there is none, and by a node before it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gaps: WireCursor,
+        /// To `Position`, the events the group's readers missed (`Control::Commit`'s, joined).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missed: crate::cursor::WireMissed,
+        /// To `CursorAt` of a time, the logs whose batch just below the position it answers, or
+        /// below the gap it names, the node's retention took, each with that place: it cannot say
+        /// that the batch was logged before the time, and a reader that starts there goes by the
+        /// others (rule `taken` of crates/models/src/start_time.rs). Sent from peer protocol 16.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        taken: WireCursor,
     },
     /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
     /// retention took it to, one past the highest sequence it holds or has reserved); per
@@ -2311,6 +2229,12 @@ pub enum ControlResp {
         /// version without it, which counts as waiting for itself.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         waits: Vec<u32>,
+        /// The node gives a list it is sent (`Control::Place`) through the control plane's log
+        /// (`place_through_log`). None: it has that off, and would take a list the log refused, so
+        /// no list is given while the nodes differ (ListLog rule `one_mode`).
+        /// It is the version of the last list the log gave (0: none), which may be newer than any
+        /// a node goes by, if none can go by it: the next is given a version above it.
+        logged: Option<u64>,
         /// The list before it (`ListBefore`), if the node knows one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<Box<ListBefore>>,
@@ -2442,8 +2366,11 @@ pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
 /// would place its streams over every node.
 pub const PLACEMENT_SCHEME_GROUPS: u8 = 3;
 
-/// Placement groups whose streams are spread over zones too (`Rules::zones`). (4 is not used: a
-/// list of it is refused.)
+/// The nodes' keys (`Rules::keys`), with owned classes and groups or without (with zones too it is of scheme 5): a node of a release
+/// before refuses such a list, where it would pass one on without them.
+pub const PLACEMENT_SCHEME_KEYS: u8 = 4;
+
+/// Placement groups whose streams are spread over zones too (`Rules::zones`)., with keys or without.
 pub const PLACEMENT_SCHEME_ZONES: u8 = 5;
 
 /// How a list of nodes places streams: part of the list, so every node that goes by the list
@@ -2475,6 +2402,12 @@ pub struct Rules {
     /// out, where a domain is a name that says nothing of another.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zones: bool,
+    /// The nodes' public keys, by id (`NodeConfig::node_key`): a hello that says one of these ids
+    /// is taken only signed with its key (crates/models/src/node_keys.rs). Apart from the nodes
+    /// (rule `apart`): one that left the list keeps its key while it hands its streams off, and a
+    /// key taken out is revoked. Empty, and left out, below scheme 4.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keys: std::collections::BTreeMap<String, String>,
 }
 
 /// A placement group: nodes that share streams with one another and with no other node
@@ -2494,6 +2427,7 @@ impl Rules {
     pub fn scheme_of(&self) -> u8 {
         match (self.groups.is_empty(), self.owned.is_empty()) {
             _ if self.zones => PLACEMENT_SCHEME_ZONES,
+            _ if !self.keys.is_empty() => PLACEMENT_SCHEME_KEYS,
             (false, _) => PLACEMENT_SCHEME_GROUPS,
             (true, false) => PLACEMENT_SCHEME_OWNED,
             (true, true) => PLACEMENT_SCHEME,
@@ -2508,8 +2442,9 @@ impl Rules {
         }
         Err(format!(
             "placement scheme {}: this node knows scheme {PLACEMENT_SCHEME}, \
-             {PLACEMENT_SCHEME_OWNED} with owned classes, {PLACEMENT_SCHEME_GROUPS} with \
-             placement groups, and {PLACEMENT_SCHEME_ZONES} with groups and zones",
+             {PLACEMENT_SCHEME_OWNED} with owned classes, {PLACEMENT_SCHEME_GROUPS} with placement \
+             groups, {PLACEMENT_SCHEME_KEYS} with the nodes' keys, and {PLACEMENT_SCHEME_ZONES} with \
+             groups and zones",
             self.scheme
         ))
     }
@@ -2781,6 +2716,9 @@ pub struct Status {
     /// protocol 9 or before says none (0), and its `logs` are every log.
     #[serde(default)]
     pub logs_total: u64,
+    /// Why some of the node's streams are in neither: their summaries do not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
     /// Streams in RAM, and streams that are only a summary on disk (dormant).
     #[serde(default)]
     pub streams_hot: u64,
@@ -3007,31 +2945,6 @@ mod tests {
     }
 
     #[test]
-    fn version_1_batches_still_read_as_keyless() {
-        // PCB1: magic, names, epoch, first_seq, count, then (time u64, len u32, payload) per event
-        let l = log();
-        let mut v = b"PCB1".to_vec();
-        for n in [&l.stream, &l.writer] {
-            v.extend_from_slice(&(n.len() as u16).to_le_bytes());
-            v.extend_from_slice(n.as_bytes());
-        }
-        v.extend_from_slice(&l.epoch.to_le_bytes());
-        v.extend_from_slice(&3u64.to_le_bytes());
-        v.extend_from_slice(&2u32.to_le_bytes());
-        for (t, p) in [(9u64, &b"x"[..]), (8, b"yz")] {
-            v.extend_from_slice(&t.to_le_bytes());
-            v.extend_from_slice(&(p.len() as u32).to_le_bytes());
-            v.extend_from_slice(p);
-        }
-        let c = crc32c::crc32c(&v);
-        v.extend_from_slice(&c.to_le_bytes());
-        let p = Batch::parse(Bytes::from(v)).unwrap();
-        assert_eq!(p.keys().collect::<Vec<_>>(), vec![None, None]);
-        let ev: Vec<_> = p.events().collect();
-        assert_eq!((ev[1].seq, &ev[1].payload[..]), (4, &b"yz"[..]));
-    }
-
-    #[test]
     fn keyed_batch_corruption_detected() {
         let b = Batch::encode_keyed(&log(), 0, &[(1, b"id", b"hello")]).unwrap();
         let t = Batch::parse(b.clone()).unwrap().without(&[true]).unwrap();
@@ -3163,6 +3076,7 @@ mod props {
                         target_copies,
                         copies,
                         owned: Default::default(),
+                        keys: Default::default(),
                     },
                 }
             },
@@ -3230,7 +3144,7 @@ mod props {
 
             let said = ControlResp::Placement {
                 version, nodes: nodes.clone(), rules: rules.clone(), settled,
-                waits: waits.clone(), before: before.clone(),
+                waits: waits.clone(), logged: None, before: before.clone(),
             };
             let bytes = serde_json::to_vec(&said).unwrap();
             let read = match serde_json::from_slice(&bytes).unwrap() {
@@ -3245,6 +3159,48 @@ mod props {
             prop_assert!(none, "an answer with none before it read as another");
         }
     }
+
+    proptest! {
+            /// Why: `place` gives no list while the nodes differ in the setting, and makes the next
+            /// one from the version the log gave last (ListLog rules `one_mode`, `gate`): a node's
+            /// answer must say both as they are, a node with the setting off too.
+            #[test]
+            fn a_placement_says_whether_and_what_the_log_gave(
+                version in any::<u64>(),
+                ids in proptest::collection::vec(any::<u32>(), 0..5),
+                target_copies in any::<u8>(),
+                (settled, logged) in any::<(bool, Option<u64>)>(),
+                waits in proptest::collection::vec(any::<u32>(), 0..3),
+            ) {
+                let nodes: Vec<Member> = ids
+                    .iter()
+                    .map(|id| Member { id: *id, domain: format!("d{id}"), addr: format!("tcp://h{id}:1") , group: None,})
+                    .collect();
+                let rules = Rules {
+                    keys: Default::default(),
+                    zones: false,
+    groups: vec![],
+                    scheme: PLACEMENT_SCHEME,
+                    target_copies,
+                    copies: Default::default(),
+                    owned: Default::default(),
+                };
+                let now = ControlResp::Placement {
+                    version,
+                    nodes,
+                    rules,
+                    settled,
+                    waits,
+                    logged,
+                    before: None,
+                };
+                let bytes = serde_json::to_vec(&now).unwrap();
+                let back: ControlResp = serde_json::from_slice(&bytes).unwrap();
+                prop_assert_eq!(serde_json::to_vec(&back).unwrap(), bytes.clone());
+                let said = matches!(back, ControlResp::Placement { logged: l, .. } if l == logged);
+                prop_assert!(said, "logged is lost");
+            }
+        }
 
     proptest! {
         /// Why (an earlier change's review): a reader that asked for its batches' node times gets them
@@ -3370,41 +3326,10 @@ mod props {
         (reg ^ !crc32c::crc32c(data)).to_le_bytes()
     }
 
-    /// `b`, of format 3, as a release before 3 wrote it: its magic of format 2 and its identity
-    /// field (0: its own) in 4 bytes, under its CRC again.
-    fn to_format_2(b: &Bytes) -> Bytes {
-        let magic: &[u8; 4] = match &b[..4] {
-            m if m == BATCH_MAGIC_Z => BATCH_MAGIC_Z_V2,
-            m if m == BATCH_MAGIC_ZSTD => BATCH_MAGIC_ZSTD_V2,
-            _ => BATCH_MAGIC_V2,
-        };
-        let at = 4
-            + 2
-            + Batch::stream_of(b).unwrap().len()
-            + 2
-            + Batch::writer_of(b).unwrap().len()
-            + 20;
-        let mut v = [&magic[..], &b[4..at + 4], &b[at + 8..b.len() - 4]].concat();
-        let crc = crc32c::crc32c(&v);
-        v.extend_from_slice(&crc.to_le_bytes());
-        Bytes::from(v)
-    }
-
-    /// A batch of `events` of format 2 (whose own identity is its CRC) whose CRC is 0.
-    fn crc_0(log: &LogId, z: bool, events: &mut [(u64, Vec<u8>, Vec<u8>)]) -> Bytes {
-        crc_to(log, z, events, 0, true)
-    }
-
-    /// A batch of `events` (of format 2 if `old`) whose CRC is `target`: its last 4 bytes
+    /// A batch of `events` whose CRC is `target`: its last 4 bytes
     /// before the CRC forged, the last payload's (a compressed batch's: its block's, which
     /// `parse` does not decompress).
-    fn crc_to(
-        log: &LogId,
-        z: bool,
-        events: &mut [(u64, Vec<u8>, Vec<u8>)],
-        target: u32,
-        old: bool,
-    ) -> Bytes {
+    fn crc_to(log: &LogId, z: bool, events: &mut [(u64, Vec<u8>, Vec<u8>)], target: u32) -> Bytes {
         let evs: Vec<(u64, &[u8], &[u8])> = events
             .iter()
             .map(|(t, k, p)| (*t, &k[..], &p[..]))
@@ -3413,7 +3338,7 @@ mod props {
             true => Batch::encode_compressed(log, 0, &evs).unwrap(),
             false => Batch::encode_keyed(log, 0, &evs).unwrap(),
         };
-        let mut v = if old { to_format_2(&b) } else { b }.to_vec();
+        let mut v = b.to_vec();
         let n = v.len();
         let x = forge(&v[..n - 8], target);
         v[n - 8..n - 4].copy_from_slice(&x);
@@ -3469,93 +3394,79 @@ mod props {
         ) {
             let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
             let mut b = Batch::encode_with(codec, &log, 0, &[(1, &b""[..], &b"x"[..])]).unwrap().to_vec();
-            // (format 3: its identity is 8 bytes)
+            // (its identity is 8 bytes)
             let at = 4 + 2 + 1 + 2 + 1 + 28;
             b[at..at + 4].copy_from_slice(&claim.to_le_bytes());
             prop_assert_eq!(Batch::raw_len_of(&b), (claim as usize).min(MAX_BATCH_BYTES * 4));
         }
 
-        /// Why: a node of this release rewrites a batch it dedups (`without`) and sends
-        /// the rewrite to its peers, which in a rollout include nodes of the release before
-        /// format 3. A batch of format 2 is rewritten in format 2, under the identity it had,
-        /// which they read; one of format 3 stays of format 3.
+        /// Why (rule `dropped`, crates/models/src/chunked_read.rs): a reader of a rewritten batch
+        /// learns from it which events it did not have there, by the ids another copy of them
+        /// carries, and its writer's retry still matches it. A rewrite keeps the batch's
+        /// format, identity, sequences, times and every event's key, and hides the payloads of
+        /// what was dropped; rewritten again, it says both rewrites' drops.
         #[test]
-        fn a_rewrite_keeps_the_batch_s_format_and_identity(
-            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..40), 2..6),
-            drop in prop::collection::vec(any::<bool>(), 6),
+        fn a_rewrite_keeps_the_batch_s_identity_and_every_dropped_event_s_key(
+            evs in prop::collection::vec(
+                (any::<u64>(), prop::collection::vec(any::<u8>(), 0..9), prop::collection::vec(any::<u8>(), 0..40)),
+                1..6,
+            ),
+            drops in prop::collection::vec(prop::collection::vec(any::<bool>(), 6), 1..3),
+            first in 0u64..1 << 40,
             codec in prop::option::of(prop_oneof![Just(BatchCodec::Lz4), Just(BatchCodec::Zstd)]),
-            old in any::<bool>(),
         ) {
             let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
-            let evs: Vec<(u64, Vec<u8>, Vec<u8>)> = payloads.into_iter().enumerate()
-                .map(|(i, p)| (i as u64, vec![i as u8 + 1; 8], p)).collect();
-            let evs: Vec<(u64, &[u8], &[u8])> = evs.iter().map(|(t, k, p)| (*t, &k[..], &p[..])).collect();
-            let b = match codec {
-                Some(c) => Batch::encode_with(c, &log, 0, &evs).unwrap(),
-                None => Batch::encode_keyed(&log, 0, &evs).unwrap(),
-            };
-            let b = if old { to_format_2(&b) } else { b };
-            let b = Batch::parse(b).unwrap();
-            let drop = &drop[..b.count as usize];
-            prop_assume!(drop.contains(&true));
-            let back = Batch::parse(b.without(drop).unwrap()).unwrap();
-            prop_assert_eq!(&back.bytes[..4], &b.bytes[..4]);
-            prop_assert_eq!(back.ident(), b.ident());
-            prop_assert_eq!(back.ident() > u32::MAX as u64, !old && b.ident() > u32::MAX as u64);
+            let refs: Vec<(u64, &[u8], &[u8])> = evs.iter().map(|(t, k, p)| (*t, &k[..], &p[..])).collect();
+            let whole = Batch::parse(match codec {
+                Some(c) => Batch::encode_with(c, &log, first, &refs).unwrap(),
+                None => Batch::encode_keyed(&log, first, &refs).unwrap(),
+            }).unwrap();
+            prop_assert_eq!(whole.dropped().count(), 0);
+            let (mut b, mut gone) = (whole.clone(), vec![false; evs.len()]);
+            for d in &drops {
+                let d = &d[..evs.len()];
+                b = Batch::parse(b.without(d).unwrap()).unwrap();
+                gone.iter_mut().zip(d).for_each(|(g, d)| *g |= d);
+            }
+            prop_assert_eq!((&b.bytes[..4], &b.id, b.count), (&whole.bytes[..4], &whole.id, whole.count));
+            prop_assert_eq!(b.ident(), whole.ident());
+            prop_assert_eq!(b.kept(), gone.iter().filter(|g| !**g).count() as u64);
+            let at = |i: usize| first + i as u64;
+            let of = |dropped: bool| gone.iter().enumerate().filter(move |(_, g)| **g == dropped).map(|(i, _)| i);
+            let said: Vec<(u64, Vec<u8>)> = b.dropped().map(|(s, k)| (s, k.to_vec())).collect();
+            let want: Vec<(u64, Vec<u8>)> = of(true).map(|i| (at(i), evs[i].1.clone())).collect();
+            prop_assert_eq!(said, want);
+            let keys: Vec<Option<Vec<u8>>> = b.keys().map(|k| k.map(<[u8]>::to_vec)).collect();
+            let want: Vec<Option<Vec<u8>>> = (0..evs.len())
+                .map(|i| Some(evs[i].1.clone()).filter(|k| !gone[i] && !k.is_empty())).collect();
+            prop_assert_eq!(keys, want);
+            let want: Vec<Keyed> = of(false)
+                .map(|i| (at(i), evs[i].0, evs[i].1.clone(), Bytes::from(evs[i].2.clone()))).collect();
+            prop_assert_eq!(b.keyed().unwrap(), want);
         }
 
-        /// Why: a log may hold batches of format 1 (no keys, no identity field), which
-        /// no encoder writes any more: one still parses, named by its CRC, its events as they
-        /// were, and is rewritten in format 2 under that identity.
+        /// Why: a batch of a format this version does not read is refused saying which, not as
+        /// damage: an operator who starts it on an earlier release's data, or a producer of
+        /// one, reads what to do. Every magic of the three formats before, and none.
         #[test]
-        fn a_batch_of_format_1_still_reads_named_by_its_crc(
-            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..40), 1..5),
-            drop in prop::collection::vec(any::<bool>(), 5),
+        fn a_batch_of_an_earlier_format_is_refused_by_name(
+            body in prop::collection::vec(any::<u8>(), 32..80),
+            i in 0usize..8,
         ) {
-            let mut b = b"PCB1".to_vec();
-            for n in ["s", "w"] {
-                b.extend_from_slice(&1u16.to_le_bytes());
-                b.extend_from_slice(n.as_bytes());
-            }
-            b.extend_from_slice(&1u64.to_le_bytes());
-            b.extend_from_slice(&0u64.to_le_bytes());
-            b.extend_from_slice(&(payloads.len() as u32).to_le_bytes());
-            for (t, p) in payloads.iter().enumerate() {
-                b.extend_from_slice(&(t as u64).to_le_bytes());
-                b.extend_from_slice(&(p.len() as u32).to_le_bytes());
-                b.extend_from_slice(p);
-            }
-            // (a magic of no format is refused, not read as format 1's)
-            let mut other = [&b"PCB9"[..], &b[4..]].concat();
-            other.extend_from_slice(&crc32c::crc32c(&other).to_le_bytes());
-            prop_assert!(Batch::parse(Bytes::from(other)).is_err());
-            let crc = crc32c::crc32c(&b);
-            b.extend_from_slice(&crc.to_le_bytes());
-            let p = Batch::parse(Bytes::from(b)).unwrap();
-            prop_assert_eq!(p.ident(), crc as u64);
-            let got: Vec<Vec<u8>> = p.events().map(|e| e.payload.to_vec()).collect();
-            prop_assert_eq!(&got, &payloads);
-            let drop = &drop[..payloads.len()];
-            prop_assume!(drop.contains(&true) && crc != 0);
-            let back = Batch::parse(p.without(drop).unwrap()).unwrap();
-            prop_assert_eq!((&back.bytes[..4], back.ident()), (&BATCH_MAGIC_V2[..], p.ident()));
-        }
-
-        /// Why: a node's own records are replicated to its peers, which in a rollout
-        /// include nodes of the release before format 3: they are written in format 2, named by
-        /// their CRC, and read back as written.
-        #[test]
-        fn a_node_s_own_records_are_of_format_2(
-            payload in prop::collection::vec(any::<u8>(), 0..64),
-            key in prop::collection::vec(any::<u8>(), 0..16),
-        ) {
-            let log = LogId { stream: "__s".into(), writer: "n".into(), epoch: 1 };
-            let b = Batch::encode_keyed_v2(&log, 3, &[(1, &key[..], &payload[..])]).unwrap();
-            prop_assert_eq!(&b[..4], &BATCH_MAGIC_V2[..]);
-            let p = Batch::parse(b.clone()).unwrap();
-            prop_assert_eq!(p.ident(), batch_ident(&b));
-            prop_assert!(p.ident() <= u32::MAX as u64);
-            prop_assert_eq!(p.keyed().unwrap(), vec![(3, 1, key, Bytes::from(payload))]);
+            let (magic, said) = [
+                (b"PCB1", "batch format 1: this version reads format 4"),
+                (b"PCB2", "batch format 2: this version reads format 4"),
+                (b"PCZ2", "batch format 2: this version reads format 4"),
+                (b"PCZ3", "batch format 2: this version reads format 4"),
+                (b"PCB3", "batch format 3: this version reads format 4"),
+                (b"PCZ4", "batch format 3: this version reads format 4"),
+                (b"PCZ5", "batch format 3: this version reads format 4"),
+                (b"PCB9", "bad batch magic"),
+            ][i];
+            let mut b = [&magic[..], &body].concat();
+            b.extend_from_slice(&crc32c::crc32c(&b).to_le_bytes());
+            prop_assert_eq!(Batch::raw_len_of(&b), 0);
+            prop_assert_eq!(Batch::parse(Bytes::from(b)).unwrap_err().to_string(), said);
         }
 
         /// Why (the Identity model's `wide`): a retry is matched by its id and its
@@ -3574,7 +3485,7 @@ mod props {
             let evs = |p: Vec<Vec<u8>>| -> Vec<(u64, Vec<u8>, Vec<u8>)> {
                 p.into_iter().enumerate().map(|(i, p)| (i as u64, vec![], p)).collect()
             };
-            let (x, y) = (crc_to(&log, z, &mut evs(a), crc, false), crc_to(&log, z, &mut evs(b), crc, false));
+            let (x, y) = (crc_to(&log, z, &mut evs(a), crc), crc_to(&log, z, &mut evs(b), crc));
             prop_assume!(x != y);
             let (x, y) = (Batch::parse(x).unwrap(), Batch::parse(y).unwrap());
             let crc = |b: &Bytes| b[b.len() - 4..].to_vec();
@@ -3582,27 +3493,25 @@ mod props {
             prop_assert_ne!(x.ident(), y.ident());
         }
 
-        /// Why: batch identity is what a retry is matched by on every node, and a dedup
-        /// rewrite (`without`) keeps it. Its header says 0 for "my own CRC", so a batch whose
-        /// own CRC is 0 (1 in 2^32) and lost an event to dedup was named by its rewrite's CRC
-        /// on the nodes it was copied to and by 0 on its own: a retry there was refused as a
-        /// conflict. Such a batch is kept whole: whatever is dropped, the identity is the same.
+        /// Why: batch identity is what a retry is matched by on every node, and a dedup rewrite
+        /// (`without`) keeps it. Its header says 0 for "my own", so a batch whose own is 0 (one
+        /// in 2^64) and lost an event would be named by its rewrite's bytes on the nodes it was
+        /// copied to, and a retry there refused as a conflict. Such a batch is kept whole.
         #[test]
-        fn a_rewrite_keeps_the_batch_s_identity_even_when_its_crc_is_0(
-            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 4..40), 2..6),
-            drop in prop::collection::vec(any::<bool>(), 6),
+        fn a_batch_whose_own_identity_is_0_is_kept_whole(
+            payload in prop::collection::vec(any::<u8>(), 0..40),
             z in any::<bool>(),
         ) {
             let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
-            let mut evs: Vec<(u64, Vec<u8>, Vec<u8>)> = payloads.into_iter().enumerate()
-                .map(|(i, p)| (i as u64, vec![i as u8 + 1; 8], p)).collect();
-            let b = crc_0(&log, z, &mut evs);
+            let evs = [(1, &b"k"[..], &payload[..])];
+            let b = match z {
+                true => Batch::encode_compressed(&log, 0, &evs).unwrap(),
+                false => Batch::encode_keyed(&log, 0, &evs).unwrap(),
+            };
             let b = Batch::parse(b).unwrap();
-            prop_assert_eq!(crc32c::crc32c(&b.bytes[..b.bytes.len() - 4]), 0);
-            prop_assert_eq!(b.ident(), 0);
-            let drop = &drop[..b.count as usize];
-            let back = Batch::parse(b.without(drop).unwrap()).unwrap();
-            prop_assert_eq!(back.ident(), b.ident());
+            // (no known bytes hash to 0: it is said to)
+            b.own.set(0).unwrap();
+            prop_assert_eq!(b.without(&[true]).unwrap(), b.bytes);
         }
 
         /// Why: a node new to an owned stream takes an earlier node's copy with what an
@@ -3624,13 +3533,41 @@ mod props {
         /// list of a release before reads with none.
         #[test]
         fn a_list_s_owned_classes_read_back_and_a_list_before_reads_with_none(owned in prop::collection::btree_map("[a-z]{1,3}/\\*", any::<bool>(), 0..3)) {
-            let r = Rules { zones: false, scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![] };
+            let r = Rules { zones: false, scheme: PLACEMENT_SCHEME_OWNED, target_copies: 3, copies: Default::default(), owned: owned.clone(), groups: vec![], keys: Default::default() };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("owned"), !owned.is_empty());
             prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
             let before: Rules = serde_json::from_str(r#"{"scheme":1,"target_copies":3,"copies":{}}"#).unwrap();
             prop_assert!(before.owned.is_empty());
             prop_assert!(PLACEMENT_SCHEME_OWNED > PLACEMENT_SCHEME);
+        }
+
+        /// Why (NodeKeys): a list's keys read back as sent and are left out when there are none,
+        /// and its scheme is one a node that does not know what it says refuses.
+        #[test]
+        fn a_list_s_keys_read_back_and_its_scheme_says_what_it_needs(
+            keys in prop::collection::btree_map("[0-9]{1,2}", "[0-9a-f]{4}", 0..3),
+            owned in prop::collection::btree_map("[a-z]{1,3}/\\*", Just(true), 0..2),
+            grouped in any::<bool>(),
+            zones in any::<bool>(),
+        ) {
+            // (keys and placement groups in one list: of the keys' scheme, or the zones' if it has
+            // those too, and all of them read back)
+            let groups = if grouped { vec![Group { id: 0, weight: 3 }] } else { vec![] };
+            let mut r = Rules { zones: grouped && zones, scheme: 0, target_copies: 3, copies: Default::default(), owned, groups, keys };
+            r.scheme = r.scheme_of();
+            let want = match (r.keys.is_empty(), grouped, r.owned.is_empty()) {
+                _ if r.zones => 5,
+                (false, ..) => 4,
+                (_, true, _) => 3,
+                (.., false) => 2,
+                _ => 1,
+            };
+            prop_assert!(r.known().is_ok());
+            prop_assert_eq!(r.scheme, want);
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("keys"), !r.keys.is_empty());
+            prop_assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), r);
         }
 
         /// Why: a refusal's words are what an SDK's error and the node's log say: each names
@@ -3961,7 +3898,7 @@ mod props {
                     (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17..=20), "{}", e),
                 }
             }
-            prop_assert!(OLDEST_PEER_PROTOCOL < PEER_PROTOCOL);
+            prop_assert!(OLDEST_PEER_PROTOCOL <= PEER_PROTOCOL);
             prop_assert_eq!(peer_protocol(&OLDEST_PEER_PROTOCOL.to_le_bytes()).unwrap(), OLDEST_PEER_PROTOCOL);
             prop_assert!(peer_protocol(&(OLDEST_PEER_PROTOCOL - 1).to_le_bytes()).is_err());
             prop_assert!(HASH_ONLY_REMOVED.contains("hash-only append") && HASH_ONLY_REMOVED.contains("removed"));
@@ -3969,20 +3906,13 @@ mod props {
 
         /// Why: an append's ack names its batch by its own identity, and a node and the gateway
         /// take it from a tenant's bytes before the batch is parsed (a refusal's ack): bytes
-        /// too short to hold a CRC panicked the request's task. Bytes of format 3's magic give
-        /// `xxh3_64` of all but their last 4, any others their last 4 as the CRC, and
-        /// fewer than 4 give 0.
+        /// too short to hold a CRC panicked the request's task. It is `xxh3_64` of all but the
+        /// last 4, and 0 of fewer than 4.
         #[test]
         fn a_batch_s_own_identity_is_read_from_any_bytes_and_shorter_bytes_give_0(
-            wide in any::<bool>(),
             b in prop::collection::vec(any::<u8>(), 0..12),
         ) {
-            let b = if wide { [&BATCH_MAGIC[..], &b].concat() } else { b };
-            let want = match b.len().checked_sub(4) {
-                None => 0,
-                Some(at) if wide => xxhash_rust::xxh3::xxh3_64(&b[..at]),
-                Some(at) => u32::from_le_bytes(b[at..].try_into().unwrap()) as u64,
-            };
+            let want = b.len().checked_sub(4).map_or(0, |at| xxhash_rust::xxh3::xxh3_64(&b[..at]));
             prop_assert_eq!(batch_ident(&Bytes::from(b)), want);
         }
 
@@ -4084,19 +4014,21 @@ mod props {
         fn a_position_says_its_order_and_an_answer_without_one_reads_with_none(
             order in prop::option::of((any::<u64>(), "[a-z\u{2028}]{0,4}", any::<u64>(), any::<u64>())),
             gaps in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
+            taken in prop::collection::vec(("[a-z]{0,4}", any::<u64>(), any::<u64>()), 0..3),
         ) {
             let order: Vec<_> = order.into_iter().collect();
-            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone() };
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0, gaps: gaps.clone(), taken: taken.clone(), missed: vec![] };
             let j = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(j.contains("order"), !order.is_empty());
             // (as the gaps a node names before a time's position)
             prop_assert_eq!(j.contains("gaps"), !gaps.is_empty());
+            prop_assert_eq!(j.contains("taken"), !taken.is_empty());
             match serde_json::from_str::<ControlResp>(&j).unwrap() {
-                ControlResp::Cursor { order: back, gaps: g, .. } => prop_assert_eq!((back, g), (order, gaps.clone())),
+                ControlResp::Cursor { order: back, gaps: g, taken: t, .. } => prop_assert_eq!((back, g, t), (order, gaps, taken)),
                 r => prop_assert!(false, "{r:?}"),
             }
             let old: ControlResp = serde_json::from_str(r#"{"op":"cursor","cursor":[["w",1,2]]}"#).unwrap();
-            let none = matches!(old, ControlResp::Cursor { order, gaps, .. } if order.is_empty() && gaps.is_empty());
+            let none = matches!(old, ControlResp::Cursor { order, gaps, taken, .. } if order.is_empty() && gaps.is_empty() && taken.is_empty());
             prop_assert!(none, "an answer without one reads with no order");
             let bad = r#"{"op":"cursor","cursor":null,"order":[[1,"w",2]]}"#;
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
@@ -4120,17 +4052,41 @@ mod props {
         }
     }
 
-    /// Why: a node keeps the peer protocol of the release before alone (9) beside its own:
-    /// a hello answer of 8 or below is refused naming it, never spoken to with frames it
-    /// cannot read (`OLDEST_PEER_PROTOCOL`).
+    proptest! {
+        /// Why: a node answers a client in the layouts of the protocol its hello says, and one
+        /// that reads no batch this node stores is refused before it asks for any, naming both
+        /// sides' protocols. A hello that says none, or does not read, is of the layouts first.
+        #[test]
+        fn a_hello_says_its_protocol_and_an_older_one_is_refused(
+            v in prop_oneof![0..PEER_PROTOCOL + 3, any::<u32>()],
+            junk in prop::collection::vec(any::<u8>(), 0..40),
+        ) {
+            let hello = |protocol: Option<u32>| {
+                serde_json::to_vec(&serde_json::json!({ "token": "t", "node_id": null, "protocol": protocol })).unwrap()
+            };
+            prop_assert_eq!(hello_protocol(&hello(None)).unwrap(), 0);
+            prop_assert_eq!(hello_protocol(&junk).unwrap(), 0);
+            match hello_protocol(&hello(Some(v))) {
+                Ok(said) => prop_assert!(said == v && v >= OLDEST_PEER_PROTOCOL),
+                Err(e) => {
+                    let (e, takes) = (e.to_string(), format!("{OLDEST_PEER_PROTOCOL} to {PEER_PROTOCOL}"));
+                    prop_assert!(v < OLDEST_PEER_PROTOCOL);
+                    prop_assert!(e.contains(&format!("peer protocol {v}:")) && e.contains(&takes), "{}", e);
+                }
+            }
+        }
+    }
+
+    /// Why: a node of an earlier release reads no batch this one writes: a hello answer of a
+    /// protocol before this one's is refused naming it, never spoken to with frames it cannot
+    /// read (`OLDEST_PEER_PROTOCOL`).
     #[test]
-    fn a_hello_answer_older_than_the_release_before_is_refused_naming_it() {
-        assert_eq!(peer_protocol(&9u32.to_le_bytes()).unwrap(), 9);
+    fn a_hello_answer_older_than_this_release_is_refused_naming_it() {
         assert_eq!(
             peer_protocol(&PEER_PROTOCOL.to_le_bytes()).unwrap(),
             PEER_PROTOCOL
         );
-        for v in [6u32, 7, 8] {
+        for v in [8, 9, PEER_PROTOCOL - 1] {
             let e = peer_protocol(&v.to_le_bytes()).unwrap_err().to_string();
             assert!(e.contains(&format!("peer protocol {v} ")), "{e}");
         }
@@ -4293,6 +4249,7 @@ mod props {
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         };
         let nodes = vec![Member {
             group: None,
@@ -4338,6 +4295,7 @@ mod props {
                 target_copies: 2,
                 copies: Default::default(),
                 owned: Default::default(),
+                keys: Default::default(),
             },
         };
         for (lists, before) in [(vec![], None), (vec![list.clone()], Some(list))] {
@@ -4400,10 +4358,12 @@ mod props {
         assert_eq!(ControlResp::Committed.ends(), None);
         assert_eq!(
             ControlResp::Cursor {
+                taken: vec![],
                 order: vec![],
                 cursor: None,
                 generation: 0,
-                gaps: vec![]
+                gaps: vec![],
+                missed: vec![]
             }
             .ends(),
             None
@@ -4447,18 +4407,22 @@ mod props {
         // stream's nodes; any other answer names no writer, and the commit is refused.
         let c = vec![("w".to_string(), 1, 2)];
         let answer = ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: Some(c.clone()),
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         };
         assert_eq!(answer.cursor(), Some(c));
         assert_eq!(
             ControlResp::Cursor {
+                taken: vec![],
                 order: vec![],
                 cursor: None,
                 generation: 0,
-                gaps: vec![]
+                gaps: vec![],
+                missed: vec![]
             }
             .cursor(),
             None
@@ -4475,7 +4439,7 @@ mod props {
         assert_eq!(ControlResp::Committed.lacks(), None);
     }
 
-    /// Blocks of `raw` that libzstd decompresses and a PCZ3 reader refuses (`go_fixtures.rs`
+    /// Blocks of `raw` that libzstd decompresses and a PCZ7 reader refuses (`go_fixtures.rs`
     /// makes the same for the Go SDK); `h` cuts `raw` in two.
     pub(crate) fn odd_zstd_blocks(raw: &[u8], h: usize) -> Vec<(&'static str, Vec<u8>)> {
         let frame = |r: &[u8]| zstd::bulk::compress(r, 3).unwrap();
@@ -4561,7 +4525,7 @@ mod props {
         })
     }
 
-    /// A batch in format `fmt`: 0 = PCB1, 1 = PCB2, 2 = PCZ2, 3 = PCZ3.
+    /// A batch as encoder `fmt` writes it: 0 and 1 = PCB4 (without keys, with), 2 = PCZ6, 3 = PCZ7.
     fn encode(log: &LogId, seq: u64, evs: &[Ev], fmt: u8) -> Bytes {
         let keyed: Vec<(u64, &[u8], &[u8])> =
             evs.iter().map(|(t, k, p)| (*t, &k[..], &p[..])).collect();
@@ -4644,7 +4608,7 @@ mod props {
         ) {
             let mut body = body;
             let m: [&[u8; 4]; 5] =
-                [BATCH_MAGIC_V1, BATCH_MAGIC, BATCH_MAGIC_Z, BATCH_MAGIC_ZSTD, b"XXXX"];
+                [b"PCB3", BATCH_MAGIC, BATCH_MAGIC_Z, BATCH_MAGIC_ZSTD, b"XXXX"];
             if body.len() >= 4 {
                 body[..4].copy_from_slice(m[magic]);
             }
@@ -4789,7 +4753,7 @@ mod props {
         /// frames one after another, legacy frames (with its `legacy` feature, which another
         /// crate of the node's turned on), a frame that does not say its length. A node that
         /// took such a block would acknowledge a batch the SDKs (the Go SDK's decoder is
-        /// another) read otherwise or not at all. A PCZ3 block is one standard frame that says
+        /// another) read otherwise or not at all. A PCZ7 block is one standard frame that says
         /// its raw length, and nothing else; the Go SDK refuses the same blocks
         /// (`go_fixtures.rs`).
         #[test]
@@ -5107,31 +5071,26 @@ mod props_golden {
     }
 
     /// Why: a record a node builds again on another node (an audit record by whichever node
-    /// leads, `audit_batch`), or again after a restart, must be the bytes a node of the release
-    /// before built under the same batch id: other bytes are a conflict. These are those bytes,
-    /// from that release's `Batch::encode` (format 1) and `Batch::encode_keyed` (format 2).
+    /// leads, `audit_batch`), or again after a restart, must be the same bytes under the same
+    /// batch id: other bytes are a conflict. Its keyless encoder and its keyed one write these.
     #[test]
-    fn a_node_s_own_records_are_the_bytes_of_the_release_before() {
+    fn a_node_s_own_records_are_these_bytes() {
         let log = LogId {
             stream: "acme/_audit".into(),
             writer: "audit".into(),
             epoch: u64::MAX - 1,
         };
-        let v1 = Batch::encode_v1(&log, 3, &[(5_000_000, br#"{"op":"x"}"#), (6, b"")]).unwrap();
+        let plain = Batch::encode(&log, 3, &[(5_000_000, br#"{"op":"x"}"#), (6, b"")]).unwrap();
         assert_eq!(
-            hex(&v1),
-            "504342310b0061636d652f5f617564697405006175646974feffffffffffffff03000000000000000200\
-             0000404b4c00000000000a0000007b226f70223a2278227d060000000000000000000000269df2c6"
+            hex(&plain),
+            "504342340b0061636d652f5f617564697405006175646974feffffffffffffff0300000000000000020000000000000000000000404b4c000000000000000a0000007b226f70223a2278227d0600000000000000000000000000fd094051"
         );
-        let keyed =
-            Batch::encode_keyed_v2(&log, 2, &[(7, b"g\0s", b"pos"), (8, b"", b"q")]).unwrap();
+        let keyed = Batch::encode_keyed(&log, 2, &[(7, b"g\0s", b"pos"), (8, b"", b"q")]).unwrap();
         assert_eq!(
             hex(&keyed),
-            "504342320b0061636d652f5f617564697405006175646974feffffffffffffff02000000000000000200\
-             0000000000000700000000000000030003000000670073706f7308000000000000000000010000007103\
-             d24fe6"
+            "504342340b0061636d652f5f617564697405006175646974feffffffffffffff02000000000000000200000000000000000000000700000000000000030003000000670073706f7308000000000000000000010000007196cfb40f"
         );
-        assert!(Batch::encode_v1(&log, 0, &[]).is_err());
+        assert!(Batch::encode(&log, 0, &[]).is_err());
     }
 }
 
@@ -5205,13 +5164,9 @@ mod props_lazy_ident {
             prop_assert_eq!(b.ident(), batch_ident(&b.bytes));
             prop_assert_eq!(b.own.get().copied(), Some(b.ident()));
             prop_assert_eq!(b.clone().ident(), b.ident());
-            // (a fresh batch names no other's identity, of format 3 or 2; a rewrite names
+            // (a fresh batch names no other's identity; a rewrite names
             // the one it was rewritten from: `client_refuses` takes none from a client)
             prop_assert!(!b.names_another());
-            let keyed: Vec<(u64, &[u8], &[u8])> =
-                payloads.iter().map(|p| (1, &b"k"[..], &p[..])).collect();
-            let v2 = Batch::parse(Batch::encode_keyed_v2(&log, 0, &keyed).unwrap()).unwrap();
-            prop_assert!(!v2.names_another());
             let mut drop = vec![false; payloads.len()];
             drop[0] = true;
             prop_assume!(b.ident() != 0);

@@ -1427,10 +1427,12 @@ mod props {
                             (
                                 Kind::ControlResp,
                                 ControlResp::Cursor {
+                                    taken: vec![],
                                     order: vec![],
                                     cursor,
                                     generation: 0,
                                     gaps: vec![],
+                                    missed: vec![],
                                 }
                                 .encode()
                                 .unwrap(),
@@ -3154,10 +3156,12 @@ mod model_nodes {
         };
         let live = node(says).await;
         let wrong = node(ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: None,
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead.clone(), wrong, live], String::new()).unwrap();
@@ -3180,10 +3184,12 @@ mod model_nodes {
     async fn a_request_a_node_could_not_be_dialled_for_is_not_sent() {
         let dead: Addr = "tcp://127.0.0.1:1".parse().unwrap();
         let live = node(ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: None,
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead, live], String::new()).unwrap();

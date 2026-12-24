@@ -99,7 +99,7 @@ typedef struct l0_event_in {
     size_t payload_len;
 } l0_event_in;
 
-/* How a batch's payloads are compressed: none (PCB3), or zstd (PCZ5, with LEADER0_ZSTD). */
+/* How a batch's payloads are compressed: none (PCB4), or zstd (PCZ7, with LEADER0_ZSTD). */
 typedef enum l0_codec { L0_CODEC_NONE = 0, L0_CODEC_ZSTD = 2 } l0_codec;
 
 /* A dedup id as it travels (every SDK's dedup_key): itself up to 1024 bytes, a longer one its
@@ -356,7 +356,7 @@ typedef struct l0_batch {
     uint32_t count; /* its events, those dropped included: it ends at first_seq + count */
     l0_events events; /* those not dropped */
 } l0_batch;
-/* Reads a batch (PCB1..3, PCZ2/PCZ4 lz4, PCZ3/PCZ5 zstd), its checksum and every bound checked. */
+/* Reads a batch (PCB4, PCZ6 lz4, PCZ7 zstd), its checksum and every bound checked. */
 l0_status l0_batch_decode(const uint8_t *b, size_t len, l0_batch *out);
 void l0_batch_free(l0_batch *b);
 /* Encodes a batch as l0_append sends it: *out malloc'd, *len its length. */
