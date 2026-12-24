@@ -108,6 +108,31 @@ Feature: Key-based dedup is the operator's choice
       | 4    |
       | 3072 |
 
+  @node
+  Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
+    Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window
+    When the SDK puts key 0 = 10 to stream "state"
+    And the SDK puts key 0 = 20 to stream "state"
+    Then two consumers of stream "state" each deliver 2 events
+    And the SDK reads the newest values of stream "state" as 0 = 20
+
+  @archive
+  @cluster
+  Scenario: The archive holds every put of a compacted stream's key, and a restore gives back the newest
+    Given a 3-node cluster with 4 MiB segments, where stream "state" is compacted, archived every second to a directory
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_window_ms" to 300000 in node 1's config
+    And the operator sets "dedup_window_ms" to 300000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And the SDK puts key 0 = 10 to stream "state"
+    And the SDK puts key 0 = 20 to stream "state"
+    And repair has run on every node
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    When the cluster is lost, and its streams are restored into an empty one from the archive
+    Then the SDK reads the newest values of stream "state" as 0 = 20
+
   # an earlier change's review: a consumer's dedup window goes by when the nodes took each batch, not its own
   # clock. One restarted from a cursor that lags by more than the window reads back the window
   # before its cursor in the nodes' time, and skips the later copy.

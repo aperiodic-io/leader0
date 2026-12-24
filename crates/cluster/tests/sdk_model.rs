@@ -625,6 +625,23 @@ mod model {
         }
     }
 
+    /// Why: a compacted stream's keys are no dedup ids: every put of one is an event, and a
+    /// consumer that took a key's newest for a copy of the one before would never deliver it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_consumer_of_a_compacted_stream_reads_every_put_of_a_key() {
+        let dir = tempdir();
+        let c = Cluster::new(dir.path(), None).await;
+        let client = client(&c.addrs);
+        let mut p = client.producer("state", "a");
+        for v in [b"v1", b"v2"] {
+            p.put(0, b"k", v);
+            p.sync().await.unwrap();
+        }
+        let got = drain(&mut client.consumer_at("state", Default::default())).await;
+        let got: Vec<_> = got.iter().map(|e| &e.payload[..]).collect();
+        assert_eq!(got, [b"v1", b"v2"]);
+    }
+
     /// Why: a node keeps the copy of a dedup id that reaches it first, and batches in flight
     /// reach it in any order, so a retry sent beside its first copy could be the one kept and
     /// the event read out of order (the Retry model in crates/models/src/client.rs). A batch that repeats an id of one
