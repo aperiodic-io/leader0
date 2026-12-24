@@ -49,6 +49,7 @@ proptest! {
             let d = tempfile::tempdir().unwrap();
             let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
             c.segment_size = 1 << 20;
+            c.rpc_timeout_ms = 60_000;
             let node = Node::open_with(c, Arc::default(), true).await.unwrap();
             for (l, sizes) in held.iter().enumerate() {
                 for (seq, &n) in (0u64..).zip(sizes) {
@@ -85,5 +86,41 @@ proptest! {
             prop_assert!(e.to_string().contains("a peer's to fetch"), "{}", e);
             Ok(())
         })?;
+    }
+}
+
+/// Why: a request names as many logs as fit in a frame, and each is looked up whether it is held
+/// or not. One is answered for the first `FETCH_LOGS` of them, and for no more than there is time
+/// for: a peer whose disk is slow would else answer after the asker's `rpc_timeout_ms`, which
+/// asks for the same again. The rest is asked for again, as what any answer lacks.
+#[tokio::test]
+async fn an_answer_is_of_so_many_logs_and_so_long_at_most() {
+    for (rpc_timeout_ms, before, answered) in [
+        (60_000, FETCH_LOGS - 1, 2),
+        (60_000, FETCH_LOGS, 1),
+        (1, 1, 1),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        c.rpc_timeout_ms = rpc_timeout_ms;
+        let node = Node::open_with(c, Arc::default(), true).await.unwrap();
+        for l in 0..2 {
+            let b = Batch::encode(&log(l), 0, &[(0, &b"event"[..])]).unwrap();
+            node.take(&[Batch::parse(b).unwrap()]).await.unwrap()[0]
+                .as_ref()
+                .unwrap();
+        }
+        let _x = Fake::default().attach(&node);
+        // (one it has first, however long that takes, then ones it has not)
+        let mut logs = vec![(log(9), 0); before];
+        logs[0] = (log(0), 0);
+        logs.push((log(1), 0));
+        let several = Control::FetchLogs {
+            logs,
+            max_bytes: 1 << 20,
+        };
+        let got = ask(&node, Ident::Peer(1, 7), several).await.unwrap();
+        assert_eq!(got.len(), answered, "{before} logs, {rpc_timeout_ms} ms");
     }
 }

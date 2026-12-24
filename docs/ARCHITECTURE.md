@@ -226,8 +226,9 @@ crates/models/src/parallel_repair.rs), so one that takes requests and answers no
 follow, not what the others have; past 8 such peers the others wait for their turn. The pass ends when
 every follow has: such a peer costs it a timeout for its list and one for its log. A follow asks for
 several of a page's logs in one request (`Control::FetchLogs`, `NodeOf::fetch_missing`), answered up
-to 4 MiB of them, and again for what the answer lacks; a log that brings nothing so, and each log of
-a peer that refuses the request (a version before it), is asked for alone (`Control::FetchLog`), and
+to 4 MiB of them, 1,024 logs and a quarter of `rpc_timeout_ms`, and again for what the answer lacks,
+each log from the end of what came of it. If an answer brings nothing further of any of them, or the
+peer refuses the request (a version before it), each is asked for alone (`Control::FetchLog`), and
 its error is the pass's. What comes is stored as any repair's batch (`LocalNode::store_local`). Peers hold the
 same logs: one follow fetches a log at a time, a page a turn, and one that meets a log being fetched
 goes on with the others of its page, then takes whichever is let go of first and fetches what is
@@ -251,7 +252,10 @@ connections. Live feeds relayed to a peer are outside it, each within its connec
 `leader0_repair_pass_seconds` (a histogram of completed passes, errors included, timed from
 taking the repair lock, the hand-off apart), `leader0_peer_requests_total{kind}` (outgoing
 `Placement`, `Inventory` (one per page), `FetchLogs` (several logs at once) and `FetchLog` (one)
-calls, failures included, from any caller),
+calls, failures included, from any caller), `leader0_repair_fetch_fallbacks_total` (`FetchLogs`
+that a peer refused, after which each log was asked for alone: it grows while a peer is of a version
+before the request), `leader0_repair_fetched_again_total` (batches repair fetched that this node held
+already),
 `leader0_lists_pulled_total` (answers to those `Placement` calls that brought a list of nodes: it
 stands still while every node goes by one list and is of a release that says so), `leader0_inventory_frontiers_total` (frontiers
 decoded from peers' inventory pages, repeats included) and `leader0_inventory_frontiers_dropped_total` (of those, ones the fetch scan skipped
@@ -276,6 +280,14 @@ store's tests (every stream out of RAM after every batch and before every query)
 failpoint of a pass, appends racing evictions, restart cost), `repair_follows_a_peers_log_and_wakes_only_the_streams_it_wrote_to`,
 `node::props_cleaner` (dozing), and `features/dormant.feature` (3 nodes, a restart, a replaced
 node).
+
+**Limitation: a node back empty takes its data batch by batch**, each checked and logged as any
+repair's, and copies no segment files. Measured with three nodes on one 4-core machine, whose disk
+does not wait for a flush (a real disk and a network make all of these longer): 500,000 streams of
+200 bytes took 35 s, and 20,000 streams of 100 KB (2 GB) 6.7 to 8.2 s. A local copy of the same files
+and a start on them, the least that copying could cost, took 7.0 s (6.3 s of it the start, which
+rebuilds the summaries of 500,000 streams) and 1.9 s. So files would win most where each stream holds
+much data; with many small streams the rebuild is most of what is left.
 
 ## Recovery: what a start does, what it costs, what it says
 

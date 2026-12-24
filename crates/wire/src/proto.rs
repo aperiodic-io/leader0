@@ -150,6 +150,8 @@ type RawEvent<'a> = (u64, Option<(&'a [u8], &'a [u8])>);
 pub const MAX_KEY: usize = 1024;
 pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// The logs one `Control::FetchLogs` is answered for: a page of a node's log names about as many.
+pub const FETCH_LOGS: usize = 1024;
 /// The most appends (`Kind::AppendMany`) or batches (`Kind::ReplicateMany`) one frame carries:
 /// a frame of tiny parts held 3 million of them, each a slice, a task and an ack, and its
 /// answer was past `MAX_FRAME_BYTES`. A sender cuts its frames at it, and an answer whose acks
@@ -1625,7 +1627,8 @@ pub enum Control {
     },
     /// Several logs' batches, each from a sequence on, in one answer (`Kind::TimedBatches`): what a
     /// peer's repair lacks of a page of this node's log. A log after another, up to about
-    /// `max_bytes` of them all; one that does not read is left out. What the answer lacks the
+    /// `max_bytes` of them all, of the first `FETCH_LOGS` at most, and of as many as it has time
+    /// for; one that does not read is left out. What the answer lacks the
     /// asker asks for with `FetchLog` (so of a node before this request, which refuses it).
     FetchLogs {
         logs: Vec<(LogId, u64)>,

@@ -643,12 +643,16 @@ impl<A: Addon> LocalNode<A> {
     }
 
     /// The body of a peer's `Control::FetchLogs`: of each log in turn its batches from the
-    /// sequence asked, as `FetchLog` answers them to a peer, until `max` bytes are in. A log that
+    /// sequence asked, as `FetchLog` answers them to a peer, until `max` bytes are in, of the
+    /// first `FETCH_LOGS`, and until a quarter of `rpc_timeout_ms` went by (the asker waits for
+    /// the whole of it, and would ask a slow disk for the same again). A log that
     /// does not read is left out: the peer finds it lacking, asks for it alone and has the error.
     fn logs_batches(&self, ident: Ident, logs: &[(LogId, u64)], max: usize) -> Bytes {
         let (mut out, mut times) = (BytesMut::new(), vec![]);
-        for (log, from) in logs {
-            if out.len() >= max {
+        let (began, time) = (crate::clock::now(), self.cfg.rpc_timeout_ms / 4);
+        for (i, (log, from)) in logs.iter().take(FETCH_LOGS).enumerate() {
+            let late = i > 0 && crate::clock::now() - began >= Duration::from_millis(time);
+            if out.len() >= max || late {
                 break;
             }
             self.expire(&log.stream, crate::store::now_ms());

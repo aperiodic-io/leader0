@@ -1011,6 +1011,14 @@ pub async fn batches_asked_for(w: &mut Mesh, i: usize, most: f64) {
     assert!((1.0..=most).contains(&asked), "{asked} requests");
 }
 
+#[then(
+    regex = r"^node (\d+)'s metrics count (\d+) requests for several streams that a peer refused$"
+)]
+pub async fn batches_refused(w: &mut Mesh, i: usize, n: f64) {
+    let refused = gauge(w, i, "leader0_repair_fetch_fallbacks_total").await;
+    assert_eq!(refused, n);
+}
+
 #[then(regex = r"^within (\d+) seconds node (\d+) holds (\d+) streams$")]
 pub async fn holds_streams(w: &mut Mesh, secs: u64, i: usize, n: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);

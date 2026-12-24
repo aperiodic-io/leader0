@@ -281,7 +281,14 @@ mod model_follow {
 
     /// How often node 0 asked its peers for `kind`, as its operator reads it.
     fn asks(node: &Node, kind: &str) -> u64 {
-        let line = format!("leader0_peer_requests_total{{kind=\"{kind}\"}} ");
+        counts(
+            node,
+            &format!("leader0_peer_requests_total{{kind=\"{kind}\"}}"),
+        )
+    }
+
+    fn counts(node: &Node, series: &str) -> u64 {
+        let line = format!("{series} ");
         let m = node.local.metrics();
         let n = m.lines().find_map(|l| l.strip_prefix(&line));
         n.unwrap_or("0").parse().unwrap()
@@ -307,23 +314,32 @@ mod model_follow {
     }
 
     /// Why (rule `rest`): an answer is cut at its bytes. What it lacks is asked for again, a page's
-    /// worth at a time and not a log at a time, or a node of large batches gains nothing.
+    /// worth at a time and not a log at a time, or a node of large batches gains nothing. And only
+    /// that: a log whose first batches retention took of the peer has a gap here until this node
+    /// trims it too, and what came past the gap was asked for again each time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn what_a_cut_answer_lacks_is_asked_for_again() {
+    async fn what_a_cut_answer_lacks_is_asked_for_again_and_nothing_else() {
+        for first in [0, 5] {
+            a_cut_answer(first).await;
+        }
+    }
+
+    async fn a_cut_answer(first: u64) {
         let d = tempfile::tempdir().unwrap();
         let (node, up) = mesh(d.path(), &[vec![]]).await;
         let event = vec![7u8; 512 << 10];
         for l in 0..24 {
-            let b = Batch::encode(&log(l), 0, &[(0, &event[..])]).unwrap();
+            let b = Batch::encode(&log(l), first, &[(first, &event[..])]).unwrap();
             let took = up[0].local.take(&[Batch::parse(b).unwrap()]).await.unwrap();
             assert_eq!(took, [Ok(true)]);
         }
         let (fetched, errors, _) = node.follow_peers(&node.members()).await;
         assert_eq!(fetched, 24, "{errors:?}");
-        assert!((0..24).all(|l| holds(&node, l) == 1));
+        assert!((0..24).all(|l| node.local.store.frontier(&log(l)).high == first + 1));
         // (12 MiB in answers of 4: three, or one more for a last log that did not fit)
         let (one, many) = (asks(&node, "FetchLog"), asks(&node, "FetchLogs"));
         assert!(one <= 1 && (3..=4).contains(&many), "{one}, {many}");
+        assert_eq!(counts(&node, "leader0_repair_fetched_again_total"), 0);
         up[0].shutdown().await;
     }
 
@@ -367,6 +383,8 @@ mod model_follow {
         }
         assert_eq!(fetch.await.unwrap().unwrap(), 3);
         assert_eq!(alone, [log(0), log(1), log(2)]);
+        // (what an operator sees of it, until the peers are upgraded)
+        assert_eq!(counts(&node, "leader0_repair_fetch_fallbacks_total"), 1);
     }
 
     /// Why (rules `wait`, `after`): a log another follow is fetching is not passed over, as that
@@ -525,7 +543,7 @@ mod model_follow {
             high: 2,
         };
         let peer = node.members().peers[0].clone();
-        let fetch = node.fetch_log(&peer, all, Some(held));
+        let fetch = node.fetch_log(&peer, all, 0, Some(held));
         // (its patience is 15 s here: `mesh`'s rpc_timeout_ms is 60 s)
         let fetched = tokio::time::timeout(Duration::from_secs(10), fetch).await;
         assert_eq!(fetched.expect("waited for the log again").unwrap(), 2);
@@ -540,8 +558,8 @@ mod model_follow {
         /// Why: peers hold the same logs, and followed at once each would send all of them: an
         /// empty node of a group of 12 would take its data 11 times. Whatever each of three
         /// peers holds, and whether one of them is down, a pass brings every batch one that is
-        /// up holds, asks for each log once for each length of it at most, and says of the one
-        /// down that it waits for it.
+        /// up holds, and none twice, in no more requests than the logs have lengths, and says of
+        /// the one down that it waits for it.
         #[test]
         fn a_pass_brings_what_any_peer_up_holds_and_asks_for_each_log_once(
             held in proptest::collection::vec(proptest::collection::vec(0u64..4, 6), 3),
@@ -568,6 +586,7 @@ mod model_follow {
                 prop_assert_eq!(fetched, all);
                 let asked = asks(&node, "FetchLog") + asks(&node, "FetchLogs");
                 prop_assert!(asked <= lengths, "{} asks for {} lengths", asked, lengths);
+                prop_assert_eq!(counts(&node, "leader0_repair_fetched_again_total"), 0);
                 for (i, n) in up.iter().enumerate() {
                     if Some(i) != down {
                         n.shutdown().await;
