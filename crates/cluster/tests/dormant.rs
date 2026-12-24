@@ -96,9 +96,9 @@ async fn a_dormant_stream_wakes_for_an_append_a_read_and_a_subscription_and_answ
     assert_eq!((f.contiguous, f.high), (7, 7));
     // a live feed from now joins the log after its last batch
     settle(&node, 5).await;
-    let (_, next) = node.local.store.live_start(Some("a"));
+    let (_, next) = node.local.store.live_start(Some("a")).unwrap();
     assert_eq!(next[&log("a")], 7);
-    let (_, all) = node.local.store.live_start(None);
+    let (_, all) = node.local.store.live_start(None).unwrap();
     assert_eq!(all[&log("a")], 7, "a feed of every stream too");
     // and after a restart, still as it was
     drop(node);

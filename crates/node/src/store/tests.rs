@@ -218,17 +218,17 @@ fn frontier_gaps() {
         assert!(matches!(t.s.reserve(&x), Reserve::New));
         t.durable(&x);
     }
-    let f = &t.s.frontiers(None)[0];
+    let f = &t.s.frontiers(None).unwrap()[0];
     assert_eq!((f.contiguous, f.high), (2, 5));
     let gap = b("w", 1, 2, &[(2, b"x")]);
     assert!(matches!(t.s.reserve(&gap), Reserve::New));
     assert_eq!(
-        t.s.frontiers(None)[0].contiguous,
+        t.s.frontiers(None).unwrap()[0].contiguous,
         2,
         "pending batch must not advance frontier"
     );
     t.durable(&gap);
-    assert_eq!(t.s.frontiers(None)[0].contiguous, 5);
+    assert_eq!(t.s.frontiers(None).unwrap()[0].contiguous, 5);
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn trim_forgets_old_batches_but_keeps_frontiers_and_refuses_reingest() {
     assert_eq!(t.s.totals().0, 3);
     assert!(t.s.get(&xs[1].id).is_none());
     assert!(t.s.get(&xs[4].id).is_some());
-    let f = &t.s.frontiers(None)[0];
+    let f = &t.s.frontiers(None).unwrap()[0];
     assert_eq!((f.contiguous, f.high), (6, 6));
     assert!(matches!(t.s.reserve(&xs[0]), Reserve::Expired));
     assert!(
@@ -315,20 +315,20 @@ fn a_position_past_what_retention_took_is_named() {
     let log = |w: &str| b(w, 1, 0, &[(0, b"x")]).id.log;
     let of = |xs: &[(&str, u64)]| -> Cursor { xs.iter().map(|&(w, n)| (log(w), n)).collect() };
     let gaps = of(&[("gap", 2)]);
-    let at = t.s.cursor_at("s", 0);
+    let at = t.s.cursor_at("s", 0).unwrap();
     assert_eq!(at, of(&[("bare", 0), ("gap", 0), ("kept", 0), ("new", 0)]));
     assert_eq!(t.s.taken("s", &at, &Cursor::new()), Cursor::new());
-    let end = t.s.cursor_at("s", u64::MAX);
+    let end = t.s.cursor_at("s", u64::MAX).unwrap();
     assert_eq!(t.s.taken("s", &end, &gaps), Cursor::new(), "all held");
     t.s.trim(floor);
     t.s.checkpoint().unwrap();
-    let at = t.s.cursor_at("s", 0);
+    let at = t.s.cursor_at("s", 0).unwrap();
     assert_eq!(at, of(&[("bare", 2), ("gap", 3), ("kept", 2), ("new", 0)]));
     let took = of(&[("bare", 2), ("gap", 2), ("kept", 2)]);
     assert_eq!(t.s.taken("s", &at, &gaps), took);
     assert_eq!(reopen(&t).taken("s", &at, &gaps), took);
     // (past a batch it holds, a position says what one does)
-    let end = t.s.cursor_at("s", u64::MAX);
+    let end = t.s.cursor_at("s", u64::MAX).unwrap();
     assert_eq!(t.s.taken("s", &end, &Cursor::new()), of(&[("bare", 2)]));
 }
 
@@ -346,20 +346,23 @@ fn a_writer_log_that_holds_nothing_leaves_ram_and_keeps_its_frontier() {
         t.durable(x);
     }
     t.s.trim(3);
-    let (f, live) = (t.s.frontiers(None), t.s.live_start(Some("s")).1);
+    let (f, live) = (
+        t.s.frontiers(None).unwrap(),
+        t.s.live_start(Some("s")).unwrap().1,
+    );
     t.s.checkpoint().unwrap();
     assert_eq!(
         t.s.index_stats().logs,
         0,
         "a log that holds nothing stays in RAM"
     );
-    assert_eq!(t.s.frontiers(None), f);
-    assert_eq!(t.s.live_start(Some("s")).1, live);
+    assert_eq!(t.s.frontiers(None).unwrap(), f);
+    assert_eq!(t.s.live_start(Some("s")).unwrap().1, live);
     assert!(matches!(t.s.reserve(&xs[0]), Reserve::Expired));
     assert_eq!(t.s.frontier(&xs[0].id.log), f[0]);
     let s = reopen(&t);
     assert_eq!(s.index_stats().logs, 0);
-    assert_eq!(s.frontiers(None), f);
+    assert_eq!(s.frontiers(None).unwrap(), f);
     assert!(matches!(s.reserve(&xs[2]), Reserve::Expired));
     assert!(matches!(
         s.reserve(&b("w", 1, 3, &[(3, b"x")])),
@@ -477,7 +480,7 @@ fn a_live_feed_joins_a_log_at_its_batch_durable_past_the_start() {
     // the log's run is 0..2, and seq 1 is past the start
     t.s.mark_durable(&xs[0], lsns[0].1);
     t.s.mark_durable(&xs[1], lsns[2].1);
-    let (pos, next) = t.s.live_start(Some("s"));
+    let (pos, next) = t.s.live_start(Some("s")).unwrap();
     assert_eq!(pos, 1);
     assert_eq!(next, HashMap::from([(xs[0].id.log.clone(), 1)]));
 }
@@ -505,10 +508,10 @@ fn a_live_feed_joins_each_log_after_its_run_below_the_start() {
     for &(i, lsn) in &lsns[..3] {
         t.s.mark_durable(&xs[i], lsn); // seq 2 (lsn 3) is not durable yet
     }
-    let (pos, next) = t.s.live_start(Some("s"));
+    let (pos, next) = t.s.live_start(Some("s")).unwrap();
     assert_eq!(pos, 3);
     assert_eq!(next, HashMap::from([(xs[0].id.log.clone(), 2)]));
-    assert!(t.s.live_start(Some("other")).1.is_empty());
+    assert!(t.s.live_start(Some("other")).unwrap().1.is_empty());
     let log = &xs[0].id.log;
     assert_eq!(
         t.s.durable_below(log, 3, pos),
@@ -536,7 +539,7 @@ fn load_rebuilds_from_the_log() {
     let r = t.log.reader();
     let s2 = Store::load(r.clone()).unwrap();
     assert_eq!(s2.totals(), t.s.totals());
-    assert_eq!(s2.frontiers(None), t.s.frontiers(None));
+    assert_eq!(s2.frontiers(None).unwrap(), t.s.frontiers(None).unwrap());
     assert_eq!(s2.get(&xs[3].id).unwrap().bytes, xs[3].bytes);
 }
 
@@ -798,7 +801,7 @@ fn a_seek_finds_a_batch_logged_at_exactly_the_time_asked() {
     let s = t.reload().unwrap();
     assert!(s.inner.lock().order.len() < xs.len(), "mostly absorbed");
     for (i, x) in xs.iter().enumerate() {
-        let c = s.cursor_at("s", 1000 * (i as u64 + 1));
+        let c = s.cursor_at("s", 1000 * (i as u64 + 1)).unwrap();
         assert_eq!(c[&x.id.log], x.id.first_seq, "seek to batch {i}'s time");
     }
 }
@@ -845,8 +848,8 @@ fn tail_stops_near_max_bytes_and_frontiers_filter_by_stream() {
     let one = xs[0].bytes.len();
     let (got, next) = t.s.tail(0, None, 3 * one).unwrap();
     assert_eq!((got.len(), next), (3, 3));
-    assert_eq!(t.s.frontiers(Some("s")).len(), 1);
-    assert!(t.s.frontiers(Some("other")).is_empty());
+    assert_eq!(t.s.frontiers(Some("s")).unwrap().len(), 1);
+    assert!(t.s.frontiers(Some("other")).unwrap().is_empty());
 }
 
 fn on(stream: &str, writer: &str, seq: u64) -> Batch {
@@ -883,7 +886,7 @@ fn a_stream_trims_to_its_own_byte_budget_and_leaves_others_alone() {
         matches!(t.s.reserve(&a[6]), Reserve::Expired),
         "the last trimmed one neither"
     );
-    let f = t.s.frontiers(Some("a"));
+    let f = t.s.frontiers(Some("a")).unwrap();
     assert_eq!((f[0].contiguous, f[0].high), (10, 10));
     // already within budget: nothing more goes
     assert_eq!(t.s.trim_stream("a", Some(3 * one), None, 0), 0);
@@ -1066,7 +1069,7 @@ fn the_end_is_past_the_last_durable_batch_of_every_log_not_a_reserved_one() {
     t.s.reserve(&y); // a log with nothing durable yet
     let reserved_last = on("s", "w", 4);
     t.s.reserve(&reserved_last);
-    let end = t.s.cursor_at("s", u64::MAX);
+    let end = t.s.cursor_at("s", u64::MAX).unwrap();
     let w = LogId {
         stream: "s".into(),
         writer: "w".into(),
@@ -1099,7 +1102,7 @@ fn a_cursor_can_start_at_the_end_or_at_a_time() {
         t.s.reserve(&x);
         t.durable(&x);
     }
-    let at = t.s.cursor_at("s", since);
+    let at = t.s.cursor_at("s", since).unwrap();
     assert_eq!(
         drain(&t.s, "s", at, 1 << 20)
             .0
@@ -1108,7 +1111,7 @@ fn a_cursor_can_start_at_the_end_or_at_a_time() {
             .collect::<Vec<_>>(),
         [3, 4]
     );
-    let end = t.s.cursor_at("s", u64::MAX);
+    let end = t.s.cursor_at("s", u64::MAX).unwrap();
     assert!(drain(&t.s, "s", end.clone(), 1 << 20).0.is_empty());
     let x = on("s", "w", 5);
     t.s.reserve(&x);
@@ -1155,7 +1158,9 @@ mod props_start {
                     s.mark_durable(&new, lsn);
                 });
                 // (starts asked while the copy lands)
-                (0..50).map(|_| s.cursor_at("s", since)).collect::<Vec<_>>()
+                (0..50)
+                    .map(|_| s.cursor_at("s", since).unwrap())
+                    .collect::<Vec<_>>()
             });
             for at in ats {
                 let read: Vec<u64> = drain(s, "s", at.clone(), 1 << 20)
@@ -1234,7 +1239,7 @@ mod props_seek {
                         })
                         .sum();
                     let r0 = reads(s);
-                    let got = s.cursor_at("s", at);
+                    let got = s.cursor_at("s", at).unwrap();
                     let read = reads(s) - r0;
                     prop_assert_eq!(&got, &want, "at {}", at);
                     // (after a restart a log is bounded by its segments: one that stopped in
@@ -1365,7 +1370,7 @@ fn a_logs_batches_from_a_sequence_serve_repair_and_frontiers_track_gaps() {
         t.s.reserve(x);
         t.durable(x);
     }
-    let f = &t.s.frontiers(None)[0];
+    let f = &t.s.frontiers(None).unwrap()[0];
     assert_eq!((f.contiguous, f.high), (2, 6), "a gap at 2");
     let got: Vec<u64> =
         t.s.log_batches(&xs[0].id.log, 1, 1 << 20)
@@ -1382,10 +1387,10 @@ fn a_logs_batches_from_a_sequence_serve_repair_and_frontiers_track_gaps() {
     );
     t.s.reserve(&xs[2]);
     t.durable(&xs[2]);
-    let f = &t.s.frontiers(None)[0];
+    let f = &t.s.frontiers(None).unwrap()[0];
     assert_eq!((f.contiguous, f.high), (6, 6), "the gap filled");
     t.s.trim_stream("s", Some(0), None, 0);
-    let f = &t.s.frontiers(None)[0];
+    let f = &t.s.frontiers(None).unwrap()[0];
     assert_eq!(
         (f.contiguous, f.high),
         (6, 6),
@@ -1556,10 +1561,10 @@ fn answers(s: &Store, logs: &[LogId], probes: &[Batch]) -> Vec<String> {
     doze(s);
     let mut v = vec![format!("{:?}", s.totals())];
     doze(s);
-    v.push(format!("{:?}", s.frontiers(None)));
+    v.push(format!("{:?}", s.frontiers(None).unwrap()));
     doze(s);
     let pos = s.durable_len();
-    let mut live: Vec<_> = s.live_start(None).1.into_iter().collect();
+    let mut live: Vec<_> = s.live_start(None).unwrap().1.into_iter().collect();
     live.sort();
     v.push(format!("{pos} {live:?}"));
     for log in logs {
@@ -1606,7 +1611,10 @@ fn answers(s: &Store, logs: &[LogId], probes: &[Batch]) -> Vec<String> {
         }
         for at in [0, 1, 2, u64::MAX] {
             doze(s);
-            v.push(format!("{stream} at {at} {:?}", s.cursor_at(stream, at)));
+            v.push(format!(
+                "{stream} at {at} {:?}",
+                s.cursor_at(stream, at).unwrap()
+            ));
         }
         doze(s);
         let (ev, cov) = s.read(stream, 0, 1000).unwrap();
@@ -1860,7 +1868,7 @@ fn trimming_past_a_gap_moves_the_frontier_over_what_follows() {
         t.s.reserve(&x);
         t.durable_at(&x, 1_000 + i as u64);
     }
-    let f = t.s.frontiers(Some("g"));
+    let f = t.s.frontiers(Some("g")).unwrap();
     assert_eq!((f[0].contiguous, f[0].high), (5, 10), "a gap at 5");
     let one = on("g", "w", 0).bytes.len() as u64;
     assert_eq!(
@@ -1868,7 +1876,7 @@ fn trimming_past_a_gap_moves_the_frontier_over_what_follows() {
         1,
         "seq 6 goes"
     );
-    let f = t.s.frontiers(Some("g"));
+    let f = t.s.frontiers(Some("g")).unwrap();
     assert_eq!((f[0].contiguous, f[0].high), (5, 10), "still a gap at 5");
     // (what retention took is not lacked: a node would name it as a gap to every reader)
     let lacked: Vec<u64> = (0..10).filter(|&s| t.s.lacks(&f[0].log, s)).collect();
@@ -1879,7 +1887,7 @@ fn trimming_past_a_gap_moves_the_frontier_over_what_follows() {
         "repair brings 5"
     );
     t.durable_at(&five, 2_000);
-    let f = t.s.frontiers(Some("g"));
+    let f = t.s.frontiers(Some("g")).unwrap();
     assert_eq!((f[0].contiguous, f[0].high), (10, 10));
 }
 
@@ -1994,9 +2002,13 @@ fn old_batches_cost_index_reads_only_where_they_are() {
         "a cursor near the end reads the last segments, not the stream's"
     );
     let later = now_ms() + 3_600_000;
-    assert_eq!(cost(&t, &|s| drop(s.cursor_at("t", later))), 0, "all older");
     assert_eq!(
-        cost(&t, &|s| drop(s.cursor_at("t", 0))),
+        cost(&t, &|s| drop(s.cursor_at("t", later).unwrap())),
+        0,
+        "all older"
+    );
+    assert_eq!(
+        cost(&t, &|s| drop(s.cursor_at("t", 0).unwrap())),
         1,
         "found in the first"
     );
@@ -2025,7 +2037,7 @@ fn old_batches_cost_index_reads_only_where_they_are() {
         1,
         "the oldest segment, nothing past the gap"
     );
-    assert_eq!(t.s.frontiers(Some("g"))[0].contiguous, 5);
+    assert_eq!(t.s.frontiers(Some("g")).unwrap()[0].contiguous, 5);
 }
 
 #[test]
@@ -2047,7 +2059,7 @@ fn replaying_old_batches_reads_their_index_without_the_stores_lock() {
     let (got, _) = drain(&t.s, "s", Cursor::new(), 300);
     assert_eq!(got.len(), 40);
     assert_eq!(t.s.read("s", 0, 100).unwrap().0.len(), 40);
-    let c = t.s.cursor_at("s", 0);
+    let c = t.s.cursor_at("s", 0).unwrap();
     assert_eq!(c.values().collect::<Vec<_>>(), [&0, &0]);
     assert_eq!(locked(&t), r0, "index reads under the lock");
 }
@@ -2184,7 +2196,7 @@ fn by_identity(s: &Store, logs: &[LogId], probes: &[Batch]) -> Vec<String> {
     doze(s);
     let mut v = vec![format!("{:?}", s.totals())];
     doze(s);
-    v.push(format!("{:?}", s.frontiers(None)));
+    v.push(format!("{:?}", s.frontiers(None).unwrap()));
     for log in logs {
         for seq in 0..90 {
             let id = BatchId {
@@ -2226,7 +2238,10 @@ fn by_identity(s: &Store, logs: &[LogId], probes: &[Batch]) -> Vec<String> {
         }
         for at in [0, 1_100, 1_500, 1_799, 5_000, u64::MAX] {
             doze(s);
-            v.push(format!("{stream} at {at} {:?}", s.cursor_at(stream, at)));
+            v.push(format!(
+                "{stream} at {at} {:?}",
+                s.cursor_at(stream, at).unwrap()
+            ));
         }
         doze(s);
         let (ev, cov) = s.read(stream, 0, 1000).unwrap();
@@ -2448,7 +2463,11 @@ fn a_batch_forgotten_after_the_cleaner_picked_it_is_not_copied() {
     let x = on("s", "w", 4);
     t.s.reserve(&x);
     t.durable(&x);
-    assert_eq!(t.s.live_start(None).0, t.log.next_lsn(), "contiguous");
+    assert_eq!(
+        t.s.live_start(None).unwrap().0,
+        t.log.next_lsn(),
+        "contiguous"
+    );
     let (got, _) = t.s.tail(0, Some("s"), 1 << 20).unwrap();
     assert_eq!(got.iter().map(|b| b.id.first_seq).collect::<Vec<_>>(), [4]);
 }
@@ -2497,7 +2516,11 @@ fn a_batch_forgotten_while_its_copy_was_being_written_is_never_served_and_holds_
     let x = on("s", "w", 4);
     t.s.reserve(&x);
     t.durable(&x);
-    assert_eq!(t.s.live_start(None).0, t.log.next_lsn(), "contiguous");
+    assert_eq!(
+        t.s.live_start(None).unwrap().0,
+        t.log.next_lsn(),
+        "contiguous"
+    );
     let (got, _) = t.s.tail(0, Some("s"), 1 << 20).unwrap();
     let mut seqs: Vec<u64> = got.iter().map(|b| b.id.first_seq).collect();
     seqs.sort_unstable();
@@ -2536,11 +2559,11 @@ fn a_copy_wakes_live_feeds_waiting_on_what_was_logged_after_it() {
     let x = on("s", "other", 0);
     t.s.reserve(&x);
     t.durable(&x);
-    assert_eq!(t.s.live_start(None).0, at, "held at the copy");
+    assert_eq!(t.s.live_start(None).unwrap().0, at, "held at the copy");
     let watch = t.s.watch("s");
     let woke = watch.notify.notified();
     t.s.moved([(kept[0].lsn, at, &r.meta, r.payload.len() as u32)]);
-    assert_eq!(t.s.live_start(None).0, t.log.next_lsn());
+    assert_eq!(t.s.live_start(None).unwrap().0, t.log.next_lsn());
     assert!(
         woke.now_or_never().is_some(),
         "the copied stream's feeds woken"
@@ -2638,7 +2661,11 @@ fn a_batch_retention_forgets_past_contiguous_does_not_hold_it_back() {
     t.durable(&x);
     assert_eq!(t.s.trim_stream("s", Some(0), None, 0), 1);
     t.s.mark_durable(&slow, at);
-    assert_eq!(t.s.live_start(None).0, t.log.next_lsn(), "contiguous");
+    assert_eq!(
+        t.s.live_start(None).unwrap().0,
+        t.log.next_lsn(),
+        "contiguous"
+    );
 }
 
 #[test]
@@ -2669,10 +2696,10 @@ fn a_live_feed_starting_now_does_not_join_a_log_at_a_copied_batch() {
         writer: "w".into(),
         epoch: 1,
     };
-    let (pos, next) = t.s.live_start(None);
+    let (pos, next) = t.s.live_start(None).unwrap();
     assert_eq!((pos, next[&w]), (at, 6), "joins w after its last batch");
     t.s.mark_durable(&late, at);
-    let (pos, next) = t.s.live_start(None);
+    let (pos, next) = t.s.live_start(None).unwrap();
     assert_eq!((pos, next[&w]), (t.log.next_lsn(), 6));
     assert!(
         t.s.inner.lock().copied.is_empty(),
@@ -2688,7 +2715,7 @@ fn a_batch_s_age_is_its_append_time_in_the_log() {
     let x = on("s", "w", 0);
     t.s.reserve(&x);
     t.durable_at(&x, 1_000);
-    assert_eq!(t.s.cursor_at("s", 1_000)[&x.id.log], 0);
+    assert_eq!(t.s.cursor_at("s", 1_000).unwrap()[&x.id.log], 0);
     assert_eq!(t.s.trim_stream("s", None, Some(60_000), 61_000), 0);
     assert_eq!(t.s.trim_stream("s", None, Some(60_000), 61_001), 1);
 }
@@ -2711,7 +2738,7 @@ fn a_seek_by_time_takes_the_lowest_sequence_logged_after_it_even_one_that_landed
         t.s.reserve(&x);
         t.durable_at(&x, time);
     }
-    assert_eq!(t.s.cursor_at("s", 1_005)[&w("s", "w")], 1);
+    assert_eq!(t.s.cursor_at("s", 1_005).unwrap()[&w("s", "w")], 1);
 }
 
 #[test]
@@ -2752,7 +2779,7 @@ fn a_seek_by_time_stops_at_the_first_batch_of_every_log_that_arrived_in_order() 
             .load(std::sync::atomic::Ordering::Relaxed)
     };
     let r0 = reads();
-    assert_eq!(t.s.cursor_at("s", 0)[&w("s", "w")], 0);
+    assert_eq!(t.s.cursor_at("s", 0).unwrap()[&w("s", "w")], 0);
     assert_eq!(reads() - r0, 1, "found in the first segment");
 }
 
@@ -2773,7 +2800,7 @@ fn a_floor_inside_a_segment_hides_what_lies_below_it_from_every_read() {
     let (ev, _) = t.s.read("s", 0, 1000).unwrap();
     assert_eq!(ev.len() as u64, t.s.totals().1);
     assert_eq!(ev[0].seq, base + 1);
-    assert_eq!(t.s.cursor_at("s", 0)[&w("s", "w")], base + 1);
+    assert_eq!(t.s.cursor_at("s", 0).unwrap()[&w("s", "w")], base + 1);
 }
 
 #[test]
@@ -2955,7 +2982,7 @@ fn a_log_out_of_ram_begins_past_the_segments_the_log_dropped() {
         0,
     );
     assert!(!t.s.in_ram("s"));
-    assert_eq!(t.s.begins(&id("s")), (0, 0), "nothing dropped");
+    assert_eq!(t.s.begins(&id("s")).unwrap(), (0, 0), "nothing dropped");
     t.s.evict(
         Dormancy {
             idle_ms: 0,
@@ -2966,13 +2993,13 @@ fn a_log_out_of_ram_begins_past_the_segments_the_log_dropped() {
     let sealed = t.log.reader().sealed();
     let floor = t.log.drop_until(sealed[sealed.len() / 2].1).unwrap();
     // (asked as the archive may ask: the log has dropped them, the store not trimmed yet)
-    let early = t.s.begins(&id("s"));
+    let early = t.s.begins(&id("s")).unwrap();
     t.s.trim(floor);
     let held = drain(&t.s, "s", Cursor::new(), 1 << 20).0;
     let begins = held.first().map_or(0, |b| b.first_seq);
     assert!(begins > 1 && begins < 40, "{held:?}");
     assert_eq!(early, (begins, 0), "before the trim");
-    assert_eq!(t.s.begins(&id("s")), (begins, 0));
+    assert_eq!(t.s.begins(&id("s")).unwrap(), (begins, 0));
 }
 
 #[test]
@@ -3321,7 +3348,7 @@ fn repair_reads_a_dormant_stream_as_its_wake_would_after_segments_dropped() {
     let asleep = reads(&t.s);
     assert!(names.iter().all(|n| !t.s.in_ram(n)), "read out of RAM");
     for n in &names {
-        t.s.frontiers(Some(n)); // woken
+        t.s.frontiers(Some(n)).unwrap(); // woken
     }
     assert_eq!(asleep, reads(&t.s), "as woken");
 }
@@ -3474,7 +3501,7 @@ fn retention_at_a_segment_boundary_and_a_feed_of_every_stream_leave_dormant_stre
     let h = t.s.hot_stats();
     assert_eq!(h.dormant, 3, "{h:?}");
     // the first segment starts at the floor: no summary is stale
-    let f = t.s.frontiers(None);
+    let f = t.s.frontiers(None).unwrap();
     assert!(f.iter().any(|f| f.log.stream == "s"), "{f:?}");
     assert_eq!(
         t.s.hot_stats().loads,
@@ -3662,7 +3689,7 @@ fn idle_streams_leave_ram_and_past_its_budget_the_least_recently_used_go_first()
     // used at 10, 20 and 30 (a use marks a stream with the last pass's clock)
     for (now, name) in [(10, "s"), (20, "t"), (30, "u")] {
         assert_eq!(t.s.evict(keep, now), 0);
-        t.s.cursor_at(name, 0);
+        t.s.cursor_at(name, 0).unwrap();
     }
     assert_eq!(
         t.s.evict(keep, 30),
@@ -3721,7 +3748,7 @@ fn idle_streams_leave_ram_and_past_its_budget_the_least_recently_used_go_first()
         budget: usize::MAX,
     };
     t.s.evict(idle, 50);
-    t.s.cursor_at("s", 0);
+    t.s.cursor_at("s", 0).unwrap();
     for x in [on("v", "w", 0), on("f", "w", 2), on("f", "w", 3)] {
         t.s.reserve(&x);
         t.durable(&x);

@@ -641,6 +641,7 @@ pub enum Reserve {
 
 /// A reader's position in a stream, valid on every node: per writer log, the next sequence to
 /// read. A log missing from it is read from its start, or not at all under a fold (`position`).
+pub use frontier::Unread;
 pub use leader0_wire::cursor::{
     Cursor, Ends, FOLDED, cursor_from_wire, cursor_to_wire, now_ms, position,
 };

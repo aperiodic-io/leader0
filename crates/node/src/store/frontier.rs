@@ -1,21 +1,61 @@
 //! Frontiers, inventories, gaps and the peers' positions.
 
 use super::*;
+use leader0_storage::Error;
+
+/// A look at every stream the node holds that did not read whole: when it is taken again. A
+/// summary that does not decode never will, and the walk of them all holds the store's lock
+/// (~1.3 s at 1M streams): the next is once 50 times as long as the last took has passed.
+#[derive(Default)]
+pub struct Unread(Option<std::time::Instant>);
+
+impl Unread {
+    /// The last look did not read whole, and another is due.
+    pub fn due(&self) -> bool {
+        self.0.is_some_and(|at| crate::clock::now() >= at)
+    }
+
+    /// The last look did not read whole, and it is too soon for another.
+    pub fn waits(&self) -> bool {
+        self.0.is_some() && !self.due()
+    }
+
+    /// A look: `frontiers_read` of every stream.
+    pub fn look(&mut self, store: &Store) -> (Vec<Frontier>, Option<Error>) {
+        let from = crate::clock::now();
+        let (read, unread) = store.frontiers_read(None);
+        let to = crate::clock::now();
+        self.0 = (unread.is_some()).then(|| Self::next(from, to));
+        (read, unread)
+    }
+
+    /// When the look after one that took from `from` to `to` is due.
+    fn next(from: std::time::Instant, to: std::time::Instant) -> std::time::Instant {
+        to + to.duration_since(from) * 50
+    }
+
+    /// One whose next look is due at `at`.
+    #[cfg(test)]
+    pub fn until(at: std::time::Instant) -> Unread {
+        Unread(Some(at))
+    }
+}
 
 impl Store {
     /// The logs of every dormant stream (from their summaries): `stream` None. A stream whose
     /// summary predates segments retention dropped since is woken instead (`reconcile`): its
     /// logs are then in RAM. Any other `stream`: nothing. With the `since` of each of them
-    /// that has retired logs (`retired_logs`).
+    /// that has retired logs (`retired_logs`), and the error of those that did not read: what
+    /// goes by the list alone would take each for a stream the node does not hold.
     pub(super) fn dormant_logs(
         &self,
         g: &mut Inner,
         stream: Option<&str>,
-    ) -> (Vec<Log>, HashMap<String, Lsn>) {
+    ) -> (Vec<Log>, HashMap<String, Lsn>, Option<Error>) {
         let (mut out, mut stale, mut since) = (vec![], vec![], HashMap::new());
         // (one stream is woken, in RAM: no summary is read for it, and none of the others')
         if stream.is_some() {
-            return (out, since);
+            return (out, since, None);
         }
         let floor = g.floor;
         let read = self.db.each(|name, s| {
@@ -36,13 +76,12 @@ impl Store {
                 }
             }
         });
-        if let Err(e) = read {
-            tracing::error!("{e}");
-        }
+        let mut unread = read.map_err(corrupt).err();
         for name in stale {
-            self.wake(g, &name, false);
+            let woke = g.wake(&self.db, &self.reader, &name, false);
+            unread = unread.or(woke.err());
         }
-        (out, since)
+        (out, since, unread)
     }
 
     /// The retired logs of `stream` (None: of every stream), from their records: those their
@@ -56,25 +95,20 @@ impl Store {
         g: &Inner,
         stream: Option<&str>,
         dormant: &HashMap<String, Lsn>,
-    ) -> Vec<Log> {
+    ) -> Res<Vec<Log>> {
         let since = |name: &str| match g.streams.get(name) {
             Some(s) => s.retired.then_some(s.since),
             None => dormant.get(name).copied(),
         };
         if stream.is_some_and(|s| since(s).is_none()) {
-            return vec![];
+            return Ok(vec![]);
         }
-        match self.db.retired_from(&stream.map_or(vec![], retired_prefix)) {
-            Ok(v) => (v.into_iter())
-                .filter(|(name, _, at)| since(name) == Some(*at))
-                .map(|(name, l, _)| log_of(&name, l))
-                .filter(|l| !g.ix.contains_key(&l.id))
-                .collect(),
-            Err(e) => {
-                tracing::error!("{e}");
-                vec![]
-            }
-        }
+        let v = self.db.retired_from(&stream.map_or(vec![], retired_prefix));
+        Ok((v.map_err(corrupt)?.into_iter())
+            .filter(|(name, _, at)| since(name) == Some(*at))
+            .map(|(name, l, _)| log_of(&name, l))
+            .filter(|l| !g.ix.contains_key(&l.id))
+            .collect())
     }
 
     /// The end of the log's durable batch starting at `seq`, if its LSN is below `pos` (a tail
@@ -109,15 +143,15 @@ impl Store {
 
     /// The first sequence of the log that retention has not forgotten here, and the epoch
     /// its stream is deleted below: what the archive goes by (`Archive::pass`).
-    pub fn begins(&self, log: &LogId) -> (u64, u64) {
+    pub fn begins(&self, log: &LogId) -> Res<(u64, u64)> {
         let mut g = self.inner.lock();
-        self.wake(&mut g, &log.stream, false);
+        g.wake(&self.db, &self.reader, &log.stream, false)?;
         let first = self.reader.first_lsn();
         let floor = g.log(log).map_or(0, |(_, l)| {
             let gone = l.cold.iter().take_while(|c| c.base < first);
             gone.fold(l.trimmed, |t, c| t.max(c.hi))
         });
-        (floor, g.epoch_floor(&log.stream))
+        Ok((floor, g.epoch_floor(&log.stream)))
     }
 
     /// Whether retention has forgotten sequence `seq` of the log here.
@@ -313,12 +347,25 @@ impl Store {
                 .is_some_and(|(_, l)| id.first_seq >= l.contiguous())
     }
 
-    pub fn frontiers(&self, stream: Option<&str>) -> Vec<Frontier> {
+    /// The frontier of every log the node holds batches of (of `stream`, or of every one). A
+    /// summary that does not read is an error, not a log fewer: a hand-off, a settle and a
+    /// backup would each go on without it.
+    pub fn frontiers(&self, stream: Option<&str>) -> Res<Vec<Frontier>> {
+        let (v, unread) = self.frontiers_read(stream);
+        unread.map_or(Ok(v), Err)
+    }
+
+    /// `frontiers` of what reads, and the error of what does not: for what each stream gets on
+    /// its own (an upload, a hand-off), which one that never reads again must not keep from
+    /// every other. The caller goes by the error too, and looks again (`Unread`).
+    pub fn frontiers_read(&self, stream: Option<&str>) -> (Vec<Frontier>, Option<Error>) {
         let mut g = self.inner.lock();
-        if let Some(s) = stream {
-            self.wake(&mut g, s, false);
+        if let Some(s) = stream
+            && let Err(e) = g.wake(&self.db, &self.reader, s, false)
+        {
+            return (vec![], Some(e));
         }
-        let (dormant, since) = self.dormant_logs(&mut g, stream);
+        let (dormant, since, mut unread) = self.dormant_logs(&mut g, stream);
         // (one stream's logs by its own index, not every log's: the archive asks this once a
         // log, and a walk of every log under the lock made its pass quadratic in streams)
         let mut v: Vec<_> = match stream {
@@ -331,11 +378,23 @@ impl Store {
         v.extend(dormant.iter().map(Self::frontier_of));
         let listed: std::collections::HashSet<&LogId> = dormant.iter().map(|l| &l.id).collect();
         let retired = self.retired_logs(&g, stream, &since);
+        let retired = retired.unwrap_or_else(|e| {
+            unread.get_or_insert(e);
+            vec![]
+        });
         let retired = retired.iter().filter(|l| !listed.contains(&l.id));
         v.extend(retired.map(Self::frontier_of));
         v.retain(|f| f.high > 0);
         v.sort_by(|a, b| a.log.cmp(&b.log));
-        v
+        (v, unread)
+    }
+
+    /// Whether the stream's summary reads, where it is out of RAM: `frontier`, `floor` and
+    /// `trimmed` of one that does not say 0, as of a stream the node does not hold.
+    pub fn reads(&self, stream: &str) -> Res<()> {
+        self.inner
+            .lock()
+            .wake(&self.db, &self.reader, stream, false)
     }
 
     /// Every log the node holds or keeps a record of: in RAM, in a dormant stream's summary, or
@@ -528,8 +587,9 @@ impl Store {
         rejoin(from, theirs, &self.peers.lock().boots)
     }
 
-    /// Every durable batch of the stream, by LSN (a compacted stream's replay at start).
-    pub fn lsns(&self, stream: &str) -> Vec<Lsn> {
+    /// Every durable batch of the stream, by LSN (a compacted stream's replay at start), or why
+    /// they are not known.
+    pub fn lsns(&self, stream: &str) -> anyhow::Result<Vec<Lsn>> {
         let mut lsns = vec![];
         let read = self.visit_stream(
             stream,
@@ -542,9 +602,41 @@ impl Store {
                 true
             },
         );
-        if let Err(e) = read {
-            tracing::error!("reading the index of stream {stream}: {e}");
-        }
-        lsns
+        read.with_context(|| format!("reading the index of stream {stream:?}"))?;
+        Ok(lsns)
+    }
+}
+
+#[cfg(test)]
+mod props_unread {
+    use super::*;
+
+    /// Why: a look walks every stream under the store's lock. After one that read whole none is
+    /// due; after one that did not, none before its time, or a pass every few seconds holds the
+    /// lock for a stream that never reads; and one then, or what reads again is never taken.
+    #[test]
+    fn a_look_that_did_not_read_whole_is_due_again_at_its_time_and_not_before() {
+        let said = |u: &Unread| (u.due(), u.waits());
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(said(&Unread::default()), (false, false));
+        assert_eq!(
+            said(&Unread::until(crate::clock::now() + hour)),
+            (false, true)
+        );
+        let mut u = Unread::until(crate::clock::now());
+        assert_eq!(said(&u), (true, false));
+        // (a store that reads: the look is the last)
+        let dir = tempfile::tempdir().unwrap();
+        let c = leader0_storage::Config::new(dir.path().join("log"));
+        let log = leader0_storage::Log::open(c).unwrap();
+        let s = Store::open(log.reader(), Db::memory()).unwrap();
+        assert!(u.look(&s).1.is_none());
+        assert_eq!(said(&u), (false, false));
+        s.set_failpoint(Some("summary:read"));
+        assert!(u.look(&s).1.is_some());
+        assert!(u.due() || u.waits());
+        // (one that took 2 s: 100 s after it, so that looks hold the lock a fiftieth of the time)
+        let (from, s) = (crate::clock::now(), std::time::Duration::from_secs);
+        assert_eq!(Unread::next(from, from + s(2)), from + s(102));
     }
 }
