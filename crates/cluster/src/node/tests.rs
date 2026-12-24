@@ -2895,7 +2895,7 @@ mod model_settle_order {
         // (own lists, whether it took a log, those the nodes with a log name, who answered: each
         // a bit a node, this one the fourth; of ids below 32, and the same past it, where a mask
         // had no bit for the node that did not answer, and so waited for none)
-        let short = |own: &[(u64, u32)], took, named: &[u32], answered: u32| {
+        let short_of = |own: &[(u64, u32)], (took, promised), named: &[u32], answered: u32| {
             let by = [0u32, 31, 1 << 30].map(|first| {
                 let ids = |bits: u32| {
                     (0..9)
@@ -2905,13 +2905,16 @@ mod model_settle_order {
                 let own: Vec<_> = own.iter().map(|&(v, l)| (v, ids(l).collect())).collect();
                 let named: Vec<_> = named.iter().map(|&l| ids(l).collect()).collect();
                 super::unmet(
-                    &super::to_meet(&own, took, &named),
+                    &super::to_meet(&own, took, promised, &named),
                     &ids(answered).collect(),
                     first + 3,
                 )
             });
             assert!(by[0] == by[1] && by[0] == by[2], "{by:?}");
             by[0]
+        };
+        let short = |own: &[(u64, u32)], took, named: &[u32], answered| {
+            short_of(own, (took, false), named, answered)
         };
         // joined by a config that names it with two lost nodes: ABC placed it, and two answer
         assert_eq!(short(&[(0, 0b1_1000_1000)], false, &[0b111], 0b011), None);
@@ -2924,6 +2927,14 @@ mod model_settle_order {
         // a node with a log was one of its config's, and counts itself: one of two, not of three
         assert_eq!(short(&[(0, 0b1001)], true, &[], 0), None);
         assert_eq!(short(&[(0, 0b1011)], true, &[], 0), Some((1, 3)));
+        // one that promised the stream and holds no log counts itself as well
+        let promised =
+            |named: &[u32], answered| short_of(&[(0, 0b1011)], (false, true), named, answered);
+        assert_eq!(promised(&[], 0b001), None);
+        assert_eq!(promised(&[], 0), Some((1, 3)));
+        // and a promise has it wait for no lost node of its config, once a node with a log names
+        // the stream's
+        assert_eq!(promised(&[0b111_0000], 0b011_0000), None);
         // a joiner that a node leaving handed its old log: still by the lists of those it hears
         // (a config of A, itself and G; A names ABCDE, and is the one of it that answers)
         let handed = short(&[(0, 0b100_1001)], true, &[0b11_0111], 0b100_0001);
@@ -5525,6 +5536,27 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         assert_eq!(restored_events(store.path(), s).await, ["a:x", "c:y"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 1);
+    }
+    /// Why: a compacted stream's keys are no dedup ids: an archive that took a key's newer value
+    /// for a copy of the one before would restore the older one.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn the_archive_holds_every_put_of_a_compacted_stream_s_key() {
+        let s = STREAMS[1];
+        let (_dirs, store, a, _b) = pair_with(s, |c| {
+            c.dedup_window_ms = Some(60_000);
+            c.streams.entry(s.into()).or_default().compacted = true;
+        })
+        .await;
+        for w in ["a", "b"] {
+            assert_eq!(
+                a.local.take(&[keyed(s, w, 0, "k")]).await.unwrap(),
+                [Ok(true)]
+            );
+        }
+        a.archive_pass().await.unwrap();
+        a.archive_pass().await.unwrap();
+        assert_eq!(restored_events(store.path(), s).await, ["a:k", "b:k"]);
     }
     /// Why (rule `index`; the diff's mutants): a pass holds its index of the stream's ids from
     /// one log to the next, built once an archive epoch: two writers' copies of one id taken

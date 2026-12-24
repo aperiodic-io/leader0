@@ -29,7 +29,7 @@ impl<A: Addon> LocalNode<A> {
         }
         let mut batch = batch;
         let mut claims = vec![];
-        let compacted = self.compact.contains_key(&batch.id.log.stream);
+        let compacted = self.compacts(&batch.id.log.stream);
         if let Some(d) = g.as_deref_mut().filter(|_| !compacted) {
             self.release_stranded(
                 d,

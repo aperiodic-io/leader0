@@ -1644,7 +1644,7 @@ the nodes the list adds, and off the nodes it leaves out.
   (`PlacementFile::since`, format 3); a node not one of a stream's nodes by one of them
   refuses a promise (`Node::owned_control`).
 - **A node takes the owner's log as it settles, whether it is new to the stream or stays**: of
-  each owned stream it holds some of and whose nodes the list changed, the copies of half or more
+  each owned stream it promised or holds some of and whose nodes the list changed, the copies of half or more
   of the stream's nodes by each list since it last settled (one new to the stream: by
   each list the nodes with an owner's log name too), the best as a hand-off's word
   (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`). A

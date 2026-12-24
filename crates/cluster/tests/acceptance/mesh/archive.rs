@@ -12,7 +12,7 @@ pub fn store(w: &Mesh) -> PathBuf {
 }
 
 #[given(
-    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(, where the nodes keep the control plane)?, archived every second to (a directory|the S3 stand-in)(?: and to the destinations "(\w+)" and "(\w+)")?$"#
+    regex = r#"^a (\d+)-node cluster with (\d+) MiB segments(?: and (\d+) MiB retention)?(?:, where stream "(\w+)" is (compacted))?(, where the nodes keep the control plane)?, archived every second to (a directory|the S3 stand-in)(?: and to the destinations "(\w+)" and "(\w+)")?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn archived_cluster(
@@ -20,6 +20,8 @@ pub async fn archived_cluster(
     n: usize,
     seg_mb: u64,
     retention_mb: String,
+    stream: String,
+    compacted: String,
     control: String,
     to: String,
     one: String,
@@ -31,11 +33,11 @@ pub async fn archived_cluster(
         n,
         seg_mb,
         retention_mb,
+        stream,
         none(),
         none(),
         none(),
-        none(),
-        none(),
+        compacted,
         control,
         none(),
         none(),
