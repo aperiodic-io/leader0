@@ -7,21 +7,30 @@
 # (measured: 30 to 144 minutes, after the 24 to 140 the first had waited). So a long job is split
 # into jobs side by side, each building what it runs from the cache. What a pull request does not touch is left out by `paths`, which take no
 # runner: documentation (as scripts/docs-only.sh has it) runs pr.yml alone, the protocol models
-# models.yml, the perf gate's inputs perf-gate.yml. A push to main runs ci.yml and models.yml whole.
+# models.yml, the perf gate's inputs perf-gate.yml.
+# A push to main runs ci.yml and models.yml whole. A draft pull request runs `lint` alone, in every
+# workflow but pr.yml, and everything once it is marked ready and on each push after; by hand,
+# whole: `gh workflow run ci.yml --ref <branch>`. (The run's name says which it was: skipped jobs
+# leave a draft's run green.)
 name: ci
+run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
     # (the last pattern that matches a file decides; no job here runs the four before the last, and
     # pr.yml, which every change runs, checks them; docs/integrations/ is run as printed by the
     # config suite. scripts/ci-paths.py holds these to docs-only.sh's answers)
     paths: ["**", "!docs/**", "!**.md", "!LICENSE", "!NOTICE", "!crates/models/src/**", "!crates/models/tests/**", "!.github/workflows/pr.yml", "!scripts/train-check.sh", "!scripts/green-since.sh", "!scripts/ci-local.sh", "docs/integrations/**"]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
 concurrency:
-  # (a newer push to the branch, main's too, ends the older run: its change holds the older one's)
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # (a newer push to a branch ends the older run: its change holds the older one's. Main's run is
+  # finished, and of the pushes since only the newest waits: ended, 57 of 59 of main's said nothing)
+  # (a draft's runs are a group of their own: one run again would end the whole run of the same
+  # head, once it is ready)
+  group: ci-${{ github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions: { contents: read }
 env:
   CARGO_TERM_COLOR: always
@@ -35,6 +44,8 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # (`test = false` keeps the acceptance suites out of `--all-targets`)
+      - run: cargo clippy -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings
       - run: scripts/shipped-features.sh
       - if: ${{ !cancelled() }}
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
@@ -53,6 +64,7 @@ jobs:
   # the node's database, what times fsyncs, what `du`, `statvfs` and /sys say). Those, every
   # test that is not formal and every acceptance scenario keep the disk and its fsync.
   test:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -126,6 +138,7 @@ jobs:
 
   # The WAL's and the segment log's real threads under shuttle's scheduler
   shuttle:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -138,6 +151,7 @@ jobs:
   # Kani's proofs, a crate's harnesses two at a time (two have taken 10.7 GB
   # of the runner's 16), in three jobs
   kani:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -165,6 +179,7 @@ jobs:
           [ -z "$failed" ]
 
   fuzz:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env: { FUZZ_SECONDS: 20 }
@@ -213,6 +228,7 @@ jobs:
   # - clients/go: `go test -race ./...`, its integration tests against the node among them (beside
   #   Python's, the shorter job).
   clients:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -273,6 +289,7 @@ jobs:
   # by hand, runs leader0-cluster's. Nor `@lostwrites`, `@disk`, `@upgrade` and the agents' one
   # `@nightly`, which no job runs (there is no rolling upgrade to keep before v1.0).
   acceptance:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -300,6 +317,7 @@ jobs:
   # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and
   # what it sent read back.
   config-suite:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

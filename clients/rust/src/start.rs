@@ -69,6 +69,7 @@ mod model_start {
         for (l, a) in ls.into_iter().zip(answers) {
             let at = match a.clone() {
                 Some((cursor, gaps, taken)) => ControlResp::Cursor {
+                    missed: vec![],
                     cursor: Some(cursor),
                     order: vec![],
                     generation: 0,

@@ -1002,6 +1002,7 @@ mod props_core {
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             },
             before: None,
         }

@@ -15,12 +15,14 @@
 #   acceptance  the feature files the train reaches (scripts/acceptance.py reached)
 # What fails is run again on fewer of the pull requests (a bisection), what failed alone, down to
 # the first that breaks it, or to main itself. A test that fails and then passes on the same train
-# is reported as a flake and breaks nothing.
+# is reported as a flake and breaks nothing. A failure on a full disk is no verdict (exit 2).
 #
 # The last line is `train ok <pr>...` or `train broken by <pr|main>: <stage>: <what>`.
 set -euo pipefail
 self=$(realpath "$0")
 here=$(dirname "$self")
+# (22 GB of the 29 that a train's builds took)
+export CARGO_INCREMENTAL=0
 
 die() { echo "train-check: $1" >&2; exit 2; }
 name() { sed -nE '0,/^name = /s/^name = "(.*)"/\1/p' "$1/Cargo.toml"; }
@@ -62,7 +64,10 @@ acceptance() { # [feature file]...
   # (the ones this point of the train has)
   for f in "$@"; do if [ -e "$f" ]; then files+=("$f"); fi; done
   [ "${#files[@]}" -gt 0 ] || return 0
-  scripts/acceptance.py "${files[@]}" && return
+  # (the tree's own, or this one on a tree older than it)
+  local run=scripts/acceptance.py
+  [ -e "$run" ] || run=$here/acceptance.py
+  "$run" "${files[@]}" && return
   sed -nE 's/^ +Defined: ([^ ]+\.feature):.*/\1/p' "$log" | sort -u | while read -r f; do printf '%s\n' "${files[@]}" | grep -F "$f" || true; done | sort -u > "$dir/failed"
   return 1
 }
@@ -75,6 +80,7 @@ stage() { # <stage> <commit> [what to run alone]...
   log=$dir/$s.log
   : > "$dir/failed"
   (cd "$tree" && "$s" "$@") > "$log" 2>&1 || rc=$?
+  if [ "$rc" != 0 ] && grep -qF 'No space left on device' "$log"; then die "no verdict: the disk was full during $s ($log)"; fi
   return "$rc"
 }
 
@@ -169,6 +175,7 @@ case "$1" in
   metadata) echo '{"name":"leader0-cluster"},{"name":"leader0-node"},{"name":"leader0-a"}' ;;
   check) if has x && has y; then echo "crates/a/f.rs:1:1: error[E0063]: missing field"; exit 1; fi ;;
   nextest)
+    if has full; then echo "io: No space left on device (os error 28)"; echo "        FAIL [   0.1s] (1/2) leader0-a a::t"; exit 100; fi
     if { has slow && has lock; } || { has flaky && [ ! -e "$STUB/flaked" ]; }; then
       touch "$STUB/flaked"; echo "        FAIL [   0.1s] (1/2) leader0-a a::t"; exit 100
     fi ;;
@@ -193,7 +200,8 @@ STUB
   g add -A; g commit -qm base; g push -q origin main
   # a pull request a word, in a file of its own but for the two that conflict
   pr() { g checkout -q -B p main; printf '%s\n' "$2" > "$t/w/crates/a/${3:-$2}"; g add -A; g commit -qm "$2"; g push -qf origin "p:refs/pull/$1/head"; g checkout -q main; }
-  pr 1 fine; pr 2 x; pr 3 other; pr 4 y; pr 5 slow; pr 6 lock; pr 7 flaky; pr 8 left both; pr 9 right both; pr 10 bad; pr 11 worse
+  pr 1 fine; pr 2 x; pr 3 other; pr 4 y; pr 5 slow; pr 6 lock; pr 7 flaky; pr 8 left both; pr 9 right both; pr 10 bad; pr 11 worse; pr 12 full
+  g checkout -q -B p main; g rm -q scripts/acceptance.py; g commit -qm old; g push -qf origin p:refs/pull/13/head; g checkout -q main
   expect() { # <what> <exit> <the last line> <pr>...
     local case=$1 want=$2 line=$3
     shift 3
@@ -212,6 +220,10 @@ STUB
   # (what is run again is the test that failed, alone)
   [ "$(tail -n 1 "$t/ran" | grep -v leader0-cluster | grep -c -- '-p leader0-a .*package(leader0-a) & test(=a::t)')" = 1 ] || { echo "FAIL the bisection ran more than the test that failed"; cat "$t/ran"; exit 1; }
   expect "two that fail a scenario together" 1 "train broken by 11: acceptance: crates/a/a.feature" 10 11 1
+  expect "a tree older than scripts/acceptance.py" 0 "train ok 1 13" 1 13
+  grep -q 'scenarios crates/a/a.feature' "$t/ran" || { echo "FAIL no scenario ran on the older tree"; exit 1; }
+  # (the machine's fault, and no pull request's)
+  expect "a full disk" 2 "train-check: no verdict: the disk was full during lib ($t/train/lib.log)" 1 12
   expect "a conflict" 1 "train broken by 9: merge: conflicts in crates/a/both" 1 8 9 3
   expect "a flake" 0 "train ok 7 1" 7 1
   grep -q '^lib flaked: leader0-a a::t$' <<< "$out" || { echo "FAIL the flake is not named"; exit 1; }

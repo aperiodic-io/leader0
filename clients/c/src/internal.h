@@ -26,7 +26,7 @@ enum {
 };
 
 /* the peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go) */
-#define PEER_PROTOCOL 16u
+#define PEER_PROTOCOL 17u
 #define OLDEST_PEER_PROTOCOL 9u
 #define MAX_FRAME_BYTES (16u << 20)
 #define MAX_BATCH_BYTES (8u << 20)

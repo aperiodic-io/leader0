@@ -130,6 +130,7 @@ mod model_list_pull {
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
+            keys: Default::default(),
         }
     }
 

@@ -90,7 +90,8 @@ in the pull request.
 
 | What | Command |
 |---|---|
-| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
+| What CI would run, before it does | `scripts/ci-local.sh` (the committed branch against its merge base: lint, the tests of what the diff reaches, the formal gate, shuttle, the scenarios it reaches, the models where they changed; `--full` for every crate and scenario; `scripts/ci-local.sh lint tests` for some of it) |
+| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings` (`--all-targets` leaves the acceptance suites out) |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
 | Acceptance scenarios | `scripts/acceptance.py` builds what they run against and runs every suite as CI does; `scripts/acceptance.py node` (or `cluster`, `agents`) one suite, `scripts/acceptance.py <file.feature>...` those files. By tag: `cargo test -p leader0-cluster --test acceptance -- --tags '@storage'` after `scripts/acceptance.py --build` (`LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones; the agents' are `-p leader0-acceptance-agents`) |
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
@@ -103,6 +104,7 @@ in the pull request.
 | Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` jobs each build both sides (the merge base's kept per base) and run a third of the rows (`--shard k/3`) |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
 | Several pull requests merged as one | `scripts/train-check.sh <pr>...` (merges them onto main in order in a worktree of its own, compiles, runs the unit tests and the scenarios they reach, and names the first that breaks the rest) |
+| Whether a pull request's CI is still good after a merge of main | `scripts/green-since.sh <pr>` (its last green head, and whether main alone came in since; needs `gh`) |
 | Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
 
 ## Invariants you must not break
@@ -173,5 +175,15 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
   `perf-gate` jobs' numbers (each compares the pull request with its merge base on one runner;
   they run when a crate the nodes or the bench are built from, `clients/go`, `clients/rust`,
   `bench/perf-gate`, `Cargo.*` or the toolchain change, and on a pull request labelled `perf`).
-- Every CI job is green. The diff's mutants (`scripts/mutants.sh`) are run by the author and the
+- **A pull request is a draft until `scripts/ci-local.sh` passes on its head.** Paste the summary
+  the script prints into the description: it names the commit and the merge base it is of, so run
+  it again after a push. Then mark it ready. CI's runners are few and shared: a draft runs `lint`
+  (which compiles everything, the acceptance suites too) and the `pr` job alone; a ready pull
+  request runs every job, and again whole on each push. To run a draft's branch whole, ask for it:
+  `gh workflow run ci.yml --ref <branch>` (`models.yml`, `perf-gate.yml` and `release.yml` too).
+- Merge main into a pull request only for a conflict or for something on main that it needs.
+- It merges once every job is green on its head, run while it was ready. A head that differs from
+  such a one by a merge of main alone, with no conflict resolved by hand, needs only a check of
+  the merge.
+- The diff's mutants (`scripts/mutants.sh`) are run by the author and the
   result is in the pull request, each missed mutant given a test or a reason.
