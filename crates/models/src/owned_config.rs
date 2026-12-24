@@ -469,10 +469,14 @@ impl OwnedConfig {
         if s.established[1] {
             (s.adopted[1], s.heard[1]) = (0, 0);
         }
-        // (once the last claim owns the stream no promise is left: the chains and the owner's
-        // logs are read only by a promise, and by a settle that copies them into each other)
+        // (once the last claim owns the stream no promise is left: the chains, and the owner's
+        // logs but where a settle counts those it hears of (`settle_hears`), are read only by a
+        // promise, and by a settle that copies them into each other)
         if s.owns[CLAIMS - 1] {
-            (s.chain, s.olog) = ([0; N], 0);
+            s.chain = [0; N];
+            if !self.r.settle_hears {
+                s.olog = 0;
+            }
         }
         // (the append's progress, once acknowledged: it needs `!x_acked`)
         if s.x_acked {
@@ -630,7 +634,8 @@ impl OwnedConfig {
                 }
                 let last = self.lists.len() - 1;
                 let leavers = self.members() & !self.lists[last];
-                let left = (0..N).all(|j| leavers & 1 << j == 0 || t.list[j] as usize == last);
+                let left = (0..N)
+                    .all(|j| (leavers & !s.released) & 1 << j == 0 || t.list[j] as usize == last);
                 if self.goal && left && s.promised[1] == 0 && !s.owns[1] {
                     t.left_first = true;
                 }
@@ -1500,6 +1505,37 @@ mod tests {
         }
     }
 
+    /// Why: `forget_dead` clears only what nothing reads any more. A settle by the code's rule
+    /// (`settle_hears`) counts the owner's logs it hears of after the last claim owns the stream
+    /// too: with them cleared, one that must wait would go.
+    #[test]
+    fn a_settle_still_waits_for_the_owner_s_logs_in_the_canonical_form() {
+        let mut m = model(SHRINK_HALF_S, Start::Claimed, CODE);
+        m.downs = 0b1100;
+        let mut s = State::default();
+        (s.list, s.down, s.olog) = ([1; N], 0b1100, 0b0010);
+        (s.since[0], s.owns, s.established) = (1, [true; 2], [true; 2]);
+        let settles = |s: &State| succ(&m, s).iter().any(|t| t.since == [0; N]);
+        assert!(
+            !settles(&s),
+            "half of the list before, itself without the log"
+        );
+        assert!(!settles(&m.canonicalize(s)));
+    }
+
+    /// Why: a node released went by the last list, so it counts among those that left first
+    /// (`goal`'s check) though its list is cleared in the canonical form.
+    #[test]
+    fn a_released_node_counts_as_one_that_left_first() {
+        let mut m = model(SHRINK_HALF_S, Start::Claimed, ALL);
+        m.goal = true;
+        let mut s = State::default();
+        (s.list, s.released) = ([1, 1, 0, 1, 0], 0b1000);
+        for s in [s, m.canonicalize(s)] {
+            assert!(succ(&m, &s).iter().any(|t| t.left_first), "{s:?}");
+        }
+    }
+
     /// Why: a node is new to the stream by a list it went by since it settled, not by one it did
     /// not, and by any of them, the first or a later.
     #[test]
@@ -2119,9 +2155,9 @@ mod tests {
         ("owned_config/MC_owned_config_code_shrink_single", 5641),
         (
             "owned_config/MC_owned_config_code_shrink_five_writer",
-            28674,
+            29530,
         ),
-        ("owned_config/MC_owned_config_copies_unpulled_writer", 30492),
+        ("owned_config/MC_owned_config_copies_unpulled_writer", 31383),
         ("owned_config/MC_owned_config_copies_unpulled_single", 5705),
         ("owned_config/MC_owned_config_holders_silent", 234),
     ];
@@ -2150,7 +2186,7 @@ mod tests {
         ("owned_config/MC_owned_config_code_shrink_five", 589682),
         (
             "owned_config/MC_owned_config_code_shrink_five_writer_old",
-            357271,
+            364927,
         ),
         ("owned_config/MC_owned_config_copies_unpulled", 623882),
     ];
