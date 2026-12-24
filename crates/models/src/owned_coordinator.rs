@@ -450,7 +450,7 @@ mod tests {
     /// bound or a rule changes the count even where no invariant notices.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        let states = [2_613_083, 6_687, 496_386, 12_668];
+        let states = [2_613_083, 8, 15, 10];
         for (c, n) in cases().into_iter().zip(states) {
             let r = (c.run)();
             assert_eq!((r.violated, r.distinct), (c.expect, n), "{}", c.name);

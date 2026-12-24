@@ -73,6 +73,7 @@ fn self_test(root: &Path) -> ExitCode {
         run: || CheckResult {
             distinct: 2,
             violated: None,
+            ..Default::default()
         },
     };
     let fail_case = Case {
@@ -84,6 +85,7 @@ fn self_test(root: &Path) -> ExitCode {
         run: || CheckResult {
             distinct: 2,
             violated: Some("Inv"),
+            ..Default::default()
         },
     };
     let expect_ok = Case {
@@ -95,6 +97,7 @@ fn self_test(root: &Path) -> ExitCode {
         run: || CheckResult {
             distinct: 2,
             violated: Some("Inv"),
+            ..Default::default()
         },
     };
     let expect_miss = Case {
@@ -106,6 +109,7 @@ fn self_test(root: &Path) -> ExitCode {
         run: || CheckResult {
             distinct: 2,
             violated: None,
+            ..Default::default()
         },
     };
     let empty_case = Case {
@@ -117,6 +121,7 @@ fn self_test(root: &Path) -> ExitCode {
         run: || CheckResult {
             distinct: 0,
             violated: None,
+            ..Default::default()
         },
     };
     let (ok, msg) = run_case(&empty_case, root, Some(&tmp));
@@ -131,6 +136,24 @@ fn self_test(root: &Path) -> ExitCode {
         .expect("run with an unmatched filter");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no model cases selected"));
+
+    // (an audit looks at every case: a pass kept by a check audits nothing)
+    let passes = tmp.join("passes");
+    let cached = |audit: &str| {
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["pr", "MC_"])
+            .env("SHARD", "0/2000")
+            .env("MODELS_CACHE_DIR", &passes)
+            .env("AUDIT", audit)
+            .output()
+            .expect("run a case");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).contains("cached ")
+    };
+    assert_eq!(
+        [cached("0"), cached("0"), cached("1")],
+        [false, true, false]
+    );
 
     let (ok, msg) = run_case(&pass_case, root, Some(&tmp));
     assert!(ok && msg.starts_with("ok "), "expected cold ok, got: {msg}");
@@ -202,7 +225,7 @@ pub fn run(root: &Path, cases: Vec<Case>) -> ExitCode {
     };
 
     let cache_dir = env::var_os("MODELS_CACHE_DIR")
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !checker::auditing())
         .map(PathBuf::from);
     if let Some(ref dir) = cache_dir
         && let Err(e) = fs::create_dir_all(dir)
@@ -314,6 +337,7 @@ mod tests {
             run: || CheckResult {
                 distinct: 1,
                 violated: None,
+                ..Default::default()
             },
         };
         assert_cases(&root, &[case()], &[("other", 1, 1)]);

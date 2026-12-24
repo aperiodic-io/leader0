@@ -726,20 +726,20 @@ mod tests {
         assert_eq!(reply, 0b101);
     }
 
-    /// Each `pr` case's states, pinned (the checker is a serial BFS, so a failing case's count to
-    /// its counterexample is fixed too): a step, a rule or the symmetry reduction changed changes
-    /// them, as a mutant of `next` or `canonicalize` does without changing a verdict.
+    /// Each `pr` case's states, pinned (a failing case's is the length of the shortest run that
+    /// breaks it): a step, a rule or the symmetry reduction changed changes
+    /// a passing case's, as a mutant of `next` or `canonicalize` does without changing a verdict.
     const DISTINCT: [(&str, usize); 10] = [
         ("owned_skew/MC_owned_skew_raise", 46973),
-        ("owned_skew/MC_owned_skew_raise_no_lists", 71010),
+        ("owned_skew/MC_owned_skew_raise_no_lists", 19),
         ("owned_skew/MC_owned_skew_raise_retained", 70649),
         ("owned_skew/MC_owned_skew_shrink", 77591),
-        ("owned_skew/MC_owned_skew_shrink_no_lists", 85170),
+        ("owned_skew/MC_owned_skew_shrink_no_lists", 14),
         ("owned_skew/MC_owned_skew_shrink_two", 1771420),
-        ("owned_skew/MC_owned_skew_release_early", 36470),
+        ("owned_skew/MC_owned_skew_release_early", 8),
         ("owned_skew/MC_owned_skew_crash", 64978),
         ("owned_skew/MC_owned_chain", 81977),
-        ("owned_skew/MC_owned_chain_skips", 79216),
+        ("owned_skew/MC_owned_chain_skips", 13),
     ];
 
     /// Every config the checker's `pr` run takes (`cases()`), as the other models' tests do: the

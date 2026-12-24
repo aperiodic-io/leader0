@@ -226,7 +226,7 @@ mod tests {
             r.distinct
         };
         let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
-        assert_eq!(distinct, [2_236, 853, 311, 270, 32, 242]);
+        assert_eq!(distinct, [2_236, 10, 7, 7, 4, 7]);
     }
 
     /// Steps no case's outcome or count shows: a connection's room holds `ROOM` answers, and an

@@ -1250,21 +1250,21 @@ mod tests {
             // finds, and keeps the verdict changes these)
             let pinned = [
                 ("client/MC_pipeline", 4269),
-                ("client/MC_pipeline_new_bytes", 589),
-                ("client/MC_pipeline_gives_up", 786),
+                ("client/MC_pipeline_new_bytes", 6),
+                ("client/MC_pipeline_gives_up", 7),
                 ("client/MC_pipeline_refused_alone", 34),
-                ("client/MC_pipeline_same_epoch", 14),
-                ("client/MC_pipeline_refused", 77),
-                ("client/MC_pipeline_refused_after_unknown", 56),
+                ("client/MC_pipeline_same_epoch", 7),
+                ("client/MC_pipeline_refused", 7),
+                ("client/MC_pipeline_refused_after_unknown", 7),
                 ("client/MC_pipeline_refusals", 9642),
                 ("client/MC_pipeline_refusals_once", 5856),
-                ("client/MC_pipeline_refusals_any_order", 2405),
-                ("client/MC_pipeline_refusals_younger_acked", 1296),
-                ("client/MC_pipeline_refusals_sure", 1390),
+                ("client/MC_pipeline_refusals_any_order", 7),
+                ("client/MC_pipeline_refusals_younger_acked", 7),
+                ("client/MC_pipeline_refusals_sure", 7),
                 ("client/MC_coalesce", 576),
-                ("client/MC_coalesce_unsealed", 139),
-                ("client/MC_coalesce_any_join", 100),
-                ("client/MC_coalesce_split_hold", 82),
+                ("client/MC_coalesce_unsealed", 6),
+                ("client/MC_coalesce_any_join", 6),
+                ("client/MC_coalesce_split_hold", 6),
             ];
             if let Some((_, n)) = pinned.iter().find(|(name, _)| *name == c.name) {
                 assert_eq!(r.distinct, *n, "{}: the states it reaches", c.name);

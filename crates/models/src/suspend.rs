@@ -350,9 +350,7 @@ mod tests {
     /// it could not, may break no invariant.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        let reached = [
-            16156, 14554, 19761, 3861, 6880, 5825, 6699, 7917, 8534, 7490, 155,
-        ];
+        let reached = [16156, 18, 15, 7, 9, 9, 10, 10, 10, 11, 3];
         let mut got = vec![];
         for c in cases() {
             let r = (c.run)();

@@ -819,9 +819,11 @@ pub fn cases() -> Vec<Case> {
         case("repairskip/MC_c1_safe", None, false, || {
             check_safety(&Filter::Safe)
         }),
+        // (it breaks `Hidden` too, `server_only_filtering_hides_a_batch`: the search names the
+        // first it meets)
         case(
             "repairskip/MC_c1_server_only",
-            Some("Hidden"),
+            Some("OmittedDuringMove"),
             false,
             || check_safety(&Filter::ServerOnly),
         ),
@@ -1204,6 +1206,15 @@ pub fn cases() -> Vec<Case> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why: `MC_c1_server_only` is there for a batch missed, and names the page left out during
+    /// the move, which it meets first and which alone loses nothing.
+    #[test]
+    fn server_only_filtering_hides_a_batch() {
+        let hides = |f| check_safety(&crate::checker::Steps(f)).violated;
+        assert_eq!(hides(Filter::ServerOnly), Some("Hidden"));
+        assert_eq!(hides(Filter::Safe), None);
+    }
 
     #[test]
     fn c1_losing_either_message_retries_without_advancing() {

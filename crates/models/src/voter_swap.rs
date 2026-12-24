@@ -353,7 +353,7 @@ impl FairModel for Swap {
     }
 }
 
-/// Both checkers: the liveness one follows no `check_step`.
+/// Both checkers: the liveness one knows no states alike.
 fn run(m: Swap) -> CheckResult {
     let safe = check_safety(&m);
     match safe.violated {
@@ -444,12 +444,7 @@ mod tests {
                 r.distinct
             })
             .collect();
-        assert_eq!(
-            got,
-            [
-                65_832, 607_106, 44_918, 3_966, 611, 139, 5_708, 47_292, 65_548
-            ]
-        );
+        assert_eq!(got, [65_832, 607_106, 44_918, 3, 5, 4, 6, 3, 5]);
     }
 
     /// Why (mutants): what no config's outcome or count shows. A voter that rejoins and is gone

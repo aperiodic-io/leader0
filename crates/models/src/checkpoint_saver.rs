@@ -449,14 +449,14 @@ mod tests {
         let want = [
             ("checkpoint_saver/MC_saver", 780496),
             ("checkpoint_saver/MC_saver_shared", 1652715),
-            ("checkpoint_saver/MC_saver_no_expect", 689),
-            ("checkpoint_saver/MC_saver_judged_once", 105337),
-            ("checkpoint_saver/MC_saver_rest_not_judged", 290375),
-            ("checkpoint_saver/MC_saver_any_id", 379957),
-            ("checkpoint_saver/MC_saver_no_id", 845),
-            ("checkpoint_saver/MC_saver_early_writes_lost", 3086),
-            ("checkpoint_saver/MC_saver_parts_lost", 948),
-            ("checkpoint_saver/MC_saver_no_floor", 98066),
+            ("checkpoint_saver/MC_saver_no_expect", 5),
+            ("checkpoint_saver/MC_saver_judged_once", 8),
+            ("checkpoint_saver/MC_saver_rest_not_judged", 9),
+            ("checkpoint_saver/MC_saver_any_id", 9),
+            ("checkpoint_saver/MC_saver_no_id", 5),
+            ("checkpoint_saver/MC_saver_early_writes_lost", 6),
+            ("checkpoint_saver/MC_saver_parts_lost", 5),
+            ("checkpoint_saver/MC_saver_no_floor", 8),
         ];
         for (c, (name, distinct)) in cases().iter().zip(want) {
             let r = (c.run)();

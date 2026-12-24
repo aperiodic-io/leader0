@@ -240,12 +240,17 @@ pub fn cases() -> Vec<Case> {
         case("list_pull/MC_list_pull_old_asker", None, || {
             run(ListPull { old: 0b001, ..ALL })
         }),
-        case("list_pull/MC_list_pull_hash_alone", Some("Missed"), || {
-            run(ListPull {
-                version: false,
-                ..ALL
-            })
-        }),
+        // (it breaks `Missed` too, `the_hash_alone_misses_a_list`: the search names the first)
+        case(
+            "list_pull/MC_list_pull_hash_alone",
+            Some("Overheard"),
+            || {
+                run(ListPull {
+                    version: false,
+                    ..ALL
+                })
+            },
+        ),
         case("list_pull/MC_list_pull_no_addrs", Some("Missed"), || {
             run(ListPull {
                 addrs: false,
@@ -285,6 +290,19 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    /// Why: `MC_list_pull_hash_alone` is there for a list missed, and names the one heard too
+    /// new, which it meets first.
+    #[test]
+    fn the_hash_alone_misses_a_list() {
+        let misses = |m| check_safety(&crate::checker::Steps(m)).violated;
+        let hash_alone = ListPull {
+            version: false,
+            ..ALL
+        };
+        assert_eq!(misses(hash_alone), Some("Missed"));
+        assert_eq!(misses(ALL), None);
+    }
+
     /// The design holds and each rule is needed, each over as many states as its steps make: a
     /// step or an invariant that changes changes a count.
     #[test]
@@ -295,10 +313,7 @@ mod tests {
             r.distinct
         };
         let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
-        assert_eq!(
-            distinct,
-            [150_395, 103_490, 21_141, 952, 1_635, 3_762, 2_288, 2_081]
-        );
+        assert_eq!(distinct, [150_395, 103_490, 21_141, 5, 6, 5, 6, 6]);
     }
 
     /// A peer of the release before sends its list to an ask that names the very one it has.

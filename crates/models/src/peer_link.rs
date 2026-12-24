@@ -211,6 +211,6 @@ mod tests {
             r.distinct
         };
         let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
-        assert_eq!(distinct, [1_378, 28, 32, 16, 16, 5]);
+        assert_eq!(distinct, [1_378, 5, 5, 4, 4, 3]);
     }
 }

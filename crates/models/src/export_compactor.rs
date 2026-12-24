@@ -455,20 +455,20 @@ mod tests {
             .collect();
         let want = vec![
             ("export_compactor/MC_compactor", 38435),
-            ("export_compactor/MC_compactor_reaches_the_end", 1837),
-            ("export_compactor/MC_compactor_no_floor_said", 1170),
-            ("export_compactor/MC_compactor_keeps_deleted", 5900),
-            ("export_compactor/MC_compactor_no_floor_check", 12670),
-            ("export_compactor/MC_compactor_no_min_tag", 1284),
-            ("export_compactor/MC_compactor_no_repair", 1284),
-            ("export_compactor/MC_compactor_followed_once", 1008),
-            ("export_compactor/MC_compactor_no_live_check", 1841),
-            ("export_compactor/MC_compactor_overwrite", 486),
+            ("export_compactor/MC_compactor_reaches_the_end", 16),
+            ("export_compactor/MC_compactor_no_floor_said", 15),
+            ("export_compactor/MC_compactor_keeps_deleted", 19),
+            ("export_compactor/MC_compactor_no_floor_check", 21),
+            ("export_compactor/MC_compactor_no_min_tag", 15),
+            ("export_compactor/MC_compactor_no_repair", 15),
+            ("export_compactor/MC_compactor_followed_once", 14),
+            ("export_compactor/MC_compactor_no_live_check", 15),
+            ("export_compactor/MC_compactor_overwrite", 12),
             ("export_compactor/MC_node_merges", 161562),
-            ("export_compactor/MC_node_merges_keeps_deleted", 8844),
-            ("export_compactor/MC_node_merges_no_floor_check", 32963),
-            ("export_compactor/MC_node_merges_no_min_tag", 4130),
-            ("export_compactor/MC_node_merges_no_repair", 4130),
+            ("export_compactor/MC_node_merges_keeps_deleted", 19),
+            ("export_compactor/MC_node_merges_no_floor_check", 21),
+            ("export_compactor/MC_node_merges_no_min_tag", 16),
+            ("export_compactor/MC_node_merges_no_repair", 16),
         ];
         assert_eq!(got, want);
     }

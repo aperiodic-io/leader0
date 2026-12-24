@@ -1,25 +1,29 @@
 //! Explicit-state model checker for Leader0's protocol models.
 //!
-//! Replaces TLC's JVM interpreter with compiled Rust BFS over compact states:
+//! The search is klaw's (`Walk` is a model as its machine); a model is ours:
 //! - Safety invariants (`check_inv`, including `~ENABLED Next` via `has_next`)
 //! - Action properties (`check_step`, e.g. `[][P(s, s')]_vars`)
 //! - Symmetry canonicalization (`canonicalize`)
-//! - Weak-fairness liveness (`<>[]P`) via Tarjan's SCC over the reachable graph
+//! - Weak-fairness liveness (`<>[]P`)
+//! - The shortest run that breaks a promise (`CheckResult::trace`)
 //! - Content-addressed pass caching (`MODELS_CACHE_DIR`)
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::fs;
 use std::hash::Hash;
 use std::path::Path;
 
 /// Outcome of checking a single model configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckResult {
+    /// The states it reached; of a config that breaks a promise, the states of the run that does
+    /// (`trace`): a shortest one, but for a liveness promise, whose run goes the shortest way to
+    /// a cycle that need not be the shortest.
     pub distinct: usize,
     pub violated: Option<&'static str>,
+    /// The run that broke `violated`, a state a line; empty if none did.
+    pub trace: String,
 }
 
 /// A finite-state safety (and optional action-property) model.
@@ -30,10 +34,11 @@ pub trait Model: Sized {
     fn next(&self, state: &Self::State, out: &mut Vec<Self::State>);
 
     /// The state that stands for `state` and every state like it: two states of one canonical
-    /// form are searched once. The search goes on from the canonical form, so what this changes
-    /// must be what no action or invariant can tell: nodes alike renamed, a field nothing reads
-    /// any more cleared. A rule of the protocol belongs in `next`: one kept here alone is a rule
-    /// of the search, and a form that forgets something still read hides the states behind it.
+    /// form are searched once, the first found. The search goes on from the state as it was made,
+    /// so what this changes must be what no action or invariant can tell: nodes alike renamed, a
+    /// field nothing reads any more cleared. A rule of the protocol belongs in `next`: one kept
+    /// here alone is not a rule, and a form that forgets something still read hides the states
+    /// behind it (`AUDIT=1` looks for one).
     fn canonicalize(&self, state: Self::State) -> Self::State {
         state
     }
@@ -47,64 +52,170 @@ pub trait Model: Sized {
     }
 }
 
-/// Exhaustive BFS safety + action-property checker.
-pub fn check_safety<M: Model>(model: &M) -> CheckResult {
-    // (the states seen, by fingerprint: a state whole is what a model's memory is, 8 GiB at
-    // owned/MC_owned_retention's 33M, over a CI runner's 7)
-    let mut seen: FxHashSet<u128> = FxHashSet::default();
-    let mut queue: VecDeque<M::State> = VecDeque::new();
-    let mut next_buf: Vec<M::State> = Vec::new();
+/// A model as klaw's machine: at `state`, or before the start (None, whose steps are the model's
+/// initial states: klaw starts from one state). `next`: the model's steps, each with the fair
+/// actions it is.
+struct Walk<'m, M: Model> {
+    model: &'m M,
+    state: Option<M::State>,
+    next: Next<M>,
+}
 
-    for s in model.init() {
-        let cs = model.canonicalize(s);
-        if seen.insert(fingerprint(&cs)) {
-            queue.push_back(cs);
-        }
-    }
+type Next<M> = fn(&M, &<M as Model>::State, &mut Vec<(<M as Model>::State, u64)>);
 
-    while let Some(state) = queue.pop_front() {
-        next_buf.clear();
-        model.next(&state, &mut next_buf);
-        let has_next = !next_buf.is_empty();
+/// A step to `0`, as the fair action `1` (`PLAIN`: none).
+#[derive(Clone, Debug)]
+struct To<S>(S, u8);
 
-        if let Err(inv) = model.check_inv(&state, has_next) {
-            return CheckResult {
-                distinct: seen.len(),
-                violated: Some(inv),
-            };
-        }
+const PLAIN: u8 = 64;
 
-        for ns in next_buf.drain(..) {
-            if let Err(inv) = model.check_step(&state, &ns) {
-                return CheckResult {
-                    distinct: seen.len(),
-                    violated: Some(inv),
-                };
-            }
-            let cns = model.canonicalize(ns);
-            if seen.insert(fingerprint(&cns)) {
-                queue.push_back(cns);
-            }
-        }
-    }
-
-    CheckResult {
-        distinct: seen.len(),
-        violated: None,
+impl<M: Model> Clone for Walk<'_, M> {
+    fn clone(&self) -> Self {
+        let state = self.state.clone();
+        Self { state, ..*self }
     }
 }
 
-/// A state's fingerprint: 128 bits, a SipHash and an FxHash of it side by side (two unlike
-/// hashes, so their collisions are not the same states'), as TLC keeps 64 bits. Two states of
-/// one print would have the second taken as seen and its successors not explored: with n
-/// states, a chance of about n²/2^129 if the halves were independent (1e-24 at 33M); TLC's 64
-/// bits give about n²/2^65.
-fn fingerprint<S: Hash>(s: &S) -> u128 {
-    use std::hash::{BuildHasher, DefaultHasher, Hasher};
-    let mut sip = DefaultHasher::new();
-    s.hash(&mut sip);
-    let fx = rustc_hash::FxBuildHasher.hash_one(s);
-    ((sip.finish() as u128) << 64) | fx as u128
+impl<M: Model> PartialEq for Walk<'_, M> {
+    fn eq(&self, of: &Self) -> bool {
+        self.state == of.state
+    }
+}
+
+impl<M: Model> Eq for Walk<'_, M> {}
+
+impl<M: Model> Hash for Walk<'_, M> {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.state.hash(h);
+    }
+}
+
+impl<M: Model> klaw::Machine for Walk<'_, M> {
+    type Event = To<M::State>;
+    type Output = ();
+
+    fn step(&mut self, to: To<M::State>, _: &mut Vec<()>) -> Result<(), klaw::Disabled> {
+        self.state = Some(to.0);
+        Ok(())
+    }
+
+    fn invariant(&self) -> Result<(), &'static str> {
+        let Some(s) = &self.state else { return Ok(()) };
+        self.model.check_inv(s, true)
+    }
+}
+
+impl<M: Model> klaw::Explore for Walk<'_, M> {
+    fn events(&self, out: &mut Vec<To<M::State>>) {
+        let Some(at) = &self.state else {
+            out.extend(self.model.init().into_iter().map(|s| To(s, PLAIN)));
+            return;
+        };
+        let mut next = Vec::new();
+        (self.next)(self.model, at, &mut next);
+        for (s, fair) in next {
+            // (a step that changes nothing is no fair action's: `WF_vars(A)`)
+            let fair = if s == *at { 0 } else { fair };
+            let mut of = (0..PLAIN).filter(|i| fair & 1 << i != 0);
+            let first = of.next().unwrap_or(PLAIN);
+            out.extend(of.map(|i| To(s.clone(), i)));
+            out.push(To(s, first));
+        }
+    }
+
+    fn transition(&self, to: &To<M::State>, _: &Self, _: &[()]) -> Result<(), &'static str> {
+        let Some(s) = &self.state else { return Ok(()) };
+        self.model.check_step(s, &to.0)
+    }
+
+    /// (a state with no step)
+    fn quiet(&self) -> Result<(), &'static str> {
+        let Some(s) = &self.state else { return Ok(()) };
+        self.model.check_inv(s, false)
+    }
+}
+
+impl<M: FairModel> klaw::Fair for Walk<'_, M> {
+    type Class = u8;
+
+    fn fairness(&self, to: &To<M::State>) -> Option<u8> {
+        (to.1 < PLAIN).then_some(to.1)
+    }
+
+    fn strong(_: &u8) -> bool {
+        false
+    }
+}
+
+/// Whether a run also checks the models' own contracts (`AUDIT=1`, klaw's `audit`): that states
+/// of one canonical form keep the same promises and go on alike. It keeps every state whole and
+/// takes many times a check's time and memory. A panic is its finding: a form that hides
+/// something, or one that is not the same for all states alike (`OwnedLists`: more states, none
+/// missed).
+fn audited<S, C, G, M: klaw::Machine>(
+    c: klaw::Checker<M, S, C, G>,
+    audit: bool,
+) -> klaw::Checker<M, S, C, G> {
+    match audit {
+        true => c.audit(),
+        false => c,
+    }
+}
+
+/// `AUDIT=1` (the runner then keeps and takes no pass: a cached one audits nothing).
+pub(crate) fn auditing() -> bool {
+    std::env::var_os("AUDIT").is_some_and(|v| v == "1")
+}
+
+fn result<M: Model>(r: Result<klaw::Stats, klaw::Error<Walk<'_, M>>>) -> CheckResult {
+    let v = match r {
+        Ok(stats) => {
+            return CheckResult {
+                distinct: stats.distinct - 1, // (the one before the start)
+                ..Default::default()
+            };
+        }
+        Err(e) => e.into_violation().expect("no bound was set"),
+    };
+    let mut trace = String::new();
+    let cycle = v.cycle.as_deref();
+    for (i, to) in v.trace.events.iter().enumerate() {
+        trace += &format!("  {i}: {:?}\n", to.0);
+    }
+    if let Some(cycle) = cycle {
+        trace += "  then for ever:\n";
+        cycle
+            .iter()
+            .for_each(|to| trace += &format!("  {:?}\n", to.0));
+        if cycle.is_empty() {
+            trace += "  (no step)\n";
+        }
+    }
+    CheckResult {
+        distinct: v.trace.events.len() + cycle.map_or(0, <[_]>::len),
+        violated: Some(v.rule),
+        trace,
+    }
+}
+
+/// Checks the invariants in every state the model reaches, and the action properties on every
+/// step, breadth first.
+pub fn check_safety<M: Model>(model: &M) -> CheckResult {
+    safety(model, auditing())
+}
+
+fn safety<M: Model>(model: &M, audit: bool) -> CheckResult {
+    let walk = Walk {
+        model,
+        state: None,
+        next: |model, state, out| {
+            let mut next = Vec::new();
+            model.next(state, &mut next);
+            out.extend(next.into_iter().map(|s| (s, 0)));
+        },
+    };
+    let form = |w: &Walk<'_, M>| w.state.clone().map(|s| w.model.canonicalize(s));
+    result(audited(klaw::checker(walk), audit).canonical(form).check())
 }
 
 /// A model with weak-fairness liveness `<>[]goal` under weak fairness of `num_fair_actions`
@@ -125,186 +236,27 @@ pub trait FairModel: Model {
     fn goal(&self, state: &Self::State) -> bool;
 }
 
-/// Exhaustive BFS + Tarjan SCC checker for safety invariants and `<>[]goal` under weak fairness.
+/// Checks the invariants and `<>[]goal` under weak fairness. Every state is one of its own: a
+/// cycle of canonical forms need not be a cycle of states, so `canonicalize` is not used.
 pub fn check_liveness<M: FairModel>(model: &M) -> CheckResult {
-    let n_fair = model.num_fair_actions();
-    assert!(
-        n_fair <= 64,
-        "at most 64 weak-fairness action families supported"
-    );
-    let all_fair: u64 = if n_fair == 64 {
-        u64::MAX
-    } else {
-        (1u64 << n_fair) - 1
+    let walk = Walk {
+        model,
+        state: None,
+        next: |model, state, out| {
+            model.next_fair(state, out);
+            // (an action of its own for the search would be one more kind of run it lets off)
+            let of = |fair: u64| fair.checked_shr(model.num_fair_actions() as u32);
+            assert!(
+                out.iter().all(|to| of(to.1).unwrap_or(0) == 0),
+                "a fair action past the last"
+            );
+        },
     };
-
-    let mut ids: FxHashMap<M::State, usize> = FxHashMap::default();
-    let mut states: Vec<M::State> = Vec::new();
-    let mut adj: Vec<Vec<(usize, u64)>> = Vec::new();
-    let mut enabled: Vec<u64> = Vec::new();
-    let mut goals: Vec<bool> = Vec::new();
-
-    for s in model.init() {
-        let cs = model.canonicalize(s);
-        if let std::collections::hash_map::Entry::Vacant(e) = ids.entry(cs.clone()) {
-            let id = states.len();
-            e.insert(id);
-            states.push(cs);
-        }
-    }
-
-    let mut buf: Vec<(M::State, u64)> = Vec::new();
-    let mut cur = 0usize;
-    while cur < states.len() {
-        buf.clear();
-        let state = states[cur].clone();
-        model.next_fair(&state, &mut buf);
-        let has_next = !buf.is_empty();
-
-        if let Err(inv) = model.check_inv(&state, has_next) {
-            return CheckResult {
-                distinct: states.len(),
-                violated: Some(inv),
-            };
-        }
-
-        let mut edges = Vec::with_capacity(buf.len());
-        let mut enabled_mask = 0;
-        for (ns, mask) in buf.drain(..) {
-            if let Err(inv) = model.check_step(&state, &ns) {
-                return CheckResult {
-                    distinct: states.len(),
-                    violated: Some(inv),
-                };
-            }
-            // Weak fairness `WF_vars(A)` requires non-stuttering `<<A>>_vars` (`ns != state`).
-            let effective_mask = if ns == state { 0 } else { mask };
-            enabled_mask |= effective_mask;
-            let cns = model.canonicalize(ns);
-            let nid = match ids.get(&cns) {
-                Some(&id) => id,
-                None => {
-                    let id = states.len();
-                    ids.insert(cns.clone(), id);
-                    states.push(cns);
-                    id
-                }
-            };
-            edges.push((nid, effective_mask));
-        }
-
-        enabled.push(enabled_mask);
-        goals.push(model.goal(&state));
-        adj.push(edges);
-        cur += 1;
-    }
-
-    // Iterative Tarjan's SCC over `0..states.len()`.
-    let n = states.len();
-    let mut index_counter = 0u32;
-    let mut index = vec![u32::MAX; n];
-    let mut lowlink = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
-    let mut sccs: Vec<Vec<usize>> = Vec::new();
-
-    for start in 0..n {
-        if index[start] != u32::MAX {
-            continue;
-        }
-        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
-        index[start] = index_counter;
-        lowlink[start] = index_counter;
-        index_counter += 1;
-        stack.push(start);
-        on_stack[start] = true;
-
-        while let Some((v, ei)) = call_stack.last_mut() {
-            let v = *v;
-            if *ei < adj[v].len() {
-                let (w, _) = adj[v][*ei];
-                *ei += 1;
-                if index[w] == u32::MAX {
-                    index[w] = index_counter;
-                    lowlink[w] = index_counter;
-                    index_counter += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    call_stack.push((w, 0));
-                } else if on_stack[w] {
-                    lowlink[v] = lowlink[v].min(index[w]);
-                }
-            } else {
-                call_stack.pop();
-                if let Some(&(p, _)) = call_stack.last() {
-                    lowlink[p] = lowlink[p].min(lowlink[v]);
-                }
-                if lowlink[v] == index[v] {
-                    let mut comp = Vec::new();
-                    while let Some(w) = stack.pop() {
-                        on_stack[w] = false;
-                        comp.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    sccs.push(comp);
-                }
-            }
-        }
-    }
-
-    // An SCC violates `<>[]goal` iff it contains at least one `!goal` state and admits a
-    // weakly-fair infinite run staying inside the SCC:
-    // - either a single-state stuttering run (`enabled[u] & all_fair == 0`), or
-    // - a cycle in the SCC where every fair action `i` is either disabled at some state in the SCC
-    //   or taken by some intra-SCC edge.
-    let mut in_scc = vec![u32::MAX; n];
-    for (scc_id, comp) in sccs.iter().enumerate() {
-        let has_bad = comp.iter().any(|&u| !goals[u]);
-        if !has_bad {
-            continue;
-        }
-        let tag = scc_id as u32;
-        for &u in comp {
-            in_scc[u] = tag;
-        }
-
-        // Single-state stuttering run is always allowed by `[][Next]_vars`.
-        for &u in comp {
-            if !goals[u] && (enabled[u] & all_fair) == 0 {
-                return CheckResult {
-                    distinct: n,
-                    violated: Some(model.property_name()),
-                };
-            }
-        }
-
-        // Multi-edge / self-loop fair cycle inside the SCC.
-        let mut disabled_somewhere = 0u64;
-        let mut taken_in_scc = 0u64;
-        let mut has_edge = false;
-        for &u in comp {
-            disabled_somewhere |= !enabled[u] & all_fair;
-            for &(v, mask) in &adj[u] {
-                if in_scc[v] == tag {
-                    has_edge = true;
-                    taken_in_scc |= mask;
-                }
-            }
-        }
-        if has_edge && ((disabled_somewhere | taken_in_scc) & all_fair) == all_fair {
-            return CheckResult {
-                distinct: n,
-                violated: Some(model.property_name()),
-            };
-        }
-    }
-
-    CheckResult {
-        distinct: n,
-        violated: None,
-    }
+    // (before the start nothing is owed)
+    let settles = klaw::Property::settles(model.property_name(), |w: &Walk<'_, M>| {
+        w.state.as_ref().is_none_or(|s| w.model.goal(s))
+    });
+    result(audited(klaw::checker(walk), auditing()).live(&[settles]))
 }
 
 /// Registration entry for one model configuration (one a config of the TLA+ spec it replaced).
@@ -483,8 +435,8 @@ pub fn run_case(case: &Case, repo_root: &Path, cache_dir: Option<&Path>) -> (boo
             Some(inv) => (
                 false,
                 format!(
-                    "FAIL  {} ({}): violated {} after {} states ({:.2}s)",
-                    case.name, case.spec, inv, res.distinct, secs
+                    "FAIL  {} ({}): violated {} in {} states ({:.2}s)\n{}",
+                    case.name, case.spec, inv, res.distinct, secs, res.trace
                 ),
             ),
         },
@@ -499,8 +451,8 @@ pub fn run_case(case: &Case, repo_root: &Path, cache_dir: Option<&Path>) -> (boo
             Some(inv) => (
                 false,
                 format!(
-                    "FAIL  {} ({}): expected violation of {}, got {}",
-                    case.name, case.spec, expected, inv
+                    "FAIL  {} ({}): expected violation of {}, got {}\n{}",
+                    case.name, case.spec, expected, inv, res.trace
                 ),
             ),
             None => (
@@ -523,21 +475,33 @@ pub fn run_case(case: &Case, repo_root: &Path, cache_dir: Option<&Path>) -> (boo
     (ok, msg)
 }
 
+/// A model held to its promises about steps alone: whether a config that breaks one about a
+/// state first breaks one of these too (the tests').
+pub struct Steps<M>(pub M);
+
+impl<M: Model> Model for Steps<M> {
+    type State = M::State;
+
+    fn init(&self) -> Vec<M::State> {
+        self.0.init()
+    }
+
+    fn next(&self, state: &M::State, out: &mut Vec<M::State>) {
+        self.0.next(state, out);
+    }
+
+    fn check_inv(&self, _: &M::State, _: bool) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    fn check_step(&self, prev: &M::State, next: &M::State) -> Result<(), &'static str> {
+        self.0.check_step(prev, next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Why: a fingerprint stands for its state among 33M others: both halves count, so two
-    /// states one of its hashes cannot tell apart are two.
-    #[test]
-    fn a_fingerprint_tells_apart_what_one_hash_does_not() {
-        use std::hash::BuildHasher;
-        // (FxHash of a pair is ((a·K) + b)·K: (0, K) and (1, 0) collide)
-        let (x, y) = ((0u64, 0xf135_7aea_2e62_a9c5u64), (1u64, 0u64));
-        let fx = |v| rustc_hash::FxBuildHasher.hash_one(v);
-        assert_eq!(fx(x), fx(y), "an FxHash collision");
-        assert_ne!(fingerprint(&x), fingerprint(&y));
-    }
 
     /// Why: a pass is cached by what decides the case's result, and only that. A change to its
     /// own model, a module its model uses, or the checker makes it checked again; a change to
@@ -585,6 +549,7 @@ mod tests {
             run: || CheckResult {
                 distinct: 1,
                 violated: None,
+                ..Default::default()
             },
         };
         let key = || cache_key(&root, &case).unwrap();
@@ -625,6 +590,7 @@ mod tests {
             run: || CheckResult {
                 distinct: 1,
                 violated: None,
+                ..Default::default()
             },
         };
         let key = || cache_key(&root, &private).unwrap();
@@ -687,6 +653,7 @@ mod tests {
             run: || CheckResult {
                 distinct: 1,
                 violated: None,
+                ..Default::default()
             },
         };
         let key = || cache_key(&root, &case).unwrap();
@@ -743,6 +710,36 @@ mod tests {
         }
     }
 
+    /// Why: a violation is found by whoever changed the model or the protocol, who needs the run
+    /// that breaks the promise, not its name: every state of it, from the first to the one that
+    /// breaks it, and no longer than it has to be.
+    #[test]
+    fn a_failing_case_prints_the_run_that_breaks_it() {
+        let case = |expect, run| Case {
+            name: "test/tiny",
+            spec: "Tiny",
+            source_file: file!(),
+            expect,
+            nightly: false,
+            run,
+        };
+        for expect in [None, Some("Other")] {
+            let safety = case(expect, || check_safety(&Tiny { fail_inv: true }));
+            let (ok, msg) = run_case(&safety, Path::new(""), None);
+            assert!(!ok && msg.ends_with("\n  0: 0\n  1: 1\n"), "{msg}");
+        }
+        // (one that never gets there: how it begins, then what it does for ever)
+        let live = case(None, || {
+            check_liveness(&FairTiny {
+                fair: true,
+                progress: false,
+            })
+        });
+        let (ok, msg) = run_case(&live, Path::new(""), None);
+        let run = "\n  0: 0\n  then for ever:\n  (no step)\n";
+        assert!(!ok && msg.ends_with(run), "{msg}");
+    }
+
     #[test]
     fn safety_pass_and_violation() {
         let ok = check_safety(&Tiny { fail_inv: false });
@@ -750,7 +747,7 @@ mod tests {
             ok,
             CheckResult {
                 distinct: 2,
-                violated: None
+                ..Default::default()
             }
         );
         let bad = check_safety(&Tiny { fail_inv: true });
@@ -816,6 +813,87 @@ mod tests {
             .violated,
             Some("ReachesOne")
         );
+    }
+
+    /// From 0 to 4, which ends there, or to 5, which goes on to 1. `forgets`: a form that takes 5
+    /// for 4.
+    struct Forms {
+        forgets: bool,
+    }
+    impl Model for Forms {
+        type State = u8;
+        fn init(&self) -> Vec<u8> {
+            vec![0]
+        }
+        fn next(&self, &s: &u8, out: &mut Vec<u8>) {
+            out.extend([[4, 5].as_slice(), &[], &[], &[], &[], &[1]][s as usize]);
+        }
+        fn canonicalize(&self, s: u8) -> u8 {
+            if self.forgets && s == 5 { 4 } else { s }
+        }
+        fn check_inv(&self, &s: &u8, _has_next: bool) -> Result<(), &'static str> {
+            if s == 1 { Err("NotOne") } else { Ok(()) }
+        }
+    }
+
+    /// Why: a form that forgets what a step reads hides the states behind it, and the config
+    /// passes. The audit is what finds that, and it must not refuse a form that is right.
+    #[test]
+    fn an_audit_finds_a_form_that_hides_states() {
+        let sound = Forms { forgets: false };
+        assert_eq!(safety(&sound, true).violated, Some("NotOne"));
+        let hides = Forms { forgets: true };
+        assert_eq!(safety(&hides, false).violated, None);
+        assert!(std::panic::catch_unwind(|| safety(&hides, true)).is_err());
+        // (it keeps the states it saw whole)
+        let at = |s| Walk {
+            model: &sound,
+            state: Some(s),
+            next: |_, _, _| {},
+        };
+        assert!(at(4) == at(4) && at(4) != at(5));
+    }
+
+    /// From 0 to 2 and back for ever, the step back a fair action's; the other fair action leaves
+    /// for the goal, from 0 alone.
+    struct Turns;
+    impl Model for Turns {
+        type State = u8;
+        fn init(&self) -> Vec<u8> {
+            vec![0]
+        }
+        fn next(&self, &s: &u8, out: &mut Vec<u8>) {
+            out.extend([[1, 2].as_slice(), &[], &[0]][s as usize]);
+        }
+        fn check_inv(&self, _s: &u8, _has_next: bool) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+    impl FairModel for Turns {
+        fn property_name(&self) -> &'static str {
+            "Leaves"
+        }
+        fn num_fair_actions(&self) -> usize {
+            2
+        }
+        fn next_fair(&self, s: &u8, out: &mut Vec<(u8, u64)>) {
+            let mut next = Vec::new();
+            self.next(s, &mut next);
+            out.extend(next.into_iter().map(|n| (n, [2, 1, 0][n as usize])));
+        }
+        fn goal(&self, &s: &u8) -> bool {
+            s == 1
+        }
+    }
+
+    /// Why: a fair action is one that is not possible for ever without being taken. One possible
+    /// again and again, and never for good, may be left for ever; to call that unfair would hide
+    /// the runs a protocol has to survive.
+    #[test]
+    fn an_action_possible_now_and_then_may_be_left_for_ever() {
+        let r = check_liveness(&Turns);
+        // (0, then 2 and 0 for ever)
+        assert_eq!((r.violated, r.distinct), (Some("Leaves"), 3), "{}", r.trace);
     }
 
     #[test]

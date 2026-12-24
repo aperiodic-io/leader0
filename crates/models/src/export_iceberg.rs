@@ -365,13 +365,13 @@ mod tests {
             .collect();
         let want: Vec<(&str, usize)> = vec![
             ("export/MC_export_iceberg", 134613),
-            ("export/MC_export_iceberg_overwrite", 1859),
-            ("export/MC_export_iceberg_apart", 609),
-            ("export/MC_export_iceberg_no_wm_check", 525),
-            ("export/MC_export_iceberg_no_hint_raise", 6615),
-            ("export/MC_export_iceberg_no_hint_cas", 6397),
-            ("export/MC_export_iceberg_no_heal", 2623),
-            ("export/MC_export_iceberg_no_compact_check", 525),
+            ("export/MC_export_iceberg_overwrite", 11),
+            ("export/MC_export_iceberg_apart", 7),
+            ("export/MC_export_iceberg_no_wm_check", 7),
+            ("export/MC_export_iceberg_no_hint_raise", 10),
+            ("export/MC_export_iceberg_no_hint_cas", 10),
+            ("export/MC_export_iceberg_no_heal", 10),
+            ("export/MC_export_iceberg_no_compact_check", 7),
         ];
         assert_eq!(got, want);
     }

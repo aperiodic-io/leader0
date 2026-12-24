@@ -194,7 +194,7 @@ mod tests {
     /// it could not, may break no invariant.
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
-        let reached = [135, 51, 57, 86, 85];
+        let reached = [135, 5, 5, 6, 6];
         let mut got = vec![];
         for c in cases() {
             let r = (c.run)();

@@ -42,7 +42,8 @@ looks for a run that goes on for ever without keeping it.
 A model that passes proves little by itself: it may be too weak to show the bug. So each rule of a
 design has a switch, and for each switch there is a config that turns the rule off and names the
 invariant that must then break. If the checker does not find that violation, the config fails and
-so does CI. Of about 1,100 configs in `pr`, about 750 are of this kind.
+so does CI. Of about 1,100 configs in `pr`, about 750 are of this kind. A config that does not end
+as it should prints the run that led there, a state a line.
 
 For example, a log's segment must be in its directory on disk before the log relies on it.
 `MC_roll` has every rule on. `MC_roll_nodirsync` leaves out the fsync of the directory:
