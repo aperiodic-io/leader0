@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 # the workspace's clock
 leader0-storage = { path = "../storage" }
-rustc-hash = "2"
+klaw = "=0.6.0"
 sha2 = "0.10"
 
 [lints]

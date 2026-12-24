@@ -336,11 +336,11 @@ mod tests {
     fn the_owned_local_model_holds_and_each_rule_is_needed() {
         let expected = [
             ("owned_local/MC_owned_local", 513_441),
-            ("owned_local/MC_owned_local_answer_first", 8_694),
-            ("owned_local/MC_owned_local_equal_fence", 1_532),
-            ("owned_local/MC_owned_local_gaps", 1_545),
-            ("owned_local/MC_owned_local_append_unfenced", 4_715),
-            ("owned_local/MC_owned_local_no_floor", 1_626),
+            ("owned_local/MC_owned_local_answer_first", 6),
+            ("owned_local/MC_owned_local_equal_fence", 5),
+            ("owned_local/MC_owned_local_gaps", 5),
+            ("owned_local/MC_owned_local_append_unfenced", 6),
+            ("owned_local/MC_owned_local_no_floor", 5),
         ];
         let all = cases();
         assert_eq!(all.len(), expected.len());

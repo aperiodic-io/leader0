@@ -186,12 +186,12 @@ mod tests {
         let (once, read) = (Some("Once"), Some("Read"));
         let want = [
             ("chunked/MC_chunked_read", None, 114),
-            ("chunked/MC_chunked_read_no_window", once, 98),
-            ("chunked/MC_chunked_read_tail_claims", read, 117),
-            ("chunked/MC_chunked_read_no_rebuild", once, 134),
-            ("chunked/MC_chunked_read_rebuild_tail_claims", read, 120),
-            ("chunked/MC_chunked_read_cut_late", once, 147),
-            ("chunked/MC_chunked_read_inside", read, 34),
+            ("chunked/MC_chunked_read_no_window", once, 9),
+            ("chunked/MC_chunked_read_tail_claims", read, 10),
+            ("chunked/MC_chunked_read_no_rebuild", once, 11),
+            ("chunked/MC_chunked_read_rebuild_tail_claims", read, 12),
+            ("chunked/MC_chunked_read_cut_late", once, 12),
+            ("chunked/MC_chunked_read_inside", read, 9),
         ];
         assert_eq!(got, want);
     }

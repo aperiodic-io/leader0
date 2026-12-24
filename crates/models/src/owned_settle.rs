@@ -885,34 +885,31 @@ mod tests {
     /// The configs fast enough for a test built without optimisation (cargo-mutants'): the
     /// states each explores, or where it stops at the invariant it breaks.
     const FAST: [(&str, usize); 22] = [
-        ("owned_settle/MC_owned_settle_unheld", 16390),
+        ("owned_settle/MC_owned_settle_unheld", 9),
         ("owned_settle/MC_owned_settle_dies_replace_all", 19934),
         ("owned_settle/MC_owned_settle_dies_replace_all_ckpt", 21802),
-        (
-            "owned_settle/MC_owned_settle_dies_replace_all_refused",
-            3107,
-        ),
+        ("owned_settle/MC_owned_settle_dies_replace_all_refused", 11),
         (
             "owned_settle/MC_owned_settle_dies_replace_all_refused_ckpt",
-            21986,
+            17,
         ),
         ("owned_settle/MC_owned_settle_raise_single", 1676),
         ("owned_settle/MC_owned_settle_replace_pair", 33664),
         ("owned_settle/MC_owned_settle_replace_all", 3444),
         ("owned_settle/MC_owned_settle_ckpt_replace_all", 7500),
-        ("owned_settle/MC_owned_settle_config_counts_all", 2877),
-        ("owned_settle/MC_owned_settle_early_pull_one_new", 14882),
-        ("owned_settle/MC_owned_settle_newer_list", 2242),
-        ("owned_settle/MC_owned_settle_ckpt_dropped", 83780),
+        ("owned_settle/MC_owned_settle_config_counts_all", 12),
+        ("owned_settle/MC_owned_settle_early_pull_one_new", 9),
+        ("owned_settle/MC_owned_settle_newer_list", 6),
+        ("owned_settle/MC_owned_settle_ckpt_dropped", 12),
         ("owned_settle/MC_owned_settle_shrink_even_single", 2896),
-        ("owned_settle/MC_owned_settle_follow_first", 4540),
+        ("owned_settle/MC_owned_settle_follow_first", 7),
         ("owned_settle/MC_owned_settle_shrink_single", 43170),
-        ("owned_settle/MC_owned_settle_gained_only_single", 21400),
-        ("owned_settle/MC_owned_settle_early_pull", 18224),
-        ("owned_settle/MC_owned_settle_fenced_single", 18597),
-        ("owned_settle/MC_owned_settle_older_log", 12047),
-        ("owned_settle/MC_owned_settle_unheard", 17027),
-        ("owned_settle/MC_owned_settle_old_list_source", 18624),
+        ("owned_settle/MC_owned_settle_gained_only_single", 10),
+        ("owned_settle/MC_owned_settle_early_pull", 9),
+        ("owned_settle/MC_owned_settle_fenced_single", 9),
+        ("owned_settle/MC_owned_settle_older_log", 8),
+        ("owned_settle/MC_owned_settle_unheard", 9),
+        ("owned_settle/MC_owned_settle_old_list_source", 9),
     ];
 
     /// The others (CI's models job runs them, built with optimisation:
@@ -920,23 +917,20 @@ mod tests {
     const BIG: [(&str, usize); 16] = [
         ("owned_settle/MC_owned_settle_dies_trimmed", 373127),
         ("owned_settle/MC_owned_settle_dies_ckpt", 440913),
-        ("owned_settle/MC_owned_settle_dies_older_refused", 222492),
-        (
-            "owned_settle/MC_owned_settle_dies_older_refused_ckpt",
-            394415,
-        ),
+        ("owned_settle/MC_owned_settle_dies_older_refused", 13),
+        ("owned_settle/MC_owned_settle_dies_older_refused_ckpt", 16),
         ("owned_settle/MC_owned_settle_ckpt_shrink", 138624),
         ("owned_settle/MC_owned_settle_ckpt_replace", 6791460),
-        ("owned_settle/MC_owned_settle_config_counts", 832610),
+        ("owned_settle/MC_owned_settle_config_counts", 15),
         ("owned_settle/MC_owned_settle_shrink_even", 992681),
         ("owned_settle/MC_owned_settle_shrink", 19391734),
         ("owned_settle/MC_owned_settle_shrink_two", 8650794),
         ("owned_settle/MC_owned_settle_raise", 7102376),
         ("owned_settle/MC_owned_settle_replace", 1233896),
         ("owned_settle/MC_owned_settle_replace_two", 3617404),
-        ("owned_settle/MC_owned_settle_gained_only", 4184438),
-        ("owned_settle/MC_owned_settle_early_pull_raise", 2654018),
-        ("owned_settle/MC_owned_settle_fenced", 11883238),
+        ("owned_settle/MC_owned_settle_gained_only", 15),
+        ("owned_settle/MC_owned_settle_early_pull_raise", 19),
+        ("owned_settle/MC_owned_settle_fenced", 17),
     ];
 
     /// Each config of `pinned` ends as `cases` says, in the states pinned.

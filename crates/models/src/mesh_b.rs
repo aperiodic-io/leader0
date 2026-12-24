@@ -3823,7 +3823,7 @@ mod tests {
     fn the_conflict_configs_give_their_outcomes() {
         let pinned = [
             ("mesh/MC_conflict_unmoved", 23_331),
-            ("mesh/MC_move_conflict", 363_792),
+            ("mesh/MC_move_conflict", 13),
             ("mesh/MC_move_back", 483_251),
         ];
         for (name, states) in pinned {
@@ -4034,7 +4034,7 @@ mod tests {
             (r.violated, c.expect),
             (Some("GivenSettled"), Some("GivenSettled"))
         );
-        assert_eq!(r.distinct, 55_897);
+        assert_eq!(r.distinct, 8);
     }
 
     /// Why (Replace, `SettledHandedOff`): whichever node it is that settled with what is not its
@@ -4079,12 +4079,8 @@ mod tests {
     #[test]
     fn what_is_said_of_another_list_gives_its_outcome() {
         for (name, fails, states) in [
-            ("mesh/MC_replace_waits_kept", "GivenSettled", 927_920),
-            (
-                "mesh/MC_move_end_one_version",
-                "EndCoversAckedMoved",
-                2_287_046,
-            ),
+            ("mesh/MC_replace_waits_kept", "GivenSettled", 10),
+            ("mesh/MC_move_end_one_version", "EndCoversAckedMoved", 14),
         ] {
             let c = cases().into_iter().find(|c| c.name == name).unwrap();
             let r = (c.run)();
@@ -4104,6 +4100,6 @@ mod tests {
             (r.violated, c.expect),
             (Some("SettledHandedOff"), Some("SettledHandedOff"))
         );
-        assert_eq!(r.distinct, 18_796);
+        assert_eq!(r.distinct, 7);
     }
 }

@@ -366,9 +366,9 @@ mod tests {
     fn the_owned_group_model_holds_and_each_rule_is_needed() {
         let expected = [
             ("owned_group/MC_owned_group", 6_020),
-            ("owned_group/MC_owned_group_reply_first", 440),
-            ("owned_group/MC_owned_group_two_of_a_stream", 667),
-            ("owned_group/MC_owned_group_failed_released", 2_166),
+            ("owned_group/MC_owned_group_reply_first", 5),
+            ("owned_group/MC_owned_group_two_of_a_stream", 6),
+            ("owned_group/MC_owned_group_failed_released", 8),
         ];
         let all = cases();
         assert_eq!(all.len(), expected.len());

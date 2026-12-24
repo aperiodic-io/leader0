@@ -637,16 +637,16 @@ mod tests {
     /// changes the count below.)
     #[test]
     fn each_rule_off_fails() {
-        // (and the states the search took to the counterexample: a step of the rule off
-        // changed, or an invariant's check, changes them)
+        // (and the length of the shortest run that breaks it: a step of the rule off
+        // changed, or an invariant's check, changes it)
         let off = |v: Voters| {
             let r = check_safety(&v);
             (r.violated, r.distinct)
         };
         let learner = off(Voters::new(THREE, false, true, true));
-        assert_eq!(learner, (Some("LearnerCounted"), 37));
+        assert_eq!(learner, (Some("LearnerCounted"), 2));
         let two = off(Voters::new(THREE, true, false, true));
-        assert_eq!(two, (Some("OneLeaderPerTerm"), 144_605));
+        assert_eq!(two, (Some("OneLeaderPerTerm"), 8));
     }
 
     /// The rules hold at smaller bounds too (two terms, one change), and the states reached
@@ -702,8 +702,8 @@ mod tests {
         assert_eq!(Voters::grown_from_two(MajorityOfEach).entries, 6);
     }
 
-    /// `told`'s rules at small bounds: the states each took to its counterexample, and those
-    /// the rule holds over (two terms, one change or one client's entry).
+    /// `told`'s rules at small bounds: the length of the shortest run that breaks each, and the
+    /// states the rule holds over (two terms, one change or one client's entry).
     #[test]
     fn a_wiped_voter_s_floor_takes_a_majority_of_each_set() {
         let run = |rule, changes, clients| {
@@ -712,11 +712,8 @@ mod tests {
             let r = check_safety(&v);
             (r.violated, r.distinct)
         };
-        assert_eq!(run(Enough::Union, 1, 1), (Some("CommittedAgree"), 186_439));
-        assert_eq!(
-            run(Enough::HalfOfEach, 1, 1),
-            (Some("CommittedAgree"), 181_745)
-        );
+        assert_eq!(run(Enough::Union, 1, 1), (Some("CommittedAgree"), 14));
+        assert_eq!(run(Enough::HalfOfEach, 1, 1), (Some("CommittedAgree"), 14));
         assert_eq!(run(Enough::MajorityOfEach, 1, 0), (None, 27_732));
         assert_eq!(run(Enough::MajorityOfEach, 0, 1), (None, 55_123));
         // (a grown cluster, no client's entry: the states alone tell the rules apart)

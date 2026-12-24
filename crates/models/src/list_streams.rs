@@ -483,6 +483,6 @@ mod tests {
         };
         // (those of `BACK` and `PASSED` are millions of states: the checker's own runs')
         let distinct: Vec<usize> = cases().into_iter().take(5).map(of).collect();
-        assert_eq!(distinct, [122_271, 631, 4_281, 6_325, 2_188]);
+        assert_eq!(distinct, [122_271, 5, 9, 10, 7]);
     }
 }

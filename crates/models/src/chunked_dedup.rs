@@ -272,10 +272,10 @@ mod tests {
         let want = [
             ("chunked/MC_chunked_dedup", None, 156),
             ("chunked/MC_chunked_dedup_old", None, 702),
-            ("chunked/MC_chunked_dedup_first", fails, 49),
-            ("chunked/MC_chunked_dedup_no_wait", fails, 132),
-            ("chunked/MC_chunked_dedup_rest_sent", fails, 115),
-            ("chunked/MC_chunked_dedup_bare_id", fails, 97),
+            ("chunked/MC_chunked_dedup_first", fails, 5),
+            ("chunked/MC_chunked_dedup_no_wait", fails, 6),
+            ("chunked/MC_chunked_dedup_rest_sent", fails, 8),
+            ("chunked/MC_chunked_dedup_bare_id", fails, 5),
         ];
         assert_eq!(got, want);
     }

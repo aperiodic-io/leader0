@@ -489,42 +489,42 @@ mod tests {
             (
                 "stream_state/MC_stream_state_no_compare",
                 Some("ExpectedEnd"),
-                1546,
+                6,
             ),
             (
                 "stream_state/MC_stream_state_no_redecide",
                 Some("NoDuplicate"),
-                440,
+                5,
             ),
             (
                 "stream_state/MC_stream_state_cached_refusal",
                 Some("RefusedAtEnd"),
-                2754,
+                7,
             ),
             (
                 "stream_state/MC_stream_state_end_first",
                 Some("StoredNotRefused"),
-                444,
+                5,
             ),
             (
                 "stream_state/MC_stream_state_stale_read",
                 Some("FreshRead"),
-                418,
+                5,
             ),
             (
                 "stream_state/MC_stream_state_checkpoint_alone",
                 Some("NoDuplicate"),
-                298,
+                4,
             ),
             (
                 "stream_state/MC_stream_state_older_forgotten",
                 Some("NoDuplicate"),
-                18613,
+                9,
             ),
             (
                 "stream_state/MC_stream_state_half_a_log",
                 Some("StoredNotRefused"),
-                60712,
+                11,
             ),
         ];
         assert_eq!(got, want);

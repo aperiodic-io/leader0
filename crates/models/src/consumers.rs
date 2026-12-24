@@ -1262,29 +1262,29 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
-    /// Each PR case's states, pinned (the checker is a serial BFS, so a failing case's count
-    /// to its counterexample is fixed too): a model's step or rule changed changes them.
+    /// Each PR case's states, pinned (a failing case's is the length of the shortest run
+    /// that breaks it): a model's step or rule changed changes them.
     const DISTINCT: [(&str, usize); 21] = [
         ("consumers/MC_resume_max_merge", 3275345),
         ("consumers/MC_resume_reader_time", 3242321),
-        ("consumers/MC_resume_reader_time_from_read", 397630),
-        ("consumers/MC_resume_node_time", 98428),
-        ("consumers/MC_resume_max_merge_no_generation", 5061),
-        ("consumers/MC_resume_reader_time_unrecovered", 96830),
-        ("consumers/MC_resume_max_merge_one_node", 594),
+        ("consumers/MC_resume_reader_time_from_read", 11),
+        ("consumers/MC_resume_node_time", 8),
+        ("consumers/MC_resume_max_merge_no_generation", 8),
+        ("consumers/MC_resume_reader_time_unrecovered", 9),
+        ("consumers/MC_resume_max_merge_one_node", 6),
         ("consumers/MC_resume_logs", 3650642),
-        ("consumers/MC_resume_logs_writer_max", 258),
-        ("consumers/MC_resume_logs_sum", 93839),
-        ("consumers/MC_resume_logs_sum_no_fold", 94560),
-        ("consumers/MC_resume_logs_removed", 91050),
+        ("consumers/MC_resume_logs_writer_max", 4),
+        ("consumers/MC_resume_logs_sum", 9),
+        ("consumers/MC_resume_logs_sum_no_fold", 9),
+        ("consumers/MC_resume_logs_removed", 9),
         ("consumers/MC_resume_epochs", 8104119),
         ("consumers/MC_resume_epochs_implicit", 8104119),
         ("consumers/MC_resume_epochs_implicit_both_folded", 6163191),
-        ("consumers/MC_resume_epochs_below_unread", 229180),
-        ("consumers/MC_resume_epochs_removed", 194276),
-        ("consumers/MC_resume_epochs_at_mark", 13350),
+        ("consumers/MC_resume_epochs_below_unread", 9),
+        ("consumers/MC_resume_epochs_removed", 8),
+        ("consumers/MC_resume_epochs_at_mark", 6),
         ("consumers/MC_positions", 5983),
-        ("consumers/MC_positions_lsn", 14),
+        ("consumers/MC_positions_lsn", 4),
         ("consumers/MC_cursor", 25787),
     ];
 

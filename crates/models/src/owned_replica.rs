@@ -839,47 +839,47 @@ mod tests {
             (
                 "owned_replica/MC_owned_replica_reply_first",
                 Some("ReplyAfterPersist"),
-                113,
+                4,
             ),
             (
                 "owned_replica/MC_owned_replica_forgot_fence",
                 Some("RecoveredFence"),
-                838,
+                8,
             ),
             (
                 "owned_replica/MC_owned_replica_old_append",
                 Some("OlderAppendRefused"),
-                4_728,
+                11,
             ),
             (
                 "owned_replica/MC_owned_replica_stale_completion",
                 Some("StaleNoReply"),
-                2_633,
+                10,
             ),
             (
                 "owned_replica/MC_owned_replica_failed_answers",
                 Some("FailedFences"),
-                244,
+                6,
             ),
             (
                 "owned_replica/MC_owned_replica_late_fence",
                 Some("CancelledFence"),
-                51,
+                4,
             ),
             (
                 "owned_replica/MC_owned_replica_cancelled_reply",
                 Some("CancelledNoReply"),
-                108,
+                5,
             ),
             (
                 "owned_replica/MC_owned_replica_no_write_stale",
                 Some("NoWriteAnswer"),
-                1_842,
+                9,
             ),
             (
                 "owned_replica/MC_owned_replica_gone_unsynced",
                 Some("GoneHeld"),
-                404,
+                6,
             ),
         ];
         let all = cases();

@@ -309,7 +309,7 @@ mod tests {
             r.distinct
         };
         let distinct: Vec<usize> = cases().iter().filter(|c| !c.nightly).map(of).collect();
-        assert_eq!(distinct, [2_673_125, 159_466, 8_333, 8_036, 25_272, 29_177]);
+        assert_eq!(distinct, [2_673_125, 6, 3, 4, 4, 4]);
     }
 
     /// Steps no case's outcome or count shows: what a second pass is held to, how many follows
