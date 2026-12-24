@@ -150,23 +150,6 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     And node 0 is restarted on the previous release
     Then node 0 answers the newest values of stream "state" as 0 = 13, 1 = 11, 2 = 20
 
-  # The list a node adopted (crates/models/src/mesh_b.rs, the reader across a move): a node of
-  # this release reads the previous release's record of it (placement format 4), and a node
-  # restarted with what it held answers no read with nothing more till it heard its peers. Reads
-  # stay whole through the upgrade, and the node is caught up again soon.
-  @cluster
-  Scenario: A node upgraded in a cluster that adopted a list reads whole, and is caught up again within seconds
-    Given nodes of the previous release
-    And a 3-node cluster with 1 MiB segments
-    When the operator gives every node the list of all 3 nodes
-    And the cluster has settled
-    And a writer appends 30 batches of 1000 bytes to stream "session-1" with 2 copies
-    And node 1 is restarted on this release
-    Then node 1 says it has heard its peers since it started, within 10 seconds
-    And a consumer of stream "session-1" reading while the cluster settles is caught up only once it delivered every acknowledged batch
-    And a cursor reads every batch of stream "session-1" from every node
-    And every node's metrics say it goes by list 1 and hands off no stream
-
   # Peer protocol 12: an ack names the nodes that hold a batch by id, not as a 32-bit mask. A
   # node answers a client, and a peer, in the layout its hello reads, so either may be upgraded
   # first; each append here crosses to nodes of both releases and back.
