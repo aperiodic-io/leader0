@@ -2352,8 +2352,11 @@ mod model_owner_dropped {
         c.nodes[0].shutdown().await;
         let o = Owner::takeover_on(c.mc.clone(), 1, stream, 1).await;
         o.unwrap().append(&[(0, b"x")]).await.unwrap();
+        // (opened again and not listening: the owner's node, still in this process, would bring
+        // node 0 up to date as it is back)
         for i in [1, 2] {
             c.nodes[i].shutdown().await;
+            c.nodes[i] = Node::open(c.cfgs[i].clone()).await.unwrap();
         }
         reopen(&mut c, 0).await;
         adopt_owning(&c, 0, 2, &[0]).await;
@@ -2375,6 +2378,7 @@ mod model_owner_dropped {
         let said = format!("{:#}", e.unwrap());
         assert!(said.contains("2 of the 3 nodes"), "{said}");
         // (with one of the two back and what it held handed off, half of the three are heard)
+        c.nodes[1].shutdown().await;
         reopen(&mut c, 1).await;
         adopt_owning(&c, 1, 2, &[0]).await;
         settle(&c, &[1, 0]).await;
