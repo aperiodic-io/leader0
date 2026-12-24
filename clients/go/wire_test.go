@@ -153,7 +153,7 @@ func TestCompressedBlocksInteroperate(t *testing.T) {
 	}
 }
 
-// blockLen is the PCZ2 lz4 block's length plus its u32 length prefix.
+// blockLen is the PCZ6 lz4 block's length plus its u32 length prefix.
 func blockLen(t *testing.T, b []byte) int {
 	t.Helper()
 	p, err := parseBatch(b)
@@ -163,7 +163,7 @@ func blockLen(t *testing.T, b []byte) int {
 	return len(b) - 4 - p.blockOff + 4
 }
 
-// The broker drops duplicate events by rewriting the batch (a PCB2 tombstone, a PCZ2 dropped
+// The broker drops duplicate events by rewriting the batch (a PCB4 tombstone, a PCZ6 dropped
 // flag); a reader must skip them and keep the others' sequence numbers.
 func TestDroppedEventsAreSkipped(t *testing.T) {
 	g := loadGolden(t)
@@ -184,7 +184,7 @@ func TestDroppedEventsAreSkipped(t *testing.T) {
 	}
 }
 
-// A Rust producer set to zstd (PCZ3) is read as its lz4 batches are; damage is refused and a
+// A Rust producer set to zstd (PCZ7) is read as its lz4 batches are; damage is refused and a
 // hostile block never panics.
 func TestZstdBatchesRead(t *testing.T) {
 	b := unhex(t, loadGolden(t).PCZ3Matches)
@@ -212,7 +212,7 @@ func TestZstdBatchesRead(t *testing.T) {
 	}
 }
 
-// A producer writes zstd (PCZ3) unless set to lz4 or none; its header and columns are Rust's,
+// A producer writes zstd (PCZ7) unless set to lz4 or none; its header and columns are Rust's,
 // and its block, klauspost's zstd rather than libzstd's, reads back.
 func TestAProducerWritesZstdByDefault(t *testing.T) {
 	cl, err := Connect([]string{"tcp://127.0.0.1:1"}, "tok")
@@ -241,7 +241,7 @@ func TestAProducerWritesZstdByDefault(t *testing.T) {
 	}
 }
 
-// Blocks that libzstd decompresses and a PCZ3 reader refuses: a skippable frame before or
+// Blocks that libzstd decompresses and a PCZ7 reader refuses: a skippable frame before or
 // after, two frames, a byte after, no content size, a legacy frame. The Rust readers refuse
 // every one (go_fixtures.rs): both SDKs and the nodes take exactly one standard frame that
 // says its raw length.
@@ -257,7 +257,7 @@ func TestOddZstdBlocksAreRefusedAsRustRefusesThem(t *testing.T) {
 	}
 }
 
-// The Go producer's PCZ5 batches (klauspost's zstd, not libzstd) as ../fixtures/go_zstd.json
+// The Go producer's PCZ7 batches (klauspost's zstd, not libzstd) as ../fixtures/go_zstd.json
 // holds them, which leader0's go_fixtures.rs reads back with the Rust readers the nodes run:
 // a batch of payloads, and one of an empty payload (a frame of nothing). Regenerate it with
 // LEADER0_WRITE_FIXTURES=1 go test -run TestGoZstdBatchesForRust.
@@ -391,11 +391,11 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	}
 }
 
-// pcb2 builds a PCB2 batch of one event whose stated payload length is n, of the bytes given,
+// pcb4 builds a PCB4 batch of one event whose stated payload length is n, of the bytes given,
 // first sequence `first` and count `count`, its CRC good.
-func pcb2(first uint64, count uint32, n uint32, payload []byte) []byte {
+func pcb4(first uint64, count uint32, n uint32, payload []byte) []byte {
 	le := binary.LittleEndian
-	b := []byte("PCB2")
+	b := []byte("PCB4")
 	b = le.AppendUint16(b, 1)
 	b = append(b, 's')
 	b = le.AppendUint16(b, 1)
@@ -403,7 +403,7 @@ func pcb2(first uint64, count uint32, n uint32, payload []byte) []byte {
 	b = le.AppendUint64(b, 1) // epoch
 	b = le.AppendUint64(b, first)
 	b = le.AppendUint32(b, count)
-	b = le.AppendUint32(b, 0) // ident
+	b = le.AppendUint64(b, 0) // ident
 	b = le.AppendUint64(b, 0) // event time
 	b = le.AppendUint16(b, 0) // key length
 	b = le.AppendUint32(b, n)
@@ -416,10 +416,10 @@ func pcb2(first uint64, count uint32, n uint32, payload []byte) []byte {
 // the batch was refused: a hostile or broken node could exhaust a client. And a
 // batch whose sequences overflow is refused, as Rust refuses it.
 func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
-	if _, err := parseBatch(pcb2(5, 1, 3, []byte("abc"))); err != nil {
+	if _, err := parseBatch(pcb4(5, 1, 3, []byte("abc"))); err != nil {
 		t.Fatalf("a good batch: %v", err)
 	}
-	huge := pcb2(5, 1, 0xFFFF_FFF0, []byte("abc"))
+	huge := pcb4(5, 1, 0xFFFF_FFF0, []byte("abc"))
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -431,7 +431,7 @@ func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
 	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
 		t.Fatalf("refusing it allocated %d bytes", got)
 	}
-	if _, err := parseBatch(pcb2(^uint64(0), 2, 3, []byte("abc"))); err == nil {
+	if _, err := parseBatch(pcb4(^uint64(0), 2, 3, []byte("abc"))); err == nil {
 		t.Fatal("sequences past 2^64 were taken")
 	}
 }
@@ -463,32 +463,27 @@ func TestTimedBatchesAreOneTimeABatch(t *testing.T) {
 	}
 }
 
-// A batch of format 2 (PCB2, PCZ2, PCZ3: a 4-byte ident, before an earlier change), which nodes may
-// still hold and serve, reads as its format-3 twin does.
-func TestABatchOfFormat2StillReads(t *testing.T) {
-	for _, c := range []struct {
-		codec    BatchCodec
-		old, new string
-	}{{Uncompressed, "PCB2", "PCB3"}, {LZ4, "PCZ2", "PCZ4"}, {Zstd, "PCZ3", "PCZ5"}} {
-		b, err := encodeBatch(fixtureLog, 0, matchEvents(), c.codec)
-		if err != nil || string(b[:4]) != c.new {
-			t.Fatalf("%s: %v", c.new, err)
-		}
-		// (the ident after magic, two names, epoch, first seq and count: 8 bytes, 0, to 4)
-		at := 4 + 2 + len(fixtureLog.Stream) + 2 + len(fixtureLog.Writer) + 20
-		old := append([]byte(c.old), b[4:at+4]...)
-		old = append(old, b[at+8:len(b)-4]...)
+// Why: a batch of a format this version does not read (an earlier release's node, or its log)
+// is refused saying which, not as damage: whoever reads the error knows what to upgrade.
+func TestABatchOfAnEarlierFormatIsRefusedByName(t *testing.T) {
+	b, err := encodeBatch(fixtureLog, 0, matchEvents(), Uncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for magic, want := range map[string]string{
+		"PCB1": "leader0: batch format 1: this version reads format 4",
+		"PCB2": "leader0: batch format 2: this version reads format 4",
+		"PCZ2": "leader0: batch format 2: this version reads format 4",
+		"PCZ3": "leader0: batch format 2: this version reads format 4",
+		"PCB3": "leader0: batch format 3: this version reads format 4",
+		"PCZ4": "leader0: batch format 3: this version reads format 4",
+		"PCZ5": "leader0: batch format 3: this version reads format 4",
+		"PCB9": `leader0: bad batch magic "PCB9"`,
+	} {
+		old := append([]byte(magic), b[4:len(b)-4]...)
 		old = binary.LittleEndian.AppendUint32(old, crc32.Checksum(old, castagnoli))
-		want, err := parseBatch(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := parseBatch(old)
-		if err != nil {
-			t.Fatalf("%s: %v", c.old, err)
-		}
-		if len(got.events) != len(want.events) || !bytes.Equal(got.events[0].Payload, want.events[0].Payload) {
-			t.Fatalf("%s reads otherwise than %s", c.old, c.new)
+		if _, err := parseBatch(old); err == nil || err.Error() != want {
+			t.Errorf("%s: %v", magic, err)
 		}
 	}
 }

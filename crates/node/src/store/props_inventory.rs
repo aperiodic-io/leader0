@@ -55,7 +55,7 @@ proptest! {
                     s.evict(all_out, 0);
                 }
                 // (one woken again by asking it)
-                1 => drop(s.frontiers(Some(streams[st]))),
+                1 => drop(s.frontiers(Some(streams[st])).unwrap()),
                 _ => {
                     let b = batch(streams[st], epoch, seq);
                     if matches!(s.reserve(&b), Reserve::New) {
@@ -66,12 +66,12 @@ proptest! {
             }
             // asked of one stream first, then of all (one asked wakes it; all reads the
             // dormant ones' summaries), and of all first, then of one
-            let one = s.frontiers(Some(streams[st]));
-            let all = s.frontiers(None);
+            let one = s.frontiers(Some(streams[st])).unwrap();
+            let all = s.frontiers(None).unwrap();
             for st in streams {
                 let want: Vec<Frontier> =
                     all.iter().filter(|f| f.log.stream == st).cloned().collect();
-                prop_assert_eq!(s.frontiers(Some(st)), want, "{}", st);
+                prop_assert_eq!(s.frontiers(Some(st)).unwrap(), want, "{}", st);
             }
             let again: Vec<Frontier> =
                 all.iter().filter(|f| f.log.stream == streams[st]).cloned().collect();

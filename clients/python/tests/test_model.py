@@ -367,7 +367,7 @@ class ModelReader(RuleBasedStateMachine):
             if m == "down":
                 return "close"
             if m == "damaged":
-                return [(codec.K_BATCHES, (40).to_bytes(4, "little") + b"PCB3" + bytes(36))]
+                return [(codec.K_BATCHES, (40).to_bytes(4, "little") + b"PCB4" + bytes(36))]
             cur = Cursor.from_json(req["cursor"])
             out: list[bytes] = []
             size = 0

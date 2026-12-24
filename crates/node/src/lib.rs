@@ -21,6 +21,7 @@ pub mod keys;
 pub mod manifest;
 pub mod metrics;
 pub mod node;
+pub mod node_key;
 pub mod obj;
 pub mod owned;
 pub mod owner;

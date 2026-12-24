@@ -720,6 +720,77 @@ def reader(store: list[bytes]) -> Callable[[FakeNode, int, bytes], Reply]:
     return on
 
 
+@pytest.mark.parametrize(
+    "behind",
+    [
+        {"cursor": []},
+        {"cursor": [["a", 1, 2]]},
+        None,
+        # (one that lacks what others logged since, and one whose retention took it)
+        {"cursor": [["a", 1, 9], ["b", 1, 3]], "gaps": [["a", 1, 7]]},
+        {"cursor": [["a", 1, 9], ["b", 1, 3]], "taken": [["a", 1, 9]]},
+    ],
+)
+def test_a_reader_starts_past_what_a_node_behind_missed(behind: dict[str, Any] | None) -> None:
+    """Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+    stream, or not its last batches, answers a time with less than the others, and a reader that
+    asked it alone read events logged before that time. Enough of the stream's nodes are asked and
+    the furthest taken, wherever the node behind is, for the end too; with too few that answer,
+    opening fails rather than starting anywhere."""
+    held = [["a", 1, 7], ["b", 1, 3]]
+    whole = {"cursor": held}
+
+    async def go() -> None:
+        ns: list[FakeNode] = []
+        said = True
+
+        def on(at: dict[str, Any] | None) -> Callable[[FakeNode, int, bytes], Reply]:
+            def answer(_n: FakeNode, _kind: int, body: bytes) -> Reply:
+                if json.loads(body)["op"] == "nodes":
+                    if not said:
+                        return [(codec.K_ERROR, b"no")]
+                    return [
+                        ctl(
+                            {
+                                "op": "nodes",
+                                "nodes": [{"id": i, "domain": "", "addr": m.addr} for i, m in enumerate(ns)],
+                            }
+                        )
+                    ]
+                return [(codec.K_ERROR, b"no")] if at is None else [ctl({"op": "cursor", **at})]
+
+            return answer
+
+        for i in range(3):
+            ns[:] = [(await nodes(1, on(behind if k == i else whole)))[0] for k in range(3)]
+            async with client(ns) as c:
+                for start in (Start.TIME, Start.END):
+                    r = await c.consumer("s", None, start, time_ms=5)
+                    assert r.cursor.to_json() == held, f"node {i} behind"
+            # (no node says which are the stream's: it is on as many as the client's)
+            said = False
+            async with client(ns) as c:
+                r = await c.consumer("s", None, Start.TIME, time_ms=5)
+                assert r.cursor.to_json() == held, f"node {i} behind, no node said"
+            said = True
+            # (a client given two of the stream's three nodes asks both)
+            async with client(ns[:2]) as c:
+                if behind is None and i < 2:
+                    with pytest.raises(errors.RemoteError):
+                        await c.consumer("s", None, Start.TIME, time_ms=5)
+                else:
+                    r = await c.consumer("s", None, Start.TIME, time_ms=5)
+                    assert r.cursor.to_json() == held, f"node {i} behind, two given"
+        # (a refusal is told as one: a caller does not try again)
+        for bad, err in ((None, errors.RemoteError), ({"cursor": 7}, errors.ProtocolError)):
+            ns[:] = [(await nodes(1, on(whole if k == 0 else bad)))[0] for k in range(3)]
+            async with client(ns) as c:
+                with pytest.raises(err):
+                    await c.consumer("s", None, Start.TIME, time_ms=5)
+
+    run(go)
+
+
 def test_r11_consumer_reads_from_enough_nodes() -> None:
     async def go() -> None:
         store = [batch(0, 2), batch(2, 3)]

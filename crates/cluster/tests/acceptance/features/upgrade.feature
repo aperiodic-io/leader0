@@ -1,3 +1,6 @@
+# These need a previous release that writes batch format 4: this release refuses an earlier one's
+# batches and data by name (formats.feature), so against v0.9.0 the scenarios below fail. No CI
+# job runs them.
 @upgrade
 Feature: A cluster is upgraded and rolled back node by node, with clients writing and reading
   An operator replaces the node binary on one machine at a time. Nodes of the previous
@@ -27,27 +30,20 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
 
   # A batch's identity is (stream, writer, epoch, first sequence) on either release: a
   # producer's retry of a batch it sent before the rollout is a duplicate after it, and after a
-  # rollback, and a reader group's saved position is where the group left it.
+  # rollback. (Not a reader group's saved position: the previous release's format is refused.)
   @cluster
-  Scenario: A retried batch stays a duplicate and a saved position holds, through an upgrade and a rollback
+  Scenario: A retried batch stays a duplicate through an upgrade and a rollback
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
     When a writer appends 40 batches of 1000 bytes with 3 copies
-    And reader group "ui" commits a position in the writer's stream at batch 25 through node 0
     And node 1 is restarted on this release
     Then a retry of batch 10 of stream "s" is acknowledged by node 1
-    And reader group "ui"'s position in the writer's stream on node 1 is at batch 25
-    And a reader resuming from reader group "ui"'s position reads batches 25 to 39 of the writer's stream from node 1
     When the writer appends 20 more batches
-    And reader group "ui" commits a position in the writer's stream at batch 50 through node 1
     And node 1 is restarted on the previous release
     Then a retry of batch 45 of stream "s" is acknowledged by node 1
-    And reader group "ui"'s position in the writer's stream on node 1 is at batch 50
     When node 1 is restarted on this release
     Then a retry of batch 45 of stream "s" is acknowledged by node 1
     And a retry of batch 45 of stream "s" with other bytes is refused by node 1
-    And reader group "ui"'s position in the writer's stream on node 1 is at batch 50
-    And a reader resuming from reader group "ui"'s position reads batches 50 to 59 of the writer's stream from node 1
     And a cursor reads every batch of stream "s" from every node
 
   # A stream's summary is written as the oldest version that says it all: a writer that
@@ -156,23 +152,6 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     And retention has run on every node
     And node 0 is restarted on the previous release
     Then node 0 answers the newest values of stream "state" as 0 = 13, 1 = 11, 2 = 20
-
-  # The list a node adopted (crates/models/src/mesh_b.rs, the reader across a move): a node of
-  # this release reads the previous release's record of it (placement format 4), and a node
-  # restarted with what it held answers no read with nothing more till it heard a peer. Reads
-  # stay whole through the upgrade, and the node is caught up again soon.
-  @cluster
-  Scenario: A node upgraded in a cluster that adopted a list reads whole, and is caught up again within seconds
-    Given nodes of the previous release
-    And a 3-node cluster with 1 MiB segments
-    When the operator gives every node the list of all 3 nodes
-    And the cluster has settled
-    And a writer appends 30 batches of 1000 bytes to stream "session-1" with 2 copies
-    And node 1 is restarted on this release
-    Then node 1 says it has heard its peers since it started, within 10 seconds
-    And a consumer of stream "session-1" reading while the cluster settles is caught up only once it delivered every acknowledged batch
-    And a cursor reads every batch of stream "session-1" from every node
-    And every node's metrics say it goes by list 1 and hands off no stream
 
   # Peer protocol 12: an ack names the nodes that hold a batch by id, not as a 32-bit mask. A
   # node answers a client, and a peer, in the layout its hello reads, so either may be upgraded

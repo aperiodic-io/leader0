@@ -208,8 +208,8 @@ mismatch refuses to open, loudly. redb over index files or a file per stream: mi
 place with crash safety is what a B-tree with copy-on-write commits does; index files are
 written once per segment, and a file per stream is millions of inodes and fsyncs.
 
-**Waking** (`Inner::wake`): one read of the stream's summary (a cached read-only table, ~0.5 µs
-from the page cache), no index read. What retention did meanwhile catches up then
+**Waking** (`Inner::wake`): one read of the stream's summary (~1.5 µs from the page
+cache; it ends with the wake, so that the pages freed since are used again), no index read. What retention did meanwhile catches up then
 (`Inner::reconcile`: whole segments dropped since go, as `drop_segment` did to the streams in
 RAM; a floor inside a segment wakes every stream first). Any operation that needs the stream
 wakes it, under the store's lock: reserve, dup and conflict checks, `has`/`get`, cursors,
@@ -311,13 +311,36 @@ node).
 
 ## Recovery: what a start does, what it costs, what it says
 
-Once open, a node whose config names peers acknowledges no append until a peer has answered its
-list, and goes by the newest list it hears (`Node::look`; `leader0_looked` is 1 once it has).
+Once open, a node whose config names peers acknowledges no append until more than half of the
+nodes of its list, itself among them, have said which list they go by, and goes by the newest it
+hears (`Node::look`; `leader0_looked` is 1 once it has). If that list is another, more than half of
+its nodes have to be heard too. One other node is enough of a list of two or three, two of four or
+five, and a node its list leaves out does not count itself. A peer that was down as long as the node may be as far behind.
 That holds for every start, a new or wiped node's first included: such a node may be on a
-config older than its cluster's list, which can make a class of streams owned. With no peer
+config older than its cluster's list, which can make a class of streams owned. With fewer
 answering it acknowledges nothing (`Unknown`, which a client sends again) and keeps asking
 under the peer timeouts; it does not fall back to its config's list. A new cluster's first
 appends wait one list round trip for this. A node with no peers is not held.
+**Limitation:** half of a cluster that restarts does not serve: of four nodes started again, two that
+are up refuse writes, and reads that find nothing more, till a third is. Two that have not
+restarted since go on.
+
+**After a run with write caching** (`flush_delay_ms` > 0) a node may lack batches it confirmed: a
+power loss takes what was not fsynced. So a start whose log the run before wrote with caching (its
+manifest says so, `Stats::was_caching`) serves what it holds, and does not count toward a reader's
+end of a stream until it has followed the log of each other node of that stream
+(`CatchUp`; the Caching model, crates/models/src/caching_restart.rs). Each of them hears of the start
+first, and counts what the node confirmed before it for no append still in flight
+(`Fanout::restarted`): such an append needs another copy, or is answered `Unknown`.
+- **The cost:** after any restart of such a node, a planned one too, "caught up" comes only from the
+  stream's other nodes until it followed them: its first repair pass (`repair_interval_ms`, then the
+  pass), if they all answer. With one of the stream's nodes down as well, a reader of a stream on
+  three nodes is told that too few nodes answered, and a read of a compacted stream's newest
+  values is refused, until that node is back and followed, or the list leaves it out. The node's log
+  says when it begins to wait, and when it followed every other node.
+- **The limit:** a batch is lost if every node it was acknowledged on loses power within the flush
+  delay. And a node started with caching turned off, then again before it followed its peers, no
+  longer knows of the run with caching.
 
 A node serves once `Node::open` is done. Its phases, in order, each single-threaded:
 
@@ -683,7 +706,11 @@ the node's clock is ahead of the writer's.
 like any batch. The delete returns once each node the accepting node replicates to (one per
 failure domain) has applied it (a reader asks any node, and one a moment behind would still
 serve the stream); with one of them down, once a majority has, and repair brings the rest
-along. Only nodes write `__` streams: a client's append to one is refused (`Node::handle`), so a
+along. Two of the stream's nodes (its one node, if it has one) must have it by each list of nodes
+the accepting node goes by at that moment: the list now, one taken while the record was on its
+way, and those since it last settled. A delete that one of them leaves short is an error, though
+its record is stored and may still take effect (`Control::Delete` sent again deletes a writer that
+started since, too: below). Only nodes write `__` streams: a client's append to one is refused (`Node::handle`), so a
 floor is only ever what `Control::Delete` computed. Each node applies it when the record becomes
 durable there (`Inner::settle`, under the lock the record is indexed under):
 
@@ -711,7 +738,10 @@ release kept since writes, is refused naming its format (`summary::OLDEST`). A n
 summary only when its stream changes, so a data directory from before an earlier change can still hold
 dormant streams' summaries of 2 or 3: each is refused when its stream is read, and a walk of
 every summary (repair's inventory, retention's cut) visits the rest and logs each it passed
-over (`Db::each`). Remove `streams.redb` before upgrading such a node: the start rebuilds
+over (`Db::each`). What each stream gets on its own (its upload, archive, export and hand-off)
+goes on for the streams that read; the pass's error names those that do not, and the node looks
+again (`store::Unread`), never settling under a list till it has read them all. What needs every
+stream at once (a backup, the owned copies a settle pulls) is refused. Remove `streams.redb` before upgrading such a node: the start rebuilds
 every summary from the log in the current format. (From format 11 on, `streams.redb` also holds
 the owned streams' fences and a cluster's adopted list, which no log rebuilds: a node with
 either is replaced empty instead, and a rebuild that finds owner logs is refused.)
@@ -1449,11 +1479,19 @@ Limits.
   consumer of parts (`set_parts`) gets a second copy's parts as they come, then an abort in
   place of the last. Events keyed as an SDK of 0.9.0 keys them (the id on the first of several
   chunks) are not looked up: each copy is delivered.
-- **A chunked consumer that resumes goes by what it can read back**, not by what it delivered. An
-  event it delivered whose start it cannot read back (retention took it, or it is older than the
-  window) may be delivered again from another copy. An event it passed over without its start (it
-  began inside it, or the node it read had lost a part) and now reads back whole hides another
-  copy it has yet to read: the event is not delivered.
+- **A Rust consumer's position says what it missed** (`Missed`, `crates/wire/src/cursor.rs`): the
+  events before it that the consumer passed over without having them whole (it began inside one,
+  or the node it read had lost a part), by the sequence of their last chunk, and, for a consumer
+  chunked or not, a floor where it went on past what retention took. A consumer that starts there
+  takes every other event before it, in the window, for one delivered, and delivers a missed one
+  from another copy (`ChunkedRead`, `crates/models/src/chunked_read.rs`, rules `missed` and
+  `jumped`). An event the node it read had dropped as a duplicate is one of them, unless the
+  consumer delivered another copy of it: the stored batch keeps the event's key (rule `dropped`).
+  `commit` stores it; a caller that keeps `cursor` itself keeps `missed` beside it
+  (`set_missed`), as an agent's `Checkpoint` does. The Go SDK's consumer, which puts no chunks
+  back together, says the floor and the dropped ones, and reads all of it (`Missed`, `SetMissed`). A position names 8 events a writer log
+  (`MISSED_MAX`), past which the floor rises over the lowest: an event below the floor may be
+  delivered twice.
 - The bytes of a 64 MiB event are in the producer's memory twice while it is sent (the
   caller's and the buffered chunks), and once in the consumer's.
 
@@ -1555,11 +1593,12 @@ Limits.
   still meet one dedup index; it asks again when another node took an append. Its consumer
   reads from the stream's nodes only, and asks again every 10 seconds, after an error, and
   before it is caught up.
-  `Client::end` asks the stream's nodes and counts their answers: two answers through nodes
+  `Client::end`, and a reader that starts at a time, ask the stream's nodes and count their
+  answers (`Client::cursor_at`, crates/models/src/start_time.rs): two answers through nodes
   that pass the question on can be one node's end. A stream's first request costs one more
   round trip; a request to any other node is still passed on, as before. Nodes of a version
   that does not say where a stream is: producers and consumers work as before, and
-  `Client::end` is an error. Upgrade nodes before clients. The Go client's consumer reads
+  `Client::end` and a start at a time are errors. Upgrade nodes before clients. The Go client's consumer reads
   from the stream's nodes as the Rust one does (a node it was not given is not read from, and
   counts in how many must answer); its producer asks where the stream is too.
   Until a node says, a producer asks for as many copies as its client has addresses, two at
@@ -1735,7 +1774,7 @@ and `/metrics` has no such series (the design notes).
 
 An operator adds nodes to a cluster that holds data, or takes one out, by giving every node a
 new list of the cluster's nodes: `leader0-node place --cluster cluster.json --nodes nodes.json`
-(`Control::Place`, `Node::adopt`; Placement (crates/models/src/mesh_b.rs)). Streams then move by themselves: to
+(`Control::Place`, `Node::adopt_list`; Placement (crates/models/src/mesh_b.rs)). Streams then move by themselves: to
 the nodes the list adds, and off the nodes it leaves out.
 
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
@@ -1745,10 +1784,46 @@ the nodes the list adds, and off the nodes it leaves out.
   goes by that one says so in place of sending it, with the list before for a node that has not
   settled and may have skipped it (`NodeOf::ask_list`; ListPull,
   crates/models/src/list_pull.rs). Of two lists given one version, every node ends on the same
-  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 4, or 6 while it or an
-  earlier list the node has not settled from names an id past 31;
+  one. The list is in `<data_dir>/streams.redb` (`Db::placement`: format 9, the one a node
+  reads; another release's is refused by name;
   `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
+- **The list given through the control plane's log**, if `place_through_log` is set (off by default;
+  needs `control`; `Node::place_logged`; ListLog, `crates/models/src/list_log.rs`). Off, the command
+  hands the list to each node, as above. On, a node sent a list looks
+  whether it could go by it, commits it (`Command::Replace`, the command the leader replaces a
+  node with), and only then goes by it. The log takes a list made from its last one or newer, so
+  of two lists given one version, by two operators or by one and the leader, one is the
+  cluster's and the other is refused everywhere. A list asked for again is answered as given.
+  Every node goes by the list its copy of the log holds, looked at after each confirmation
+  (2.5 s): a node that was down has it once it is back, whichever nodes are up. The log says which
+  list each was made from, the leader's replacements too, so that node counts one it skipped as it would by
+  a peer's answer (SkippedLists rule `log_says`); a state that holds one is snapshot format 11.
+  A leader that stops meanwhile costs an election: the node asks again for up to 15 s. A node that knows
+  of no list as new as the one before the list asked for declines, and learns that one first.
+  - **It needs a majority of the voters.** Without one no node takes the list, forced or not, nor
+    before the control plane's first start (it takes every node of the config). A cluster that lost its
+    majority for good is given one with `control` off (docs/runbooks/replace-a-node.md, step 3).
+  - **A voter that the list leaves out does not count towards that majority for long.** A node dials its
+    list's nodes alone, so of three voters with one left out, the other two must be up: the third, back, is not
+    asked for its vote. So the voters change before the list does (docs/runbooks/replace-a-node.md, step 2).
+  - **It is on at every node or at none.** A node with it off takes a list
+    handed to it that the log may have refused, so while the nodes that answer differ (the `logged` of a
+    `Placement` answer) `place` names them and gives nothing, forced or not. It is turned on or off by a
+    rolling restart, begun once every node goes by one list and has settled; no list is given
+    until it is over. Turned off, the next list is made
+    above the ones the nodes go by, which must be the log's last: a list that they refuse is left behind
+    by giving another, with the setting still on, before it is turned off.
+  - **A list some nodes cannot go by** (they hold plain writes of a class it makes owned) stays the log's
+    last: they say so in their log and stay on their own. The next list is given above it (the
+    `logged` of an answer is the version the log gave last), with `--force`, as no node settles while one
+    answers with an older list, and the leader replaces no node till then.
+  - **The log's last list counts before any node goes by it.** A node goes by it at its next confirmation,
+    and says until then that it settled under the one before. So the `logged` of the answers counts as the
+    newest list where `place` looks who has settled (`unsettled`, ListLog rule `gate`): a list that no node
+    goes by yet stands in the way of the next.
+  - A list is at most 16 KiB in the log for each 32 of its nodes (`control::list_bound`), and so is the one
+    before it.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no
   longer come from each node's config once a list is given. `place` takes the nodes alone
@@ -1756,18 +1831,22 @@ the nodes the list adds, and off the nodes it leaves out.
   `{"nodes": [...], "target_copies": 3, "copies": {"scratch/*": 2}}`, with
   `"owned": {"sessions/*": true}` for the owned classes (below; a list naming any is of
   scheme 2, which a node of a release before refuses), and a `group` for each node of a
-  larger cluster (scheme 3: "Placement groups", below). A node refuses a list of a scheme it
+  larger cluster (scheme 3: "Placement groups", below), spread over zones if it says so
+  (`"zones": true`, scheme 5). A node refuses a list of a scheme it
   does not know, of 0 copies, or whose groups cannot hold a stream's copies: it stays on its own list and takes nothing that list does not
   give it. A node's config still names its classes' retention.
 - **The command says which nodes did not take the list**: one that did not answer (it takes
-  the list from a peer), and one that goes by another list as new, for which the command
-  fails: of two lists given one version the cluster ends on one.
+  the list from a peer, or the log), and one that goes by another list as new, for which the
+  command fails: of two lists given one version the cluster ends on one.
 - **Nodes disagree for a while**, each going by the list it has. A node takes a stream's
   batches only if the stream is its own by its own list or by one since it last settled
   (`Node::takes`), so an append through nodes that disagree may not be acknowledged until
   they agree; nothing is stored where no list puts it. During a move an append also goes to
   the stream's nodes by each list since (`Node::fan_also`), the nodes it leaves
-  included, so appends are acknowledged throughout the move.
+  included, so appends are acknowledged throughout the move. One in flight as its node takes
+  a list is acknowledged only with its copies on the stream's nodes by that list too
+  (`Node::by_lists_now`); short of them it is answered unknown, and sent again by the client
+  (each one in flight, where the lists share fewer nodes than the copies asked).
 - **A node that is no longer one of a stream's nodes hands it off, then gives it up**
   (`Node::hand_off`, after every repair pass). It asks each of the stream's nodes, by its list,
   which of its batches the node lacks (`Control::Lacks`, by identity), and hands it those. A
@@ -1926,9 +2005,9 @@ the nodes the list adds, and off the nodes it leaves out.
   twice.
 - **A node on no list asks one that is on it where a stream is** (`Node::named`), for a client that
   knows no other address: by its own list the stream may be on fewer nodes than it is now.
-- **A node that heard no peer since it started does not say where a stream is** (`Control::Nodes` is
-  an error, and the client asks its next address): the list may have changed while it was down.
-  While every other node is down, a new consumer therefore gets no event from a node that
+- **A node that has not heard more than half of its list since it started does not say where a stream
+  is** (`Control::Nodes` is an error, and the client asks its next address): the list may have
+  changed while it was down. While so many of the others are down, a new consumer therefore gets no event from a node that
   restarted, not only no end, and a client given that node's address alone reads a compacted
   stream's newest values from it alone: give clients several nodes' addresses, each node once: an answer
   names no node, so one given by two addresses counts as two.
@@ -2050,6 +2129,18 @@ and GroupMove, `crates/models/src/groups.rs`). Off unless a list names groups; h
   streams go to fewer nodes: with three domains, to the three others of its own domain in the
   group, a third more each, where a group of 24 has seven. A cluster kept fuller than three
   quarters wants larger groups.
+- **Zones** (`"zones": true` in the list, `Rules::zones`, scheme 5; LabelPlace,
+  `crates/models/src/labels.rs`). Each node's domain is then `region/zone/rack`, all three. Each
+  next copy of a stream goes to a zone of its group with the fewest of its copies so far, there to the
+  node its name weighs most, and never to a rack that has one. So the copies are in as many zones
+  as they can be, where racks alone can put them all in one. A node added or lost still moves no copy between
+  the others. **A group is in one region**: `place` and every node refuse another, as a write
+  would wait for the other region. A group of fewer zones than a stream has copies is taken, and
+  `place` says so. `--groups-of` lays each region out by itself.
+- **Zones of one size.** A small zone takes more of the copies than its share of the nodes, so its
+  nodes hold more: with 8 racks in one zone and 4 in another at 3 copies, nodes hold
+  0.87 to 1.25 of the average, against 0.99 to 1.02 by racks alone. Placing by the zones' sizes
+  instead would move other streams when a node comes or goes (rule `no_sizes`).
 - **Growing**: a node added to a group takes streams from that group; a group added takes its
   weight's share from every group. **Groups of uneven sizes** are allowed: a group that gained
   a node keeps its weight, so its nodes each hold less until the operator raises it.
@@ -2062,14 +2153,13 @@ Limits.
 - **At most 128 nodes**, as any list: ten groups of 12.
 - **A choice of group costs a hash for each unit of weight of every group**, on each lookup:
   weights are for numbers of nodes, not for thousands (1024 at most).
-- **Formats**: the placement a node stores is of format 8 when a list it holds has groups, and the
-  control plane's snapshot of format 10. A placement of format 7 is not written, and a node
-  refuses it. A node also refuses a stored list, earlier ones too, and a snapshot's, of a scheme it does not
+- **Formats**: the placement a node stores keeps the groups of each list it holds, and the control
+  plane's snapshot is of format 10 when a list has them. A node refuses a stored list, earlier ones too, and a snapshot's, of a scheme it does not
   know (`Rules::known`).
 
 Tests: `placement::props_groups` (a stream changes groups only as weights let it; a node that
 comes or goes moves streams of its group alone; every layout holds; the answers this version
-gives, which every version must), `node::props_lists` (what a node refuses, the format it
+gives, which every version must), `placement::props_zones` (the same for zones), `node::props_lists` (what a node refuses, the format it
 writes), `props_core` in `crates/cluster/src/control.rs` (the snapshot's format) and `features/groups.feature` (real
 node processes).
 
@@ -2132,11 +2222,12 @@ Limits.
   (`Command::SetArchive`) makes it format 5, with a list or audit records or not: a node of a
   version before 5 refuses it rather than read it without the destination. Each format holds
   what those below it hold, and a snapshot is written in the oldest one that holds it.
-- **Do not run `place` while `replace_after_ms` is set.** An operator's list is not in the
-  control plane's log: one given at the moment the leader commits a replacement can make two
-  different lists of one version, and the cluster ends on one of them by its rank (the
-  operator's command says which nodes did not take it). Remove `replace_after_ms` (a rolling
-  restart), then `place`, then set it again. Routing `place` through the log is not built.
+- **Do not run `place` while `replace_after_ms` is set, unless `place_through_log` is too.** Without it an
+  operator's list is not in the control plane's log: one given at the moment the leader commits a
+  replacement can make two different lists of one version, and the cluster ends on one of them by its
+  rank (the operator's command says which nodes did not take it). Set `place_through_log`, or remove
+  `replace_after_ms` (a rolling restart), then `place`, then set it again. With it, the list or the
+  replacement is refused: look at the list the nodes go by, and give it again.
 
 Tests: `node::model_replace` (`replacement` and the commands on a simulated cluster of 4 to 6
 nodes that stop, start and pass their lists in any order, any node deciding as if it led,
@@ -2157,7 +2248,8 @@ Left as they are, each for a reason:
   nodes, and grows with them. A ring's one advantage, that a node shares streams with few
   others, does not appear below about 300 nodes.
 - **An operator's versioned list, spread by pull.** Every node asks every peer for its list
-  each repair pass, so a list given to one node reaches all within a repair interval. No
+  each repair pass, so a list given to one node reaches all within a repair interval (with
+  `place_through_log` every node has it from the control plane's log too). No
   failure detector evicts a node by default: with acks on 2 of 3, a false positive would
   start copying a node's data. `replace_after_ms` turns one on, with a grace (below).
 - **The newest version wins.** Lists are not merged: a merged list is one no operator wrote,
@@ -2203,7 +2295,57 @@ Not built, in the order they are worth building:
 9. **A control-plane state past one message** (`control::MAX_STATE_BYTES`, a snapshot sent in parts):
    more tenants than it holds are for another cluster.
 
+## A key for each node
+
+Whoever holds the peers' token may say it is any node. With keys, a peer is the node whose key signed
+its hello (`crates/node/src/node_key.rs`; NodeKeys, crates/models/src/node_keys.rs).
+
+- `leader0-node node-key` makes a key: `node_key` goes in that node's config, `public` in the list.
+- The list of nodes gives each id's public key (`Rules::keys`, `"keys": {"0": "..."}` in the file
+  `place` reads). A file that names none keeps the keys the nodes go by, and is refused if they go by
+  different ones. A list with a node and not its key is refused without `--force`: nodes with
+  `require_node_keys` would refuse that node, and not settle. A list with keys is of scheme 4, with
+  placement groups or without; of scheme 5 if its streams are spread over zones too.
+- A hello says an id; if the list has a key for it, the hello must be signed with that key, for the
+  node it is sent to (Ed25519). The token alone is refused for that id, and a hello one node was
+  sent opens nothing at another.
+- **To revoke a node** ([runbook](runbooks/revoke-a-node-key.md)), give a list without its key, and
+  without it among the nodes, so its streams get other nodes. Each node with `require_node_keys` that
+  goes by the list refuses it, closes its connections and the feeds relayed from it, sends it nothing
+  and takes none of its answers; a node that has not heard the list yet still takes it, up to a repair
+  pass after it reaches one that has. A node that is only taken out of the nodes keeps its key while
+  it hands its streams off: give a list without the key once it has.
+- `require_node_keys` refuses a peer whose id has no key. Until it is set, the peers' token still
+  makes a peer of any such id, a revoked node's among them.
+
+To adopt it, each step on every node before the next: a version that knows keys; `node_key` (a
+rolling restart); a list with every node's key; `require_node_keys` (a rolling restart).
+
+Limits.
+- The config of a node also holds the clients' `token`, which can do all an operator can, a list
+  with other keys included. **Until `token` is changed on every node, revoking a key protects
+  nothing from someone who took the machine**: take its key out, then change `token` (and `peer_token`).
+- Until its key is out of the list a node is trusted as any is, with the lists it passes on too: see
+  that every node goes by the list you gave (`place` says so).
+- A node started on an empty directory trusts the `peers` of its config until it has a list with keys:
+  a revoked node left among them is sent `peer_token`, and may give it a list of its own. Take it out
+  of every config first.
+- A replacement the cluster does itself (`replace_after_ms`) while you give the list may come out as
+  the list of that version, with the revoked key. See that every node goes by yours.
+- A key says who a peer is, not that the connection is private: without TLS, whoever can read the
+  network can send a hello it saw again, to the same node, as it could the token, and may do so
+  until that key is changed. The key signs the two ids alone, not the rest of the hello.
+- A node with `require_node_keys` that has no list yet (a new, empty one) takes no peer until it has
+  one, from `place` or from a peer it dials.
+
 ## Upgrading and rolling back
+
+**The release that brings batch format 4 (0.10.0) is not a rolling upgrade.** Its nodes and SDKs
+work only with each other: a node, a gateway and an SDK refuse a peer protocol below 18 by name at
+the hello, and a node refuses to start on an earlier release's batches (step 4). Stop the whole
+cluster, start it on empty data directories and an empty object-store prefix (a look at one that
+holds an earlier release's chunks fails, naming their format), and move every SDK with it. The rest of this section
+holds between releases that keep the formats and the protocol.
 
 A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
 until it answers and repair has brought it what it missed, then the next. Nodes of the
@@ -2235,8 +2377,10 @@ The release rule:
    node with write caching on; one without writes format 2 as the release before did. To roll
    a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
    manifest is written as format 2), then roll back; the release before refuses format 3 by
-   name. Placement format 5 (in `streams.redb`) is likewise written only while a node records
-   one it settled without (`leader0_settled_without`): wait for the metric to clear first.
+   name.
+   **The placement (in `streams.redb`) is of format 9 alone**: a node that a release with another
+   format gave an operator's list does not start on this one, nor the other way round. It says so,
+   naming the format.
    **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
    rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
@@ -2255,18 +2399,13 @@ The release rule:
 4. **Nodes before clients**, and every node before a feature of the new release is used
    (a config field, a request or a record the older nodes do not know: each is refused or
    ignored by them, and the section of each feature above says which).
-   Zstd batches (`PCZ3`, the SDKs' default from the release that brings them) are one:
-   nodes, then readers, then producers. A node before them refuses a zstd batch on an
-   append and on a replicate (`bad batch magic`), and a reader before them errors on one.
-   Once producers write them, a node rolled back to a release before them cannot read the
-   zstd batches it holds: roll back the producers first (`set_batch_codec(Lz4)`), and
-   the nodes only once retention has taken every zstd batch.
-   Batch format 3 (`PCB3`, `PCZ4`, `PCZ5`: a 64-bit identity) is one too, with no
-   rollback: a node before it refuses one (`bad batch magic`), and its log of segment format 3
-   (a record's 64-bit tag) is refused by a node before it, by name. Roll every node, then the
-   producers. A node of this release reads the batches and records of formats before it, each
-   named by its 32-bit identity as it was.
-   The SDKs of the same release send a dedup id as itself (up to 1 KiB; a longer one as its
+   Batch format 4 (`PCB4`, `PCZ6`, `PCZ7`) is not one: a node and an SDK read no format before
+   it, and refuse one by name (`batch format 3: this version reads format 4`). A node whose log
+   holds an earlier release's batches refuses to start, saying so, and writes nothing: start
+   it on an empty data directory. An event a node drops as a duplicate keeps its dedup key in
+   the stored batch (its key's bytes, no more: 16 for a 16-byte id), by which a reader knows which event it
+   passed over.
+   The SDKs since batch format 3 send a dedup id as itself (up to 1 KiB; a longer one as its
    16-byte xxh3), where those before sent its 8-byte xxh3: the two are other keys to a
    node, so an event an SDK before sent and one of this release sends again under the same id
    are both stored, and nothing says so. Switch a producer's SDK once nothing it sent is still
@@ -2886,8 +3025,8 @@ What Iggy's VSR provides and the mesh deliberately does not:
   read from it while the cluster runs.
 * Placement ("A stream's nodes", "Changing the list of nodes"): a stream is on 3 nodes chosen
   by a hash, one per failure domain, and moves when an operator changes the list. There is no
-  controller that moves streams by load or size, and no rack/zone awareness beyond labels.
-  Nodes may be laid out in placement groups ("Placement groups"); a move still waits for
+  controller that moves streams by load or size. Zones are looked at only in a list with
+  placement groups that says so, and no stream is then in two regions ("Placement groups"); a move still waits for
   every node.
   A node that stays unreachable is replaced by the control plane's leader when `replace_after_ms`
   is set ("Replacing a node that stays unreachable").

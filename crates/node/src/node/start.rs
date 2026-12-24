@@ -253,6 +253,10 @@ impl<A: Addon> LocalNode<A> {
             "replace_after_ms needs control: the control plane's leader replaces a node"
         );
         anyhow::ensure!(
+            !cfg.place_through_log || cfg.control,
+            "place_through_log needs control: the control plane's log holds the list"
+        );
+        anyhow::ensure!(
             cfg.replace_voters_after_ms.is_none() || cfg.control,
             "replace_voters_after_ms needs control: the control plane's leader replaces a voter"
         );
@@ -332,6 +336,19 @@ impl<A: Addon> LocalNode<A> {
             cfg.tokens.is_empty() || cfg.peer_token.is_some(),
             "scoped tokens need a peers' token (peer_token): the unscoped token would make a peer"
         );
+        if let Some(k) = &cfg.node_key {
+            crate::node_key::NodeKey::parse(k)?;
+        }
+        anyhow::ensure!(
+            !cfg.require_node_keys || cfg.node_key.is_some(),
+            "require_node_keys without a node_key: this node's peers would refuse it"
+        );
+        if cfg.node_key.is_some() && !cfg.require_node_keys {
+            tracing::warn!(
+                "node_key without require_node_keys: a node with no key in the list of nodes is \
+                 still taken by the peers' token, and none is revoked"
+            );
+        }
         // a scoped token that is also the unscoped or the peer token would not be confined
         let mut all = vec![&cfg.token];
         all.extend(&cfg.peer_token);
@@ -369,6 +386,13 @@ impl<A: Addon> LocalNode<A> {
         let mut storage = cfg.storage();
         storage.progress = rec.steps.clone();
         let wal = open_wal(storage, cfg.commit_delay(), WAL_PATIENCE).await?;
+        oldest_batch_reads(&wal.reader).with_context(|| {
+            format!(
+                "{}: another release's batches (run that release on them, or start this one on \
+                 an empty data directory)",
+                cfg.data_dir.join("log").display()
+            )
+        })?;
         rec.phase("streams database", "databases", 1);
         let alone = cfg.alone;
         let mut dedup = cfg
@@ -433,7 +457,18 @@ impl<A: Addon> LocalNode<A> {
         }
         let n = store.totals().0;
         // the compacted streams' replay (bounded: those, not the log)
-        let held: Vec<Vec<u64>> = compact.keys().map(|name| store.lsns(name)).collect();
+        let held = compact.keys().map(|name| {
+            let db = cfg.data_dir.join("streams.redb");
+            let why = || {
+                format!(
+                    "compacted stream {name:?}: its summary in {} does not read (remove the file \
+                     to rebuild it from the log)",
+                    db.display()
+                )
+            };
+            store.lsns(name).with_context(why)
+        });
+        let held = held.collect::<Result<Vec<Vec<u64>>>>()?;
         let total = held.iter().map(|l| l.len() as u64).sum();
         rec.phase("compacted replay", "batches", total);
         let mut replayed = 0;
@@ -577,7 +612,7 @@ impl<A: Addon> LocalNode<A> {
         // owners' fences were in the one removed or lost, streams.redb 11 on)
         if rebuilt && copies.is_empty() {
             let owner = store
-                .frontiers(None)
+                .frontiers(None)?
                 .into_iter()
                 .find(|f| f.log.writer == OWNER);
             if let Some(f) = owner {
@@ -629,6 +664,7 @@ impl<A: Addon> LocalNode<A> {
             listeners: Default::default(),
             stopped: Default::default(),
             draining: Default::default(),
+            rekeyed: Default::default(),
             inflight: Semaphore::new(16_384),
             admin: Arc::new(Semaphore::new(ADMIN_READS)),
 

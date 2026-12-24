@@ -48,14 +48,23 @@ pub fn trim_arenas(store: &Store, stream: &str, age: u64, now: u64) -> usize {
     if !store.due(stream, age, now) {
         return 0;
     }
+    // (what a log keeps is not known where that does not read: nothing goes this time)
+    let logs = store.frontiers(Some(stream));
+    let kept = logs.and_then(|l| Ok((l, store.cursor_at(stream, now.saturating_sub(age))?)));
+    let (logs, kept) = match kept {
+        Ok(known) => known,
+        Err(e) => {
+            tracing::error!("retention of stream {stream:?}: {e}");
+            return 0;
+        }
+    };
     // the stream's logs: all of one with nothing to keep goes; one that appears meanwhile
     // (not in this list) is not touched
-    let mut below: BTreeMap<LogId, u64> = (store.frontiers(Some(stream)).into_iter())
-        .map(|f| (f.log, u64::MAX))
-        .collect();
-    for (log, first) in store.cursor_at(stream, now.saturating_sub(age)) {
+    let high: BTreeMap<LogId, u64> = logs.into_iter().map(|f| (f.log, f.high)).collect();
+    let mut below: BTreeMap<LogId, u64> = high.keys().map(|l| (l.clone(), u64::MAX)).collect();
+    for (log, first) in kept {
         // (a log with nothing at or after that time stands at its end)
-        if first >= store.frontier(&log).high {
+        if high.get(&log).is_none_or(|&h| first >= h) {
             continue;
         }
         let id = BatchId {
@@ -110,7 +119,9 @@ pub fn refuses(node: &Node, batch: &Bytes, now: u64) -> Option<&'static str> {
         Some(t) => t >= limit,
         // (none of it in RAM: its segments' indexes say. A log with nothing since the
         // limit is at its end in that cursor, not absent from it)
-        None => (node.store.cursor_at(stream, limit).get(&b.id.log)).is_some_and(|s| *s < high),
+        // (nor is one whose index does not read known to be fresh)
+        None => (node.store.cursor_at(stream, limit))
+            .is_ok_and(|c| c.get(&b.id.log).is_some_and(|s| *s < high)),
     };
     (!fresh).then_some("a writer log gone idle: its writer starts a new one")
 }
@@ -906,6 +917,55 @@ mod model_arenas {
             ..Default::default()
         };
         assert!(trim::<crate::Agents>(&s, "acme/session", &plain_class, u64::MAX) > 0);
+    }
+
+    /// Why: what a trim keeps is what the store lists. An arena over two segments, its first
+    /// events past the limit: where the later segment's index does not read, a list cut short
+    /// takes the log for one with nothing to keep, and the arena's start goes from under the
+    /// events that are kept. Nothing goes while it does not read, nor while the summary does not.
+    #[test]
+    fn a_stream_that_does_not_read_is_not_trimmed() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = leader0_storage::Config::new(dir.path().join("log"));
+        c.spares = 0;
+        let mut log = leader0_storage::Log::open(c).unwrap();
+        let s = Store::open(log.reader(), Db::memory()).unwrap();
+        let id = log_id("agent");
+        for seq in 0..4 {
+            append(&mut log, &s, &id, seq, seq, 100 + seq);
+            if seq % 2 == 1 {
+                assert!(log.seal_active().unwrap());
+                log.wait_index().unwrap();
+            }
+        }
+        s.absorb();
+        s.checkpoint().unwrap();
+        let idle = Dormancy {
+            idle_ms: 0,
+            budget: 0,
+        };
+        s.evict(idle, 0);
+        s.set_failpoint(Some("summary:read"));
+        assert_eq!(trim_arenas(&s, "acme/session", 0, 104), 0);
+        s.set_failpoint(None);
+        // the limit keeps the last two events, and so the arena they are in
+        let trim = || trim_arenas(&s, "acme/session", 2, 104);
+        let files = std::fs::read_dir(dir.path().join("log")).unwrap();
+        let files = files.map(|e| e.unwrap().path());
+        let last = files.filter(|p| p.extension().is_some_and(|x| x == "idx"));
+        let file = (std::fs::File::options().read(true).write(true))
+            .open(last.max().unwrap())
+            .unwrap();
+        let mut whole = vec![0; file.metadata().unwrap().len() as usize];
+        file.read_exact_at(&mut whole, 0).unwrap();
+        file.set_len(0).unwrap();
+        assert!(s.due("acme/session", 2, 104));
+        assert_eq!(trim(), 0);
+        file.write_all_at(&whole, 0).unwrap();
+        assert_eq!(held(&s, &id), [0, 1, 2, 3]);
+        assert_eq!(trim(), 0);
+        assert_eq!(trim_arenas(&s, "acme/session", 0, 104), 4);
     }
 
     /// Why: the margin before its age limit at which a log is closed must be more than two

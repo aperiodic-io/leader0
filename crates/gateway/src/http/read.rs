@@ -112,9 +112,9 @@ impl Http {
         Ok((mine, all))
     }
 
-    /// The position `from` stands for, as a token: a time is the first batch a node logged
-    /// at or after it (the SDKs' seek, `Start::Time`: `Control::CursorAt` at the stream's
-    /// preferred node), which counts against `tenant`'s rate and reads (`SEEK_BYTES`).
+    /// The position `from` stands for, as a token: a time is the first batch logged
+    /// at or after it (the SDKs' seek, `Start::Time`: `Control::CursorAt` at enough of the
+    /// stream's nodes), which counts against `tenant`'s rate and reads (`SEEK_BYTES`).
     pub(super) async fn seek(
         &self,
         tenant: &Tenant,

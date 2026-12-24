@@ -572,8 +572,9 @@ impl Store {
                 return true;
             }
             let cap = cap(&l.id);
+            // (passed over, and the log read on: batches below its end may come later in this
+            // node's order; what is past the end is held back here, each batch of it)
             if x.first + x.e.count as u64 > cap {
-                blocked.insert(l.id.clone());
                 return true;
             }
             // the batch is next if only what the log forgot lies between, and none it holds: a
@@ -644,7 +645,9 @@ impl Store {
     }
 
     /// A cursor at the first batch this node logged at or after `time_ms`; `u64::MAX`: the end.
-    pub fn cursor_at(&self, stream: &str, time_ms: u64) -> Cursor {
+    /// An error: an index or the stream's summary did not read. A reader put at the end for it
+    /// would go past events it was never given.
+    pub fn cursor_at(&self, stream: &str, time_ms: u64) -> Res<Cursor> {
         let mut c = Cursor::new();
         // each log's end as the scan starts: a log the scan finds nothing in starts there,
         // not at its end once the scan is over, which a batch made durable meanwhile (a
@@ -663,7 +666,7 @@ impl Store {
                 *ends.borrow_mut() = v.logs.values().map(end).collect();
                 Ok(Some(0))
             };
-            let read = self.visit_stream(
+            self.visit_stream(
                 stream,
                 |_| vec![],
                 start,
@@ -678,13 +681,10 @@ impl Store {
                     }
                     ooo || c.len() < logs.get()
                 },
-            );
-            if let Err(e) = read {
-                tracing::error!("reading the index of stream {stream}: {e}");
-            }
+            )?;
         }
         let mut g = self.inner.lock();
-        self.wake(&mut g, stream, true);
+        g.wake(&self.db, &self.reader, stream, true)?;
         for &ix in g.streams.get(stream).into_iter().flat_map(|s| &s.logs) {
             let l = &g.logs[ix as usize];
             if !c.contains_key(&l.id) {
@@ -697,10 +697,10 @@ impl Store {
                 c.insert(l.id.clone(), end);
             }
         }
-        for l in self.retired_logs(&g, Some(stream), &HashMap::new()) {
+        for l in self.retired_logs(&g, Some(stream), &HashMap::new())? {
             c.entry(l.id).or_insert(l.high.max(l.trimmed));
         }
-        c
+        Ok(c)
     }
 
     /// What the node holds of each of the stream's writer logs, by (writer, epoch): where one is
@@ -712,7 +712,7 @@ impl Store {
     ) -> Res<BTreeMap<(String, u64), leader0_wire::import::HeldLog>> {
         let mut g = self.inner.lock();
         g.wake(&self.db, &self.reader, stream, true)?;
-        let retired = self.retired_logs(&g, Some(stream), &HashMap::new());
+        let retired = self.retired_logs(&g, Some(stream), &HashMap::new())?;
         let here = (g.streams.get(stream).into_iter()).flat_map(|s| &s.logs);
         let logs = here.map(|&ix| &g.logs[ix as usize]).chain(&retired);
         let held = logs.map(|l| {
@@ -755,7 +755,7 @@ impl Store {
             let end = l.high.max(l.trimmed).max(reserved);
             ends.insert(l.id.clone(), (l.trimmed, end));
         }
-        for l in self.retired_logs(&g, Some(stream), &HashMap::new()) {
+        for l in self.retired_logs(&g, Some(stream), &HashMap::new())? {
             let end = l.high.max(l.trimmed);
             ends.entry(l.id).or_insert((end, end));
         }
@@ -772,13 +772,14 @@ impl Store {
     /// stream, the sequence it is next due (the end of the log's contiguous run below that
     /// LSN). Read under one lock, so no batch falls between the two. A feed of every stream
     /// (`None`) reads every dormant stream's summary for it.
-    pub fn live_start(&self, stream: Option<&str>) -> (Lsn, HashMap<LogId, u64>) {
+    pub fn live_start(&self, stream: Option<&str>) -> Res<(Lsn, HashMap<LogId, u64>)> {
         let mut g = self.inner.lock();
         if let Some(s) = stream {
-            self.wake(&mut g, s, true);
+            g.wake(&self.db, &self.reader, s, true)?;
         }
-        let (dormant, since) = self.dormant_logs(&mut g, stream);
-        let retired = self.retired_logs(&g, stream, &since);
+        let (dormant, since, unread) = self.dormant_logs(&mut g, stream);
+        unread.map_or(Ok(()), Err)?;
+        let retired = self.retired_logs(&g, stream, &since)?;
         let pos = g.contiguous;
         // batches durable at or past `pos` (out of LSN order; all in RAM) cut a log's run
         let mut cut: HashMap<u32, u64> = HashMap::new();
@@ -806,7 +807,7 @@ impl Store {
         for l in retired {
             next.entry(l.id).or_insert(l.contig.max(l.trimmed));
         }
-        (pos, next)
+        Ok((pos, next))
     }
 }
 

@@ -217,8 +217,8 @@ one version. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 | TypeScript, Node.js and Bun | Build from [`clients/typescript`](clients/typescript/README.md); npm publication is planned for a later release |
 | C and C++ | `leader0-client-c-0.9.0.tar.gz` and `leader0-client-cpp-0.9.0.tar.gz` on the GitHub release; CMake and pkg-config supported |
 
-The container image supports `linux/amd64` and `linux/arm64`. Upgrade nodes before clients:
-a newer client may use requests an older node does not understand.
+The container image supports `linux/amd64` and `linux/arm64`. From 0.10.0, nodes and
+clients work only with those of the same release line: move both together.
 
 ## How it works
 

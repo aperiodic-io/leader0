@@ -147,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
     let (rss2, heap2) = (rss_mib(), mib(LIVE.load(Ordering::Relaxed) - base));
     // a read of the last stream answers
     let last = format!("many/m{:08}", count - 1);
-    let c = node.local.store.cursor_at(&last, 0);
+    let c = node.local.store.cursor_at(&last, 0).unwrap();
     assert_eq!(
         node.local
             .store
