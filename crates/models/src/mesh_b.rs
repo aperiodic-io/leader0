@@ -89,6 +89,10 @@ struct Placement {
     /// one (`Node::record_handed_off`). Off: a node that settled acknowledges by its list alone
     /// while a reader goes by the old one.
     settle_waits: bool,
+    /// Rule `by_rank`, of `settle_waits`: lists are compared by their `rank` (`Said::as_new_as`),
+    /// which is how the model numbers them. Off: by the version an operator gave them, and lists 1
+    /// and 2 were given one (`MC_move_end_one_version`).
+    by_rank: bool,
     /// Rule `joint_fanout`: a node takes a batch of a stream that is its own by any list since
     /// it last settled, not only by its newest (`replicate`'s Confine; the taking node sends to
     /// the stream's nodes by each of its lists since it settled, `Node::targets`). A leaving
@@ -434,13 +438,7 @@ impl Model for Placement {
         }]
     }
 
-    fn canonicalize(&self, mut state: PlacementState) -> PlacementState {
-        // (`agreed` says something only on version 0: a node that took a list drops it)
-        for n in 0..self.n_nodes {
-            if state.ver[n] != 0 {
-                state.agreed &= !(1 << n);
-            }
-        }
+    fn canonicalize(&self, state: PlacementState) -> PlacementState {
         if self.sym_perms.is_empty() {
             return state;
         }
@@ -582,6 +580,8 @@ impl Model for Placement {
                     let mut ns = *s;
                     ns.ver[n] = w;
                     ns.vouched[n] = 0;
+                    // (`agreed` is of version 0's list, the config's)
+                    ns.agreed &= !(1 << n);
                     // (the lists since it last settled: kept where a reader's end is checked)
                     if !self.invs.end_moved {
                         ns.base[n] = w;
@@ -597,6 +597,10 @@ impl Model for Placement {
         // (`Node::peers_go_by`: one that answers is asked as any)
         let gone = |m: usize| s.forgot & (1 << m) != 0;
         let heard = |m: usize| Self::is_up(s, m) && s.cut & (1 << m) == 0;
+        let given = |list: u8| match self.by_rank {
+            true => list,
+            false => list.div_ceil(2),
+        };
         if (0..self.n_nodes).all(|m| heard(m) || gone(m)) {
             let all = (0..self.n_nodes)
                 .filter(|&k| heard(k))
@@ -607,7 +611,7 @@ impl Model for Placement {
                     && (!self.mine(s, n) || s.has[n] & all == all)
                     && (!self.settle_waits
                         || (0..self.n_nodes)
-                            .all(|m| (gone(m) && !heard(m)) || s.ver[m] >= s.ver[n]))
+                            .all(|m| (gone(m) && !heard(m)) || given(s.ver[m]) >= given(s.ver[n])))
             }) {
                 let mut ns = *s;
                 ns.base[n] = s.ver[n];
@@ -646,6 +650,7 @@ impl Model for Placement {
             ns.ver[n] = s.ver[n].max(newest);
             if ns.ver[n] != s.ver[n] {
                 ns.vouched[n] = 0;
+                ns.agreed &= !(1 << n);
             }
             ns.looked |= 1 << n;
             out.push(ns);
@@ -953,6 +958,8 @@ struct ReplaceState {
     settled: u8,
     /// Rule `clears_first` off: the nodes whose settled flag is of the list before theirs.
     stale: u8,
+    /// Rule `waits_anew` off: whom each node waited for alone under the list before its own.
+    waited: [u8; MAX_R_NODES],
     faults: u8, // bits 0..2: died, bit 2: downs, bits 3..5: cuts
     bad_steps: u8,
 }
@@ -1028,6 +1035,13 @@ struct Replace {
     /// looked at what it holds, and handed off what the list takes from it. Off, it settles with
     /// that in hand (`MC_replace_unlooked`).
     looks: bool,
+    /// Rule `waits_anew` (Learn, `Node::adopt_list`, `Node::waited`): what a node's settle waits
+    /// for is of the list it goes by. Off, a node that takes a list waits, till a pass of it
+    /// (`Heard`), for whom it waited under the one before (`MC_replace_waits_kept`).
+    waits_anew: bool,
+    /// The operator may give the newest list again, as a list of a version of its own
+    /// (`place --force`, with a node of it down).
+    again: bool,
     /// Fault: a node may die before the others settled under its list (a node killed during
     /// a hand-off or a repair), not only once all is calm; still one at a time (none of the
     /// newest list down: two down at once is no single node to replace, rule `one`).
@@ -1072,7 +1086,16 @@ impl Replace {
     }
 
     /// Node `n` goes by a list it did not: it has not settled under it.
-    fn unsettle(&self, s: &mut ReplaceState, n_bit: u8) {
+    fn unsettle(&self, s: &mut ReplaceState, n: usize, before: &ReplaceState) {
+        let n_bit = 1 << n;
+        if !self.waits_anew && s.settled & n_bit == 0 {
+            // (one node alone, as `one` replaces)
+            let alone = (0..self.n_nodes).map(|x| 1 << x);
+            let mut alone = alone.filter(|x| before.up & x == 0);
+            if let Some(x) = alone.find(|&x| self.waits_only(before, n, x)) {
+                s.waited[n] = x;
+            }
+        }
         match self.clears_first {
             true => s.settled &= !n_bit,
             false => s.stale |= s.settled & n_bit,
@@ -1146,6 +1169,15 @@ impl Replace {
         let all = self.all_nodes();
         let unreach = (!s.up & all) | s.cut;
         let calm = self.is_calm(s);
+
+        // Again (not fair): the operator gives the newest list once more
+        let newest = self.newest(s);
+        if self.again && s.placed < self.max_version && ver_of(newest) == s.placed {
+            let mut ns = *s;
+            ns.placed += 1;
+            ns.add_pub(ns.placed, list_of(newest));
+            push_fair(ns, 0);
+        }
 
         // Write(n, b) and Acknowledge(n, b) (not fair)
         for n in 0..self.n_nodes {
@@ -1222,6 +1254,13 @@ impl Replace {
                     push_fair(ns, bit_settled);
                 }
 
+                // Heard(n) (rule `waits_anew` off): a pass under the list it goes by
+                if s.waited[n] != 0 {
+                    let mut ns = *s;
+                    ns.waited[n] = 0;
+                    push_fair(ns, bit_settled);
+                }
+
                 // Settled(n)
                 if (s.settled & n_bit) == 0 {
                     let list = list_of(s.cur[n]);
@@ -1235,6 +1274,7 @@ impl Replace {
                         if ok {
                             let mut ns = *s;
                             ns.settled |= n_bit;
+                            ns.waited[n] = 0;
                             push_fair(ns, bit_settled);
                         }
                     }
@@ -1250,7 +1290,7 @@ impl Replace {
                         if p > cur_n {
                             let mut ns = *s;
                             ns.cur[n] = p;
-                            self.unsettle(&mut ns, n_bit);
+                            self.unsettle(&mut ns, n, s);
                             if (list & n_bit) != 0 {
                                 Self::record_step(&mut ns.bad_steps, cur_n, p);
                             }
@@ -1274,13 +1314,16 @@ impl Replace {
                                     (rem & (1 << m)) == 0
                                         || (s.cur[m] == cur_n
                                             && ((s.settled & (1 << m)) != 0
-                                                || (self.waits && self.waits_only(s, m, x))))
+                                                || (self.waits
+                                                    && (self.waits_only(s, m, x)
+                                                        || s.waited[m] == x))))
                                 }));
                         if one_ok && floor_ok && settle_ok {
                             let mut ns = *s;
                             ns.want[n] = pack_want(cur_n, x);
                             let unsettled = |m: usize| {
-                                rem & s.stale & (1 << m) != 0 && !self.waits_only(s, m, x)
+                                rem & (s.stale | !s.settled) & (1 << m) != 0
+                                    && !self.waits_only(s, m, x)
                             };
                             if self.settle && (0..self.n_nodes).any(unsettled) {
                                 ns.bad_steps |= BAD_GIVEN_SETTLED;
@@ -1306,7 +1349,7 @@ impl Replace {
                             ns.add_pub(new_v, new_l);
                             if p > s.cur[n] && (wl & n_bit) != 0 {
                                 ns.cur[n] = p;
-                                self.unsettle(&mut ns, n_bit);
+                                self.unsettle(&mut ns, n, s);
                                 Self::record_step(&mut ns.bad_steps, s.cur[n], p);
                             }
                         }
@@ -1382,6 +1425,7 @@ impl Model for Replace {
             cut: 0,
             settled: all,
             stale: 0,
+            waited: [0; MAX_R_NODES],
             faults: 0,
             bad_steps: 0,
         }]
@@ -1524,6 +1568,7 @@ fn move_fanout(n_batches: usize) -> Placement {
         joint_ack: true,
         joint_fanout: true,
         settle_waits: true,
+        by_rank: true,
         joiners: 0,
         config_unsettled: true,
         forget_dropped: true,
@@ -1584,6 +1629,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1628,6 +1674,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1670,6 +1717,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1714,6 +1762,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1757,6 +1806,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1800,6 +1850,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1842,6 +1893,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1884,6 +1936,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1926,6 +1979,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -1968,6 +2022,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2012,6 +2067,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2060,6 +2116,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2108,6 +2165,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2152,6 +2210,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2217,6 +2276,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2263,6 +2323,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: true,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2309,6 +2370,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: false,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2353,6 +2415,94 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: false,
+                    by_rank: true,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    invs: PlacementInvs {
+                        end_moved: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        // lists 1 and 2 were given one version
+        Case {
+            name: "mesh/MC_move_end_one_version",
+            spec: "Placement",
+            source_file: file!(),
+            expect: Some("EndCoversAckedMoved"),
+            nightly: false,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [ABC, ABC, BCD],
+                    max_version: 2,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    joint_fanout: false,
+                    settle_waits: true,
+                    by_rank: false,
+                    joiners: 0,
+                    config_unsettled: true,
+                    forget_dropped: true,
+                    restart_looks: true,
+                    cuts: false,
+                    forgets: true,
+                    config_agree: true,
+                    config_disagree: true,
+                    config_majority: true,
+                    steady: 0,
+                    invs: PlacementInvs {
+                        end_moved: true,
+                        ..NO_P_INVS
+                    },
+                    sym_perms: Vec::new(),
+                })
+            },
+        },
+        Case {
+            name: "mesh/MC_move_end_one_version_ranked",
+            spec: "Placement",
+            source_file: file!(),
+            expect: None,
+            nightly: true,
+            run: || {
+                run_placement(Placement {
+                    n_nodes: 4,
+                    n_batches: 1,
+                    placed: [ABC, ABC, BCD],
+                    max_version: 2,
+                    copies: 2,
+                    max_lost: 0,
+                    confine: true,
+                    vouch: true,
+                    own_list: true,
+                    recompare: true,
+                    quiesce: true,
+                    gained_unheard: true,
+                    own_end: true,
+                    joint_ack: true,
+                    joint_fanout: false,
+                    settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2399,6 +2549,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: false,
@@ -2445,6 +2596,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2489,6 +2641,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2536,6 +2689,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2583,6 +2737,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2630,6 +2785,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2678,6 +2834,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3 | 1 << 4,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2724,6 +2881,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3 | 1 << 4,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2771,6 +2929,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3 | 1 << 4,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2818,6 +2977,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 1 << 3,
                     config_unsettled: false,
                     forget_dropped: true,
@@ -2865,6 +3025,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2911,6 +3072,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2954,6 +3116,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -2997,6 +3160,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -3041,6 +3205,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -3084,6 +3249,7 @@ pub fn cases() -> Vec<Case> {
                     joint_ack: true,
                     joint_fanout: false,
                     settle_waits: true,
+                    by_rank: true,
                     joiners: 0,
                     config_unsettled: true,
                     forget_dropped: true,
@@ -3125,6 +3291,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3153,6 +3321,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3181,6 +3351,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: false,
                     invs: ReplaceInvs {
@@ -3212,6 +3384,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3243,6 +3417,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3274,6 +3450,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3305,6 +3483,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3336,6 +3516,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3367,6 +3549,8 @@ pub fn cases() -> Vec<Case> {
                     waits: false,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: true,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3395,6 +3579,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: true,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3424,6 +3610,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: true,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3452,12 +3640,77 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: false,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: true,
                     commit: true,
                     invs: ReplaceInvs {
                         given_settled: true,
                         ..NO_R_INVS
                     },
+                })
+            },
+        },
+        Case {
+            name: "mesh/MC_replace_waits_kept",
+            spec: "Replace",
+            source_file: file!(),
+            expect: Some("GivenSettled"),
+            nightly: false,
+            run: || {
+                run_replace(Replace {
+                    n_nodes: 4,
+                    copies: 2,
+                    ack: 2,
+                    n_batches: 1,
+                    max_version: 3,
+                    max_die: 1,
+                    max_down: 1,
+                    max_cut: 1,
+                    floor: true,
+                    one: true,
+                    settle: true,
+                    waits: true,
+                    clears_first: true,
+                    looks: true,
+                    waits_anew: false,
+                    again: true,
+                    die_any: true,
+                    commit: true,
+                    invs: ReplaceInvs {
+                        given_settled: true,
+                        ..NO_R_INVS
+                    },
+                })
+            },
+        },
+        Case {
+            name: "mesh/MC_replace_given_again",
+            spec: "Replace",
+            source_file: file!(),
+            expect: None,
+            nightly: false,
+            run: || {
+                run_replace(Replace {
+                    n_nodes: 4,
+                    copies: 2,
+                    ack: 2,
+                    n_batches: 1,
+                    max_version: 3,
+                    max_die: 1,
+                    max_down: 1,
+                    max_cut: 0,
+                    floor: true,
+                    one: true,
+                    settle: true,
+                    waits: true,
+                    clears_first: true,
+                    looks: true,
+                    waits_anew: true,
+                    again: true,
+                    die_any: true,
+                    commit: true,
+                    invs: ALL_R_INVS,
                 })
             },
         },
@@ -3483,6 +3736,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: false,
+                    waits_anew: true,
+                    again: false,
                     die_any: true,
                     commit: true,
                     invs: ReplaceInvs {
@@ -3514,6 +3769,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: ALL_R_INVS,
@@ -3542,6 +3799,8 @@ pub fn cases() -> Vec<Case> {
                     waits: true,
                     clears_first: true,
                     looks: true,
+                    waits_anew: true,
+                    again: false,
                     die_any: false,
                     commit: true,
                     invs: NO_R_INVS,
@@ -3594,6 +3853,27 @@ mod tests {
             let (r, want) = run(off);
             let fails = Some("EndCoversAckedMoved");
             assert_eq!((r.violated, want), (fails, fails), "{off}");
+        }
+    }
+
+    /// Why: what a node heard its config's list agree on (`agreed`) is of that list alone, and a
+    /// node that takes another drops it in that step, by itself (Learn) or from its peers (Look):
+    /// else one that loses its disk, back on its config's list, would have it still, in a search
+    /// that goes on from the state as made.
+    #[test]
+    fn a_node_that_takes_a_list_drops_what_it_heard_agree_on_its_config_s() {
+        let m = move_fanout(1);
+        let mut s = m.init()[0];
+        s.latest = 1;
+        s.ver[0] = 1;
+        s.agreed = 0b1110;
+        s.looked = 0b1101; // (b has not looked since it started)
+        let mut out = Vec::new();
+        m.next(&s, &mut out);
+        let took = |t: &&PlacementState| t.ver[1] == 1;
+        assert!(out.iter().filter(took).count() == 2, "Learn and Look");
+        for t in out.iter().filter(took) {
+            assert_eq!(t.agreed, 0b1100, "{t:?}");
         }
     }
 
@@ -3755,6 +4035,62 @@ mod tests {
             (Some("GivenSettled"), Some("GivenSettled"))
         );
         assert_eq!(r.distinct, 55_897);
+    }
+
+    /// Why (Replace, `SettledHandedOff`): whichever node it is that settled with what is not its
+    /// own in hand, the check says so.
+    #[test]
+    fn any_node_that_settled_with_what_is_not_its_own_is_seen() {
+        let m = Replace {
+            n_nodes: 4,
+            copies: 2,
+            ack: 2,
+            n_batches: 1,
+            max_version: 3,
+            max_die: 0,
+            max_down: 0,
+            max_cut: 0,
+            floor: true,
+            one: true,
+            settle: true,
+            waits: true,
+            clears_first: true,
+            looks: true,
+            waits_anew: true,
+            again: false,
+            die_any: false,
+            commit: true,
+            invs: ALL_R_INVS,
+        };
+        for n in 0..4 {
+            let mut s = m.init().remove(0);
+            // (n goes by a list that leaves it out)
+            s.cur[n] = pack_cur(2, 0b1111 & !(1 << n));
+            assert_eq!(m.check_inv(&s, true), Ok(()), "node {n} holds nothing");
+            s.has[0] = 1 << n;
+            assert_eq!(m.check_inv(&s, true), Err("SettledHandedOff"), "node {n}");
+            s.settled &= !(1 << n);
+            assert_eq!(m.check_inv(&s, true), Ok(()), "node {n} has not settled");
+        }
+    }
+
+    /// Why (Replace rule `waits_anew`, Placement rule `by_rank`): with either off, a list is given,
+    /// or a node settles, by what was said of another list.
+    #[test]
+    fn what_is_said_of_another_list_gives_its_outcome() {
+        for (name, fails, states) in [
+            ("mesh/MC_replace_waits_kept", "GivenSettled", 927_920),
+            (
+                "mesh/MC_move_end_one_version",
+                "EndCoversAckedMoved",
+                2_287_046,
+            ),
+        ] {
+            let c = cases().into_iter().find(|c| c.name == name).unwrap();
+            let r = (c.run)();
+            assert_eq!((r.violated, c.expect), (Some(fails), Some(fails)), "{name}");
+            assert_eq!(r.distinct, states, "{name}");
+        }
     }
 
     /// Why (Replace rule `looks`): with it off, a node settles with what its list takes from it

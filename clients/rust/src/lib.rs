@@ -551,6 +551,7 @@ impl Client {
             refused: None,
             seen: None,
             rebuilt: false,
+            gapped: vec![],
             dedup_cap: DEDUP_MAX_ENTRIES,
         }
     }
@@ -607,6 +608,7 @@ impl Client {
                 cursor,
                 order,
                 generation,
+                ..
             } => Some((cursor, order, generation)),
             _ => None,
         }))
@@ -2152,6 +2154,8 @@ pub struct Consumer<R: Rebuild = Plain> {
     ///: a later copy of one is skipped. `rebuilt`: it indexed what its cursor is past.
     seen: Option<Seen>,
     rebuilt: bool,
+    /// The nodes a rebuild put aside, for a gap they name (`read_back`).
+    gapped: Vec<usize>,
     /// The most ids its window holds (`set_dedup_max_entries`), below its nodes' cap.
     dedup_cap: u64,
 }
@@ -2159,6 +2163,15 @@ pub struct Consumer<R: Rebuild = Plain> {
 /// The most ids a consumer's dedup window holds by default (about 45 B each, about 45 MB), or
 /// its nodes' cap if lower (`Consumer::set_dedup_max_entries`).
 pub const DEDUP_MAX_ENTRIES: u64 = 1_000_000;
+
+/// What a node's read back of a consumer's dedup window came to (`Consumer::read_back_from`).
+enum Back {
+    Whole,
+    /// It names a gap before the window's start.
+    Gap,
+    /// It did not answer, or lacks a batch of it.
+    Not,
+}
 
 /// The ids a consumer delivered within its stream's dedup window (/// crates/models/src/dedup_read.rs, rule `window`). A stream's log may hold an id twice (dedup at
 /// the write path is each node's, and best effort): its consumer skips a later copy. At its cap
@@ -2341,6 +2354,9 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
         };
+        // (one put aside at an earlier poll is taken as it is: the others were asked, and may have
+        // used up that poll's time)
+        let before = self.gapped.clone();
         for &n in nodes {
             let Ok(ControlResp::Cursor {
                 cursor: Some(w), ..
@@ -2354,26 +2370,39 @@ impl<R: Rebuild> Consumer<R> {
             if !named.all(|(log, &to)| ends.get(log).is_some_and(|&e| e >= to)) {
                 continue;
             }
-            // (nothing is delivered yet: what a node passed over left in the window, by times it
-            // may not have said, and in its counts goes)
-            let seen = self.seen.as_mut().unwrap();
-            *seen = Seen::new(window.as_millis() as u64, seen.cap as u64);
             // (one whose end is that far may miss a batch before it, till repair: the next)
-            if self.read_back_from(n, window, max_bytes).await {
+            match self
+                .read_back_from(n, window, max_bytes, before.contains(&n))
+                .await
+            {
+                Back::Whole => return true,
+                Back::Gap => self.gapped.push(n),
+                Back::Not => {}
+            }
+        }
+        // (no other holds it all: one that names a gap, which may never fill)
+        let aside = self.gapped[before.len()..].to_vec();
+        for n in aside {
+            if let Back::Whole = self.read_back_from(n, window, max_bytes, true).await {
                 return true;
             }
         }
         false
     }
 
-    /// `read_back` from `node`: false if it does not hold every batch from where it says the
-    /// window starts.
+    /// `read_back` from `node`, `gaps` that it names before the window's start taken or not
+    /// (rule `named` of crates/models/src/dedup_read.rs).
     async fn read_back_from(
         &mut self,
         node: usize,
         window: std::time::Duration,
         max_bytes: u32,
-    ) -> bool {
+        gaps: bool,
+    ) -> Back {
+        // (nothing is delivered yet: what a node passed over left in the window, by times it may
+        // not have said, and in its counts goes)
+        let seen = self.seen.as_mut().unwrap();
+        *seen = Seen::new(window.as_millis() as u64, seen.cap as u64);
         // (from the window before where it stands, in the node's time: when the node took the
         // first batch past its cursor; none past it, or a node that says no time, now by the
         // consumer's clock, an earlier change's review)
@@ -2400,12 +2429,26 @@ impl<R: Rebuild> Consumer<R> {
             stream: self.stream.clone(),
             time_ms: from,
         };
-        let back = match self.client.mc.control(node, &at).await {
+        let (back, named) = match self.client.mc.control(node, &at).await {
             Ok(ControlResp::Cursor {
-                cursor: Some(w), ..
-            }) => cursor_from_wire(w, &self.stream),
-            _ => return false,
+                cursor: Some(w),
+                gaps,
+                ..
+            }) => (
+                cursor_from_wire(w, &self.stream),
+                cursor_from_wire(gaps, &self.stream),
+            ),
+            _ => return Back::Not,
         };
+        // (one at or past the cursor is of nothing it delivered, and a folded entry's log is
+        // not read back)
+        let lacks = |(log, gap): (&LogId, &u64)| {
+            let to = self.cursor.get(log).filter(|&&to| to != FOLDED);
+            to.is_some_and(|to| gap < to)
+        };
+        if !gaps && named.iter().any(lacks) {
+            return Back::Gap;
+        }
         // (the consumer's own cursor, a valid one, with the logs it is past in the window set
         // back: the rest it reads past its position, nothing it indexes, and it stops once the
         // logs it reads back reach the cursor or it read a cap's worth past it, counted)
@@ -2432,13 +2475,13 @@ impl<R: Rebuild> Consumer<R> {
             let (times, mut body) = match asked.map(|f| (f.kind, f.body)) {
                 Ok((Kind::TimedBatches, b)) => match crate::proto::decode_timed_batches(b) {
                     Ok((t, b)) => (Some(t), b),
-                    Err(_) => return false,
+                    Err(_) => return Back::Not,
                 },
                 Ok((Kind::Batches, b)) => (None, b),
-                _ => return false,
+                _ => return Back::Not,
             };
             if body.remaining() < 4 {
-                return false;
+                return Back::Not;
             }
             let seen = self.seen.as_mut().unwrap();
             let mut nth = 0..;
@@ -2446,10 +2489,10 @@ impl<R: Rebuild> Consumer<R> {
                 let nth = nth.next().unwrap_or(0);
                 let len = body.get_u32_le() as usize;
                 if body.remaining() < len {
-                    return false;
+                    return Back::Not;
                 }
                 let Ok(b) = Batch::parse(body.split_to(len)) else {
-                    return false;
+                    return Back::Not;
                 };
                 req.insert(b.id.log.clone(), b.end_seq());
                 match back_to.get(&b.id.log) {
@@ -2468,11 +2511,11 @@ impl<R: Rebuild> Consumer<R> {
                 }
                 if past >= seen.cap {
                     seen.stopped = true;
-                    return true;
+                    return Back::Whole;
                 }
             }
         }
-        true
+        Back::Whole
     }
 
     /// Puts back together the events a chunked producer cut (`Producer::set_chunked`): set it
@@ -2519,6 +2562,7 @@ impl<R: Rebuild> Consumer<R> {
             refused: self.refused,
             seen: self.seen,
             rebuilt: self.rebuilt,
+            gapped: self.gapped,
             dedup_cap: self.dedup_cap,
         }
     }
@@ -2946,6 +2990,7 @@ mod props {
                                             order: vec![],
                                             cursor: kept.as_ref().map(|k| k.1.clone()),
                                             generation: kept.as_ref().map_or(0, |k| k.0),
+                                            gaps: vec![],
                                         }
                                     }
                                     c => panic!("{c:?}"),
@@ -3016,6 +3061,7 @@ mod props {
                                 order: vec![],
                                 cursor: Some(end.clone()),
                                 generation: 0,
+                                gaps: vec![],
                             },
                             Control::Commit { cursor, .. } => {
                                 kept = Some(cursor);
@@ -3025,6 +3071,7 @@ mod props {
                                 order: vec![],
                                 cursor: kept.clone(),
                                 generation: 0,
+                                gaps: vec![],
                             },
                             c => panic!("{c:?}"),
                         })
@@ -4496,6 +4543,9 @@ mod model_rebuild {
         TimedTorn,
         /// as `Timed`, but each batch's time 0: none known (a pack's)
         TimedZero,
+        /// Timed, "a"\'s copy missing, a later batch of "a" held: it names the gap.
+        /// (where it starts)
+        Gap(u64),
         /// a read answered by a kind that is no read's
         Unexpected,
     }
@@ -4590,6 +4640,7 @@ mod model_rebuild {
                                                 order: vec![],
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
                                                 generation: 0,
+                                                gaps: vec![],
                                             })
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
@@ -4601,12 +4652,14 @@ mod model_rebuild {
                                                     at("c", 1),
                                                 ]),
                                                 generation: 0,
+                                                gaps: vec![],
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                         (false, true) if matches!(read, Read::Timed) => {
                                             let by =
@@ -4615,6 +4668,19 @@ mod model_rebuild {
                                                 order: vec![],
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
                                                 generation: 0,
+                                                gaps: vec![],
+                                            })
+                                        }
+                                        (false, true) if let Read::Gap(from) = read => {
+                                            json(ControlResp::Cursor {
+                                                order: vec![],
+                                                cursor: Some(vec![
+                                                    at("a", 1),
+                                                    at("b", 0),
+                                                    at("c", 0),
+                                                ]),
+                                                generation: 0,
+                                                gaps: vec![at("a", from)],
                                             })
                                         }
                                         // (a window from the epoch: a time of 0 gone by)
@@ -4628,17 +4694,20 @@ mod model_rebuild {
                                                     at("c", 0),
                                                 ]),
                                                 generation: 0,
+                                                gaps: vec![],
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                         (false, false) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                     }
                                 }
@@ -4674,14 +4743,18 @@ mod model_rebuild {
                                             keyed("b", b"x"),
                                             keyed("c", b"y"),
                                         ]),
-                                        Read::Timed | Read::TimedZero if past("a") && past("b") => {
+                                        Read::Timed | Read::TimedZero | Read::Gap(_)
+                                            if past("a") && past("b") =>
+                                        {
                                             timed(&[])
                                         }
                                         Read::Timed if !times => panic!("a read without times"),
-                                        Read::Timed | Read::TimedZero if past("a") => {
+                                        Read::Timed | Read::TimedZero | Read::Gap(_)
+                                            if past("a") =>
+                                        {
                                             timed(&[keyed("b", b"x"), keyed("c", b"y")])
                                         }
-                                        Read::Timed | Read::TimedZero => timed(&[
+                                        Read::Timed | Read::TimedZero | Read::Gap(_) => timed(&[
                                             keyed("a", b"x"),
                                             keyed("b", b"x"),
                                             keyed("c", b"y"),
@@ -4706,9 +4779,8 @@ mod model_rebuild {
                                             vec![9, 0, 0, 0, 1].into(),
                                         ),
                                         Read::Garbage => {
-                                            let mut out =
-                                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec();
-                                            out.extend([1, 2, 3]);
+                                            // (as long as it says, and no batch)
+                                            let out = vec![3, 0, 0, 0, 1, 2, 3];
                                             Frame::new(Kind::Batches, f.req_id, out.into())
                                         }
                                         Read::Gone => return,
@@ -4716,6 +4788,7 @@ mod model_rebuild {
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
+                                            gaps: vec![],
                                         }),
                                         Read::Empty if past("a") => {
                                             batches(&[keyed("b", b"x"), keyed("c", b"y")])
@@ -4931,6 +5004,47 @@ mod model_rebuild {
         let mut r = opened_at(&node(100, Read::TimedTorn, true).await, 1);
         assert!(r.poll(1 << 20).await.is_err(), "it waits");
         assert_eq!(r.dedup_untimed(), 1);
+    }
+
+    /// Why (rule `named` of crates/models/src/dedup_read.rs): a node that lacks "a"'s copy of x
+    /// and names the gap is passed over for one that names none, and "b"'s copy is skipped. With
+    /// no other that holds the window (none, one that does not read, one that names a gap too), it is
+    /// read all the same:
+    /// the gap may be one that retention left, which never fills.
+    #[tokio::test]
+    async fn a_rebuild_takes_a_node_that_names_a_gap_only_after_the_others() {
+        let from = |evs: &[Event]| evs.iter().map(|e| e.writer.clone()).collect::<Vec<_>>();
+        let good = node(100, Read::Timed, true).await;
+        let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, Some(good)).await).await;
+        assert_eq!((from(&evs), r.duplicates_skipped()), (vec!["c".into()], 1));
+        let torn = node(100, Read::TimedTorn, true).await;
+        // (as retention leaves a log on every node: no reason to wait)
+        let gapped = node(100, Read::Gap(0), true).await;
+        for also in [None, Some(torn), Some(gapped)] {
+            let (evs, r) = resumed(&node_also(100, Read::Gap(0), true, also).await).await;
+            assert_eq!(from(&evs), ["b", "c"]);
+            assert_eq!(r.dedup_untimed(), 0, "the torn node's");
+        }
+        // (a gap from where the consumer stands is of nothing it delivered: no reason to go on)
+        let good = node(100, Read::Timed, true).await;
+        let (evs, _) = resumed(&node_also(100, Read::Gap(1), true, Some(good)).await).await;
+        assert_eq!(from(&evs), ["b", "c"], "the first node was passed over");
+    }
+
+    /// Why (a review of the change that has a node name its gaps): a node that names one is read
+    /// once the others were asked. With a frozen one among them, a caller that gives up on a poll
+    /// before the client's timeout started over on every poll, and read nothing for as long.
+    #[tokio::test]
+    async fn a_rebuild_given_up_at_a_frozen_node_goes_on_from_the_node_it_put_aside() {
+        // (it takes connections and answers none)
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frozen = format!("tcp://{}", l.local_addr().unwrap());
+        let mut r = opened_at(&node_also(100, Read::Gap(0), true, Some(frozen)).await, 1);
+        let soon = std::time::Duration::from_millis(300);
+        let first = tokio::time::timeout(soon, r.poll(1 << 20)).await;
+        assert!(first.is_err(), "the frozen node was not asked: {first:?}");
+        let evs = tokio::time::timeout(soon, r.poll(1 << 20)).await;
+        assert_eq!(evs.expect("asked again").unwrap().len(), 2);
     }
 
     /// Why (a review of the change that has a rebuild try the next node): an id held by the
@@ -5383,6 +5497,7 @@ mod props_latest {
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
             generation: 0,
+            gaps: vec![],
         }
     }
 
@@ -5425,6 +5540,7 @@ mod props_latest {
             cursor: None,
             order: vec![],
             generation: 0,
+            gaps: vec![],
         })
         .await;
         for stale in [&behind, &nothing] {

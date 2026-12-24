@@ -951,11 +951,13 @@ impl Uploader {
         })
     }
 
-    /// The upload limit lifted while the node's disk write gate is closed (`obj::Uploads`): a
-    /// pass's, for the pass.
+    /// The upload limit lifted while the node's disk or memory write gate is closed
+    /// (`obj::Uploads`): a pass's, for the pass. (Not the log's: it stays closed until
+    /// retention drops segments, which waits for no upload.)
     pub fn lift<A: Addon>(&self, node: &LocalNode<A>) {
         if let Some(u) = &self.packer.uploads {
-            u.lifted.store(node.gate.closed().is_some(), Relaxed);
+            let closed = node.gate.closed().filter(|&r| r != crate::gate::LOG);
+            u.lifted.store(closed.is_some(), Relaxed);
         }
     }
 
@@ -3040,6 +3042,12 @@ mod props_tier {
             .unwrap();
         assert!(waited.parse::<f64>().unwrap() >= 0.15, "{m}");
         assert!(m.contains("leader0_upload_limit_lifted 0\n"));
+        // the log full: what is uploaded frees none of it, and the operator's limit holds
+        let room = node.wal.stats.room.swap(0, Relaxed);
+        assert_eq!(node.gate.closed(), Some(crate::gate::LOG));
+        node.uploader.as_ref().unwrap().lift(&node);
+        assert!(node.metrics().contains("leader0_upload_limit_lifted 0\n"));
+        node.wal.stats.room.store(room, Relaxed);
         // the disk short: the write gate closed, and the pass's PUT waits for nothing
         node.gate.look(Some(0), None);
         // (an append is refused now: a repair's batch is taken)

@@ -2363,10 +2363,12 @@ mod model_settle_order {
             nodes.push(Node::open(c).await.unwrap());
         }
         let (n, front) = (nodes[0].clone(), nodes[1].clone());
+        // (one list, as an operator gives it: each node with the address its peer has of it)
+        let by = |n: &Arc<Node>, id| n.members().nodes.iter().find(|m| m.id == id).cloned();
+        let list = vec![by(&front, 0).unwrap(), by(&n, 1).unwrap()];
         for n in &nodes {
             n.local.owned_control(own(Some(0), 0)).await.unwrap();
-            let m = n.members();
-            assert!(n.adopt(1, m.nodes.clone()).await.unwrap());
+            assert!(n.adopt(1, list.clone()).await.unwrap());
         }
         let serves = front.clone();
         let gone = Arc::new(AtomicBool::new(false));
@@ -2661,6 +2663,34 @@ mod model_settle_order {
         );
     }
 
+    /// Why (Replace rule `waits_anew`): a node that learns of a list it skipped has that list's nodes
+    /// to hear too. What its last pass waited for is not all it waits for.
+    #[tokio::test]
+    async fn a_node_that_learns_the_list_it_skipped_waits_for_itself_till_a_pass() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let m = n.members();
+        let (nodes, rules, v) = (m.nodes.clone(), m.rules.clone(), m.version);
+        assert!(
+            n.adopt_list(v + 5, nodes.clone(), rules.clone())
+                .await
+                .unwrap()
+        );
+        n.looked.store(true, Ordering::Release);
+        *n.repair_waits.lock() = Ids::from([1]);
+        *n.hand_off_waits.lock() = Ids::new();
+        assert_eq!(n.waits(), Ids::from([1]));
+        let skipped = Listed {
+            version: v + 4,
+            nodes: nodes.clone(),
+            rules: rules.clone(),
+        };
+        let took = n.adopt_after(v + 5, nodes, rules, Some(Box::new(skipped.clone())));
+        assert!(!took.await.unwrap());
+        assert_eq!(n.since.lock().last(), Some(&skipped));
+        assert!(n.waits().contains(&n.local.cfg.id), "{:?}", n.waits());
+    }
+
     /// Why (OwnedConfig rule `skip_learns`): the controller's probe is often the first to bring a
     /// node a list it was down for. One it takes without the list before leaves the node to settle
     /// without that one's nodes.
@@ -2895,7 +2925,7 @@ mod model_settle_order {
         // (own lists, whether it took a log, those the nodes with a log name, who answered: each
         // a bit a node, this one the fourth; of ids below 32, and the same past it, where a mask
         // had no bit for the node that did not answer, and so waited for none)
-        let short = |own: &[(u64, u32)], took, named: &[u32], answered: u32| {
+        let short_of = |own: &[(u64, u32)], (took, promised), named: &[u32], answered: u32| {
             let by = [0u32, 31, 1 << 30].map(|first| {
                 let ids = |bits: u32| {
                     (0..9)
@@ -2905,13 +2935,16 @@ mod model_settle_order {
                 let own: Vec<_> = own.iter().map(|&(v, l)| (v, ids(l).collect())).collect();
                 let named: Vec<_> = named.iter().map(|&l| ids(l).collect()).collect();
                 super::unmet(
-                    &super::to_meet(&own, took, &named),
+                    &super::to_meet(&own, took, promised, &named),
                     &ids(answered).collect(),
                     first + 3,
                 )
             });
             assert!(by[0] == by[1] && by[0] == by[2], "{by:?}");
             by[0]
+        };
+        let short = |own: &[(u64, u32)], took, named: &[u32], answered| {
+            short_of(own, (took, false), named, answered)
         };
         // joined by a config that names it with two lost nodes: ABC placed it, and two answer
         assert_eq!(short(&[(0, 0b1_1000_1000)], false, &[0b111], 0b011), None);
@@ -2924,6 +2957,14 @@ mod model_settle_order {
         // a node with a log was one of its config's, and counts itself: one of two, not of three
         assert_eq!(short(&[(0, 0b1001)], true, &[], 0), None);
         assert_eq!(short(&[(0, 0b1011)], true, &[], 0), Some((1, 3)));
+        // one that promised the stream and holds no log counts itself as well
+        let promised =
+            |named: &[u32], answered| short_of(&[(0, 0b1011)], (false, true), named, answered);
+        assert_eq!(promised(&[], 0b001), None);
+        assert_eq!(promised(&[], 0), Some((1, 3)));
+        // and a promise has it wait for no lost node of its config, once a node with a log names
+        // the stream's
+        assert_eq!(promised(&[0b111_0000], 0b011_0000), None);
         // a joiner that a node leaving handed its old log: still by the lists of those it hears
         // (a config of A, itself and G; A names ABCDE, and is the one of it that answers)
         let handed = short(&[(0, 0b100_1001)], true, &[0b11_0111], 0b100_0001);
@@ -5526,6 +5567,27 @@ mod model_archive {
         assert_eq!(restored_events(store.path(), s).await, ["a:x", "c:y"]);
         assert_eq!(stat(&a, |s| &s.late_copies), 1);
     }
+    /// Why: a compacted stream's keys are no dedup ids: an archive that took a key's newer value
+    /// for a copy of the one before would restore the older one.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn the_archive_holds_every_put_of_a_compacted_stream_s_key() {
+        let s = STREAMS[1];
+        let (_dirs, store, a, _b) = pair_with(s, |c| {
+            c.dedup_window_ms = Some(60_000);
+            c.streams.entry(s.into()).or_default().compacted = true;
+        })
+        .await;
+        for w in ["a", "b"] {
+            assert_eq!(
+                a.local.take(&[keyed(s, w, 0, "k")]).await.unwrap(),
+                [Ok(true)]
+            );
+        }
+        a.archive_pass().await.unwrap();
+        a.archive_pass().await.unwrap();
+        assert_eq!(restored_events(store.path(), s).await, ["a:k", "b:k"]);
+    }
     /// Why (rule `index`; the diff's mutants): a pass holds its index of the stream's ids from
     /// one log to the next, built once an archive epoch: two writers' copies of one id taken
     /// before one pass are put once, though neither is in the store when the second is read.
@@ -7611,6 +7673,151 @@ mod model_acked {
         assert_eq!(kept("c"), 0, "kept again past an acknowledged one");
     }
 
+    /// Why: a log with no room for another segment refuses the append that needs one, and a
+    /// local write that fails once the batch is on its way to a peer fences the node
+    /// (`local_failed`): it exited, and exited again at every start whose clients appended
+    /// before its first retention pass. The write gate refuses new writes, a client's and a
+    /// peer's, while the log still has room for what is under way and for what retention
+    /// writes: neither node is fenced, both hold what they acknowledged, and a pass that has to
+    /// copy forward what a stream retains reopens the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = configured_pair(dir.path(), None, |c| {
+            (c.segment_size, c.retention_interval_ms) = (8 << 10, 3_600_000);
+            c.retention_bytes = Some(4 << 20);
+            let kept = StreamConfig {
+                retention_bytes: Some(1 << 20),
+                ..Default::default()
+            };
+            c.streams.insert("kept".into(), kept);
+        })
+        .await;
+        let b = |stream: &str, q: u64| {
+            let log = LogId {
+                stream: stream.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            Batch::encode(&log, q, &[(q, &[7; 3000][..])]).unwrap()
+        };
+        let send = |stream: &'static str, q| {
+            let f = Frame::new(Kind::Append, 1, encode_append(2, &b(stream, q)));
+            let node = nodes[0].clone();
+            async move { parse_frame_ack(&node.handle(f, Ident::Client).await.unwrap()).unwrap() }
+        };
+        for q in 0..5 {
+            assert_eq!(send("kept", q).await.status, AckStatus::Ok);
+        }
+        let mut acked = 0;
+        let refused = loop {
+            let ack = send("s", acked).await;
+            if !ack.is_success() {
+                break ack;
+            }
+            acked += 1;
+            assert!(acked < 1_400, "the log never fills");
+        };
+        assert_eq!((refused.status, refused.copies), (AckStatus::Unknown, 0));
+        let held = |n: &Node, stream: &str, q: u64| {
+            let b = Batch::parse(b(stream, q)).unwrap();
+            n.local.store.has(&b.id, b.ident())
+        };
+        for n in &nodes {
+            assert!(!n.local.is_fatal(), "fenced");
+            assert!(held(n, "s", acked - 1) && !held(n, "s", acked));
+        }
+        // an owner's append is a new write too: refused at the door, its claim as it was
+        let owner = |req: OwnerReq, tail: Bytes| {
+            let f = Frame::new(Kind::Owner, 1, encode_owner(&req, &tail));
+            let node = nodes[0].clone();
+            async move {
+                let f = node.handle(f, Ident::Client).await.unwrap();
+                decode_owner::<OwnerResp>(&f.body).unwrap().0
+            }
+        };
+        let own = |q: u64| {
+            let log = LogId {
+                stream: "o".into(),
+                writer: OWNER.into(),
+                epoch: 1,
+            };
+            let req = OwnerReq::Append {
+                stream: "o".into(),
+                epoch: 1,
+                expect: Some(q),
+                ckpt: false,
+                told: false,
+            };
+            (req, Batch::encode(&log, q, &[(q, &[7; 3000][..])]).unwrap())
+        };
+        let claim = OwnerReq::Claim {
+            stream: "o".into(),
+            epoch: 1,
+        };
+        let r = owner(claim, Bytes::new()).await;
+        assert!(matches!(r, OwnerResp::Claimed { len: 0, .. }), "{r:?}");
+        let segments = |n: &Node| n.local.wal.stats.segments.load(Ordering::Relaxed);
+        let was = nodes.iter().map(|n| segments(n)).collect::<Vec<_>>();
+        let (req, batch) = own(0);
+        let r = owner(req, batch).await;
+        assert!(
+            matches!(&r, OwnerResp::Refused { code: OwnerCode::Unknown, why, .. } if why.contains("log")),
+            "{r:?}"
+        );
+        let now = nodes.iter().map(|n| segments(n)).collect::<Vec<_>>();
+        assert_eq!(now, was, "nothing stored");
+        // its peer full, this node not: the peer refuses the copy, and no ack says two
+        nodes[0].local.apply_retention().await.unwrap();
+        let ack = send("s", acked).await;
+        assert_eq!((ack.status, ack.copies), (AckStatus::Unknown, 1));
+        assert!(!nodes[1].local.is_fatal() && !held(&nodes[1], "s", acked));
+        nodes[1].local.apply_retention().await.unwrap();
+        let ack = send("s", acked).await;
+        assert!(ack.is_success() && ack.copies == 2, "{ack:?}");
+        let (req, batch) = own(0);
+        let r = owner(req, batch).await;
+        assert!(matches!(r, OwnerResp::Stored { seq: 0 }), "{r:?}");
+        // nor does this node, of its own owner: a fork admitted while the gate was open copies on
+        let room = &nodes[0].local.wal.stats;
+        let less = room.room.load(Ordering::Relaxed) - 18;
+        room.room_less.store(less, Ordering::Relaxed);
+        let own_copy = Control::Own {
+            stream: "o".into(),
+            epoch: 1,
+            log: vec![(1, 0)],
+            batch: Some(own(1).1.to_vec()),
+            gone: 0,
+            acked: 1,
+            ckpt: None,
+            handed: false,
+        };
+        let r = nodes[0].local.owner_call(own_copy).await;
+        let e = r.map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("floor"), "{e}");
+        room.room_less.store(0, Ordering::Relaxed);
+        // a peer under its floor takes no owner's batch: refused before any side effect
+        nodes[1].local.wal.stats.room.store(0, Ordering::Relaxed);
+        let was = segments(&nodes[1]);
+        let (req, batch) = own(1);
+        let r = owner(req, batch).await;
+        assert!(
+            matches!(
+                r,
+                OwnerResp::Refused {
+                    code: OwnerCode::Unknown,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert_eq!(segments(&nodes[1]), was);
+        for n in &nodes {
+            assert!(!n.local.is_fatal());
+            assert!((0..5).all(|q| held(n, "kept", q)), "copied forward");
+        }
+    }
+
     /// Why: the write gate (crates/models/src/gate.rs). A fresh replicate is a new write here:
     /// under the reserve it is refused before any side effect, as a client's append (`Unknown`,
     /// no copy: the origin answers its client `Unknown` and the client retries; the
@@ -8158,6 +8365,126 @@ mod model_acked {
         n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         assert!(n.handed_off.load(Ordering::Acquire));
+    }
+
+    /// Why (Replace rule `waits_anew`): the leader replaces a node that is down while the others
+    /// wait for it alone. What a node waits for is of the list it goes by: from the moment it
+    /// takes one it waits for itself, till a pass under that list heard its peers.
+    #[tokio::test]
+    async fn a_node_that_takes_a_list_waits_for_itself_till_a_pass_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let (me, nodes) = (n.local.cfg.id, n.members().nodes.clone());
+        n.looked.store(true, Ordering::Release);
+        n.handed_off.store(false, Ordering::Release);
+        *n.repair_waits.lock() = Ids::from([1]);
+        *n.hand_off_waits.lock() = Ids::new();
+        assert_eq!(n.waits(), Ids::from([1]));
+        let before = n.members();
+        assert!(n.adopt(1, nodes).await.unwrap());
+        assert!(n.waits().contains(&me), "{:?}", n.waits());
+        // (a pass that began under the list before says nothing of this one)
+        for of in [&n.repair_waits, &n.hand_off_waits] {
+            n.waited(&before, of, Ids::from([1]));
+            assert_eq!(*of.lock(), Ids::from([me]));
+            n.waited(&n.members(), of, Ids::from([1]));
+            assert_eq!(*of.lock(), Ids::from([1]));
+        }
+        assert_eq!(n.waits(), Ids::from([1]));
+    }
+
+    /// Why (Replace rule `waits_anew`): a node that starts waits for itself, till its passes say
+    /// whom else: what it was to hand off as it stopped is still in hand.
+    #[tokio::test]
+    async fn a_node_that_starts_waits_for_itself_till_its_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        n.looked.store(true, Ordering::Release);
+        n.handed_off.store(false, Ordering::Release);
+        for of in [&n.repair_waits, &n.hand_off_waits] {
+            assert_eq!(*of.lock(), Ids::from([n.local.cfg.id]));
+        }
+    }
+
+    /// Why (Replace rule `waits_anew`): a hand-off pass as the node takes a list looks at what it
+    /// holds under that list, or says that the node waits for itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_as_a_list_is_taken_looks_by_it_or_leaves_the_node_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = linked_pair(dir.path()).await.swap_remove(0);
+        let nodes = n.members().nodes.clone();
+        n.look.store(false, Ordering::Release);
+        // (held, it stops the node just after it goes by the list)
+        let (go, held) = (
+            std::sync::mpsc::channel::<()>(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let holder = std::thread::spawn({
+            let (n, held, wait) = (n.clone(), held.clone(), go.1);
+            move || {
+                let _under = n.under.lock();
+                held.notify_one();
+                let _ = wait.recv();
+            }
+        });
+        held.notified().await;
+        let adopts = tokio::spawn({
+            let n = n.clone();
+            async move { n.adopt(1, nodes).await }
+        });
+        let t = crate::clock::now();
+        while n.members().version == 0 && crate::clock::now() - t < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // (no pass followed the peers: it settles nothing)
+        n.followed.store(false, Ordering::Release);
+        n.hand_off().await;
+        drop(go.0);
+        holder.join().unwrap();
+        assert!(adopts.await.unwrap().unwrap(), "not adopted");
+        let waits = n.hand_off_waits.lock().contains(&n.local.cfg.id);
+        assert!(
+            waits || !n.look.load(Ordering::Acquire),
+            "looked by neither"
+        );
+    }
+
+    /// Why (the Placement model's Release): a stream is given up on what its nodes said under the
+    /// very list the node goes by, which of two lists of one version is one.
+    #[tokio::test]
+    async fn a_stream_is_given_up_only_under_the_very_list_it_was_handed_off_by() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = linked_pair(dir.path()).await;
+        let n = nodes[0].clone();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let batch = Batch::parse(bytes).unwrap();
+        let stored = n.local.store_local(&batch, false).await;
+        assert!(matches!(stored, Ok(Local::Stored)));
+        let mut list = n.members().nodes.clone();
+        list.retain(|m| m.id == 1);
+        let of = |target_copies| Rules {
+            target_copies,
+            ..n.members().rules.clone()
+        };
+        let mut rules = [of(1), of(2)];
+        rules.sort_by_key(|r| rank(1, &list, r));
+        for of in &nodes {
+            let [first, _] = rules.clone();
+            assert!(of.adopt_list(1, list.clone(), first).await.unwrap());
+        }
+        let first = n.members();
+        for of in &nodes {
+            let [_, last] = rules.clone();
+            assert!(of.adopt_list(1, list.clone(), last).await.unwrap());
+        }
+        assert!(!n.hand_off_stream("s", &first).await.unwrap());
+        assert!(n.local.store.held("s").is_some());
+        assert!(n.hand_off_stream("s", &n.members()).await.unwrap());
     }
 
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
@@ -9664,6 +9991,8 @@ mod model_settle_follow {
         super::ready(std::slice::from_ref(&node)).await;
         node.look.store(false, Ordering::Release);
         node.followed.store(true, Ordering::Release);
+        // (a pass under this list heard the peer)
+        *node.repair_waits.lock() = Ids::new();
         let (gave, errors) = node.hand_off().await;
         assert_eq!(gave, 0);
         assert!(errors.iter().any(|e| e.contains("peer 1")), "{errors:?}");

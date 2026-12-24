@@ -27,7 +27,7 @@ How to read the last column:
 | Batches in RAM (`Log::batches`, `Inner::order`, `StreamLog::order`): ~340 B each | batches of the active segment and of sealed ones not yet absorbed | `segment_size` / the smallest record (64 B header + key + batch): ~3 GB per 1 GiB segment of minimal batches | **evicted** at the next pass after the segment seals (`Store::absorb`) |
 | Waiters of pending batches (`Inner::pending`) | concurrent duplicates of batches in flight | the appends in flight | dropped when the batch is durable |
 | `dead`, `superseded`, `copied` LSN sets | replacements, duplicates logged twice, batches copied forward | until their segments are dropped | pruned by `trim` |
-| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's 1,336 segments | (the log fences past that) |
+| Totals per absorbed segment (`Inner::segs`) | sealed segments | the manifest's 1,336 segments | **refused** past 1,300: the log is full, and new writes wait for retention ("A full manifest", below) |
 | A replay's kept runs (`Inner::ran`, during `Store::replay` only): a log's batches in one absorbed segment, ~40 B each | batches of the log that are not clear of what the replay met (a copy of a pass that died before its drop, a batch logged twice), each keeping its log's runs in the segments it overlaps | nothing but the log: at most the runs of the segments those batches' originals are in (a pass's: about the segments it was dropping) | **weak**, freed when the replay ends; `absorb` evicts a run whose segment it adds to |
 | The checkpoint in flight (`begin_checkpoint`): every changed stream's summary, encoded, at once | streams changed since the last pass | nothing (~100 B a stream, transient) | **weak** |
 | The event-time read (`Store::read`, `Control::Read`) | before: every event of the stream, decoded, sorted, then cut to `limit`. Now: `limit` events (10,000) and `READ_BYTES` (4 MiB) of them | `READ_BYTES`, `limit` | a shorter page (finding 1) |
@@ -45,6 +45,7 @@ How to read the last column:
 | Requests in flight | before: 4,096 a connection and 16,384 appends a node, counted in requests of up to 16 MiB each (64 GiB a connection). Now: `inflight_bytes` (256 MiB) of request bodies for clients, and as much for peers. A client's append is charged its compressed batches' raw lengths too (the node decompresses each once to refuse a block that does not read, `client_refuses`): before, a ~1 KiB block of zeros held 32 MiB on a charge of its frame | `inflight_bytes` | **waits**: the connection is not read until there is room (finding 2) |
 | Connections | clients (a peer's connection gives its place back after its hello) | `max_conns` (16,384) | **refused**: past it a new connection is closed at once. Each costs its tasks, a 64 KiB read buffer, and at most one frame not yet admitted |
 | A connection's answers and pushes queued for its socket | before: 4,096 frames of up to 16 MiB. Now: `CONN_OUT_BYTES` (64 MiB) | `CONN_OUT_BYTES`; `write_timeout_ms` (5 min) | **waits**: a handler or a feed holds nothing while it waits its turn (finding 3). A client that takes none of it for `write_timeout_ms` is dropped, and gives it all back |
+| The batches queued for peers (`LocalNode::peer_answers`): what they asked for by `FetchLog`, `Fetch` and reads passed on (`Latest` among them); not the live feeds relayed to them, each a page ahead within its connection's 64 MiB | before: 64 MiB for each connection of each peer | `inflight_bytes` for all of them, 128 MiB at least; 64 MiB of it for one peer | **waits**: the request, holding of it at most its peer's 64 MiB; acks and the control plane's messages do not wait for another peer |
 | Live feeds | `MAX_FEEDS_PER_CONN` (1,024) a connection | the constant | **refused** (`Kind::Error`) |
 | A live feed's read ahead (`many_feed`: a `tail` of ~1 MiB plus a batch; `cursor_feed`: a chunk) | before: every feed held one, whether its connection was read or not (1 GiB a connection). Now: read only once the connection has room for it | `CONN_OUT_BYTES` a connection | **waits** (finding 3) |
 | A live feed's `next` (the sequence due per log) | the logs of its streams (there is no feed of every stream: refused since `PEER_PROTOCOL` 6) | nothing | **weak**: per member, its stream's logs |
@@ -120,12 +121,14 @@ measured under a large one):
 |---|---|---|
 | `tail_cache_bytes` | a sixteenth | 64 MiB |
 | `inflight_bytes` (clients', as much for peers, and as much for copies after an ack) | a sixteenth each | 256 MiB each |
+| the batches queued for peers (none on a node with no peers) | as `inflight_bytes`, 128 MiB at least | 256 MiB |
 | `dedup_max_total_entries` (~28 bytes an id) | an eighth | 32,000,000 ids |
 | `memory_reserve_bytes` (the write gate's memory half) | a tenth | none |
 
 The rest (`hot_streams_bytes`, `summary_cache_bytes`, `CONN_OUT_BYTES`) keeps its fixed default.
 The start logs what the budgets come to (`memory plan: limit ... MiB; ...`), and warns when they
-add up to more than the limit: a config that sets them by hand past it. The write gate's memory
+add up to more than the limit: a config that sets them by hand past it, or a node with peers under a
+limit too small for the fixed ones (about 700 MiB, or 850 with a dedup window). The write gate's memory
 half (docs/ARCHITECTURE.md, "The write gate") refuses clients' appends while the limit less what
 the node holds resident is under its reserve, so a node near its limit refuses new writes, with
 the answer a client retries, rather than be killed by the kernel with them in flight.
@@ -264,10 +267,10 @@ answers, and no node's peak resident memory (`VmHWM`, the kernel's high-water ma
 a scenario's restarts) passed the stated bound. Limit and bound are two things: the cgroup
 counts the page cache too, the bound is the process's own memory.
 
-- Every pull request runs the scenarios not tagged `@stress` (about 30 s; without root there is no
-  cgroup, and they check the peak alone).
-- `nightly.yml`, dispatched by hand, runs all of them as root, release build, with
+- No pull request runs them: `ci.yml` leaves out `@memory`, which is the whole feature.
+- `scale.yml`, dispatched by hand, runs all of them as root, release build, with
   `LEADER0_MEMORY_CGROUP=require`.
+- By hand without root there is no cgroup, and they check the peak alone.
 
 Run on a 4-vCPU, 15 GiB VM (Linux 6.18, cgroup v1 memory controller, release build), limit
 enforced in every row. "Before" is the same scenario (or the smaller one named) on the node
@@ -282,6 +285,7 @@ before this change.
 | Frames claiming 4 GiB; 100 first frames of 15 MiB; a read of everything; a cursor, a fetch and a position of 100,000 entries | 256 | 160 | 1,486 MiB (the first frames alone) | passed, 109; the position refused |
 | A 4 MiB cap turned over ten times by 4 writers that start 30 times each (240 writer logs), one stream kept through the cap by the cleaner | 256 | 96 | (no count of the index) | passed, 32; 240 writer logs, 102 entries for the segments kept |
 | `@stress` 1,000,000 streams of one batch, 200,000 read in random order, a restart | 1,024 | 640 | 908 MiB at 300,000 streams | passed, 452; 577 after the restart. Since then: 274 MiB, then killed restarting (2,868 MiB without a limit); passed, 275 with the restart |
+| `@stress` 500,000 streams of a class, 5,000 appends/s to 50,000 of them for 30 s, a kill, every stream's end and 50,000 streams' batches read back | 2,048 | 1,024 | (new) | passed, 812 to 871 |
 | `@stress` one stream of 300,000 writer logs, hostile reads of it, `Status`, a restart | 2,048 | 1,024 | 674 | passed, 691 (not a bound: finding 8) |
 | `@stress` 8 writers appending 3,000 batches each in reverse order, 4 live feeds | 256 | 192 | 987 MiB | passed, 72 |
 | `@stress` 16 connections × 64 batches of 8,000 KiB (8 GiB in flight), `inflight_bytes` 64 MiB | 512 | 448 | **killed** | passed, 387 |
@@ -305,8 +309,8 @@ Not run, and why:
 - **Tens of millions of streams**, and retention of the 74 GiB a market-data deployment keeps: the
   largest run is a million streams and a few GiB of log.
 - **Relayed feeds and the hand-off** (an earlier change to an earlier change): read, not run.
-- **A cgroup v2 host**: the suite's v2 path (`memory.max`, `memory.events`) is what the nightly
-  job on GitHub's runners uses; it was written against the kernel's documentation and has not
+- **A cgroup v2 host**: the suite's v2 path (`memory.max`, `memory.events`) is what `scale.yml`
+  on GitHub's runners uses; it was written against the kernel's documentation and has not
   run yet.
 
 ## A log at its cap (finding 16)
@@ -452,8 +456,8 @@ says, until the active segment fills. The options:
 - An early seal takes a spare segment, as every roll does, and waits for one (the next relief
   tries again): with none ready the roll would zero-fill a whole segment on the WAL thread,
   with every append behind it. Each early seal costs the preallocator one spare's zero-fill.
-- The storage log's manifest holds 1,336 segments (49 bytes each of 64 KiB; 1,335 with write caching), and a roll past
-  them fails. With 1,000 in the log, full or cut, the node seals none early; while it is then
+- The storage log's manifest holds 1,336 segments (49 bytes each of 64 KiB; 1,335 with write caching), and
+  new writes are refused past 1,300 ("A full manifest", below). With 1,000 in the log, full or cut, the node seals none early; while it is then
   over the budget (`leader0_streams_crowded` is 1), an append to a stream that is not in RAM
   is answered `Unknown` with no copy, which a client retries, and appends to the streams in
   RAM go on. Once the node is under its budget (the segment filled, or retention dropped
@@ -467,6 +471,61 @@ stream leaving), `::at_the_bound_of_early_seals_new_streams_wait_and_streams_in_
 `wal::model::an_early_seal_waits_for_a_spare_segment`,
 the storage log's model test (the step `Seal`: cut files, retention over them, lost indexes,
 reopens) and `features/dormant.feature`.
+
+## A full manifest
+
+The storage log's manifest lists its segments in a slot of 64 KiB, at 49 bytes each: 1,336 of
+them, or 1,335 with write caching (`flush_delay_ms`), whose own 24 bytes take one's room. That is
+1.3 TiB of full 1 GiB segments, which a node reaches with `retention_bytes` unset (the default) or
+above it. Segments sealed early are cut short (the memory relief's, up to 1,000 of them, and those
+a delete seals), so a log can reach the count with fewer bytes than that.
+
+The write gate (docs/ARCHITECTURE.md, "The write gate") closes before then, once the manifest has
+room for fewer than 36 more (past 1,300 segments):
+
+- A client's append (an owned stream's and a fork too) and a peer's fresh replicate are refused
+  before any side effect, with the answer a client retries (an owner is told `unknown`, and
+  claims its stream again); a fork under way stops once there is room for fewer than 18. The node's log says "the log is full", `leader0_write_gate_closed` is 1
+  for `resource="log"` (unless the disk or the memory closes the gate first), and `leader0_write_gate_refused_total` counts what was refused. Copies made
+  by repair and hand-offs wait once there is room for fewer than 18.
+- Nothing already acknowledged is at risk, and the node is not fenced: reads, retention and deletes
+  go on, and so do the node's own small records (readers' positions, deletes), and it starts again
+  with every batch as often as it is restarted.
+- It takes appends again once a retention pass has dropped enough segments.
+
+To recover, let retention drop the oldest segments: set `retention_bytes` (or `retention_ms`)
+below what the log holds, and restart the node; it drops them at its first pass
+(`retention_interval_ms`, 10 s, after the start). To keep the batches as well, put them in the
+object store first (`tier: true` on their streams, docs/ARCHITECTURE.md, "Tiered streams"), then
+set the node's `retention_bytes`: tiering by itself drops no segment.
+
+The room held back is for what retention writes before it drops anything: a batch that a stream
+still retains under its own `retention_bytes` or `retention_ms` is copied forward before its
+segment goes, and a delete seals the active segment and copies what else is in the segments it
+rewrites, as much a pass as there is room for. A pass of the node's own bounds whose copies need
+more room than there is makes none and drops nothing ("retention: the log is full" in the node's
+log), and so does one in a log that a release before this gate filled to the last segment. Then set the node's bound high enough that the
+segments it drops hold nothing a stream still retains (a few dozen segments are enough to go on
+with, and the next passes can copy), or shorten what the streams retain. Deleting a stream frees
+nothing in a log without room for that seal.
+
+To stay clear of it, bound the log (`retention_bytes` well below 1,300 times `segment_size`: segments seal a little short) or use
+larger segments: with a cap above that the gate closes before the cap drops anything, and the node
+warns at its start. Lower such a cap before an upgrade from a release without this gate. In any
+case watch `leader0_segments`, which counts them: the bytes do not say how many
+short ones there are.
+
+Under the gate is the log's own check: an append that needs a segment the manifest has no room for
+is refused with nothing written, and the log is not fenced. (A write already on its way to a peer,
+or one that claimed its dedup ids, fences the node when its log refuses it, which is why the gate
+refuses first.) A log filled to the last segment without write caching and started with it has no
+room to say so: the node warns, and writes with an fsync per group until a restart finds room.
+
+Checked by the `FullRoll` and `WriteGate` models (spec/README.md), `gate::props`,
+`props_full_manifest` (`crates/storage/tests/log.rs`),
+`node::model_followed::a_delete_in_a_log_near_its_room_reopens_the_gate_a_pass_at_a_time`,
+`node::tests::model_acked::a_node_whose_log_fills_refuses_new_writes_and_is_not_fenced`
+(`crates/cluster`) and `features/storage.feature`.
 
 ## What is and is not verified
 

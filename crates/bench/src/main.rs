@@ -3,12 +3,15 @@
 //! Prints one JSON line (`--json`, appended) with what the gate reads: the acked rate, each
 //! producer's longest wait for an ack, and the feeds' delivery rate and end-to-end p99.
 //! With `--latency`, the mesh target's writers also report their acks' p50 and p99.
+//! The `streams` target is many streams on a node (streams.rs).
 //!
 //!   leader0-bench mesh --cluster <dir>/cluster.json --copies 2 --producers 6 --duration 6
 //!
 //! A producer stamps the first 8 payload bytes with wall-clock microseconds, so each delivered
 //! event yields a produce-to-feed latency.
 #![forbid(unsafe_code)]
+
+mod streams;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -28,6 +31,8 @@ enum Target {
     /// Many owned streams, each claimed and given its first append once: the claims' and
     /// first acks' latencies (p50, p99), for the idle footprint of that many streams.
     OwnedScale,
+    /// Many plain streams, a part of them active (`--steps`; streams.rs).
+    Streams,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -51,7 +56,7 @@ struct Args {
     warmup: u64,
     #[arg(long)]
     json: Option<std::path::PathBuf>,
-    /// Batches a second a producer (0: as fast as acks allow).
+    /// Batches a second a producer (0: as fast as acks allow); `streams`: appends a second in all.
     #[arg(long, default_value_t = 0)]
     rate: u64,
     /// Producers are the SDK's (`leader0_client::Producer`), each keeping its window of batches
@@ -81,13 +86,26 @@ struct Args {
     /// `owned`: cold takeovers measured (after seeding each stream with one batch).
     #[arg(long, default_value_t = 5)]
     takeovers: usize,
-    /// `owned-scale`: the streams claimed, each once (`--producers` at a time).
+    /// `owned-scale`: the streams claimed, each once (`--producers` at a time). `streams`: the
+    /// streams there are.
     #[arg(long, default_value_t = 10_000)]
     streams: usize,
     /// The mesh target's writers (one append in flight each, not `--pipelined`) report their
     /// acks' latency in the window as p50 and p99 (`ack_p50_us`, `ack_p99_us`).
     #[arg(long)]
     latency: bool,
+    /// `streams`: what to do, in turn.
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "load,mix")]
+    steps: Vec<streams::Step>,
+    /// `streams`: how many of them the mix appends to.
+    #[arg(long, default_value_t = 1_000)]
+    active: usize,
+    /// `streams`: the percentage of the mix's appends that go to any stream, active or not.
+    #[arg(long, default_value_t = 1)]
+    cold: u32,
+    /// `streams`: requests in flight in the other steps.
+    #[arg(long, default_value_t = 512)]
+    in_flight: usize,
 }
 
 fn topic(args: &Args, p: usize) -> String {
@@ -183,6 +201,9 @@ async fn main() -> Result<()> {
     if matches!(args.target, Target::OwnedScale) {
         return owned_scale(args, token, names, payloads).await;
     }
+    if matches!(args.target, Target::Streams) {
+        return streams::run(args, token, addrs).await;
+    }
     let epoch = clock::system_now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_micros() as u64;
@@ -276,20 +297,10 @@ async fn main() -> Result<()> {
             .copied()
             .unwrap_or(0),
         takeover_ms: 0.0,
-        ack_p50_us: percentile(&mut acks, 50),
-        ack_p99_us: percentile(&mut acks, 99),
+        ack_p50_us: percentile(&mut acks, 50.0),
+        ack_p99_us: percentile(&mut acks, 99.0),
     };
-    let line = serde_json::to_string(&r)?;
-    println!("{line}");
-    if let Some(p) = &args.json {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)?;
-        writeln!(f, "{line}")?;
-    }
-    Ok(())
+    report(&args, &serde_json::to_string(&r)?)
 }
 
 /// `owned-scale`: `--streams` owned streams, each claimed once and given one batch of
@@ -478,10 +489,14 @@ async fn owned(
         sub_msgs_per_sec_each: 0.0,
         e2e_us_p99: 0,
         takeover_ms,
-        ack_p50_us: percentile(&mut lat, 50),
-        ack_p99_us: percentile(&mut lat, 99),
+        ack_p50_us: percentile(&mut lat, 50.0),
+        ack_p99_us: percentile(&mut lat, 99.0),
     };
-    let line = serde_json::to_string(&r)?;
+    report(&args, &serde_json::to_string(&r)?)
+}
+
+/// Prints a run's JSON line, and appends it to `--json`.
+fn report(args: &Args, line: &str) -> Result<()> {
     println!("{line}");
     if let Some(p) = &args.json {
         use std::io::Write;
@@ -495,11 +510,11 @@ async fn owned(
 }
 
 /// The `p`th percentile of `v` (sorted here), 0 for none.
-fn percentile(v: &mut [u64], p: usize) -> u64 {
+fn percentile(v: &mut [u64], p: f64) -> u64 {
     v.sort_unstable();
     match v.len() {
         0 => 0,
-        n => v[(n * p / 100).min(n - 1)],
+        n => v[((n as f64 * p / 100.0) as usize).min(n - 1)],
     }
 }
 

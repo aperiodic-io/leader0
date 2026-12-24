@@ -1829,6 +1829,9 @@ fn trimming_past_a_gap_moves_the_frontier_over_what_follows() {
     );
     let f = t.s.frontiers(Some("g"));
     assert_eq!((f[0].contiguous, f[0].high), (5, 10), "still a gap at 5");
+    // (what retention took is not lacked: a node would name it as a gap to every reader)
+    let lacked: Vec<u64> = (0..10).filter(|&s| t.s.lacks(&f[0].log, s)).collect();
+    assert_eq!(lacked, [5]);
     let five = on("g", "w", 5);
     assert!(
         matches!(t.s.reserve(&five), Reserve::New),
@@ -4162,4 +4165,41 @@ fn a_log_in_order_in_the_log_is_not_flagged_for_the_order_it_was_marked_durable(
     let l = log_it(&mut t, &x1);
     t.s.mark_durable(&x1, l);
     assert!(ooo(&t, "x"), "a late batch behind an absorbed one");
+}
+
+mod props_lacks {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        /// Why (rule `named` of crates/models/src/dedup_read.rs): a node names a gap by whether it
+        /// lacks the sequence before a position. Wrong either way, a reader rebuilds its dedup
+        /// window where a batch is missing, or passes over a node that has them all. Batches of
+        /// one to three events, landing in any order, in RAM or in a sealed segment's index.
+        #[test]
+        fn a_log_lacks_what_no_batch_of_it_holds(
+            batches in prop::collection::vec((1usize..4, any::<Option<u8>>()), 1..8), cold: bool,
+        ) {
+            COLD.set(cold);
+            let mut t = store();
+            let (mut seq, mut held, mut come) = (0u64, vec![], vec![]);
+            for (n, turn) in batches {
+                if let Some(turn) = turn {
+                    come.push((turn, b("w", 1, seq, &vec![(1, &b"p"[..]); n])));
+                }
+                held.extend(vec![turn.is_some(); n]);
+                seq += n as u64;
+            }
+            come.sort_by_key(|c| c.0);
+            for (_, b) in &come {
+                prop_assert!(matches!(t.s.reserve(b), Reserve::New));
+                t.durable(b);
+            }
+            let log = b("w", 1, 0, &[(1, b"p")]).id.log;
+            let got: Vec<bool> = (0..seq).map(|s| !t.s.lacks(&log, s)).collect();
+            COLD.set(false);
+            prop_assert_eq!(got, held);
+        }
+    }
 }
