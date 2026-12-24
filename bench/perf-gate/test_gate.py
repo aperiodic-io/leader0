@@ -151,6 +151,37 @@ assert not verdict(P99_BASE, [3 * x for x in P99_BASE], 0.5, lower=True)[0], "a 
 assert verdict(P99_BASE, P99_SAME, 0.5, lower=True)[0], "the same code's p99 spread must pass"
 print("perf-gate single-stream rows: ok")
 
+# Many streams on one node, four times what its budget keeps in RAM: the row drives the node of
+# its own side, with the head's bench where the base has no `streams` target, and reads the mix's
+# ack p99, not the load's.
+cmds.clear()
+def fake_streams(cmd, timeout, d):
+    cmds.append((cmd, _json.load(open(f"{d}/node-0.json"))))
+    open(cmd[cmd.index("--json") + 1], "w").write(
+        _json.dumps({"step": "load", "ack": {"p99_ms": 90.0}}) + "\n" + _json.dumps({"step": "mix", "ack": {"p99_ms": 7.5}}) + "\n")
+nodes = []
+def fake_init(cmd, **kw):
+    _json.dump({}, open(f"{cmd[cmd.index('--dir') + 1]}/node-0.json", "w"))
+saved = (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.run)
+_gate.subprocess.run, _gate.wait_port, _gate.run = fake_init, (lambda port: None), fake_streams
+_gate.subprocess.Popen = lambda cmd, **kw: nodes.append(cmd) or FakeNode()
+try:
+    with tempfile.TemporaryDirectory() as w:
+        got = _gate.many_streams("base-dir", w, 18030, "head-dir")
+finally:
+    (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.run) = saved
+assert got == 7.5, got
+[(cmd, cfg)] = cmds
+assert cmd[:2] == ["head-dir/leader0-bench", "streams"] and nodes[0][0] == "base-dir/leader0-node", (cmd, nodes)
+assert int(arg(cmd, "--streams")) >= 3 * cfg["hot_streams_bytes"] / 1600, "the streams must not fit in RAM"
+assert cfg["flush_delay_ms"] > 0, "an fsync before each ack hides what the row is for"
+# a node that swept the streams in RAM twice an eviction, against its base (alternating runs)
+ONCE = [15.4, 15.6, 15.9, 15.6, 11.8]
+TWICE = [22.0, 22.2, 23.3, 22.9, 22.6]
+assert not verdict(ONCE, TWICE, 0.25, lower=True)[0], "an eviction run twice must fail"
+assert verdict(ONCE, ONCE[::-1], 0.25, lower=True)[0], "the same build's spread must pass"
+print("perf-gate many streams row: ok")
+
 # CI runs the rows in jobs side by side (`--shard k/n`): together they run each row once, and a
 # shard that is not one, or that would judge nothing, is refused rather than passed
 ROWS = list(range(14))
