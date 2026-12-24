@@ -13,6 +13,15 @@ pub enum Type {
     Struct = 12,
 }
 
+/// Their codes, as they are read (a bool's type is its value).
+pub const TRUE: u8 = Type::True as u8;
+pub const FALSE: u8 = Type::False as u8;
+pub const I32: u8 = Type::I32 as u8;
+pub const I64: u8 = Type::I64 as u8;
+pub const BINARY: u8 = Type::Binary as u8;
+pub const LIST: u8 = Type::List as u8;
+pub const STRUCT: u8 = Type::Struct as u8;
+
 /// An unsigned varint: seven bits a byte, the lowest first.
 pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -119,5 +128,194 @@ impl Fields<'_> {
         self.list(id, Type::Struct, items, |out, v| {
             put_struct(out, |f| fields(f, v));
         });
+    }
+}
+
+/// Bytes in the compact protocol, as they are read: from anyone, so nothing is taken that is
+/// not there, and no length is believed. (None: they are not such a thing.)
+#[derive(Clone, Copy, Debug)]
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+/// How deep what is passed over may nest: Parquet's own structs nest under ten.
+const DEPTH: usize = 16;
+
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { bytes }
+    }
+
+    /// What is left of them.
+    pub fn rest(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let (&b, rest) = self.bytes.split_first()?;
+        self.bytes = rest;
+        Some(b)
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.bytes.split_at_checked(n)?;
+        self.bytes = rest;
+        Some(taken)
+    }
+
+    pub fn varint(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    pub fn i64(&mut self) -> Option<i64> {
+        let v = self.varint()?;
+        Some((v >> 1) as i64 ^ -((v & 1) as i64))
+    }
+
+    pub fn i32(&mut self) -> Option<i32> {
+        i32::try_from(self.i64()?).ok()
+    }
+
+    /// A length or a count, an i32 or an i64 that is not negative.
+    pub fn size(&mut self) -> Option<usize> {
+        usize::try_from(self.i64()?).ok()
+    }
+
+    pub fn binary(&mut self) -> Option<&'a [u8]> {
+        let n = usize::try_from(self.varint()?).ok()?;
+        self.take(n)
+    }
+
+    pub fn text(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.binary()?).ok()
+    }
+
+    /// The head of the next field after field `last`: its id and its type's code; `Some(None)`
+    /// at its struct's end.
+    fn head(&mut self, last: i16) -> Option<Option<(i16, u8)>> {
+        let head = self.byte()?;
+        let (delta, t) = (head >> 4, head & 0x0f);
+        if t == 0 {
+            return Some(None);
+        }
+        let id = match delta {
+            0 => i16::try_from(self.i64()?).ok()?,
+            d => last.checked_add(d.into())?,
+        };
+        Some(Some((id, t)))
+    }
+
+    /// A struct's fields, each its id and type to `each`, which reads the ones it knows and
+    /// says so: the others are passed over.
+    pub fn fields(
+        &mut self,
+        mut each: impl FnMut(&mut Self, i16, u8) -> Option<bool>,
+    ) -> Option<()> {
+        let mut last = 0;
+        while let Some((id, t)) = self.head(last)? {
+            if !each(self, id, t)? {
+                self.skip(t, DEPTH)?;
+            }
+            last = id;
+        }
+        Some(())
+    }
+
+    /// A list's elements: their type and how many.
+    fn list(&mut self) -> Option<(u8, usize)> {
+        let head = self.byte()?;
+        let n = match head >> 4 {
+            15 => usize::try_from(self.varint()?).ok()?,
+            n => n.into(),
+        };
+        Some((head & 0x0f, n))
+    }
+
+    /// A list of structs, each read by `each`.
+    pub fn structs(&mut self, mut each: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
+        let (t, n) = self.list()?;
+        // (an empty one may say it is of anything)
+        (n == 0 || t == STRUCT).then_some(())?;
+        (0..n).try_for_each(|_| each(self))
+    }
+
+    /// A value of type `t`, passed over. (Each element of a list takes a byte at least, so a
+    /// count that lies ends with them.)
+    fn skip(&mut self, t: u8, depth: usize) -> Option<()> {
+        let depth = depth.checked_sub(1)?;
+        match t {
+            // (a bool is its field's type)
+            1 | 2 => {}
+            3 => drop(self.byte()?),
+            4..=6 => drop(self.varint()?),
+            7 => drop(self.take(8)?),
+            8 => drop(self.binary()?),
+            9 | 10 => {
+                let (t, n) = self.list()?;
+                for _ in 0..n {
+                    // (but in a list it is a byte)
+                    match t {
+                        1 | 2 => drop(self.byte()?),
+                        t => self.skip(t, depth)?,
+                    }
+                }
+            }
+            12 => {
+                let mut last = 0;
+                while let Some((id, t)) = self.head(last)? {
+                    self.skip(t, depth)?;
+                    last = id;
+                }
+            }
+            // (maps: nothing of Parquet's has one)
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// What a struct's walk reads of any bytes up to 11: a field's head, a number and a string
+    /// each end within them.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn any_field_number_and_string_end_within_their_bytes() {
+        let b: [u8; 11] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= b.len());
+        let of = || Reader::new(&b[..len]);
+        let mut r = of();
+        let _ = r.head(kani::any());
+        assert!(r.rest().len() <= len);
+        let mut r = of();
+        if let Some(x) = r.binary() {
+            assert!(x.len() + r.rest().len() < len);
+        }
+        let mut r = of();
+        if r.i64().is_some() {
+            assert!(r.rest().len() < len);
+        }
+    }
+
+    /// A struct of any 3 bytes, passed over: no panic, and it ends.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn any_struct_is_passed_over_or_refused() {
+        let b: [u8; 3] = kani::any();
+        let mut r = Reader::new(&b);
+        if r.skip(STRUCT, 2).is_some() {
+            assert!(r.rest().len() < b.len());
+        }
     }
 }

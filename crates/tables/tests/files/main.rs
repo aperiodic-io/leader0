@@ -1,7 +1,9 @@
 //! What this crate writes, held against the `parquet` crate: it reads the rows that were
-//! written, and says of each column what it says of its own file of the same rows.
+//! written, and says of each column what it says of its own file of the same rows
+//! (`props_reader`: what this crate reads, of both's).
 //! `files_for_the_engines` writes files for `crates/tables/engines.py`: four other readers.
 
+mod props_reader;
 mod shapes;
 
 mod props {
@@ -117,7 +119,7 @@ mod props {
     }
 
     /// A schema (past 15 elements too, thrift's long list), its rows and its leaves' options.
-    fn table() -> impl Strategy<Value = (Vec<Field>, Vec<Row>, Vec<Options>)> {
+    pub fn table() -> impl Strategy<Value = (Vec<Field>, Vec<Row>, Vec<Options>)> {
         prop::collection::vec((kind(), any::<bool>()), 1..18)
             .prop_map(fields_of)
             .prop_flat_map(|fields| {

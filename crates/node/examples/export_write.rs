@@ -1,8 +1,9 @@
-//! What an export file costs to write (`export::write_rows`): its time, its size and the most
-//! memory it holds past its rows. `cargo run --release -p leader0-node --features export
+//! What an export file costs to write (`export::write_rows`) and to read back
+//! (`export::rows_of`): its time, its size and the most memory each holds past its rows (read:
+//! with them). `cargo run --release -p leader0-node --features export
 //! --example export_write -- [rows] [level] [runs] [file]`; built at two commits, it compares them.
 #![allow(clippy::disallowed_methods)] // (a real clock: it times)
-use leader0_node::export::{Column, Row, Val, write_rows};
+use leader0_node::export::{Column, Row, Val, rows_of, write_rows};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -90,6 +91,25 @@ fn main() {
         ms[0],
         ms[ms.len() - 1],
         file.len(),
+        most / 1000,
+    );
+    let file = bytes::Bytes::from(file);
+    let mut ms = vec![];
+    for _ in 0..runs {
+        let before = HELD.load(Relaxed);
+        MOST.store(before, Relaxed);
+        let t = std::time::Instant::now();
+        let back = rows_of(file.clone()).unwrap();
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+        most = MOST.load(Relaxed) - before;
+        assert!(back == rows);
+    }
+    ms.sort_by(f64::total_cmp);
+    println!(
+        "  read back: {:.1} ms (least {:.1}, most {:.1}), {} KB held at most",
+        ms[ms.len() / 2],
+        ms[0],
+        ms[ms.len() - 1],
         most / 1000,
     );
     if let Some(path) = args.get(3) {

@@ -791,8 +791,8 @@ fn avro_items(b: &mut &[u8], mut item: impl FnMut(&mut &[u8]) -> Option<()>) -> 
 mod props {
     use super::super::iceberg::{ManifestFileAvro, read_manifest_list_bytes};
     use super::super::{
-        Column, Kind, Limits, Row, Source, Val, live_files, live_files_iceberg,
-        parquet_rows_within, rows_of, scan, scan_iceberg, un_uri, write_rows,
+        Column, Kind, Limits, Row, Source, Val, live_files, live_files_iceberg, parquet_rows,
+        parquet_rows_within, rows_of, rows_within, scan, scan_iceberg, un_uri, write_rows,
     };
     use super::*;
     use crate::node::{LocalNode, NodeConfig, StreamConfig};
@@ -947,7 +947,7 @@ mod props {
     }
 
     fn refused(file: Bytes, why: &str) {
-        let err = rows_of(file).unwrap_err();
+        let err = parquet_rows(file, Ok).unwrap_err();
         assert!(format!("{err:#}").contains(why), "{err:#}");
     }
 
@@ -1092,9 +1092,7 @@ mod props {
     }
 
     fn within(file: &[u8], page: usize, decoded: u64) -> anyhow::Result<usize> {
-        let file = Bytes::copy_from_slice(file);
-        let limits = Limits { page, decoded };
-        Ok(parquet_rows_within(file, limits, Ok)?.len())
+        Ok(rows_within(file, None, Limits { page, decoded })?.len())
     }
 
     /// Why: a bound on a page is none on a file of many, nor on values a dictionary repeats:
@@ -1156,11 +1154,9 @@ mod props {
         let paths = live_files(&url).await.unwrap();
         let name = paths[0].rsplit_once('/').unwrap().1.to_string();
         let file = table.path().join(un_uri(&paths[0]).unwrap());
-        let body = zstd_frame(b"\x01\0\0\0x");
-        let pages = with(page(0, i64::from(i32::MAX), body.len() as i64, 1), &body);
-        std::fs::write(file, parquet(&pages, 1, false)).unwrap();
+        std::fs::write(file, b"PAR1 and no more").unwrap();
         let err = format!("{:#}", scan(&url).await.unwrap_err());
-        assert!(err.contains(&name) && err.contains("past"), "{err}");
+        assert!(err.contains(&name) && err.contains("cut one"), "{err}");
     }
 
     /// Why: a compaction holds its files' events and writes them as one, which the node must

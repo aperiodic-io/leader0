@@ -144,7 +144,7 @@ jobs:
       matrix:
         include:
           - { name: kafka, crates: "leader0-kafka -Z stubbing" }
-          - { name: "storage, node, codec", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export;leader0-codec" }
+          - { name: "storage, node, codec", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export;leader0-codec;leader0-tables --lib" }
           - { name: "otlp, cluster, wire", crates: "leader0-otlp --lib;leader0-cluster --lib;leader0-wire" }
     name: kani (${{ matrix.name }})
     env: { KANI: 0.68.0, CRATES: "${{ matrix.crates }}" }
@@ -187,7 +187,7 @@ jobs:
           one() {
             mkdir -p "corpus/$1"
             max_len=4096
-            case "$1" in delta_log|iceberg_manifest|iceberg_metadata) max_len=16384 ;; esac
+            case "$1" in data_file|delta_log|iceberg_manifest|iceberg_metadata) max_len=16384 ;; esac
             ok=0
             fuzz run "$1" "corpus/$1" $(ls -d "seeds/$1" 2>/dev/null) -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -max_len="$max_len" > "$RUNNER_TEMP/fuzz-$1.log" 2>&1 || ok=$?
             { echo "::group::$1: exit $ok"; cat "$RUNNER_TEMP/fuzz-$1.log"; echo "::endgroup::"; } | flock "$RUNNER_TEMP/fuzz.lock" cat

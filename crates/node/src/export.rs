@@ -56,6 +56,7 @@ use crate::obj::Bucket;
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+use leader0_tables::reader::{self, Limits, Value};
 use leader0_tables::schema::{Field, Kind as Parquet, Schema};
 use leader0_tables::writer::{Cell, Options, PAGE_BYTES, Writer};
 use object_store::path::Path;
@@ -3331,21 +3332,12 @@ fn iceberg_fields(cols: &[Column], layout: &Layout) -> Result<Vec<Field>> {
 /// (the fuzz targets find it). The panic hook still reports the reader's panic in the log.
 /// Every reader of a table's Parquet files reads them here (a build's own tables too), under
 /// `bounds`.
-pub fn parquet_rows<T>(
+fn parquet_rows<T>(
     bytes: Bytes,
     each: impl FnMut(parquet::record::Row) -> Result<T>,
 ) -> Result<Vec<T>> {
-    let limits = Limits {
-        page: bounds::PAGE_BOUND,
-        decoded: bounds::decoded_bound(bytes.len()),
-    };
+    let limits = limits(bytes.len());
     parquet_rows_within(bytes, limits, each)
-}
-
-/// What `parquet_rows` holds a file to (`bounds`).
-struct Limits {
-    page: usize,
-    decoded: u64,
 }
 
 fn parquet_rows_within<T>(
@@ -3499,60 +3491,146 @@ pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
     rows_of_n(bytes, None)
 }
 
+/// What reading a file of the table of `len` bytes is held to.
+pub fn limits(len: usize) -> Limits {
+    Limits {
+        page: bounds::PAGE_BOUND,
+        decoded: bounds::decoded_bound(len),
+    }
+}
+
 /// The rows of a Parquet file, with at most `cols` promoted columns (Iceberg data files append
 /// partition columns after the promoted ones; a reader of the envelope keeps only the promoted
 /// columns).
 pub(crate) fn rows_of_n(bytes: Bytes, cols: Option<usize>) -> Result<Vec<Row>> {
-    use parquet::record::{Field, RowAccessor};
-    parquet_rows(bytes, |row| {
-        let s = |i| -> Result<String> { Ok(row.get_string(i)?.clone()) };
-        let b = |i| -> Result<Vec<u8>> { Ok(row.get_bytes(i)?.data().to_vec()) };
-        let l = |i| -> Result<u64> { Ok(row.get_long(i)? as u64) };
-        Ok(Row {
-            stream: s(0)?,
-            writer: s(1)?,
-            epoch: l(2)?,
-            seq: l(3)?,
-            event_time_us: l(4)?,
-            accept_ms: l(5)?,
-            key: b(6)?,
-            payload: b(7)?,
-            cols: (row.get_column_iter().skip(8))
-                .take(cols.unwrap_or(usize::MAX))
-                .map(|(_, f)| -> Result<Option<Val>> {
-                    Ok(match f {
-                        Field::Str(s) => Some(Val::Str(s.clone())),
-                        Field::Long(l) => Some(Val::Long(*l)),
-                        Field::Double(d) => Some(Val::Double(*d)),
-                        // (elements are strings in a file of this module's, `schema`: any
-                        // other is not one, and was rendered by the `parquet` crate, which panics
-                        // on a timestamp out of chrono's range)
-                        Field::ListInternal(l) => Some(Val::List(
-                            (l.elements().iter())
-                                .map(|e| match e {
-                                    Field::Str(s) => Ok(s.clone()),
-                                    other => bail!("a list element {other:?}, not a string"),
-                                })
-                                .collect::<Result<_>>()?,
-                        )),
-                        Field::MapInternal(m) => Some(Val::Map(
-                            (m.entries().iter())
-                                .map(|(k, v)| {
-                                    let text = |f: &Field| match f {
-                                        Field::Str(s) => Some(s.clone()),
-                                        _ => None,
-                                    };
-                                    (text(k).unwrap_or_default(), text(v))
-                                })
-                                .collect(),
-                        )),
-                        _ => None,
-                    })
-                })
-                .collect::<Result<_>>()?,
+    rows_within(&bytes, cols, limits(bytes.len()))
+}
+
+/// A column at a time, each into its rows: what is held past them is a page and a dictionary.
+fn rows_within(bytes: &[u8], cols: Option<usize>, limits: Limits) -> Result<Vec<Row>> {
+    const NULL: &str = "a null in a column of the envelope";
+    let mut file = reader::File::open(bytes, limits)?;
+    let own = fields(&[]);
+    let mut theirs = file.fields();
+    let of = theirs.iter().map(|f| f.kind.as_ref());
+    ensure!(
+        theirs.len() >= own.len() && of.zip(&own).all(|(kind, f)| kind == Some(&f.kind)),
+        "a file whose first columns are not the envelope's"
+    );
+    let promoted = theirs.split_off(own.len());
+    let promoted = &promoted[..promoted.len().min(cols.unwrap_or(usize::MAX))];
+    // (a row is made with room for every column, before those are read)
+    let row = size_of::<Row>() + promoted.len() * size_of::<Option<Val>>();
+    file.charge(file.rows(), row as u64)?;
+    let mut rows: Vec<Row> = vec![];
+    file.column(0, |_, c| {
+        rows.push(Row {
+            stream: c.text()?.context(NULL)?.into(),
+            writer: String::new(),
+            epoch: 0,
+            seq: 0,
+            event_time_us: 0,
+            accept_ms: 0,
+            key: vec![],
+            payload: vec![],
+            cols: vec![None; promoted.len()],
             messages: vec![],
-        })
-    })
+        });
+        Ok(())
+    })?;
+    file.column(1, |i, c| {
+        rows[i].writer = c.text()?.context(NULL)?.into();
+        Ok(())
+    })?;
+    let longs: [fn(&mut Row) -> &mut u64; 4] = [
+        |r| &mut r.epoch,
+        |r| &mut r.seq,
+        |r| &mut r.event_time_us,
+        |r| &mut r.accept_ms,
+    ];
+    for (leaf, long) in (2..).zip(longs) {
+        file.column(leaf, |i, c| {
+            *long(&mut rows[i]) = c.long()?.context(NULL)? as u64;
+            Ok(())
+        })?;
+    }
+    let bytes: [fn(&mut Row) -> &mut Vec<u8>; 2] = [|r| &mut r.key, |r| &mut r.payload];
+    for (leaf, bytes) in (6..).zip(bytes) {
+        file.column(leaf, |i, c| {
+            *bytes(&mut rows[i]) = c.bytes()?.context(NULL)?.into();
+            Ok(())
+        })?;
+    }
+    for (n, f) in promoted.iter().enumerate() {
+        promoted_column(&mut file, f, &mut rows, n)?;
+    }
+    Ok(rows)
+}
+
+/// The promoted column `f`, each row's value into its `n`th (None before).
+fn promoted_column(
+    file: &mut reader::File<'_>,
+    f: &reader::Field<'_>,
+    rows: &mut [Row],
+    n: usize,
+) -> Result<()> {
+    let leaf = f.leaves.start;
+    match f.kind {
+        Some(Parquet::Text | Parquet::Long | Parquet::Double) => file.column(leaf, |i, c| {
+            rows[i].cols[n] = match c.value {
+                None => None,
+                Some(Value::Long(v)) => Some(Val::Long(v)),
+                Some(Value::Double(v)) => Some(Val::Double(v)),
+                Some(_) => c.text()?.map(|s| Val::Str(s.into())),
+            };
+            Ok(())
+        }),
+        Some(Parquet::List { .. }) => file.column(leaf, |i, c| {
+            if c.def < f.def {
+                return Ok(());
+            }
+            let list = rows[i].cols[n].get_or_insert_with(|| Val::List(vec![]));
+            if let (Val::List(l), true) = (list, c.def > f.def) {
+                l.push(c.text()?.context("a null in a list")?.into());
+            }
+            Ok(())
+        }),
+        Some(Parquet::Map) => {
+            let mut keys = 0;
+            file.column(leaf, |i, c| {
+                if c.def < f.def {
+                    return Ok(());
+                }
+                let map = rows[i].cols[n].get_or_insert_with(|| Val::Map(vec![]));
+                if let (Val::Map(m), Some(k)) = (map, c.text()?) {
+                    m.push((k.into(), None));
+                    keys += 1;
+                }
+                Ok(())
+            })?;
+            // (a key and its value are a cell each: one without the other would be another map)
+            const UNPAIRED: &str = "a map whose keys and values are not as many";
+            let mut item = 0;
+            file.column(leaf + 1, |i, c| {
+                item = if c.rep == 0 { 0 } else { item + 1 };
+                let map = match &mut rows[i].cols[n] {
+                    Some(Val::Map(m)) if c.def >= f.def => m,
+                    None if c.def < f.def => return Ok(()),
+                    _ => bail!(UNPAIRED),
+                };
+                if c.def == f.def {
+                    ensure!(map.is_empty(), UNPAIRED);
+                    return Ok(());
+                }
+                map.get_mut(item).context(UNPAIRED)?.1 = c.text()?.map(Into::into);
+                keys -= 1;
+                Ok(())
+            })?;
+            ensure!(keys == 0, "column {}: {UNPAIRED}", f.name);
+            Ok(())
+        }
+        _ => bail!("column {}: of a type this node does not write", f.name),
+    }
 }
 
 /// What a reader of the table at `url` reads: every live file's rows, each with the file's
@@ -4130,6 +4208,107 @@ mod props {
         assert!(Table::of_checkpoint(Bytes::from(file), 0).is_err());
     }
 
+    /// The envelope's columns, then `more`; and its leaves of one row or of `rows`, what `leaf`
+    /// writes of the others.
+    fn data_file(
+        more: &str,
+        rows: usize,
+        mut leaf: impl FnMut(usize, &mut parquet::column::writer::ColumnWriter),
+    ) -> Vec<u8> {
+        use parquet::column::writer::ColumnWriter;
+        use parquet::data_type::ByteArray;
+        let schema = format!(
+            "message m {{
+            REQUIRED BYTE_ARRAY stream (UTF8); REQUIRED BYTE_ARRAY writer (UTF8);
+            REQUIRED INT64 epoch; REQUIRED INT64 seq; REQUIRED INT64 event_time_us;
+            REQUIRED INT64 accept_ms; REQUIRED BYTE_ARRAY key; REQUIRED BYTE_ARRAY payload;
+            {more} }}"
+        );
+        parquet_of(&schema, |i, c| match c {
+            ColumnWriter::ByteArrayColumnWriter(c) if i < 8 => {
+                let x = vec![ByteArray::from("x"); rows];
+                c.write_batch(&x, None, None).unwrap();
+            }
+            ColumnWriter::Int64ColumnWriter(c) if i < 8 => {
+                c.write_batch(&vec![1; rows], None, None).unwrap();
+            }
+            c => leaf(i, c),
+        })
+    }
+
+    /// Why (independent review): a map's keys and its values are columns of their own, so a
+    /// file may have more of one: a compaction read an attribute as null, or lost it, and
+    /// wrote that back.
+    #[test]
+    fn a_map_whose_keys_and_values_are_not_paired_is_refused() {
+        use parquet::column::writer::ColumnWriter;
+        use parquet::data_type::ByteArray;
+        let map = "OPTIONAL group m (MAP) { REPEATED group key_value {
+            REQUIRED BYTE_ARRAY key (UTF8); OPTIONAL BYTE_ARRAY value (UTF8); } }";
+        // (each column's cells: 0 no map, 1 an empty one, 2 an entry, 3 one of a value)
+        let read = |keys: &[i16], values: &[i16]| {
+            let file = data_file(map, 1, |i, c| {
+                let ColumnWriter::ByteArrayColumnWriter(c) = c else {
+                    unreachable!()
+                };
+                let (defs, there) = [(keys, 2), (values, 3)][i - 8];
+                let x = vec![ByteArray::from("x"); defs.iter().filter(|&&d| d == there).count()];
+                let mut reps = vec![1; defs.len()];
+                reps[0] = 0;
+                c.write_batch(&x, Some(defs), Some(&reps)).unwrap();
+            });
+            rows_of(file.into()).map(|r| r[0].cols[0].clone())
+        };
+        let x = || "x".to_string();
+        assert_eq!(read(&[0], &[0]).unwrap(), None);
+        assert_eq!(read(&[1], &[1]).unwrap(), Some(Val::Map(vec![])));
+        assert_eq!(
+            read(&[2, 2], &[2, 3]).unwrap(),
+            Some(Val::Map(vec![(x(), None), (x(), Some(x()))]))
+        );
+        for (keys, values) in [
+            (&[2, 2][..], &[3][..]),
+            (&[2], &[3, 3]),
+            (&[2], &[1]),
+            (&[2], &[0]),
+            (&[1], &[3]),
+            (&[1], &[0]),
+            (&[0], &[1]),
+            (&[0], &[3]),
+        ] {
+            let e = format!("{:#}", read(keys, values).unwrap_err());
+            assert!(e.contains("column m"), "{keys:?} {values:?}: {e}");
+            assert!(e.contains("not as many"), "{keys:?} {values:?}: {e}");
+        }
+    }
+
+    /// Why (independent review): a row is made with room for each column when the first is
+    /// read, so a few bytes of one repeated value and a wide schema were 100 GB.
+    #[test]
+    fn a_row_is_charged_its_columns_before_it_is_made() {
+        let wide: String = (0..2000)
+            .map(|i| format!("OPTIONAL INT64 c{i}; "))
+            .collect();
+        let rows = 10_000;
+        let file = data_file(&wide, rows, |_, c| {
+            let parquet::column::writer::ColumnWriter::Int64ColumnWriter(c) = c else {
+                unreachable!()
+            };
+            c.write_batch(&[], Some(&vec![0; rows]), None).unwrap();
+        });
+        // (past every value's own charge, and what the rows take)
+        let decoded = 2000 * rows as u64 * size_of::<Option<Val>>() as u64;
+        let limits = Limits {
+            decoded,
+            ..limits(file.len())
+        };
+        let e = format!("{:#}", rows_within(&file, None, limits).unwrap_err());
+        assert!(
+            e.starts_with("a file of the table that decodes past"),
+            "{e}"
+        );
+    }
+
     /// Why (code review of this change): a list column's elements were rendered by the
     /// `parquet` crate (`to_json_value`, which panics on a timestamp out of chrono's range) and
     /// kept where they rendered as text. This module writes a list's elements as strings
@@ -4293,10 +4472,10 @@ mod props {
     /// before the reader builds it; the same schema with a short name reads.
     #[test]
     fn a_parquet_schema_whose_paths_would_outgrow_its_bound_is_refused_before_it_is_built() {
-        let wide = rows_of(Bytes::from(wide_parquet(100_000, 3000)));
+        let wide = parquet_rows(Bytes::from(wide_parquet(100_000, 3000)), Ok);
         assert!(format!("{:#}", wide.unwrap_err()).contains("past the"));
         assert!(
-            rows_of(Bytes::from(wide_parquet(10, 3000)))
+            parquet_rows(Bytes::from(wide_parquet(10, 3000)), Ok)
                 .unwrap()
                 .is_empty()
         );
@@ -4315,7 +4494,7 @@ mod props {
         // (within the elements' bound, past the depth's: refused once the schema is built)
         let past = format!(
             "{:#}",
-            rows_of(Bytes::from(nested_parquet(1000))).unwrap_err()
+            parquet_rows(Bytes::from(nested_parquet(1000)), Ok).unwrap_err()
         );
         assert!(past.contains("nested 1001 levels"), "{past}");
         let file = nested_parquet(3);

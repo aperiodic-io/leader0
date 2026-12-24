@@ -1,6 +1,6 @@
 //! Parquet's hybrid of runs and packed bits (`RLE`): a page's levels and its dictionary indices.
 
-use crate::thrift::put_varint;
+use crate::thrift::{Reader, put_varint};
 
 /// The bits a value up to `max` takes.
 pub fn width(max: u32) -> u32 {
@@ -54,6 +54,110 @@ fn pack<T: Copy + Into<u32>>(out: &mut Vec<u8>, group: &[T], width: u32) {
             out.push(bits as u8);
             bits >>= 8;
             held -= 8;
+        }
+    }
+}
+
+/// Values of `width` bits as `put` writes them, read from bytes anyone wrote: None ends them,
+/// at their bytes' end or where they are damaged.
+pub struct Values<'a> {
+    bytes: &'a [u8],
+    width: u32,
+    run: Run<'a>,
+}
+
+enum Run<'a> {
+    /// One value, that many times more.
+    Of(u32, u64),
+    /// Packed ones: their bytes, and the bits read and not yet taken of them.
+    Packed(&'a [u8], u64, u32),
+}
+
+impl<'a> Values<'a> {
+    /// (None: no value has as many bits)
+    pub fn new(bytes: &'a [u8], width: u32) -> Option<Values<'a>> {
+        (width <= u32::BITS).then_some(Values {
+            bytes,
+            width,
+            run: Run::Of(0, 0),
+        })
+    }
+
+    fn run(&mut self) -> Option<Run<'a>> {
+        let mut head = Reader::new(self.bytes);
+        let n = head.varint()?;
+        let (n, packed) = (n >> 1, n & 1 == 1);
+        // (a run of none would be read for as long as there are bytes)
+        (n > 0).then_some(())?;
+        let bytes = match packed {
+            true => usize::try_from(n).ok()?.checked_mul(self.width as usize)?,
+            false => self.width.div_ceil(8) as usize,
+        };
+        // (the last group's may be cut short: some writers leave out what holds no value)
+        let bytes = match packed {
+            true => bytes.min(head.rest().len()),
+            false => bytes,
+        };
+        let (own, rest) = head.rest().split_at_checked(bytes)?;
+        self.bytes = rest;
+        Some(match packed {
+            // (no bits: that many zeros)
+            true if self.width == 0 => Run::Of(0, n.checked_mul(8)?),
+            true => Run::Packed(own, 0, 0),
+            false => Run::Of(own.iter().rev().fold(0, |v, &b| v << 8 | u32::from(b)), n),
+        })
+    }
+}
+
+impl Iterator for Values<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        loop {
+            match &mut self.run {
+                Run::Of(v, n) if *n > 0 => {
+                    *n -= 1;
+                    return Some(*v);
+                }
+                Run::Packed(bytes, bits, held) => {
+                    while *held < self.width
+                        && let Some((&b, rest)) = bytes.split_first()
+                    {
+                        *bits |= u64::from(b) << *held;
+                        *held += 8;
+                        *bytes = rest;
+                    }
+                    if *held >= self.width {
+                        let v = *bits & ((1 << self.width) - 1);
+                        *bits >>= self.width;
+                        *held -= self.width;
+                        return Some(v as u32);
+                    }
+                }
+                Run::Of(..) => {}
+            }
+            self.run = self.run()?;
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Runs of any 4 bytes, of any width up to 9: no panic, and no value of more bytes than its width takes.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn any_runs_hold_values_of_their_width() {
+        let b: [u8; 4] = kani::any();
+        let width: u32 = kani::any();
+        kani::assume((1..=9).contains(&width));
+        let mut values = Values::new(&b, width).unwrap();
+        for _ in 0..3 {
+            if let Some(v) = values.next() {
+                assert!(v >> width.next_multiple_of(8) == 0);
+            }
         }
     }
 }

@@ -4,9 +4,9 @@
 use bytes::Bytes;
 use leader0_tables::schema::{Field, Kind, Physical, Schema};
 use leader0_tables::writer::{Cell, Options, Writer};
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int32Type, Int64Type};
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field as Read;
@@ -32,7 +32,7 @@ pub enum Datum {
 pub type Row = Vec<Datum>;
 
 /// Each leaf's cells, by Dremel's levels.
-fn shred(fields: &[Field], rows: &[Row]) -> Vec<Vec<Cell<Datum>>> {
+pub fn shred(fields: &[Field], rows: &[Row]) -> Vec<Vec<Cell<Datum>>> {
     let schema = Schema::new("m", fields);
     let mut leaves = vec![vec![]; schema.leaves().len()];
     for row in rows {
@@ -187,12 +187,45 @@ fn message(fields: &[Field]) -> String {
     s + "}"
 }
 
+/// How the `parquet` crate is to write a file: its pages' version and rows, its row groups' rows.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub v2: bool,
+    pub page: usize,
+    pub group: usize,
+}
+
 /// `rows` as the `parquet` crate writes them, a Bloom filter on each leaf that has one.
 pub fn library(fields: &[Field], rows: &[Row], options: &[Options]) -> Bytes {
+    let layout = Layout {
+        v2: false,
+        page: 20_000,
+        group: usize::MAX,
+    };
+    library_as(fields, rows, options, layout)
+}
+
+/// ... and laid out as `layout` says.
+pub fn library_as(fields: &[Field], rows: &[Row], options: &[Options], layout: Layout) -> Bytes {
     let leaves = Schema::new("m", fields).leaves().to_vec();
     let mut p = WriterProperties::builder()
         .set_statistics_enabled(EnabledStatistics::Chunk)
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()));
+        // (or a page of version 2 past its dictionary has an encoding of deltas)
+        .set_encoding(Encoding::PLAIN)
+        .set_write_batch_size(1)
+        .set_data_page_row_count_limit(layout.page)
+        .set_writer_version(match layout.v2 {
+            true => WriterVersion::PARQUET_2_0,
+            false => WriterVersion::PARQUET_1_0,
+        });
+    for (l, o) in leaves.iter().zip(options) {
+        let codec = match o.zstd {
+            Some(_) => Compression::ZSTD(ZstdLevel::try_new(1).unwrap()),
+            None => Compression::UNCOMPRESSED,
+        };
+        let path = ColumnPath::new(l.path.clone());
+        p = p.set_column_compression(path, codec);
+    }
     for (l, _) in leaves.iter().zip(options).filter(|(_, o)| o.bloom) {
         let path = ColumnPath::new(l.path.clone());
         p = p
@@ -201,37 +234,44 @@ pub fn library(fields: &[Field], rows: &[Row], options: &[Options]) -> Bytes {
     }
     let schema = parquet::schema::parser::parse_message_type(&message(fields)).unwrap();
     let mut w = SerializedFileWriter::new(vec![], Arc::new(schema), Arc::new(p.build())).unwrap();
-    let mut g = w.next_row_group().unwrap();
-    for (cells, l) in shred(fields, rows).iter().zip(&leaves) {
-        let mut col = g.next_column().unwrap().unwrap();
-        let defs: Vec<i16> = cells.iter().map(|c| c.def.into()).collect();
-        let reps: Vec<i16> = cells.iter().map(|c| c.rep.into()).collect();
-        let (defs, reps) = (Some(&defs[..]), Some(&reps[..]));
-        let there = cells.iter().filter_map(|c| c.value.as_ref());
-        macro_rules! write {
-            ($t:ty, $v:pat => $x:expr) => {{
-                let v: Vec<_> = there
-                    .map(|v| match v {
-                        $v => $x,
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                col.typed::<$t>().write_batch(&v, defs, reps).unwrap();
-            }};
-        }
-        match l.physical {
-            Physical::Bool => write!(BoolType, Datum::Bool(v) => *v),
-            Physical::Int => write!(Int32Type, Datum::Int(v) => *v),
-            Physical::Long => write!(Int64Type, Datum::Long(v) => *v),
-            Physical::Double => write!(DoubleType, Datum::Double(v) => f64::from_bits(*v)),
-            Physical::Bytes => {
-                let v: Vec<ByteArray> = there.map(|v| bytes(v).to_vec().into()).collect();
-                (col.typed::<ByteArrayType>().write_batch(&v, defs, reps)).unwrap();
+    // (no rows: a group of none, as this crate has it)
+    let groups = match rows.is_empty() {
+        true => vec![rows],
+        false => rows.chunks(layout.group).collect(),
+    };
+    for rows in groups {
+        let mut g = w.next_row_group().unwrap();
+        for (cells, l) in shred(fields, rows).iter().zip(&leaves) {
+            let mut col = g.next_column().unwrap().unwrap();
+            let defs: Vec<i16> = cells.iter().map(|c| c.def.into()).collect();
+            let reps: Vec<i16> = cells.iter().map(|c| c.rep.into()).collect();
+            let (defs, reps) = (Some(&defs[..]), Some(&reps[..]));
+            let there = cells.iter().filter_map(|c| c.value.as_ref());
+            macro_rules! write {
+                ($t:ty, $v:pat => $x:expr) => {{
+                    let v: Vec<_> = there
+                        .map(|v| match v {
+                            $v => $x,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    col.typed::<$t>().write_batch(&v, defs, reps).unwrap();
+                }};
             }
+            match l.physical {
+                Physical::Bool => write!(BoolType, Datum::Bool(v) => *v),
+                Physical::Int => write!(Int32Type, Datum::Int(v) => *v),
+                Physical::Long => write!(Int64Type, Datum::Long(v) => *v),
+                Physical::Double => write!(DoubleType, Datum::Double(v) => f64::from_bits(*v)),
+                Physical::Bytes => {
+                    let v: Vec<ByteArray> = there.map(|v| bytes(v).to_vec().into()).collect();
+                    (col.typed::<ByteArrayType>().write_batch(&v, defs, reps)).unwrap();
+                }
+            }
+            col.close().unwrap();
         }
-        col.close().unwrap();
+        g.close().unwrap();
     }
-    g.close().unwrap();
     w.into_inner().unwrap().into()
 }
 

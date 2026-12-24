@@ -23,18 +23,18 @@ const PAGE_ROWS: usize = 1 << 17;
 const DICTIONARY_BYTES: usize = 1 << 20;
 /// The most a statistic takes: a longer value is cut to a bound of it.
 const STATISTIC_BYTES: usize = 64;
-const MAGIC: &[u8; 4] = b"PAR1";
+pub(crate) const MAGIC: &[u8; 4] = b"PAR1";
 /// (`<application> version <version>`: a reader that cannot parse it drops the statistics)
 const CREATED_BY: &str = concat!("leader0 version ", env!("CARGO_PKG_VERSION"));
 
 /// Parquet's `Encoding`, `PageType` and `CompressionCodec`.
-const PLAIN: i32 = 0;
-const RLE: i32 = 3;
-const RLE_DICTIONARY: i32 = 8;
-const DATA_PAGE: i32 = 0;
-const DICTIONARY_PAGE: i32 = 2;
-const UNCOMPRESSED: i32 = 0;
-const ZSTD: i32 = 6;
+pub(crate) const PLAIN: i32 = 0;
+pub(crate) const RLE: i32 = 3;
+pub(crate) const RLE_DICTIONARY: i32 = 8;
+pub(crate) const DATA_PAGE: i32 = 0;
+pub(crate) const DICTIONARY_PAGE: i32 = 2;
+pub(crate) const UNCOMPRESSED: i32 = 0;
+pub(crate) const ZSTD: i32 = 6;
 
 /// How a column is written.
 #[derive(Clone, Copy, Debug)]

@@ -16,6 +16,7 @@ use leader0_node::export::{
 use leader0_node::node::{LocalNode, StreamConfig};
 use leader0_node::obj::Bucket;
 use leader0_node::proto::{Batch, Event, LogId};
+use leader0_tables::reader;
 use leader0_tables::schema::{Field, Kind as Parquet, Schema};
 use leader0_tables::writer::{Cell, Options, Writer};
 use leader0_wire_agents::extents::Readers;
@@ -881,18 +882,22 @@ pub const MESSAGES_LAYOUT: Layout = Layout {
     hour: false,
 };
 
-/// `rows` as one file of the messages table: the content zstd at 19 in pages of up to 8 MiB
-/// (a conversation's messages share most of their text: the larger the page, the more of it
-/// one frame removes), the role and conversation dictionary-coded, the hash and content not.
-pub fn write_messages(rows: &[Message]) -> Result<Vec<u8>> {
-    let fields = [
+/// A messages file's columns.
+fn message_fields() -> [Field; 5] {
+    [
         Field::required("hash", Parquet::Text),
         Field::optional("role", Parquet::Text),
         Field::required("content", Parquet::Text),
         Field::required("first_seen_ns", Parquet::Long),
         Field::optional("conversation_id", Parquet::Text),
-    ];
-    let mut w = Writer::new(Schema::new("messages", &fields), rows.len())?;
+    ]
+}
+
+/// `rows` as one file of the messages table: the content zstd at 19 in pages of up to 8 MiB
+/// (a conversation's messages share most of their text: the larger the page, the more of it
+/// one frame removes), the role and conversation dictionary-coded, the hash and content not.
+pub fn write_messages(rows: &[Message]) -> Result<Vec<u8>> {
+    let mut w = Writer::new(Schema::new("messages", &message_fields()), rows.len())?;
     let hashes: Vec<String> = rows.iter().map(|m| hex(m.hash)).collect();
     let hash = Options {
         dictionary: false,
@@ -918,18 +923,46 @@ pub fn write_messages(rows: &[Message]) -> Result<Vec<u8>> {
 
 /// The rows of a messages file this module wrote (`write_messages`), or why it is none.
 pub fn messages_of(bytes: Bytes) -> Result<Vec<Message>> {
-    use parquet::record::RowAccessor;
-    leader0_node::export::parquet_rows(bytes, |row| {
-        let hash = row.get_string(0)?;
+    const NULL: &str = "a null in a column that has none";
+    let mut file = reader::File::open(&bytes, leader0_node::export::limits(bytes.len()))?;
+    let own = message_fields();
+    let theirs = file.fields();
+    let of = theirs.iter().map(|f| f.kind.as_ref());
+    ensure!(
+        theirs.len() >= own.len() && of.zip(&own).all(|(kind, f)| kind == Some(&f.kind)),
+        "a file whose first columns are not a message's"
+    );
+    file.charge(file.rows(), size_of::<Message>() as u64)?;
+    let mut rows = vec![];
+    file.column(0, |_, c| {
+        let hash = c.text()?.context(NULL)?;
         ensure!(hash.len() == 32, "a bad hash: {hash:?}");
-        Ok(Message {
+        rows.push(Message {
             hash: u128::from_str_radix(hash, 16)?,
-            role: row.get_string(1).ok().cloned(),
-            content: row.get_string(2)?.clone(),
-            first_seen_ns: row.get_long(3)?,
-            conversation_id: row.get_string(4).ok().cloned(),
-        })
-    })
+            role: None,
+            content: String::new(),
+            first_seen_ns: 0,
+            conversation_id: None,
+        });
+        Ok(())
+    })?;
+    file.column(1, |i, c| {
+        rows[i].role = c.text()?.map(Into::into);
+        Ok(())
+    })?;
+    file.column(2, |i, c| {
+        rows[i].content = c.text()?.context(NULL)?.into();
+        Ok(())
+    })?;
+    file.column(3, |i, c| {
+        rows[i].first_seen_ns = c.long()?.context(NULL)?;
+        Ok(())
+    })?;
+    file.column(4, |i, c| {
+        rows[i].conversation_id = c.text()?.map(Into::into);
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 /// What a message of a file is charged, at least what reading it charges (the export's

@@ -20,11 +20,12 @@ tracing = "0.1"
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
 # (the object store by the names the code calls it: crates/object)
 object_store = { package = "leader0-object", path = "../object" }
-parquet = { version = "60.2.0", default-features = false, features = ["zstd", "json"] }
 rand = "0.9"
 serde_json = "1"
 
 [dev-dependencies]
+# (the reference: what a file this addon wrote says to another reader)
+parquet = { version = "60.2.0", default-features = false, features = ["zstd"] }
 # (tests/: the in-process cluster on this addon; leader0-cluster holds its clustered binary, a dev-dependency back)
 leader0-cluster = { path = "../cluster" }
 # (go_fixtures: the Go client's golden bytes)
