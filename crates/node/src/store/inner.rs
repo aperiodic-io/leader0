@@ -655,7 +655,11 @@ impl Inner {
         l.ooo |= pred.is_some_and(|(_, p)| p.lsn.cmp(&lsn).is_gt())
             || next.is_some_and(|(_, n)| n.lsn.cmp(&lsn).is_lt())
             || l.cold.iter().any(|c| c.hi > first);
-        l.high = l.high.max(first + e.count as u64);
+        if first + e.count as u64 > l.high {
+            l.high = first + e.count as u64;
+            self.lags.landed(&l.id, l.high);
+        }
+        let l = &self.logs[ix as usize];
         let at_contig = first == l.contiguous();
         self.stamp(ix);
         let l = &self.logs[ix as usize];
@@ -1073,6 +1077,7 @@ impl Inner {
             let l = &mut self.logs[ix as usize];
             (l.trimmed, l.contig, l.high, l.ooo) = (0, 0, 0, false);
             (l.cold, l.gone) = (Vec::new(), Vec::new());
+            self.lags.landed(&l.id, 0);
         }
         let s = self.streams.get_mut(stream).unwrap();
         (s.since, s.dirty) = (at, true);

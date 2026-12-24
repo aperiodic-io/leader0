@@ -170,7 +170,34 @@ impl<A: Addon> LocalNode<A> {
         let mut m = m.lock();
         if log.epoch >= self.store.floor(&log.stream) {
             apply_compacted(&mut m, batch, lsn);
+            if log.stream == POSITIONS {
+                for (_, _, k, _) in batch.keyed().unwrap_or_default() {
+                    count_position(&self.store, &self.cfg, &m, &k);
+                }
+            }
         }
+    }
+
+    /// `Compact::retain` of a compacted stream's values (`keep` false: they go); a position that
+    /// goes is no longer counted.
+    pub fn forget_values(
+        &self,
+        stream: &str,
+        keep: impl Fn(&Vec<u8>, &(Order, u64, Bytes)) -> bool,
+    ) {
+        let Some(m) = self.compact.get(stream) else {
+            return;
+        };
+        m.lock().retain(|k, v| {
+            let kept = keep(k, v);
+            if !kept
+                && stream == POSITIONS
+                && let Some((group, of)) = position_of(k)
+            {
+                self.store.unread(group, of);
+            }
+            kept
+        });
     }
 
     /// Writes every compacted stream's snapshot into the streams database, in one commit

@@ -3,6 +3,9 @@
 use super::*;
 use crate::addon::Addon;
 
+/// The positions of streams no class covers that a scrape names, a series each.
+const NAMED_POSITIONS: usize = 1_000;
+
 impl<A: Addon> LocalNode<A> {
     /// Prometheus text exposition of `status()`.
     pub fn metrics(&self) -> String {
@@ -208,72 +211,31 @@ impl<A: Addon> LocalNode<A> {
             }
         }
         // readers: events not yet covered by a group's committed position, and how long ago it
-        // committed (what kafka-exporter gives a Kafka deployment's alerts). Per group and stream
-        // for a stream the config names or no class covers; a class's streams are counted
-        // under the class, however many there are, and only those in RAM count towards its
-        // lag (a scrape loads no stream).
-        // Limitation: a scrape still visits every position; counts kept as positions are
-        // committed and expire if that shows.
-        let positions: Vec<(Vec<u8>, u64, Bytes)> =
-            self.compact.get(POSITIONS).map_or(vec![], |m| {
-                (m.lock().iter())
-                    .map(|(k, (_, lsn, p))| (k.clone(), *lsn, p.clone()))
-                    .collect()
-            });
+        // committed (what kafka-exporter gives a Kafka deployment's alerts). A class's streams
+        // are counted under the class, however many there are (a tenant's class too: one series
+        // a class, as the design notes says); of the others the first `NAMED_POSITIONS` have
+        // series of their own, and the rest are counted together. Kept as positions and
+        // batches come (`crate::lag`): a scrape walks none and wakes no stream.
+        let class = |t: &str| self.ext().is_some_and(|x| x.class(t).is_some());
+        let (counted, named, rest) = self.store.lag_counts(NAMED_POSITIONS, class);
+        let mut classes: BTreeMap<String, crate::lag::Count> = (self.cfg.streams.keys())
+            .filter(|k| k.ends_with('*'))
+            .map(|k| (k.clone(), Default::default()))
+            .collect();
+        classes.extend(counted);
+        let lsns: Vec<Option<u64>> = self.compact.get(POSITIONS).map_or(vec![], |m| {
+            let m = m.lock();
+            let key = |(g, s, _): &(String, String, u64)| format!("{g}\0{s}").into_bytes();
+            named.iter().map(|x| Some(m.get(&key(x))?.1)).collect()
+        });
         out.push_str(
             "# TYPE leader0_group_lag_events gauge\n# TYPE leader0_group_commit_age_seconds gauge\n",
         );
         let now = crate::store::now_ms();
-        let in_ram: HashSet<String> = match self.classes {
-            true => self.store.streams_in_ram().into_iter().collect(),
-            false => HashSet::new(),
-        };
-        let mut classes: BTreeMap<String, (u64, u64)> = (self.cfg.streams.keys())
-            .filter(|k| k.ends_with('*'))
-            .map(|k| (k.clone(), (0, 0)))
-            .collect();
-        for (key, lsn, payload) in positions {
-            let Some((group, stream)) = std::str::from_utf8(&key)
-                .ok()
-                .and_then(|k| k.split_once('\0'))
-            else {
-                continue;
-            };
-            // (a tenant's class too: one series a class, as the design notes says)
-            let class = (self.classed(stream))
-                .filter(|(k, _)| k.is_class())
-                .and_then(|(k, _)| k.label(stream))
-                .map(|k| classes.entry(k).or_default());
-            let class = match class {
-                Some(c) if !in_ram.contains(stream) => {
-                    c.0 += 1;
-                    continue;
-                }
-                c => c,
-            };
-            let Ok((_, entries)) = crate::node::decode_position(&payload) else {
-                continue;
-            };
-            let at: HashMap<(String, u64), u64> =
-                entries.into_iter().map(|(w, e, s)| ((w, e), s)).collect();
-            let lag: u64 = self
-                .store
-                .frontiers(Some(stream))
-                .iter()
-                .map(|f| {
-                    f.high.saturating_sub(
-                        at.get(&(f.log.writer.clone(), f.log.epoch))
-                            .copied()
-                            .unwrap_or(0),
-                    )
-                })
-                .sum();
-            if let Some(c) = class {
-                (c.0, c.1) = (c.0 + 1, c.1 + lag);
-                continue;
-            }
+        for ((group, stream, lag), lsn) in named.iter().zip(lsns) {
             let labels = format!("group=\"{}\",stream=\"{}\"", label(group), label(stream));
             out.push_str(&format!("leader0_group_lag_events{{{labels}}} {lag}\n"));
+            let Some(lsn) = lsn else { continue };
             let at = self.wal.reader.entries(lsn, 1).unwrap_or_else(|e| {
                 tracing::error!("reading the log's index at lsn {lsn}: {e}");
                 vec![]
@@ -285,14 +247,18 @@ impl<A: Addon> LocalNode<A> {
                 ));
             }
         }
-        out.push_str(
-            "# TYPE leader0_class_positions gauge\n# TYPE leader0_class_lag_events gauge\n",
-        );
-        for (class, (n, lag)) in classes {
+        out.push_str(&format!(
+            "# TYPE leader0_unnamed_positions gauge\nleader0_unnamed_positions {}\n\
+             # TYPE leader0_unnamed_lag_events gauge\nleader0_unnamed_lag_events {}\n\
+             # TYPE leader0_class_positions gauge\n# TYPE leader0_class_lag_events gauge\n",
+            rest.positions, rest.lag
+        ));
+        for (class, c) in classes {
             let class = label(&class);
             out.push_str(&format!(
-                "leader0_class_positions{{stream=\"{class}\"}} {n}\n\
-                 leader0_class_lag_events{{stream=\"{class}\"}} {lag}\n"
+                "leader0_class_positions{{stream=\"{class}\"}} {}\n\
+                 leader0_class_lag_events{{stream=\"{class}\"}} {}\n",
+                c.positions, c.lag
             ));
         }
         out

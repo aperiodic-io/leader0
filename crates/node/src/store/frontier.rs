@@ -290,6 +290,73 @@ impl Store {
                 .is_some_and(|(_, l)| id.first_seq >= l.contiguous())
     }
 
+    /// The end of each of the stream's logs, as `frontiers`, but a dormant stream's from its
+    /// summary: it is not woken.
+    fn highs(&self, g: &Inner, stream: &str) -> Vec<(LogId, u64)> {
+        let end = |l: &Log| (l.id.clone(), Self::frontier_of(l).high);
+        let (mut v, since): (Vec<_>, _) = match g.streams.get(stream) {
+            Some(s) => {
+                let logs = s.logs.iter().filter_map(|ix| g.logs.get(ix));
+                (logs.map(end).collect(), s.retired.then_some(s.since))
+            }
+            None => match self.db.stream(stream) {
+                Ok(s) => {
+                    let s = s.unwrap_or_default();
+                    let since = s.retired.then_some(s.since);
+                    let logs = s.logs.into_iter().map(|l| end(&log_of(stream, l)));
+                    (logs.collect(), since)
+                }
+                Err(e) => {
+                    tracing::error!("{e}");
+                    (vec![], None)
+                }
+            },
+        };
+        if since.is_some() {
+            let since = since.map(|s| (stream.to_string(), s)).into_iter().collect();
+            let held: BTreeSet<LogId> = v.iter().map(|(l, _)| l.clone()).collect();
+            let retired = self.retired_logs(g, Some(stream), &since);
+            v.extend(retired.iter().filter(|l| !held.contains(&l.id)).map(end));
+        }
+        v
+    }
+
+    /// A reader group's position in a stream is `at` (writer, epoch, sequence) now: its lag is
+    /// counted from here on, by `under` (asked for the stream's first position).
+    pub fn read_to(
+        &self,
+        reader: (&str, &str),
+        under: impl FnOnce() -> crate::lag::Under,
+        at: &[(String, u64, u64)],
+    ) {
+        let mut g = self.inner.lock();
+        // (under the lock that a batch lands under: none comes between the ends and the count)
+        let ends = match g.lags.has(reader.1) {
+            true => vec![],
+            false => self.highs(&g, reader.1),
+        };
+        g.lags.set(reader, under, || ends, at);
+    }
+
+    /// The group has no position in the stream any more.
+    pub fn unread(&self, group: &str, stream: &str) {
+        self.inner.lock().lags.drop(group, stream);
+    }
+
+    /// `Lags::counts`.
+    #[allow(clippy::type_complexity)]
+    pub fn lag_counts(
+        &self,
+        max: usize,
+        tenant: impl Fn(&str) -> bool,
+    ) -> (
+        BTreeMap<String, crate::lag::Count>,
+        Vec<crate::lag::Named>,
+        crate::lag::Count,
+    ) {
+        self.inner.lock().lags.counts(max, tenant)
+    }
+
     pub fn frontiers(&self, stream: Option<&str>) -> Vec<Frontier> {
         let mut g = self.inner.lock();
         if let Some(s) = stream {

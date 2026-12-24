@@ -438,6 +438,11 @@ impl<A: Addon> LocalNode<A> {
                 rec.at(replayed);
             }
         }
+        if let Some(m) = compact.get(POSITIONS) {
+            for key in m.keys() {
+                count_position(&store, &cfg, m, key);
+            }
+        }
         // the dedup window's batches rebuild its index: the segments logged within it
         let mut rebuild_unread = 0;
         if let (Some(d), Some(since)) = (dedup.as_mut(), since) {

@@ -217,8 +217,7 @@ async fn a_position_is_answered_with_the_order_its_node_keeps_it_by() {
 async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle_stream() {
     // Why: `/metrics` is read every few seconds. Its size must not grow with the sessions,
     // and counting a class's lag must not load its idle streams from disk, or a scrape
-    // costs what the node holds: the class's lag is that of its streams in RAM, and its
-    // positions are counted without their streams.
+    // costs what the node holds: the lag of a stream out of RAM is known without it.
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
     (c.dormant_after_ms, c.hot_streams_bytes) = (0, 0);
@@ -259,14 +258,48 @@ async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle
     let m = node.metrics();
     assert_eq!(node.store.hot_stats().loads, loads, "no stream loaded");
     assert_eq!(series(&m, "leader0_class_positions")[&class], 70);
-    assert_eq!(series(&m, "leader0_class_lag_events")[&class], 0);
-    // one of them written to again: in RAM, and its readers' lag counted
+    assert_eq!(series(&m, "leader0_class_lag_events")[&class], 70 * 3);
+    // one of them written to again
     let b = Batch::encode(&log("s/10-3"), 4, &[(4, b"x")]).unwrap();
     assert!(node.append(1, b).await.is_success());
     assert_eq!(
         series(&node.metrics(), "leader0_class_lag_events")[&class],
-        4
+        70 * 3 + 1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scrape_wakes_no_stream_without_a_class_and_names_a_thousand_of_them() {
+    // Why: a stream no class covers has series of its own, for an operator's alerts; a node of
+    // a stream a session and no class had two for each, and woke every one of them to count
+    // its lag: 500,000 took a scrape 1.6 s, under the lock appends wait for. A scrape wakes
+    // none, names a thousand and counts the rest together.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = config(d.path());
+    (c.dormant_after_ms, c.hot_streams_bytes) = (0, 0);
+    let node = Node::open(c).await.unwrap();
+    for i in 0..1_003 {
+        let stream = format!("free/{i:04}");
+        write(&node, &stream, 3).await;
+        commit(&node, "g", &stream, 1).await;
+    }
+    for seq in 0..8 {
+        let b = Batch::encode(&log("filler"), seq, &[(seq, &[0u8; 5_000][..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+    }
+    node.apply_retention().await.unwrap();
+    let loads = node.store.hot_stats().loads;
+    let m = node.metrics();
+    assert_eq!(node.store.hot_stats().loads, loads, "no stream loaded");
+    let lags = series(&m, "leader0_group_lag_events");
+    assert_eq!(lags.len(), 1_000);
+    assert!(lags.values().all(|&l| l == 2), "{lags:?}");
+    assert_eq!(series(&m, "leader0_group_commit_age_seconds").len(), 1_000);
+    assert_eq!(value(&m, "leader0_unnamed_positions"), Some(3.0));
+    assert_eq!(value(&m, "leader0_unnamed_lag_events"), Some(6.0));
+    // the same ones at the next scrape, and none once all are dropped
+    let again = series(&node.metrics(), "leader0_group_lag_events");
+    assert!(again.keys().eq(lags.keys()));
 }
 
 #[test]

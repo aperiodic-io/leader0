@@ -17,6 +17,7 @@ pub mod dedup;
 pub mod export;
 pub mod gate;
 pub mod keys;
+pub mod lag;
 pub mod manifest;
 pub mod metrics;
 pub mod node;

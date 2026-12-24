@@ -296,6 +296,8 @@ impl std::hash::Hasher for IdHash {
 #[derive(Default)]
 struct Inner {
     logs: Logs,
+    /// How far the readers of each stream with a position are behind it (`Store::read_to`).
+    lags: crate::lag::Lags,
     /// Owned streams' checkpoints (F1-4, `owned::Copy::ckpt`; `Store::keep`, `Store::pin`):
     /// retention, its own (`trim_stream`) and the node's cut (`cut`), keeps each one's log from
     /// the batch that holds it (model rule `keep_checkpoint`). Under this lock, which those

@@ -137,7 +137,7 @@ fn a_cleared_map_holds_and_counts_nothing() {
     let map = Compacted::from([(b"k".to_vec(), (order, 0, Bytes::from_static(b"vvv")))]);
     let mut m = Compact::new(map);
     assert_eq!((m.len(), m.bytes()), (1, 4));
-    m.clear();
+    m.retain(|_, _| false);
     assert_eq!((m.len(), m.bytes()), (0, 0));
 }
 

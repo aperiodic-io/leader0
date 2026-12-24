@@ -22,15 +22,10 @@ impl<A: Addon> LocalNode<A> {
     /// good. (A restart may replay an expired one from the log; the next pass drops it again.
     /// A position of unknown age, time 0, stays.)
     pub fn expire_positions(&self, now_ms: u64) {
-        if let Some(m) = self.compact.get(POSITIONS) {
-            m.lock().retain(|key, ((time_us, ..), ..)| {
-                let stream = std::str::from_utf8(key)
-                    .ok()
-                    .and_then(|k| k.split_once('\0'));
-                let age = stream.and_then(|(_, s)| self.class(s)?.1.retention_ms);
-                *time_us == 0 || age.is_none_or(|a| now_ms.saturating_sub(*time_us / 1000) <= a)
-            });
-        }
+        self.forget_values(POSITIONS, |key, ((time_us, ..), ..)| {
+            let age = position_of(key).and_then(|(_, s)| self.class(s)?.1.retention_ms);
+            *time_us == 0 || age.is_none_or(|a| now_ms.saturating_sub(*time_us / 1000) <= a)
+        });
     }
 
     /// The client token's counters (none for a peer: its requests are the cluster's own).

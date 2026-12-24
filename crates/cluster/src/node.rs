@@ -3452,9 +3452,7 @@ impl<T: Tenancy> NodeOf<T> {
             if let Some(d) = &self.local.dedup {
                 d.lock().forget(stream);
             }
-            if let Some(m) = self.local.compact.get(stream) {
-                m.lock().clear();
-            }
+            self.local.forget_values(stream, |_, _| false);
         }
         Ok(gave)
     }

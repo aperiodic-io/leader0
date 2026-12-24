@@ -1259,11 +1259,6 @@ impl Compact {
         self.bytes += is;
     }
 
-    /// Empties it (a stream given up).
-    pub fn clear(&mut self) {
-        *self = Compact::default();
-    }
-
     /// `BTreeMap::retain`, the bytes counted again.
     pub fn retain(&mut self, f: impl FnMut(&Vec<u8>, &mut (Order, u64, Bytes)) -> bool) {
         self.map.retain(f);
@@ -1408,6 +1403,23 @@ pub fn digests(batch: &Batch) -> Vec<(usize, u64)> {
         .enumerate()
         .filter_map(|(i, k)| Some((i, dedup::digest(seed, k?))))
         .collect()
+}
+
+/// The reader group and the stream of a position's key.
+fn position_of(key: &[u8]) -> Option<(&str, &str)> {
+    std::str::from_utf8(key).ok()?.split_once('\0')
+}
+
+/// Counts the position `key` as it is kept now (`Store::read_to`); one that does not read is
+/// not counted.
+fn count_position(store: &Store, cfg: &NodeConfig, m: &Compact, key: &[u8]) {
+    let Some(((_, stream), (.., p))) = position_of(key).zip(m.get(key)) else {
+        return;
+    };
+    if let Ok((_, at)) = decode_position(p) {
+        let under = || crate::lag::Under::of(stream, cfg.stream(stream).map(|(k, _)| k));
+        store.read_to(position_of(key).expect("read above"), under, &at);
+    }
 }
 
 /// Applies a durable batch at `lsn` to a compacted stream's newest values (by read order).
@@ -1924,6 +1936,9 @@ mod props_damage;
 mod props_contested;
 #[cfg(test)]
 mod props_many_feed;
+
+#[cfg(test)]
+mod model_lag;
 
 #[cfg(test)]
 mod props_metrics;
