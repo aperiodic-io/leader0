@@ -619,7 +619,13 @@ impl DbLog {
     /// What a power loss leaves: each thing not synced there, torn or not there.
     fn power_loss(&self, s: &State, out: &mut Vec<State>) {
         let mut all = vec![*s];
-        // (a rename there though its sync never came is as after the sync)
+        // (a rename can be there though its sync never came, or failed)
+        if s.disk != s.cache {
+            all.push(State {
+                disk: s.cache,
+                ..*s
+            });
+        }
         if s.torn_name {
             all.push(State {
                 unreadable: true,
@@ -905,10 +911,19 @@ mod tests {
     /// is needed. (The whole bounds are the `pr` run's.)
     #[test]
     fn the_store_s_log_model_reaches_what_it_did_and_each_rule_is_needed() {
-        let got = [(3, 1, false), (3, 1, true), (2, 2, false), (4, 0, false)]
-            .map(|(commits, crashes, damage)| run(ALL, commits, crashes, damage));
+        let got = [
+            (3, 1, false),
+            (3, 1, true),
+            (2, 2, false),
+            (4, 0, false),
+            (2, 2, true),
+        ]
+        .map(|(commits, crashes, damage)| run(ALL, commits, crashes, damage));
         assert!(got.iter().all(|r| r.violated.is_none()), "{got:?}");
-        assert_eq!(got.map(|r| r.distinct), [84_712, 149_761, 6_848, 533_367]);
+        assert_eq!(
+            got.map(|r| r.distinct),
+            [84_712, 149_761, 6_848, 533_367, 11_621]
+        );
         let off = cases().into_iter().filter(|c| c.expect.is_some());
         let mut rules = 0;
         for c in off {
