@@ -5759,13 +5759,20 @@ pub async fn control_commit_wait(w: &mut Mesh) {
 
 #[then(regex = r"^the number of series in node (\d+)'s metrics is noted$")]
 pub async fn note_series(w: &mut Mesh, node: usize) {
-    w.noted = series_of(&scrape(w, node).await).len();
+    w.noted = standing_series(&scrape(w, node).await);
 }
 
 #[then(regex = r"^node (\d+)'s metrics have as many series as noted$")]
 pub async fn same_series(w: &mut Mesh, node: usize) {
     let m = scrape(w, node).await;
-    assert_eq!(series_of(&m).len(), w.noted, "{m}");
+    assert_eq!(standing_series(&m), w.noted, "{m}");
+}
+
+/// The series of every scrape: not the long holds of a lock since the last one, which are one a
+/// place in the code that had any (`leader0_lock_hold_max_seconds`).
+fn standing_series(m: &str) -> usize {
+    let held = |l: &&str| l.starts_with("leader0_lock_hold_max_seconds{");
+    series_of(m).into_iter().filter(|l| !held(l)).count()
 }
 
 #[then(

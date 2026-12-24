@@ -237,7 +237,10 @@ async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle
             // and a stream no config covers: its ingest is counted under `*`
             write(&node, &format!("free/{round}-{i}"), 1).await;
         }
-        lines.push(node.metrics().lines().count());
+        // (but the long holds since the last scrape: one a place in the code, not a session)
+        let m = node.metrics();
+        let held = |l: &&str| l.starts_with("leader0_lock_hold_max_seconds{");
+        lines.push(m.lines().filter(|l| !held(l)).count());
     }
     assert_eq!(lines[0], lines[1], "as many series at 10 streams as at 70");
     let class = r#"stream="s/*""#.to_string();
