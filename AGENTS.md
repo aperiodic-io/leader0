@@ -92,7 +92,7 @@ in the pull request.
 |---|---|
 | Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
-| Acceptance scenarios | `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones); the agents': `cargo build && cargo build -p leader0-cluster --features agents --bin leader0-node-core-agents && cargo test -p leader0-acceptance-agents --test acceptance` (the `@cluster` ones start three nodes; CI runs the others on `leader0-node-single-agents`) |
+| Acceptance scenarios | `scripts/acceptance.py` builds what they run against and runs every suite as CI does; `scripts/acceptance.py node` (or `cluster`, `agents`) one suite, `scripts/acceptance.py <file.feature>...` those files. By tag: `cargo test -p leader0-cluster --test acceptance -- --tags '@storage'` after `scripts/acceptance.py --build` (`LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones; the agents' are `-p leader0-acceptance-agents`) |
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
@@ -102,6 +102,7 @@ in the pull request.
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
 | Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` jobs each build both sides (the merge base's kept per base) and run a third of the rows (`--shard k/3`) |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
+| Several pull requests merged as one | `scripts/train-check.sh <pr>...` (merges them onto main in order in a worktree of its own, compiles, runs the unit tests and the scenarios they reach, and names the first that breaks the rest) |
 | Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
 
 ## Invariants you must not break
@@ -135,6 +136,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | Path | What |
 |---|---|
 | `crates/storage` | `leader0-storage`: segment log, group commit, index files, manifest, recovery, retention |
+| `crates/object` | `leader0-object`: the object store (S3, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup), the one-node binary `leader0-node-single` and the export's compactor beside the nodes, `leader0-export-compactor` |
 | `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` (the clustered one is `leader0-node-core-agents`, `crates/cluster` with its feature `agents`) |

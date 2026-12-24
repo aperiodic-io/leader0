@@ -38,8 +38,9 @@ async fn held(w: &Mesh, stream: &str) -> Vec<usize> {
     all
 }
 
-/// Once the command has ended, no batch is acknowledged and no node's copy grows, though the
-/// writer goes on sending the one it has.
+/// Once the command has ended, no batch sent is acknowledged and no node's copy grows, though the
+/// writer goes on sending the one it has. (One sent before is stored and answered by then, and its
+/// answer may still be on its way here.)
 #[when(
     regex = r#"^the operator suspends the writes to prefix "([\w/-]+)" while the writer appends$"#
 )]
@@ -58,8 +59,9 @@ pub async fn suspend_while_appending(w: &mut Mesh, prefix: String) {
         while !stopped.load(Ordering::Relaxed) {
             let seq = writer.next_seq;
             let p = payload(&name, seq, size);
+            let sent = Instant::now();
             if writer.append(&[(seq, &p[..])]).await.is_ok() {
-                last = Instant::now();
+                last = sent;
             }
         }
         (writer.next_seq, last)
@@ -74,7 +76,10 @@ pub async fn suspend_while_appending(w: &mut Mesh, prefix: String) {
     assert_eq!(held(w, &stream).await, then, "a node took a batch");
     stop.store(true, Ordering::Relaxed);
     let (next, last) = appends.await.unwrap();
-    assert!(last < quiet, "acknowledged after the prefix was quiet");
+    assert!(
+        last < quiet,
+        "sent after the prefix was quiet, and acknowledged"
+    );
     let ws = w.writers.last_mut().unwrap();
     assert!(next > ws.acked, "the writer appended nothing before");
     ws.acked = next;

@@ -235,6 +235,7 @@ mod model_list_streams {
             version,
             nodes: ids.iter().map(node).collect(),
             rules: Rules {
+                zones: false,
                 groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: copies,
