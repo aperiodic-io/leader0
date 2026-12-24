@@ -52,7 +52,7 @@ export class Producer {
   #flBytes = 0;
   #asked = false;
   #home = 0;
-  #copies = 0;
+  #copies: number;
   #lock: Promise<unknown> = Promise.resolve();
 
   /** @internal use Client.producer */
@@ -65,6 +65,7 @@ export class Producer {
       if (len === 0 || len > 255) throw new InvalidArgumentError(`leader0: a ${what} name must be 1..255 bytes`);
     }
     this.#c = c;
+    this.#copies = Math.min(c.size, 2);
     this.stream = stream;
     this.writer = writer;
     this.#epoch = o.epoch === undefined ? epochNow() : u64(o.epoch, "epoch");
@@ -176,8 +177,8 @@ export class Producer {
     if (this.#asked) return;
     const c = this.#c;
     this.#home = c.preferred(this.stream);
-    this.#copies = Math.min(c.size, 2);
     const r = await c.readers(this.stream, this.#home);
+    if (r.total > 0) this.#copies = Math.min(r.total, 2); // (by whatever names; what a node said stands while none says)
     if (!r.answered) return; // (asked again by the next flush)
     const s = utf8(this.stream);
     const w = utf8(this.writer);
@@ -185,7 +186,6 @@ export class Producer {
     key.set(s);
     key.set(w, s.length + 1);
     this.#home = r.dedup || r.its.length < 2 ? r.its[0] : r.its[Number(xxh3_64(key) % BigInt(r.its.length))];
-    this.#copies = Math.min(r.total, 2);
     this.#asked = true;
   }
 

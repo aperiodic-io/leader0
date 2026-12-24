@@ -85,8 +85,8 @@ new one first).
 What no action or invariant reads any more is cleared (`OwnedConfig::forget_dead`): a claim's
 promise round once it owns the stream, the append's progress once acknowledged, a released
 node's list, fence and retirement, and the chains and owner's logs once the last claim owns the
-stream (read then only by a settle that copies them into each other). It merges states and takes
-no step away.
+stream (read then only by a settle that copies them into each other; the owner's logs stay under
+rule `settle_hears`, whose settle counts them). It merges states and takes no step away.
 
 | Config | Scenario | Rule off | Verdict |
 |---|---|---|---|

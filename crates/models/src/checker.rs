@@ -29,6 +29,11 @@ pub trait Model: Sized {
     fn init(&self) -> Vec<Self::State>;
     fn next(&self, state: &Self::State, out: &mut Vec<Self::State>);
 
+    /// The state that stands for `state` and every state like it: two states of one canonical
+    /// form are searched once. The search goes on from the canonical form, so what this changes
+    /// must be what no action or invariant can tell: nodes alike renamed, a field nothing reads
+    /// any more cleared. A rule of the protocol belongs in `next`: one kept here alone is a rule
+    /// of the search, and a form that forgets something still read hides the states behind it.
     fn canonicalize(&self, state: Self::State) -> Self::State {
         state
     }
@@ -352,14 +357,23 @@ fn locked_packages(lock: &str, root: &str) -> Option<String> {
     (!seen.is_empty()).then(|| seen.into_iter().map(|i| pkgs[i]).collect())
 }
 
-/// Compute a content-addressed cache key for `case` from `checker.rs`, the model's source file,
-/// the modules it uses, its crate's `Cargo.toml` (leader0-models' or leader0-models-private's,
-/// the crate `source_file` is in), the locked packages that crate builds with (`Cargo.lock`'s
-/// entries for its dependencies and theirs: a bump of another crate's keeps every pass), and
-/// `rust-toolchain.toml`.
+/// Compute a content-addressed cache key for `case` from `checker.rs` (this build's, which
+/// `repo_root` need not hold: a crate that depends on this one has a repository of its own), the
+/// model's source file, the modules it uses, its crate's `Cargo.toml` (leader0-models' or
+/// leader0-models-private's, the crate `source_file` is in), the locked packages that crate
+/// builds with (`Cargo.lock`'s entries for its dependencies and theirs: a bump of another
+/// crate's keeps every pass), and `rust-toolchain.toml`. The sources of a dependency by path are
+/// not in it (but this crate's `checker.rs`), nor is the workspace's build profile.
 pub fn cache_key(repo_root: &Path, case: &Case) -> Option<String> {
+    key_with(include_bytes!("checker.rs"), repo_root, case)
+}
+
+/// `cache_key`, of the checker whose source is `checker`.
+fn key_with(checker: &[u8], repo_root: &Path, case: &Case) -> Option<String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"leader0-models-v3\n");
+    hasher.update(b"leader0-models-v4\n");
+    hasher.update(checker);
+    hasher.update(b"\0");
     hasher.update(case.name.as_bytes());
     hasher.update(b"\n");
     hasher.update(if case.nightly {
@@ -380,7 +394,6 @@ pub fn cache_key(repo_root: &Path, case: &Case) -> Option<String> {
     let mut files: Vec<String> = vec![
         manifest.clone(),
         "rust-toolchain.toml".into(),
-        "crates/models/src/checker.rs".into(),
         case.source_file.into(),
     ];
     let mut scan = files.len() - 1;
@@ -531,7 +544,9 @@ mod tests {
     /// another model or to the runner's registry (`main.rs`, edited by every new case) keeps
     /// the passes of the cases it did not change, so a PR adding a case runs that case alone.
     /// A module is used however it is named: `crate::b`, a group `crate::{d, e::{X}, g}` (and
-    /// nothing after it), `super::f` (a model file's `super` is the crate).
+    /// nothing after it), `super::f` (a model file's `super` is the crate). The checker is the
+    /// one built in: a root without `checker.rs`, as this one and as a repository that depends
+    /// on this crate, has its passes kept too.
     #[test]
     fn a_pass_is_keyed_by_its_model_and_what_it_uses_and_nothing_else() {
         let root = std::env::temp_dir().join(format!("models-key-{}", std::process::id()));
@@ -546,7 +561,6 @@ mod tests {
             put(rel, "x");
         }
         for (f, text) in [
-            ("checker", "c"),
             ("main", "mod a; mod b; mod c;"),
             // (a path of no model file, as `crate::checker::...` beside a module's: passed over)
             (
@@ -584,12 +598,14 @@ mod tests {
             ("f", false),
             ("g", false),
             ("a", false),
-            ("checker", false),
         ] {
             put(&format!("crates/models/src/{rel}.rs"), "changed");
             assert_eq!(key() == was, kept, "{rel}.rs changed");
             was = key();
         }
+        let built = include_bytes!("checker.rs");
+        assert_eq!(key_with(built, &root, &case).unwrap(), was);
+        assert_ne!(key_with(b"another checker", &root, &case).unwrap(), was);
         // a model of another crate on this checker (crates/models-private): the modules it uses
         // are its own crate's, and so is the manifest
         fs::create_dir_all(root.join("crates/models-private/src")).unwrap();
@@ -618,7 +634,6 @@ mod tests {
             ("crates/models/Cargo.toml", true),
             ("crates/models-private/src/q.rs", false),
             ("crates/models-private/Cargo.toml", false),
-            ("crates/models/src/checker.rs", false),
         ] {
             put(rel, "changed again");
             assert_eq!(key() == was, kept, "{rel} changed");
@@ -641,7 +656,6 @@ mod tests {
             "[package]\nname = \"leader0-models\"\n",
         );
         put("rust-toolchain.toml", "x");
-        put("crates/models/src/checker.rs", "c");
         put("crates/models/src/a.rs", "a");
         let lock = |models: &str, dep: &str, leaf: &str, old: &str, new: &str, other: &str| {
             let pkg = |name: &str, version: &str, sum: &str, deps: &[&str]| {

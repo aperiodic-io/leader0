@@ -231,8 +231,9 @@ const _: () = assert!(
     "two chunks fill a batch"
 );
 
-/// A consumer asks again where its stream is this long after it last did: a list of nodes
-/// that changed meanwhile moved the stream, and its old nodes pass requests on by then.
+/// A consumer asks again where its stream is this long after it last did, or once it is caught
+/// up (ListChange rule `asks_again`, crates/models/src/lists.rs): a list of nodes that changed
+/// meanwhile moved the stream, and its old nodes pass requests on by then.
 const NODES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Where a producer sends: one of the stream's nodes as the cluster has it (index, id), so an
@@ -271,11 +272,11 @@ fn tries(its: &[(usize, u32)], start: usize, n: usize) -> Arc<[usize]> {
 
 /// An append sent to `home` was taken by another node: `home` is down, or no longer one of
 /// the stream's nodes (the ack names the nodes that hold the batch, and the node that took
-/// it is always one). The producer asks again where the stream is.
+/// it is always one). The producer asks again where the stream is. So it does once a node takes
+/// a batch and none had said where the stream is (`u32::MAX`): it may ask too few copies.
 fn moved(home: (usize, u32), answered: usize, holders: &[u32]) -> bool {
-    // (a node of no known id, `u32::MAX`, is in no ack's list: only who answered tells)
-    let left = home.1 != u32::MAX && !holders.contains(&home.1);
-    answered != home.0 || left
+    // (a node of no known id is in no ack's list)
+    answered != home.0 || !holders.contains(&home.1)
 }
 
 /// Nodes' answers of a compacted stream's newest values, merged: each key's newest by the
@@ -560,10 +561,12 @@ impl Client {
         let at = |time_ms| Control::CursorAt {
             stream: stream.into(),
             time_ms,
+            settled: false,
         };
         let c = match start {
             Start::Beginning => return Ok(Cursor::new()),
-            Start::End => return self.end_(stream).await,
+            // (a start before an acknowledged event delivers it)
+            Start::End => return self.end_(stream, false).await,
             Start::Time(t) => at(t),
             Start::Committed { or } => match self.position_(group, stream).await?.0 {
                 Some(w) => return Ok(cursor_from_wire(w, stream)),
@@ -708,11 +711,19 @@ impl Client {
     /// the ends of any nodes - copies + 1 nodes, merged per writer log, include one of its copies
     /// (2 of 3 nodes, 3 of 4). A node that lost its disk can make the end short until repair:
     /// a reader starting there then reads a few acked events again (crates/models/src/mesh_b.rs, EndCoversAcked).
+    /// While a list of nodes changes the stream's, an error until enough of them have settled.
     pub async fn end(&self, stream: &str) -> Result<Cursor> {
-        self.end_(stream).await.map_err(Error)
+        self.end_(stream, true).await.map_err(Error)
     }
 
-    async fn end_(&self, stream: &str) -> anyhow::Result<Cursor> {
+    /// `end`, from nodes that have settled or not: it may lack an acknowledged batch. For what
+    /// that does not harm: a door's check of the writer logs a commit names.
+    #[cfg(feature = "wire")]
+    pub async fn end_unsettled(&self, stream: &str) -> Result<Cursor> {
+        self.end_(stream, false).await.map_err(Error)
+    }
+
+    async fn end_(&self, stream: &str, settled: bool) -> anyhow::Result<Cursor> {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
         // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
@@ -723,28 +734,21 @@ impl Client {
         let q = Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled,
         };
-        let (mut end, mut answered, mut last) = (Cursor::new(), 0, None);
-        for node in its {
-            match self.mc.control(node, &q).await {
-                Ok(ControlResp::Cursor {
-                    cursor: Some(w), ..
-                }) => {
-                    for (log, seq) in cursor_from_wire(w, stream) {
-                        let e = end.entry(log).or_insert(0);
-                        *e = (*e).max(seq);
-                    }
-                    answered += 1;
-                    if answered == need {
-                        return Ok(end);
-                    }
-                }
-                Ok(r) => last = Some(anyhow::anyhow!("unexpected {r:?}")),
-                Err(e) => last = Some(e),
+        let answers = self.ask_quorum(its, (need, need), &q, |r| match r {
+            ControlResp::Cursor { cursor, .. } => cursor,
+            _ => None,
+        });
+        let answers = (answers.await).with_context(|| format!("the end of {stream}"))?;
+        let mut end = Cursor::new();
+        for (_, w) in answers {
+            for (log, seq) in cursor_from_wire(w, stream) {
+                let e = end.entry(log).or_insert(0);
+                *e = (*e).max(seq);
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no nodes")))
-            .with_context(|| format!("the end of {stream} needs {need} nodes, {answered} answered"))
+        Ok(end)
     }
 
     /// What a fold of a cursor of `stream` goes by (`Control::Ends`): the answer of each of the
@@ -1821,9 +1825,12 @@ impl<T: Transform> Producer<T> {
             return false; // (none is held below COALESCE_AT: the answer that drops below sends it)
         }
         // (one the encoder may refuse goes as a batch alone, after the one held: its error its
-        // own, and the batch held within the limits, its launch never refused)
+        // own, and the batch held within the limits, its launch never refused; and so one before
+        // which the producer asks again where its stream is, no node having said, however
+        // steadily it flushes)
         let events = &self.events[..n];
-        if n > MAX_BATCH_EVENTS
+        if (to.1 == u32::MAX && self.moved.load(std::sync::atomic::Ordering::Acquire))
+            || n > MAX_BATCH_EVENTS
             || raw > MAX_BATCH_BYTES
             || events.iter().any(|e| e.1.len() > proto::MAX_KEY)
         {
@@ -2353,6 +2360,7 @@ impl<R: Rebuild> Consumer<R> {
         let end = Control::CursorAt {
             stream: self.stream.clone(),
             time_ms: u64::MAX,
+            settled: false,
         };
         // (one put aside at an earlier poll is taken as it is: the others were asked, and may have
         // used up that poll's time)
@@ -2428,6 +2436,7 @@ impl<R: Rebuild> Consumer<R> {
         let at = Control::CursorAt {
             stream: self.stream.clone(),
             time_ms: from,
+            settled: false,
         };
         let (back, named) = match self.client.mc.control(node, &at).await {
             Ok(ControlResp::Cursor {
@@ -2641,7 +2650,9 @@ impl<R: Rebuild> Consumer<R> {
         // (until when they are good for: no later than that)
         let now = crate::clock::now();
         let good = |n: &(Vec<usize>, std::time::Instant)| n.1.checked_duration_since(now).is_some();
-        let nodes = match self.nodes.take().filter(good) {
+        let kept = self.nodes.take().filter(good);
+        let asked = kept.is_none();
+        let nodes = match kept {
             Some(nodes) => nodes,
             None => {
                 let its = mc.nodes_and_dedup(&self.stream, self.node).await;
@@ -2721,10 +2732,11 @@ impl<R: Rebuild> Consumer<R> {
                 Err(e) => last = Some(e),
             }
         }
-        // (a node that did not answer may be one the stream has left: asked for again)
-        self.nodes = last.is_none().then_some(nodes);
+        // (`nodes` is let go: the next read asks where the stream is. Caught up by nodes it was told
+        // of before this read, it reads on (`poll_`): the stream may be on more by now, and one
+        // of these be enough without an acknowledged batch, ListChange rule `asks_again`)
         if answered >= need {
-            return Ok(None);
+            return Ok((!asked).then(Vec::new));
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("no nodes"))).with_context(|| {
             format!(
@@ -3026,6 +3038,58 @@ mod props {
         let back = Client::connect(&[&node], "t").unwrap();
         let p = back.position("g", "s").await.unwrap();
         assert_eq!((p.0, p.2), (Some(vec![("w".into(), 1, 2)]), 1));
+    }
+
+    /// Why: a node that answers `end` with a kind no end has, or none, is not counted among those
+    /// that said it: counted, the end would be one too few nodes gave, before an acknowledged batch.
+    #[tokio::test]
+    async fn an_end_answered_by_another_kind_is_no_end() {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let none = ControlResp::Cursor {
+            cursor: None,
+            order: vec![],
+            generation: 0,
+            gaps: vec![],
+        };
+        for said in [ControlResp::Committed, none] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let node = format!("tcp://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                    let nodes = ControlResp::Nodes {
+                        nodes: vec![Member {
+                            id: 0,
+                            domain: "".into(),
+                            addr: "".into(),
+                        }],
+                        dedup: None,
+                        earlier: 0,
+                    };
+                    let (kind, r) = match f.kind {
+                        Kind::Hello => (
+                            Kind::Hello,
+                            crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                        ),
+                        _ => {
+                            let r = match serde_json::from_slice(&f.body).unwrap() {
+                                Control::Nodes { .. } => &nodes,
+                                _ => &said,
+                            };
+                            (Kind::ControlResp, serde_json::to_vec(r).unwrap())
+                        }
+                    };
+                    let mut b = bytes::BytesMut::new();
+                    Frame::new(kind, f.req_id, r.into()).encode_into(&mut b);
+                    c.write_all(&b).await.unwrap();
+                }
+            });
+            let e = Client::connect(&[&node], "t").unwrap().end("s").await;
+            let e = format!("{:#}", anyhow::Error::from(e.unwrap_err()));
+            assert!(e.contains("unexpected answer"), "{e}");
+        }
     }
 
     /// Why: a group resumes where it committed (`Client::commit`, `Start::Committed`), and one
@@ -3691,18 +3755,22 @@ mod props {
 
     /// Why: an acked batch is on two of its stream's nodes (`Client::end` reads n - 2 + 1 of
     /// them). A producer of a client given one node of many asked for one copy, as for a
-    /// cluster of one: it asks for as many as the stream's nodes say, two at most.
+    /// cluster of one: it asks for as many as the stream's nodes say, two at most. A node that
+    /// says nothing yet (it just restarted) is asked again once it took a batch, not taken at
+    /// one copy for good.
     #[tokio::test]
     async fn a_producer_given_one_node_asks_two_copies_of_a_stream_on_two() {
-        use crate::proto::{Frame, Member};
+        use crate::proto::{Ack, AckStatus, Frame, Member};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         let asked = Arc::new(parking_lot::Mutex::new(vec![]));
         let a = asked.clone();
+        let says = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = says.clone();
         tokio::spawn(async move {
             while let Ok((mut c, _)) = l.accept().await {
-                let a = a.clone();
+                let (a, s) = (a.clone(), s.clone());
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
@@ -3712,11 +3780,20 @@ mod props {
                                 f.req_id,
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
-                            // (the copies asked are read; the append is never answered)
                             Kind::Append => {
-                                a.lock()
-                                    .push(crate::proto::decode_append(f.body).unwrap().0);
-                                continue;
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                let (copies, batch) = crate::proto::decode_append(f.body).unwrap();
+                                a.lock().push(copies);
+                                let ack = Ack {
+                                    status: AckStatus::Ok,
+                                    copies,
+                                    nodes: vec![0],
+                                    crc: crate::proto::ack_crc(crate::proto::batch_ident(&batch)),
+                                };
+                                Frame::new(Kind::Ack, f.req_id, ack.encode())
+                            }
+                            _ if !s.load(std::sync::atomic::Ordering::SeqCst) => {
+                                Frame::new(Kind::Error, f.req_id, "no peer yet".into())
                             }
                             _ => {
                                 let member = |id, addr: &str| Member {
@@ -3742,18 +3819,27 @@ mod props {
                 });
             }
         });
-        let mut client = Client::connect(&[addr.as_str()], "tok").unwrap();
-        client
-            .set_append_deadline(std::time::Duration::from_millis(300))
-            .unwrap();
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
         let mut p = client.producer("s", "w");
         p.send(0, b"id", b"x");
-        assert!(p.sync().await.is_err());
+        p.sync().await.unwrap();
+        says.store(true, std::sync::atomic::Ordering::SeqCst);
+        p.send(0, b"id2", b"y");
+        p.sync().await.unwrap();
+        assert_eq!(*asked.lock(), [1, 2]);
+        // (one that flushes on, a batch always unanswered, asks again too)
+        says.store(false, std::sync::atomic::Ordering::SeqCst);
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        let mut p = client.producer("s", "w2");
+        for i in 0..40u8 {
+            p.send(0, &[i], b"z");
+            p.flush().await.unwrap();
+            says.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        p.sync().await.unwrap();
         let asked = asked.lock().clone();
-        assert!(
-            !asked.is_empty() && asked.iter().all(|&c| c == 2),
-            "{asked:?}"
-        );
+        assert!(asked[2] == 1 && asked.ends_with(&[2]), "{asked:?}");
     }
 
     /// A test's `Transform`: each event stored behind a `T`, and an event "bad" refused.
@@ -4388,8 +4474,8 @@ mod props {
         /// nodes by a hash of (stream, writer), the Go SDK's, so one node does not take every
         /// append (market-data benchmark #4: one node took them all). Either way the append
         /// costs no hop, it must notice when its home no longer takes its appends (the node
-        /// is down, or the stream moved off it), and nodes that do not say where a stream is
-        /// must be written to as before.
+        /// is down, or the stream moved off it), and while no node says where a stream is, one is
+        /// written to all the same, and its ack has the producer ask again.
         #[test]
         fn a_producer_s_home_is_its_writer_s_node_of_the_stream_until_another_takes_its_appends(
             its in prop::collection::vec((0usize..8, 0u32..64), 0..4), hashed in 0usize..8,
@@ -4407,7 +4493,7 @@ mod props {
                 None => prop_assert_eq!(to, (hashed, u32::MAX)),
             }
             let elsewhere = answered != to.0;
-            let not_a_holder = to.1 != u32::MAX && !holders.contains(&to.1);
+            let not_a_holder = !holders.contains(&to.1);
             let holders: Vec<u32> = holders.into_iter().collect();
             prop_assert_eq!(moved(to, answered, &holders), elsewhere || not_a_holder);
         }
