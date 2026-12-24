@@ -329,6 +329,13 @@ struct State {
     asked: u8,
 }
 
+impl State {
+    /// The nodes that say nothing of the stream: down, or they let it go.
+    fn gone(&self) -> u8 {
+        self.released | self.down
+    }
+}
+
 struct OwnedConfig {
     r: Rules,
     lists: &'static [u8],
@@ -579,7 +586,7 @@ impl OwnedConfig {
             return;
         }
         let keys = self.keys();
-        let up = self.members() & !(s.released | s.down);
+        let up = self.members() & !s.gone();
         for n in (0..N).filter(|&n| up & 1 << n != 0) {
             let bit = 1u8 << n;
             let new = |l: usize| s.since[n] & 1 << l != 0 && self.lists[l] & bit == 0;
@@ -589,7 +596,7 @@ impl OwnedConfig {
             let from = (0..N).any(|j| {
                 let by = self.lists[s.list[n] as usize] & 1 << j != 0;
                 let off = !self.holds(s, j) && self.lists[s.list[j] as usize] & bit != 0;
-                s.wev & !(s.down | s.released) & 1 << j != 0 && (by || off)
+                s.wev & up & 1 << j != 0 && (by || off)
             });
             if from && self.holds(s, n) && !held {
                 let mut t = *s;
@@ -1241,7 +1248,7 @@ impl Model for OwnedConfig {
         let e = t.fence[n];
         let owned = s.owns.iter().any(|&o| o) || s.olog != 0;
         // (a node that let the stream go says nothing of what it promised, nor does a new one)
-        let gone = |j: usize| (s.released | s.down) & 1 << j != 0;
+        let gone = |j: usize| s.gone() & 1 << j != 0;
         let may = |j: usize| gone(j) || s.fence[j] >= e || self.unsaid(s, j);
         let all = |l: usize| (0..N).all(|j| self.lists[l] & 1 << j == 0 || may(j));
         let by = (0..self.lists.len()).any(|l| s.since[n] & 1 << l != 0 && all(l));
@@ -2318,8 +2325,9 @@ mod tests {
     fn a_released_node_s_state_is_cleared_and_no_other_s() {
         let m = model(SHRINK_HALF_S, Start::Claimed, ALL);
         let mut s = State::default();
-        (s.released, s.down) = (0b1000, 0b1100);
+        (s.released, s.down, s.asked) = (0b1000, 0b1100, 0b1100);
         assert_eq!(m.forget_dead(s).down, 0b0100);
+        assert_eq!(m.forget_dead(s).asked, 0b0100);
     }
 
     /// Why: a release takes the node's own copies and nothing of another's.
@@ -2526,6 +2534,81 @@ mod tests {
         // (what is on the log is not loose too)
         (s.x, s.loose) = (0b01, 0b11);
         assert_eq!(m.forget_dead(s).loose, 0b10);
+    }
+
+    /// `StaysOpen`'s state: every node of the last list settled and fenced, and each claim
+    /// refused by a node of its view.
+    #[test]
+    fn a_stream_is_shut_once_each_claim_is_refused_in_its_view() {
+        let m = model((SHRINK, [1, 1], 0, &[]), Start::Writer, ALL);
+        // ABC settled under the last list and fenced by claim 0; A holds the plain batch
+        let mut shut = m.init()[0];
+        (shut.list, shut.since) = ([1; N], [0; N]);
+        shut.fence = [1, 1, 1, 0, 0];
+        (shut.olog, shut.wev) = (0, 0b00001);
+        (shut.promised, shut.owns) = ([0; CLAIMS], [false; CLAIMS]);
+        assert!(m.shut(&shut));
+        let with = |change: &dyn Fn(&mut State)| {
+            let mut s = shut;
+            change(&mut s);
+            m.shut(&s)
+        };
+        assert!(with(&|s| s.promised[0] = 0b00001), "B's fence refuses it");
+        let promised = |s: &mut State| (s.wev, s.promised[1]) = (0b00010, 0b00010);
+        assert!(!with(&promised), "B alone could refuse claim 1");
+        assert!(!with(&|s| s.owns[1] = true), "claim 1 has it");
+        assert!(!with(&|s| s.fence[2] = 0), "C takes a plain write");
+        assert!(!with(&|s| s.since[2] = 1), "C has not settled");
+        assert!(!with(&|s| s.list[2] = 0), "C goes by the list before");
+        // (D's fence would refuse claim 0, but D is not of its view)
+        let outside = |s: &mut State| (s.fence[3], s.promised[0]) = (1, ABC);
+        assert!(!with(&outside), "ABC promised claim 0");
+    }
+
+    /// `NeedlessFence`: D settles with a fence that no claim explains, unless every node of a list
+    /// it went by may have promised it.
+    #[test]
+    fn a_fence_taken_at_settle_needs_a_claim_that_could_own_the_stream() {
+        const LISTS: &[u8] = &[ABC, AB, ABCD];
+        let mut m = model((LISTS, [0, 0], 0, &[]), Start::Writer, ALL);
+        m.plain.open = true;
+        let mut s = m.init()[0];
+        (s.list, s.since) = ([2; N], [0, 0, 0, 1, 0]);
+        s.fence = [2, 2, 0, 0, 0];
+        (s.olog, s.owns) = (0, [false; CLAIMS]);
+        let settle = |s: &State| {
+            let mut t = *s;
+            (t.since[3], t.fence[3]) = (0, 2);
+            m.check_step(s, &t)
+        };
+        let needless = Err("NeedlessFence");
+        assert_eq!(settle(&s), needless, "C, of ABC, promised nothing");
+        let with = |change: &dyn Fn(&mut State)| {
+            let mut s = s;
+            change(&mut s);
+            settle(&s)
+        };
+        assert_eq!(with(&|s| s.fence[1] = 0), needless, "nor did B");
+        assert_eq!(with(&|s| s.since[3] = 0b010), Ok(()), "AB did");
+        assert_eq!(with(&|s| s.fence[2] = 2), Ok(()), "C did");
+        assert_eq!(with(&|s| s.down = 0b00100), Ok(()), "C is down");
+        assert_eq!(with(&|s| s.released = 0b00100), Ok(()), "C let it go");
+        assert_eq!(with(&|s| s.owns[0] = true), Ok(()), "claim 0 has it");
+        assert_eq!(
+            with(&|s| s.olog = 0b00001),
+            Ok(()),
+            "A holds an owner's log"
+        );
+        assert_eq!(with(&|s| s.fence[3] = 2), Ok(()), "D had the fence");
+    }
+
+    /// The nodes that say nothing are those down and those that let the stream go.
+    #[test]
+    fn a_node_down_or_released_is_gone() {
+        let m = model((SHRINK, [1, 1], 0, &[]), Start::Writer, ALL);
+        let mut s = m.init()[0];
+        (s.released, s.down) = (0b00110, 0b01100);
+        assert_eq!(s.gone(), 0b01110);
     }
 
     /// The `pr` configs fast enough for a test built without optimisation (cargo-mutants'): the
