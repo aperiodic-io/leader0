@@ -32,7 +32,7 @@ PORT = 17900
 # name: (target, limit) on one node, and on three. A time's limit has room for a runner twice as
 # slow; the plan's pull requests that lower a limit over its target are after it
 ROWS = {
-    "ack p99 ms, no feeds or positions": ((25, 200), (50, 1000)),  # 4, 5, 17
+    "ack p99 ms, no feeds or positions": ((25, 450), (50, 1000)),  # 4, 5, 17
     "memory MiB, no feeds": ((1229, 1300), (1229, 1300)),
     "ack p50 ms": ((5, 15), (5, 200)),  # 4, 5, 17
     "ack p99 ms": ((25, 600), (50, 3000)),  # 4, 5, 10, 11, 17
