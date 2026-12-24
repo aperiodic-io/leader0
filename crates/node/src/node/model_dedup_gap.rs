@@ -138,6 +138,9 @@ async fn a_node_names_the_logs_whose_batches_before_a_time_s_position_retention_
     let start = vec![at("p", 2), at("q", 0)];
     assert_eq!(ask(0).await, (start, vec![at("p", 2)]));
     assert_eq!(ask(u64::MAX).await.1, []);
+    // (nor once retention took all of both logs: the end is where they end, whoever took what)
+    node.store.trim(node.store.durable_len());
+    assert_eq!(ask(u64::MAX).await, (vec![at("p", 3), at("q", 1)], vec![]));
 }
 
 /// Why: the writer's newest epoch here counts only durable batches, so each batch of the

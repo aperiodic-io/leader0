@@ -200,10 +200,10 @@ impl Model for Start {
             let at = start.unwrap_or(0);
             // (one retention took everywhere is read by no one)
             let taken = |i: usize| i == 0 && s.trimmed;
-            // (nor one that a node asked took, and the others asked do not hold)
+            // (nor one that a node asked took, and the others asked do not hold: one sent after the
+            // time is logged after it)
             let has = |i: usize, c: Copy| asked.iter().any(|&n| s.copies[n][i] == c);
-            let left =
-                |i| has(i, Copy::After) || has(i, Copy::Before) || !has(i, Copy::Gone) && !taken(i);
+            let left = |i| has(i, Copy::After) || !has(i, Copy::Gone) && !taken(i);
             if (s.sent_before..at).any(|i| s.acked[i] && left(i)) {
                 return Err("SkipsNone");
             }
@@ -290,9 +290,59 @@ mod tests {
     /// red fails a test too), over the states spec/README states no fewer of.
     #[test]
     fn each_config_gives_its_expected_outcome() {
-        for c in cases().into_iter().filter(|c| !c.nightly) {
+        let cases: Vec<Case> = cases().into_iter().filter(|c| !c.nightly).collect();
+        assert_eq!(cases.len(), 6);
+        for c in cases {
             assert_eq!((c.run)().violated, c.expect, "{}", c.name);
         }
         assert_eq!(run(3, "").distinct, 460_393);
+    }
+
+    /// Why (`StartsAtTime`): once retention took the first batch everywhere, that one alone is no
+    /// longer owed to a reader. A later one from before the time, read again, is still a start
+    /// too early.
+    #[test]
+    fn a_later_batch_read_again_is_early_though_the_first_is_gone() {
+        use super::Copy::{Before, Gone, Lacks};
+        let m = Start {
+            nodes: 3,
+            quorum: true,
+            furthest: false, // (the least answer: 2)
+            gaps: true,
+            taken: true,
+            held: true,
+        };
+        let mut s = m.init()[0].clone();
+        (s.passed, s.sent, s.sent_before) = (true, 3, 3);
+        (s.acked, s.acked_before, s.trimmed) = ([true; 3], [true; 3], true);
+        s.copies = [[Gone, Before, Before]; NODES];
+        assert_eq!(m.check_inv(&s, true), Ok(()));
+        s.copies[1][2] = Lacks;
+        assert_eq!(m.check_inv(&s, true), Err("StartsAtTime"));
+    }
+
+    /// Why (`Readable`): a start at a batch retention took everywhere is told on by a node asked
+    /// that took it, and only by one: with none among those asked it fails.
+    #[test]
+    fn a_start_at_a_batch_taken_everywhere_needs_a_node_that_took_it() {
+        use super::Copy::{After, Gone, Lacks};
+        let m = Start {
+            nodes: 3,
+            quorum: true,
+            furthest: true,
+            gaps: true,
+            taken: true,
+            held: false,
+        };
+        let mut s = m.init()[0].clone();
+        (s.passed, s.sent, s.sent_before, s.trimmed) = (true, 2, 1, true);
+        (s.acked[0], s.acked_before[0], s.acked[1]) = (true, true, true);
+        // (each logged the second after the time, and vouches for nothing before it)
+        s.copies = [[Lacks, After, Lacks]; NODES];
+        (s.copies[0][0], s.copies[1][0]) = (Gone, Gone);
+        assert_eq!(m.start(&s, &[0, 2]), Some(0));
+        assert_eq!(m.check_inv(&s, true), Ok(()));
+        s.copies[1][0] = Lacks;
+        assert_eq!(m.check_inv(&s, true), Err("Readable"));
     }
 }
