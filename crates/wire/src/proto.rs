@@ -3228,6 +3228,7 @@ mod props {
                     .map(|id| Member { id: *id, domain: format!("d{id}"), addr: format!("tcp://h{id}:1") , group: None,})
                     .collect();
                 let rules = Rules {
+                    zones: false,
     groups: vec![],
                     scheme: PLACEMENT_SCHEME,
                     target_copies,

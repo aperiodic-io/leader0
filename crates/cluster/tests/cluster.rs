@@ -9600,6 +9600,7 @@ mod model_place_logged {
             version,
             nodes: (0..3).map(member).collect(),
             rules: Rules {
+                zones: false,
                 groups: vec![],
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,

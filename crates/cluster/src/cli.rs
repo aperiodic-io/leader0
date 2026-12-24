@@ -2500,6 +2500,7 @@ mod model_place {
             version,
             nodes: f.list.clone(),
             rules: Rules {
+                zones: false,
                 groups: vec![],
                 scheme: PLACEMENT_SCHEME,
                 target_copies,
