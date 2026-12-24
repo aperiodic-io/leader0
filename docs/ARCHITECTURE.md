@@ -1031,8 +1031,9 @@ An operator who copies a prefix's streams, or compares or repairs them, needs th
 `leader0-node suspend --cluster cluster.json --prefix a/` (more than one `--prefix`, all of them at
 once) commits it to the control plane's log (`Command::Suspend`), and ends once **every** node has
 said that it goes by it and has answered each request it took before. `--reads` suspends the
-streams' reads too, and ends their open feeds. `leader0-node resume --prefix a/` lifts it. The
-Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
+streams' reads too, and ends their open feeds. `leader0-node resume --prefix a/` lifts it, and
+ends once that is committed: a node hears of it a moment later, one that is down as it is back, and
+answers "ask again later" until then. The Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
 
 - **What a client sees.** An append is answered `Unknown`, which a client sends again, and any
   other request with an error, "is suspended: ask again later". A reader's commit of its position
@@ -1066,6 +1067,57 @@ Suspend model (`crates/models/src/suspend.rs`) has a switch for each rule here.
 Limits: 4,096 prefixes of 256 bytes, those lifted since counted too (the token each has seen
 stays). A cluster with no control plane has none of this. A snapshot that holds a suspension is of
 format 9, which the release before refuses by name; one that never had any is as before.
+
+### Copying a prefix into another cluster
+
+`leader0-node copy --from old.json --cluster new.json --prefix a/` copies every stream of a prefix
+from one cluster into another, so that its writers and readers go on there where they were. The
+batches keep their bytes, their identity `(stream, writer, epoch, first_seq)` and the time they
+were accepted, so a batch sent again after the move is a duplicate there too. The Import model
+(`crates/models/src/import.rs`) has a switch for each rule here. In order:
+
+1. `suspend --reads --token T` the prefix in the target, so that nobody uses it half copied.
+2. `copy --token T`, while its clients still write to the source. Repeat it as often as it helps:
+   each run goes on from what every node of the target holds.
+3. `suspend` the prefix's writes in the source, and `copy --token T` once more: now the target has
+   every acknowledged batch.
+4. `resume --token T` the prefix in the target, and point the clients at it.
+
+- **What is copied.** What any of the source's nodes holds of a stream goes to each of the
+  target's nodes for it, what is past a gap too, and what only the source's object store still
+  holds (to be uploaded again to the target's). Then the ranges of each log that retention took,
+  without which a reader would wait for them (a gap stays one while enough of the source's nodes to
+  acknowledge a batch would still take it, though one that dropped what lay around it says it is
+  gone); the epoch below which a stream was deleted; an owned stream's
+  acknowledged end and checkpoint; and the readers' positions, which only move on.
+- **When it ends**, each node of the target has all that on its disk (a position: a majority of
+  them). One that ends early is run again. It says how many batches no node of the target took, as
+  the retention there was past them.
+- **Every node is needed**: each of the source's, and those of the target that hold the streams. If
+  one does not answer, or `--from` leaves one out, or either cluster is still handing streams to
+  other nodes (a change of its list), the copy fails. So it does for a stream deleted in the target
+  and not in the source, whose batches the target refuses for good, and while the disk of a node of
+  the target is under the floor of its write gate, and where a node of the source holds a batch back
+  that the stream's nodes do not agree on yet (a repair settles it).
+- **Under its own suspension only.** With `--token` a node takes a batch only while the prefix is
+  under that run's suspension, without it only while it is under none, so a request of a copy that
+  died, arriving late, writes nothing under a later run.
+
+Limits: the values of a compacted stream that only its snapshot still holds stay behind, as they do
+when a node hands a stream to another. What the target's own configuration says of a stream (its
+class, retention, its owner) is the target's: give it the source's first. The batches go through
+the machine the command runs on.
+
+- A tenant's audit stream is left out unless `--prefix` is its whole name: each cluster writes it
+  itself, and two clusters' records are different batches of one identity.
+- The target's retention keeps an owned stream from its owner's checkpoint while it is copied. A node
+  that starts again between a copy's batches and its end forgets that, and if its retention passes
+  the checkpoint then, the copy fails and does so again: replace that node empty. A copy that died and
+  is not run again leaves its streams kept so until the node starts again.
+- A target's own disk counts a stream's age (`retention_ms`) and answers a seek by time from when the
+  batch was copied; its object store goes by when the source accepted it.
+- With a dedup window, the target knows no event id of the source's: an event sent again in another
+  batch, once in each cluster, is kept twice (a batch sent again is a duplicate).
 
 ## The audit log: what was done to a tenant, in its own stream
 

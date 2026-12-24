@@ -25,6 +25,7 @@ pub use std::time::{Duration, Instant};
 pub mod archive;
 pub mod churn;
 pub mod conns;
+pub mod copy;
 pub mod damage;
 pub mod drain;
 pub mod export;
@@ -239,6 +240,9 @@ pub struct Mesh {
     pub old_cert: Vec<u8>,
     /// The sizes of the large events a scenario sent.
     pub large: Vec<usize>,
+    /// Another cluster, and the token its prefix is suspended under (features/copy.feature).
+    pub other: Option<Box<Mesh>>,
+    pub token_there: Option<String>,
     /// The batch a writer appended, which a scenario sends again or forges against.
     pub appended: Option<Bytes>,
     /// The node a scenario killed, to start again.

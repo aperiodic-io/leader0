@@ -27,6 +27,7 @@ mod gate;
 mod groups;
 mod holders;
 mod identity;
+mod import;
 mod kafka;
 mod latest;
 mod list_pull;
@@ -155,6 +156,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(storage::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
+    out.extend(import::cases());
     out.extend(suspend::cases());
     out.extend(sync::cases());
     out.extend(tiered::cases());
@@ -255,6 +257,7 @@ mod tests {
                 ("skips", skips::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
+                ("import", import::cases().len(), 10),
                 ("suspend", suspend::cases().len(), 11),
                 ("sync", sync::cases().len(), 12),
                 ("tiered", tiered::cases().len(), 11),
