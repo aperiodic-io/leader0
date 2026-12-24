@@ -5104,8 +5104,34 @@ send`), `wait` (the batch that ends an event goes once those before it are ackno
 
 **Not verified.** An event whose chunks all fit one batch has the ceiling of any event
 (`DedupGap`, below). Which node a batch reaches, and claims that wait for an ack, are
-`Replication`'s: two copies accepted by two nodes are both stored, and a chunked consumer delivers
-both.
+`Replication`'s: two copies accepted by two nodes are both stored, and the consumer delivers one
+(`ChunkedRead`, below).
+
+## An event of several chunks read once: `ChunkedRead` (`crates/models/src/chunked_read.rs`), `model_chunked_read`
+
+A consumer that puts chunks back together, over two copies of an event of two chunks, each in a
+log of its own, the first of which retention may cut inside the event. It reads the logs in any
+order, commits, and starts again from what it committed. Invariants: `Once` (the event delivered
+from one copy at most) and `Read` (a consumer past a whole copy delivered the event).
+
+| Config | Bound | Result |
+|---|---|---|
+| `chunked/MC_chunked_read` | every rule | holds, 114 states |
+| `chunked/MC_chunked_read_no_window` (expect) | `window` off: a delivered id is not looked up | `Once` fails |
+| `chunked/MC_chunked_read_tail_claims` (expect) | `complete` off: a tail with no head claims its id | `Read` fails |
+| `chunked/MC_chunked_read_no_rebuild` (expect) | `rebuild` off: a start indexes nothing | `Once` fails |
+| `chunked/MC_chunked_read_rebuild_tail_claims` (expect) | `rebuild_complete` off: a start indexes a tail with no head | `Read` fails |
+| `chunked/MC_chunked_read_cut_late` (expect) | every rule, retention cutting an event after it was delivered | `Once` fails: the design's bound |
+| `chunked/MC_chunked_read_inside` (expect) | every rule, a consumer that began inside the first copy (or read it from a node that had lost a part, and starts again from one that has it whole) | `Read` fails: the design's bound |
+
+The code: `leader0-client`'s `model_chunked_read` (any copies of any events, logs cut anywhere and
+read in any order, by a reader started again anywhere, against what is whole in some copy) and
+`model_rebuild` (what a start reads back from a node), a cluster test of two stored copies
+(`crates/cluster/tests/sdk_model.rs`), and an acceptance scenario (`dedup.feature`).
+
+**Not verified.** The window's time and cap, and which node is read, are `DedupRead`'s. An event
+that begins before what a start reads back, and ends in it, claims nothing, as one cut late does;
+no config has it.
 
 ## Dedup past a gap: `DedupGap` (`crates/models/src/dedup_gap.rs`), `model_dedup_gap`
 

@@ -596,21 +596,57 @@ mod model {
         assert!(got[0].payload[..] == event[..], "not the event sent");
     }
 
+    /// Why: a node that was down when an event was stored does not know its dedup id, and stores
+    /// the copy a retry sends it: every node then holds the event twice, and a reader delivers it
+    /// once, in one chunk or several.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chunked_event_two_nodes_stored_is_read_once() {
+        for size in [1_000, 3 << 20] {
+            let dir = tempdir();
+            // (node 2: the one a client asks first for this stream)
+            let mut c = Cluster::new(dir.path(), Some(2)).await;
+            let event = large_payload(0, size);
+            let addrs = c.addrs.clone();
+            let send = async |writer| {
+                let mut p = client(&addrs).producer("big", writer);
+                p.set_chunked(true);
+                p.send(0, b"id0", &event);
+                p.sync().await.unwrap();
+            };
+            send("a").await;
+            let back = c.start(2).await;
+            send("b").await;
+            assert_eq!(back.repair_pass().await.1, Vec::<String>::new());
+            let client = client(&c.addrs);
+            let mut r = client.consumer("big", "g", Start::Beginning).await.unwrap();
+            r.set_chunked(true);
+            let got = drain(&mut r).await;
+            assert_eq!((got.len(), r.duplicates_skipped()), (1, 1), "{size} bytes");
+            assert!(got[0].payload[..] == event[..], "not the event sent");
+        }
+    }
+
     /// Why: a compacted stream's keys are no dedup ids: every put of one is an event, and a
-    /// consumer that took a key's newest for a copy of the one before would never deliver it.
+    /// consumer that took a key's newest for a copy of the one before would never deliver it,
+    /// a chunked one no less.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_consumer_of_a_compacted_stream_reads_every_put_of_a_key() {
-        let dir = tempdir();
-        let c = Cluster::new(dir.path(), None).await;
-        let client = client(&c.addrs);
-        let mut p = client.producer("state", "a");
-        for v in [b"v1", b"v2"] {
-            p.put(0, b"k", v);
-            p.sync().await.unwrap();
+        for chunked in [false, true] {
+            let dir = tempdir();
+            let c = Cluster::new(dir.path(), None).await;
+            let client = client(&c.addrs);
+            let mut p = client.producer("state", "a");
+            p.set_chunked(chunked);
+            for v in [b"v1", b"v2"] {
+                p.put(0, b"k", v);
+                p.sync().await.unwrap();
+            }
+            let mut r = client.consumer_at("state", Default::default());
+            r.set_chunked(chunked);
+            let got = drain(&mut r).await;
+            let got: Vec<_> = got.iter().map(|e| &e.payload[..]).collect();
+            assert_eq!(got, [b"v1", b"v2"], "chunked: {chunked}");
         }
-        let got = drain(&mut client.consumer_at("state", Default::default())).await;
-        let got: Vec<_> = got.iter().map(|e| &e.payload[..]).collect();
-        assert_eq!(got, [b"v1", b"v2"]);
     }
 
     /// Why: a node keeps the copy of a dedup id that reaches it first, and batches in flight
