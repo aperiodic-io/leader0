@@ -9,7 +9,10 @@ mod props {
     use bytes::Bytes;
     use leader0_tables::schema::{Field, Kind, Schema};
     use leader0_tables::writer::{Cell, Options, PAGE_BYTES, Writer};
-    use parquet::basic::{Encoding, PageType};
+    use parquet::basic::{Compression, Encoding, PageType};
+    use parquet::file::metadata::{
+        ColumnChunkMetaData, PageEncodingStats, ParquetMetaDataOptions, ParquetMetaDataReader,
+    };
     use parquet::file::properties::ReaderProperties;
     use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::file::serialized_reader::ReadOptionsBuilder;
@@ -147,14 +150,18 @@ mod props {
                     f.write(&mut b).unwrap();
                     b
                 });
-                // (of doubles the library leaves a zero's sign as it finds it, and says a NaN
-                // of a column of them alone: `a_zero_s_bounds_are_both_zeros_and_a_nan_is_none`)
+                // (where the two differ. Of doubles the library leaves a zero's sign as it finds
+                // it, and bounds what of a column is no NaN, with a count of them:
+                // `a_zero_s_bounds_are_both_zeros_and_a_column_with_a_nan_has_none`. A long
+                // value it cannot count up it says whole: `a_bound_is_never_long`)
                 let double = c.column_type() == parquet::basic::Type::DOUBLE;
+                let nan = s.nan_count_opt().is_some_and(|n| n > 0);
                 let bound = |b: Option<&[u8]>, exact| match b.map(<[u8]>::to_vec) {
-                    Some(b) if double => match f64::from_le_bytes(b[..].try_into().unwrap()) {
-                        v if v.is_nan() => None,
-                        v => Some(((v + 0.0).to_le_bytes().to_vec(), exact)),
-                    },
+                    Some(b) if nan || b.len() > 64 => None,
+                    Some(b) if double => {
+                        let v = f64::from_le_bytes(b[..].try_into().unwrap());
+                        Some(((v + 0.0).to_le_bytes().to_vec(), exact))
+                    }
                     b => b.map(|b| (b, exact)),
                 };
                 format!(
@@ -184,19 +191,23 @@ mod props {
             prop_assert_eq!(read(&file), rows.clone());
             if !rows.is_empty() {
                 prop_assert_eq!(said(&file), said(&library(&fields, &rows, &o)));
+                is_as_its_footer_says(&file);
             }
         }
     }
 
     /// Why: `0.0 = -0.0`, so a filter by one must find the other: Parquet has a zero say, as
     /// the least of a column, that it may be the negative one, and as the greatest the
-    /// positive. A NaN is no bound: every filter would pass over it.
+    /// positive. A NaN is above every number to Spark and DuckDB and is in no bound: a column
+    /// that holds one has none, or `d > 5` would skip the file and lose it.
     #[test]
-    fn a_zero_s_bounds_are_both_zeros_and_a_nan_is_none() {
+    fn a_zero_s_bounds_are_both_zeros_and_a_column_with_a_nan_has_none() {
         for (values, want) in [
             (vec![0.0], Some((-0.0, 0.0))),
             (vec![-0.0], Some((-0.0, 0.0))),
-            (vec![0.0, f64::NAN, 2.0], Some((-0.0, 2.0))),
+            (vec![0.0, 1.0, 2.0], Some((-0.0, 2.0))),
+            (vec![0.0, f64::NAN, 2.0], None),
+            (vec![f64::NAN, 2.0], None),
             (vec![f64::NAN], None),
         ] {
             let values = values.iter().map(|v: &f64| Datum::Double(v.to_bits()));
@@ -208,6 +219,86 @@ mod props {
             assert_eq!(bytes(s.min_bytes_opt()), want.map(|w| w.0.to_vec()));
             assert_eq!(bytes(s.max_bytes_opt()), want.map(|w| w.1.to_vec()));
         }
+    }
+
+    /// Why: a footer is read whole, and one of a hundred megabytes by no engine: a value that is
+    /// long and cannot be counted up (all of its first bytes the greatest) leaves its column
+    /// without a greatest, not with itself.
+    #[test]
+    fn a_bound_is_never_long() {
+        for (kind, long) in [
+            (Kind::Bytes, Datum::Bytes(vec![0xff; 65])),
+            (Kind::Text, Datum::Text("\u{10ffff}".repeat(17))),
+        ] {
+            let (file, _) = one(kind, false, vec![long], O);
+            let r = SerializedFileReader::new(file).unwrap();
+            let s = r.metadata().row_group(0).column(0).statistics().unwrap();
+            assert_eq!(s.min_bytes_opt().map(<[u8]>::len), Some(64));
+            assert_eq!((s.min_is_exact(), s.max_bytes_opt()), (false, None));
+        }
+    }
+
+    /// What a file's footer says of where its columns are and what they are made of, held
+    /// against its pages: an engine plans its reads and skips dictionaries by it.
+    fn is_as_its_footer_says(file: &Bytes) {
+        let mut m = ParquetMetaDataReader::new().with_metadata_options(Some(
+            ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false),
+        ));
+        m.try_parse(file).unwrap();
+        let m = m.finish().unwrap();
+        let g = m.row_group(0);
+        let mut at = 4;
+        assert_eq!(g.file_offset(), Some(at));
+        for (i, c) in g.columns().iter().enumerate() {
+            let r = SerializedFileReader::new(file.clone()).unwrap();
+            let r = r.get_row_group(0).unwrap();
+            let pages: Vec<_> = (r.get_column_page_reader(i).unwrap())
+                .map(Result::unwrap)
+                .collect();
+            let mut stats: Vec<PageEncodingStats> = vec![];
+            for p in &pages {
+                let (page_type, encoding) = (p.page_type(), p.encoding());
+                match stats
+                    .iter_mut()
+                    .find(|s| (s.page_type, s.encoding) == (page_type, encoding))
+                {
+                    Some(s) => s.count += 1,
+                    None => stats.push(PageEncodingStats {
+                        page_type,
+                        encoding,
+                        count: 1,
+                    }),
+                }
+            }
+            assert_eq!(c.page_encoding_stats().cloned().unwrap_or_default(), stats);
+            let indexed = pages
+                .iter()
+                .any(|p| p.encoding() == Encoding::RLE_DICTIONARY);
+            let mut encodings = vec![Encoding::PLAIN, Encoding::RLE];
+            encodings.extend(indexed.then_some(Encoding::RLE_DICTIONARY));
+            assert_eq!(c.encodings().collect::<Vec<_>>(), encodings);
+            assert_eq!(c.dictionary_page_offset(), indexed.then_some(at));
+            if !indexed {
+                assert_eq!(c.data_page_offset(), at);
+            }
+            // (its pages' bytes, and a header of some 20 before each)
+            let raw: usize = pages.iter().map(|p| p.buffer().len()).sum();
+            let headers = c.uncompressed_size() - raw as i64;
+            let n = pages.len() as i64;
+            assert!(
+                (n * 10..=n * 40).contains(&headers),
+                "{headers} of {n} pages"
+            );
+            if c.compression() == Compression::UNCOMPRESSED {
+                assert_eq!(c.uncompressed_size(), c.compressed_size());
+            }
+            at += c.compressed_size();
+        }
+        let sum = |f: fn(&ColumnChunkMetaData) -> i64| g.columns().iter().map(f).sum::<i64>();
+        assert_eq!(g.compressed_size(), sum(|c| c.compressed_size()));
+        assert_eq!(g.total_byte_size(), sum(|c| c.uncompressed_size()));
+        let orders = m.file_metadata().column_orders().unwrap();
+        assert_eq!(orders.len(), g.columns().len());
     }
 
     /// The pages of a file's column: each its type, its encoding and its values.
@@ -250,6 +341,9 @@ mod props {
         assert_eq!((kinds(&file), read(&file)), (vec![D, INDEXED, PLAIN], rows));
         assert_eq!(pages(&file, 0)[0].2, 1024);
         assert_eq!(pages(&file, 0)[1].2, 2047);
+        // (both are in the footer: Spark skips a file whose dictionary lacks a value, if it
+        // hears of no other pages)
+        is_as_its_footer_says(&file);
         // (each its own: none, and one that is not to be tried)
         let (file, rows) = one(Kind::Text, false, (0..3000).map(text).collect(), O);
         assert_eq!((kinds(&file), read(&file)), (vec![PLAIN], rows));
@@ -388,6 +482,13 @@ mod props {
         let text = |s: String| Datum::Text(s);
         let long = |n: u64| Datum::Long(n as i64);
         let maybe = |there: bool, d: Datum| if there { d } else { Datum::Null };
+        let double = |n: u64| {
+            if n % 1000 == 1 {
+                f64::NAN
+            } else {
+                n as f64 / 8.0
+            }
+        };
         let map = |n: u64| {
             let value = |k: u64| (n + k).is_multiple_of(3).then(|| format!("v{n}"));
             Datum::Map((0..n % 4).map(|k| (format!("k{k}"), value(k))).collect())
@@ -410,6 +511,8 @@ mod props {
                 .zip(promoted)
                 .map(|(i, k)| Field::optional(&format!("c{i}"), k)),
         );
+        // (one that fills its dictionary, and goes on)
+        data.push(Field::required("over", Kind::Text));
         let rows = |n: u64| -> Vec<Row> {
             (0..n)
                 .map(|n| {
@@ -420,10 +523,11 @@ mod props {
                         Datum::Bytes([&n.to_le_bytes()[..], &[b'x'; 300]].concat()),
                         maybe(n % 7 > 0, text(format!("café {}", n % 90))),
                         maybe(n % 5 > 0, long(n * n)),
-                        maybe(n % 4 > 0, Datum::Double((n as f64 / 8.0).to_bits())),
+                        maybe(n % 4 > 0, Datum::Double(double(n).to_bits())),
                         maybe(n % 3 > 0, Datum::Bool(n % 2 == 0)),
                         maybe(n % 6 > 0, map(n)),
                         maybe(n % 8 > 0, list(n, false)),
+                        text(format!("{:0400}", n / 2)),
                     ]
                 })
                 .collect()

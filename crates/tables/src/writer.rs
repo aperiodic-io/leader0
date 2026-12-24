@@ -1,6 +1,6 @@
 //! A Parquet file of one row group, written a column at a time from borrowed values: a page is
 //! compressed as soon as it is full, so what a write holds past its input is a page, a
-//! dictionary and the file.
+//! dictionary with an index a cell it stands for, and the file.
 //!
 //! Data pages are of version 1, their values PLAIN or by a dictionary (`RLE_DICTIONARY`), their
 //! levels RLE; each column chunk has its statistics, and a Bloom filter where one is asked for.
@@ -18,9 +18,10 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 pub const PAGE_BYTES: usize = 1 << 20;
 /// ... and of rows: one of nulls alone has no bytes.
 const PAGE_ROWS: usize = 1 << 17;
-/// The most a dictionary holds: values past it are PLAIN.
+/// What a dictionary holds before it is written, to the end of the row that fills it: values
+/// past it are PLAIN.
 const DICTIONARY_BYTES: usize = 1 << 20;
-/// A statistic's bytes: one longer is cut to a bound of the value it stands for.
+/// The most a statistic takes: a longer value is cut to a bound of it.
 const STATISTIC_BYTES: usize = 64;
 const MAGIC: &[u8; 4] = b"PAR1";
 /// (`<application> version <version>`: a reader that cannot parse it drops the statistics)
@@ -117,7 +118,8 @@ pub trait Value: Copy {
     fn with<T>(self, f: impl FnOnce(&[u8]) -> T) -> T;
     /// Whether it sorts before `other`.
     fn before(self, other: Self) -> bool;
-    /// Itself as the least and the greatest of a column, if a statistic can say it.
+    /// Itself as the least and the greatest of a column (none: a column that holds it has
+    /// neither).
     fn bounds(self) -> Option<(Self, Self)> {
         Some((self, self))
     }
@@ -167,7 +169,8 @@ impl Value for f64 {
     fn before(self, other: f64) -> bool {
         self < other
     }
-    /// (a NaN is none, and a zero may be either: Parquet's order of doubles)
+    /// (a zero may be either; a NaN is above every number to some engines, and Parquet has no
+    /// bound be one)
     fn bounds(self) -> Option<(f64, f64)> {
         match self {
             v if v.is_nan() => None,
@@ -260,7 +263,7 @@ struct Chunk {
     values: usize,
     nulls: usize,
     /// Its least and greatest, each with whether it is one of the column's own.
-    bounds: Option<[(Vec<u8>, bool); 2]>,
+    bounds: [Option<(Vec<u8>, bool)>; 2],
     /// Its data pages by a dictionary, and its PLAIN ones.
     pages: [i32; 2],
     codec: i32,
@@ -475,11 +478,16 @@ fn chunk_metadata(f: &mut Fields<'_>, c: &Chunk, bloom: Option<(usize, usize)>, 
     }
     f.fields(12, |f| {
         f.i64(3, c.nulls as i64);
-        if let Some([(least, least_exact), (most, most_exact)]) = &c.bounds {
-            f.binary(5, most);
-            f.binary(6, least);
-            f.bool(7, *most_exact);
-            f.bool(8, *least_exact);
+        let [least, most] = &c.bounds;
+        for (id, bound) in [(5, most), (6, least)] {
+            if let Some((v, _)) = bound {
+                f.binary(id, v);
+            }
+        }
+        for (id, bound) in [(7, most), (8, least)] {
+            if let Some((_, exact)) = bound {
+                f.bool(id, *exact);
+            }
         }
     });
     let pages = [
@@ -523,7 +531,7 @@ fn write_column<V: Value>(
             stored: 0,
             values: 0,
             nulls: 0,
-            bounds: None,
+            bounds: [None, None],
             pages: [0; 2],
             codec: options.zstd.map_or(UNCOMPRESSED, |_| ZSTD),
             bloom: options.bloom.then(|| Bloom::new(rows)),
@@ -533,6 +541,7 @@ fn write_column<V: Value>(
         options,
         rows: 0,
         bounds: None,
+        bounded: true,
         levels: Levels::default(),
         body: vec![],
         values: 0,
@@ -574,12 +583,12 @@ fn write_column<V: Value>(
         "a column of {} rows in a file of {rows}",
         c.rows
     );
-    c.chunk.bounds = c.bounds.map(|(least, most)| {
-        [
+    if let Some((least, most)) = c.bounds.filter(|_| c.bounded) {
+        c.chunk.bounds = [
             least.with(|b| bound(b, leaf.text, false)),
             most.with(|b| bound(b, leaf.text, true)),
-        ]
-    });
+        ];
+    }
     Ok(c.chunk)
 }
 
@@ -591,6 +600,8 @@ struct Column<'a, V> {
     chunk: Chunk,
     rows: usize,
     bounds: Option<(V, V)>,
+    /// Whether they are of all of its values (`Value::bounds`).
+    bounded: bool,
     /// Its PLAIN page as it fills: the levels, the values and how many.
     levels: Levels,
     body: Vec<u8>,
@@ -620,13 +631,15 @@ impl<V: Value> Column<'_, V> {
         if let Some(b) = &mut self.chunk.bloom {
             v.with(|v| b.insert(v));
         }
-        if let Some((least, most)) = v.bounds() {
-            let (a, b) = self.bounds.unwrap_or((least, most));
-            self.bounds = Some((
-                if least.before(a) { least } else { a },
-                if b.before(most) { most } else { b },
-            ));
-        }
+        let Some((least, most)) = v.bounds() else {
+            self.bounded = false;
+            return;
+        };
+        let (a, b) = self.bounds.unwrap_or((least, most));
+        self.bounds = Some((
+            if least.before(a) { least } else { a },
+            if b.before(most) { most } else { b },
+        ));
     }
 
     /// A cell in the PLAIN page, the one before it written first if it is full.
@@ -753,34 +766,34 @@ impl<V: Value> Column<'_, V> {
 
 /// The least or (`most`) the greatest of a column's values as its statistic has it, and whether
 /// it is that value: a long one is cut, and a greatest then counted up, so that it still bounds
-/// them. Text is cut between its characters.
-fn bound(v: &[u8], text: bool, most: bool) -> (Vec<u8>, bool) {
+/// them (none: it cannot be). Text is cut between its characters.
+fn bound(v: &[u8], text: bool, most: bool) -> Option<(Vec<u8>, bool)> {
     if v.len() <= STATISTIC_BYTES {
-        return (v.to_vec(), true);
+        return Some((v.to_vec(), true));
     }
     let text = if text {
         std::str::from_utf8(v).ok()
     } else {
         None
     };
-    let cut = match text {
+    let at = match text {
         Some(t) => t.floor_char_boundary(STATISTIC_BYTES),
         None => STATISTIC_BYTES,
     };
-    let up = match text {
-        _ if !most => return (v[..cut].to_vec(), false),
-        Some(t) => t[..cut].char_indices().rev().find_map(|(i, c)| {
+    let cut = match text {
+        _ if !most => Some(v[..at].to_vec()),
+        Some(t) => t[..at].char_indices().rev().find_map(|(i, c)| {
             // (as long as it was, so the bound is no longer than a statistic)
             let up = char::from_u32(c as u32 + 1).filter(|u| u.len_utf8() == c.len_utf8())?;
             let mut s = t[..i].to_string();
             s.push(up);
             Some(s.into_bytes())
         }),
-        None => (v[..cut].iter().rposition(|&b| b < u8::MAX)).map(|i| {
+        None => (v[..at].iter().rposition(|&b| b < u8::MAX)).map(|i| {
             let mut b = v[..=i].to_vec();
             b[i] += 1;
             b
         }),
     };
-    up.map_or_else(|| (v.to_vec(), true), |up| (up, false))
+    cut.map(|cut| (cut, false))
 }

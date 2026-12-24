@@ -58,3 +58,5 @@ gate 'clients/rust/src/' leader0-client 85 "$@"
 # the experimental Kafka listener (crates/kafka): its props and model tests, against a node in
 # their own process, reached 99.2% when the gate was set (its main, the binary's, is the rest)
 gate 'crates/kafka/src/' leader0-kafka 97 "$@"
+# the export's files (crates/tables): all of it reached when the gate was set
+gate 'crates/tables/src/' leader0-tables 98 "$@"

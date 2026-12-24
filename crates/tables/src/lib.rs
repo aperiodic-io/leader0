@@ -3,8 +3,8 @@
 //! group a file) and for every engine that reads the format.
 #![forbid(unsafe_code)]
 
-pub mod bloom;
-pub mod rle;
+mod bloom;
+mod rle;
 pub mod schema;
-pub mod thrift;
+mod thrift;
 pub mod writer;

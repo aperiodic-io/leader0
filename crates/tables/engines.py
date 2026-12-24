@@ -16,11 +16,34 @@ import sys
 import tempfile
 
 
+# Filters of the tables' files, each with the rows it is to find: an engine answers them by a
+# file's statistics, dictionaries and Bloom filters, and one that is wrong loses rows. (A NaN is
+# above every number to these engines. `over`'s 5000 is past its dictionary.)
+FILTERS = {
+    "seq = 7": lambda r: r["seq"] == 7,
+    "c0 = 'caf\u00e9 5'": lambda r: r["c0"] == "caf\u00e9 5",
+    "c0 = 'none'": lambda r: r["c0"] == "none",
+    "c2 > 1e9": lambda r: r["c2"] is not None and math.isnan(r["c2"]),
+    f"over = '{5000:0400}'": lambda r: r["over"] == f"{5000:0400}",
+}
+
+
+def hold_filters(names, rows, count):
+    rows = [dict(zip(names, r)) for r in rows]
+    for f, holds in FILTERS.items():
+        if f.split()[0] in names:
+            got, want = count(f), sum(map(holds, rows))
+            assert got == want, f"{f[:40]}: {got} rows of {want}"
+
+
 def duckdb(path):
     import duckdb
 
     r = duckdb.sql(f"select * from read_parquet('{path}')")
-    return r.columns, [str(t) for t in r.types], r.fetchall()
+    rows = r.fetchall()
+    count = lambda f: duckdb.sql(f"select count(*) from read_parquet('{path}') where {f}").fetchall()[0][0]
+    hold_filters(r.columns, rows, count)
+    return r.columns, [str(t) for t in r.types], rows
 
 
 def rows_of(table):
@@ -82,11 +105,7 @@ def spark(path):
     s.sparkContext.setLogLevel("ERROR")
     d = s.read.parquet(str(path))
     rows = d.collect()
-    if "seq" in d.columns:
-        # (a filter reads the statistics, the dictionaries and the Bloom filters)
-        for column, value in [("seq", 7), ("c0", "caf\u00e9 5"), ("c0", "none")]:
-            want = sum(r[column] == value for r in rows)
-            assert d.filter(d[column] == value).count() == want, f"{column} = {value}"
+    hold_filters(d.columns, rows, lambda f: d.filter(f).count())
     return d.columns, [f.dataType.simpleString() for f in d.schema], rows
 
 
