@@ -10,17 +10,18 @@ use bytes::Bytes;
 use leader0_node::addon::Addon;
 use leader0_node::export::{
     Action, Add, Column, ExportConfig, ExportKind, Exporter, File, KeyConfig, Kind, Layout,
-    Message, Part, Remove, Row, Source, State, Table, Val, encode, of_the_file, un_uri, unreadable,
-    uri,
+    Message, Part, Remove, Row, Source, State, Table, Val, encode, of_the_file, options, un_uri,
+    unreadable, uri,
 };
 use leader0_node::node::{LocalNode, StreamConfig};
 use leader0_node::obj::Bucket;
 use leader0_node::proto::{Batch, Event, LogId};
+use leader0_tables::schema::{Field, Kind as Parquet, Schema};
+use leader0_tables::writer::{Cell, Options, Writer};
 use leader0_wire_agents::extents::Readers;
 use object_store::PutMode;
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// The kind's name in `export.kind`.
@@ -344,7 +345,7 @@ pub fn sort(cfg: &ExportConfig, rows: &mut [Row]) {
                 Some(Val::Str(s)) => Some(s.clone()),
                 _ => None,
             };
-            (conv, r.cols[t].clone().and_then(Val::long))
+            (conv, r.cols[t].as_ref().and_then(Val::long))
         });
     }
 }
@@ -360,7 +361,7 @@ pub fn split(cfg: &ExportConfig, r: &mut Row, doc: Option<&serde_json::Value>) {
             .and_then(|i| r.cols[i].clone())
     };
     let at = val("start_time_unix_nano").or_else(|| val("time_unix_nano"));
-    let seen = at.and_then(Val::long).unwrap_or(0);
+    let seen = at.as_ref().and_then(Val::long).unwrap_or(0);
     let conv =
         val("conversation_id").and_then(|v| if let Val::Str(s) = v { Some(s) } else { None });
     for c in cols.iter().filter(|c| c.kind == Kind::List) {
@@ -858,16 +859,6 @@ pub async fn merge<A: Addon>(
     }
 }
 
-/// The messages table's Parquet schema: the hash (hex), the role, the content, when first
-/// seen, the conversation.
-const MESSAGES: &str = "message messages {
-    REQUIRED BYTE_ARRAY hash (UTF8);
-    OPTIONAL BYTE_ARRAY role (UTF8);
-    REQUIRED BYTE_ARRAY content (UTF8);
-    REQUIRED INT64 first_seen_ns;
-    OPTIONAL BYTE_ARRAY conversation_id (UTF8);
-}";
-
 /// The messages table's schema, as Delta says it, with its partitions (`topic`, `dt`).
 pub fn messages_schema() -> String {
     let field = |name: &str, t: &str| serde_json::json!({"name": name, "type": t, "nullable": true, "metadata": {}});
@@ -894,64 +885,35 @@ pub const MESSAGES_LAYOUT: Layout = Layout {
 /// (a conversation's messages share most of their text: the larger the page, the more of it
 /// one frame removes), the role and conversation dictionary-coded, the hash and content not.
 pub fn write_messages(rows: &[Message]) -> Result<Vec<u8>> {
-    use parquet::basic::{Compression, ZstdLevel};
-    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
-    use parquet::file::writer::SerializedFileWriter;
-    use parquet::schema::types::ColumnPath;
-    let schema = Arc::new(parquet::schema::parser::parse_message_type(MESSAGES)?);
-    let names = [
-        "hash",
-        "role",
-        "content",
-        "first_seen_ns",
-        "conversation_id",
+    let fields = [
+        Field::required("hash", Parquet::Text),
+        Field::optional("role", Parquet::Text),
+        Field::required("content", Parquet::Text),
+        Field::required("first_seen_ns", Parquet::Long),
+        Field::optional("conversation_id", Parquet::Text),
     ];
-    let content = ColumnPath::from("content");
-    let props = leader0_node::export::props(&names, rows.len(), 9, &["hash", "content"])?
-        .set_column_compression(content.clone(), Compression::ZSTD(ZstdLevel::try_new(19)?))
-        .set_column_data_page_size_limit(content, 8 << 20)
-        .build();
-    let mut w = SerializedFileWriter::new(vec![], schema, Arc::new(props))?;
-    let mut g = w.next_row_group()?;
-    let text = |f: &dyn Fn(&Message) -> String| -> Vec<ByteArray> {
-        rows.iter()
-            .map(|m| ByteArray::from(f(m).into_bytes()))
-            .collect()
+    let mut w = Writer::new(Schema::new("messages", &fields), rows.len())?;
+    let hashes: Vec<String> = rows.iter().map(|m| hex(m.hash)).collect();
+    let hash = Options {
+        dictionary: false,
+        ..options("hash", 9)
     };
-    // (an optional column's values where a row has one, and each row's level)
-    let opt = |f: fn(&Message) -> Option<&String>| -> (Vec<ByteArray>, Vec<i16>) {
-        let v = rows
-            .iter()
-            .filter_map(|m| f(m).map(|c| c.as_bytes().into()));
-        (
-            v.collect(),
-            rows.iter().map(|m| i16::from(f(m).is_some())).collect(),
-        )
+    let content = Options {
+        page: 8 << 20,
+        dictionary: false,
+        ..options("content", 19)
     };
-    let (roles, role_defs) = opt(|m| m.role.as_ref());
-    let (conv, defs) = opt(|m| m.conversation_id.as_ref());
-    let mut n = 0;
-    while let Some(mut col) = g.next_column()? {
-        let c = &mut col;
-        let strs =
-            |c: &mut parquet::file::writer::SerializedColumnWriter<'_>, v: &[ByteArray], d| {
-                c.typed::<ByteArrayType>().write_batch(v, d, None).map(drop)
-            };
-        match n {
-            0 => strs(c, &text(&|m| hex(m.hash)), None)?,
-            1 => strs(c, &roles, Some(&role_defs))?,
-            2 => strs(c, &text(&|m| m.content.clone()), None)?,
-            3 => {
-                let v: Vec<i64> = rows.iter().map(|m| m.first_seen_ns).collect();
-                c.typed::<Int64Type>().write_batch(&v, None, None)?;
-            }
-            _ => strs(c, &conv, Some(&defs))?,
-        }
-        col.close()?;
-        n += 1;
+    fn maybe(s: &Option<String>) -> Cell<&[u8]> {
+        Cell::maybe(s.as_deref().map(str::as_bytes))
     }
-    g.close()?;
-    Ok(w.into_inner()?)
+    w.column(hash, hashes.iter().map(|h| Cell::of(h.as_bytes())))?;
+    w.column(options("role", 9), rows.iter().map(|m| maybe(&m.role)))?;
+    w.column(content, rows.iter().map(|m| Cell::of(m.content.as_bytes())))?;
+    let seen = rows.iter().map(|m| Cell::of(m.first_seen_ns));
+    w.column(options("first_seen_ns", 9), seen)?;
+    let conversations = rows.iter().map(|m| maybe(&m.conversation_id));
+    w.column(options("conversation_id", 9), conversations)?;
+    w.finish()
 }
 
 /// The rows of a messages file this module wrote (`write_messages`), or why it is none.

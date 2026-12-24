@@ -7,6 +7,7 @@ use leader0_node::node::NodeConfig;
 use leader0_node::store::now_ms;
 use leader0_wire_agents::extents::{Encoder, Extents};
 use proptest::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// The agents' node, whose exporter is `Exporter<Traces>`.
@@ -692,7 +693,7 @@ async fn spans_export_as_an_otel_traces_table() {
     let of = |i: u8, at: Option<i64>, name: &str| {
         let (_, r) = (rows.iter())
             .find(|(_, r)| {
-                r.cols[trace] == id(i) && r.cols[start].clone().and_then(Val::long) == at
+                r.cols[trace] == id(i) && r.cols[start].as_ref().and_then(Val::long) == at
             })
             .unwrap();
         r.cols[col(name)].clone()
@@ -759,7 +760,7 @@ async fn spans_export_as_an_otel_traces_table() {
             .map(|r| r.cols[start].clone())
             .collect();
         let mut sorted = starts.clone();
-        sorted.sort_by_key(|v| v.clone().and_then(Val::long));
+        sorted.sort_by_key(|v| v.as_ref().and_then(Val::long));
         assert_eq!(starts, sorted, "{f}");
         let r = SerializedFileReader::new(bytes).unwrap();
         let schema = r.metadata().file_metadata().schema_descr();
@@ -1824,7 +1825,7 @@ async fn the_trace_tables_are_sorted_and_filtered_for_their_queries() {
                 .map(|r| r.cols[start].clone())
                 .collect();
             let mut sorted = starts.clone();
-            sorted.sort_by_key(|v| v.clone().and_then(Val::long));
+            sorted.sort_by_key(|v| v.as_ref().and_then(Val::long));
             assert_eq!(starts, sorted);
         }
     }
@@ -1983,4 +1984,25 @@ async fn a_messages_file_the_store_failed_to_give_is_merged_later() {
     node.export_pass_at(now_ms()).await.unwrap();
     assert_eq!(live_files(&url).await.unwrap().len(), 1, "all three merged");
     assert_eq!(trace_tables(table.path()).await.0.len(), 3);
+}
+
+/// Why (mutants): the messages of a conversation share most of their text, which only a page
+/// that holds them together removes; a page of the writer's own size held eight times fewer.
+#[test]
+fn messages_share_a_page_of_eight_mebibytes() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let rows: Vec<Message> = (0..12)
+        .map(|i| Message {
+            hash: i,
+            role: None,
+            content: char::from(b'a' + i as u8).to_string().repeat(1 << 20),
+            first_seen_ns: 1,
+            conversation_id: None,
+        })
+        .collect();
+    let file = Bytes::from(write_messages(&rows).unwrap());
+    let r = SerializedFileReader::new(file).unwrap();
+    let pages = r.get_row_group(0).unwrap().get_column_page_reader(2);
+    let values: Vec<_> = (pages.unwrap()).map(|p| p.unwrap().num_values()).collect();
+    assert_eq!(values, [8, 4]);
 }

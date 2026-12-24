@@ -141,6 +141,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/object` | `leader0-object`: the object store (S3, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup), the one-node binary `leader0-node-single` and the export's compactor beside the nodes, `leader0-export-compactor` |
+| `crates/tables` | `leader0-tables`: the export's Parquet files as they are written (`writer`), read back by other engines in CI (`engines.py`) |
 | `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` (the clustered one is `leader0-node-core-agents`, `crates/cluster` with its feature `agents`) |
 | `crates/gateway` | `leader0-gateway`: the tenants' door to the nodes, in the nodes' frames, over HTTP and to Kafka clients; who may do what is its `admit::Admit` hook (`admit::Operator`: the operator's tokens) |
 | `crates/otlp`, `crates/proxy`, `crates/durable`, `crates/agents` | the gateway's products, each an `http::Adapter`: OTLP/HTTP, the model providers' proxy, Durable Streams, and MCP (with its tasks) and A2A; their tests open doors with leader0-gateway's `testkit` feature |

@@ -340,6 +340,21 @@ jobs:
       # (the suites' binaries, tags and Python packages are the script's: a run by hand is this one)
       - run: scripts/acceptance.py ${{ matrix.suite }}
 
+  # The export's Parquet files (crates/tables) read by engines that are not ours, each beside
+  # the `parquet` crate's file of the same rows
+  engines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with: { save-if: "${{ github.ref == 'refs/heads/main' }}", shared-key: engines }
+      - run: mkdir "$RUNNER_TEMP/files" && LEADER0_ENGINES=$RUNNER_TEMP/files cargo test --locked -p leader0-tables --test writer -- --ignored
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/engines"
+          "$RUNNER_TEMP/engines/bin/pip" install duckdb==2.0.1 pyarrow==27.0.0 deltalake==1.7.0 pyspark==4.3.0
+          "$RUNNER_TEMP/engines/bin/python" crates/tables/engines.py "$RUNNER_TEMP/files" duckdb pyarrow delta-rs spark
+
   # The tools that need configuration only (integrations/config-suite): each at a pinned
   # version, run as docs/integrations/ prints it against `leader0-gateway-community dev`, and
   # what it sent read back.
