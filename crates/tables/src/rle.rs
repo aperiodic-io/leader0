@@ -57,3 +57,33 @@ fn pack<T: Copy + Into<u32>>(out: &mut Vec<u8>, group: &[T], width: u32) {
         }
     }
 }
+
+#[cfg(test)]
+mod props {
+    use super::*;
+
+    /// Why (mutants): any split into runs and packed groups reads back, and the wrong one is a
+    /// larger file: eight alike or more, or what is left, are one run, the rest packed by eights
+    /// up to the next.
+    #[test]
+    fn eight_alike_are_a_run_and_the_rest_are_packed() {
+        let of = |values: &[u32]| {
+            let mut out = vec![];
+            put(&mut out, values, 1);
+            out
+        };
+        let mixed = [0, 1, 0, 1, 0, 1, 0, 1];
+        assert_eq!(of(&[1; 3]), [3 << 1, 1]);
+        assert_eq!(
+            of(&[&[1; 8][..], &[0, 1, 0]].concat()),
+            [8 << 1, 1, 3, 0b010]
+        );
+        assert_eq!(of(&[&[1; 7][..], &[0]].concat()), [3, 0x7f]);
+        assert_eq!(of(&[mixed, [1; 8]].concat()), [3, 0xaa, 8 << 1, 1]);
+        assert_eq!(of(&[mixed, mixed].concat()), [2 << 1 | 1, 0xaa, 0xaa]);
+        assert_eq!(
+            of(&[&mixed[..], &[1; 7], &[0]].concat()),
+            [2 << 1 | 1, 0xaa, 0x7f]
+        );
+    }
+}

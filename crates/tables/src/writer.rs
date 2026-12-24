@@ -797,3 +797,24 @@ fn bound(v: &[u8], text: bool, most: bool) -> Option<(Vec<u8>, bool)> {
     };
     cut.map(|cut| (cut, false))
 }
+
+#[cfg(test)]
+mod props {
+    use super::*;
+
+    /// Why (mutants): a list that is there, an empty one and none are told apart by its first
+    /// cell alone, and a cell too many is a row's item that no one wrote.
+    #[test]
+    fn a_list_s_cells_say_whether_it_is_there() {
+        let of = |items: Option<Vec<Option<i32>>>, nulls| -> Vec<(u8, u8, Option<i32>)> {
+            Cell::items(items.map(Vec::into_iter), 1, nulls)
+                .map(|c| (c.rep, c.def, c.value))
+                .collect()
+        };
+        assert_eq!(of(None, true), [(0, 0, None)]);
+        assert_eq!(of(Some(vec![]), true), [(0, 1, None)]);
+        let two = || Some(vec![Some(7), None]);
+        assert_eq!(of(two(), true), [(0, 3, Some(7)), (1, 2, None)]);
+        assert_eq!(of(Some(vec![Some(7)]), false), [(0, 2, Some(7))]);
+    }
+}

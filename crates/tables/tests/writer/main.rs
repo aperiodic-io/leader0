@@ -357,6 +357,11 @@ mod props {
             ..O
         };
         assert_eq!(kinds(&one(Kind::Long, false, same, untried).0), [PLAIN]);
+        // (four of five values, eight bytes each, are less than the five)
+        let few = [0, 1, 2, 3, 3]
+            .map(|n| Datum::Double(f64::from(n).to_bits()))
+            .to_vec();
+        assert_eq!(kinds(&one(Kind::Double, false, few, O).0), [D, INDEXED]);
         // (of booleans never: Spark and pyarrow refuse the file, though the library reads it)
         let same = vec![Datum::Bool(true); 100];
         assert_eq!(kinds(&one(Kind::Bool, false, same, O).0), [PLAIN]);
