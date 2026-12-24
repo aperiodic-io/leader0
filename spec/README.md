@@ -1104,6 +1104,8 @@ up (`Store::release`).
 | `MC_move_fanout_newest_only` | rule `joint_fanout` off (a node takes a batch by its newest list only: the code before it) | expects `AcksDuringMove` to fail: a and b take no batch, and `joint_ack`'s count by {a, b} waits for the settle |
 | `MC_move_fanout_norecompare` | `joint_fanout` with `recompare` off | expects `AckedDurable` to fail: a leaving node gives up, on its earlier vouches, a batch fanned out to it after them |
 | `MC_move_end_settle_early` | rule `settle_waits` off | expects it to fail: d settles while a, b, c go by the old list, then acknowledges by the new one alone |
+| `MC_move_end_one_version` | {a, b, c}, then two lists the operator gave one version, {a, b, c} and {b, c, d}; rule `by_rank` off (a settle compares the lists by that version, not by their `rank`: `Said::as_new_as`) | expects `EndCoversAckedMoved` to fail |
+| `MC_move_end_one_version_ranked` (nightly) | the same lists, rule `by_rank` on | `EndCoversAckedMoved`: 38,036,220 distinct states |
 | `MC_move_end_forget_any` | rule `forget_dropped` off (any node down is forgotten) | expects it to fail: a node still on a list is forgotten, and a settle no longer waits for it |
 | `MC_move_end_no_look` | rule `restart_looks` off | expects it to fail: a node forgotten when the list dropped it comes back on its old list and answers by it |
 | `MC_move_end_cut` | partitions (a node cut off is up and answers readers on its side, heard by no other node), and forgetting | expects `EndCoversAckedMoved` to fail: the partition case below |
@@ -1303,6 +1305,8 @@ the newest list is down: one at a time still.
 | `MC_replace_heals_unsettled` | the same with Waits on | `Heals`: 357,358 distinct states, 0.4 s |
 | `MC_replace_unsettled` | Waits on, 4 nodes, copies 2, acks at 2, a death at any time, a stop and a cut-off | `AckedKept`, `FloorKept`, `OneAtATime`, `NoReAdd`, `VersionUp`, `SettledHandedOff` (a node that settled holds nothing its list takes from it), `GivenSettled` (a list is given only once each node that stays has settled under the one before, or waits only for the node gone): 12,090,090 distinct states, 25 s. The node dropped while the others waited for it (its log not yet followed, a hand-off to it not done) takes no acknowledged batch with it: one of `Ack` of them still holds it |
 | `MC_replace_clears_after` | ClearsFirst off (a node clears its settled flag after it takes a list, not before: `Node::adopt_list`), the bounds of `MC_replace_unsettled` | expects `GivenSettled` to fail |
+| `MC_replace_waits_kept` | WaitsAnew off (a node that takes a list says it waits for whom it waited under the one before, till a pass under this one: `Node::adopt_list`, `Node::waited`), and the operator may give the newest list again; the bounds of `MC_replace_unsettled` | expects `GivenSettled` to fail |
+| `MC_replace_given_again` | the same with WaitsAnew on and no cut-off | the invariants of `MC_replace_unsettled`: 1,409,342 distinct states |
 | `MC_replace_unlooked` | Looks off (a node settles with streams in hand that its list takes from it), the bounds of `MC_replace_unsettled` | expects `SettledHandedOff` to fail |
 
 What the model settled before the code:
@@ -1319,6 +1323,9 @@ What the model settled before the code:
   holds as it settles; the code looks once a list, in the first hand-off pass after the node took it, and
   `Node::record_handed_off` records no settle before that look
   (`a_node_settles_only_once_it_looked_at_what_it_holds`).
+- **What a node says it waits for is of its last passes (rule `waits_anew`).** The model reads the state as
+  the leader looks; the code says whom its last repair and hand-off pass under this list waited for, and
+  itself before them (a list just taken, a start). A batch written since that pass is in neither.
 - **Settle is "settled, or waits only for the node gone" (rule `waits`).** A node settles once
   it followed every peer and handed off to each, so one killed before its peers settled
   holds them unsettled until it is replaced, and Settle held its replacement until they
