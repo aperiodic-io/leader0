@@ -50,6 +50,7 @@ mod props_lists {
                 .collect(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         })
     }
 
@@ -95,6 +96,51 @@ mod props_lists {
                 (&grouped, &with(new))
             ));
         }
+    }
+
+    /// Why: the nodes' keys place nothing. A node that took a list which only gives keys for a
+    /// new placement would follow every peer's log again from its start, on every node, at each
+    /// key an operator gives or revokes.
+    #[test]
+    fn a_list_that_only_gives_keys_gives_no_node_a_stream() {
+        let nodes: Vec<Member> = (0..3)
+            .map(|id| Member {
+                group: None,
+                id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://h{id}:1"),
+            })
+            .collect();
+        let mut without = Rules {
+            zones: false,
+            groups: vec![],
+            scheme: 0,
+            target_copies: 2,
+            copies: Default::default(),
+            owned: Default::default(),
+            keys: Default::default(),
+        };
+        without.scheme = without.scheme_of();
+        let mut with = without.clone();
+        with.keys.insert("1".into(), "ab".repeat(32));
+        with.scheme = with.scheme_of();
+        assert!(gains_none(0, (&nodes, &without), (&nodes, &with)));
+        assert!(gains_none(0, (&nodes, &with), (&nodes, &without)));
+        // (nor in a list of placement groups, where a list with the first groups does)
+        let mut grouped = nodes.clone();
+        grouped.iter_mut().for_each(|n| n.group = Some(0));
+        for zones in [true, false] {
+            for r in [&mut without, &mut with] {
+                r.groups = vec![Group { id: 0, weight: 3 }];
+                r.zones = zones;
+                r.scheme = r.scheme_of();
+            }
+            assert!(gains_none(0, (&grouped, &without), (&grouped, &with)));
+            assert!(gains_none(0, (&grouped, &with), (&grouped, &without)));
+        }
+        let mut before = with.clone();
+        before.groups.clear();
+        assert!(!gains_none(0, (&nodes, &before), (&grouped, &with)));
     }
 
     proptest! {
@@ -300,6 +346,7 @@ mod props_lists {
                 copies: [("scratch/*".to_string(), copies)].into_iter().collect(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             };
             assert_eq!(all_hold(true, &nodes, &r), want, "class copies={copies}");
         }
@@ -2073,18 +2120,22 @@ mod props_since {
         }
 
         /// Why: a list's groups say where its streams are: lost from any list a record keeps, the
-        /// node would look for them on the wrong nodes. And a scheme to come, in any of them, is
+        /// node would look for them on the wrong nodes; without its nodes' keys it would name its
+        /// peers a list none of them had. And a scheme to come, in any of them, is
         /// refused by name: read, the record would lose what the scheme adds.
         #[test]
-        fn a_placement_keeps_the_groups_of_each_of_its_lists_and_refuses_an_unknown_scheme(
-            now: bool, since: bool, forgot: bool,
+        fn a_placement_keeps_the_groups_and_keys_of_each_of_its_lists_and_refuses_an_unknown_scheme(
+            now: (bool, bool), since: (bool, bool), forgot: (bool, bool),
         ) {
             let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
-            let listed = |grouped: bool| {
+            let listed = |(grouped, keyed): (bool, bool)| {
                 let group = grouped.then_some(4);
                 let nodes = [0, 1, 40].map(|id| Member { group, ..member(id) }).into();
                 let mut rules = Rules { target_copies: 2, ..cfg.rules() };
                 rules.groups = group.map(|id| crate::proto::Group { id, weight: 3 }).into_iter().collect();
+                if keyed {
+                    rules.keys.insert("0".into(), "00".repeat(32));
+                }
                 rules.scheme = rules.scheme_of();
                 Listed { version: 6, nodes, rules }
             };
@@ -3261,6 +3312,7 @@ mod model_settle_order {
             member: m.member,
             peers: m.peers.clone(),
             all_hold: m.all_hold,
+            keys: m.keys.clone(),
             placed: Default::default(),
             ask_key: m.ask_key,
         });
@@ -6555,6 +6607,7 @@ mod props_audit {
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             },
         };
         assert!(
@@ -6681,6 +6734,7 @@ mod model_replace {
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         }
     }
 
@@ -9795,6 +9849,12 @@ mod props_relay {
 
     /// Two nodes over TCP, stream "big" on one of them (one copy): the other relays its feeds.
     async fn two() -> (tempfile::TempDir, Vec<Arc<Node>>, Vec<std::net::SocketAddr>) {
+        two_with(|_| {}).await
+    }
+
+    async fn two_with(
+        with: impl Fn(&mut NodeConfig),
+    ) -> (tempfile::TempDir, Vec<Arc<Node>>, Vec<std::net::SocketAddr>) {
         let dir = tempfile::tempdir().unwrap();
         let (mut held, mut addrs) = (vec![], vec![]);
         for _ in 0..2 {
@@ -9821,6 +9881,7 @@ mod props_relay {
                 ..Default::default()
             };
             c.streams.insert("big".into(), one);
+            with(&mut c);
             let node = Node::open(c).await.unwrap();
             node.spawn_listeners().await.unwrap();
             nodes.push(node);
@@ -9921,6 +9982,111 @@ mod props_relay {
         // the next link dialed takes the place of the one no feed holds
         let (_c3, _f3) = open(1).await;
         until(&[1, 1], "a link no feed holds is kept").await;
+    }
+
+    /// Why (NodeKeys, `closes` and `asks`): a feed this node relayed from a node whose key was
+    /// taken out of the list went on, as did new feeds of the same client over the link it had:
+    /// the client was given what a revoked machine said. Its feeds end, and it is asked for none.
+    /// Another key's change ends none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relayed_feed_ends_with_the_key_of_the_node_it_is_of() {
+        use crate::node_key::NodeKey;
+        let own: Vec<String> = (0..2).map(|_| NodeKey::generate().unwrap()).collect();
+        let (_dir, nodes, addrs) = two_with(|c| {
+            (c.node_key, c.require_node_keys) = (Some(own[c.id as usize].clone()), true);
+        })
+        .await;
+        let holder = (0..2).find(|&i| nodes[i].holds("big")).unwrap();
+        let relay = 1 - holder;
+        let t = Duration::from_secs(10);
+        let member = |id: usize| Member {
+            group: None,
+            id: id as u32,
+            domain: ["a", "b"][id].into(),
+            addr: format!("tcp://{}", addrs[id]),
+        };
+        let list = |keys: &[usize]| {
+            let mut rules = nodes[0].members().rules.clone();
+            let public = |&i: &usize| (i.to_string(), NodeKey::parse(&own[i]).unwrap().public());
+            rules.keys = keys.iter().map(public).collect();
+            rules.scheme = rules.scheme_of();
+            rules
+        };
+        let all = vec![member(0), member(1)];
+        for n in &nodes {
+            n.adopt_list(1, all.clone(), list(&[0, 1])).await.unwrap();
+        }
+        let at = format!("tcp://{}", addrs[relay]).parse().unwrap();
+        let c = crate::transport::connect(&at, t).await.unwrap();
+        let hello = Hello {
+            token: "tok".into(),
+            node_id: None,
+            incarnation: None,
+            protocol: None,
+        };
+        let hello = serde_json::to_vec(&hello).unwrap().into();
+        c.call(Kind::Hello, hello, t).await.unwrap();
+        let one = Subscribe {
+            stream: "big".into(),
+            cursor: vec![],
+        };
+        let one = Bytes::from(serde_json::to_vec(&one).unwrap());
+        let many = SubscribeMany {
+            add: vec!["big".into()],
+            ..Default::default()
+        };
+        let many = Bytes::from(serde_json::to_vec(&many).unwrap());
+        let mut feeds = vec![
+            c.subscribe(Kind::Subscribe, one.clone(), 16).await.unwrap(),
+            c.subscribe(Kind::SubscribeMany, many, 16).await.unwrap(),
+        ];
+        // (a feed of several streams starts at what comes after its answer)
+        let f = tokio::time::timeout(t, feeds[1].recv()).await;
+        assert_eq!(f.unwrap().unwrap().kind, Kind::ControlResp);
+        // (each is relayed: an event of the stream comes by both)
+        let log = LogId {
+            stream: "big".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        for seq in 0..3 {
+            if seq == 1 {
+                // (keys that change, and not that node's: the feeds go on)
+                let took = nodes[relay]
+                    .adopt_list(2, all.clone(), list(&[holder]))
+                    .await;
+                assert!(took.unwrap());
+            }
+            let b = Batch::encode(&log, seq, &[(1, &b"x"[..])]).unwrap();
+            let f = Frame::new(Kind::Append, 1, encode_append(1, &b));
+            let ack = parse_frame_ack(&nodes[holder].handle(f, Ident::Client).await.unwrap());
+            assert!(ack.unwrap().is_success());
+            for rx in &mut feeds {
+                loop {
+                    let f = tokio::time::timeout(t, rx.recv()).await.unwrap().unwrap();
+                    assert_ne!(f.kind, Kind::Error, "{:?}", f.body);
+                    if f.kind == Kind::Push && !f.body.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        let took = nodes[relay].adopt_list(3, all, list(&[relay])).await;
+        assert!(took.unwrap());
+        feeds.push(c.subscribe(Kind::Subscribe, one, 16).await.unwrap());
+        for (i, mut rx) in feeds.into_iter().enumerate() {
+            let ended = async {
+                while let Some(f) = rx.recv().await {
+                    if f.kind == Kind::Error {
+                        return String::from_utf8_lossy(&f.body).into_owned();
+                    }
+                }
+                "closed".into()
+            };
+            let ended = tokio::time::timeout(t, ended).await;
+            assert!(ended.is_ok(), "feed {i} goes on from a node with no key");
+        }
+        assert!(!c.is_closed(), "the client's own connection stays");
     }
 }
 
@@ -10441,6 +10607,7 @@ mod model_settle_follow {
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         };
         assert!(
             node.adopt_list(1, nodes.clone(), rules.clone())
@@ -10935,6 +11102,7 @@ pub(crate) fn list_answer() -> Bytes {
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         },
         settled: true,
         waits: vec![],
@@ -11324,6 +11492,7 @@ mod props_counted {
                 target_copies: 2,
                 copies: Default::default(),
                 owned: Default::default(),
+                keys: Default::default(),
             };
             let list = Listed {
                 version: 1,

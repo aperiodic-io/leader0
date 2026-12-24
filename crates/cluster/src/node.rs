@@ -51,6 +51,8 @@ struct Members {
     placed: placed::Placed,
     /// How the list places streams: its own word, or the config's for the config's list.
     rules: Rules,
+    /// The keys of `rules`, as read (`keys_of`).
+    keys: HashMap<u32, [u8; 32]>,
     /// Every node of the list, this one included if it is in it.
     nodes: Vec<Member>,
     /// This node's failure domain in the list (its config's, if the list leaves it out).
@@ -163,7 +165,7 @@ type Listed = crate::proto::ListBefore;
 
 /// The one format a node writes and reads of its placement (`PlacementFile`): any other release's
 /// is refused by name, never read short. 9: of each settle, the nodes it was without (`Forgot`),
-/// and a list's placement groups (`Rules::groups`). 7 is another's.
+/// and a list's placement groups (`Rules::groups`) and nodes' keys (`Rules::keys`).
 const PLACEMENT_FORMAT: u8 = 9;
 
 /// A hand-off's peer that did not answer (`Node::waits`).
@@ -406,9 +408,11 @@ fn gains_none(id: u32, old: (&[Member], &Rules), new: (&[Member], &Rules)) -> bo
     let same = |o: &Member, n: &Member| (n.id, &n.domain, n.group) == (o.id, &o.domain, o.group);
     let kept = |o: &Member| new.0.iter().any(|n| same(o, n));
     let was_in = old.0.iter().any(|n| n.id == id);
+    // (the nodes' keys place nothing: not the scheme, which says a list has some)
     let alike = |r: &Rules| {
+        let grouped = !r.groups.is_empty();
         let copies = (r.target_copies, r.copies.clone());
-        (r.scheme, r.zones, copies, r.owned.clone())
+        (grouped, r.zones, copies, r.owned.clone())
     };
     // (each group there was is there still: the node's own no heavier, no other lighter)
     let weighs = |o: &Group| {
@@ -626,6 +630,22 @@ fn all_hold(me: bool, nodes: &[Member], rules: &Rules) -> bool {
     true
 }
 
+/// The keys a list gives (`Rules::keys`): each id once, and no key to two ids, or one node could
+/// say it is the other.
+fn keys_of(rules: &Rules) -> Result<HashMap<u32, [u8; 32]>> {
+    let mut keys = HashMap::new();
+    for (id, k) in &rules.keys {
+        let n = id.parse::<u32>().ok().filter(|n| n.to_string() == *id);
+        let n = n.with_context(|| format!("a key of {id:?}, which is no node's id"))?;
+        let k = crate::node_key::public(k).with_context(|| format!("node {id}"))?;
+        if let Some((other, _)) = keys.iter().find(|(_, v)| **v == k) {
+            bail!("nodes {other} and {n} are given one key");
+        }
+        keys.insert(n, k);
+    }
+    Ok(keys)
+}
+
 impl Members {
     fn new(
         cfg: &NodeConfig,
@@ -637,6 +657,7 @@ impl Members {
         // (a list says the scheme its rules are of, or it is not one this node can read)
         rules.known().map_err(anyhow::Error::msg)?;
         crate::placement::check(&nodes, &rules).map_err(anyhow::Error::msg)?;
+        let keys = keys_of(&rules)?;
         let none = rules.target_copies == 0 || rules.copies.values().any(|&c| c == 0);
         anyhow::ensure!(!none, "a stream on no node: 0 copies");
         // (as many domains as the list has, at most: copies past them ask for them all)
@@ -660,6 +681,7 @@ impl Members {
             version,
             placed: Default::default(),
             rules,
+            keys,
             domain: me.map_or(&cfg.domain, |n| &n.domain).clone(),
             member: me.is_some(),
             peers: peers_of(cfg, &nodes, have)?,
@@ -1693,6 +1715,7 @@ impl<T: Tenancy> NodeOf<T> {
         // with none is a test's: they share one)
         let key = (tx.meter().map_or(0, |m| m.id()), p.cfg.id);
         // (the first feeds come at once: they wait for one dial, not each dial one)
+        self.has_key(p.cfg.id)?;
         let slot = self.relays.lock().entry(key).or_default().clone();
         let mut link = slot.lock().await;
         if let Some(c) = link.upgrade().filter(|c| !c.is_closed()) {
@@ -1724,6 +1747,7 @@ impl<T: Tenancy> NodeOf<T> {
         tx: Out,
     ) {
         self.forwarded.fetch_add(1, Ordering::Relaxed);
+        let mut rekeyed = self.local.rekeyed.subscribe(); // (before the look at the list's keys)
         let mut end = format!("none of stream {stream:?}'s nodes took the feed");
         for p in self.holders(stream) {
             let Ok(c) = self.relay_link(&p, &tx).await else {
@@ -1738,6 +1762,11 @@ impl<T: Tenancy> NodeOf<T> {
                 // the feeds on its node)
                 let f = tokio::select! {
                     f = rx.recv() => Some(f),
+                    // (NodeKeys rule `closes`: a node whose key is out of the list feeds no one)
+                    _ = rekeyed.changed() => match self.has_key(p.cfg.id) {
+                        Ok(()) => None,
+                        Err(_) => break,
+                    },
                     _ = tx.closed() => return,
                     () = key_asked_again(ident) => None,
                 };
@@ -1789,6 +1818,7 @@ impl<T: Tenancy> NodeOf<T> {
         mut changes: tokio::sync::mpsc::Receiver<SubscribeMany>,
     ) -> Option<String> {
         self.forwarded.fetch_add(1, Ordering::Relaxed);
+        let mut rekeyed = self.local.rekeyed.subscribe(); // (before the look at the list's keys)
         // each node's pipe: its connection, and the feed's req_id on it
         let mut pipes: HashMap<u32, (RpcClient, u64)> = HashMap::new();
         // Limitation: a route per stream added while its pipe lives (`route_kept`), so a feed that
@@ -1866,6 +1896,11 @@ impl<T: Tenancy> NodeOf<T> {
                     continue;
                 }
                 f = from.recv() => Some(f.expect("a sender: `from_tx`")),
+                // (NodeKeys rule `closes`, as for one stream)
+                _ = rekeyed.changed() => match pipes.keys().find(|p| self.has_key(**p).is_err()) {
+                    Some(p) => return Some(format!("node {p} ended the feed of its streams")),
+                    None => None,
+                },
                 _ = tx.closed() => return None,
                 () = key_asked_again(ident) => None,
             };
@@ -2794,10 +2829,14 @@ impl<T: Tenancy> NodeOf<T> {
             self.followed.store(false, Ordering::Release);
         }
         tracing::info!(version, nodes = new.nodes.len(), "adopted a list of nodes");
+        let rekeyed = new.keys != old.keys;
         // (before the list, which an answer reads first: Replace rule `clears_first`)
         self.handed_off.store(false, Ordering::Release);
         // (and it looks at what it holds under it: `hand_off` takes both as one)
         self.go_by(new, || self.look.store(true, Ordering::Release));
+        if rekeyed {
+            self.local.rekeyed.send_replace(());
+        }
         // a batch counted below target for a node that is no longer one of its stream's:
         // that node is sent nothing of it any more, and will not confirm it
         self.under.lock().retain(|log, m| {
@@ -4273,6 +4312,10 @@ impl<T: Tenancy> ext::Ext for NodeOf<T> {
 
     fn holds(&self, stream: &str) -> bool {
         Self::holds(self, stream)
+    }
+
+    fn peer_key(&self, id: u32) -> Option<[u8; 32]> {
+        self.members().keys.get(&id).copied()
     }
 
     fn majority(&self) -> u8 {

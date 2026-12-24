@@ -2185,6 +2185,49 @@ Not built, in the order they are worth building:
 9. **A control-plane state past one message** (`control::MAX_STATE_BYTES`, a snapshot sent in parts):
    more tenants than it holds are for another cluster.
 
+## A key for each node
+
+Whoever holds the peers' token may say it is any node. With keys, a peer is the node whose key signed
+its hello (`crates/node/src/node_key.rs`; NodeKeys, crates/models/src/node_keys.rs).
+
+- `leader0-node node-key` makes a key: `node_key` goes in that node's config, `public` in the list.
+- The list of nodes gives each id's public key (`Rules::keys`, `"keys": {"0": "..."}` in the file
+  `place` reads). A file that names none keeps the keys the nodes go by, and is refused if they go by
+  different ones. A list with a node and not its key is refused without `--force`: nodes with
+  `require_node_keys` would refuse that node, and not settle. A list with keys is of scheme 4, with
+  placement groups or without; of scheme 5 if its streams are spread over zones too.
+- A hello says an id; if the list has a key for it, the hello must be signed with that key, for the
+  node it is sent to (Ed25519). The token alone is refused for that id, and a hello one node was
+  sent opens nothing at another.
+- **To revoke a node** ([runbook](runbooks/revoke-a-node-key.md)), give a list without its key, and
+  without it among the nodes, so its streams get other nodes. Each node with `require_node_keys` that
+  goes by the list refuses it, closes its connections and the feeds relayed from it, sends it nothing
+  and takes none of its answers; a node that has not heard the list yet still takes it, up to a repair
+  pass after it reaches one that has. A node that is only taken out of the nodes keeps its key while
+  it hands its streams off: give a list without the key once it has.
+- `require_node_keys` refuses a peer whose id has no key. Until it is set, the peers' token still
+  makes a peer of any such id, a revoked node's among them.
+
+To adopt it, each step on every node before the next: a version that knows keys; `node_key` (a
+rolling restart); a list with every node's key; `require_node_keys` (a rolling restart).
+
+Limits.
+- The config of a node also holds the clients' `token`, which can do all an operator can, a list
+  with other keys included. **Until `token` is changed on every node, revoking a key protects
+  nothing from someone who took the machine**: take its key out, then change `token` (and `peer_token`).
+- Until its key is out of the list a node is trusted as any is, with the lists it passes on too: see
+  that every node goes by the list you gave (`place` says so).
+- A node started on an empty directory trusts the `peers` of its config until it has a list with keys:
+  a revoked node left among them is sent `peer_token`, and may give it a list of its own. Take it out
+  of every config first.
+- A replacement the cluster does itself (`replace_after_ms`) while you give the list may come out as
+  the list of that version, with the revoked key. See that every node goes by yours.
+- A key says who a peer is, not that the connection is private: without TLS, whoever can read the
+  network can send a hello it saw again, to the same node, as it could the token, and may do so
+  until that key is changed. The key signs the two ids alone, not the rest of the hello.
+- A node with `require_node_keys` that has no list yet (a new, empty one) takes no peer until it has
+  one, from `place` or from a peer it dials.
+
 ## Upgrading and rolling back
 
 A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
