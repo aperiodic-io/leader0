@@ -1271,6 +1271,7 @@ impl<T: Tenancy> NodeOf<T> {
         let end = |stream: &str| Control::CursorAt {
             stream: stream.into(),
             time_ms: u64::MAX,
+            settled: false,
         };
         // (a client's delete is served by one of the stream's nodes: `serve`)
         let peers = self.holders(stream);
