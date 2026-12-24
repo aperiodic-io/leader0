@@ -199,9 +199,9 @@ pub struct Mesh {
     pub unread: Option<(Arc<MeshClient>, leader0_wire::client::Many)>,
     /// That client reading its feed slowly: what stops it, and the batches it read.
     pub slow: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<u64>)>,
-    /// How long half of the followed stream's batches took to reach the feed, as last
-    /// measured (catch-up.feature).
-    pub followed_median: Option<Duration>,
+    /// How long half of the followed stream's batches took to reach the feed, and 99 of every
+    /// 100, as last measured (catch-up.feature).
+    pub followed: Option<(Duration, Duration)>,
     /// Set while the subscribers told to wait do not read (`a subscriber on node N that does
     /// not read until told to`).
     pub subs_wait: Arc<AtomicBool>,
@@ -4760,11 +4760,20 @@ pub async fn reads_slowly(w: &mut Mesh, n: u64) {
 /// raises this latency by 2 to 3.9 ms, too near a busy runner to fail here every time:
 /// `leader0-node`'s `a_cursor_read_is_read_off_the_thread_that_serves` fails on it. A median
 /// does not see stalls of under half the batches; the 99th percentile sees those of over 1 in
-/// 100 that are longer than the step's bound.
+/// 100 that are longer than the step's bound. That bound may also be a ratio of the feed alone's:
+/// 50 ms was crossed on CI (69 to 88 ms, four times) with nothing saying what the feed did without
+/// the reader, and never here (5 to 10 ms). The failure now says both.
 #[then(
-    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
+    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?: or (\d+) times as long as before the reader, whichever is more)?(?:, and half of them within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
 )]
-pub async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String, us: String) {
+pub async fn followed_within_p99(
+    w: &mut Mesh,
+    secs: u64,
+    ms: u64,
+    p99_times: String,
+    times: String,
+    us: String,
+) {
     let writer = w.client();
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let (stream, seq) = streams.first_mut().unwrap();
@@ -4804,23 +4813,28 @@ pub async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String
         );
     }
     took.sort();
-    let median = took[took.len() / 2];
+    let (median, p99) = (took[took.len() / 2], took[took.len() * 99 / 100]);
     // (none: the feed alone, measured as what the next is held to)
     if let (Ok(times), Ok(us)) = (times.parse::<u32>(), us.parse::<u64>()) {
-        let before = w.followed_median.expect("measured before the reader");
+        let before = w.followed.expect("measured before the reader").0;
         let bound = (before * times).max(before + Duration::from_micros(us));
         assert!(
             median <= bound,
             "half of them within {median:?}, against {before:?} before (at most {bound:?})"
         );
     }
-    w.followed_median = Some(median);
-    let p99 = took[took.len() * 99 / 100];
+    let ms = Duration::from_millis(ms);
+    let bound = p99_times.parse::<u32>().map_or(ms, |times| {
+        ms.max(w.followed.expect("measured before the reader").1 * times)
+    });
     assert!(
-        p99 <= Duration::from_millis(ms),
-        "the 99th percentile: {p99:?} of {}",
-        took.len()
+        p99 <= bound,
+        "the 99th percentile: {p99:?} of {} (at most {bound:?}), half within {median:?}; (half, \
+         99 of 100) measured before: {:?}",
+        took.len(),
+        w.followed,
     );
+    w.followed = Some((median, p99));
 }
 
 #[then(regex = r"^every one of their appends was acknowledged within (\d+) seconds$")]
