@@ -75,7 +75,7 @@
 //!   of the stream's earlier ones (`Node::forgot_none_of`), till enough of them are back and
 //!   handed off what they held. Off, it promises, and the claim misses what they acknowledged.
 //! - `asks_owned` (only with `away`): a node that settles asks each node it hears which owned
-//!   streams it knows, and takes copies of those as of the ones it knows itself. Off, as the code
+//!   streams it has an owner's log of, and takes copies of those as of the ones it knows itself. Off, as the code
 //!   was, it learns of a stream by following its batches alone: of one whose every batch retention
 //!   took it takes no copy, and promises a claim that numbers over them (with `trims`).
 //! - `older_marks` (only with `dies`): a node whose copy names a newer log, one that goes on from
@@ -294,7 +294,9 @@ impl OwnedSettle {
     /// Whether node `n` takes copies of the stream as it settles, having heard `from`: it knows it,
     /// follows a batch of it, or hears of it (`asks_owned`).
     fn learns(&self, s: &State, n: usize, from: u8) -> bool {
-        let hears = |m: usize| s.nodes[m].batch || self.r.asks_owned && self.knows(s, m);
+        let older = |m: usize| self.old & !self.away & 1 << m != 0 && !s.nodes[m].released;
+        let logged = |m: usize| older(m) || s.nodes[m].log;
+        let hears = |m: usize| s.nodes[m].batch || self.r.asks_owned && logged(m);
         self.away == 0 || self.knows(s, n) || nodes(from).any(hears)
     }
 
@@ -1057,9 +1059,9 @@ mod tests {
     /// `cargo test --release -p leader0-models -- --include-ignored`).
     const BIG: [(&str, usize); 20] = [
         ("owned_settle/MC_owned_settle_away_trimmed", 191098),
-        ("owned_settle/MC_owned_settle_away_trimmed_replace", 2574492),
+        ("owned_settle/MC_owned_settle_away_trimmed_replace", 2590984),
         ("owned_settle/MC_owned_settle_away_even", 845188),
-        ("owned_settle/MC_owned_settle_away_replace", 743158),
+        ("owned_settle/MC_owned_settle_away_replace", 748602),
         ("owned_settle/MC_owned_settle_dies_trimmed", 373127),
         ("owned_settle/MC_owned_settle_dies_ckpt", 440913),
         ("owned_settle/MC_owned_settle_dies_older_refused", 222492),

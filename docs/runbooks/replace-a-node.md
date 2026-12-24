@@ -145,3 +145,5 @@ nodes up. If it waits:
 - It was down while the other nodes of its list were replaced for good, and a list took it back: stop
   it, and start it empty. What they acknowledged is on the nodes that replaced them; its own old copy
   is of no use, and till it is gone the stream's owner waits for the lost nodes too.
+- It started empty on a config that still names nodes replaced since: it may wait for them over a stream
+  a peer promised to a claim that failed. Stop it, bring its `peers` up to date (4), and start it empty.

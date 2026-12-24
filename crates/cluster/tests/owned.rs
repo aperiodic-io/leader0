@@ -2469,6 +2469,50 @@ mod model_owner_dropped {
         }
     }
 
+    /// Why (OwnedSettle rule `asks_owned`): a claim that failed leaves its promise on a node, and
+    /// no owner's log. A node that joins and took that for an owned stream would wait for half of
+    /// the nodes its config places it on, lost ones among them, and never settle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_promise_no_owner_followed_up_keeps_no_joining_node_from_settling() {
+        let mut c = cluster_of(5, 3).await;
+        // (its nodes by node 4's config, a list of all five, are the three gone or new to it)
+        let all: Vec<(u32, &str)> = (c.cfgs.iter()).map(|c| (c.id, c.domain.as_str())).collect();
+        let lost = |s: &String| {
+            let on = leader0_cluster::placement::nodes_of(s, &all, 3);
+            on.contains(&1) && on.contains(&2)
+        };
+        let stray = (0..).map(|i| format!("o/stray{i}")).find(lost).unwrap();
+        // (it hears its peers have no fence for it to take, before there is one)
+        c.nodes[4].repair_pass().await;
+        c.nodes[4].shutdown().await;
+        for i in 0..4 {
+            adopt_owning(&c, i, 1, &[0, 1, 2]).await;
+        }
+        settle(&c, &[0, 1, 2, 3]).await;
+        let promise = Control::Promise {
+            stream: stray,
+            epoch: 1,
+        };
+        let f = Frame::new(
+            Kind::Control,
+            1,
+            serde_json::to_vec(&promise).unwrap().into(),
+        );
+        let peer = leader0_cluster::node::Ident::Peer(1, 0);
+        c.nodes[0].local.handle(f, peer).await.unwrap();
+        for i in 0..4 {
+            adopt_owning(&c, i, 2, &[0, 1, 3]).await;
+        }
+        settle(&c, &[0, 1, 2, 3]).await;
+        c.nodes[1].shutdown().await;
+        c.nodes[2].shutdown().await;
+        reopen(&mut c, 4).await;
+        for i in [0, 3, 4] {
+            adopt_owning(&c, i, 3, &[0, 3, 4]).await;
+        }
+        settle(&c, &[0, 3, 4]).await;
+    }
+
     /// Why (OwnedConfig rule `forget_refuses`): a node struck off in memory alone would be
     /// forgotten again by a restart. One whose placement does not write strikes none: it says
     /// so, still names it, and after its restart meets the node that is back and writes it.

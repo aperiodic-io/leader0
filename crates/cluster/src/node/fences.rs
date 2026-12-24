@@ -2,7 +2,8 @@
 //! no more of its plain writers' batches (`Copy::fence`), lost its disk and came back forgot the
 //! promise, and acknowledged such a batch beside the owner (crates/models/src/owned_writer.rs,
 //! `MC_owned_writer_wiped_promised_unasked`). It asks its peers for theirs first (rule
-//! `empty_asks`): a claim was promised by every one of the stream's nodes.
+//! `empty_asks`): a claim was promised by every one of the stream's nodes. A node that settles asks
+//! the same of its peers, for the streams it has no word of (`Node::pull_copies`).
 
 use super::*;
 

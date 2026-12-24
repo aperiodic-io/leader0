@@ -206,11 +206,11 @@ handed one that as many nodes were told of as an acknowledgement needs).
 | `MC_owned_settle_gained_only_single` | ABC → A | `pull_every` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_unheld` | ABC → A | `asks_unheld` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_away_single` | ABC → A, A down for the older claims | none | holds, 73,106 |
-| `MC_owned_settle_away_replace` | ABC → AD, A down for the older claims | none | holds, 743,158 |
+| `MC_owned_settle_away_replace` | ABC → AD, A down for the older claims | none | holds, 748,602 |
 | `MC_owned_settle_away_even` | ABCD → A, A down for the older claims | none | holds, 845,188 |
 | `MC_owned_settle_away_forgot` | ABC → A, A down for the older claims | `forgot_most` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_away_trimmed` | ABC → A, A down for the older claims, X taken by retention | none | holds, 191,098 |
-| `MC_owned_settle_away_trimmed_replace` | ABC → AD, A down for the older claims, X taken by retention | none | holds, 2,574,492 |
+| `MC_owned_settle_away_trimmed_replace` | ABC → AD, A down for the older claims, X taken by retention | none | holds, 2,590,984 |
 | `MC_owned_settle_away_trimmed_unasked` | ABC → A, A down for the older claims, X taken by retention | `asks_owned` (the code as it was) | `NoLostAck` |
 | `MC_owned_settle_away_joiner` | ABC → D, A down for the older claims | none: a known limit (§4) | `NoLostAck` |
 | `MC_owned_settle_early_pull` | ABC → A | `fresh_pull` (the code as it was) | `NoLostAck` |
@@ -402,7 +402,11 @@ since refuses their streams till it hears them, or empty ones in their place.
 Such a node learns of a stream by following its events from the nodes it hears. **Of one whose every
 event retention took it follows none**, though the nodes that hold its log are up
 (`MC_owned_settle_away_trimmed_unasked`). So as it settles it asks each of them which owned streams it
-knows (`Control::Fences`, OwnedSettle's `asks_owned`), and takes copies of those as of its own. Like a
+has an owner's log of (`Control::Fences`, OwnedSettle's `asks_owned`), and takes copies of those as of its
+own. A promise with no log is no such word: a claim that failed leaves one, and a joining node that
+went by it waited for good on nodes its config names
+(`a_promise_no_owner_followed_up_keeps_no_joining_node_from_settling`; no model checks that a node
+settles at all). Like a
 node that knew the stream, it then waits for half of its earlier nodes. A stream with a checkpoint did
 not need it: retention keeps that. Tests, on real nodes: `model_owner_dropped`'s
 `a_node_that_settles_hears_of_a_stream_whose_events_retention_took` (with a checkpoint too), and "A
@@ -463,7 +467,9 @@ there. Upgrade every node before lowering a stream's copies.
 
 **What it costs.** A settle asks each node it hears for the owned streams it knows, 4,096 to a page,
 then each earlier node of each owned stream whose nodes changed, one stream at a time, and follows
-them twice. And a node that stays, like one new to the stream, does not
+them twice. An owned stream's record is never dropped, so that is every stream ever owned that the list
+moved: ~7 ms each, looked at and taken (2,000 in 14 s, a build without optimisation), and one request
+that fails starts it over at the next pass. And a node that stays, like one new to the stream, does not
 settle while a majority of a stream's earlier nodes does not answer (one of two is enough;
 docs/runbooks/replace-a-node.md).
 
