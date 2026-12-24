@@ -85,6 +85,11 @@ struct Placement {
     /// by each list since it last settled (`Node::append_timed`). Off: a write quorum by the
     /// new list misses a reader's quorum by the old one.
     joint_ack: bool,
+    /// The accepting node's own copy is one of the copies (`Fanout::try_quorum`'s `mine`). Off:
+    /// any `copies` of the stream's nodes acknowledge, by its list and by each since it settled.
+    /// Whichever node goes by those lists acknowledges then, one that took the batch or not:
+    /// more than any append does.
+    own_copy: bool,
     /// Rule `settle_waits`: a node settles only once every node goes by its list or a newer
     /// one (`Node::record_handed_off`). Off: a node that settled acknowledges by its list alone
     /// while a reader goes by the old one.
@@ -301,7 +306,7 @@ impl Placement {
                 .all(|v| (s.conf[b] & self.placed_at(v)).count_ones() as u8 >= self.copies);
         let looked = !self.restart_looks || s.looked & (1 << n) != 0;
         self.holds(s, n)
-            && s.conf[b] & (1 << n) != 0
+            && (!self.own_copy || s.conf[b] & (1 << n) != 0)
             && relevant.count_ones() as u8 >= self.copies
             && joint
             && looked
@@ -1566,6 +1571,7 @@ fn move_fanout(n_batches: usize) -> Placement {
         gained_unheard: true,
         own_end: true,
         joint_ack: true,
+        own_copy: true,
         joint_fanout: true,
         settle_waits: true,
         by_rank: true,
@@ -1590,6 +1596,38 @@ fn move_fanout(n_batches: usize) -> Placement {
     }
 }
 
+/// {a, b, c} becomes {b, c, d}, the reader's end checked (`MC_move_end`), the ack at any
+/// copies.
+fn any_move() -> Placement {
+    Placement {
+        placed: [ABC, BCD, BCD],
+        joint_fanout: false,
+        forgets: true,
+        own_copy: false,
+        invs: PlacementInvs {
+            type_ok: true,
+            acks_moving: false,
+            ..move_fanout(1).invs
+        },
+        sym_perms: Vec::new(),
+        ..move_fanout(1)
+    }
+}
+
+/// `any_move`, the reader's end not checked.
+fn any_move_held(n_batches: usize) -> Placement {
+    Placement {
+        n_batches,
+        invs: PlacementInvs {
+            type_ok: true,
+            acked_durable: true,
+            settled: true,
+            ..NO_P_INVS
+        },
+        ..any_move()
+    }
+}
+
 fn run_placement(m: Placement) -> CheckResult {
     check_safety(&m)
 }
@@ -1603,6 +1641,61 @@ fn run_replace_fair(m: Replace) -> CheckResult {
 }
 
 pub fn cases() -> Vec<Case> {
+    let mut out = placement_cases();
+    out.extend(any_copies_cases());
+    out
+}
+
+/// The ack at any `copies` of the stream's nodes, the accepting node's own copy one of them or
+/// not, while the list of nodes changes (`own_copy` off; crates/models/src/early_ack.rs has the rest).
+fn any_copies_cases() -> Vec<Case> {
+    let case = |name, expect, nightly, run| Case {
+        name,
+        spec: "Placement",
+        source_file: file!(),
+        expect,
+        nightly,
+        run,
+    };
+    vec![
+        case("mesh/MC_any_move", None, false, || {
+            run_placement(any_move_held(2))
+        }),
+        case("mesh/MC_any_move_lostdisk", None, false, || {
+            run_placement(Placement {
+                max_lost: 1,
+                invs: PlacementInvs {
+                    settled: false,
+                    ..any_move_held(1).invs
+                },
+                ..any_move_held(1)
+            })
+        }),
+        case("mesh/MC_any_move_end", None, false, || {
+            run_placement(any_move())
+        }),
+        case("mesh/MC_any_move_fanout", None, false, || {
+            run_placement(Placement {
+                own_copy: false,
+                ..move_fanout(1)
+            })
+        }),
+        // two copies by the newest list alone: a reader by the list before misses the batch
+        case(
+            "mesh/MC_any_move_single_ack",
+            Some("EndCoversAckedMoved"),
+            false,
+            || {
+                run_placement(Placement {
+                    joint_ack: false,
+                    ..any_move()
+                })
+            },
+        ),
+    ]
+}
+
+fn placement_cases() -> Vec<Case> {
     vec![
         // ---- Placement ----
         Case {
@@ -1627,6 +1720,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1672,6 +1766,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1715,6 +1810,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1760,6 +1856,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1804,6 +1901,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1848,6 +1946,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1891,6 +1990,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1934,6 +2034,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -1977,6 +2078,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2020,6 +2122,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2065,6 +2168,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2114,6 +2218,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2163,6 +2268,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: false,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2208,6 +2314,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: false,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2274,6 +2381,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2321,6 +2429,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: true,
                     settle_waits: true,
                     by_rank: true,
@@ -2368,6 +2477,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: false,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2413,6 +2523,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: false,
                     by_rank: true,
@@ -2457,6 +2568,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: false,
@@ -2500,6 +2612,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2547,6 +2660,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2594,6 +2708,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2639,6 +2754,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2687,6 +2803,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2735,6 +2852,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2783,6 +2901,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2832,6 +2951,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2879,6 +2999,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2927,6 +3048,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -2975,6 +3097,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3023,6 +3146,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3070,6 +3194,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3114,6 +3239,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3158,6 +3284,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3203,6 +3330,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,
@@ -3247,6 +3375,7 @@ pub fn cases() -> Vec<Case> {
                     gained_unheard: true,
                     own_end: true,
                     joint_ack: true,
+                    own_copy: true,
                     joint_fanout: false,
                     settle_waits: true,
                     by_rank: true,

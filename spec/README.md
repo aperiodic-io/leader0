@@ -42,6 +42,7 @@ export, the SDK's agent features, the gateway and its products) are in
 | A feed's request without a position (log mode: of every stream, or one stream from its start or from now by the node's log; deleted with `PEER_PROTOCOL` 6) | proptest, unit, acceptance | `proto::props::a_feed_s_request_names_a_stream_and_a_cursor_or_is_refused`: any stream and cursor round-trip through `Subscribe::decode` (an older client's `from_start` beside them too), and the same request without its stream, without its cursor or with a null stream is refused, saying what a feed needs. `node::props_damage::a_feed_without_a_stream_and_a_cursor_is_refused`: the node answers each such body with one error frame and nothing else (failed first: the node served the log feed and never answered). `features/tail.feature`: every node of a cluster refuses them, and a tail from a cursor still reads. No protocol model: the request is refused at its decode, before any step of a feed, so there is no interleaving to check; the cursor feed it leaves is `CursorFeed`'s. | `crates/wire/src/proto.rs` (`Subscribe`) |
 | A live feed of a set of streams, added to and removed from while it runs (modelled before it is built) | Rust model checker (`crates/models`, `multifeed.rs`) | 2 streams, 3 batches each, 3 adds and removes, a wire of 4 (4 batches, 5 ops nightly). Each rule turned off fails: arming before reading (`NothingMissed`), an add arming and waking the feed (`NothingMissed`), the start fixed at the add (`InOrder`), and a send that checks the member's generation, not only its membership (`InOrder`) | `crates/models/src/multifeed.rs`. The code is `LocalNode::many_feed`, checked against it by `props_many_feed` (node). The linger after a wake (`feed_wake_batch_ms`) needs no change to the model: it only puts the feed's next step later, among the writes, adds and removes the checker already interleaves at any point; `props_many_feed` runs with it on (1-19 ms) and off, and `a_feed_woken_from_idle_waits_its_linger_and_reads_what_woke_meanwhile` checks the wait itself |
 | A feed of a set of streams on a node that holds only some of them, the rest carried for it by their nodes (modelled before it is built) | Rust model checker (`crates/models`, `multirelay.rs`) | 2 streams on 2 peers, 2 batches each, 3 adds and removes, one peer gone, pipes and the reader's wire of 3 (3 batches, 5 ops nightly). Each peer is a `MultiFeed` that answers each change at once. Each rule turned off fails: a stream's changes kept on its first pipe while that pipe lives (`InOrder`), a remove told when the peer's answer is passed on (`NoneAfterRemove`), and the reader's feed ended when a pipe ends (`Delivered`) | `crates/models/src/multirelay.rs`. The gateway's frames door (`Gateway::feed_many`) is this relay with one pipe, which a stream's changes always take: its members outside the tenant's prefixes never reach a node. Not modelled: a key revoked (each frame is checked before it is passed on, as `relay_feed` does: `props_control`) |
+| An acknowledgement at any `copies` of a stream's nodes, the accepting node's own copy one of them or not (modelled before it is built; the code asks for its own) | `leader0-models` (`EarlyAck`, `Replication`, `Placement`) | The accepting node's disk stalled, its write failed after the ack, the node crashed before it, a peer's disk lost, the list of nodes changed meanwhile; each rule turned off fails ([below](#an-acknowledgement-ahead-of-the-accepting-nodes-write-earlyack-cratesmodelssrcearly_ackrs)) | `crates/models/src/early_ack.rs`, `mesh/MC_any_*` |
 | Replicates coalesced per peer (`Kind::ReplicateMany`, the batched-appends plan, item 4; modelled before it is built) | `leader0-models` (`ReplicateMany`) | One origin and one peer, 2 batches, 2 retries or hedges (two copies of a batch can meet in one frame), 2 faults among a peer refusing one batch of a frame, a peer crash (its unsynced writes, the link and its frames and answers gone) and a frame timed out at the origin; window 1 (nightly: window 2, 3 retries, 3 faults). Also a frame's sender (the replicate that found nothing out to the peer) dropped mid-frame. Invariants `NoLostAck` (a credited peer ack is a durable copy), `DuplicateNotConflict` and `NoSpuriousFail` (a replicate fails only by its own frame's fault or its own caller's cancel). Each rule turned off fails: a batch credited from its own ack alone (`NoLostAck`), the answer sent once every batch of the frame has its outcome (`NoLostAck`), a copy of an unsynced batch answered once that write is durable (`NoLostAck`), a frame's batches reserved one after another (`DuplicateNotConflict`), a frame whose sender is dropped going on in a task (`NoSpuriousFail`). Not modelled: version negotiation (a peer of a version before it closes the link on kind 13, which fails each batch on it as `Unknown`: a liveness question, tested by `features/upgrade.feature`); a slot given back by a sender dropped mid-frame (liveness, tested by `node::peer::model_replicate_many`) | `crates/models/src/replicate_many.rs` |
 | Replicates coalesced per peer at the code: the frame and its acks, the peer protocol a hello answer says, the peer's serve arm, the origin's coalescer | proptest, proptest model-based, Kani | The codec round-trips; cut short it is refused or a frame of the batches before the cut; a damaged byte is refused or read as exactly the bytes it now is; an answer of another count of acks is refused whole (`proto::props`). Kani: the decoder's parse never panics and takes only its form, every batch non-empty, in order, covering the frame (`proto::proofs`, 14 bytes, 19 s). The peer against the model's reference (`node::tests::model_replicate_many`): frames of random batches, byte-identical copies in one frame and across frames, other bytes under a held identity; each ack is the reference's, confirms its batch's identity, each batch counts as a replicate in `leader0_requests_total`, and the node holds exactly the reference's batches; a frame naming another origin than the connection's peer is refused whole. The origin against a scripted peer over TCP (`node::peer::model_replicate_many`): each replicate gets ack i of its frame, those waiting while a frame is out go together in the next, a short answer or a closed link fails every batch of the frame, and a peer whose hello says a peer protocol below this one's (none, 1 or 2) is refused at the hello, naming it, and sent nothing (`a_peer_whose_hello_says_an_older_protocol_is_refused_naming_it`). `features/mesh.feature` (a peer killed mid-frame loses no acknowledged batch), `features/upgrade.feature` (a node of this release beside nodes of the previous one, which speak frames too). Not verified: a peer's crash in the code tests (the scenario's kills and the model's crash cover it); the window of one frame per peer as a bound on latency (a measurement, `private:results/replicate-many.md`) | `proto::props`, `proto::proofs` (`crates/wire`), `node::tests::model_replicate_many`, `node::peer::model_replicate_many` (`crates/cluster`) |
 | A compacted stream's newest values as a client reads them (`Client::latest`, Rust and Go), from nodes each holding the puts that reached it | `leader0-models` (`Latest`), proptest, unit, model-based (testkit), acceptance, Go tests | 3 nodes, 3 puts of 2 keys and a delete (a floor), each acknowledged on 2 copies and its last copy late or never; every read the rules allow (every set of nodes, answering in every order). Invariants `NewestAcked` (every key reads its newest acknowledged put above the floor, or a newer one; a delete not acknowledged yet may hide what it deletes) and `NotResurrected` (nothing below an acknowledged floor). Each rule off fails: a read asks `N - COPIES + 1` nodes (`quorum`; off is the client before CI run 47244843651, one node, the stream's preferred: `MC_latest_one_node`), keeps each key's newest by the order its node answers with it (`ordered`; off, the first answer's value: `MC_latest_unordered`), and drops what is below the highest floor among the answers (`floors`; off, a node behind the delete gives back what it took: `MC_latest_no_floor`, the review of an earlier change). The code: a node's `Latest` answers each entry's order, (time, writer, epoch, seq), the order it keeps its newest by (`node::props_snapshot::a_latest_answer_gives_each_value_s_order`, failed first); `ControlResp::Latest`'s `order` is always sent, and the node's floor (`Store::floor`, `a_latest_answer_gives_each_value_s_order` after a delete), peer protocol 5 (`proto::props::a_latest_answer_always_says_its_order_from_protocol_5`, failed first: an empty answer left it out; the Go golden fixture). The SDK's merge against a reference, each key's newest over every answer above the highest floor, in any order, the smaller value of two of one order (`props_latest`, `clients/rust`, failed first without the floor and the tie-break), the nodes it needs asked at once and the next for each that fails (`the_nodes_a_read_of_the_newest_values_needs_are_asked_at_once`, failed first: 305 ms of two 150 ms answers), and `Client::latest` over three fake nodes with the node behind anywhere (failed first with one node asked); Go alike (`TestTheNewestValuesHoldAPutOneNodeMissed`, `TestTheNewestValuesDropWhatADeleteTookAndBreakTiesBySize`, `TestTheNodesAReadOfTheNewestValuesNeedsAreAskedAtOnce`, each failed first). On real nodes: `model::the_newest_values_hold_a_put_one_node_missed` (`clients/rust/tests/model.rs`, testkit: each node stopped across a put and started with no repair; failed first, the CI signature) and `features/mesh.feature`: the same, each node in turn, its repair turned off by the operator (failed first for the stream's preferred node); through the gateway (failed first with the door's forward); a value deleted while a node was down does not come back (failed first without the floor, for the nodes a read asks). The gateway's frames door, one node to a tenant's SDK, answers `Latest` with the same merge of the stream's nodes (`frames::model_latest::the_newest_values_through_the_door_hold_a_put_one_node_missed`, failed first: it forwarded to its preferred node); the HTTP door serves no newest values. An answer without its order (a node of 4, during an upgrade) is taken alone, as before. Limits: a read asks `N - min(N, 2) + 1` nodes, which meet every 2 that acknowledged a put: a put acknowledged on fewer copies (a cluster of one keeps one; a producer's `copies` is two at most) is not covered beyond what one node holds. During an upgrade, an answer of a node of 4 (no order) is taken alone, the read of one node. Not verified: values written by different writers whose clocks disagree (the order is the node's own; the model gives each put its own) | `crates/models/src/latest.rs`, `props_latest` (`clients/rust`), `node::props_snapshot`, `frames::model_latest` (`private:crates/gateway`), `clients/rust/tests/model.rs`, `features/mesh.feature` |
@@ -1132,6 +1133,9 @@ up (`Store::release`).
 | `MC_move_norecompare` | a node gives up whatever it holds once it has its vouches | expects it to fail: a batch whose write was in flight when the node left the stream, durable and confirmed after the vouches |
 | `MC_move_noquiesce` | a node gives the stream up with a write of it in flight | expects it to fail: the write completes into a stream that is gone, and is confirmed |
 
+`own_copy` off (`MC_any_move*`):
+[EarlyAck](#an-acknowledgement-ahead-of-the-accepting-nodes-write-earlyack-cratesmodelssrcearly_ackrs).
+
 What the model settled before any code: a vouch needs no version in it. The first rule tried
 was "only a node on the leaving node's version vouches"; the rule the code has is weaker and
 enough: only a node that holds the stream by its own version does, whatever that version is
@@ -2081,7 +2085,7 @@ replicas sending the same key, one attempt per batch plus repair; `MC_one_copy`:
 
 | Config | Faults | Checks | Distinct states |
 |---|---|---|---|
-| `MC_append` | 1 power loss, 1 lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked`, `IndexCoversHeld` | 1,171,030 |
+| `MC_append` | 1 power loss, 1 lost disk | `AckedSurvive`, `AckedInCopiesDomains`, `NoConflictingAcks`, `EndCoversAcked`, `IndexCoversHeld` | 791,586 |
 | `MC_dedup` | 2 power losses | `AckedSurvive`, `DedupLosesNothing`, `IndexCoversHeld` | 455,955 |
 | `MC_one_index` (expect) | none, one entry node, `drop_acked_only` | `OneCopyPerKey` fails: the rule's cost, a second batch that reaches the node before the first is acknowledged keeps its copy | |
 | `MC_one_index_claimed` | none, one entry node, a key claimed at once | `OneCopyPerKey`, `DedupLosesNothing` | 487,933 |
@@ -2240,6 +2244,96 @@ copies stored).
 
 Also visible, not a bug: after a lost disk `Client::end` can be short until repair (a reader at
 the end re-reads a little).
+
+### An acknowledgement ahead of the accepting node's write: `EarlyAck` (`crates/models/src/early_ack.rs`)
+
+**Modelled, not built.** `Fanout::try_quorum` acknowledges only with the accepting node's own
+copy durable (`mine`), so a stalled disk there stalls every append it accepts, though two peers
+hold them. The rule modelled: any `copies` of the stream's nodes, in as many failure domains, by
+each list of nodes in force. An acknowledgement still means `copies` nodes hold the batch on
+stable storage. Three models have it:
+
+- `Replication` with `Own::Any` (`mesh/MC_any_*`): the copies, dedup, conflicts, and the crash of
+  the accepting node between its peers' copies and its own write.
+- `Placement` with `own_copy` off (`mesh/MC_any_move*`): the list of nodes changing while the
+  batch is written. Any node that goes by the lists may acknowledge there, one that took the batch
+  or not, which is more than an append does.
+- `EarlyAck`: what the accepting node (the origin) owes for what it acknowledged and has not
+  written: its reads, its restart, its fence, its memory.
+
+**Rules of `EarlyAck`**, each a switch with a config that fails without it:
+
+- `two_domains`: the copies are in `copies` failure domains.
+- `fences`: a write that failed at the origin fences it, its batch acknowledged or not.
+- `catch_up`: a restarted origin says "nothing more" to no reader till it followed the logs of
+  `nodes - copies` of its peers by its newest list.
+- `judge_waits`: nor does it take an append meanwhile.
+- `wiped_silent`, `gained_silent`: a peer back empty, or a node the list gained, is none of those
+  till it followed every other node.
+- `voids_confirms`, `by_incarnation`, `tells_first`: a confirmation counts only if it is of the
+  incarnation the peer has now, whenever it arrives; and a peer back empty tells every node its new
+  incarnation before it follows any. The model found all three: each broke `ReadsAcked` with the
+  others on (the last two once an answer, and each log a peer follows, were steps of their own, as
+  an independent review asked).
+- `Read`: a read at the origin waits for the write of what it acknowledged, or is served it from
+  memory.
+- `bounded`: acknowledged ahead of the write only with room for the batch among those that wait in
+  memory.
+
+| Config | Bound, or the rule off | Result |
+|---|---|---|
+| `MC_early` | 3 nodes, 2 copies, 2 batches, 1 crash of the origin, 1 peer's disk lost, 1 failed write, room for 1 | all hold, 627,380 states |
+| `MC_early_memory` | the same, reads served from memory | all hold, 627,920 states |
+| `MC_early_retry` | 1 batch sent up to 3 times, 2 crashes | all hold, 125,346 states |
+| `MC_early_shared_domain` | both peers in one domain: no ack goes ahead of the origin's write | all hold, 592,567 states |
+| `MC_early_mixed_domains` | 4 nodes, two peers of them in one domain, 1 batch, 2 peers heard | all hold, 121,041 states |
+| `MC_early_moves`, `MC_early_moves_lost_disk` | the list {0, 1, 2} becomes {0, 2, 3}, 1 batch; the second with 1 peer's disk lost | all hold, 19,036 and 525,952 states |
+| `MC_early_five` | 5 nodes, 1 batch, 3 peers heard | all hold, 31,294 states |
+| `MC_early_own_copy` | the accepting node's own copy one of the copies | all hold, 879,471 states |
+| `Nightly_early_three` | 3 batches, room for 2, no disk lost | all hold, 1,909,432 states |
+| `Nightly_early` | `MC_early`, each batch sent twice | all hold, 22,681,813 states |
+| `MC_early_one_domain` (expect) | `two_domains` | `AckedInCopiesDomains` fails |
+| `MC_early_unfenced` (expect) | `fences` | `Hidden` fails: its peers recorded it as holding the batch, and name it to its repair never again |
+| `MC_early_unfenced_acked` (expect) | `fences`, for a batch already acknowledged only | `Hidden` fails, on a batch two peers acknowledged first |
+| `MC_early_unfenced_logs_on` (expect) | `fences` | `ServedStays` fails: what it logged past the failed write is cut by its recovery |
+| `MC_early_no_catch_up` (expect) | `catch_up` | `ReadsAcked` fails |
+| `MC_early_five_short` (expect) | one peer fewer heard | `ReadsAcked` fails |
+| `MC_early_judges_first` (expect) | `judge_waits` | `RetryKnown` fails |
+| `MC_early_hears_wiped` (expect) | `wiped_silent` | `ReadsAcked` fails |
+| `MC_early_hears_gained` (expect) | `gained_silent` | `ReadsAcked` fails: the node gained is heard, empty |
+| `MC_early_counts_stale` (expect) | `voids_confirms` | `ReadsAcked` fails |
+| `MC_early_voids_once` (expect) | `by_incarnation` | `ReadsAcked` fails: the old answer arrives after the peer said it is back |
+| `MC_early_tells_last` (expect) | `tells_first` | `ReadsAcked` fails: the peer followed another node before that one stored the batch |
+| `MC_early_reads_now` (expect) | reads neither wait nor are served from memory | `ReadsAcked` fails |
+| `MC_early_reads_queued` (expect) | reads served what is queued and not acknowledged | `ServedStays` fails |
+| `MC_early_unbounded` (expect) | `bounded` | `MemoryBounded` fails |
+| `mesh/MC_any_append` | `MC_append`'s bound | its invariants hold, 828,480 states |
+| `mesh/MC_any_append_queued` (expect) | the origin's copy counted once queued | `AckedInCopiesDomains` fails |
+| `mesh/MC_any_conflict_told`, `mesh/MC_any_contested` | those configs' bounds | hold, 2,227,689 and 63,895 states |
+| `mesh/MC_any_dedup_caching`, `mesh/MC_any_dedup_lost_disk` | those configs' bounds | hold, 5,115,370 and 828,480 states |
+| `mesh/MC_any_move`, `mesh/MC_any_move_lostdisk` | {a, b, c} becomes {b, c, d}; 2 batches; 1 batch and a disk lost | `AckedDurable` holds (and `Settled` with no disk lost), 18,744,128 and 756,436 states |
+| `mesh/MC_any_move_end`, `mesh/MC_any_move_fanout` | `MC_move_end`'s bound, `MC_move_fanout`'s | hold, 5,433,148 and 321,643 states |
+| `mesh/MC_any_move_single_ack` (expect) | `joint_ack` | `EndCoversAckedMoved` fails |
+
+**Write caching** (`flush_delay_ms > 0`): the rule is not for a node with it, which keeps its own
+copy one of the copies.
+
+**Owned streams**: the rule changes nothing there. An owner's append is acknowledged once a
+majority of the stream's nodes hold it, by each list, the node that runs the owner one of them or
+not (`owner::decide::enough`; `OwnedStreams`, `crates/models/src/owned.rs`). A claim of a stream a
+plain writer wrote needs a promise of every node (`claim_need`), so it meets any set of nodes an
+append was acknowledged on.
+
+**What it asks of the code when built.** The plain-write gate stays held till the origin's write
+ends, not till the ack (`claim_need` counts on it). A retry of a batch whose write is queued waits
+for that write, as now: a client that lost its ack still meets the stalled disk.
+
+**Not verified.** Failure domains while the list changes: `Placement` has none. Two disks lost, of two
+copies. The origin's own disk lost in `EarlyAck` (`Replication` loses any node's);
+partitions (a message lost is one that never came); that a peer stays down (the origin waits for
+those it needs, as after any restart, `restart_looks`); how many batches wait in what order, and
+their bytes; the nodes' own streams (`__`), which the rule is not for: a position committed is read
+on the node that took it.
 
 ### Wire codecs: property tests in `crates/wire` and `crates/node`
 

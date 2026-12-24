@@ -1,7 +1,7 @@
 //! `Replication`, `Delete`, `Inventory`, `UnderReplicated`.
 
 use crate::checker::{Case, FairModel, Model, check_liveness, check_safety};
-use replication::{Claim, Contest};
+use replication::{Claim, Contest, Own};
 
 // ============================================================================
 // Replication / MCReplication
@@ -229,6 +229,17 @@ mod replication {
         };
     }
 
+    /// What an acknowledgement asks of the accepting node's own copy (`Fanout::try_quorum`).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Own {
+        /// Its own durable copy is one of the `copies` (`mine`).
+        Required,
+        /// Any `copies` durable copies: its own counts once durable, as a peer's does.
+        Any,
+        /// Wrong: any, its own counted from when it is queued.
+        CountedQueued,
+    }
+
     /// Which earlier sight of an event key makes a node drop it from a client's batch as a
     /// duplicate (`Dedup::check` in begin_local, crates/node/src/node/append.rs).
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -377,6 +388,7 @@ mod replication {
         /// and fanned the batch out all the same, and a peer that lacked the identity stored
         /// the refused bytes, which repair (frontiers only) never replaced.
         pub conflict_stops: bool,
+        pub own: Own,
         /// What a node's dedup drops an event against (`Claim`).
         pub claim: Claim,
         pub contest: Contest,
@@ -657,11 +669,7 @@ mod replication {
                 // Ack(o)
                 let (oi, ov) = self.decode_slot(slot);
                 let cur = s.st[on as usize][oi as usize];
-                if (s.up & (1u8 << on)) != 0
-                    && st_durable(cur)
-                    && st_variant(cur) == ov
-                    && (oacks.count_ones() as u8) >= self.copies
-                {
+                if (s.up & (1u8 << on)) != 0 && self.enough(cur, on, ov, oacks) {
                     let mut ns = *s;
                     ns.acked |= 1u8 << self.pair_idx(oi, ov);
                     ns.ops[slot] = 0;
@@ -898,6 +906,19 @@ mod replication {
             }
         }
 
+        /// The copies in `acks` acknowledge variant `v` at its origin `n`, whose own is `own`:
+        /// queued yet or durable (`acks` names the origin from its fan-out on).
+        fn enough(&self, own: u8, n: u8, v: u8, acks: u8) -> bool {
+            let mine = match self.own {
+                Own::Required if !st_durable(own) => return false,
+                Own::Any if !st_durable(own) => 1u8 << n,
+                _ => 0,
+            };
+            own != ST_NONE
+                && st_variant(own) == v
+                && (acks & !mine).count_ones() as u8 >= self.copies
+        }
+
         /// Node `n` holds a claim of the key that drops a client's copy of it (`Claim`).
         fn claimed(&self, s: &State, n: u8) -> bool {
             match self.claim {
@@ -1043,10 +1064,7 @@ mod replication {
                 let (op, (i, v)) = (s.ops[slot], self.decode_slot(slot));
                 let cur = s.st[op_node(op) as usize][i as usize];
                 op_present(op)
-                    && (op_acks(op) == 0
-                        || (st_durable(cur)
-                            && st_variant(cur) == v
-                            && op_acks(op).count_ones() as u8 >= self.copies))
+                    && (op_acks(op) == 0 || self.enough(cur, op_node(op), v, op_acks(op)))
             };
             s.up == self.all_nodes_mask()
                 && !(0..self.num_slots()).any(op_due)
@@ -2246,6 +2264,82 @@ mod under {
 // Case registration (one a config of the four retired TLA+ specs)
 // ============================================================================
 
+/// `MC_append`: two batches with one key, a power loss and a lost disk.
+fn append_faults(own: Own) -> replication::Replication {
+    use replication::{Invs, Replication};
+    Replication {
+        nodes: 3,
+        entry_mask: 0b111,
+        num_ids: 2,
+        has_key: true,
+        copies: 2,
+        num_variants: 1,
+        write_caching: false,
+        dedup: true,
+        max_sends: 1,
+        max_faults: 1,
+        max_losses: 1,
+        max_crashes: 1,
+        end_need: 2,
+        repair_records: true,
+        record_refused: false,
+        conflict_stops: true,
+        own,
+        claim: Claim::Acked,
+        contest: Contest::OFF,
+        invs: Invs {
+            acked_survive: true,
+            acked_in_copies_domains: true,
+            no_conflicting_acks: true,
+            end_covers_acked: true,
+            index_covers_held: true,
+            ..Invs::NONE
+        },
+    }
+}
+
+/// `MC_any_*`: `m`, acknowledged at any of its copies (`Own::Any`; crates/models/src/early_ack.rs
+/// has the origin's own side of it).
+fn any(m: replication::Replication) -> replication::Replication {
+    replication::Replication { own: Own::Any, ..m }
+}
+
+fn any_copies_cases() -> Vec<Case> {
+    let case = |name, expect, run| Case {
+        name,
+        spec: "MCReplication",
+        source_file: file!(),
+        expect,
+        nightly: false,
+        run,
+    };
+    vec![
+        case("mesh/MC_any_append", None, || {
+            check_safety(&append_faults(Own::Any))
+        }),
+        // a copy counted before it is durable: acknowledged on one disk
+        case(
+            "mesh/MC_any_append_queued",
+            Some("AckedInCopiesDomains"),
+            || check_safety(&append_faults(Own::CountedQueued)),
+        ),
+        case("mesh/MC_any_conflict_told", None, || {
+            check_safety(&any(conflict_told(true)))
+        }),
+        case("mesh/MC_any_contested", None, || {
+            let mut m = any(contested(Contest::BUILT, 0, 1));
+            m.invs.settles = true;
+            check_safety(&m)
+        }),
+        case("mesh/MC_any_dedup_caching", None, || {
+            check_safety(&any(dedup_faults(Claim::Acked, true, 1)))
+        }),
+        case("mesh/MC_any_dedup_lost_disk", None, || {
+            check_safety(&any(dedup_faults(Claim::Acked, false, 1)))
+        }),
+    ]
+}
+
 /// Two batches carrying one event key, dedup on, one fault: a power loss under write caching
 /// (`caching`), else a lost disk; `DedupLosesNothing` with `claim`.
 fn dedup_faults(claim: Claim, caching: bool, losses: u8) -> replication::Replication {
@@ -2267,6 +2361,7 @@ fn dedup_faults(claim: Claim, caching: bool, losses: u8) -> replication::Replica
         repair_records: true,
         record_refused: false,
         conflict_stops: true,
+        own: Own::Required,
         claim,
         contest: Contest::OFF,
         invs: Invs {
@@ -2298,6 +2393,7 @@ fn conflict_told(conflict_stops: bool) -> replication::Replication {
         repair_records: true,
         record_refused: false,
         conflict_stops,
+        own: Own::Required,
         claim: Claim::Acked,
         contest: Contest::OFF,
         invs: Invs {
@@ -2344,6 +2440,7 @@ fn contested_lost(
         repair_records: true,
         record_refused: false,
         conflict_stops: true,
+        own: Own::Required,
         claim: Claim::Acked,
         contest,
         invs: Invs {
@@ -2368,6 +2465,12 @@ fn contested_strict(contest: Contest) -> replication::Replication {
 }
 
 pub fn cases() -> Vec<Case> {
+    let mut out = replication_cases();
+    out.extend(any_copies_cases());
+    out
+}
+
+fn replication_cases() -> Vec<Case> {
     use delete::Delete;
     use inventory::{Inventory, Rejoin, Reset};
     use replication::{Invs, Replication};
@@ -2381,36 +2484,7 @@ pub fn cases() -> Vec<Case> {
             source_file: file!(),
             expect: None,
             nightly: false,
-            run: || {
-                check_safety(&Replication {
-                    nodes: 3,
-                    entry_mask: 0b111,
-                    num_ids: 2,
-                    has_key: true,
-                    copies: 2,
-                    num_variants: 1,
-                    write_caching: false,
-                    dedup: true,
-                    max_sends: 1,
-                    max_faults: 1,
-                    max_losses: 1,
-                    max_crashes: 1,
-                    end_need: 2,
-                    repair_records: true,
-                    record_refused: false,
-                    conflict_stops: true,
-                    claim: Claim::Acked,
-                    contest: Contest::OFF,
-                    invs: Invs {
-                        acked_survive: true,
-                        acked_in_copies_domains: true,
-                        no_conflicting_acks: true,
-                        end_covers_acked: true,
-                        index_covers_held: true,
-                        ..Invs::NONE
-                    },
-                })
-            },
+            run: || check_safety(&append_faults(Own::Required)),
         },
         // A hedged append (`leader0_wire::client::MeshClient::append`, client/MC_hedge): each
         // batch sent twice, to any two nodes, the second while the first may still be on its
@@ -2441,6 +2515,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -2478,6 +2553,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -2879,6 +2955,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -2920,6 +2997,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -2955,6 +3033,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -2988,6 +3067,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs::NONE,
@@ -3018,6 +3098,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -3106,6 +3187,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: true,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Immediate,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -3141,6 +3223,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -3174,6 +3257,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -3210,6 +3294,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -3245,6 +3330,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: true,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Immediate,
                     contest: Contest::OFF,
                     invs: Invs {
@@ -3279,6 +3365,7 @@ pub fn cases() -> Vec<Case> {
                     repair_records: false,
                     record_refused: false,
                     conflict_stops: true,
+                    own: Own::Required,
                     claim: Claim::Acked,
                     contest: Contest::OFF,
                     invs: Invs {
