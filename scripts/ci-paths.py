@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The workflows' `paths` (ci.yml, models.yml) leave no file of the repository unchecked: ci.yml
 runs for every file that scripts/docs-only.sh does not call documentation, but the models' own
-sources, which models.yml runs for; perf-gate.yml runs for every crate its binaries are built
+sources, which models.yml runs for, and the scripts that pr.yml alone runs; perf-gate.yml runs for every crate its binaries are built
 from; and release.yml's dry run is left out only for what no release ships.
 
 usage: scripts/ci-paths.py                 # checks every tracked file
@@ -43,8 +43,15 @@ def is_docs(file):
     return not re.search(code, file) and bool(re.search(docs, file))
 
 
+def by_pr(file):
+    """Whether pr.yml, which every change runs, is what checks a file: itself, or a script whose
+    own check (`<script> test`) it runs."""
+    pr = ".github/workflows/pr.yml"
+    return file == pr or f"{file} test" in open(pr).read()
+
+
 def unchecked(ci, models, files):
-    return [f for f in files if not is_docs(f) and not runs(ci, f) and not runs(models, f)]
+    return [f for f in files if not is_docs(f) and not runs(ci, f) and not runs(models, f) and not by_pr(f)]
 
 
 def closure(roots, dev=()):
@@ -93,15 +100,15 @@ def measured():
 
 def released(file):
     """Whether a change of `file` can change what release.yml's dry run builds: anything but
-    documentation, jepsen, fuzz, bench, integrations, the other workflows and the sources of a
-    crate no release ships. (Its manifest counts: the release builds at the workspace's root,
+    documentation, jepsen, fuzz, bench, integrations, the other workflows, the scripts pr.yml
+    checks and the sources of a crate no release ships. (Its manifest counts: the release builds at the workspace's root,
     where cargo unifies the features every member asks for.)"""
     if file.startswith("crates/") and not file.endswith("/Cargo.toml"):
         shipped = closure(["leader0-cluster", "leader0-node", "leader0-wire", "leader0-client", "leader0-codec"])
         return any(file.startswith(d) for d in shipped)
     if file.startswith(".github/"):
         return file in (".github/workflows/release.yml", ".github/workflows/cut-release.yml")
-    return not file.startswith(("changelog.d/", "docs/", "spec/", "jepsen/", "fuzz/", "bench/", "integrations/"))
+    return not by_pr(file) and not file.startswith(("changelog.d/", "docs/", "spec/", "jepsen/", "fuzz/", "bench/", "integrations/"))
 
 
 def changed(range):
@@ -131,6 +138,11 @@ def main():
         assert "crates/storage/src/log.rs" in unchecked(ci + ["!crates/storage/**"], models, files)
         assert any(f.startswith("docs/integrations/") for f in unchecked([p for p in ci if p != "docs/integrations/**"], models, files))
         assert "crates/models/src/wal.rs" in unchecked(ci, [], files)
+        # a script that pr.yml alone runs, by its own check, needs no other workflow; one with no
+        # check there, and one that ci.yml's jobs run, do
+        assert not runs(ci, "scripts/train-check.sh") and "scripts/train-check.sh" not in unchecked(ci, models, files)
+        assert unchecked(ci + ["!scripts/tmpdir.sh"], models, files) == ["scripts/tmpdir.sh"]
+        assert runs(ci, "scripts/acceptance.py") and runs(ci, "scripts/formal-gate.py")
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
         # perf-gate.yml runs for what its binaries are built from, not for the agents' crates,
@@ -139,11 +151,11 @@ def main():
         assert not any(runs(perf, f) for f in ("crates/node-agents/src/lib.rs", "crates/wire-agents/src/lib.rs", "crates/otlp/src/lib.rs", "crates/cluster/tests/cluster.rs", "clients/codec/src/lib.rs"))
         # release.yml's dry run builds for what a release ships, not for the gateway's products
         assert all(map(released, ("crates/node/src/lib.rs", "crates/wire/src/lib.rs", "clients/c/ci.sh", "Cargo.lock", "Dockerfile", "scripts/release.sh", ".github/workflows/release.yml", "crates/gateway/Cargo.toml")))
-        assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md")))
+        assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md")))
     for d in slow:
         print(f"::error::{d} is built into the perf gate's binaries, and perf-gate.yml's paths leave it out")
     for f in left:
-        print(f"::error file={f}::a change to {f} runs neither ci.yml nor models.yml, and it is no documentation")
+        print(f"::error file={f}::a change to {f} runs neither ci.yml nor models.yml, and it is no documentation, nor a script whose own check pr.yml runs")
     for f in idle:
         print(f"::error file={f}::{f} is documentation (scripts/docs-only.sh), and ci.yml runs for it")
     if left or idle or slow:
