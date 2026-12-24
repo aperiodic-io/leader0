@@ -335,12 +335,20 @@ fn a_metrics_client_that_sends_nothing_is_let_go_and_others_are_answered() {
     let _ = large.write_all(&[b'x'; 9000]);
     assert_eq!(large.read(&mut [0u8; 1]).unwrap_or(0), 0, "closed");
     // past the bound a connection is closed at once, not held
-    let held: Vec<_> = (1..METRICS_CONNS).map(|_| connect()).collect();
-    std::thread::sleep(Duration::from_millis(200));
-    let t = crate::clock::now();
-    let mut over = connect();
-    assert_eq!(over.read(&mut [0u8; 1]).unwrap_or(0), 0, "closed");
-    assert!(crate::clock::elapsed(t) < METRICS_WAIT, "held, not closed");
+    // (the two answered above give their places back a moment after they are closed: until
+    // then one more connection each is closed in their stead, and as many are held here)
+    let mut held: Vec<_> = (1..METRICS_CONNS).map(|_| connect()).collect();
+    let closed = (0..3).any(|_| {
+        let mut over = connect();
+        over.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let closed = match over.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        };
+        held.push(over);
+        closed
+    });
+    assert!(closed, "held, not closed");
     // and the silent one is let go after `METRICS_WAIT`
     let t = crate::clock::now();
     assert_eq!(silent.read(&mut [0u8; 1]).unwrap(), 0, "closed");

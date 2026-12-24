@@ -1818,6 +1818,9 @@ the nodes the list adds, and off the nodes it leaves out.
   holds it. With every one of them holding all of it, the node gives the stream up
   (`Store::release`): only if it still holds exactly what it handed off, and no write of it
   is in flight.
+  A peer's copy it stores after it took the list, whenever it was admitted, is handed off too
+  before it settles; one it stores once it settled is confirmed to no one
+  (`Node::still_takes`).
 - **An owned stream's copy goes with its batches**: after them, the node tells each of
   the stream's nodes the log it took and how far it holds it (`LocalNode::handed_copy`, a
   `Control::Own` at that log's epoch), so a node that got the stream by hand-off alone says it

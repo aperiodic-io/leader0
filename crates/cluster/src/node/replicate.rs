@@ -41,12 +41,6 @@ impl<T: Tenancy> NodeOf<T> {
             ack.status = AckStatus::Unknown;
             return ack;
         }
-        // (one it takes by an earlier list alone is one it hands off again, though it handed the
-        // stream off before: `hand_off` goes by `leaving`, and the model's Release by what the
-        // node holds, whenever)
-        if !self.holds(&batch.id.log.stream) {
-            self.leaving.lock().insert(batch.id.log.stream.to_string());
-        }
         ack.crc = ack_crc(batch.ident()); // the origin compares identities, not the rewritten bytes' CRC
         if self.local.orphan(&batch) {
             tracing::debug!(
@@ -132,6 +126,11 @@ impl<T: Tenancy> NodeOf<T> {
                 ack.status = AckStatus::Unknown;
                 return ack;
             }
+        }
+        // (a list may have come while it waited to be stored)
+        if !self.still_takes(&batch.id.log.stream) {
+            ack.status = AckStatus::Unknown;
+            return ack;
         }
         // the peer holds what it sent, in the incarnation its link's hello said (`Node::append`
         // writes before it fans out; RepairSkip's `from_b`): its repair need not be told of it.
