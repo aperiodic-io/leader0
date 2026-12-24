@@ -2276,8 +2276,12 @@ impl<T: Tenancy> NodeOf<T> {
     pub(crate) fn joint(&self, stream: &str, copies: u8) -> Vec<(Vec<u32>, usize)> {
         let since = self.since.lock();
         (since.iter())
-            .map(|l| placed_by(stream, &l.nodes, &l.rules))
-            .map(|on| {
+            .map(|l| match stream.starts_with("__") {
+                // (a stream of the nodes' own is on each: `nodes_of`)
+                true => l.nodes.iter().map(|n| n.id).collect(),
+                false => placed_by(stream, &l.nodes, &l.rules),
+            })
+            .map(|on: Vec<u32>| {
                 let need = (copies as usize).min(on.len());
                 (on, need)
             })

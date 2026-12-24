@@ -1508,69 +1508,105 @@ mod props {
         );
     }
 
-    /// Why (Placement rule `list_at_ack`, `mesh/MC_move_in_flight`): a reader goes by the list of
-    /// nodes in force once the append is acknowledged. An append in flight as its node takes a
-    /// list is acknowledged only once `copies` of the stream's nodes by that list hold it too,
-    /// as by the one it began with. Against a reference that counts the nodes that confirmed by
-    /// each list: whichever peers confirm, the list taken meanwhile or not.
+    /// Why (Placement rule `list_at_ack`, `mesh/MC_move_in_flight`): a reader goes by any list of
+    /// nodes in force once the append is acknowledged. An append in flight as its node takes lists
+    /// is acknowledged only once `copies` of the stream's nodes by each of them hold it too, as by
+    /// the one it began with. Against a reference that counts the nodes that confirmed by each
+    /// list: whichever peers confirm, no list taken meanwhile, one, or two (the second of which it
+    /// meets, not the first).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)] // (the held commit is the test: the WAL thread waits)
     async fn an_append_in_flight_as_its_node_takes_a_list_counts_by_that_list_too() {
-        for (second, moves) in [(None, true), (Some(true), true), (None, false)] {
-            let d = tempfile::tempdir().unwrap();
-            let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
-            c.peers = vec![peer(1, Some(true), 0).await, peer(2, second, 0).await];
-            (c.target_copies, c.segment_size, c.rpc_timeout_ms) = (3, 1 << 20, 2000);
-            let node = Node::open(c).await.unwrap();
-            let log = LogId {
-                stream: "s".into(),
-                writer: "w".into(),
-                epoch: 1,
-            };
-            let bytes = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+        let cases: [(_, &[[u32; 3]]); 5] = [
+            (None, &[[1, 2, 3]]),
+            (Some(true), &[[1, 2, 3]]),
+            (None, &[]),
+            (None, &[[0, 1, 3]]),
+            (None, &[[1, 2, 3], [0, 1, 3]]),
+        ];
+        for (second, taken) in cases {
+            let peers = vec![peer(1, Some(true), 0).await, peer(2, second, 0).await];
             let mut holds = BTreeSet::from([0, 1]);
             holds.extend(second.map(|_| 2));
-            let commit = node.local.wal.stats.commit.lock();
-            let n = node.clone();
-            let append = tokio::spawn(async move { n.append(2, bytes).await });
-            let confirmed = || {
-                let acked = node.acked.lock();
-                acked.get(&log).map_or(0, |peers| peers.len()) == holds.len() - 1
-            };
-            for _ in 0..200 {
-                if confirmed() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            assert!(confirmed(), "the peers did not confirm");
-            // {0, 1, 2} becomes {1, 2, 3}, this node's own write still on its way
-            let mut lists = vec![[0, 1, 2]];
-            if moves {
-                let mut to = node.members().nodes.clone();
-                to.retain(|m| m.id != 0);
-                let third = peer(3, None, 0).await;
-                to.push(Member {
-                    id: 3,
-                    domain: third.domain,
-                    addr: third.addr.to_string(),
-                    group: None,
-                });
-                assert!(node.adopt(1, to).await.unwrap());
-                lists.push([1, 2, 3]);
-            }
-            drop(commit);
-            let ack = append.await.unwrap();
+            let to: Vec<&[u32]> = taken.iter().map(|l| &l[..]).collect();
+            let ack = append_as_lists_are_taken("s", 3, peers, holds.len() - 1, &to).await;
             let on = |l: &[u32; 3]| l.iter().filter(|id| holds.contains(id)).count() >= 2;
-            let want = match lists.iter().all(on) {
+            let want = match on(&[0, 1, 2]) && taken.iter().all(on) {
                 true => AckStatus::Ok,
                 false => AckStatus::Unknown,
             };
             assert_eq!(
                 ack.status, want,
-                "held on {holds:?}, lists {lists:?}: {ack:?}"
+                "held on {holds:?}, taken {taken:?}: {ack:?}"
             );
         }
+    }
+
+    /// Why: a stream of the nodes' own (a consumer's positions) is on every node, and a record of
+    /// it goes to one peer a domain, not to nodes its name places. Any `copies` nodes of a list
+    /// are enough by it, whatever the name: one in flight as its node takes a list is
+    /// acknowledged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_record_of_the_nodes_own_in_flight_as_a_list_is_taken_is_acknowledged() {
+        for i in 0..6 {
+            let mut peers = vec![];
+            for id in 1..4 {
+                peers.push(peer(id, Some(true), 0).await);
+            }
+            let stream = format!("__own{i}");
+            let ack = append_as_lists_are_taken(&stream, 2, peers, 1, &[&[0, 1, 2]]).await;
+            assert_eq!(ack.status, AckStatus::Ok, "{stream}: {ack:?}");
+        }
+    }
+
+    /// Node 0's append of a batch of `stream` at two copies, on a list of it and `peers` at
+    /// `target`; once `confirm` of them confirmed it, and before its own write is durable, the
+    /// node takes each list of `taken` (node 3, if no peer yet, answers nothing).
+    #[allow(clippy::await_holding_lock)] // (the held commit is the test: the WAL thread waits)
+    async fn append_as_lists_are_taken(
+        stream: &str,
+        target: u8,
+        peers: Vec<PeerConfig>,
+        confirm: usize,
+        taken: &[&[u32]],
+    ) -> Ack {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.peers = peers;
+        (c.target_copies, c.segment_size, c.rpc_timeout_ms) = (target, 1 << 20, 2000);
+        let node = Node::open(c).await.unwrap();
+        let mut all = node.members().nodes.clone();
+        if all.len() < 4 {
+            let third = peer(3, None, 0).await;
+            all.push(Member {
+                id: 3,
+                domain: third.domain,
+                addr: third.addr.to_string(),
+                group: None,
+            });
+        }
+        let log = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+        let commit = node.local.wal.stats.commit.lock();
+        let n = node.clone();
+        let append = tokio::spawn(async move { n.append(2, bytes).await });
+        let confirmed = || node.acked.lock().get(&log).map_or(0, |peers| peers.len()) == confirm;
+        for _ in 0..200 {
+            if confirmed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(confirmed(), "the peers did not confirm");
+        for (v, ids) in (1..).zip(taken) {
+            let on = all.iter().filter(|m| ids.contains(&m.id)).cloned();
+            assert!(node.adopt(v, on.collect()).await.unwrap());
+        }
+        drop(commit);
+        append.await.unwrap()
     }
 
     /// A peer that answers every replicate `ok` (Ok, or Conflict), after `delay_ms`; `None`:

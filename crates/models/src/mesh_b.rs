@@ -2499,7 +2499,7 @@ pub fn cases() -> Vec<Case> {
             nightly: false,
             run: || run_placement(in_flight_move(true, false)),
         },
-        // ...and with restarts that forget what was not on disk
+        // ...and with a node down that the list drops forgotten (`forgets`)
         Case {
             name: "mesh/Nightly_move_in_flight",
             spec: "Placement",
