@@ -64,6 +64,8 @@ pub struct Position {
     pub stream: String,
     pub generation: u64,
     pub cursor: Vec<(String, u64, u64)>,
+    /// What its readers missed (`crate::cursor::Missed`).
+    pub missed: crate::cursor::WireMissed,
 }
 
 /// A writer log on a node.
