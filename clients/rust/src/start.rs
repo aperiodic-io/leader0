@@ -5,20 +5,27 @@
 use crate::Cursor;
 use std::collections::BTreeMap;
 
-/// The start from several nodes' answers, each its position and, of the logs it lacks the
-/// sequence just before it of, the first it lacks. Per writer log the furthest a node vouches
-/// for: below its position it logged a batch before that time, and what lies before that one was
-/// sent before it, so all is up to its position, or to the first of the gap that ends there
-/// (rules `furthest`, `gaps`); but no less than the least position answered,
-/// which an acknowledged batch logged since is at or past, on the node asked that holds it
-/// (rule `held`: a gap retention made everywhere never fills, and a reader would wait at it).
-/// A log a node does not name says nothing of the others' answers.
-pub(crate) fn start_at(answers: Vec<(Cursor, Cursor)>) -> Cursor {
+/// A node's answer to `Control::CursorAt`: its position; of the logs it lacks the sequence just
+/// before that of, the first it lacks; and those whose batch before either place its retention
+/// took.
+pub(crate) type Answer = (Cursor, Cursor, Cursor);
+
+/// The start from several nodes' answers. Per writer log the furthest a node vouches for: below
+/// its position it logged a batch before that time, and what lies before that one was sent before
+/// it, so all is up to its position, or to the first of the gap that ends there (rules `furthest`,
+/// `gaps`); nothing, if retention took that batch, logged whenever (rule `taken`). But no less
+/// than the least position answered, which an acknowledged batch logged since is at or past, on
+/// the node asked that holds it (rule `held`: a gap retention made everywhere never fills, and a
+/// reader would wait at it). A log a node does not name says nothing of the others' answers.
+pub(crate) fn start_at(answers: Vec<Answer>) -> Cursor {
     // per log: the furthest vouched for, the least position
     let mut logs = BTreeMap::new();
-    for (cursor, gaps) in answers {
+    for (cursor, gaps, taken) in answers {
         for (log, at) in cursor {
-            let vouched = gaps.get(&log).map_or(at, |&gap| gap.min(at));
+            let vouched = match taken.contains_key(&log) {
+                true => 0,
+                false => gaps.get(&log).map_or(at, |&gap| gap.min(at)),
+            };
             let l = logs.entry(log).or_insert((vouched, at));
             *l = (l.0.max(vouched), l.1.min(at));
         }
@@ -30,15 +37,15 @@ pub(crate) fn start_at(answers: Vec<(Cursor, Cursor)>) -> Cursor {
 
 #[cfg(test)]
 mod model_start {
-    use super::start_at;
+    use super::{Answer, start_at};
     use crate::proto::{Control, ControlResp, Frame, Kind, Member, PEER_PROTOCOL, WireCursor};
     use crate::{Client, Cursor, LogId, Start, cursor_from_wire};
     use proptest::prelude::*;
     use tokio::io::AsyncWriteExt;
 
     /// The nodes of a stream, each with its answer to `CursorAt`: a position, and the gaps
-    /// before it. `None`: one whose answer is of no cursor.
-    async fn nodes(answers: &[Option<(WireCursor, WireCursor)>]) -> Vec<String> {
+    /// and what retention took before it. `None`: one whose answer is of no cursor.
+    async fn nodes(answers: &[Option<(WireCursor, WireCursor, WireCursor)>]) -> Vec<String> {
         let mut ls = vec![];
         for _ in answers {
             ls.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -60,11 +67,12 @@ mod model_start {
         let list = serde_json::to_vec(&list).unwrap();
         for (l, a) in ls.into_iter().zip(answers) {
             let at = match a.clone() {
-                Some((cursor, gaps)) => ControlResp::Cursor {
+                Some((cursor, gaps, taken)) => ControlResp::Cursor {
                     cursor: Some(cursor),
                     order: vec![],
                     generation: 0,
                     gaps,
+                    taken,
                 },
                 None => ControlResp::Committed,
             };
@@ -100,13 +108,15 @@ mod model_start {
         Lacks,
         Before,
         After,
+        /// Held, then taken by retention.
+        Gone,
     }
 
     /// What a node that logged a log's events so answers (`Store::cursor_at`, and the gap
     /// `Control::CursorAt` names): its position, and the first sequence it lacks if it lacks the
-    /// one just before it.
-    fn answer(copies: &[Copy]) -> (Cursor, Cursor) {
-        let (mut cursor, mut gaps) = (Cursor::new(), Cursor::new());
+    /// one just before it, else whether retention took that one.
+    fn answer(copies: &[Copy]) -> Answer {
+        let (mut cursor, mut gaps, mut taken) = Answer::default();
         let log = LogId {
             stream: "s".into(),
             writer: "w".into(),
@@ -118,25 +128,37 @@ mod model_start {
             let at = since.unwrap_or(last + 1);
             cursor.insert(log.clone(), at as u64);
             let gap = copies[..at].iter().position(|c| *c == Copy::Lacks);
+            let mut to = at;
             if at > 0 && copies[at - 1] == Copy::Lacks {
-                gaps.insert(log, gap.unwrap() as u64);
+                to = gap.unwrap();
+                gaps.insert(log.clone(), to as u64);
+            }
+            if to > 0 && copies[to - 1] == Copy::Gone {
+                taken.insert(log, to as u64);
             }
         }
-        (cursor, gaps)
+        (cursor, gaps, taken)
     }
 
     proptest! {
         /// Why (the StartTime model's `SkipsNone` and `StartsAtTime`, at the code): whatever
         /// two of three nodes hold of a log, and whenever they logged it, a reader that starts
         /// at a time skips no event on two nodes (acknowledged) that may have been sent since (no
-        /// node logged it, or a later one of its writer's, before that time), and
-        /// reads none older that two logged before it, if both nodes asked took theirs in order.
+        /// node logged it, or a later one of its writer's, before that time) and that retention
+        /// did not take on one of the two, and reads none older that two logged before it, if both
+        /// nodes asked took theirs in order and hold the last.
         #[test]
         fn a_start_skips_nothing_logged_since_and_reads_nothing_older(
-            nodes in prop::collection::vec(prop::collection::vec(
-                prop::sample::select(vec![Copy::Lacks, Copy::Before, Copy::After]), 6), 3),
+            nodes in prop::collection::vec((prop::collection::vec(
+                prop::sample::select(vec![Copy::Lacks, Copy::Before, Copy::After]), 6), 0usize..7), 3),
             leave in 0usize..3,
         ) {
+            // (retention took what each held of its first few)
+            let trim = |(mut log, n): (Vec<Copy>, usize)| {
+                log[..n].iter_mut().filter(|c| **c != Copy::Lacks).for_each(|c| *c = Copy::Gone);
+                log
+            };
+            let nodes: Vec<_> = nodes.into_iter().map(trim).collect();
             let asked: Vec<_> = (0..3).filter(|n| *n != leave).map(|n| &nodes[n]).collect();
             let answers: Vec<_> = asked.iter().map(|n| answer(n)).collect();
             let start = start_at(answers.clone());
@@ -145,13 +167,16 @@ mod model_start {
             let start = start.into_values().next().unwrap_or(0) as usize;
             let on = |i: usize, c: Copy| nodes.iter().filter(|n| n[i] == c).count();
             for i in 0..start {
-                let acked = on(i, Copy::Before) + on(i, Copy::After) >= 2;
+                let acked = on(i, Copy::Lacks) <= 1;
+                let has = |c: Copy| asked.iter().any(|n| n[i] == c);
+                let taken = has(Copy::Gone) && !has(Copy::Before) && !has(Copy::After);
                 let sent_before = (i..6).any(|j| on(j, Copy::Before) > 0);
-                prop_assert!(!acked || sent_before, "{i} skipped: from {start}");
+                prop_assert!(!acked || taken || sent_before, "{i} skipped: from {start}");
             }
             let in_order = asked.iter().all(|n| {
-                let past = n.iter().rposition(|c| *c == Copy::Before).map_or(0, |i| i + 1);
-                n[..past].iter().all(|c| *c == Copy::Before)
+                let had = |c: &Copy| matches!(c, Copy::Before | Copy::Gone);
+                let past = n.iter().rposition(had).map_or(0, |i| i + 1);
+                n[..past].iter().all(had) && (past == 0 || n[past - 1] == Copy::Before)
             });
             let older = (start..6).any(|i| on(i, Copy::Before) >= 2);
             prop_assert!(!in_order || !older, "older read: from {start}");
@@ -163,9 +188,12 @@ mod model_start {
     #[test]
     fn a_start_is_not_a_gap_that_every_node_names() {
         let c = |seq| cursor_from_wire(at(&[("w", seq)]), "s");
-        let new = |seq| (c(seq), c(0));
+        let new = |seq| (c(seq), c(0), Cursor::new());
         assert_eq!(start_at(vec![new(50), new(60)]), c(50));
-        assert_eq!(start_at(vec![new(50), (c(55), Cursor::new())]), c(55));
+        assert_eq!(
+            start_at(vec![new(50), (c(55), Cursor::new(), Cursor::new())]),
+            c(55)
+        );
         assert_eq!(start_at(vec![]), Cursor::new());
     }
 
@@ -179,11 +207,15 @@ mod model_start {
     /// of the stream's nodes are asked and the furthest taken, wherever the node behind is.
     #[tokio::test]
     async fn a_reader_starts_at_a_time_past_what_a_node_behind_missed() {
-        let held = || Some((at(&[("a", 7), ("b", 3)]), vec![]));
+        let held = || Some((at(&[("a", 7), ("b", 3)]), vec![], vec![]));
+        let past = || at(&[("a", 9), ("b", 3)]);
         for behind in [
-            Some((vec![], vec![])),
-            Some((at(&[("a", 2)]), vec![])),
+            Some((vec![], vec![], vec![])),
+            Some((at(&[("a", 2)]), vec![], vec![])),
             None,
+            // (one that lacks what others logged since, and one whose retention took it)
+            Some((past(), at(&[("a", 7)]), vec![])),
+            Some((past(), vec![], at(&[("a", 9)]))),
         ] {
             for i in 0..3 {
                 let mut answers = vec![held(), held()];
@@ -202,7 +234,7 @@ mod model_start {
     /// them, a start would be a guess: opening fails, rather than starting anywhere.
     #[tokio::test]
     async fn a_reader_that_too_few_nodes_answer_does_not_open() {
-        let held = || Some((at(&[("a", 7)]), vec![]));
+        let held = || Some((at(&[("a", 7)]), vec![], vec![]));
         for answers in [vec![None], vec![held(), None, None]] {
             let client = Client::connect(&nodes(&answers).await, "tok").unwrap();
             let e = client.consumer("s", "g", Start::Time(5)).await.err();

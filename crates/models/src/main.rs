@@ -252,7 +252,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("skips", skips::cases().len(), 7),
-                ("start_time", start_time::cases().len(), 6),
+                ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
                 ("store", store::cases().len(), 39),
                 ("suspend", suspend::cases().len(), 11),

@@ -137,6 +137,22 @@ impl Store {
         !e.is_some_and(|(_, e)| e.durable()) && !g.went(&self.reader, log, seq, seq + 1)
     }
 
+    /// Of the logs of `stream` a cursor from this store names, those retention took the batch of
+    /// just below its place, or below the log's place in `gaps`, each with that place. A log that
+    /// is no longer in RAM holds nothing (`retired_logs`).
+    pub fn taken(&self, stream: &str, cursor: &Cursor, gaps: &Cursor) -> Cursor {
+        let mut g = self.inner.lock();
+        self.wake(&mut g, stream, true);
+        let took = |log: &LogId, to: u64| {
+            to > 0 && (g.log(log).is_none() || g.went(&self.reader, log, to - 1, to))
+        };
+        (cursor.iter())
+            .map(|(log, at)| (log, *gaps.get(log).unwrap_or(at)))
+            .filter(|&(log, to)| took(log, to))
+            .map(|(log, to)| (log.clone(), to))
+            .collect()
+    }
+
     /// A log's durable batches from sequence `from` (one that starts before it included), up to
     /// about `max_bytes` (repair).
     /// `Err`: the first of them does not read (`read_batch`); one after the first that does

@@ -366,44 +366,55 @@ static void latest_model(int rounds) {
 }
 
 /* What a node that logged the N events of a log so answers a time with (`Store::cursor_at`, and the
- * gap named with it): its position, and the first sequence it lacks if it lacks the one before. */
-enum { LACKS, BEFORE, AFTER, N = 5 };
-static void start_answer(const int *node, l0_cursor *at, l0_cursor *gaps) {
+ * gap named with it): its position; the first sequence it lacks if it lacks the one
+ * before; and where it is up to there, if retention took the one before that. */
+enum { LACKS, BEFORE, AFTER, GONE, N = 5 };
+static void start_answer(const int *node, start_said *said) {
     uint64_t pos = 0;
     for (uint64_t i = 0; i < N; i++)
         if (node[i] != LACKS) pos = i + 1;
     if (!pos) return;
     for (uint64_t i = N; i-- > 0;)
         if (node[i] == AFTER) pos = i;
-    REQUIRE(l0_cursor_set(at, "w", 1, pos) == L0_OK);
+    REQUIRE(l0_cursor_set(&said->at, "w", 1, pos) == L0_OK);
+    uint64_t to = pos;
     for (uint64_t i = 0; i < pos && node[pos - 1] == LACKS; i++)
         if (node[i] == LACKS) {
-            REQUIRE(l0_cursor_set(gaps, "w", 1, i) == L0_OK);
+            REQUIRE(l0_cursor_set(&said->gaps, "w", 1, to = i) == L0_OK);
             break;
         }
+    if (to && node[to - 1] == GONE) REQUIRE(l0_cursor_set(&said->taken, "w", 1, to) == L0_OK);
 }
 
 /* Why (SkipsNone and StartsAtTime of crates/models/src/start_time.rs, at the code): whatever two of
  * three nodes hold of a log, and whenever they logged it, a start skips no event on two nodes
  * (acknowledged) that may have been sent since (no node logged it, or a later one of its writer's,
- * before that time), and reads none older that two logged before it, if both nodes asked took theirs in order. And (rule held) a gap that every node names, which
- * retention made and nothing fills, is not where a reader starts. */
+ * before that time) and that retention did not take on one of the two, and reads none older that two
+ * logged before it, if both nodes asked took theirs in order and hold the last. And (rule held) a gap
+ * that every node names, which retention made and nothing fills, is not where a reader starts. */
 static void start_model(int rounds) {
     for (int r = 0; r < rounds; r++) {
         int nodes[3][N];
-        l0_cursor at[2] = {{0}}, gaps[2] = {{0}}, got = {0};
+        start_said said[2] = {{{0}}};
+        l0_cursor got = {0};
         bool in_order = true;
         for (int n = 0; n < 3; n++) {
             bool had = true;
+            int last = BEFORE, trim = (int)below(N + 1); /* (retention took what it held of its first few) */
             for (int i = 0; i < N; i++) {
-                nodes[n][i] = (int)below(3);
-                if (n < 2 && !had && nodes[n][i] == BEFORE) in_order = false;
-                had = had && nodes[n][i] == BEFORE;
+                int *x = &nodes[n][i];
+                *x = (int)below(3);
+                if (i < trim && *x != LACKS) *x = GONE;
+                bool older = *x == BEFORE || *x == GONE;
+                if (n < 2 && !had && older) in_order = false;
+                had = had && older;
+                if (had) last = *x;
             }
-            if (n < 2) start_answer(nodes[n], &at[n], &gaps[n]);
+            if (n < 2 && last != BEFORE) in_order = false; /* (it does not hold the last) */
+            if (n < 2) start_answer(nodes[n], &said[n]);
         }
-        REQUIRE(start_at(at, gaps, 2, &got) == L0_OK);
-        uint64_t start;
+        REQUIRE(start_at(said, 2, &got) == L0_OK);
+        uint64_t start = 0;
         l0_cursor_get(&got, "w", 1, &start);
         uint64_t sent_before = 0; /* (how many at least) */
         for (int n = 0; n < 3; n++)
@@ -412,20 +423,23 @@ static void start_model(int rounds) {
         for (uint64_t i = 0; i < N; i++) {
             int before = 0, held = 0;
             for (int n = 0; n < 3; n++) before += nodes[n][i] == BEFORE, held += nodes[n][i] != LACKS;
-            if (i < start) CHECK(held < 2 || i < sent_before);
+            int a = nodes[0][i], b = nodes[1][i];
+            bool taken = (a == GONE || b == GONE) && (a == GONE || a == LACKS) && (b == GONE || b == LACKS);
+            if (i < start) CHECK(held < 2 || taken || i < sent_before);
             else CHECK(!in_order || before < 2);
         }
-        for (int n = 0; n < 2; n++) cursor_clear(&at[n]), cursor_clear(&gaps[n]);
+        for (int n = 0; n < 2; n++) start_clear(&said[n]);
         cursor_clear(&got);
     }
-    l0_cursor at[2] = {{0}}, gaps[2] = {{0}}, got = {0};
+    start_said said[2] = {{{0}}};
+    l0_cursor got = {0};
     for (int n = 0; n < 2; n++) {
-        REQUIRE(l0_cursor_set(&at[n], "w", 1, n ? 60 : 50) == L0_OK);
-        REQUIRE(l0_cursor_set(&gaps[n], "w", 1, 0) == L0_OK);
+        REQUIRE(l0_cursor_set(&said[n].at, "w", 1, n ? 60 : 50) == L0_OK);
+        REQUIRE(l0_cursor_set(&said[n].gaps, "w", 1, 0) == L0_OK);
     }
     uint64_t start;
-    CHECK(start_at(at, gaps, 2, &got) == L0_OK && l0_cursor_get(&got, "w", 1, &start) && start == 50);
-    for (int n = 0; n < 2; n++) cursor_clear(&at[n]), cursor_clear(&gaps[n]);
+    CHECK(start_at(said, 2, &got) == L0_OK && l0_cursor_get(&got, "w", 1, &start) && start == 50);
+    for (int n = 0; n < 2; n++) start_clear(&said[n]);
     cursor_clear(&got);
 }
 

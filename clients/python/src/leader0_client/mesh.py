@@ -403,27 +403,27 @@ class Mesh:
         from as many of the stream's nodes as meet every two that acknowledged a batch: one node
         behind, or that holds nothing of the stream yet, answers a start before events logged long
         before that time (crates/models/src/start_time.rs, rule ``quorum``)."""
-        its, _, _, _ = await self._readers(stream, self.preferred(stream))
-        need = need_of(len(its))
+        its, total, _, _ = await self._readers(stream, self.preferred(stream))
+        # (of the stream's nodes, not of those of them this client was given)
+        need = min(need_of(total), len(its))
         req = codec.ctl_cursor_at(stream, time_ms)
-        answers: list[tuple[Cursor, Cursor]] = []
-        last: Leader0Error | None = None
+        answers: list[tuple[Cursor, Cursor, Cursor]] = []
+        last: Leader0Error = TransportError(f"leader0: no node answered where a start in {stream} is")
         for i in its:
             try:
                 kind, b = await self._call(i, codec.K_CONTROL, req)
                 d = codec.parse_json(b) if kind == codec.K_CONTROL_RESP else None
                 if not isinstance(d, dict) or d.get("op") != "cursor":
                     raise ProtocolError("leader0: unexpected answer to cursor_at")
-                answers.append((Cursor.from_json(d.get("cursor")), Cursor.from_json(d.get("gaps", []))))
+                at, gaps, taken = d.get("cursor"), d.get("gaps", []), d.get("taken", [])
+                answers.append((Cursor.from_json(at), Cursor.from_json(gaps), Cursor.from_json(taken)))
             except Closed:
                 raise
             except Leader0Error as e:
                 last = e
             if len(answers) == need:
                 return codec.start_at(answers)
-        if isinstance(last, ProtocolError):
-            raise last
-        raise TransportError(f"leader0: a start in {stream} needs {need} nodes, {len(answers)} answered: {last}")
+        raise last  # (as it came: a caller tries again what did not answer, not a refusal)
 
     @staticmethod
     def _deleted_epoch(d: dict[str, Any]) -> int:

@@ -636,6 +636,7 @@ impl Gateway {
                         let (cursor, order, generation) =
                             self.client.position(group, stream).await?;
                         let r = ControlResp::Cursor {
+                            taken: vec![],
                             cursor,
                             order,
                             generation,
@@ -651,6 +652,7 @@ impl Gateway {
                     } => {
                         let start = self.client.cursor_at(stream, time_ms).await?;
                         let r = ControlResp::Cursor {
+                            taken: vec![],
                             cursor: Some(cursor_to_wire(&start, stream)),
                             order: vec![],
                             generation: 0,
@@ -1494,12 +1496,14 @@ mod model_latest {
             floor: 0,
         };
         let cursor = ControlResp::Cursor {
+            taken: vec![],
             cursor: None,
             order: vec![],
             generation: 0,
             gaps: vec![],
         };
         let start = ControlResp::Cursor {
+            taken: vec![],
             cursor: Some(vec![("w".into(), 1, 1)]),
             order: vec![],
             generation: 0,
@@ -1555,6 +1559,7 @@ mod model_latest {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reader_starts_through_the_door_past_what_a_node_behind_missed() {
         let at = |logs: &[(&str, u64)]| ControlResp::Cursor {
+            taken: vec![],
             cursor: Some(logs.iter().map(|&(w, seq)| (w.into(), 1, seq)).collect()),
             order: vec![],
             generation: 0,
@@ -1594,6 +1599,7 @@ mod model_latest {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_group_reopens_through_the_door_at_a_commit_one_node_missed() {
         let at = |seq, time| ControlResp::Cursor {
+            taken: vec![],
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: vec![(time, "w".into(), 1, 0)],
             generation: 0,

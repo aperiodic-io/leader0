@@ -1225,14 +1225,14 @@ const l0_cursor *l0_consumer_cursor(const l0_consumer *r) { return &r->cursor; }
  * (crates/models/src/start_time.rs, rule `quorum`). */
 static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l0_cursor *out) {
     size_t *its = calloc(c->n, sizeof *its), k = 0, total, answered = 0;
-    /* (each answer's position and gaps) */
-    l0_cursor *at = calloc(c->n, sizeof *at), *gaps = calloc(c->n, sizeof *gaps);
+    start_said *said = calloc(c->n, sizeof *said);
     buf req = {0}, resp = {0};
     l0_status st = L0_NOMEM, last = L0_IO;
     ctl_cursor_at(&req, stream, time_ms);
-    if (!its || !at || !gaps || req.oom) goto done;
+    if (!its || !said || req.oom) goto done;
     readers(c, stream, l0_preferred(c, stream), its, &k, &total, NULL);
-    size_t need = need_of(k);
+    /* (of the stream's nodes, not of those of them this client was given) */
+    size_t need = need_of(total) < k ? need_of(total) : k;
     for (size_t i = 0; i < k && answered < need; i++) {
         uint8_t kind;
         bool sent;
@@ -1244,23 +1244,23 @@ static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l
         }
         bool read = false;
         if (kind == K_CONTROL_RESP && json_parse((const char *)resp.p, resp.len, &d)) {
-            const jval *g = json_get(&d.root, "gaps");
+            const jval *g = json_get(&d.root, "gaps"), *t = json_get(&d.root, "taken");
+            start_said *s = &said[answered];
             read = op_of(&d) && strcmp(op_of(&d), "cursor") == 0 &&
-                   cursor_from_json(json_get(&d.root, "cursor"), &at[answered]) &&
-                   (!g || cursor_from_json(g, &gaps[answered]));
+                   cursor_from_json(json_get(&d.root, "cursor"), &s->at) && (!g || cursor_from_json(g, &s->gaps)) &&
+                   (!t || cursor_from_json(t, &s->taken));
             json_free(&d);
         }
         if (read) {
             answered++;
             continue;
         }
-        cursor_clear(&at[answered]);
-        cursor_clear(&gaps[answered]);
+        start_clear(&said[answered]);
         seterr(c, "leader0: unexpected answer to cursor_at");
         last = L0_PROTOCOL;
     }
     if (answered == need) {
-        st = start_at(at, gaps, answered, out);
+        st = start_at(said, answered, out);
     } else {
         char why[sizeof c->err];
         memcpy(why, c->err, sizeof why);
@@ -1268,12 +1268,8 @@ static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l
         st = last;
     }
 done:
-    for (size_t i = 0; at && gaps && i < c->n; i++) {
-        cursor_clear(&at[i]);
-        cursor_clear(&gaps[i]);
-    }
-    free(at);
-    free(gaps);
+    for (size_t i = 0; said && i < c->n; i++) start_clear(&said[i]);
+    free(said);
     free(its);
     buf_free(&req);
     buf_free(&resp);

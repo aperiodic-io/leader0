@@ -17,6 +17,7 @@ import (
 // answer, opening fails rather than starting anywhere.
 func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 	const held = `{"op":"cursor","cursor":[["a",1,7],["b",1,3]]}`
+	leave := 0 // (how many of the nodes the client is not given)
 	open := func(answers ...string) ([]Cursor, error) {
 		var addrs []string
 		for i, a := range answers {
@@ -37,7 +38,7 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 			})
 			addrs = append(addrs, addr)
 		}
-		cl, err := Connect(addrs, "tok")
+		cl, err := Connect(addrs[:len(addrs)-leave], "tok")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +54,12 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 		return got, nil
 	}
 	want := Cursor{Log{"a", 1}: 7, Log{"b", 1}: 3}
-	for _, behind := range []string{`{"op":"cursor","cursor":[]}`, `{"op":"cursor","cursor":[["a",1,2]]}`, ""} {
+	for _, behind := range []string{
+		`{"op":"cursor","cursor":[]}`, `{"op":"cursor","cursor":[["a",1,2]]}`, "",
+		// (one that lacks what others logged since, and one whose retention took it)
+		`{"op":"cursor","cursor":[["a",1,9],["b",1,3]],"gaps":[["a",1,7]]}`,
+		`{"op":"cursor","cursor":[["a",1,9],["b",1,3]],"taken":[["a",1,9]]}`,
+	} {
 		for i := range 3 {
 			answers := []string{held, held, held}
 			answers[i] = behind
@@ -66,19 +72,29 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 	if got, err := open(held, "", ""); err == nil {
 		t.Fatalf("one node of three answered: %v", got)
 	}
+	// (a client given two of the stream's three nodes asks both)
+	leave = 1
+	for _, answers := range [][]string{{held, `{"op":"cursor","cursor":[]}`, held}, {`{"op":"cursor","cursor":[]}`, held, held}} {
+		if got, err := open(answers...); err != nil || !reflect.DeepEqual(got, []Cursor{want, want}) {
+			t.Fatalf("given two of three nodes: %v, %v", got, err)
+		}
+	}
+	if got, err := open(held, "", held); err == nil {
+		t.Fatalf("one of the two given answered: %v", got)
+	}
 }
 
 // Why (SkipsNone and StartsAtTime of crates/models/src/start_time.rs, at the code): whatever two
 // of three nodes hold of a log, and whenever they logged it, a start skips no event on two nodes
 // (acknowledged) that may have been sent since (no node logged it, or a later one of its writer's,
-// before that time), and reads none older that two logged before
-// it, if both nodes asked took theirs in order. And (rule held) a gap that every node names,
+// before that time) and that retention did not take on one of the two, and reads none older that
+// two logged before it, if both nodes asked took theirs in order and hold the last. And (rule held) a gap that every node names,
 // which retention made and nothing fills, is not where a reader starts.
 func TestAStartSkipsNothingLoggedSinceAndReadsNothingOlder(t *testing.T) {
-	const lacks, before, after, n = 0, 1, 2, 5
+	const lacks, before, after, gone, n = 0, 1, 2, 3, 5
 	l := Log{"w", 1}
 	answer := func(node [n]int) startAnswer {
-		a := startAnswer{Cursor{}, Cursor{}}
+		a := startAnswer{Cursor{}, Cursor{}, Cursor{}}
 		at := 0
 		for i, c := range node {
 			if c != lacks {
@@ -95,10 +111,14 @@ func TestAStartSkipsNothingLoggedSinceAndReadsNothingOlder(t *testing.T) {
 		}
 		a.at[l] = uint64(at)
 		// (the first it lacks, if it lacks the one just before its position)
+		to := at
 		for i := at - 1; i >= 0 && node[at-1] == lacks; i-- {
 			if node[i] == lacks {
-				a.gaps[l] = uint64(i)
+				a.gaps[l], to = uint64(i), i
 			}
+		}
+		if to > 0 && node[to-1] == gone {
+			a.taken[l] = uint64(to)
 		}
 		return a
 	}
@@ -109,6 +129,12 @@ func TestAStartSkipsNothingLoggedSinceAndReadsNothingOlder(t *testing.T) {
 			for j := range nodes[i] {
 				nodes[i][j] = rng.Intn(3)
 			}
+			// (retention took what it held of its first few)
+			for j := range rng.Intn(n + 1) {
+				if nodes[i][j] != lacks {
+					nodes[i][j] = gone
+				}
+			}
 		}
 		x, y := answer(nodes[0]), answer(nodes[1])
 		start := startAt([]startAnswer{x, y})
@@ -117,11 +143,15 @@ func TestAStartSkipsNothingLoggedSinceAndReadsNothingOlder(t *testing.T) {
 		}
 		inOrder := true
 		for _, node := range nodes[:2] {
-			had := true
+			had, last := true, before
 			for _, c := range node {
-				inOrder = inOrder && (had || c != before)
-				had = had && c == before
+				held := c == before || c == gone
+				inOrder = inOrder && (had || !held)
+				if had = had && held; had {
+					last = c
+				}
 			}
+			inOrder = inOrder && last == before // (and it holds the last still)
 		}
 		sentBefore := 0 // (how many at least)
 		for i := range n {
@@ -132,19 +162,21 @@ func TestAStartSkipsNothingLoggedSinceAndReadsNothingOlder(t *testing.T) {
 			}
 		}
 		for i := range n {
-			var on [3]int
+			var on [4]int
 			for _, node := range nodes {
 				on[node[i]]++
 			}
 			switch skipped := uint64(i) < start[l]; {
-			case skipped && on[before]+on[after] >= 2 && i >= sentBefore:
+			// (nor one that a node asked took, and the other does not hold)
+			case skipped && 3-on[lacks] >= 2 && i >= sentBefore &&
+				(nodes[0][i]%3 != 0 || nodes[1][i]%3 != 0 || nodes[0][i] != gone && nodes[1][i] != gone):
 				t.Fatalf("%v: %d skipped, from %v", nodes, i, start)
 			case !skipped && on[before] >= 2 && inOrder:
 				t.Fatalf("%v: %d is older, from %v", nodes, i, start)
 			}
 		}
 	}
-	young := func(at uint64) startAnswer { return startAnswer{Cursor{l: at}, Cursor{l: 0}} }
+	young := func(at uint64) startAnswer { return startAnswer{Cursor{l: at}, Cursor{l: 0}, nil} }
 	if got := startAt([]startAnswer{young(50), young(60)}); got[l] != 50 {
 		t.Fatalf("a reader waits at %v", got)
 	}

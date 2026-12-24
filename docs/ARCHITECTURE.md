@@ -1406,11 +1406,12 @@ Limits.
   sends to the stream's first node, so the append is taken there and a stream's producers
   still meet one dedup index; it asks again when another node took an append. Its consumer
   reads from the stream's nodes only, and asks again every 10 seconds or after an error.
-  `Client::end` asks the stream's nodes and counts their answers: two answers through nodes
+  `Client::end`, and a reader that starts at a time, ask the stream's nodes and count their
+  answers (`Client::cursor_at`, crates/models/src/start_time.rs): two answers through nodes
   that pass the question on can be one node's end. A stream's first request costs one more
   round trip; a request to any other node is still passed on, as before. Nodes of a version
   that does not say where a stream is: producers and consumers work as before, and
-  `Client::end` is an error. Upgrade nodes before clients. The Go client's consumer reads
+  `Client::end` and a start at a time are errors. Upgrade nodes before clients. The Go client's consumer reads
   from the stream's nodes as the Rust one does (a node it was not given is left out); its
   producer asks where the stream is too.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer

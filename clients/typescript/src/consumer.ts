@@ -156,8 +156,9 @@ export class Consumer {
  * (crates/models/src/start_time.rs, rule `quorum`).
  */
 async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Cursor> {
-  const { its } = await c.readers(stream, c.preferred(stream));
-  const need = needOf(its.length);
+  const { its, total } = await c.readers(stream, c.preferred(stream));
+  // (of the stream's nodes, not of those of them this client was given)
+  const need = Math.min(needOf(total), its.length);
   const req = ctlCursorAt(stream, asU64(timeMs) ?? END);
   const answers: StartAnswer[] = [];
   let last: unknown;
@@ -166,14 +167,13 @@ async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Curs
       const f = await c.call(i, K.Control, req);
       const doc = f.kind === K.ControlResp ? parseJson(f.body) : undefined;
       if (!isObject(doc) || doc.op !== "cursor") throw new ProtocolError("leader0: unexpected answer to cursor_at");
-      answers.push({ at: cursorFromJson(doc.cursor), gaps: cursorFromJson(doc.gaps ?? []) });
+      const [at, gaps, taken] = [doc.cursor, doc.gaps ?? [], doc.taken ?? []].map(cursorFromJson);
+      answers.push({ at, gaps, taken });
     } catch (e) {
       if (e instanceof ClosedError) throw e;
       last = e;
     }
     if (answers.length === need) return startAt(answers);
   }
-  if (last instanceof ProtocolError) throw last;
-  const why = `leader0: a start in ${stream} needs ${need} nodes, ${answers.length} answered: ${(last as Error)?.message}`;
-  throw new TransportError(why, { cause: last });
+  throw last; // (as it came: a caller tries again what did not answer, not a refusal)
 }

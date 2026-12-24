@@ -679,27 +679,37 @@ describe("reads", () => {
   // the furthest taken, wherever the node behind is, for the end too; with too few that answer,
   // opening fails rather than starting anywhere.
   test("a reader starts at a time past what a node behind missed", async () => {
-    const held = [["a", 1, 7], ["b", 1, 3]];
-    const open = async (answers: unknown[]) => {
+    const held = { cursor: [["a", 1, 7], ["b", 1, 3]] };
+    const none = { cursor: [] };
+    const open = async (answers: (object | null)[], given = 3) => {
       const ns = await cluster(3);
       ns.forEach((n, i) => {
         n.handler = (r) => {
           if (r.json?.op === "nodes") return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
-          return answers[i] === null ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", cursor: answers[i] });
+          return answers[i] === null ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
         };
       });
-      const c = client(ns);
+      const c = client(ns.slice(0, given));
       return [await c.consumer("s", null, Start.atTime(5n)), await c.consumer("s", null, Start.end())];
     };
-    for (const behind of [[], [["a", 1, 2]], null]) {
+    const past = [["a", 1, 9], ["b", 1, 3]];
+    // (the last two: one that lacks what others logged since, and one whose retention took it)
+    const odd = [none, { cursor: [["a", 1, 2]] }, null, { cursor: past, gaps: [["a", 1, 7]] }, { cursor: past, taken: [["a", 1, 9]] }];
+    for (const behind of odd) {
       for (let i = 0; i < 3; i++) {
         for (const r of await open([0, 1, 2].map((k) => (k === i ? behind : held)))) {
           assert.deepEqual([r.cursor.get("a", 1n), r.cursor.get("b", 1n)], [7n, 3n], `node ${i} behind`);
         }
       }
     }
-    await assert.rejects(open([held, null, null]), /needs 2 nodes/);
-    await assert.rejects(open([held, 7, 7]), ProtocolError);
+    // (a client given two of the stream's three nodes asks both)
+    for (const answers of [[none, held, held], [held, none, held]]) {
+      for (const r of await open(answers, 2)) assert.equal(r.cursor.get("a", 1n), 7n);
+    }
+    await assert.rejects(open([held, null, held], 2), RemoteError);
+    // (a refusal is told as one: a caller does not try again)
+    await assert.rejects(open([held, null, null]), RemoteError);
+    await assert.rejects(open([held, { cursor: 7 }, { cursor: 7 }]), ProtocolError);
   });
 
   test("a position merges nodes' answers: the higher generation's whole, else per log the furthest", async () => {

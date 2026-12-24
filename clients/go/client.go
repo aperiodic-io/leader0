@@ -1041,9 +1041,10 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 // long before that time (crates/models/src/start_time.rs, rule quorum; Rust's Client::cursor_at).
 func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (Cursor, error) {
 	start := cl.preferred(stream)
-	its, _, err := cl.nodesOf(ctx, stream, start)
+	its, n, err := cl.nodesOf(ctx, stream, start)
 	nodes := readers(its, err, len(cl.addrs), start)
-	need := len(nodes) - min(len(nodes), 2) + 1 // the producers' copies: two at most
+	n = max(n, len(nodes))                 // (the stream's, if a node said, not those of them this client has)
+	need := min(n-min(n, 2)+1, len(nodes)) // the producers' copies: two at most
 	req := control{Op: "cursor_at", Stream: stream, TimeMs: &timeMs}
 	answers, err := cl.askQuorum(ctx, nodes, need, req, "cursor")
 	if err != nil {
@@ -1054,20 +1055,22 @@ func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (C
 		if a.r.Cursor == nil {
 			return nil, errors.New("leader0: an answer to cursor_at of no cursor")
 		}
-		as[i] = startAnswer{cursorFromWire(*a.r.Cursor), cursorFromWire(a.r.Gaps)}
+		as[i] = startAnswer{cursorFromWire(*a.r.Cursor), cursorFromWire(a.r.Gaps), cursorFromWire(a.r.Taken)}
 	}
 	return startAt(as), nil
 }
 
-// startAnswer is a node's answer to cursor_at: its position, and the first sequence it lacks of
-// each log it lacks the one just before it of.
-type startAnswer struct{ at, gaps Cursor }
+// startAnswer is a node's answer to cursor_at: its position; the first sequence it lacks of each log
+// it lacks the one just before that of; and the logs whose batch before either place its retention
+// took.
+type startAnswer struct{ at, gaps, taken Cursor }
 
 // startAt is the start from several nodes' answers (Rust's start_at, the StartTime model in
-// crates/models/src/start_time.rs). Per writer log the furthest a node vouches for: all
-// up to its position was sent before that time, or up to the first of the gap that ends there
-// (rules furthest, gaps); but no less than the least position answered, which an acknowledged batch logged since is at or past, on
-// the node asked that holds it (rule held: a gap retention made everywhere never fills).
+// crates/models/src/start_time.rs). Per writer log the furthest a node vouches for: all up to its
+// position was sent before that time, or up to the first of the gap that ends there (rules
+// furthest, gaps); nothing, if retention took the batch before it, logged whenever (rule taken).
+// But no less than the least position answered, which an acknowledged batch logged since is at or
+// past, on the node asked that holds it (rule held: a gap retention made everywhere never fills).
 func startAt(answers []startAnswer) Cursor {
 	out, least := Cursor{}, Cursor{}
 	for _, a := range answers {
@@ -1077,6 +1080,9 @@ func startAt(answers []startAnswer) Cursor {
 			}
 			if gap, ok := a.gaps[l]; ok {
 				at = min(at, gap)
+			}
+			if _, ok := a.taken[l]; ok {
+				at = 0
 			}
 			out[l] = max(out[l], at)
 		}

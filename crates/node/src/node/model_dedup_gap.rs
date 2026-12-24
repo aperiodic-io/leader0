@@ -110,6 +110,36 @@ async fn a_node_names_the_gap_before_the_position_it_answers_a_time_with() {
     assert_eq!((pos[2].clone(), gaps), (at("r", 51), vec![]));
 }
 
+/// Why (rule `taken` of crates/models/src/start_time.rs): a node's position for a time tells a
+/// reader that what is before it was logged before then, and the reader starts there though
+/// another node answers less. Retention took p's first two batches here, whenever they were
+/// logged: another node may hold them still. The node says so of `p`, not of `q`; nor of the end,
+/// which is past every batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_names_the_logs_whose_batches_before_a_time_s_position_retention_took() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    append(&node, keyed("p", 1, 0, b"a")).await;
+    append(&node, keyed("p", 1, 1, b"b")).await;
+    let floor = node.store.durable_len();
+    append(&node, keyed("p", 1, 2, b"c")).await;
+    append(&node, keyed("q", 1, 0, b"d")).await;
+    let ask = async |time_ms| {
+        let stream = "s".into();
+        let at = Control::CursorAt { stream, time_ms };
+        match node.control(at, Ident::Client).await.unwrap() {
+            ControlResp::Cursor { cursor, taken, .. } => (cursor.unwrap(), taken),
+            r => panic!("{r:?}"),
+        }
+    };
+    let at = |w: &str, seq| (w.to_string(), 1, seq);
+    assert_eq!(ask(0).await, (vec![at("p", 0), at("q", 0)], vec![]));
+    node.store.trim(floor);
+    let start = vec![at("p", 2), at("q", 0)];
+    assert_eq!(ask(0).await, (start, vec![at("p", 2)]));
+    assert_eq!(ask(u64::MAX).await.1, []);
+}
+
 /// Why: the writer's newest epoch here counts only durable batches, so each batch of the
 /// newer epoch arriving before the first is durable released again, taking the id its own
 /// readable resend had just claimed: a third copy then got in (an earlier change's review). Once per

@@ -46,7 +46,7 @@ K_TIMED_BATCHES = 17
 K_OWNER = 19
 
 #: the peer protocol this client speaks, and the oldest it takes (the Go SDK's wire.go)
-PEER_PROTOCOL = 13
+PEER_PROTOCOL = 14
 OLDEST_PEER_PROTOCOL = 9
 MAX_FRAME_BYTES = 16 << 20
 MAX_BATCH_BYTES = 8 << 20
@@ -705,18 +705,19 @@ def _bytes_of(v: Any) -> bytes:
     return bytes(v)
 
 
-def start_at(answers: Iterable[tuple[Cursor, Cursor]]) -> Cursor:
+def start_at(answers: Iterable[tuple[Cursor, Cursor, Cursor]]) -> Cursor:
     """The start from several nodes' answers to a time (Rust's ``start_at``, the StartTime model in
-    crates/models/src/start_time.rs), each its position and the first sequence it lacks of the logs
-    it lacks the one just before it of. Per writer log the furthest a node vouches for: all up to
-    its position was sent before that time, or up to the first of the gap that ends there (rules
-    ``furthest``, ``gaps``); but no less than the least position answered, which an acknowledged
-    batch logged since is at or past, on the node asked that holds it (rule ``held``: a gap
-    retention made everywhere never fills)."""
+    crates/models/src/start_time.rs), each its position; the first sequence it lacks of the logs it
+    lacks the one just before that of; and the logs whose batch before either place its retention
+    took. Per writer log the furthest a node vouches for: all up to its position was sent before
+    that time, or up to the first of the gap that ends there (rules ``furthest``, ``gaps``);
+    nothing, if retention took the batch before it, logged whenever (rule ``taken``). But no less
+    than the least position answered, which an acknowledged batch logged since is at or past, on
+    the node asked that holds it (rule ``held``: a gap retention made everywhere never fills)."""
     logs: dict[tuple[str, int], tuple[int, int]] = {}
-    for cursor, gaps in answers:
+    for cursor, gaps, taken in answers:
         for w, e, at in cursor:
-            vouched = min(at, gaps.get(w, e)) if (w, e) in gaps else at
+            vouched = 0 if (w, e) in taken else min(at, gaps.get(w, e)) if (w, e) in gaps else at
             far, least = logs.get((w, e), (vouched, at))
             logs[w, e] = (max(far, vouched), min(least, at))
     return Cursor({log: max(x) for log, x in logs.items()})

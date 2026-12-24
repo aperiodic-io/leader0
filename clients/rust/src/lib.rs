@@ -728,8 +728,12 @@ impl Client {
             ControlResp::Cursor {
                 cursor: Some(w),
                 gaps,
+                taken,
                 ..
-            } => Some((cursor_from_wire(w, stream), cursor_from_wire(gaps, stream))),
+            } => {
+                let read = |c| cursor_from_wire(c, stream);
+                Some((read(w), read(gaps), read(taken)))
+            }
             _ => None,
         }))
         .await
@@ -2979,6 +2983,7 @@ mod props {
                                     Control::Position { .. } => {
                                         let kept = kept.lock().unwrap();
                                         ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: kept.as_ref().map(|k| k.1.clone()),
                                             generation: kept.as_ref().map_or(0, |k| k.0),
@@ -3050,6 +3055,7 @@ mod props {
                                 earlier: 0,
                             },
                             Control::CursorAt { .. } => ControlResp::Cursor {
+                                taken: vec![],
                                 order: vec![],
                                 cursor: Some(end.clone()),
                                 generation: 0,
@@ -3060,6 +3066,7 @@ mod props {
                                 ControlResp::Committed
                             }
                             Control::Position { .. } => ControlResp::Cursor {
+                                taken: vec![],
                                 order: vec![],
                                 cursor: kept.clone(),
                                 generation: 0,
@@ -4629,6 +4636,7 @@ mod model_rebuild {
                                     match (time_ms == u64::MAX, back) {
                                         (true, _) if matches!(read, Read::Lacks) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
                                                 generation: 0,
@@ -4637,6 +4645,7 @@ mod model_rebuild {
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 3),
@@ -4648,6 +4657,7 @@ mod model_rebuild {
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
                                             generation: 0,
@@ -4657,6 +4667,7 @@ mod model_rebuild {
                                             let by =
                                                 |w: &str| at(w, (timed_at(w) < time_ms) as u64);
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
                                                 generation: 0,
@@ -4665,6 +4676,7 @@ mod model_rebuild {
                                         }
                                         (false, true) if let Read::Gap(from) = read => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 1),
@@ -4679,6 +4691,7 @@ mod model_rebuild {
                                         (false, _) if time_ms == 0 => panic!("a window from 0"),
                                         (false, true) if matches!(read, Read::Old) => {
                                             json(ControlResp::Cursor {
+                                                taken: vec![],
                                                 order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 1),
@@ -4690,12 +4703,14 @@ mod model_rebuild {
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
                                             generation: 0,
                                             gaps: vec![],
                                         }),
                                         (false, false) => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
@@ -4777,6 +4792,7 @@ mod model_rebuild {
                                         }
                                         Read::Gone => return,
                                         Read::Unexpected => json(ControlResp::Cursor {
+                                            taken: vec![],
                                             order: vec![],
                                             cursor: None,
                                             generation: 0,
@@ -5484,6 +5500,7 @@ mod props_latest {
     /// when `time` is some.
     fn at(seq: u64, time: Option<u64>) -> ControlResp {
         ControlResp::Cursor {
+            taken: vec![],
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
             generation: 0,
@@ -5509,6 +5526,7 @@ mod props_latest {
             latest_node(at(18, Some(2))).await,
         );
         let nothing = latest_node(ControlResp::Cursor {
+            taken: vec![],
             cursor: None,
             order: vec![],
             generation: 0,
