@@ -5588,6 +5588,43 @@ mod model_export {
         }
     }
 
+    /// Why: a file another node wrote again, and deleted since, is none that does not read: a node
+    /// whose table is older reads what it missed, and leaves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_another_node_wrote_again_is_not_left() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let open = |i: usize| LocalNode::open(config(dirs[i].path(), dirs[2].path()));
+        let nodes = [open(0).await.unwrap(), open(1).await.unwrap()];
+        for node in &nodes {
+            for epoch in [1, 5] {
+                let log = LogId {
+                    stream: "s".into(),
+                    writer: format!("w{epoch}"),
+                    epoch,
+                };
+                let b = Batch::encode_keyed(&log, 0, &[(1_796_428_800_000_000, b"", b"{}")]);
+                assert!(node.append(1, b.unwrap()).await.is_success());
+            }
+            node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        }
+        assert_eq!(epochs(dirs[2].path(), "delta").await, [1, 5]);
+        // (each says the floor or reads it, and its rewrite is dropped)
+        for node in &nodes {
+            node.deleted("s", 5, crate::store::now_ms());
+            node.exporter.as_ref().unwrap().faults.lock().overtaken = 1;
+            node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        }
+        assert_eq!(epochs(dirs[2].path(), "delta").await, [1, 5]);
+        // (the first writes it again, then deletes it)
+        for node in [&nodes[0], &nodes[0], &nodes[1]] {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            node.export_pass_at(crate::store::now_ms()).await.unwrap();
+            let x = node.exporter.as_ref().unwrap();
+            assert!(x.unread.lock().is_empty());
+        }
+        assert_eq!(epochs(dirs[2].path(), "delta").await, [5]);
+    }
+
     /// Why: what a store fails to answer may be there at the next pass, and a file is left only
     /// for what is wrong with the file itself.
     #[test]
