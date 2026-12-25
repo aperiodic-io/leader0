@@ -33,7 +33,7 @@ SUITES = {
 }
 BUILDS = {
     "node": ["-p", "leader0-node", "--features", "enterprise,export,test-util", "--bin", "leader0-node-single", "--bin", "leader0-export-compactor"],
-    "cluster": ["-p", "leader0-cluster", "--features", "test-util", "--bin", "leader0-node"],
+    "cluster": ["-p", "leader0-cluster", "--features", "leader0-node/test-util", "--bin", "leader0-node"],
     "agents": ["-p", "leader0-cluster", "--features", "agents", "--bin", "leader0-node-core-agents"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
@@ -194,6 +194,9 @@ def test():
     assert len(tags(SUITES["agents"][2][0][1], [AGENTS + "otlp.feature"])) == 1
     # no suite is of a node's crate, so none builds the node it runs against: BUILDS does, for each
     assert set(BUILDS) == set(SUITES)
+    # the cluster's node has leader0-node's hooks, not the cluster crate's own: with those its
+    # archive waits for a store for ever, and no scenario would miss its `timeout_ms`
+    assert "test-util" not in BUILDS["cluster"] and "leader0-node/test-util" in BUILDS["cluster"]
     # the power cuts run in both suites, and for a change of the log before CI's
     cuts = CORE + "lostwrites.feature"
     assert not any("not @lostwrites" in tags for s in SUITES.values() for _, tags in s[2])

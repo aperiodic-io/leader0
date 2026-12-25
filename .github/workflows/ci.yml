@@ -307,7 +307,7 @@ jobs:
 
   # The acceptance scenarios, a suite a job:
   # - node: crates/acceptance/features against the one-node binary (`@node`,
-  #   `@community`), built with its test hooks, as the cluster's is in its test build: the
+  #   `@community`), built with its test hooks, as the cluster's is: the
   #   scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise` and `export`
   #   as the release's build has them, from leader0-cluster's;
   # - cluster: the same features against the cluster's binary (`@cluster`, `@core`);
