@@ -898,7 +898,7 @@ pub(super) fn allows_need<'p>(
     };
     may && prefixes.any(|p| reaches(p, stream, list))
         && !stream.starts_with("__")
-        && !stream.starts_with(crate::keys::LEDGER)
+        && !stream.starts_with(leader0_wire::keys::LEDGER)
 }
 
 /// Whether a token's or a key's `prefix` reaches `stream` (`list`: every stream whose name

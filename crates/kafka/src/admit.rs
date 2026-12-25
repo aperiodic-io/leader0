@@ -5,7 +5,7 @@
 //! type: `Door<A>` is generic over it, so each call is a direct one that `Operator`'s no-ops
 //! compile out of, never through a `dyn`.
 
-use leader0_node::keys::constant_time_eq;
+use leader0_wire::keys::constant_time_eq;
 use std::future::Future;
 
 /// What a signed-in token may do: its topics' prefix (each `(topic, partition)` is the owned

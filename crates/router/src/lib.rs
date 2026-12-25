@@ -162,14 +162,14 @@ impl Config {
         let cfg: Config = serde_json::from_value(router.clone()).context("router")?;
         for (prefix, t) in &cfg.prefixes {
             ensure!(
-                leader0_node::keys::is_id(prefix),
+                leader0_wire::keys::is_id(prefix),
                 "router.prefixes: {prefix:?} is no prefix's name: 1 to 32 of a-z, 0-9 and -"
             );
             transform::check(prefix, &t.routes, &t.destinations.keys().collect())?;
             for (name, d) in &t.destinations {
                 let at = format!("router.prefixes.{prefix}.destinations.{name}");
                 ensure!(
-                    leader0_node::keys::is_id(name),
+                    leader0_wire::keys::is_id(name),
                     "{at}: a name of 1 to 32 of a-z, 0-9 and -"
                 );
                 ensure!(

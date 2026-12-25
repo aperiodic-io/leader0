@@ -31,7 +31,7 @@ required-features = ["export"]
 
 [dependencies]
 leader0-storage = { path = "../storage" }
-leader0-wire = { path = "../wire", default-features = false }
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 anyhow = "1"
 bytes = "1"
 crc32c = "0.6"

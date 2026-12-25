@@ -33,13 +33,13 @@ use crate::Config;
 use crate::admit::{Admit, Held, Refused, Use};
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
-use leader0_node::keys::parse_key;
 use leader0_node::node::{
     CONN_OUT_BYTES, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TokenConfig, answer_bound,
-    constant_time_eq, names_its_writers, need,
+    names_its_writers, need,
 };
 use leader0_wire::client::MeshClient;
 use leader0_wire::cursor::cursor_to_wire;
+use leader0_wire::keys::{constant_time_eq, parse_key};
 use leader0_wire::proto::*;
 use leader0_wire::rpc::{
     BoxRead, BoxWrite, Meter, Out, RpcClient, read_frame_admitted, read_frame_max,
@@ -203,9 +203,9 @@ impl Shared {
             anyhow::ensure!(
                 !t.prefixes
                     .iter()
-                    .any(|p| leader0_node::keys::reaches_ledger(p)),
+                    .any(|p| leader0_wire::keys::reaches_ledger(p)),
                 "a tenant's prefix reaches the usage ledgers ({})",
-                leader0_node::keys::LEDGER
+                leader0_wire::keys::LEDGER
             );
             anyhow::ensure!(
                 t.append_bytes_per_s != Some(0),

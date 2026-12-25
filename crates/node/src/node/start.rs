@@ -356,9 +356,11 @@ impl<A: Addon> LocalNode<A> {
                 "a scoped token's prefix is empty: that is every stream (the unscoped token's)"
             );
             anyhow::ensure!(
-                !t.prefixes.iter().any(|p| crate::keys::reaches_ledger(p)),
+                !t.prefixes
+                    .iter()
+                    .any(|p| leader0_wire::keys::reaches_ledger(p)),
                 "a scoped token's prefix reaches the usage ledgers ({})",
-                crate::keys::LEDGER
+                leader0_wire::keys::LEDGER
             );
             anyhow::ensure!(
                 t.append_bytes_per_s != Some(0),

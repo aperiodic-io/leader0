@@ -11,7 +11,7 @@ version.workspace = true
 [dependencies]
 leader0-node = { path = "../node", default-features = false }
 leader0-node-agents = { path = "../node-agents", optional = true }
-leader0-wire = { path = "../wire", default-features = false }
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 # (the Kafka door, `listen_kafka`: Core's listener with the gateway's tenancy, `kafka`)
 leader0-kafka = { path = "../kafka" }

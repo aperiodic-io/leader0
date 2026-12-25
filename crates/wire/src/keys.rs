@@ -139,5 +139,63 @@ mod props {
                 prop_assert!(Presented::of(&tenant, &other, [0; 32]).is_none());
             }
         }
+
+        #[test]
+        fn constant_time_eq_agrees_with_slice_equality(
+            a in prop::collection::vec(any::<u8>(), 0..32),
+            b in prop::collection::vec(any::<u8>(), 0..32),
+            flip in 1u8..=255,
+        ) {
+            prop_assert!(constant_time_eq(&a, &a));
+            prop_assert_eq!(constant_time_eq(&a, &b), a == b);
+            // (a secret and a longer one it starts with: lengths are compared as digests)
+            prop_assert!(!constant_time_eq(&a, &[&a[..], &b[..], &[flip]].concat()));
+            if !a.is_empty() {
+                let mut one = a.clone();
+                one[0] ^= flip;
+                prop_assert!(!constant_time_eq(&a, &one));
+            }
+            if a.len() >= 2 {
+                let mut two = a.clone();
+                two[0] ^= flip;
+                two[1] ^= flip;
+                prop_assert!(!constant_time_eq(&a, &two));
+            }
+        }
+    }
+
+    /// Why: a secret is compared, and a key told from a token, by this code alone. A second copy
+    /// would be missed by a fix of this one, and a `==` in it would tell a secret by its timing.
+    #[test]
+    fn the_key_code_is_defined_once() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut dirs, mut found) = (vec![root.join("crates"), root.join("clients")], vec![]);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if !p.ends_with("target") && !p.ends_with("node_modules") {
+                        dirs.push(p);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap_or_default();
+                    for name in ["constant_time_eq", "parse_key"] {
+                        let defined = text.lines().filter(|l| {
+                            let l = l.trim_start();
+                            l.starts_with(&format!("pub fn {name}("))
+                                || l.starts_with(&format!("fn {name}("))
+                        });
+                        let at = p.strip_prefix(&root).unwrap().to_owned();
+                        found.extend(defined.map(|_| (name, at.clone())));
+                    }
+                }
+            }
+        }
+        found.sort();
+        let here = std::path::Path::new("crates/wire/src/keys.rs").to_owned();
+        assert_eq!(
+            found,
+            [("constant_time_eq", here.clone()), ("parse_key", here)]
+        );
     }
 }

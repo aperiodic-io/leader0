@@ -34,11 +34,11 @@ use tokio::time::Instant;
 /// A snapshot of an older format has none of the later fields and reads as it is.)
 pub const VERSION: u8 = 11;
 
-pub use leader0_node::keys::{
+pub use leader0_wire::control::{Class, Command, Level, Scope, Suspension};
+pub use leader0_wire::keys::{
     CONFIRM_MS, LEASE_MS, Presented, SAY_NO_MS, audit_stream, constant_time_eq, digest, is_audit,
     is_id, parse_key,
 };
-pub use leader0_wire::control::{Class, Command, Level, Scope, Suspension};
 /// This crate's edition: Core's, no tenant (the Enterprise edition's build has its
 /// own).
 pub type Edition = NoTenants;

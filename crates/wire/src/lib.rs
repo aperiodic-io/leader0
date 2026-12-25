@@ -8,6 +8,8 @@ mod clock;
 pub mod control;
 pub mod cursor;
 pub mod import;
+#[cfg(feature = "serve")]
+pub mod keys;
 pub mod owned;
 pub mod placement;
 pub mod proto;

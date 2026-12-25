@@ -169,7 +169,7 @@ impl<A: Addon> LocalNode<A> {
         // committed action's): no token, key or operator deletes it
         if let Need::Write(stream) = need
             && self.cfg.audit
-            && crate::keys::is_audit(stream.as_bytes())
+            && leader0_wire::keys::is_audit(stream.as_bytes())
             && !matches!(ident, Ident::Peer(..))
         {
             bail!("forbidden: {need:?}: an audit stream is the cluster's to write");
@@ -394,7 +394,9 @@ impl<A: Addon> LocalNode<A> {
                 // `Control::Commit` and `Control::Delete` check what goes into them
                 // (and a tenant's audit stream by the leader of the control plane: `drain_audit`)
                 let audit = |s: &[u8]| {
-                    self.cfg.audit && crate::keys::is_audit(s) && !matches!(ident, Ident::Peer(..))
+                    self.cfg.audit
+                        && leader0_wire::keys::is_audit(s)
+                        && !matches!(ident, Ident::Peer(..))
                 };
                 if Batch::stream_of(&batch).is_some_and(|s| s.starts_with(b"__") || audit(s)) {
                     return reject(batch_ident(&batch));
@@ -428,7 +430,8 @@ impl<A: Addon> LocalNode<A> {
                 }
                 // (a suspended prefix: asked again, of this node or another, until it is lifted. A
                 // tenant's audit record is the cluster's own, and goes on)
-                let audited = |s: &str| self.cfg.audit && crate::keys::is_audit(s.as_bytes());
+                let audited =
+                    |s: &str| self.cfg.audit && leader0_wire::keys::is_audit(s.as_bytes());
                 let _admitted = match stream.filter(|s| !audited(s)) {
                     Some(s) => match self.admit(s, Level::Writes) {
                         Ok(a) => Some(a),
