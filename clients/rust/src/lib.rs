@@ -1982,8 +1982,8 @@ impl<T: Transform> Producer<T> {
             None => {
                 let hashed = self.client.preferred(&self.log.stream);
                 self.moved.store(0, std::sync::atomic::Ordering::Release);
-                self.asked = crate::clock::now();
                 let asked = mc.nodes_and_dedup(&self.log.stream, hashed).await;
+                self.asked = crate::clock::now(); // (one dropped unanswered does not count)
                 let spread = matches!(asked, Ok((_, None)));
                 let its = asked.map(|(its, _)| its);
                 let its_nodes = its.as_deref().unwrap_or_default().to_vec();
@@ -3954,6 +3954,19 @@ mod props {
             2,
             "asked again once one did not"
         );
+        // another node took a batch in its place: asked again only once `NODES_AGE` has passed
+        holders.store(40, Ordering::SeqCst);
+        for (i, ago, asks) in [(5, false, 3), (6, false, 3), (7, true, 4)] {
+            if i > 5 {
+                p.moved.store(TAKEN_ELSEWHERE, Ordering::SeqCst);
+            }
+            if ago {
+                p.asked = p.asked.checked_sub(NODES_AGE).expect("a clock that old");
+            }
+            p.send(i, b"", b"x");
+            p.sync().await.unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), asks, "batch {i}");
+        }
     }
 
     /// Why: an acked batch is on two of its stream's nodes (`Client::end` reads n - 2 + 1 of
