@@ -259,7 +259,8 @@ impl Link {
     /// Learns the round trip of appends sent at `sent` and answered with `acks`, if each says
     /// what became of its batch. One that does not (`Unknown`) is no round trip: a node cut off
     /// from its cluster answers so after its own timeout, and a hedge that waited as long for it
-    /// would never ask another node in time.
+    /// would never ask another node in time. A frame with one `Unknown` teaches nothing: its
+    /// acks come together, so the late one delayed the others.
     fn learn<'a>(&self, sent: tokio::time::Instant, acks: impl Iterator<Item = &'a Ack>) {
         let mut acks = acks.peekable();
         if acks.peek().is_some() && acks.all(|a| a.status != AckStatus::Unknown) {
@@ -307,7 +308,7 @@ fn ack_of(answer: Result<Frame>) -> Result<Ack> {
 /// One attempt of an append at a node (`MeshClient::append`): Err if it was not sent (the
 /// node passed over, or not reached), else the node's answer. It runs to its end in a task
 /// of its own, even once another node settled the append: a node that does not answer is
-/// marked down by it (`Link::ask`), and a late answer tells the link its round trip.
+/// marked down by it (`Link::ask`), and a late ack that says what became of the batch tells the link its round trip.
 async fn attempt(
     link: Arc<Link>,
     token: String,
@@ -1997,8 +1998,7 @@ mod props {
     /// before another node was asked.
     #[test]
     fn a_node_that_answers_late_that_it_does_not_know_is_still_hedged_at_once() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
+        paused().block_on(async {
             let late = Duration::from_millis(400);
             for window in [0, 8] {
                 let nodes = vec![
@@ -2018,6 +2018,31 @@ mod props {
                 }
             }
         });
+    }
+
+    /// Why: only an answer that says what became of every batch is a round trip; an attempt
+    /// that failed (no acks) and a frame with an `Unknown` in it teach nothing.
+    #[test]
+    fn a_round_trip_is_learnt_only_from_acks_that_all_say_what_became_of_their_batch() {
+        use AckStatus::{Duplicate, Ok, Unknown};
+        let client = MeshClient::new(vec!["tcp://127.0.0.1:1".parse().unwrap()], String::new());
+        let link = client.unwrap().links.read()[0].clone();
+        let ack = |status| Ack {
+            status,
+            copies: 1,
+            nodes: vec![],
+            crc: 0,
+        };
+        let learnt = |of: &[AckStatus]| {
+            link.srtt_us.store(0, Ordering::Relaxed);
+            let acks: Vec<Ack> = of.iter().map(|s| ack(*s)).collect();
+            link.learn(crate::clock::now() - Duration::from_millis(10), acks.iter());
+            link.srtt_us.load(Ordering::Relaxed) > 0
+        };
+        assert!(!learnt(&[]));
+        assert!(!learnt(&[Unknown]));
+        assert!(!learnt(&[Ok, Unknown]));
+        assert!(learnt(&[Ok, Duplicate]));
     }
 
     /// Why: a round is as many attempts that settled nothing as there are nodes, however many
