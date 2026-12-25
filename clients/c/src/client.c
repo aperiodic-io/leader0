@@ -728,7 +728,6 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
 struct l0_producer {
     l0_client *c;
     size_t at; /* the node `pk` is to */
-    bool failed; /* a batch of its own did not settle there */
     char *stream, *writer;
     uint64_t epoch, next;
     l0_codec codec;
@@ -969,7 +968,6 @@ static l0_status settle_oldest(l0_producer *p) {
         f->on_pk = f->acked = false;
         if (!bad && settle_ack(c, &f->t, f->ack, &out)) goto settled;
         if (bad) seterr(c, "leader0: %s: a bad ack", c->addrs[p->home]);
-        p->failed = true;
     }
     if (now_ms() >= f->deadline) {
         /* (never answered on the window: unknown at its deadline, sent again by the next sync) */
@@ -993,17 +991,13 @@ static void launch(l0_producer *p, struct flight *f) {
     l0_client *c = p->c;
     size_t node = from_node(c, p->home);
     if (p->pk && node != p->at) {
-        /* (leaving a node with batches unanswered on it would let this one overtake them, so it
-         * waits to be sent by settle; a node whose time away is up is returned to once none is,
-         * and kept till then) */
+        /* (with batches unanswered on it, leaving would let this one overtake them: it moves once
+         * none is) */
         bool waiting = false;
         for (size_t i = 0; i < p->nfl; i++) waiting = waiting || p->fl[(p->head + i) % MAX_IN_FLIGHT].on_pk;
         if (!waiting) {
             conn_free(p->pk);
             p->pk = NULL;
-            p->failed = false;
-        } else if (p->failed && node != p->home) {
-            return;
         }
     }
     if (!p->pk && dial(c, p->at = node, now_ms() + c->rpc_ms, &p->pk)) p->pk = NULL;

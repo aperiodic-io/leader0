@@ -54,8 +54,6 @@ export class Producer {
   #home = 0;
   /** the node the first attempts go to, one while any waits for its answer */
   #at = 0;
-  /** a batch of its own did not settle there */
-  #failed = false;
   #copies: number;
   #lock: Promise<unknown> = Promise.resolve();
 
@@ -158,22 +156,16 @@ export class Producer {
     const f: Flight = { body: appendBody(this.#copies, b), t: newTries(), deadline: Date.now() + this.#c.appendDeadlineMs, first: null };
     // (behind a batch waiting for a send, none goes ahead of it)
     const behind = this.#fl.some((x) => x.first === null);
-    // (those waiting for their ack are at #at: leaving it would let this one overtake them, so it
-    // waits to be sent by settle; a node whose time away is up is returned to once none does)
+    // (with batches unanswered at #at, leaving would let this one overtake them: it moves once none is)
     const waiting = this.#fl.some((x) => x.first !== null);
-    const node = this.#c.from(this.#home);
-    const held = waiting && this.#failed && node !== this.#at && node !== this.#home;
     this.#fl.push(f);
     this.#flBytes += f.body.length;
     // (only the events in this batch: one sent while it waited stays for the next flush)
     const sent = this.#events.splice(0, n);
     this.#next += BigInt(n);
     for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
-    if (!behind && !held) {
-      if (!waiting) {
-        this.#at = node;
-        this.#failed = false;
-      }
+    if (!behind) {
+      if (!waiting) this.#at = this.#c.from(this.#home);
       f.first = this.#c.call(this.#at, K.Append, f.body).then(
         (fr) => ({ f: fr }),
         (err: unknown) => ({ err }),
@@ -214,7 +206,6 @@ export class Producer {
       f.t.attempt++;
       const out = settle(f.t, a.f, a.err);
       if (out !== undefined) return this.#settled(out);
-      this.#failed = true;
     }
     if (Date.now() >= f.deadline) {
       // (never answered: unknown at its deadline, sent again by the next sync)

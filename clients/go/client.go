@@ -1672,9 +1672,8 @@ type gate struct {
 	held  *held
 	acked bool // an append was, since the producer last asked where its stream is
 	// the node its batches go to first (`at`, for preferred node `home`), kept while any is
-	// unanswered, so that they leave in sequence, unless one did not settle there (`passed`)
+	// unanswered on an open link to it, so that they leave in sequence
 	home, at int
-	passed   bool
 	// tests: the node's answer to an attempt of b (nil: the client's append)
 	appendFn func(b []byte) error
 }
@@ -1701,12 +1700,8 @@ type held struct {
 // TestAWritersBatchesReachTheNodeInSequenceOrder). The connection's reader takes its answer: a
 // goroutine only for the attempts after one that did not settle it.
 func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) {
-	// (passed stays till nothing is unanswered: a batch sent before the detour is stored must not
-	// leave the gate on the node that just failed)
 	if home := node % len(cl.addrs); g.busy == 0 || g.home != home {
-		g.home, g.at, g.passed = home, cl.from(home), false
-	} else if g.passed {
-		g.at = cl.from(home)
+		g.home, g.at = home, cl.from(home)
 	}
 	at := g.at
 	g.busy++
@@ -1721,16 +1716,13 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 			g.answered(cl, err, ch)
 			return
 		}
-		go func() {
-			g.mu.Lock()
-			g.passed = true
-			g.mu.Unlock()
-			g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, &a), ch)
-		}()
+		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, &a), ch) }()
 	})
 	if !queued {
-		// (no open link: each goes by its own goroutine, in no order, and may not reach the node)
-		g.passed = true
+		// (no open link: each goes by its own goroutine, in no order: to the node that has taken one
+		// in the preferred one's place, if one has, so a busy producer leaves a node it cannot reach)
+		g.at = cl.from(g.home)
+		at := g.at
 		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, nil), ch) }()
 	}
 }

@@ -1436,7 +1436,26 @@ static void a_healthy_producer_keeps_sending_when_another_append_leaves_its_node
     l0_close(c);
 }
 
+/* Why: a producer flushing without waiting keeps batches unanswered all along. One its node says
+ * it does not know of must not make each later one wait to be settled alone. */
+static void a_producer_that_never_waits_is_not_slowed_to_one_at_a_time(void) {
+    fake *fs[2] = {fake_new(acks_until_cut), fake_new(acks_ok)};
+    fs[0]->state = 1;
+    l0_client *c = client_of(fs, 2, 500, 5000);
+    char s[32];
+    strcpy(s, stream_at(c, 0));
+    l0_producer *p;
+    CHECK(l0_producer_new(c, s, "p", &p) == L0_OK);
+    for (int i = 0; i < 200; i++) PUT();
+    nanosleep(&(struct timespec){0, 200000000}, NULL);
+    CHECK(fs[0]->appends == 200);
+    CHECK(l0_producer_sync(p) == L0_OK);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
 int main(void) {
+    a_producer_that_never_waits_is_not_slowed_to_one_at_a_time();
     a_producer_leaves_the_node_that_stops_saying();
     a_healthy_producer_keeps_sending_when_another_append_leaves_its_node();
     connect_and_hello();

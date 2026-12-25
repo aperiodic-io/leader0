@@ -88,3 +88,20 @@ test("a healthy producer keeps sending when another append leaves its node", asy
   await p.sync();
   c.close();
 });
+
+test("a producer that never waits is not slowed to one batch at a time", async () => {
+  const cut = await FakeNode.start(() => ({ kind: K.Ack, body: ack(3) }));
+  const well = await FakeNode.start(() => ({ kind: K.Ack, body: ack(0) }));
+  nodes.push(cut, well);
+  const c = Client.connect([cut.addr, well.addr], "tok", { rpcTimeoutMs: 1000, appendDeadlineMs: 3000 });
+  const stream = "abcdefgh".split("").find((s) => c.preferred(s) === 0)!;
+  const p = c.producer(stream, "p");
+  for (let i = 0; i < 200; i++) {
+    p.send(1n, "", "x");
+    await p.flush();
+  }
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(cut.of(K.Append).length, 200);
+  await p.sync();
+  c.close();
+});

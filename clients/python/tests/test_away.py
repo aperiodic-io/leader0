@@ -118,3 +118,27 @@ def test_a_healthy_producer_keeps_sending_when_another_append_leaves_its_node() 
             await n.stop()
 
     run(body)
+
+
+def test_a_producer_that_never_waits_is_not_slowed_to_one_batch_at_a_time() -> None:
+    """Why: a producer flushing without waiting keeps batches unanswered all along. One its node
+    says it does not know of must not make each later one wait to be settled alone."""
+
+    async def body() -> None:
+        ns = [await FakeNode(lambda n, k, b: [ack(3)] if k == codec.K_APPEND else acks_ok(n, k, b)).start()]
+        ns.append(await FakeNode(acks_ok).start())
+        c = client(ns)
+        stream = next(s for s in "abcdefgh" if c.preferred(s) == 0)
+        p = c.producer(stream, "p")
+        for _ in range(200):
+            p.send(1, b"", b"x")
+            await p.flush()
+        await asyncio.sleep(0.2)
+        assert len(ns[0].of(codec.K_APPEND)) == 200
+        await p.sync()
+        await p.close()
+        await c.close()
+        for n in ns:
+            await n.stop()
+
+    run(body)
