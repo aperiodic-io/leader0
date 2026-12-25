@@ -9,7 +9,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 jobs:
-  # leader0-cluster's `@memory`, `@stress` and `@nightly`, which ci.yml's `acceptance` leaves out, as
+  # Core's `@memory`, `@stress` and `@nightly`, which ci.yml's `acceptance` leaves out, as
   # root: each node is in a memory cgroup of its own. Not `@upgrade` (no rolling upgrade is kept
   # before v1.0), and not the agents' one `@nightly`, which no job runs.
   scenarios:
@@ -19,11 +19,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with: { save-if: "false", shared-key: node-release }
-      - run: cargo test --release --locked -p leader0-cluster --test acceptance --no-run
+      - run: cargo build --release --locked -p leader0-cluster --features leader0-node/test-util --bin leader0-node
+      - run: cargo test --release --locked -p leader0-acceptance --test acceptance --no-run
       - run: |
           # (sudo looks commands up on a path of its own: `env` on this one)
           sudo --preserve-env=HOME,RUSTFLAGS,CARGO_HOME,RUSTUP_HOME env "PATH=$PATH" LEADER0_MEMORY_CGROUP=require \
-            cargo test --release --locked -p leader0-cluster --test acceptance -- \
+            cargo test --release --locked -p leader0-acceptance --test acceptance -- \
             --tags "(@memory or @stress or @nightly) and not @upgrade"
 
   definition:

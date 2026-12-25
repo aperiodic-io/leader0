@@ -20,12 +20,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-CORE, AGENTS = "crates/cluster/tests/acceptance/features/", "crates/acceptance-agents/features/"
+CORE, AGENTS = "crates/acceptance/features/", "crates/acceptance-agents/features/"
 SKIP = "not @nightly and not @stress and not @memory and not @disk and not @upgrade"
 # suite: its features, its package, then each run: the node's binary, the scenarios' tags
 SUITES = {
-    "node": (CORE, "leader0-cluster", [("leader0-node-single", f"(@community or @node) and not @community_build and {SKIP}")]),
-    "cluster": (CORE, "leader0-cluster", [("leader0-node", f"(@core or @cluster) and not @node and {SKIP}")]),
+    "node": (CORE, "leader0-acceptance", [("leader0-node-single", f"(@community or @node) and not @community_build and {SKIP}")]),
+    "cluster": (CORE, "leader0-acceptance", [("leader0-node", f"(@core or @cluster) and not @node and {SKIP}")]),
     "agents": (AGENTS, "leader0-acceptance-agents", [
         ("leader0-node-single-agents", "not @cluster and not @nightly"),
         ("leader0-node-core-agents", "@cluster and not @nightly"),
@@ -33,6 +33,7 @@ SUITES = {
 }
 BUILDS = {
     "node": ["-p", "leader0-node", "--features", "enterprise,export,test-util", "--bin", "leader0-node-single", "--bin", "leader0-export-compactor"],
+    "cluster": ["-p", "leader0-cluster", "--features", "leader0-node/test-util", "--bin", "leader0-node"],
     "agents": ["-p", "leader0-cluster", "--features", "agents", "--bin", "leader0-node-core-agents"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
@@ -181,7 +182,7 @@ def test():
     # a crate's own name counts, a plural is its singular, and a tag is as good as a name
     assert names("crates/otlp/src/lib.rs") == [a + "otlp.feature"]
     assert names("crates/cluster/src/move.rs") == [c + "moves.feature", c + "single-node.feature"]
-    assert c + "moves.feature" in names("crates/cluster/tests/acceptance/mesh/settled.rs")
+    assert c + "moves.feature" in names("crates/acceptance/src/mesh/settled.rs")
     # every scenario goes through the wire's client and the Rust SDK, whatever its name says
     for under in ("crates/wire/src/client.rs", "clients/rust/src/consumer.rs"):
         assert reached([under], f) == sorted(f), reached([under], f)
@@ -191,6 +192,11 @@ def test():
     # a suite's run of some files is of those that hold its tags
     assert tags(SUITES["node"][2][0][1], [CORE + "single-node.feature", CORE + "archive.feature"]) == [CORE + "single-node.feature"]
     assert len(tags(SUITES["agents"][2][0][1], [AGENTS + "otlp.feature"])) == 1
+    # no suite is of a node's crate, so none builds the node it runs against: BUILDS does, for each
+    assert set(BUILDS) == set(SUITES)
+    # the cluster's node has leader0-node's hooks, not the cluster crate's own: with those its
+    # archive waits for a store for ever, and no scenario would miss its `timeout_ms`
+    assert "test-util" not in BUILDS["cluster"] and "leader0-node/test-util" in BUILDS["cluster"]
     # the power cuts run in both suites, and for a change of the log before CI's
     cuts = CORE + "lostwrites.feature"
     assert not any("not @lostwrites" in tags for s in SUITES.values() for _, tags in s[2])

@@ -33,7 +33,6 @@ mod durable_streams;
 mod gateway;
 mod kafka;
 mod mcp;
-mod mesh;
 mod otlp;
 mod owned_http;
 mod proxy;
