@@ -1,7 +1,8 @@
 # Proposal: a mesh whose cost per node does not grow with the cluster
 
 Status: in progress. Each section says what is built. Nothing here has been measured on a large
-cluster; the costs below are counted from the code.
+cluster; the costs below are counted from the code. What is not built here will not be: the mesh is
+to be replaced by clusters of one or three nodes ([cell.md](cell.md)).
 
 What one node does with a large machine, and what it retains, is
 [node-scale-up.md](node-scale-up.md).

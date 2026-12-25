@@ -5,6 +5,10 @@ engine carries forks, extents and event reads for every user, and the gateway an
 stop linking the node. What is built is marked in [Order](#order). Line numbers are of `e4b1c48` (2026-12-23). A
 number is from the code, or measured where it says so, or marked *estimate*.
 
+**PRs 11 to 13 and 16 to 18 are on hold** (December 2026): the engine under them is to be replaced
+([cell.md](cell.md)), and they are to be built on the new one. PRs 1 to 10, 14
+and 15 go on, so 14 and 15 may ship before the rest.
+
 Words used below. An **extents class** is a stream class whose events are stored as what each adds
 to the one before it. Such events form a **chain**, which starts at a **root** and cannot be read
 without it (the code says *arena* for a chain). An **event read** asks a node for one event of a
