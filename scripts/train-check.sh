@@ -35,7 +35,7 @@ compile() { # [directory of a crate]...
   for d in "$@"; do if [ -e "$d/Cargo.toml" ]; then what+=(-p "$(name "$d")"); fi; done
   if [ "${#what[@]}" -eq 0 ]; then what=(--workspace); fi
   cargo check --locked "${what[@]}" --all-targets --message-format short &&
-    cargo check --locked -p leader0-cluster -p leader0-acceptance-agents --test acceptance --message-format short && return
+    cargo check --locked -p leader0-acceptance -p leader0-acceptance-agents --test acceptance --message-format short && return
   # shellcheck disable=SC2016 # (sed's own `$`)
   sed -nE 's/^([^ ]+\.rs:[0-9]+:[0-9]+: error.*)$/\1/p' "$log" | sort -u > "$dir/failed"
   return 1

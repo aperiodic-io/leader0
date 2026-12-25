@@ -151,7 +151,7 @@ repository.** There is no second repository, and none is planned here.
 
 **What crosses the line today**, besides the adapters' own dependencies:
 
-- `crates/acceptance` depends on `leader0-kafka`, and `crates/cluster`'s suite has `kafka.feature`.
+- `crates/acceptance` depends on `leader0-kafka`, and its suite has `kafka.feature`.
   The steps and the feature go to `apps/acceptance` (PR 7, while it is still
   `crates/acceptance-agents`), as `kafka-listener`: that crate has a `kafka.feature` already, for
   the gateway's door.
@@ -161,8 +161,6 @@ repository.** There is no second repository, and none is planned here.
 - `crates/models` has the products' models (`a2a`, `otlp`, `router`, `durable` and others). They stay
   there: the checker is one binary, no model depends on an adapter, and `models.yml` runs on its own
   paths.
-- `crates/acceptance-agents` includes two files of `crates/cluster`'s test steps by `#[path]`
-  (`mesh/archive.rs` and `mesh/followed.rs`). They go to `crates/acceptance`, or the paths change.
 - **Tools that look for both binaries in one directory**: the SDKs' gateway tests
   (`LEADER0_BIN_DIR`), `crates/acceptance` and the agents' suite, which look beside the node,
   `integrations/config-suite`, `bench/kafka`, `bench/traces-export`, and the commands in
@@ -171,9 +169,9 @@ repository.** There is no second repository, and none is planned here.
   it on `PATH`, both config-suite workflows included.
 
 **`apps/acceptance`** is `crates/acceptance-agents`, moved whole in PR 9. It is a test crate and may
-use `crates/acceptance` and `leader0-cluster` for the World and the steps; it is the only crate in
+use `crates/acceptance` for the World and the steps; it is the only crate in
 `apps/` that may. A few of its features need no gateway (extents, forks on a node, tiering, the
-refusals of a plain build). They go to `crates/cluster`'s suite in PR 13, directly after
+refusals of a plain build). They go to `crates/acceptance`'s suite in PR 13, directly after
 `leader0-node` serves them, so that a later change of that code meets its scenarios on its own pull
 request.
 
@@ -549,7 +547,7 @@ snapshot that holds an extents class, and stops its plane at one a leader sends 
 | `leader0-client` | adds modules. `Producer<T>` and `Consumer<R>` keep their hooks `Transform` and `Rebuild`, because the agent features plug into them; whether they stay public is for a later change. `publish = false` crates disappear with no user. |
 | npm, PyPI, Go | no change of name or API: each has its forks and extents already, or does not offer them. Their docs drop "a node of the agents' build". |
 | `StreamConfig::extents`, `Fork`, `ReadEvent` | the same spelling, now served by the released binary |
-| Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/cluster/tests/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps-acceptance.yml` runs the rest. |
+| Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps-acceptance.yml` runs the rest. |
 | `no-agents.feature` | "the build without agents" becomes the previous release (`scripts/previous-node.sh`): it refuses the class by name, and a cluster stopped whole goes to it and back. `upgrade.feature` runs nodes of two releases side by side; the cleanup turns it into stops of the whole cluster. |
 | Coverage gates | the moved files keep their 98%, by path, where the crates around them have 83%. `scripts/coverage-gate.sh` fails on a path with no lines, so each of PRs 11 to 18 edits it as it empties a crate. `crates/table` starts at the node's gate, `apps/traces` at 98%. |
 | Formal gate | it passes a line moved unchanged to a new file, not one that lost its `<A>` or changed a `use`; those need a property or model test that runs them, which the moved tests mostly are |

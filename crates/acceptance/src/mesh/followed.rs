@@ -3,8 +3,7 @@
 //! stream is left in any file of a node that is up, or in the object store (the archive and the
 //! cold tier).
 
-use leader0_acceptance::*;
-use leader0_cluster as _;
+use crate::*;
 
 #[given(
     regex = r#"^a 3-node cluster with 1 MiB segments, where tenant sessions under "([\w/*-]+)" keep (\d+) seconds and are tiered in the object store it is archived to every second, that follows deletes within (\d+) seconds$"#
@@ -12,7 +11,7 @@ use leader0_cluster as _;
 pub async fn followed_cluster(w: &mut Mesh, class: String, secs: u64, within: u64) {
     let none = String::new;
     let s = secs.to_string();
-    leader0_acceptance::cluster(
+    crate::cluster(
         w,
         3,
         1,
@@ -63,7 +62,7 @@ pub fn stored(
 )]
 pub async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
     let began = Instant::now();
-    let epoch = leader0_acceptance::tiered::session_epoch(w, &stream).await;
+    let epoch = crate::tiered::session_epoch(w, &stream).await;
     let n = w.session.len() as u64;
     let ws = WriterState {
         stream: stream.clone(),
@@ -169,7 +168,7 @@ pub fn held(dir: &Path, markers: &[Vec<u8>]) -> usize {
 /// An archive's pack as its batches, decoded (its chunks are put compressed); any other file
 /// as it is.
 pub fn unpacked(path: &Path, b: Vec<u8>) -> Vec<u8> {
-    use leader0_cluster::archive::{Entry, decode_chunk, pack_index};
+    use leader0_node::archive::{Entry, decode_chunk, pack_index};
     if !path.components().any(|c| c.as_os_str() == "pack") {
         return b;
     }

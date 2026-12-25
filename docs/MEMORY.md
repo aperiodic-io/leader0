@@ -4,7 +4,7 @@ An audit of every structure and allocation in a node whose size depends on what 
 files on disk or the operator's config give it: what bounds it, and what happens at the bound.
 It was made by reading the code (`crates/node/src`, `crates/cluster/src`, `crates/storage/src`), not the docs, and
 each row that says "unbounded" or "weak" was then driven by a scenario of the memory suite
-(`crates/cluster/tests/acceptance/features/memory.feature`, "The suite" below), which runs real
+(`crates/acceptance/features/memory.feature`, "The suite" below), which runs real
 `leader0-node` processes under a cgroup limit.
 
 How to read the last column:
@@ -260,7 +260,7 @@ suite at a size the node survives. 6 and 7 (`Status`) and 12 are fixed; 8,
 
 ## The suite
 
-`crates/cluster/tests/acceptance/features/memory.feature` (steps in `crates/acceptance/src/memory.rs`).
+`crates/acceptance/features/memory.feature` (steps in `crates/acceptance/src/memory.rs`).
 Each scenario starts real `leader0-node` processes in a memory cgroup of their own (v2
 `memory.max`, or v1 `memory.limit_in_bytes`; no swap), so a node that outgrows its limit is
 killed by the kernel, and ends with one check: no node was killed or exited, every node still

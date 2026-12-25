@@ -301,7 +301,7 @@ name, so neither an upgrade nor a rollback forgets silently.
 `model_owner_dropped::a_claim_waits_for_a_node_the_list_dropped_while_it_was_down` and
 `a_claim_meets_a_batch_on_a_node_the_list_dropped_before_it_hands_it_off`
 (crates/cluster/tests/owned.rs), and "A plain writer's batch on a node taken out of the cluster
-while it was down keeps every claim out" (crates/cluster/tests/acceptance/features/owned.feature).
+while it was down keeps every claim out" (crates/acceptance/features/owned.feature).
 Found by the review, and failed first:
 `a_takeover_needs_no_forgotten_node_where_one_node_left_holds_the_owner_s_log` (a node without the owner's log refused, whoever else held it),
 `a_settle_waits_for_a_dropped_node_that_answers_at_its_later_address` (only its first address was
@@ -448,7 +448,7 @@ Tests, each failed first: `model_owner_shrunk::a_node_waits_for_the_nodes_of_a_l
 skipped") and `a_node_an_owner_died_at_takes_the_checkpoint_of_the_owner_before`
 (crates/cluster/tests/owned.rs), `a_node_an_owner_died_at_takes_the_marks_of_the_log_before`
 (crates/node/src/node/props_edition.rs), and "A node that was down while a list came and went takes
-the log of the node that list named" (crates/cluster/tests/acceptance/features/owned.feature).
+the log of the node that list named" (crates/acceptance/features/owned.feature).
 
 **Known gaps**; none has a test of the code, and all were there before:
 
@@ -476,7 +476,7 @@ docs/runbooks/replace-a-node.md).
 **Tests**, each failed first ("the new owner lost the acknowledged event": 1 held of 2):
 `model_owner_shrunk` (crates/cluster/tests/owned.rs), one for each of the five, and "A stream's
 copies go from 5 to 3, and no event acknowledged on the nodes that leave is lost"
-(crates/cluster/tests/acceptance/features/owned.feature). Found by the review, and failed first:
+(crates/acceptance/features/owned.feature). Found by the review, and failed first:
 `node::tests::model_settle_order` (an event written as the node settles was taken for retention's;
 one node of two left did not settle; a stream of a class no owner may write held up every settle;
 those above) and "A checkpoint outlives a change of its stream's copies while no owner holds it"

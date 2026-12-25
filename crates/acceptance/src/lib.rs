@@ -1,10 +1,10 @@
-//! The acceptance suite's World and one-node steps (leader0-cluster's tests/acceptance/features)
-//! against real `leader0-node` processes: SIGKILLs, files damaged on disk, restarts, retention
-//! and subscriptions. It does not depend on leader0-cluster: that crate's mesh steps
-//! (tests/acceptance/mesh) are built on this World, and another build's suite runs its own
-//! scenarios with these steps and its own beside them (`run`, `Mesh::ext`).
+//! The acceptance suite's World and steps (its scenarios are this crate's features/) against real
+//! `leader0-node` processes: SIGKILLs, files damaged on disk, restarts, retention and
+//! subscriptions. It does not depend on leader0-cluster, whose binary it runs, and another
+//! build's suite runs its own scenarios with these steps and its own beside them (`run`,
+//! `Mesh::ext`).
 //!
-//! cargo test -p leader0-cluster --test acceptance -- --tags 'not @nightly'
+//! cargo test -p leader0-acceptance --test acceptance -- --tags 'not @nightly'
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
 // (its items are public for another suite's steps, not an API)
@@ -34,6 +34,7 @@ pub mod history;
 pub mod kafka;
 pub mod lostwrites;
 pub mod memory;
+pub mod mesh;
 pub mod object_store;
 pub mod owned;
 pub mod panics;
