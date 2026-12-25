@@ -911,7 +911,7 @@ var ErrStillInFlight = errors.New("leader0: append outcome unknown so far, sent 
 // Refused after an attempt whose outcome was unknown, its error is ErrOutcomeUnknown: that
 // attempt may have stored it (the Pipeline model's `unsure`).
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
-	return cl.appendQueued(ctx, time.Now(), preferred, batch, copies, nil)
+	return cl.appendQueued(ctx, time.Now(), preferred, cl.from(preferred%len(cl.addrs)), batch, copies, nil)
 }
 
 // tries is an append's attempts so far: how many, whether one may have stored it (answered
@@ -955,14 +955,23 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 	return false, nil
 }
 
-// appendQueued is append, begun at `start`, its first attempt at its preferred node answered
-// already (queueNow) unless first is nil.
-func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred int, batch []byte, copies byte, first *answer) error {
+// after is where the retries of a batch sent to `sentTo` begin: the node that has since taken one
+// in `preferred`'s place, else the next one.
+func (cl *Client) after(preferred, sentTo int) int {
+	if node := cl.from(preferred); node != sentTo {
+		return node
+	}
+	return (sentTo + 1) % len(cl.addrs)
+}
+
+// appendQueued is append, begun at `start`, its first attempt at node `at` (the preferred one, or
+// the one in its place), answered already (queueNow) unless first is nil.
+func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, at int, batch []byte, copies byte, first *answer) error {
 	ctx, cancel := context.WithDeadline(ctx, start.Add(cl.appendDeadline()))
 	defer cancel()
 	body := encodeAppend(copies, batch)
 	n := len(cl.addrs)
-	node := cl.from(preferred % n)
+	node := at
 	var t tries
 	for t.attempt = 1; ; t.attempt++ {
 		var f frame
@@ -986,7 +995,11 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred i
 			return fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", t.attempt, t.last)
 		}
 		attempt := t.attempt
-		node = (node + 1) % n
+		if attempt == 1 {
+			node = cl.after(preferred%n, node)
+		} else {
+			node = (node + 1) % n
+		}
 		if attempt%n == 0 {
 			select {
 			case <-time.After(backoff(attempt / n)):
@@ -1656,6 +1669,10 @@ type gate struct {
 	busy  int
 	held  *held
 	acked bool // an append was, since the producer last asked where its stream is
+	// the node its batches go to first (`at`, for preferred node `home`), kept while any is
+	// unanswered, so that they leave in sequence, unless one did not settle there (`passed`)
+	home, at int
+	passed   bool
 	// tests: the node's answer to an attempt of b (nil: the client's append)
 	appendFn func(b []byte) error
 }
@@ -1682,22 +1699,31 @@ type held struct {
 // TestAWritersBatchesReachTheNodeInSequenceOrder). The connection's reader takes its answer: a
 // goroutine only for the attempts after one that did not settle it.
 func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) {
+	if home := node % len(cl.addrs); g.busy == 0 || g.passed || g.home != home {
+		g.home, g.at, g.passed = home, cl.from(home), false
+	}
+	at := g.at
 	g.busy++
 	if g.appendFn != nil {
 		go func() { g.answered(cl, g.appendFn(b), ch) }()
 		return
 	}
 	start := time.Now()
-	queued := cl.queueNow(cl.from(node%len(cl.addrs)), encodeAppend(copies, b), func(a answer) {
+	queued := cl.queueNow(at, encodeAppend(copies, b), func(a answer) {
 		t := tries{attempt: 1}
 		if done, err := t.settle(a.f, a.err); done {
 			g.answered(cl, err, ch)
 			return
 		}
-		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, b, copies, &a), ch) }()
+		go func() {
+			g.mu.Lock()
+			g.passed = true
+			g.mu.Unlock()
+			g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, &a), ch)
+		}()
 	})
 	if !queued {
-		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, b, copies, nil), ch) }()
+		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, nil), ch) }()
 	}
 }
 

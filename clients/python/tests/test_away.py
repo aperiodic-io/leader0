@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 
 from leader0_client import BatchIn, codec
@@ -17,23 +18,19 @@ def test_appends_go_on_at_the_node_that_took_the_last_one() -> None:
     must not each wait that out: the node that took one last takes the next."""
 
     async def body(reply: Reply | str) -> None:
-        import asyncio
-
         def cut(node: FakeNode, kind: int, b: bytes) -> Reply | str:
             return reply
 
         ns = [await FakeNode(cut).start(), await FakeNode(acks_ok).start()]
         c = client(ns)
         stream = next(s for s in "abcdefgh" if c.preferred(s) == 0)
-        loop = asyncio.get_running_loop()
         for i in range(4):
-            at = loop.time()
             await c.append(stream, "w", 1, i, [EventIn(1, b"", b"x")])
-            assert i == 0 or loop.time() - at < 0.1, f"append {i}"
 
         def appends() -> int:
             return len(ns[0].of(codec.K_APPEND)) + len(ns[0].of(codec.K_APPEND_MANY))
 
+        assert appends() == 1
         sent = appends()
         many = await c.append_many([BatchIn(stream, "w", 1, 4, [EventIn(1, b"", b"x")])])
         assert many == [None] and appends() == sent, "a frame too"
@@ -48,3 +45,76 @@ def test_appends_go_on_at_the_node_that_took_the_last_one() -> None:
 
     for reply in (HANG, [ack(3)]):
         run(functools.partial(body, reply))
+
+
+def test_a_producer_leaves_a_node_that_stops_saying_what_became_of_its_batches() -> None:
+    """Why: a producer keeps one connection, which a node cut off from its cluster does not close:
+    it must leave it for the node that took its batch, and not send what waits back to it. A
+    node healthy again is returned to."""
+
+    async def body() -> None:
+        cut = False
+
+        def first(node: FakeNode, kind: int, b: bytes) -> Reply | str:
+            return [ack(3)] if cut else acks_ok(node, kind, b)
+
+        ns = [await FakeNode(first).start(), await FakeNode(acks_ok).start()]
+        c = client(ns)
+        stream = next(s for s in "abcdefgh" if c.preferred(s) == 0)
+        p = c.producer(stream, "p")
+
+        def count(n: int) -> int:
+            return len(ns[n].of(codec.K_APPEND))
+
+        async def put() -> None:
+            p.send(1, b"", b"x")
+            await p.flush()
+
+        await put()
+        await p.sync()
+        cut = True
+        await put()
+        await put()
+        await p.sync()
+        assert (count(0), count(1)) == (3, 2), "in flight"
+        for _ in range(2):
+            await put()
+            await p.sync()
+        assert (count(0), count(1)) == (3, 4), "after"
+        cut = False
+        c._detours.clear()  # (as once its time is up)
+        await put()
+        await p.sync()
+        assert (count(0), count(1)) == (4, 4), "back"
+        await p.close()
+        await c.close()
+        for n in ns:
+            await n.stop()
+
+    run(body)
+
+
+def test_a_batch_behind_one_in_flight_is_not_sent_at_another_node() -> None:
+    """Why: a writer's batches leave in sequence: with one unanswered on a connection, the next
+    does not overtake it on another because some other append has left the node since."""
+
+    async def body() -> None:
+        ns = [await FakeNode(acks_ok).start(), await FakeNode(acks_ok).start()]
+        c = client(ns)
+        stream = next(s for s in "abcdefgh" if c.preferred(s) == 0)
+        p = c.producer(stream, "p")
+        p.send(1, b"", b"x")
+        await p.flush()
+        c._detours[0] = (1, asyncio.get_running_loop().time() + 60)
+        p.send(1, b"", b"x")
+        await p.flush()
+        await asyncio.sleep(0.05)
+        assert not ns[1].of(codec.K_APPEND), "overtook"
+        await p.sync()
+        assert len(ns[1].of(codec.K_APPEND)) == 1
+        await p.close()
+        await c.close()
+        for n in ns:
+            await n.stop()
+
+    run(body)

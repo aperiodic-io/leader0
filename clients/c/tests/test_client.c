@@ -1380,7 +1380,64 @@ static void appends_go_on_at_the_node_that_took_the_last_one(void) {
     }
 }
 
+/* acks, or Unknown once the test sets `state`, or nothing once it sets 2 */
+static action acks_until_cut(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)kind, (void)b, (void)n;
+    if (f->state == 2) return HANG;
+    *rk = K_ACK;
+    ack(out, f->state ? 3 : 0);
+    return REPLY;
+}
+
+#define PUT() CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK && l0_producer_flush(p) == L0_OK)
+
+/* Why: a producer keeps one connection, which a node cut off from its cluster does not close: it
+ * must leave it for the node that took its batch, and send nothing back to it. */
+static void a_producer_leaves_the_node_that_stops_saying(void) {
+    fake *fs[2] = {fake_new(acks_until_cut), fake_new(acks_ok)};
+    l0_client *c = client_of(fs, 2, 500, 5000);
+    char s[32];
+    strcpy(s, stream_at(c, 0));
+    l0_producer *p;
+    CHECK(l0_producer_new(c, s, "p", &p) == L0_OK);
+    PUT();
+    CHECK(l0_producer_sync(p) == L0_OK);
+    fs[0]->state = 1;
+    PUT();
+    PUT();
+    CHECK(l0_producer_sync(p) == L0_OK && fs[0]->appends == 3 && fs[1]->appends == 2);
+    for (int i = 0; i < 2; i++) {
+        PUT();
+        CHECK(l0_producer_sync(p) == L0_OK);
+    }
+    CHECK(fs[0]->appends == 3 && fs[1]->appends == 4);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* Why: a writer's batches leave in sequence: with one unanswered on a connection, the next does
+ * not overtake it on another because some other append has left the node since. */
+static void a_batch_behind_one_in_flight_is_not_sent_elsewhere(void) {
+    fake *fs[2] = {fake_new(acks_until_cut), fake_new(acks_ok)};
+    fs[0]->state = 2;
+    l0_client *c = client_of(fs, 2, 500, 5000);
+    char s[32];
+    strcpy(s, stream_at(c, 0));
+    l0_producer *p;
+    CHECK(l0_producer_new(c, s, "p", &p) == L0_OK);
+    PUT();
+    CHECK(l0_append(c, s, "w", 1, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OK && fs[1]->appends == 1);
+    PUT();
+    nanosleep(&(struct timespec){0, 50000000}, NULL);
+    CHECK(fs[1]->appends == 1); /* (not overtaken) */
+    CHECK(l0_producer_sync(p) == L0_OK && fs[1]->appends == 3 && fs[0]->appends == 2);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
 int main(void) {
+    a_producer_leaves_the_node_that_stops_saying();
+    a_batch_behind_one_in_flight_is_not_sent_elsewhere();
     connect_and_hello();
     appends_go_on_at_the_node_that_took_the_last_one();
     follows();

@@ -178,8 +178,18 @@ class Producer:
         """Sends a batch on the producer's connection, or leaves it to the retries of settle."""
         c = self._c
         loop = asyncio.get_running_loop()
+        node = c._from(self._home)
+        if self._link is not None and node != self._at:
+            # (leaving a node with batches unanswered on it would let this one overtake them, so
+            # it waits to be sent by settle; a node whose time away is up is returned to once
+            # none is, and kept till then)
+            if not any(x.fut is not None for x in self._flights):
+                self._link.close()
+                self._link = None
+            elif node != self._home:
+                return
         if self._link is None or self._link.dead is not None:
-            node = self._at = c._from(self._home)
+            self._at = node
             try:
                 r, w = await c._dial(node, loop.time() + c.rpc_timeout)
             except Leader0Error:

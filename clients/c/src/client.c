@@ -988,7 +988,21 @@ settled:
 /* sends a batch's Append body on the producer's connection, or leaves it to settle's retries */
 static void launch(l0_producer *p, struct flight *f) {
     l0_client *c = p->c;
-    if (!p->pk && dial(c, p->at = from_node(c, p->home), now_ms() + c->rpc_ms, &p->pk)) p->pk = NULL;
+    size_t node = from_node(c, p->home);
+    if (p->pk && node != p->at) {
+        /* (leaving a node with batches unanswered on it would let this one overtake them, so it
+         * waits to be sent by settle; a node whose time away is up is returned to once none is,
+         * and kept till then) */
+        bool waiting = false;
+        for (size_t i = 0; i < p->nfl; i++) waiting = waiting || p->fl[(p->head + i) % MAX_IN_FLIGHT].on_pk;
+        if (!waiting) {
+            conn_free(p->pk);
+            p->pk = NULL;
+        } else if (node != p->home) {
+            return;
+        }
+    }
+    if (!p->pk && dial(c, p->at = node, now_ms() + c->rpc_ms, &p->pk)) p->pk = NULL;
     if (!p->pk) return;
     f->id = p->pk->next_id++;
     if (send_frame(p->pk, K_APPEND, f->id, f->body.p, f->body.len, now_ms() + c->rpc_ms)) {
