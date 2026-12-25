@@ -273,6 +273,7 @@ class Client {
     Consumer consumer_at(const std::string &stream, const Cursor &cursor);
     Tail tail(const std::string &stream, const Cursor &from = Cursor());
     Follow follow(const std::vector<std::string> &streams);
+    // read from the nodes this client was given, not the stream's: give it every node
     std::optional<Cursor> position(const std::string &stream, const std::string &group);
     void rewind(const std::string &stream, const std::string &group, const Cursor &to = Cursor());
     // a compacted stream's newest value of every key, by key

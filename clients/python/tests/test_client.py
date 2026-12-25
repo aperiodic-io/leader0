@@ -773,6 +773,10 @@ def test_a_reader_starts_past_what_a_node_behind_missed(behind: dict[str, Any] |
                 r = await c.consumer("s", None, Start.TIME, time_ms=5)
                 assert r.cursor.to_json() == held, f"node {i} behind, no node said"
             said = True
+            # (one address of three is not enough of them, however well it answers)
+            async with client(ns[(i + 1) % 3 : (i + 1) % 3 + 1]) as c:
+                with pytest.raises(errors.TransportError, match="given the addresses of 1"):
+                    await c.consumer("s", None, Start.TIME, time_ms=5)
             # (a client given two of the stream's three nodes asks both)
             async with client(ns[:2]) as c:
                 if behind is None and i < 2:

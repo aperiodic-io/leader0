@@ -228,7 +228,8 @@ const l0_cursor *l0_consumer_cursor(const l0_consumer *r);
 /* Stores the cursor as the group's position (after what was read is made durable). */
 l0_status l0_consumer_commit(l0_consumer *r);
 
-/* A group's committed position on a stream: L0_NOT_FOUND if none. *out is a new cursor. */
+/* A group's committed position on a stream: L0_NOT_FOUND if none. *out is a new cursor. It is
+ * read from the nodes this client was given, not the stream's: give it every node. */
 l0_status l0_position(l0_client *c, const char *stream, const char *group, l0_cursor **out);
 /* Takes a group back to `cursor` on purpose (NULL: the start), as a commit of its next
  * generation, which every node keeps over any of the one before. */

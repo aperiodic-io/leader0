@@ -1046,8 +1046,11 @@ func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (C
 	start := cl.preferred(stream)
 	its, n, err := cl.nodesOf(ctx, stream, start)
 	nodes := readers(its, err, len(cl.addrs), start)
-	n = max(n, len(nodes))                 // (the stream's, if a node said, not those of them this client has)
-	need := min(n-min(n, 2)+1, len(nodes)) // the producers' copies: two at most
+	n = max(n, len(nodes))    // (the stream's, if a node said, not those of them this client has)
+	need := n - min(n, 2) + 1 // the producers' copies: two at most
+	if len(nodes) < need {
+		return nil, fmt.Errorf("leader0: where a reader of %s starts needs %d nodes (the stream has %d nodes, and this client was given the addresses of %d)", stream, need, n, len(nodes))
+	}
 	req := control{Op: "cursor_at", Stream: stream, TimeMs: &timeMs}
 	answers, err := cl.askQuorum(ctx, nodes, need, req, "cursor")
 	if err != nil {

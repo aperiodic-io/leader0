@@ -934,6 +934,19 @@ static void consumers(void) {
         }
         /* (a client given two of the stream's three nodes asks both) */
         fs[i]->state = 3;
+        /* (no node says which are the stream's: it is on as many as the client's) */
+        for (int k = 0; k < 3; k++) fs[k]->json = "{\"op\":\"none\"}";
+        l0_client *unsaid = client_of(fs, 3, 300, 1000);
+        REQUIRE(l0_consumer_open(unsaid, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+        CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+        l0_consumer_free(r);
+        l0_close(unsaid);
+        for (int k = 0; k < 3; k++) fs[k]->json = nodes;
+        /* (one address of three is not enough of them) */
+        l0_client *one = client_of(fs + (i + 1) % 3, 1, 300, 1000);
+        CHECK(l0_consumer_open(one, "s", "g", L0_START_TIME, 5, &r) != L0_OK && !r);
+        CHECK(strstr(l0_errmsg(one), "given the addresses of 1") != NULL);
+        l0_close(one);
         l0_client *two = client_of(fs, 2, 300, 1000);
         REQUIRE(l0_consumer_open(two, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
         CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);

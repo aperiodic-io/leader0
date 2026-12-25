@@ -577,7 +577,7 @@ export class Client {
     return { cursor: found ? best : null, generation: gen };
   }
 
-  /** A group's committed position on a stream, or null if none. */
+  /** A group's committed position on a stream, or null if none. It is read from the nodes this client was given, not the stream's: give it every node. */
   async position(stream: string, group: string): Promise<Cursor | null> {
     return (await this.positionOf(stream, group)).cursor;
   }

@@ -88,6 +88,11 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 	if got, err := open(held, "", held); err == nil {
 		t.Fatalf("one of the two given answered: %v", got)
 	}
+	// (one address of three is not enough of them, however well it answers)
+	leave = 2
+	if got, err := open(held, held, held); err == nil || !strings.Contains(err.Error(), "given the addresses of 1") {
+		t.Fatalf("given one of three nodes: %v, %v", got, err)
+	}
 }
 
 // Why (SkipsNone and StartsAtTime of crates/models/src/start_time.rs, at the code): whatever two

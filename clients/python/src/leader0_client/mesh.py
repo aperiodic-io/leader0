@@ -421,7 +421,12 @@ class Mesh:
         its, total, _, _ = await self._readers(stream, self.preferred(stream))
         # (of the stream's nodes, not of those of them this client was given; 0: no node said, and it
         # is on as many as this client's)
-        need = min(need_of(total or len(its)), len(its))
+        need = need_of(total or len(its))
+        if len(its) < need:
+            raise TransportError(
+                f"leader0: where a reader of {stream} starts needs {need} nodes (the stream has {total} nodes, "
+                f"and this client was given the addresses of {len(its)})"
+            )
         req = codec.ctl_cursor_at(stream, time_ms)
         answers: list[tuple[Cursor, Cursor, Cursor]] = []
         last: Leader0Error = TransportError(f"leader0: no node answered where a start in {stream} is")
