@@ -84,7 +84,7 @@ describe("connect", () => {
     assert.equal(n.of(K.Append).length, 0);
   });
 
-  test("the ack of a node before peer protocol 12 is read", async () => {
+  test("an ack in the layout before peer protocol 12 is read", async () => {
     const [n] = await cluster(1, () => ({ kind: K.Ack, body: oldAck(0) }));
     await client([n]).append("s", "w", 1n, 0n, [ev("x")]);
     assert.equal(n.of(K.Append).length, 1);
@@ -744,7 +744,7 @@ describe("reads", () => {
         committed = r.json;
         return json({ op: "committed" });
       }
-      if (op === "nodes") return json({ op: "nodes", nodes: [] });
+      if (op === "nodes") return json({ op: "nodes", nodes: [{ id: 0, domain: "", addr: "" }] });
       return { kind: K.Batches, body: batches() };
     };
     const c = client(ns);
@@ -768,6 +768,71 @@ describe("reads", () => {
     assert.equal((await c.position("s", "g"))?.get("w", 1n), 2n);
     await assert.rejects(c.consumerAt("s").commit(), /no group/);
     await assert.rejects(c.consumer("s", null, Start.committed(Start.beginning())), /group/);
+  });
+
+  test("a start whose node list is refused raises that refusal", async () => {
+    const [n] = await cluster(1);
+    n.handler = () => ({ kind: K.Error, body: enc.encode("forbidden") });
+    await assert.rejects(client([n]).consumer("s", null, Start.end()), (e) => e instanceof RemoteError && /forbidden/.test(e.message));
+  });
+
+  // Why: nodes that name each other as this client does not match none of its addresses, so every
+  // one it has is a candidate, and any of them may not be the stream's.
+  test("a start with more addresses than the stream has nodes asks as many as those", async () => {
+    const ns = await cluster(5);
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: [0, 1, 2].map((id) => ({ id, domain: "", addr: `tcp://in:${id}` })) });
+        return i < 2 ? json({ op: "cursor", cursor: [] }) : { kind: K.Error, body: enc.encode("no") };
+      };
+    });
+    await assert.rejects(client(ns).consumer("s", null, Start.end()), RemoteError);
+  });
+
+  // Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+  // stream, or not its last batches, answers a time with less than the others, and a reader that
+  // asked it alone read events logged before that time. Enough of the stream's nodes are asked and
+  // the furthest taken, wherever the node behind is, for the end too; with too few that answer,
+  // opening fails rather than starting anywhere.
+  test("a reader starts at a time past what a node behind missed", async () => {
+    const held = { cursor: [["a", 1, 7], ["b", 1, 3]] };
+    const none = { cursor: [] };
+    const open = async (answers: (object | null)[], given = 3, said = true) => {
+      const ns = await cluster(3);
+      ns.forEach((n, i) => {
+        n.handler = (r) => {
+          if (r.json?.op === "nodes" && said) return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
+          if (r.json?.op === "nodes") return json({ op: "nodes", nodes: [] });
+          return answers[i] === null ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
+        };
+      });
+      const c = client(ns.slice(0, given));
+      return [await c.consumer("s", null, Start.atTime(5n)), await c.consumer("s", null, Start.end())];
+    };
+    const past = [["a", 1, 9], ["b", 1, 3]];
+    // (the last two: one that lacks what others logged since, and one whose retention took it)
+    const odd = [none, { cursor: [["a", 1, 2]] }, null, { cursor: past, gaps: [["a", 1, 7]] }, { cursor: past, taken: [["a", 1, 9]] }];
+    for (const behind of odd) {
+      for (let i = 0; i < 3; i++) {
+        for (const r of await open([0, 1, 2].map((k) => (k === i ? behind : held)))) {
+          assert.deepEqual([r.cursor.get("a", 1n), r.cursor.get("b", 1n)], [7n, 3n], `node ${i} behind`);
+        }
+      }
+    }
+    // (no node says where the stream is: an error)
+    await assert.rejects(open([held, held, held], 3, false), /where a reader of s starts/);
+    // (a client given two of the stream's three nodes asks both)
+    for (const answers of [[none, held, held], [held, none, held]]) {
+      for (const r of await open(answers, 2)) assert.equal(r.cursor.get("a", 1n), 7n);
+    }
+    await assert.rejects(open([held, null, held], 2), RemoteError);
+    // (one address of three is not enough of them, however well it answers)
+    await assert.rejects(open([held, held, held], 1), /given the addresses of 1/);
+    // (and it says how the others are named, to be spelled so)
+    await assert.rejects(open([held, held, held], 1), /as the nodes name themselves: tcp:\/\/[^,]+, tcp:\/\/[^,]+, tcp:\/\//);
+    // (a refusal is told as one: a caller does not try again)
+    await assert.rejects(open([held, null, null]), RemoteError);
+    await assert.rejects(open([held, { cursor: 7 }, { cursor: 7 }]), ProtocolError);
   });
 
   test("a position merges nodes' answers: the higher generation's whole, else per log the furthest", async () => {

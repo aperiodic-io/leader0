@@ -626,6 +626,71 @@ mod model {
         }
     }
 
+    /// Why (rule `missed`, crates/models/src/chunked_read.rs): a group whose consumer began inside
+    /// an event did not have it, though its position is past the event's end. A consumer that
+    /// goes on from that position, and can read all of that copy back, delivers the other copy;
+    /// one that goes on after that does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_event_a_group_began_inside_is_delivered_from_its_other_copy_after_a_restart() {
+        let dir = tempdir();
+        // (node 2: the one a client asks first for this stream)
+        let mut c = Cluster::new(dir.path(), Some(2)).await;
+        let event = large_payload(0, 3 << 20);
+        let addrs = c.addrs.clone();
+        let send = async |writer| {
+            let mut p = client(&addrs).producer("big", writer);
+            p.set_chunked(true);
+            p.send(0, b"id0", &event);
+            p.sync().await.unwrap();
+            p.position().0.clone()
+        };
+        let resumed = async || {
+            let or = Box::new(Start::Beginning);
+            let mut r = (client(&addrs)
+                .consumer("big", "g", Start::Committed { or })
+                .await)
+                .unwrap();
+            r.set_chunked(true);
+            let got = drain(&mut r).await;
+            r.commit().await.unwrap();
+            got.len()
+        };
+        let inside = [(send("a").await, 1)].into();
+        client(&addrs).commit("g", "big", &inside).await.unwrap();
+        assert_eq!(resumed().await, 0, "no whole event yet");
+        let back = c.start(2).await;
+        send("b").await;
+        assert_eq!(back.repair_pass().await.1, Vec::<String>::new());
+        assert_eq!(resumed().await, 1, "the copy the group has yet to read");
+        assert_eq!(resumed().await, 0, "delivered before");
+    }
+
+    /// Why: a position of a format before this release's does not say what the group's readers
+    /// missed. A group told it had none would start over, or at the stream's end and lose what is
+    /// before it: its start is refused, naming the format.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_group_of_an_older_position_is_refused_naming_its_format() {
+        let dir = tempdir();
+        let c = Cluster::new(dir.path(), None).await;
+        let client = client(&c.addrs);
+        let old = serde_json::json!({"v": 1, "generation": 3, "cursor": [["a", 1, 0]]});
+        let log = leader0_client::LogId {
+            stream: "__positions".into(),
+            writer: "node-9".into(),
+            epoch: 1,
+        };
+        let old = serde_json::to_vec(&old).unwrap();
+        let old =
+            leader0_cluster::proto::Batch::encode_keyed(&log, 0, &[(1, b"g\0s", &old)]).unwrap();
+        for n in &c.nodes {
+            assert!(n.append(1, old.clone()).await.is_success());
+        }
+        let or = Box::new(Start::End);
+        let resumed = client.consumer("s", "g", Start::Committed { or }).await;
+        let e = resumed.err().expect("an older position");
+        assert!(format!("{e:#}").contains("a position of format 1"), "{e:#}");
+    }
+
     /// Why: a compacted stream's keys are no dedup ids: every put of one is an event, and a
     /// consumer that took a key's newest for a copy of the one before would never deliver it,
     /// a chunked one no less.

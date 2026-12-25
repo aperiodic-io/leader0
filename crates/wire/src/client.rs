@@ -436,8 +436,13 @@ impl MeshClient {
             ControlResp::Nodes { nodes, dedup, .. } => Ok((nodes, dedup)),
             r => bail!("unexpected {r:?}"),
         };
+        // (a producer's first append waits for this: the next node is asked as soon as an
+        // append would be hedged, `Link::hedge`)
+        let n = self.node_count();
+        let first = self.links.read()[turn(start, 0, n)].clone();
+        let hedge = first.hedge(self.hedge_after, body.len());
         let asked = self
-            .ask_in_turn(start, Kind::Control, body, true, said)
+            .ask_hedged(start, Kind::Control, body, true, Some(hedge), said)
             .await;
         let (asked, (nodes, dedup)) =
             asked.with_context(|| format!("no node says where stream {stream:?} is"))?;
@@ -535,9 +540,24 @@ impl MeshClient {
         repeat: bool,
         take: impl Fn(Frame) -> Result<T>,
     ) -> Result<(usize, T)> {
-        let t = crate::rpc::deadline(self.rpc_timeout, body.len());
         let third = self.rpc_timeout / 3;
         let hedge = repeat.then(|| crate::rpc::deadline(third, body.len()));
+        self.ask_hedged(start, kind, body, repeat, hedge, take)
+            .await
+    }
+
+    /// `ask_in_turn`, the next node asked beside one that has not answered within `hedge`.
+    async fn ask_hedged<T>(
+        &self,
+        start: usize,
+        kind: Kind,
+        body: Bytes,
+        repeat: bool,
+        hedge: Option<Duration>,
+        take: impl Fn(Frame) -> Result<T>,
+    ) -> Result<(usize, T)> {
+        let t = crate::rpc::deadline(self.rpc_timeout, body.len());
+        let third = self.rpc_timeout / 3;
         let ask = |link: Arc<Link>, once: bool, more: bool| {
             let reach = if repeat || !more {
                 Duration::MAX
@@ -736,7 +756,9 @@ impl MeshClient {
     /// `append_to`'s first attempt, at `nodes[0]`, queued in that node's next frame before this
     /// returns (`Link::queue`): a writer that starts its batches in sequence sends them in it,
     /// whatever runs the tasks that wait for them. `append_started` goes on from it. None: the
-    /// node is marked down, or no connection to it opened (`append_started` tries the next).
+    /// node is marked down. A node with no connection open within a hedge delay (`Link::hedge`)
+    /// is not sent the batch: the attempt says `NotSent` at once, so `append_started` goes to the
+    /// next, and the dial goes on, to mark a node that does not take it down.
     pub async fn start_append(
         &self,
         nodes: &[usize],
@@ -1427,10 +1449,12 @@ mod props {
                             (
                                 Kind::ControlResp,
                                 ControlResp::Cursor {
+                                    taken: vec![],
                                     order: vec![],
                                     cursor,
                                     generation: 0,
                                     gaps: vec![],
+                                    missed: vec![],
                                 }
                                 .encode()
                                 .unwrap(),
@@ -3154,10 +3178,12 @@ mod model_nodes {
         };
         let live = node(says).await;
         let wrong = node(ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: None,
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead.clone(), wrong, live], String::new()).unwrap();
@@ -3173,6 +3199,35 @@ mod model_nodes {
         assert!(none.nodes_and_dedup("s", 0).await.is_err());
     }
 
+    /// A node frozen (SIGSTOP), as `tests::frozen`.
+    fn frozen() -> Addr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        std::mem::forget(l);
+        addr
+    }
+
+    /// Why: a producer asks where its stream is before its first append. A frozen node asked
+    /// first is hedged as an append to it is, not waited for a third of the timeout.
+    #[tokio::test]
+    async fn where_a_stream_is_is_asked_of_the_next_node_within_a_hedge_delay() {
+        let says = ControlResp::Nodes {
+            nodes: vec![member(4, "")],
+            dedup: None,
+            earlier: 0,
+        };
+        let c = MeshClient::new(vec![frozen(), node(says).await], String::new());
+        let mut c = c.unwrap();
+        Arc::get_mut(&mut c).unwrap().rpc_timeout = Duration::from_secs(9);
+        let asked = tokio::time::timeout(Duration::from_secs(1), c.nodes_of("s", 0)).await;
+        assert_eq!(
+            asked.expect("waited for the frozen node").unwrap(),
+            [(1, 4)]
+        );
+    }
+
     /// Why: a request to a node that could not be dialled was sent nothing (`NotSent`, which
     /// an owner's append counts with the refusers); one the node was sent and
     /// answered is not.
@@ -3180,10 +3235,12 @@ mod model_nodes {
     async fn a_request_a_node_could_not_be_dialled_for_is_not_sent() {
         let dead: Addr = "tcp://127.0.0.1:1".parse().unwrap();
         let live = node(ControlResp::Cursor {
+            taken: vec![],
             order: vec![],
             cursor: None,
             generation: 0,
             gaps: vec![],
+            missed: vec![],
         })
         .await;
         let c = MeshClient::new(vec![dead, live], String::new()).unwrap();

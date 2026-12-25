@@ -210,7 +210,7 @@ pub fn decode_chunk(b: &[u8], log: &LogId, from: u64, to: u64) -> Result<Chunk> 
 /// What a stream's objects are under: its tenant's id, or `_` for a stream of no tenant.
 pub fn scope(stream: &str) -> &str {
     match stream.split_once('/') {
-        Some((id, _)) if crate::keys::is_id(id) => id,
+        Some((id, _)) if leader0_wire::keys::is_id(id) => id,
         _ => "_",
     }
 }

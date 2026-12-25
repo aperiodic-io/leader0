@@ -47,10 +47,45 @@ async fn a_client_s_hello_is_answered_with_the_protocol_and_a_frame_of_appends_w
     // Why: a client takes only a node whose hello answer says this protocol (a node of a
     // version before it closes the connection on `AppendMany`, failing every request on
     // it), and a frame on a connection is answered on its req_id, one ack per append, in the
-    // layout its hello's protocol reads: a client before 12 takes an ack of 10 bytes alone,
-    // and would send again, for good, what any other says is stored.
-    for (protocol, by_id) in [(None, false), (Some(11), false), (Some(12), true)] {
+    // layout its hello's protocol reads: a client that says none takes an ack of 10 bytes
+    // alone, and would send again, for good, what any other says is stored.
+    for (protocol, by_id) in [(None, false), (Some(PEER_PROTOCOL), true)] {
         greeted(protocol, by_id).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hello_of_a_protocol_older_than_this_node_takes_is_refused_naming_both() {
+    // Why: an SDK of a release before reads no batch this node stores, and this node none of
+    // its appends: taken, it failed each request on its own, each naming a batch's format.
+    let d = tempfile::tempdir().unwrap();
+    let node = node(d.path()).await;
+    for protocol in 0..OLDEST_PEER_PROTOCOL {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (sr, sw) = tokio::io::split(server);
+        tokio::spawn(node.clone().serve_conn(Box::new(sr), Box::new(sw), None));
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let hello = Hello {
+            token: "tok".into(),
+            node_id: None,
+            incarnation: None,
+            protocol: Some(protocol),
+        };
+        let mut out = BytesMut::new();
+        Frame::new(Kind::Hello, 1, serde_json::to_vec(&hello).unwrap().into())
+            .encode_into(&mut out);
+        tokio::io::AsyncWriteExt::write_all(&mut cw, &out)
+            .await
+            .unwrap();
+        let mut buf = BytesMut::new();
+        let f = crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap();
+        let f = f.expect("an answer");
+        assert_eq!((f.kind, f.req_id), (Kind::Error, 1), "{protocol}");
+        let want = format!("peer protocol {protocol}: this node takes {OLDEST_PEER_PROTOCOL}");
+        let said = String::from_utf8_lossy(&f.body).to_string();
+        assert!(said.contains(&want), "{said}");
+        let next = crate::rpc::read_frame(&mut cr, &mut buf).await;
+        assert!(matches!(next, Ok(None) | Err(_)), "{protocol}: still open");
     }
 }
 

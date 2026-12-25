@@ -1242,20 +1242,105 @@ void l0_consumer_free(l0_consumer *r) {
 
 const l0_cursor *l0_consumer_cursor(const l0_consumer *r) { return &r->cursor; }
 
-/* the cursor at a time (`resolve`): the first batch logged at or after time_ms (UINT64_MAX: the end) */
-static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l0_cursor *out) {
+/* The stream's nodes by the names a node has for them, comma-separated into s (cut if too long);
+ * the asked one's own, which it does not say, as this client has it. */
+static void node_names(l0_client *c, const char *stream, char *s, size_t cap) {
     buf req = {0};
     jdoc d;
-    ctl_cursor_at(&req, stream, time_ms);
-    l0_status st = control(c, l0_preferred(c, stream), &req, &d, NULL);
-    buf_free(&req);
-    if (st) return st;
-    const jval *cur = json_get(&d.root, "cursor");
-    if (!op_of(&d) || strcmp(op_of(&d), "cursor") != 0 || !cursor_from_json(cur, out)) {
-        seterr(c, "leader0: unexpected answer to cursor_at");
-        st = L0_PROTOCOL;
+    size_t asked, len = 0;
+    s[0] = 0;
+    ctl_stream(&req, "nodes", stream);
+    if (control(c, l0_preferred(c, stream), &req, &d, &asked) == L0_OK) {
+        const jval *ns = json_get(&d.root, "nodes");
+        for (size_t m = 0; ns && ns->t == J_ARR && m < ns->n && len < cap; m++) {
+            const char *a = json_str(json_get(&ns->kids[m], "addr"));
+            len += (size_t)snprintf(s + len, cap - len, "%s%s", m ? ", " : "", a && a[0] ? a : c->addrs[asked]);
+        }
+        json_free(&d);
     }
-    json_free(&d);
+    buf_free(&req);
+}
+
+/* Where a reader that starts at a time starts (UINT64_MAX: the end; Rust's Client::cursor_at), from
+ * as many of the stream's nodes as meet every two that acknowledged a batch: one node behind, or that
+ * holds nothing of the stream yet, answers a start before events logged long before that time
+ * (crates/models/src/start_time.rs, rule `quorum`). */
+static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l0_cursor *out) {
+    size_t *its = calloc(c->n, sizeof *its), k = 0, total, answered = 0;
+    start_said *said = calloc(c->n, sizeof *said);
+    buf req = {0}, resp = {0};
+    l0_status st = L0_NOMEM, last = L0_IO;
+    ctl_cursor_at(&req, stream, time_ms);
+    if (!its || !said || req.oom) goto done;
+    readers(c, stream, l0_preferred(c, stream), its, &k, &total, NULL);
+    /* (no node said where the stream is: the request's own error, if it failed) */
+    if (!total) {
+        buf q = {0};
+        jdoc d;
+        size_t asked;
+        ctl_stream(&q, "nodes", stream);
+        st = control(c, l0_preferred(c, stream), &q, &d, &asked);
+        buf_free(&q);
+        if (st == L0_OK) {
+            json_free(&d);
+            seterr(c, "leader0: where a reader of %s starts: no node says where the stream is", stream);
+            st = L0_IO;
+        }
+        goto done;
+    }
+    /* (of the stream's nodes, not of those of them this client was given; with none of the names its
+     * own, any address may not be the stream's) */
+    size_t need = need_of(total > k ? total : k);
+    if (k < need) {
+        char names[sizeof c->err / 2];
+        node_names(c, stream, names, sizeof names);
+        seterr(c,
+               "leader0: where a reader of %s starts needs %zu nodes, and this client was given the addresses of %zu "
+               "of the stream's: spell them as the nodes name themselves: %s",
+               stream, need, k, names);
+        st = L0_IO;
+        goto done;
+    }
+    for (size_t i = 0; i < k && answered < need; i++) {
+        uint8_t kind;
+        bool sent;
+        jdoc d;
+        l0_status asked = call(c, its[i], K_CONTROL, req.p, req.len, &kind, &resp, &sent);
+        if (asked) {
+            last = asked;
+            continue;
+        }
+        bool read = false;
+        if (kind == K_CONTROL_RESP && json_parse((const char *)resp.p, resp.len, &d)) {
+            const jval *g = json_get(&d.root, "gaps"), *t = json_get(&d.root, "taken");
+            start_said *s = &said[answered];
+            read = op_of(&d) && strcmp(op_of(&d), "cursor") == 0 &&
+                   cursor_from_json(json_get(&d.root, "cursor"), &s->at) && (!g || cursor_from_json(g, &s->gaps)) &&
+                   (!t || cursor_from_json(t, &s->taken));
+            json_free(&d);
+        }
+        if (read) {
+            answered++;
+            continue;
+        }
+        start_clear(&said[answered]);
+        seterr(c, "leader0: unexpected answer to cursor_at");
+        last = L0_PROTOCOL;
+    }
+    if (answered == need) {
+        st = start_at(said, answered, out);
+    } else {
+        char why[sizeof c->err];
+        memcpy(why, c->err, sizeof why);
+        seterr(c, "leader0: a start in %s needs %zu nodes, %zu answered: %s", stream, need, answered, why);
+        st = last;
+    }
+done:
+    for (size_t i = 0; said && i < c->n; i++) start_clear(&said[i]);
+    free(said);
+    free(its);
+    buf_free(&req);
+    buf_free(&resp);
     return st;
 }
 

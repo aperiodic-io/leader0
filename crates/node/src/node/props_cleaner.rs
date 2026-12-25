@@ -122,7 +122,7 @@ async fn a_restart_does_not_bring_back_what_a_stream_s_retention_forgot() {
         node.apply_retention().await.unwrap();
     }
     let read = |node: &Node| {
-        let (mut c, mut seqs) = (node.store.cursor_at("low", 0), vec![]);
+        let (mut c, mut seqs) = (node.store.cursor_at("low", 0).unwrap(), vec![]);
         loop {
             let (bs, next) = node.store.read_cursor("low", &c, 1 << 20).unwrap();
             if bs.is_empty() {
@@ -297,7 +297,7 @@ async fn a_pass_that_vacates_the_cleaner_s_copies_keeps_their_streams_out_of_ram
     let peak = peak.load(Ordering::Relaxed);
     assert!(peak < n / 2, "{peak} of {n} streams in RAM at once");
     // and each still holds its batch
-    let first = |i: u64| node.store.cursor_at(&format!("m/{i:05}"), 0);
+    let first = |i: u64| node.store.cursor_at(&format!("m/{i:05}"), 0).unwrap();
     for i in [0, n / 2, n - 1] {
         let (bs, _) = (node
             .store
@@ -617,9 +617,8 @@ fn hurt(ops: Vec<Hurt>) -> Result<(), TestCaseError> {
                         continue;
                     }
                     let off = at.index(len as usize) as u64;
-                    if index {
-                        // cut short: its reads fail (Limitation: an index file has no checksum
-                        // of its entries, so a flipped byte there reads as wrong entries)
+                    if index && off.is_multiple_of(2) {
+                        // cut short: its reads fail; a byte of it flipped fails them too
                         f.set_len(off).unwrap();
                     } else {
                         use std::os::unix::fs::FileExt;
@@ -642,7 +641,10 @@ fn hurt(ops: Vec<Hurt>) -> Result<(), TestCaseError> {
                 }
             }
             for s in STREAMS {
-                let mut cur = node.store.cursor_at(s, 0);
+                // (each an error only while something damaged is there: never a short list)
+                let (at, lsns) = (node.store.cursor_at(s, 0), node.store.lsns(s));
+                prop_assert!(!damaged.is_empty() || at.is_ok() && lsns.is_ok());
+                let mut cur = at.unwrap_or_default();
                 // (a read stops at what does not read, and says so: `Store::read_batch`)
                 for _ in 0..64 {
                     let Ok((bs, n)) = node.store.read_cursor(s, &cur, 16 << 10) else {
@@ -655,7 +657,6 @@ fn hurt(ops: Vec<Hurt>) -> Result<(), TestCaseError> {
                 }
                 let _ = node.store.tail(0, Some(s), 1 << 20);
                 let _ = node.store.read(s, 0, 1 << 20);
-                node.store.lsns(s);
                 let _ = node.store.inventory(0, 1 << 16, 1 << 16, |_, _| false);
             }
         }
@@ -716,7 +717,7 @@ fn log_of(names: [&str; 4], stream: usize, writer: usize) -> LogId {
 /// trimmed floors are not kept on disk).
 fn cursor(node: &Node, stream: &str) -> BTreeMap<LogId, Vec<u64>> {
     let (mut c, mut out) = (
-        node.store.cursor_at(stream, 0),
+        node.store.cursor_at(stream, 0).unwrap(),
         BTreeMap::<LogId, Vec<u64>>::new(),
     );
     loop {
@@ -885,7 +886,7 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
             prop_assert!(waiting || bytes <= cap, "log {bytes} over the cap {cap}");
             let metrics = node.metrics();
             prop_assert!(metrics.contains("leader0_retention_copied_batches_total"));
-            prop_assert_eq!(node.status().logs, node.store.frontiers(None));
+            prop_assert_eq!(node.status().logs, node.store.frontiers(None).unwrap());
             // (the metric starts again with the process)
             cut.extend(node.forced.lock().keys().cloned());
             for (s, w) in written.iter().enumerate() {
@@ -968,11 +969,12 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
                     prop_assert_eq!(x.map(|x| &x.2), Some(&b.bytes), "{:?}", b.id);
                 }
             }
-            let (_, live) = node.store.live_start(None);
+            let (_, live) = node.store.live_start(None).unwrap();
             // (a log reading as a gap at its start after a restart joins at the gap, as above)
             let whole: Vec<LogId> = node
                 .store
                 .frontiers(None)
+                .unwrap()
                 .into_iter()
                 .filter(|f| f.contiguous == f.high)
                 .map(|f| f.log)

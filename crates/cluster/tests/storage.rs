@@ -131,7 +131,7 @@ async fn a_node_retaining_many_small_batches_restarts_and_serves_them_from_disk(
         .map(|b| Batch::parse(b).unwrap().id.first_seq)
         .collect();
     assert_eq!(repair, (123..500).collect::<Vec<_>>());
-    let f = node.local.store.frontiers(None);
+    let f = node.local.store.frontiers(None).unwrap();
     assert!(
         f.iter().all(|f| (f.contiguous, f.high) == (500, 500)),
         "{f:?}"
@@ -172,7 +172,7 @@ async fn retention_trims_the_log_and_the_metadata() {
     };
     assert!(node.local.store.get(&id(0)).is_none());
     assert!(node.local.store.get(&id(399)).is_some());
-    let f = node.local.store.frontiers(None);
+    let f = node.local.store.frontiers(None).unwrap();
     assert_eq!(f[0].high, 400);
     assert!(
         !node.local.is_fatal(),

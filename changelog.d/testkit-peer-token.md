@@ -1,0 +1,1 @@
+- The Rust testkit's clusters of several nodes use a peers' token of their own (`peer_token`).

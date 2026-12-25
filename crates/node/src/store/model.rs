@@ -148,7 +148,7 @@ proptest! {
                 contiguous = e;
             }
             let high = r.values().filter(|x| x.3).map(|x| x.0).max().unwrap_or(0).max(contiguous);
-            let f = s.frontiers(None);
+            let f = s.frontiers(None).unwrap();
             if high == 0 {
                 prop_assert!(f.is_empty());
             } else {

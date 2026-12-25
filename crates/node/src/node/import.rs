@@ -74,7 +74,9 @@ impl<A: Addon> LocalNode<A> {
                 let _admitted = self.admit_import(&at.stream, token)?;
                 cursor_fits(&at.cursor)?;
                 let cursor = crate::store::cursor_from_wire(at.cursor.clone(), &at.stream);
-                (self.commit_ranked(&at.group, &at.stream, &cursor, at.generation)).await?;
+                let missed = Missed::from_wire(at.missed);
+                self.commit_ranked(&at.group, &at.stream, &cursor, missed, at.generation)
+                    .await?;
                 Imported::Done
             }
         };
@@ -198,13 +200,13 @@ impl<A: Addon> LocalNode<A> {
         after: Option<(String, String)>,
     ) -> Result<Imported> {
         let after = after.map(|(group, stream)| position_key(&group, &stream));
-        let g = self.compact.lock();
+        let g = self.compact.get(POSITIONS).map(|m| m.lock());
         let past = (
             after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
             std::ops::Bound::Unbounded,
         );
         let (mut of, mut bytes, mut more) = (vec![], 0, false);
-        let all = (g.get(POSITIONS).into_iter()).flat_map(|m| m.range(past.clone()));
+        let all = (g.iter()).flat_map(|m| m.range(past.clone()));
         let named = all.filter_map(|(key, (_, _, payload))| {
             let (group, stream) = std::str::from_utf8(key).ok()?.split_once('\0')?;
             Some((group, stream, payload))
@@ -216,12 +218,13 @@ impl<A: Addon> LocalNode<A> {
                     break;
                 }
                 bytes += group.len() + stream.len() + payload.len();
-                let (generation, cursor) = decode_position(payload)?;
+                let (generation, cursor, missed) = decode_position(payload)?;
                 of.push(Position {
                     group: group.into(),
                     stream: stream.into(),
                     generation,
                     cursor,
+                    missed: missed.to_wire(),
                 });
             }
         }
@@ -401,8 +404,10 @@ mod model {
         let names = ["a/", "a/1", "a/2", "a/3", "a/4"];
         for s in ["a", "b/1"].iter().chain(&names) {
             append(&node, &log(s, "w"), &[0]).await;
-            let cursor = node.store.cursor_at(s, u64::MAX);
-            node.commit_ranked("g", s, &cursor, 0).await.unwrap();
+            let cursor = node.store.cursor_at(s, u64::MAX).unwrap();
+            node.commit_ranked("g", s, &cursor, Default::default(), 0)
+                .await
+                .unwrap();
         }
         for w in ["v", "x", "y", "z"] {
             append(&node, &log("a/1", w), &[0]).await;
@@ -470,10 +475,12 @@ mod model {
         let node = open(d.path(), |_| ()).await;
         let stream = "a/session-1";
         append(&node, &log(stream, "w"), &[0]).await;
-        let cursor = node.store.cursor_at(stream, u64::MAX);
+        let cursor = node.store.cursor_at(stream, u64::MAX).unwrap();
         let page = async |groups: [&str; 2]| {
             for g in groups {
-                node.commit_ranked(g, stream, &cursor, 0).await.unwrap();
+                node.commit_ranked(g, stream, &cursor, Default::default(), 0)
+                    .await
+                    .unwrap();
             }
             let r = node.positions_for_copy("a/", None).unwrap();
             let Imported::Positions { of, more } = r else {

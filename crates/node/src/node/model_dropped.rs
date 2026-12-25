@@ -147,6 +147,60 @@ async fn a_promise_waits_for_a_dropped_append() {
     }
 }
 
+/// Why: a claim takes what a majority of the copies hold, and goes on from there. A node that
+/// handed its copy to a claim holds no more of the older owner's log as far as that claim knows,
+/// so it says so to the older owner: an outcome not known, whose batch the claim may have or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn a_batch_stored_after_a_newer_promise_is_not_said_held() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let promise = |epoch| Control::Promise {
+        stream: "s".into(),
+        epoch,
+    };
+    let own = |seq| Control::Own {
+        stream: "s".into(),
+        epoch: 1,
+        log: vec![(1, 0)],
+        batch: Some(batch(Path::Owner, seq).bytes.to_vec()),
+        gone: 0,
+        acked: seq,
+        ckpt: None,
+        handed: false,
+    };
+    node.owned_control(promise(1)).await.unwrap();
+    let r = node.owned_control(own(0)).await.unwrap();
+    assert!(
+        matches!(
+            r,
+            ControlResp::Copy {
+                held: 1,
+                refused: None,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    let commit = node.wal.stats.commit.lock();
+    let mut older = Box::pin(node.owned_control(own(1)));
+    assert!((&mut older).now_or_never().is_none(), "its commit is held");
+    let r = node.owned_control(promise(2)).await.unwrap();
+    let ControlResp::Copy {
+        held,
+        refused: None,
+        ..
+    } = r
+    else {
+        panic!("{r:?}")
+    };
+    assert_eq!(held, 1, "the claim is handed the copy without the batch");
+    drop(commit);
+    let r = older.await;
+    let e = format!("{:#}", r.map(|r| format!("{r:?}")).unwrap_err());
+    assert!(e.contains("owner 2 was promised"), "{e}");
+}
+
 /// Why: a replacement (a repair's, a restore's) takes its place in the log and then the
 /// store's word for it, as an append does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

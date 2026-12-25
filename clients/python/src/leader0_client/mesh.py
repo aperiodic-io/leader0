@@ -414,11 +414,46 @@ class Mesh:
             raise ProtocolError(f"leader0: unexpected {d.get('op')!r} answer to a commit")
 
     async def _cursor_at(self, stream: str, time_ms: int) -> Cursor:
-        """The cursor at a time (``resolve``): the first batch logged at or after it (U64: the end)."""
-        _, d = await self._control(self.preferred(stream), codec.ctl_cursor_at(stream, time_ms))
-        if d.get("op") != "cursor":
-            raise ProtocolError("leader0: unexpected answer to cursor_at")
-        return Cursor.from_json(d.get("cursor"))
+        """Where a reader that starts at a time starts (U64: the end; Rust's ``Client::cursor_at``),
+        from as many of the stream's nodes as meet every two that acknowledged a batch: one node
+        behind, or that holds nothing of the stream yet, answers a start before events logged long
+        before that time (crates/models/src/start_time.rs, rule ``quorum``)."""
+        its, total, _, _ = await self._readers(stream, self.preferred(stream))
+        if not total:  # (no node said where the stream is: the request's own error, if it failed)
+            await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+            raise TransportError(f"leader0: where a reader of {stream} starts: no node says where the stream is")
+        # (of the stream's nodes, not of those of them this client was given; with none of the names
+        # its own, any address may not be the stream's)
+        need = need_of(max(total, len(its)))
+        if len(its) < need:
+            try:  # (the names only help: without them the error is this one still)
+                asked, said_of = await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+                said = (m.get("addr") if isinstance(m, dict) else None for m in said_of.get("nodes") or [])
+                names = ", ".join(str(a or self._addrs[asked].text) for a in said)
+            except Leader0Error:
+                names = "(none said)"
+            raise TransportError(
+                f"leader0: where a reader of {stream} starts needs {need} nodes, and this client was given the "
+                f"addresses of {len(its)} of the stream's: spell them as the nodes name themselves: {names}"
+            )
+        req = codec.ctl_cursor_at(stream, time_ms)
+        answers: list[tuple[Cursor, Cursor, Cursor]] = []
+        last: Leader0Error = TransportError(f"leader0: no node answered where a start in {stream} is")
+        for i in its:
+            try:
+                kind, b = await self._call(i, codec.K_CONTROL, req)
+                d = codec.parse_json(b) if kind == codec.K_CONTROL_RESP else None
+                if not isinstance(d, dict) or d.get("op") != "cursor":
+                    raise ProtocolError("leader0: unexpected answer to cursor_at")
+                at, gaps, taken = d.get("cursor"), d.get("gaps", []), d.get("taken", [])
+                answers.append((Cursor.from_json(at), Cursor.from_json(gaps), Cursor.from_json(taken)))
+            except Closed:
+                raise
+            except Leader0Error as e:
+                last = e
+            if len(answers) == need:
+                return codec.start_at(answers)
+        raise last  # (as it came: a caller tries again what did not answer, not a refusal)
 
     @staticmethod
     def _deleted_epoch(d: dict[str, Any]) -> int:

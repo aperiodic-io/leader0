@@ -205,11 +205,17 @@ pub fn lost() -> object_store::Error {
 }
 
 /// A read that failed for what the object is (missing, damaged, of another version, gone)
-/// is passed over when `lossy`, and said; an error of the store itself is never.
+/// is passed over when `lossy`, and said; an error of the store itself is never, nor batches of
+/// an earlier release (`OldFormat`), which are all there: a node given their store would serve
+/// their streams as if it were empty.
 pub fn passed<T>(read: Result<T>, lossy: bool) -> Result<Option<T>> {
     match read {
         Ok(object) => Ok(Some(object)),
-        Err(e) if lossy && e.downcast_ref::<object_store::Error>().is_none() => {
+        Err(e)
+            if lossy
+                && e.downcast_ref::<object_store::Error>().is_none()
+                && e.downcast_ref::<crate::proto::OldFormat>().is_none() =>
+        {
             tracing::warn!("object store: {e:#}");
             Ok(None)
         }
@@ -880,6 +886,8 @@ struct Pass {
     /// Per log, the sequence below which nothing is unaccounted for (`Owner::since`).
     // Limitation: an entry per log this node put since it started
     since: BTreeMap<LogId, (u64, bool)>,
+    /// Streams whose summaries did not read when it looked for what the node holds.
+    unread: crate::store::Unread,
 }
 
 /// What a pass decided of a log beside its chunks: the rows a confirmed mark makes dead.
@@ -1004,11 +1012,17 @@ impl Uploader {
         if sweep {
             self.adopt(node, &mut p.doomed, &self.packer.prefix, true)
                 .await?;
-            // (and every log the node holds: what was appended before a restart and not put
-            // waits in no dirty set)
-            let held = node.store.frontiers(None).into_iter().map(|f| f.log);
-            logs.extend(held.filter(|l| !l.stream.starts_with("__")));
             logs.extend(db.remote_logs(b"").map_err(anyhow::Error::msg)?);
+        }
+        // (and every log the node holds: what was appended before a restart and not put waits
+        // in no dirty set. A stream that does not read is the pass's error once the others are
+        // put: retention, which waits for no upload, would drop theirs)
+        let mut unread = None;
+        if sweep || p.unread.due() {
+            let held;
+            (held, unread) = p.unread.look(&node.store);
+            let held = held.into_iter().map(|f| f.log);
+            logs.extend(held.filter(|l| !l.stream.starts_with("__")));
         }
         for stream in deleted.1.keys() {
             let of = db.remote_logs(&of_stream(stream));
@@ -1025,17 +1039,21 @@ impl Uploader {
         sync.finish(&mut owner).await?;
         // (a log held with a hole is done with too: no repair fills a node alone's)
         self.dirty.settle(ran.done.iter().chain(&ran.held), &noted);
+        // (only a pass that did not stop: the logs a look at everything found wait for the
+        // next otherwise. One that failed alone waits noted, and the store is not listed again
+        // for it at each pass)
+        if sweep && !ran.stopped {
+            for log in &ran.retry {
+                self.dirty.note(log);
+            }
+            p.swept = Some(crate::clock::now());
+            self.packer.stats.sweeps.fetch_add(1, Relaxed);
+        }
         if let Some(e) = ran.error {
             return Err(e);
         }
         self.deleted.settle(deleted.1.keys(), &deleted);
-        // (only a pass that went through: the logs a look at everything found wait for the
-        // next otherwise)
-        if sweep {
-            p.swept = Some(crate::clock::now());
-            self.packer.stats.sweeps.fetch_add(1, Relaxed);
-        }
-        Ok(())
+        unread.map_or(Ok(()), |e| Err(e.into()))
     }
 
     /// A pack of `packer`'s put and read back (`confirm`), recorded: its chunks in `REMOTE`
@@ -1658,7 +1676,7 @@ pub fn live_permille(me: u32, packs: &Packs) -> u64 {
 /// node's own floor, but for a tier log the store's, its remote floor (`remote_floor`; a log the
 /// node does not hold, `held` false, is all off its disk).
 pub fn floor_of<A: Addon>(node: &LocalNode<A>, log: &LogId, held: bool, now: u64) -> Result<u64> {
-    let local = node.store.begins(log).0;
+    let local = node.store.begins(log)?.0;
     match node.class(&log.stream).filter(|c| c.1.tier) {
         Some((_, c)) => {
             let local = if held { local } else { u64::MAX };
@@ -1928,7 +1946,7 @@ impl<'a, A: Addon> Sync<'a, A> {
         }
         let (node, db) = (self.node, self.node.store.db());
         let mut ends = o.ends(node, log).await?;
-        let (local, deleted_below) = node.store.begins(log);
+        let (local, deleted_below) = node.store.begins(log)?;
         // (where the store's chunks of the log ended, before what was trimmed goes)
         if let Some((_, ended)) = ends {
             o.since().insert(log.clone(), (ended, true));
@@ -1966,7 +1984,7 @@ impl<'a, A: Addon> Sync<'a, A> {
             }
         }
         // (all below `contiguous` is here, or was trimmed; past it the node waits for repair)
-        let held = node.store.frontiers(Some(&log.stream));
+        let held = node.store.frontiers(Some(&log.stream))?;
         let held = held.into_iter().find(|f| f.log == *log);
         let (contiguous, high) = held.as_ref().map_or((0, 0), |f| (f.contiguous, f.high));
         let floor = floor_of(node, log, held.is_some(), self.now)?;
@@ -2239,7 +2257,7 @@ mod model_tiered {
     pub(super) fn check(node: &LocalNode, acked: &Acked, all: bool) -> Result<(), TestCaseError> {
         let db = node.store.db();
         for log in db.remote_logs(b"").unwrap() {
-            let (_, below) = node.store.begins(&log);
+            let (_, below) = node.store.begins(&log).unwrap();
             prop_assert!(
                 !all || log.epoch >= below,
                 "a deleted log's rows: {:?}",
@@ -2290,7 +2308,7 @@ mod model_tiered {
         }
         if all {
             for (log, batches) in acked {
-                let (_, below) = node.store.begins(log);
+                let (_, below) = node.store.begins(log).unwrap();
                 for &seq in batches.keys().filter(|_| log.epoch >= below) {
                     if node.store.trimmed(log, seq) {
                         continue;
@@ -2600,6 +2618,31 @@ mod props_config {
 mod props_tier {
     use super::*;
     use crate::node::NodeConfig;
+
+    /// Why: what a look passes over is lost to the node that looks. An object damaged is passed
+    /// over when told to; an error of the store itself, and batches of an earlier release, which
+    /// are all there, never are.
+    #[test]
+    fn only_a_damaged_object_is_passed_over_and_only_when_told_to() {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let mut old = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap().to_vec();
+        old[..4].copy_from_slice(b"PCB3");
+        let end = old.len() - 4;
+        let crc = crc32c::crc32c(&old[..end]);
+        old[end..].copy_from_slice(&crc.to_le_bytes());
+        let old = Batch::parse(old.into()).err().unwrap().context("a chunk");
+        assert!(passed::<()>(Err(old), true).is_err());
+        for lossy in [false, true] {
+            assert!(passed::<()>(Err(lost().into()), lossy).is_err());
+            let damaged = passed::<()>(Err(anyhow::anyhow!("damaged")), lossy);
+            assert_eq!(damaged.is_ok(), lossy);
+            assert_eq!(passed(Ok(7), lossy).unwrap(), Some(7));
+        }
+    }
 
     /// Why: a node alone (the Community binary, `LocalNode::until_fault`) puts its log in the
     /// store by passes of their own, `interval_ms` apart, that no append waits for: a batch
@@ -3242,6 +3285,33 @@ mod props_tier {
         for w in ["a", "b"] {
             assert_eq!(db.remote_ends(&log(w)).unwrap(), Some((1, 2)), "{w}");
         }
+    }
+
+    /// Why: retention waits for no upload. One stream whose summary never reads again must not
+    /// keep the others' batches out of the store; the pass says what it lacks, and does not
+    /// list the store again for it each time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_that_never_reads_again_keeps_no_other_out_of_the_store() {
+        use crate::test_util::{log, put, unreadable};
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        for stream in ["bad", "good"] {
+            put(&node, stream, 0).await;
+        }
+        unreadable(&node, "bad").await;
+        let e = node.upload_pass().await.unwrap_err();
+        assert!(format!("{e:#}").contains("\"bad\""), "{e:#}");
+        let ends = |s: &str| node.store.db().remote_ends(&log(s)).unwrap().map(|e| e.1);
+        assert_eq!((ends("good"), ends("bad")), (Some(1), None));
+        put(&node, "good", 1).await;
+        for _ in 0..3 {
+            let _ = node.upload_pass().await;
+        }
+        assert_eq!(ends("good"), Some(2), "and what comes later");
+        let u = node.uploader.as_ref().unwrap();
+        assert_eq!(u.packer.stats.sweeps.load(Relaxed), 1, "listed once");
     }
 
     /// Why (the review's find): a batch made durable after the pass's sync (its LSN past it) is
@@ -4620,9 +4690,9 @@ mod model_tier_reads {
                             // (what is off the node's disk then is past `s1`'s remote
                             // retention: the store may let it go)
                             for (log, batches) in acked.iter().filter(|l| l.0.stream == "s1") {
-                                let held = node.store.frontiers(Some("s1"));
+                                let held = node.store.frontiers(Some("s1")).unwrap();
                                 let floor = match held.iter().any(|f| f.log == *log) {
-                                    true => node.store.begins(log).0,
+                                    true => node.store.begins(log).unwrap().0,
                                     false => u64::MAX,
                                 };
                                 let off = batches.iter().take_while(|(seq, b)| {

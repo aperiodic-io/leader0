@@ -35,7 +35,7 @@ fn a_config_without_a_dedup_window_stores_a_keyed_duplicate() {
             let b = Batch::encode_keyed(&log, 0, &[(0, &b"t1"[..], &b"x"[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
         }
-        assert!(node.dedup.lock().is_none());
+        assert!(node.dedup.is_none());
         assert_eq!(node.store.totals().1, 2, "both events stored");
     });
 }
@@ -349,7 +349,7 @@ proptest! {
             let hot = node.store.hot_bytes();
             prop_assert!(hot <= relief_due(budget, 0), "{} B of streams in RAM", hot);
             let ids = keyed.iter().filter(|&&k| k).count();
-            let indexed = node.dedup.lock().as_ref().map(Streams::streams);
+            let indexed = node.dedup.as_ref().map(|d| d.lock().streams());
             prop_assert_eq!(indexed, Some(ids));
             // the same id again, in a batch of its own: dropped
             for i in (0..keyed.len()).filter(|&i| keyed[i]) {
@@ -394,7 +394,7 @@ proptest! {
             // (a few for the node's own streams and the filler, whatever "big" holds)
             let loads = node.store.hot_stats().loads;
             prop_assert!(loads <= 4, "{} summaries loaded by the restart", loads);
-            prop_assert_eq!(node.dedup.lock().as_ref().map(Streams::streams), Some(1));
+            prop_assert_eq!(node.dedup.as_ref().map(|d| d.lock().streams()), Some(1));
             Ok(())
         })?;
     }
@@ -429,7 +429,7 @@ fn a_rebuild_beside_a_floors_file_is_refused_naming_it() {
         assert!(e.contains("floors") && e.contains("PCF1"), "{e}");
         std::fs::remove_file(d.path().join("floors")).unwrap();
         let node = Node::open(c.clone()).await.unwrap();
-        let c0 = node.store.cursor_at("r", 0);
+        let c0 = node.store.cursor_at("r", 0).unwrap();
         assert_eq!(
             node.store.read_cursor("r", &c0, 1 << 20).unwrap().0.len(),
             1
@@ -674,7 +674,7 @@ fn a_checkpoint_cancelled_after_it_began_loses_no_acknowledged_batch() {
         node.checkpoint().await.unwrap();
         drop(node); // killed
         let node = Node::open(config(d.path())).await.unwrap();
-        let c = node.store.cursor_at("s", 0);
+        let c = node.store.cursor_at("s", 0).unwrap();
         let read = node.store.read_cursor("s", &c, 1 << 20).unwrap().0;
         assert_eq!(
             read.len(),

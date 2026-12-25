@@ -1,4 +1,4 @@
-// LZ4 blocks (PCZ2, PCZ4): a decoder that refuses anything but exactly `outLen` bytes, and a
+// LZ4 blocks (PCZ6): a decoder that refuses anything but exactly `outLen` bytes, and a
 // greedy encoder whose blocks every LZ4 decoder takes (the format's end rules: the last 5 bytes
 // are literals, no match starts within the last 12).
 

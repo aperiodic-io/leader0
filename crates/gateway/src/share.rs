@@ -57,8 +57,8 @@ pub struct KeyOf {
 impl KeyOf {
     /// The key a token is, by name; None for a token that is no key (a config's).
     pub fn of_token(token: &str) -> Option<KeyOf> {
-        let (t, k, secret) = leader0_node::keys::parse_key(token)?;
-        let d = URL_SAFE_NO_PAD.encode(leader0_node::keys::digest(secret.as_bytes()));
+        let (t, k, secret) = leader0_wire::keys::parse_key(token)?;
+        let d = URL_SAFE_NO_PAD.encode(leader0_wire::keys::digest(secret.as_bytes()));
         Some(KeyOf {
             t: t.into(),
             k: k.into(),
@@ -185,7 +185,7 @@ mod props {
         ) {
             let named = KeyOf::of_token(&format!("pk_{t}_{k}_{secret}")).unwrap();
             prop_assert_eq!((&named.t, &named.k), (&t, &k));
-            prop_assert_eq!(named.digest(), Some(leader0_node::keys::digest(secret.as_bytes())));
+            prop_assert_eq!(named.digest(), Some(leader0_wire::keys::digest(secret.as_bytes())));
             let claims = Claims { t: format!("{t}/"), s: "s".into(), e: u64::MAX, k: Some(named.clone()) };
             let link = sign(&[7; 32], &claims);
             let json = serde_json::to_string(&claims).unwrap();

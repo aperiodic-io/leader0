@@ -273,8 +273,8 @@ the stream's nodes by each list before go by it too, and each node of the list l
 going by that list or a newer one that owns the stream, kept while it is down). A node wiped and back on a config
 without the class takes no plain write before it goes by the newest list its peers do
 (`restart_looks`, Placement's rule), a node that starts empty among them: a node whose
-config names peers asks them for their lists before its first acknowledgement, and with no
-peer answering acknowledges nothing yet (`fresh` in `Node::open` only for a node with no
+config names peers asks them for their lists before its first acknowledgement, and with fewer
+than half answering acknowledges nothing yet (`fresh` in `Node::open` only for a node with no
 peers). `MC_owned_writer_class_wiped` (333,827 states) holds; the counterexample stays,
 `MC_owned_writer_class_wiped_fresh` (`restart_looks` off for a node that starts empty, as the
 code was) fails `ExclusiveMode`: such a node, wiped and back on a config without the class,
@@ -580,7 +580,7 @@ All cases are in `crates/models` and run under `leader0-models pr` unless marked
 | `WriterCopies` (`owned_writer.rs`) | 5 nodes, lists ABC → ABCDE (and ABCDE → ABC), one claim, per-node adoption and follow; `MC_owned_writer_copies` and `MC_owned_writer_copies_minority` 6,627 states; `MC_owned_writer_copies_stale_follow` and `MC_owned_writer_copies_main` fail `ExclusiveMode`; with the fence-set rule `_copies_k1` 6,522, `_copies_k1_stale` 23,286, `_copies_shrink_k1` 24,880 states, `_copies_k1_short` and `_copies_shrink_stale` fail `ExclusiveMode` (§4.3). |
 | `OwnedSkew` (`owned_skew.rs`) | 5 nodes, per-node list delivery, follow, pull, settlement conditions, handoff and crash; `MC_owned_skew_raise` 46,973 states; `MC_owned_skew_raise_retained` 70,649 states; `MC_owned_skew_shrink` 77,591 states; `MC_owned_skew_shrink_two` 1,771,420 states; `MC_owned_skew_crash` 64,978 states; stale-follow and release-early configs fail `NoLostAck`/`AckKept`. |
 | `OwnedChain` (`owned_skew.rs`) | 5 nodes, L0=L2=ABC and L1=ABCDE, 3 states per node for list progress; `MC_owned_chain` 81,977 states; `MC_owned_chain_skips` fails `NoLostAck`. |
-| `OwnedCoordinator` (`owned_coordinator.rs`) | 3 nodes, a log of 2, 3 events, 3 claims (the client's and a rival's), 5 messages in flight; `MC_owned_coordinator` 2,613,083 states; `MC_owned_coordinator_late_poison`, `MC_owned_coordinator_stale_answer` and `MC_owned_coordinator_early_refusal` fail `OneLogPerEpoch`, `AckHeld` and `RefusedHeldNowhere` (§10.3). |
+| `OwnedCoordinator` (`owned_coordinator.rs`) | 3 nodes, a log of 2, 3 events, 3 claims (the client's and a rival's), 5 messages in flight; `MC_owned_coordinator` 3,418,136 states, alike nodes and messages exchanged; `MC_owned_coordinator_late_poison`, `MC_owned_coordinator_stale_answer`, `MC_owned_coordinator_early_refusal`, `MC_owned_coordinator_fence_once` and `MC_owned_coordinator_late_refused` fail `OneLogPerEpoch`, `AckHeld`, `RefusedHeldNowhere`, `AckHeld` and `RefusedHeldNowhere` (§10.3). |
 
 Preserved configs and existing tests:
 
@@ -761,7 +761,7 @@ persistence outcomes, and executes the returned actions in order.
 | `Pin { id, kept }` | whether the store holds the told checkpoint and pinned retention from it | `Store::pin` |
 | `Held { id, held, acked }` | the copy's held prefix and the node's RAM acknowledged mark | `LocalNode::held_copy`, `LocalNode::acked_of` |
 | `Stored { id, refused, copy }` | the batch store's outcome (`None`: stored; `Some`: refused), returning the copy so the reply carries no second allocation | `LocalNode::own_batch` |
-| `Persisted { id }` | the record was written and `Db::durable`d | `Copies::drive` after `Db::durable` |
+| `Persisted { id }` | the record was written and `Db::durable_in_runs`d | `Copies::drive` after `Db::durable_in_runs` |
 | `PersistFailed { id }` | the write or fsync failed | `Copies::drive` on a redb error |
 
 A completion whose id does not equal the pending request's id, including one whose
@@ -772,8 +772,8 @@ engine emits `FenceNode` and ignores all later events.
 
 | Action | Meaning | Host execution |
 |---|---|---|
-| `Persist { id, record }` | write the staged `Copy` and make it durable before answering | `Copies::drive`: one redb transaction, `Db::durable`, then `Event::Persisted` or `PersistFailed` |
-| `Reply { id, answer }` | release the `ControlResp::Copy` fields or `Released`, only after the required persistence (or no persistence needed) | `execute_replica` builds `ControlResp::Copy` (the cluster node adds `lists` after the durable step as before) |
+| `Persist { id, record }` | write the staged `Copy` and make it durable before answering | `Copies::drive`: one redb transaction, `Db::durable_in_runs`, then `Event::Persisted` or `PersistFailed` |
+| `Reply { id, answer }` | release the `ControlResp::Copy` fields or `Released`, only after the required persistence (or no persistence needed) | `execute_replica` builds `ControlResp::Copy` (the cluster node adds `lists` after the durable step as before); an accepted `Own` is answered only while the durable copy's fence is not above the answer's (`LocalNode::execute_replica`, rules `answer_fenced`, `MC_owned_split_store`, and OwnedCoordinator's `fence_again` and `late_unknown`); else the request ends in an error, an outcome its owner does not know |
 | `Observe(Floor)` | read the delete floor | `Store::floor` before the gate |
 | `Observe(Pin { k, log })` | the told checkpoint's held/pin look | `pin(&store, stream, log, k)` under the copies write lock, in the same look as the write |
 | `Observe(Held { id })` | read the reply copy's held prefix and RAM mark (`Replica::awaiting_copy`) | `held_copy` and `acked_of` after the durable step and batch/gone actions |
@@ -790,12 +790,12 @@ engine emits `FenceNode` and ignores all later events.
   durable step and leaves it raised if the request future is dropped while its blocking write
   runs. The gate is dropped before the post-durable actions. `Copies::writes` holds the copies
   lock across the engine's decision look, `pin` and the record's insert into the open group's
-  transaction, and again from the group's `Db::durable` through `Keep`; between them it lets
+  transaction, and again from the group's `Db::durable_in_runs` through `Keep`; between them it lets
   other streams' requests into the same group (`Copies::drive`, `Group`). A stream's next
   request waits until its write is durable and carried on past its `Keep` (`Group::busy`), so
   for one stream the order is the one a lock held throughout gave.
 - **Group commit across streams.** Requests of several streams that wait together share one
-  redb transaction and one `Db::durable` (one fsync): a group commits once no request is on its
+  redb transaction and one `Db::durable_in_runs` (one fsync): a group commits once no request is on its
   way into it, after `GROUP_WAIT` (2 ms), or at `GROUP_MAX` (256) streams. No request of a
   group is answered before its commit; a failed commit fails every request of the group, and
   every later one, and fences the node (crates/models/src/owned_group.rs, `OwnedGroup`).
@@ -813,12 +813,16 @@ engine emits `FenceNode` and ignores all later events.
   failed sync fences the node and answers nothing (`sync_before_gone`). Not modelled: a batch of
   another request stored while this one's record is written, and the failed sync, which
   `a_handed_copy_whose_batches_do_not_sync_is_not_taken` covers.
+- **The fence before the answer.** The host reads the stream's fence again before it answers an
+  accepted `Own`, once its batch is stored and its held prefix is read. Past the request's fence the
+  request ends in an error (its outcome unknown to the owner), not in `Refused::Fenced`, which
+  says that the batch is held nowhere.
 - **Persistence before reply.** `Persist` is written to `streams.redb` and passed through
-  `Db::durable` before `Persisted` advances the engine to `Reply`. The engine answers a
+  `Db::durable_in_runs` before `Persisted` advances the engine to `Reply`. The engine answers a
   no-write request with the staged copy (including a mark that grew without a write when
   `write_mark` is false), identical to the answer the persisting path gives.
 - **Failures fence the node.** Any redb error of the persist write's table open, insert or
-  `Db::durable` fsync returns the error and calls `Db::fence_now` (`PersistFailed` produces
+  `Db::durable_in_runs` fsync returns the error and calls `Db::fence_now` (`PersistFailed` produces
   `FenceNode`); the request is never retried and then acknowledged. Read errors before a
   write, and a non-storage error beginning the transaction before the persist step, return
   the error as before (no acknowledgement is given).
@@ -864,7 +868,7 @@ own old `Copy` decisions, sharing no helper with the engine), injecting crash an
 at every boundary and comparing replies, stored `Copy`, RAM fence, committed mark, keep/pin
 effects and gone ranges after every step. `owned::replica::model_crash` opens the real `Copies`
 database and crashes/reopens at each boundary: after receive, after decision before write,
-after `Db::durable` before reply, after a reply, a delayed completion after restart, a
+after `Db::durable_in_runs` before reply, after a reply, a delayed completion after restart, a
 failed durable write fencing the node, and a resumed probe re-pinning under the write lock
 (`a_resumed_probe_pins_again_in_the_write_look`). `node::model_owned_crash` reopens a node's `streams.redb`
 and checks its fence and stale completion. The existing acceptance scenario "The node running a
@@ -975,22 +979,28 @@ coordinator's appends, not the engine and host whole: the takeover is one step, 
 catch-up, reads, `current`, the lookup, tells and tellings, and the host's routing (`drive`,
 `start_tells`) are not modelled; the differential below and the owned protocol's models
 (`OwnedStreams` for the takeover and catch-up) are their checks. It models three nodes: `Claim(M)` and a rival's `Rival(M)` (the takeover in one step: the
-promises, the best copy of a majority, its sync), `Send` (an append's round), `Deliver(m)` (a
-node takes the request: fenced, short of the batch, or written over the prefix that agrees with
-the owner's runs), `Answer(m)`, `Lose(m)` (a request or answer lost; a request may still land),
+promises, the best copy of a majority, its sync), `Fence` (a rival's claim that every node
+promised and that goes no further), `Send` (an append's round), `Deliver(m)` (a node takes the
+request: fenced, short of the batch, or its log cut to the prefix that agrees with the owner's
+runs), `Store(m)` (the batch is on the node's disk, and is answered), `Answer(m)`, `Lose(m)` (a request or answer lost; a request may still land),
 `Decide` and `Cancel` (the request's future dropped). It checks:
 
 - `OneLogPerEpoch`: no two nodes hold different entries at one number of one owner's epoch.
 - `AckHeld`: an acknowledged entry is held at its number by a majority.
 - `RefusedHeldNowhere`: an entry told refused is held by no node.
 
-`MC_owned_coordinator` holds with every rule on (2,613,083 states, about 10 s in `pr`); each
+`MC_owned_coordinator` holds with every rule on (3,418,136 states, about 25 s in `pr`); each
 rule-off config fails its named invariant: `MC_owned_coordinator_late_poison` (`poison_first`
 off: a dropped append leaves the owner serving the next event at the same number;
-`OneLogPerEpoch`, 6,687 states), `MC_owned_coordinator_stale_answer` (`match_call` off: a new
-owner's append counts an answer of the previous owner's dropped one; `AckHeld`, 496,386
-states) and `MC_owned_coordinator_early_refusal` (`join_round` off: refused once a majority
-refused, and the third node takes it; `RefusedHeldNowhere`, 12,668 states). The model test
+`OneLogPerEpoch`, 17,204 states), `MC_owned_coordinator_stale_answer` (`match_call` off: a new
+owner's append counts an answer of the previous owner's dropped one; `AckHeld`, 810,519
+states), `MC_owned_coordinator_early_refusal` (`join_round` off: refused once a majority
+refused, and the third node takes it; `RefusedHeldNowhere`, 17,006 states),
+`MC_owned_coordinator_fence_once` (`fence_again` off: a node says it holds a batch that a newer
+claim's promise did not count; `AckHeld`, 22,303 states) and `MC_owned_coordinator_late_refused`
+(`late_unknown` off: it answers fenced instead, and holds the batch; `RefusedHeldNowhere`, 24,483
+states). `a_batch_stored_after_a_newer_promise_is_not_said_held` holds the
+node's log between the two and checks the same at the code. The model test
 pins each verdict.
 
 At the code, `owner::coordinator::model_coordinator` replays random schedules of client

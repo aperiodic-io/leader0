@@ -2,8 +2,12 @@
 
 Status: proposed; the owner decided on 2026-12-23 that **both moves are done**: Leader0's one
 engine carries forks, extents and event reads for every user, and the gateway and its adapters
-stop linking the node. Nothing here is built. Line numbers are of `e4b1c48` (2026-12-23). A
+stop linking the node. What is built is marked in [Order](#order). Line numbers are of `e4b1c48` (2026-12-23). A
 number is from the code, or measured where it says so, or marked *estimate*.
+
+**PRs 11 to 13 and 16 to 18 are on hold** (December 2026): the engine under them is to be replaced
+([cell.md](cell.md)), and they are to be built on the new one. PRs 1 to 10, 14
+and 15 go on, so 14 and 15 may ship before the rest.
 
 Words used below. An **extents class** is a stream class whose events are stored as what each adds
 to the one before it. Such events form a **chain**, which starts at a **root** and cannot be read
@@ -77,7 +81,7 @@ which extents need, is not. It depends on `anyhow` and `zstd`, and `leader0-wire
 | `gateway` | `keys::{parse_key, digest, reaches_ledger, LEDGER}`, `constant_time_eq`, `rate_key`, `TokenConfig`, `TlsConfig`, `warn_unbounded`, `Need`, `need`, `names_its_writers`, `answer_bound`, `Feeds`, `Stalled`, `retried`, four bounds, `clock` | 198, 121 |
 | `kafka` | `constant_time_eq`, `TlsConfig`, `Stalled` | 192, 96 |
 | `router` | `keys::is_id`, `retried` | 202, 162 |
-| `otlp`, `durable`, `agents` | nothing: a doc comment and tests; each `Cargo.toml` still names it as a normal dependency | 199 each; 122, 125, 162 |
+| `otlp`, `durable`, `agents` | nothing: a comment and tests (a dev-dependency; they get it through `gateway`) | 199 each; 122, 125, 162 |
 | `proxy`, `cli` | nothing; they get it through `gateway` | 199, 159 (`proxy`) |
 | `gateway-community` | `dev` runs a `LocalNode<Agents>` in its own process | |
 
@@ -151,7 +155,7 @@ repository.** There is no second repository, and none is planned here.
 
 **What crosses the line today**, besides the adapters' own dependencies:
 
-- `crates/acceptance` depends on `leader0-kafka`, and `crates/cluster`'s suite has `kafka.feature`.
+- `crates/acceptance` depends on `leader0-kafka`, and its suite has `kafka.feature`.
   The steps and the feature go to `apps/acceptance` (PR 7, while it is still
   `crates/acceptance-agents`), as `kafka-listener`: that crate has a `kafka.feature` already, for
   the gateway's door.
@@ -161,8 +165,6 @@ repository.** There is no second repository, and none is planned here.
 - `crates/models` has the products' models (`a2a`, `otlp`, `router`, `durable` and others). They stay
   there: the checker is one binary, no model depends on an adapter, and `models.yml` runs on its own
   paths.
-- `crates/acceptance-agents` includes two files of `crates/cluster`'s test steps by `#[path]`
-  (`mesh/archive.rs` and `mesh/followed.rs`). They go to `crates/acceptance`, or the paths change.
 - **Tools that look for both binaries in one directory**: the SDKs' gateway tests
   (`LEADER0_BIN_DIR`), `crates/acceptance` and the agents' suite, which look beside the node,
   `integrations/config-suite`, `bench/kafka`, `bench/traces-export`, and the commands in
@@ -171,9 +173,9 @@ repository.** There is no second repository, and none is planned here.
   it on `PATH`, both config-suite workflows included.
 
 **`apps/acceptance`** is `crates/acceptance-agents`, moved whole in PR 9. It is a test crate and may
-use `crates/acceptance` and `leader0-cluster` for the World and the steps; it is the only crate in
+use `crates/acceptance` for the World and the steps; it is the only crate in
 `apps/` that may. A few of its features need no gateway (extents, forks on a node, tiering, the
-refusals of a plain build). They go to `crates/cluster`'s suite in PR 13, directly after
+refusals of a plain build). They go to `crates/acceptance`'s suite in PR 13, directly after
 `leader0-node` serves them, so that a later change of that code meets its scenarios on its own pull
 request.
 
@@ -228,8 +230,8 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 - **The key code moves and is never copied.** The file moves whole, in a pull request that changes
   nothing else, so its diff is a rename. The old paths go in the same pull request, with no
   re-export: `leader0-node` is not published, and no compatibility is kept before v1.0. A test greps
-  the workspace for a second definition of `constant_time_eq`, `parse_key` or `digest` and fails on
-  one.
+  the workspace for a second definition of `constant_time_eq` or `parse_key` and fails on one
+  (`digest` is a name that other code has for other things).
 - **The feature keeps the SDK's surface as it is.** `leader0-wire` is on crates.io only because
   `leader0-client` needs it. `serve` is documented as the servers' half, which may change in any
   minor version. `ring` becomes a direct dependency of it; it is in the tree already, through
@@ -549,7 +551,7 @@ snapshot that holds an extents class, and stops its plane at one a leader sends 
 | `leader0-client` | adds modules. `Producer<T>` and `Consumer<R>` keep their hooks `Transform` and `Rebuild`, because the agent features plug into them; whether they stay public is for a later change. `publish = false` crates disappear with no user. |
 | npm, PyPI, Go | no change of name or API: each has its forks and extents already, or does not offer them. Their docs drop "a node of the agents' build". |
 | `StreamConfig::extents`, `Fork`, `ReadEvent` | the same spelling, now served by the released binary |
-| Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/cluster/tests/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps-acceptance.yml` runs the rest. |
+| Acceptance | `apps/acceptance`'s features that need no gateway go to `crates/acceptance/features`. `ci.yml`'s matrix is `node` (`--single`) and `cluster`; `apps-acceptance.yml` runs the rest. |
 | `no-agents.feature` | "the build without agents" becomes the previous release (`scripts/previous-node.sh`): it refuses the class by name, and a cluster stopped whole goes to it and back. `upgrade.feature` runs nodes of two releases side by side; the cleanup turns it into stops of the whole cluster. |
 | Coverage gates | the moved files keep their 98%, by path, where the crates around them have 83%. `scripts/coverage-gate.sh` fails on a path with no lines, so each of PRs 11 to 18 edits it as it empties a crate. `crates/table` starts at the node's gate, `apps/traces` at 98%. |
 | Formal gate | it passes a line moved unchanged to a new file, not one that lost its `<A>` or changed a `use`; those need a property or model test that runs them, which the moved tests mostly are |
@@ -604,8 +606,8 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | PR | Title | Size | Moved | Hours | After |
 |---|---|---|---|---|---|
 | | **Move 2** | | | | |
-| 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`) | S | | 3-5 | |
-| 2 | `refactor(wire): move the keys and their comparison out of the node` | S | 150 | 3-5 | |
+| 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
+| 2 | `refactor(wire): move the keys and their comparison out of the node`: built | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node` | M | 900 | 6-10 | 2 |
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |

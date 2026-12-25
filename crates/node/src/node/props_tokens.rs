@@ -46,29 +46,6 @@ proptest! {
             prop_assert_eq!(key_allows(&s, need), one.allows(need));
         }
     }
-
-    #[test]
-    fn constant_time_eq_agrees_with_slice_equality(
-        a in prop::collection::vec(any::<u8>(), 0..32),
-        b in prop::collection::vec(any::<u8>(), 0..32),
-        flip in 1u8..=255,
-    ) {
-        prop_assert!(constant_time_eq(&a, &a));
-        prop_assert_eq!(constant_time_eq(&a, &b), a == b);
-        // (a secret and a longer one it starts with: lengths are compared as digests)
-        prop_assert!(!constant_time_eq(&a, &[&a[..], &b[..], &[flip]].concat()));
-        if !a.is_empty() {
-            let mut one = a.clone();
-            one[0] ^= flip;
-            prop_assert!(!constant_time_eq(&a, &one));
-        }
-        if a.len() >= 2 {
-            let mut two = a.clone();
-            two[0] ^= flip;
-            two[1] ^= flip;
-            prop_assert!(!constant_time_eq(&a, &two));
-        }
-    }
 }
 
 #[test]
@@ -114,6 +91,7 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
                 stream: s.clone(),
                 cursor: vec![],
                 generation: 0,
+                missed: vec![],
             },
             read,
         ),
@@ -335,6 +313,7 @@ async fn commit(
         stream: stream.into(),
         cursor: c,
         generation: 0,
+        missed: vec![],
     };
     control(node, ident, &c).await
 }

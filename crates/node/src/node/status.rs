@@ -5,25 +5,28 @@ use crate::addon::Addon;
 
 impl<A: Addon> LocalNode<A> {
     /// The node's status, with the first `STATUS_LOGS` logs' frontiers (a read of every
-    /// dormant stream's summary) and how many logs there are.
+    /// dormant stream's summary) and how many logs there are. With a summary that does not
+    /// read, the rest and why (`unread`): the node to be looked into is the one that is asked.
     pub fn status(&self) -> Status {
         self.status_capped(STATUS_LOGS)
     }
 
     fn status_capped(&self, cap: usize) -> Status {
-        let mut logs = self.store.frontiers(None);
+        let (mut logs, unread) = self.store.frontiers_read(None);
         let logs_total = logs.len() as u64;
         logs.truncate(cap);
         Status {
             logs,
             logs_total,
+            unread: unread.map(|e| e.to_string()),
             ..self.counters()
         }
     }
 
     /// `status` without the frontiers.
     pub fn counters(&self) -> Status {
-        let (dedup_entries, dedup_window_s) = self.dedup.lock().as_ref().map_or((0, 0), |d| {
+        let (dedup_entries, dedup_window_s) = self.dedup.as_ref().map_or((0, 0), |d| {
+            let d = d.lock();
             (
                 d.len() as u64,
                 d.effective_window_s(crate::node::dedup_now_s()),
@@ -48,6 +51,7 @@ impl<A: Addon> LocalNode<A> {
             dedup_window_s,
             logs: vec![],
             logs_total: 0,
+            unread: None,
             streams_hot: h.hot,
             streams_dormant: h.dormant,
         }
@@ -79,7 +83,8 @@ impl<A: Addon> LocalNode<A> {
         stream: &str,
         cursor: &Cursor,
     ) -> Result<()> {
-        self.commit_ranked(group, stream, cursor, 0).await
+        self.commit_ranked(group, stream, cursor, Default::default(), 0)
+            .await
     }
 
     /// Whether a commit under `group` leaves the tenant of `prefix` within `max` reader
@@ -89,8 +94,8 @@ impl<A: Addon> LocalNode<A> {
     /// at; and of what the node holds when it asks, so commits of new groups in flight together
     /// (here or on another node) pass it together, as many over as are in flight.
     pub fn groups_room(&self, prefix: &str, group: &str, max: u64) -> Result<()> {
-        let g = self.compact.lock();
-        let held: HashSet<&str> = (g.get(POSITIONS).into_iter())
+        let g = self.compact.get(POSITIONS).map(|m| m.lock());
+        let held: HashSet<&str> = (g.iter())
             .flat_map(|m| m.keys())
             .filter_map(|k| std::str::from_utf8(k).ok()?.split_once('\0'))
             .filter(|(_, s)| s.starts_with(prefix))
@@ -107,12 +112,14 @@ impl<A: Addon> LocalNode<A> {
     /// `commit_position` at the reader's `generation`: every node keeps the join of a group's
     /// commits of its highest generation (`join_positions`, the Resume model's rule A), so a
     /// commit behind the group's, a late or retried one, moves nothing, and a rewind (the next
-    /// generation) moves it anywhere.
+    /// generation) moves it anywhere. `missed`: the events its reader missed, of the logs
+    /// `cursor` names (the others are dropped: a position is no larger than its stream's logs).
     pub async fn commit_ranked(
         self: &Arc<Self>,
         group: &str,
         stream: &str,
         cursor: &Cursor,
+        missed: Missed,
         generation: u64,
     ) -> Result<()> {
         let entries: Vec<(String, u64, u64)> = cursor
@@ -120,7 +127,7 @@ impl<A: Addon> LocalNode<A> {
             .filter(|(l, _)| l.stream == stream)
             .map(|(l, s)| (l.writer.clone(), l.epoch, *s))
             .collect();
-        let payload = encode_position(generation, &entries);
+        let payload = encode_position(generation, &entries, &missed.of(&entries));
         // before the commit takes its number: one refused after it would leave a sequence of
         // this node's log that nobody wrote, which feeds and repair then wait for
         let name = |n: &str| !n.is_empty() && n.len() <= MAX_NAME && !n.contains('\0');
@@ -142,8 +149,7 @@ impl<A: Addon> LocalNode<A> {
         // protocol 8; on this node it never goes back (equal times fall to the sequence)
         let now = crate::store::now_ms() * 1000;
         let time = self.pos_time.fetch_max(now, Ordering::Relaxed).max(now);
-        // (format 2: the node's own record, which its peers of a release before 3 take)
-        let b = Batch::encode_keyed_v2(
+        let b = Batch::encode_keyed(
             &self.pos_log,
             seq,
             &[(time, &position_key(group, stream), &payload)],
@@ -179,7 +185,7 @@ mod props {
             let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
         }
-        let all = node.store.frontiers(None);
+        let all = node.store.frontiers(None).unwrap();
         let cut = node.status_capped(2);
         assert_eq!((cut.logs.as_slice(), cut.logs_total), (&all[..2], 3));
         let whole = node.status();

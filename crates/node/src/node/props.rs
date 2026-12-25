@@ -35,7 +35,7 @@ proptest::proptest! {
         for need in [Need::Read(&stream), Need::Write(&stream), Need::Reach(&stream), Need::List(&stream)] {
             proptest::prop_assert_eq!(t.allows(need), key_allows(&key, need));
         }
-        let own = stream.starts_with("__") || stream.starts_with(crate::keys::LEDGER);
+        let own = stream.starts_with("__") || stream.starts_with(leader0_wire::keys::LEDGER);
         proptest::prop_assert_eq!(t.reads(&stream), read && want && !own);
     }
 }

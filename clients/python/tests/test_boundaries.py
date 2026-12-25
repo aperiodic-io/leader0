@@ -273,7 +273,7 @@ def test_append_many_defaults_codec_retries_and_frames() -> None:
             if codec.HAS_ZSTD:
                 await c.append_many([BatchIn(s, "w", 2, 0, EV)], codec.Codec.ZSTD, copies=3)
                 one = ns[0].of(codec.K_APPEND)[-1]
-                assert one[0] == 3 and one[1:5] == b"PCZ5"
+                assert one[0] == 3 and one[1:5] == b"PCZ7"
             # a frame that fails: each of its appends again alone, from the next node
             ns[0].handler = lambda n, k, b: HANG
             out = await c.append_many([BatchIn(s, "w", 3, 0, EV), BatchIn(s, "w", 3, 1, EV)])
@@ -633,7 +633,7 @@ def test_the_blocking_client_passes_every_argument() -> None:
                 return [ctl({"op": "cursor", "cursor": None})]
             if op == "streams":
                 return [ctl({"op": "streams", "names": [], "more": False})]
-            return [ctl({"op": "committed"})] if op == "commit" else [ctl({"op": "nodes", "nodes": []})]
+            return [ctl({"op": "committed"})] if op == "commit" else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
         return acks_ok(n, k, b)
 
     loop = asyncio.new_event_loop()
@@ -1039,6 +1039,6 @@ def test_appends_default_to_two_copies_and_take_their_codec() -> None:
             assert ns[0].of(codec.K_APPEND)[-1][0] == 2
             if codec.HAS_ZSTD:
                 await c.append(s, "w", 1, 1, EV, codec.Codec.ZSTD)
-                assert ns[0].of(codec.K_APPEND)[-1][1:5] == b"PCZ5"
+                assert ns[0].of(codec.K_APPEND)[-1][1:5] == b"PCZ7"
 
     run(go)

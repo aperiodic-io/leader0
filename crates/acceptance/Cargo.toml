@@ -1,6 +1,6 @@
 [package]
 name = "leader0-acceptance"
-description = "The acceptance suite's World and one-node steps, against real `leader0-node` processes (never published, never in a build that ships); leader0-cluster's mesh steps build on it"
+description = "The acceptance suite's World, steps and scenarios (features/), against real `leader0-node` processes (never published, never in a build that ships)"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -39,6 +39,14 @@ ring = "0.17"
 
 [dev-dependencies]
 proptest = "1"
+
+# The scenarios of features/, driven against real leader0-node processes. Not a default test target
+# (minutes, and its runner has no `--list` for nextest): scripts/acceptance.py builds what they run
+# against and runs it.
+[[test]]
+name = "acceptance"
+harness = false
+test = false
 
 [lints]
 workspace = true

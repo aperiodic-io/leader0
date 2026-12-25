@@ -1449,7 +1449,7 @@ async fn a_key_s_tenant_and_its_links_are_its_tenancy_s_to_say() {
 /// Why: an encoded event is appended at the client's own (writer, epoch, seq), its batch
 /// encoded here again on each retry. zstd's bytes change between libzstd versions, so a
 /// retry through an upgraded gateway would be other bytes at the same identity: a
-/// conflict (409), not a duplicate. This door's batches stay lz4 (PCZ2), whose block is
+/// conflict (409), not a duplicate. This door's batches stay lz4 (PCZ6), whose block is
 /// the same from every gateway; the SDKs, which resend their own bytes, write zstd.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry() {

@@ -11,7 +11,7 @@ was never written needs no review. How a pull request is signed and lands:
 Every change is test-driven, fixes and review findings included:
 
 1. **Write the test first.** It should encode why the behaviour matters: a unit test, a
-   property test (`proptest`), or an acceptance scenario (`crates/cluster/tests/acceptance/features/*.feature`),
+   property test (`proptest`), or an acceptance scenario (`crates/acceptance/features/*.feature`),
    whichever reaches it.
 2. **Run it and watch it fail** for the reason you expect, on the code before the change. A test
    that passes before the change proves nothing about it.
@@ -26,9 +26,8 @@ the bench and perf gates.
 Every feature a client or an operator can observe has an acceptance scenario, in the same pull
 request: a request or an answer on the wire, a config field, what a node does across a crash, a
 restart or a peer's absence, what an operator reads in `/metrics` or the node's log. The scenarios
-are `crates/cluster/tests/acceptance/features/*.feature`, run against real `leader0-node` processes
-(`cargo test -p leader0-cluster --test acceptance`); their steps are in `crates/acceptance/src` (the one-node steps and the World) and
-`crates/cluster/tests/acceptance/mesh` (the steps that need the cluster's own code). A scenario is tagged
+are `crates/acceptance/features/*.feature`, run against real `leader0-node` processes
+(`scripts/acceptance.py`); their steps are in `crates/acceptance/src`. A scenario is tagged
 `@node` (one node: it runs against `leader0-node-single`) or `@cluster` (more than one node, or a
 cluster-only setting: it runs against `leader0-node`).
 
@@ -90,9 +89,10 @@ in the pull request.
 
 | What | Command |
 |---|---|
-| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` |
+| What CI would run, before it does | `scripts/ci-local.sh` (the committed branch against its merge base: lint, the tests of what the diff reaches, the formal gate, shuttle, the scenarios it reaches, the models where they changed; `--full` for every crate and scenario; `scripts/ci-local.sh lint tests` for some of it) |
+| Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p leader0-acceptance -p leader0-acceptance-agents --test acceptance -- -D warnings` (`--all-targets` leaves the acceptance suites out) |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
-| Acceptance scenarios | `cargo build && cargo build -p leader0-node --features enterprise,export,test-util --bin leader0-node-single --bin leader0-export-compactor && cargo test -p leader0-cluster --test acceptance` (filter: `-- --tags '@storage'`; `LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones); the agents': `cargo build && cargo build -p leader0-cluster --features agents --bin leader0-node-core-agents && cargo test -p leader0-acceptance-agents --test acceptance` (the `@cluster` ones start three nodes; CI runs the others on `leader0-node-single-agents`) |
+| Acceptance scenarios | `scripts/acceptance.py` builds what they run against and runs every suite as CI does; `scripts/acceptance.py node` (or `cluster`, `agents`) one suite, `scripts/acceptance.py <file.feature>...` those files. By tag: `cargo test -p leader0-acceptance --test acceptance -- --tags '@storage'` after `scripts/acceptance.py --build`, again after each change of a node or a plain `cargo build` (`LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones; the agents' are `-p leader0-acceptance-agents`) |
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
@@ -100,8 +100,10 @@ in the pull request.
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
-| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` jobs each build both sides (the merge base's kept per base) and run a third of the rows (`--shard k/3`) |
+| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) and runs every row; `--shard k/n` runs a part of them |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
+| Several pull requests merged as one | `scripts/train-check.sh <pr>...` (merges them onto main in order in a worktree of its own, compiles, runs the unit tests and the scenarios they reach, and names the first that breaks the rest) |
+| Whether a pull request's CI is still good after a merge of main | `scripts/green-since.sh <pr>` (its last green head, and whether main alone came in since; needs `gh`) |
 | Jepsen suite (Docker, privileged containers) | `jepsen/run.sh build && jepsen/run.sh up 5 && jepsen/run.sh test --workload append --nemesis partition,kill --time-limit 300` (`down` after; jepsen/README.md) |
 
 ## Invariants you must not break
@@ -144,8 +146,8 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/gateway-community` | the gateway's process: the products its doors serve (`PRODUCTS`), its arguments, `dev`, and the binary `leader0-gateway-community` |
 | `crates/router` | the agent trace router: a tenant's spans delivered to its OTLP/HTTP destinations (a library: a gateway starts it) |
 | `crates/cli` | the `leader0` command: the HTTP door from a shell |
-| `crates/acceptance` | `leader0-acceptance`: the acceptance suite's World and one-node steps; no dependency on `leader0-cluster` |
-| `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, the clustered `leader0-node`, and the acceptance suite |
+| `crates/acceptance` | `leader0-acceptance`: the acceptance suite: its scenarios (`features/`), their runner, World and steps; no dependency on `leader0-cluster` |
+| `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, and the clustered `leader0-node` |
 | `crates/acceptance-agents` | the agents' acceptance scenarios (`features/cluster`: the ones of several nodes), on that World and its steps |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
 | `crates/bench`, `bench/perf-gate` | `leader0-bench`, the driver of the wall-clock perf gate and of many streams, and the gate that compares a pull request with its merge base |
@@ -169,8 +171,18 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 - **Docs follow the code in the same pull request**: a change that makes a doc's description of
   the code wrong fixes the description.
 - A deliberate performance regression needs a line in the pull request saying why, plus the
-  `perf-gate` jobs' numbers (each compares the pull request with its merge base on one runner;
-  they run when a crate the nodes or the bench are built from, `clients/go`, `clients/rust`,
+  `perf-gate` job's numbers (it compares the pull request with its merge base on one runner;
+  it runs when a crate the nodes or the bench are built from, `clients/go`, `clients/rust`,
   `bench/perf-gate`, `Cargo.*` or the toolchain change, and on a pull request labelled `perf`).
-- Every CI job is green. The diff's mutants (`scripts/mutants.sh`) are run by the author and the
+- **A pull request is a draft until `scripts/ci-local.sh` passes on its head.** Paste the summary
+  the script prints into the description: it names the commit and the merge base it is of, so run
+  it again after a push. Then mark it ready. CI's runners are few and shared: a draft runs `lint`
+  (which compiles everything, the acceptance suites too) and the `pr` job alone; a ready pull
+  request runs every job, and again whole on each push. To run a draft's branch whole, ask for it:
+  `gh workflow run ci.yml --ref <branch>` (`models.yml`, `perf-gate.yml` and `release.yml` too).
+- Merge main into a pull request only for a conflict or for something on main that it needs.
+- It merges once every job is green on its head, run while it was ready. A head that differs from
+  such a one by a merge of main alone, with no conflict resolved by hand, needs only a check of
+  the merge.
+- The diff's mutants (`scripts/mutants.sh`) are run by the author and the
   result is in the pull request, each missed mutant given a test or a reason.

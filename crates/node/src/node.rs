@@ -30,8 +30,8 @@ mod status;
 mod suspend;
 
 use crate::addon::{Addon, NoAddon};
-use crate::keys::Presented;
 use leader0_wire::control::Scope;
+use leader0_wire::keys::{Presented, constant_time_eq};
 
 use crate::dedup::{self, Streams};
 
@@ -47,6 +47,7 @@ use crate::store::{
     Cursor, FLOORS, Kept, Recovery, Reserve, State, Store, encode_floor, floors_in,
 };
 
+use crate::timed::{Timed, Waits};
 use crate::wal::Wal;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -347,10 +348,16 @@ pub mod ext {
         fn unsettled(&self, _stream: &str) -> bool {
             false
         }
+        /// The list of nodes the node goes by: another, once it takes one.
+        fn list_key(&self) -> (u64, u64);
         /// Asks the peers' lists once the node started (Placement rule `restart_looks`):
         /// whether a majority of its list answered.
         fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
             Box::pin(async { true })
+        }
+        /// The public key the list of nodes gives node `id` (`Rules::keys`).
+        fn peer_key(&self, _id: u32) -> Option<[u8; 32]> {
+            None
         }
         /// Whether peer `peer` is one of the stream's nodes.
         fn peer_holds(&self, peer: u32, stream: &str) -> bool;
@@ -514,7 +521,7 @@ impl Limiter {
 /// digest, so the token is not sent about. The nodes and the gateways that hold one token
 /// count it once.
 pub fn rate_key(token: &str) -> String {
-    let d = crate::keys::digest(token.as_bytes());
+    let d = leader0_wire::keys::digest(token.as_bytes());
     let hex: String = d[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("token/{hex}")
 }
@@ -559,6 +566,9 @@ pub struct LocalNode<A: Addon = NoAddon> {
     pub stopped: Arc<AtomicBool>,
     /// Whether the node drains (`drain`): its listeners and connections take no more.
     pub draining: tokio::sync::watch::Sender<bool>,
+    /// The list's keys changed: each peer's connection has its hello checked again, and is closed
+    /// if it is refused now (crates/models/src/node_keys.rs, rule `closes`).
+    pub rekeyed: tokio::sync::watch::Sender<()>,
     pub inflight: Semaphore,
     /// The admin reads under way (`ADMIN_READS`): `Control::Status` and `/metrics`, which walk
     /// every stream under the store's lock, each on a blocking thread. A client that floods
@@ -573,14 +583,17 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// Held while a client batch is deduplicated and queued to the log, so ids are claimed in
     /// log order: a batch whose duplicates were dropped is durable only after the batches that
     /// claimed them (the log commits in order and fences on any write error).
-    pub dedup: parking_lot::Mutex<Option<Streams>>,
+    /// None: no `dedup_window_ms`, and an append takes no lock for it.
+    pub dedup: Option<Timed<Streams>>,
     pub dedup_dropped: AtomicU64,
     /// Each log held at a gap, and when this node first saw it so (`leader0_logs_held_at_gap`).
     gaps: parking_lot::Mutex<HashMap<LogId, u64>>,
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
-    /// Compacted streams: key -> its newest event (see `Compacted`).
-    pub compact: parking_lot::Mutex<HashMap<String, Compact>>,
+    /// Compacted streams: key -> its newest event (see `Compacted`), each behind a lock of its
+    /// own. Which they are is the config's, fixed at the start: whether a stream is one is asked
+    /// without a lock, so an append to any other waits for no walk of the readers' positions.
+    pub compact: HashMap<String, Timed<Compact>>,
     /// This node's writer log for consumer-position commits (a new epoch per boot).
     pub pos_log: LogId,
     pub pos_seq: AtomicU64,
@@ -912,6 +925,20 @@ impl Drop for Stopping {
 /// How long a node's start waits for another to let go of its data directory's log.
 const WAL_PATIENCE: Duration = Duration::from_secs(10);
 
+/// Refuses a log whose oldest batch is of a format this version does not read, naming it: a
+/// release writes one batch format, so its oldest tells. The log's files keep their format where
+/// only the batches in them changed theirs, and a node that did not look would start and fail
+/// each read. A record that does not read (a disk's damage) is passed over: the next one tells,
+/// and a scrub looks after it.
+fn oldest_batch_reads(log: &leader0_storage::Reader) -> Result<()> {
+    for lsn in log.first_lsn()..log.next_lsn() {
+        if let Ok(Some(r)) = log.read(lsn) {
+            return Batch::parse(r.payload).map(drop);
+        }
+    }
+    Ok(())
+}
+
 /// The node's WAL, once its log's directory is the node's alone (`leader0_storage::LOCK`). A
 /// node opened again in one process waits up to `patience` for the one before to let go (its
 /// WAL thread ends after the node is dropped), as for the control plane's log
@@ -1159,47 +1186,52 @@ pub fn position_key(group: &str, stream: &str) -> Vec<u8> {
 }
 
 /// The format of a `__positions` record's payload that says its generation (the Resume model's
-/// rule A, crates/models/src/consumers.rs `MC_resume_max_merge` and `ResumeLogs`' `LogFloor`).
-/// Format 0, the cursor's entries alone (a node or a client before it), reads as generation 0;
-/// another format is refused.
-pub const POSITION_FORMAT: u8 = 1;
+/// rule A, crates/models/src/consumers.rs `MC_resume_max_merge` and `ResumeLogs`' `LogFloor`)
+/// and the events its readers missed (`Missed`). A format before it says none, so an event may
+/// be lost to its group unsaid: it is refused, as any other is.
+pub const POSITION_FORMAT: u8 = 2;
 
-/// A position's record, format 1: the group's generation (a rewind raises it) and its cursor's
-/// (writer, epoch, seq).
+/// A position's record: the group's generation (a rewind raises it) and its cursor's
+/// (writer, epoch, seq), and the events its readers missed, the same way.
 #[derive(Serialize, Deserialize)]
 struct Ranked {
     v: u8,
     generation: u64,
     cursor: Vec<(String, u64, u64)>,
+    /// (absent in format 1, which is refused by its `v`)
+    #[serde(default)]
+    missed: leader0_wire::cursor::WireMissed,
 }
 
-pub use leader0_wire::cursor::Position;
+pub use leader0_wire::cursor::{Missed, Position};
 
-pub fn encode_position(generation: u64, cursor: &[(String, u64, u64)]) -> Vec<u8> {
+pub fn encode_position(generation: u64, cursor: &[(String, u64, u64)], missed: &Missed) -> Vec<u8> {
     let r = Ranked {
         v: POSITION_FORMAT,
         generation,
         cursor: cursor.to_vec(),
+        missed: missed.to_wire(),
     };
     serde_json::to_vec(&r).expect("a position encodes")
 }
 
-/// A position record's `Position`, of format 1. One of format 0 (a bare cursor, written by a
-/// node or a client before rule A) is refused, naming it: until 1.0 a node reads the
-/// formats of its release and the one before alone.
+/// A position record's `Position`, of `POSITION_FORMAT`. One of format 0 (a bare cursor, written by a
+/// node or a client before rule A) is refused, naming it, and so is any other.
 pub fn decode_position(p: &[u8]) -> Result<Position> {
     anyhow::ensure!(
         serde_json::from_slice::<Vec<(String, u64, u64)>>(p).is_err(),
         "a position of format 0 (a cursor alone, before an earlier change): this node reads format \
-         {POSITION_FORMAT}; commit the group's position again through a node of this release"
+         {POSITION_FORMAT}; start under another group name"
     );
     let r: Ranked = serde_json::from_slice(p)?;
     anyhow::ensure!(
         r.v == POSITION_FORMAT,
-        "a position of format {}, not {POSITION_FORMAT}",
+        "a position of format {}: this node reads format {POSITION_FORMAT}; start under another \
+         group name",
         r.v
     );
-    Ok((r.generation, r.cursor))
+    let missed = Missed::from_wire(r.missed).of(&r.cursor);
+    Ok((r.generation, r.cursor, missed))
 }
 
 /// Where an event stands in read order: (event time, writer, epoch, seq).
@@ -1443,7 +1475,7 @@ fn apply_compacted(m: &mut Compact, batch: &Batch, lsn: u64) {
                     continue;
                 }
             };
-            let p = Bytes::from(encode_position(joined.0, &joined.1));
+            let p = Bytes::from(encode_position(joined.0, &joined.1, &joined.2));
             let v = (o.clone().max(order), (*at).max(lsn), p);
             m.insert(k, v);
             continue;
@@ -1543,7 +1575,9 @@ pub fn key_allows(s: &Scope, need: Need<'_>) -> bool {
 /// seconds of its key. Never for a token of the config: its feed has no timer.
 pub async fn key_asked_again(ident: Ident) {
     match ident {
-        Ident::Key(_) => tokio::time::sleep(Duration::from_millis(crate::keys::CONFIRM_MS)).await,
+        Ident::Key(_) => {
+            tokio::time::sleep(Duration::from_millis(leader0_wire::keys::CONFIRM_MS)).await
+        }
         _ => std::future::pending().await,
     }
 }
@@ -1823,8 +1857,6 @@ pub fn process() -> Option<(f64, u64, u64)> {
     Some((ticks as f64 / hz as f64, pages.saturating_mul(page), fds))
 }
 
-pub use crate::keys::constant_time_eq;
-
 /// Whether an answer is an `Ack` of a batch stored (`Ack::is_success`), without its nodes.
 pub fn ack_frame_is_success(f: &Frame) -> bool {
     f.kind == Kind::Ack && ack_succeeds(&f.body)
@@ -1956,6 +1988,11 @@ mod model_append_many;
 
 #[cfg(test)]
 mod props_private;
+
+/// Two threads appending at once, under shuttle's schedules: the dedup window's lock, the store's
+/// and the log's.
+#[cfg(all(test, shuttle))]
+mod model_shuttle;
 
 /// A standby collector's hash-only append (frame kind 15), removed in peer protocol 4.
 #[cfg(test)]

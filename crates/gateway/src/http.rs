@@ -44,10 +44,11 @@ use leader0_client_agents::{ExtentsReader, ExtentsWriter, ForkRefused, ProducerE
 type Producer = leader0_client::Producer<ExtentsWriter>;
 /// A reader of the door: an extents consumer, but on a raw stream (`raw_stream`).
 type Consumer = leader0_client::Consumer<ExtentsReader>;
-use leader0_node::keys::LEDGER;
-use leader0_node::node::{TokenConfig, constant_time_eq};
+use leader0_node::node::TokenConfig;
 use leader0_wire::client::Refused;
 use leader0_wire::cursor::{cursor_from_wire, cursor_to_wire};
+use leader0_wire::keys::LEDGER;
+use leader0_wire::keys::constant_time_eq;
 use leader0_wire::proto::{OWNER, Refused as OwnerRefused, WireCursor};
 use leader0_wire::rpc::Meter;
 use std::collections::HashMap;
@@ -805,7 +806,7 @@ impl Http {
                         Err(e) => unknown(e),
                     };
                 }
-                let (at, _, generation) = match self.client.position(group, stream).await {
+                let (at, _, generation, _) = match self.client.position(group, stream).await {
                     Ok(p) => p,
                     Err(e) => return unknown(e),
                 };

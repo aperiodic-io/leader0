@@ -215,8 +215,8 @@ impl<A: Addon> LocalNode<A> {
         // Limitation: a scrape still visits every position; counts kept as positions are
         // committed and expire if that shows.
         let positions: Vec<(Vec<u8>, u64, Bytes)> =
-            self.compact.lock().get(POSITIONS).map_or(vec![], |m| {
-                m.iter()
+            self.compact.get(POSITIONS).map_or(vec![], |m| {
+                (m.lock().iter())
                     .map(|(k, (_, lsn, p))| (k.clone(), *lsn, p.clone()))
                     .collect()
             });
@@ -251,14 +251,20 @@ impl<A: Addon> LocalNode<A> {
                 }
                 c => c,
             };
-            let Ok((_, entries)) = crate::node::decode_position(&payload) else {
+            let Ok((_, entries, _)) = crate::node::decode_position(&payload) else {
                 continue;
             };
             let at: HashMap<(String, u64), u64> =
                 entries.into_iter().map(|(w, e, s)| ((w, e), s)).collect();
-            let lag: u64 = self
-                .store
-                .frontiers(Some(stream))
+            // (not a lag of 0 for a stream whose summary does not read: none)
+            let held = match self.store.frontiers(Some(stream)) {
+                Ok(held) => held,
+                Err(e) => {
+                    tracing::error!("the lag of group {group:?} in stream {stream:?}: {e}");
+                    continue;
+                }
+            };
+            let lag: u64 = held
                 .iter()
                 .map(|f| {
                     f.high.saturating_sub(
@@ -329,6 +335,24 @@ impl<A: Addon> LocalNode<A> {
         out.push_str("# TYPE leader0_retention_seconds histogram\n");
         self.retention_seconds
             .render(out, "leader0_retention_seconds", "", 1e9);
+        // the locks an append may take: what was waited for each, and the longest it was held
+        let (mut waits, mut holds) = (String::new(), String::new());
+        let compact = self.compact.values().next().map(|m| &m.waits);
+        let dedup = self.dedup.as_ref().map(|d| &d.waits);
+        for (name, lock) in [
+            ("store", Some(self.store.waits())),
+            ("dedup", dedup),
+            ("compacted", compact),
+        ] {
+            if let Some(w) = lock {
+                w.render(&mut waits, &mut holds, name);
+            }
+        }
+        let _ = write!(
+            out,
+            "# TYPE leader0_lock_wait_seconds histogram\n{waits}\
+             # TYPE leader0_lock_hold_max_seconds gauge\n{holds}"
+        );
         // per stream, under its config key
         type Field = fn(&StreamCounts) -> u64;
         let fields: [(&str, Field); 6] = [
@@ -392,8 +416,9 @@ impl<A: Addon> LocalNode<A> {
             "# TYPE leader0_logs_held_at_gap gauge\nleader0_logs_held_at_gap {held}"
         );
         // memory
-        let ((indexed, pending), memory, (window, second)) = (self.dedup.lock().as_ref())
-            .map_or(((0, 0), 0, (0, 0)), |d| {
+        let ((indexed, pending), memory, (window, second)) =
+            (self.dedup.as_ref()).map_or(((0, 0), 0, (0, 0)), |d| {
+                let d = d.lock();
                 (d.entries(), d.memory_bytes(), d.capped)
             });
         let _ = writeln!(

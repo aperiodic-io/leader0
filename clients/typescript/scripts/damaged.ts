@@ -43,7 +43,7 @@ const add = (name: string, kind: Kind, why: string, b: Uint8Array, n?: number): 
   out.push({ name, kind, ...(n === undefined ? {} : { n }), why, hex: hex(b) });
 };
 
-for (const fmt of ["PCB3", "PCZ4", "PCZ5", "PCB2", "PCB1"]) {
+for (const fmt of ["PCB4", "PCZ6", "PCZ7"]) {
   const b = un(batches[fmt].hex);
   const sl = new DataView(b.buffer).getUint16(4, true);
   const wl = new DataView(b.buffer).getUint16(6 + sl, true);
@@ -53,7 +53,10 @@ for (const fmt of ["PCB3", "PCZ4", "PCZ5", "PCB2", "PCB1"]) {
   add(`${fmt} cut before its crc`, "batch", "its checksum is not of what is there", b.subarray(0, b.length - 1));
   add(`${fmt} a bit flipped in its payload`, "batch", "checksum", (() => { const v = b.slice(); v[b.length - 6] ^= 1; return v; })());
   add(`${fmt} its crc flipped`, "batch", "checksum", (() => { const v = b.slice(); v[b.length - 1] ^= 0x80; return v; })());
-  add(`${fmt} magic PCB4`, "batch", "a magic no reader takes", recrc((() => { const v = b.slice(); v.set([0x50, 0x43, 0x42, 0x34]); return v; })()));
+  add(`${fmt} magic PCB9`, "batch", "a magic no reader takes", recrc((() => { const v = b.slice(); v.set([0x50, 0x43, 0x42, 0x39]); return v; })()));
+  for (const old of ["PCB1", "PCB2", "PCB3", "PCZ2", "PCZ3", "PCZ4", "PCZ5"]) {
+    add(`${fmt} magic ${old}`, "batch", "a format before 4", recrc((() => { const v = b.slice(); v.set(Buffer.from(old)); return v; })()));
+  }
   add(`${fmt} a byte after its events`, "batch", "trailing bytes, checksum right", recrc(insert(b, b.length - 4, Uint8Array.of(0))));
   add(`${fmt} an empty stream name`, "batch", "a name of 0 bytes", recrc(u16(b, 4, 0)));
   add(`${fmt} a stream name longer than the batch`, "batch", "a claimed length past the bytes", recrc(u16(b, 4, 0xffff)));
@@ -63,9 +66,9 @@ for (const fmt of ["PCB3", "PCZ4", "PCZ5", "PCB2", "PCB1"]) {
   const seq = recrc((() => { const v = b.slice(); new DataView(v.buffer).setBigUint64(epochAt + 8, 0xffffffffffffffffn, true); return v; })());
   add(`${fmt} sequences past 2^64`, "batch", "first_seq + count overflows", seq);
 }
-for (const fmt of ["PCZ4", "PCZ5"]) {
+for (const fmt of ["PCZ6", "PCZ7"]) {
   const b = un(batches[fmt].hex);
-  // (the u32 raw_len follows the PCB3-shaped header)
+  // (the u32 raw_len follows the PCB4-shaped header)
   const sl = new DataView(b.buffer).getUint16(4, true);
   const wl = new DataView(b.buffer).getUint16(6 + sl, true);
   const rawAt = 8 + sl + wl + 16 + 4 + 8;
@@ -74,7 +77,7 @@ for (const fmt of ["PCZ4", "PCZ5"]) {
   add(`${fmt} its block cut by a byte`, "batch", "the block's length is not what is there", recrc(insert(b.subarray(0, b.length - 5), b.length - 5, b.subarray(b.length - 4))));
 }
 for (const [name, h] of Object.entries(wire.pcz3_odd as unknown as Record<string, string>)) {
-  add(`PCZ3 ${name}`, "batch", "not one standard zstd frame of its length", un(h));
+  add(`PCZ7 ${name}`, "batch", "not one standard zstd frame of its length", un(h));
 }
 
 const pcb = un(wire.pcb2);

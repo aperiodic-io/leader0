@@ -41,6 +41,7 @@ mod props_lists {
 
     fn rules() -> impl Strategy<Value = Rules> {
         (1u8..5, proptest::option::of(1u8..5)).prop_map(|(target, class)| Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: target,
             copies: class
@@ -49,6 +50,7 @@ mod props_lists {
                 .collect(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         })
     }
 
@@ -56,6 +58,89 @@ mod props_lists {
         let list: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, n.domain.as_str())).collect();
         let copies = class_of(&rules.copies, stream).map_or(rules.target_copies, |c| *c.1);
         crate::placement::nodes_of(stream, &list, copies as usize).contains(&id)
+    }
+
+    /// Why: two nodes of which one spreads streams over zones place them apart, so they must not
+    /// take each other to go by one list.
+    #[test]
+    fn a_list_that_turns_zones_on_is_another_list() {
+        let node = |id: u32, group| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://h{id}:1"),
+            group,
+        };
+        let mut by = NodeConfig::single(0, "d", "/n".into(), "t".into()).rules();
+        by.target_copies = 2;
+        by.groups = vec![Group { id: 0, weight: 2 }];
+        by.scheme = by.scheme_of();
+        let grouped = [node(1, Some(0)), node(0, Some(0))];
+        let flat = list_key(7, &grouped, &by);
+        by.zones = true;
+        assert_ne!(list_key(7, &grouped, &by), flat);
+        // Why (review): zones turned on give a node streams it did not have, which it looks for
+        // in its peers' logs. That the rules differ says so, whatever the scheme's number.
+        for (old, new) in [(false, true), (true, false)] {
+            let with = |zones| Rules {
+                zones,
+                ..by.clone()
+            };
+            assert!(gains_none(
+                0,
+                (&grouped, &with(old)),
+                (&grouped, &with(old))
+            ));
+            assert!(!gains_none(
+                0,
+                (&grouped, &with(old)),
+                (&grouped, &with(new))
+            ));
+        }
+    }
+
+    /// Why: the nodes' keys place nothing. A node that took a list which only gives keys for a
+    /// new placement would follow every peer's log again from its start, on every node, at each
+    /// key an operator gives or revokes.
+    #[test]
+    fn a_list_that_only_gives_keys_gives_no_node_a_stream() {
+        let nodes: Vec<Member> = (0..3)
+            .map(|id| Member {
+                group: None,
+                id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://h{id}:1"),
+            })
+            .collect();
+        let mut without = Rules {
+            zones: false,
+            groups: vec![],
+            scheme: 0,
+            target_copies: 2,
+            copies: Default::default(),
+            owned: Default::default(),
+            keys: Default::default(),
+        };
+        without.scheme = without.scheme_of();
+        let mut with = without.clone();
+        with.keys.insert("1".into(), "ab".repeat(32));
+        with.scheme = with.scheme_of();
+        assert!(gains_none(0, (&nodes, &without), (&nodes, &with)));
+        assert!(gains_none(0, (&nodes, &with), (&nodes, &without)));
+        // (nor in a list of placement groups, where a list with the first groups does)
+        let mut grouped = nodes.clone();
+        grouped.iter_mut().for_each(|n| n.group = Some(0));
+        for zones in [true, false] {
+            for r in [&mut without, &mut with] {
+                r.groups = vec![Group { id: 0, weight: 3 }];
+                r.zones = zones;
+                r.scheme = r.scheme_of();
+            }
+            assert!(gains_none(0, (&grouped, &without), (&grouped, &with)));
+            assert!(gains_none(0, (&grouped, &with), (&grouped, &without)));
+        }
+        let mut before = with.clone();
+        before.groups.clear();
+        assert!(!gains_none(0, (&nodes, &before), (&grouped, &with)));
     }
 
     proptest! {
@@ -74,6 +159,20 @@ mod props_lists {
             let agreeing = 1 + same.iter().filter(|&&s| s).count();
             let want = same.iter().all(|&s| s) && agreeing > nodes / 2;
             prop_assert_eq!(list_agrees(mine, &heard, nodes), want);
+        }
+
+        /// Why (GroupMove rule `look_half`, `MC_move_look_one`): a node that starts goes by
+        /// what more than half of its list's nodes say, itself one of them if it is on it. Any
+        /// two such halves share a node; one peer alone may be as far behind as the node.
+        #[test]
+        fn a_node_has_heard_half_only_with_a_strict_majority_of_its_list(
+            others in 0usize..8,
+            on in any::<bool>(),
+            heard in 0usize..8,
+        ) {
+            let (of, heard) = (others + on as usize, heard.min(others));
+            let want = of == 0 || heard + on as usize > of / 2;
+            prop_assert_eq!(heard_half(heard, on, of), want);
         }
     }
 
@@ -120,12 +219,12 @@ mod props_lists {
         #[test]
         fn a_node_told_a_list_of_groups_gives_it_nothing_holds_no_stream_it_did_not(
             weights in prop::collection::vec(1u32..5, 1..4), at in any::<prop::sample::Index>(),
-            to in 1u32..5, join in 0u32..4, me in 0u32..9, how in 0u8..5,
+            to in 1u32..5, join in 0u32..4, me in 0u32..9, how in 0u8..6, zones: bool,
         ) {
             let list = |weights: &[u32]| {
                 let node = |g: usize, i: u32| Member {
                     id: g as u32 * 3 + i,
-                    domain: format!("d{i}"),
+                    domain: format!("r/z{}/k{i}", i / 2),
                     addr: format!("tcp://h{g}-{i}:1"),
                     group: Some(g as u32),
                 };
@@ -134,6 +233,7 @@ mod props_lists {
                 let group = |(id, w): (usize, &u32)| Group { id: id as u32, weight: *w };
                 let mut rules = Rules { target_copies: 2, ..NodeConfig::single(0, "d", "/n".into(), "t".into()).rules() };
                 rules.groups = weights.iter().enumerate().map(group).collect();
+                rules.zones = zones;
                 rules.scheme = rules.scheme_of();
                 (nodes, rules)
             };
@@ -143,7 +243,7 @@ mod props_lists {
                 // a node more, in any group
                 0 => {
                     let mut nodes = old.clone();
-                    nodes.push(Member { id: 20, domain: format!("d{join}"), addr: "tcp://new:1".into(), group: Some(at as u32) });
+                    nodes.push(Member { id: 20, domain: format!("r/z{}/k{join}", join / 2), addr: "tcp://new:1".into(), group: Some(at as u32) });
                     (nodes, by.clone())
                 }
                 // a group more
@@ -162,7 +262,13 @@ mod props_lists {
                     (nodes, by.clone())
                 }
                 // other copies
-                _ => (old.clone(), Rules { target_copies: 3, ..by.clone() }),
+                4 => (old.clone(), Rules { target_copies: 3, ..by.clone() }),
+                // streams spread over zones where they were not, or no longer
+                _ => {
+                    let mut other = Rules { zones: !zones, ..by.clone() };
+                    other.scheme = other.scheme_of();
+                    (old.clone(), other)
+                }
             };
             let none = gains_none(me, (&old, &by), (&new, &other));
             let mine = old.iter().any(|n| n.id == me);
@@ -234,11 +340,13 @@ mod props_lists {
             .collect();
         for (copies, want) in [(1, false), (2, false), (3, true), (4, true)] {
             let r = Rules {
+                zones: false,
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 3,
                 copies: [("scratch/*".to_string(), copies)].into_iter().collect(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             };
             assert_eq!(all_hold(true, &nodes, &r), want, "class copies={copies}");
         }
@@ -593,7 +701,7 @@ mod props_tokens {
                 Control::Read { stream: s(), from_time_us: 0, limit: 1 },
                 Control::ReadCursor { stream: s(), cursor: vec![], max_bytes: 1 << 10, times: false },
                 Control::CursorAt { stream: s(), time_ms: 0, settled: false },
-                Control::Commit { group: "g".into(), stream: s(), cursor: vec![("w".into(), 1, 1)], generation: 0 },
+                Control::Commit { group: "g".into(), stream: s(), cursor: vec![("w".into(), 1, 1)], generation: 0, missed: vec![] },
                 Control::Position { group: "g".into(), stream: s() },
                 Control::Latest { stream: s() },
                 Control::FetchLog { log: log(stream), from_seq: 0, max_bytes: 1 << 10, times: false, end: None },
@@ -685,6 +793,7 @@ mod props_tokens {
             stream: stream.into(),
             cursor: c,
             generation: 0,
+            missed: vec![],
         };
         control(node, ident, &c).await
     }
@@ -1095,6 +1204,7 @@ mod props_metrics {
             stream: "s/1".into(),
             cursor: vec![],
             generation: 0,
+            missed: vec![],
         };
         let f = Frame::new(
             Kind::Control,
@@ -1564,16 +1674,17 @@ mod props {
 
     use proptest::prelude::*;
 
-    /// Why: a peer's answer names the batch it is about by its CRC (`Ack::crc`), a refusal
+    /// Why: a peer's answer names the batch it is about by its identity (`Ack::crc`), a refusal
     /// too: the origin goes by an answer only for the bytes it sent. Bytes that are no batch
-    /// are refused under their last four, and fewer than four under none, never a panic.
+    /// are refused under theirs, and fewer than a CRC's under none, never a panic.
     #[tokio::test]
     async fn a_replica_that_is_no_batch_is_refused_under_its_own_crc() {
         let d = tempfile::tempdir().unwrap();
         let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
         c.segment_size = 1 << 20;
         let node = Node::open(c).await.unwrap();
-        for (bytes, crc) in [(vec![], 0), (vec![1, 2, 3], 0), (vec![9; 40], 0x0909_0909)] {
+        let nines = crate::proto::ack_crc(crate::proto::batch_ident(&vec![9; 40].into()));
+        for (bytes, crc) in [(vec![], 0), (vec![1, 2, 3], 0), (vec![9; 40], nines)] {
             let ack = node
                 .replicate(Bytes::from(bytes.clone()), true, (1, 0), None)
                 .await;
@@ -1976,15 +2087,14 @@ mod props_since {
     proptest! {
         /// Why: a node new to an owned stream refuses a promise until it has settled, across a
         /// restart too; a record that forgot the lists before it settled would let it promise
-        /// a copy short of what the stream's earlier nodes acknowledged. Of format 4 it keeps
-        /// them as they were, with their versions; one of format 3 reads each as its config's
-        /// (version 0, which places nothing: `config_unsettled`). One of format 2 (a release
-        /// before the N-1 one) is refused naming its format and what to do, as is a format this
-        /// node does not know: never read short.
+        /// a copy short of what the stream's earlier nodes acknowledged. It keeps them as they
+        /// were, with their versions. One of any other format, a release's before or after, is
+        /// refused by name: never read short.
         #[test]
         fn a_placement_keeps_the_lists_since_the_node_last_settled(
             lists in prop::collection::vec((0u64..9, prop::collection::btree_set(0u32..6, 1..6)), 0..4),
             copies in 1u8..4,
+            other in any::<u8>().prop_filter("another", |f| *f != PLACEMENT_FORMAT),
         ) {
             let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
             let rules = Rules { target_copies: copies, ..cfg.rules() };
@@ -2006,70 +2116,52 @@ mod props_since {
             prop_assert_eq!((m.version, handed_off), (7, since.is_empty()));
             prop_assert_eq!(&got, &since);
             prop_assert_eq!(m.before.as_deref(), since.last(), "the list it passes on");
-            v["format"] = 3.into();
-            for l in v["since"].as_array_mut().unwrap() {
-                l.as_object_mut().unwrap().remove("version");
-            }
-            let (_, _, got, _) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
-            let config: Vec<Listed> = since.iter().map(|l| Listed { version: 0, ..l.clone() }).collect();
-            prop_assert_eq!(&got, &config);
-            v["format"] = 2.into();
-            v.as_object_mut().unwrap().remove("since");
-            let why = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err().map(|e| format!("{e:#}")).unwrap_or_default();
-            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 6") && why.contains("a release before"), "{}", why);
-            v["format"] = (PLACEMENT_FORMAT + 1).into();
-            prop_assert!(decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).is_err());
+            v["format"] = other.into();
+            let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
+            let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
+            prop_assert!(why.contains(&format!("format {other}:")) && why.contains("reads 9 alone"), "{}", why);
         }
 
-        /// Why: a release before groups reads a list's nodes and rules and leaves out what it
-        /// does not know, so it would place the streams of an earlier list of groups (`since`)
-        /// over every node. A record that names a group anywhere is of the format it refuses,
-        /// and not of the one an id past 31 is written in, which a release that knows no group
-        /// reads; any other is written as it always was. It reads back whole here. A record of
-        /// the format between, which this release does not know, is refused by name.
+        /// Why: a list's groups say where its streams are: lost from any list a record keeps, the
+        /// node would look for them on the wrong nodes; without its nodes' keys it would name its
+        /// peers a list none of them had. And a scheme to come, in any of them, is
+        /// refused by name: read, the record would lose what the scheme adds.
         #[test]
-        fn a_placement_that_names_groups_is_of_the_format_the_release_before_refuses(
-            now: bool, since: bool, forgot: bool, past: bool,
+        fn a_placement_keeps_the_groups_and_keys_of_each_of_its_lists_and_refuses_an_unknown_scheme(
+            now: (bool, bool), since: (bool, bool), forgot: (bool, bool),
         ) {
             let cfg = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into());
-            let listed = |grouped: bool| {
+            let listed = |(grouped, keyed): (bool, bool)| {
                 let group = grouped.then_some(4);
-                let last = if past { 40 } else { 2 };
-                let nodes = [0, 1, last].map(|id| Member { group, ..member(id) }).into();
+                let nodes = [0, 1, 40].map(|id| Member { group, ..member(id) }).into();
                 let mut rules = Rules { target_copies: 2, ..cfg.rules() };
                 rules.groups = group.map(|id| crate::proto::Group { id, weight: 3 }).into_iter().collect();
+                if keyed {
+                    rules.keys.insert("0".into(), "00".repeat(32));
+                }
                 rules.scheme = rules.scheme_of();
                 Listed { version: 6, nodes, rules }
             };
             let mut lost = Forgot::default();
-            lost.add(&[if past { 40 } else { 2 }], &[listed(forgot)]);
+            lost.add(&[40], &[listed(forgot)]);
             let list = listed(now);
-            let f = |forgot: Forgot| PlacementFile {
+            let f = PlacementFile {
                 before: Some(Box::new(listed(since))),
-                format: placement_format(&list.nodes, &list.rules, &[listed(since)], &forgot),
+                format: PLACEMENT_FORMAT,
                 version: 7,
                 nodes: list.nodes.clone(),
                 rules: list.rules.clone(),
                 handed_off: false,
                 since: vec![listed(since)],
-                forgot,
+                forgot: lost.clone(),
             };
-            let bytes = serde_json::to_vec(&f(lost.clone())).unwrap();
+            let bytes = serde_json::to_vec(&f).unwrap();
             let (m, _, got, back) = decode_placement(&cfg, &bytes).unwrap();
             prop_assert_eq!((&m.nodes, &m.rules), (&list.nodes, &list.rules));
             prop_assert_eq!(&got[..], &[listed(since)][..]);
-            prop_assert_eq!(back, lost.clone());
+            prop_assert_eq!(back, lost);
             prop_assert_eq!(m.before.as_deref(), Some(&listed(since)));
-            let other = |fits| if past { 6 } else { fits };
-            prop_assert_eq!(f(lost).format, if now || since || forgot { 8 } else { other(5) });
-            prop_assert_eq!(f(Forgot::default()).format, if now || since { 8 } else { other(4) });
-            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            v["format"] = 7.into();
-            let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
-            let e = e.map(|e| format!("{e:#}")).unwrap_or_default();
-            prop_assert!(e.contains("format 7: this node reads 3 to 6, and 8"), "{e:?}");
-            // a scheme to come, in any of its lists: read, it would lose what the scheme adds
-            for at in ["/scheme", "/since/0/scheme", "/forgot/lists/0/scheme", "/before/scheme"] {
+            for at in ["/scheme", "/since/0/scheme", "/forgot/lists/0/0/scheme", "/before/scheme"] {
                 let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 *v.pointer_mut(at).unwrap() = 9.into();
                 let e = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err();
@@ -2108,12 +2200,12 @@ mod props_since {
         /// of. Along settles that forget nodes and nodes heard again, what it keeps names a
         /// node of a stream exactly while a list it settled from placed the stream there, that
         /// node silent then or since, not heard again, and the list did not own the stream (a
-        /// config's list, version 0, says nothing by its classes). A record with some is of
-        /// format 5, which the release before refuses; with none it is one that release reads.
+        /// config's list, version 0, says nothing by its classes).
         #[test]
         fn a_node_keeps_which_nodes_it_settled_without_till_it_hears_them(
             steps in prop::collection::vec(
-                (0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>(), 0u32..64, any::<bool>()),
+                // (a settle's lists, one or two; the nodes silent, or met)
+                (prop::collection::vec((0u64..3, prop::collection::btree_set(0u32..6, 1..6), any::<bool>()), 1..3), 0u32..64, any::<bool>()),
                 1..8,
             ),
         ) {
@@ -2121,28 +2213,43 @@ mod props_since {
             let mut forgot = Forgot::default();
             // (the reference: each list settled from with a silent node of it, and the silent)
             let (mut kept, mut silent) = (Vec::<Listed>::new(), BTreeSet::<u32>::new());
-            for (version, on, classed, bits, settles) in steps {
+            // (and each settle's own: its list, and which of its silent are not heard since)
+            let mut each = Vec::<(Listed, BTreeSet<u32>)>::new();
+            for (lists, bits, settles) in steps {
                 let some: Vec<u32> = (0..6).filter(|i| bits >> i & 1 == 1).collect();
                 if settles {
-                    let mut rules = Rules { target_copies: 2, ..cfg.rules() };
-                    if classed {
-                        rules.owned.insert("o/*".into(), true);
-                    }
-                    rules.scheme = rules.scheme_of();
-                    let l = Listed { version, nodes: on.iter().copied().map(member).collect(), rules };
-                    let gone: Vec<u32> = some.into_iter().filter(|id| on.contains(id)).collect();
-                    forgot.add(&gone, std::slice::from_ref(&l));
-                    if !gone.is_empty() {
+                    let since: Vec<Listed> = lists.iter().map(|(version, on, classed)| {
+                        let copies = 2 + (version % 2) as u8;
+                        let mut rules = Rules { target_copies: copies, ..cfg.rules() };
+                        if *classed {
+                            rules.owned.insert("o/*".into(), true);
+                        }
+                        rules.scheme = rules.scheme_of();
+                        Listed { version: *version, nodes: on.iter().copied().map(member).collect(), rules }
+                    }).collect();
+                    // (a node asks only those its lists name)
+                    let named = |id: &u32| lists.iter().any(|l| l.1.contains(id));
+                    let some: Vec<u32> = some.into_iter().filter(named).collect();
+                    forgot.add(&some, &since);
+                    for (l, (_, on, _)) in since.into_iter().zip(&lists) {
+                        let gone: BTreeSet<u32> = some.iter().copied().filter(|id| on.contains(id)).collect();
+                        if gone.is_empty() {
+                            continue;
+                        }
+                        match each.iter_mut().find(|(k, _)| *k == l) {
+                            Some((_, of)) => of.extend(&gone),
+                            None => each.push((l.clone(), gone)),
+                        }
                         kept.push(l);
                     }
-                    silent.extend(gone);
+                    silent.extend(some);
                 } else {
                     forgot.strike(&some);
                     silent.retain(|id| !some.contains(id));
                     kept.retain(|l| l.nodes.iter().any(|n| silent.contains(&n.id)));
+                    each.iter_mut().for_each(|(_, of)| of.retain(|id| !some.contains(id)));
                 }
                 prop_assert_eq!(forgot.nodes.iter().copied().collect::<BTreeSet<_>>(), silent.clone());
-                prop_assert_eq!(forgot.is_empty(), silent.is_empty());
                 prop_assert_eq!(forgot.lists.is_empty(), silent.is_empty(), "lists kept for no node");
                 for stream in ["o/a", "o/b", "p/a", "p/b", "p/c"] {
                     let on = |l: &&Listed| placed_by(stream, &l.nodes, &l.rules).iter().any(|id| silent.contains(id));
@@ -2151,6 +2258,14 @@ mod props_since {
                     let got = forgot.one_of(stream);
                     prop_assert_eq!(got.is_some(), want, "{}", stream);
                     prop_assert!(got.is_none_or(|id| silent.contains(&id)));
+                    // (OwnedSettle rule `forgot_most`: whatever the list owns, and of one settle's
+                    // silent nodes alone)
+                    let most = each.iter().find(|(l, of)| {
+                        let on = placed_by(stream, &l.nodes, &l.rules);
+                        let gone = on.iter().filter(|id| of.contains(id)).count();
+                        gone > on.len() - gone
+                    });
+                    prop_assert_eq!(forgot.most_of(stream).is_some(), most.is_some(), "{}", stream);
                 }
             }
             let f = PlacementFile {
@@ -2163,35 +2278,8 @@ mod props_since {
                 since: vec![],
                 forgot: forgot.clone(),
             };
-            let v = serde_json::to_value(&f).unwrap();
-            prop_assert_eq!(v.get("forgot").is_some(), !forgot.is_empty());
-            let (_, _, _, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
+            let (_, _, _, got) = decode_placement(&cfg, &serde_json::to_vec(&f).unwrap()).unwrap();
             prop_assert_eq!(got, forgot);
-        }
-
-        /// Why: the release before tells an owner the lists a node goes by as masks of 32 bits,
-        /// an id past 31 as another node's bit: rolled back while an earlier list names one, it
-        /// would have an owner count a majority of nodes that never held the stream. It refuses
-        /// a record of format 6, which is any that names such an id; any other is written as
-        /// before, for it to read, one settled under a list without such an id among them.
-        #[test]
-        fn a_record_that_names_an_id_past_31_is_one_the_release_before_refuses(
-            lists in prop::collection::vec(prop::collection::btree_set(prop_oneof![0u32..32, 0u32..34], 1..4), 1..4),
-            silent in prop::option::of(prop_oneof![0u32..32, 0u32..34]),
-        ) {
-            let rules = NodeConfig::single(0, "d0", "/nowhere".into(), "tok".into()).rules();
-            let listed: Vec<Listed> = (lists.iter())
-                .map(|l| Listed { version: 1, nodes: l.iter().copied().map(member).collect(), rules: rules.clone() })
-                .collect();
-            let mut forgot = Forgot::default();
-            forgot.add(&silent.into_iter().collect::<Vec<_>>(), &listed[1..]);
-            let past = lists.iter().flatten().chain(&silent).any(|&id| id > 31);
-            let want = match (past, silent) {
-                (true, _) => 6,
-                (_, Some(_)) => 5,
-                _ => 4,
-            };
-            prop_assert_eq!(placement_format(&listed[0].nodes, &rules, &listed[1..], &forgot), want);
         }
 
         /// Why: a node asks an earlier list for a stream's nodes (`pull_copies`), and decides by
@@ -2397,6 +2485,47 @@ mod model_fewer {
         }
     }
 
+    /// Why (Caching rules `follows` and `every`): back from a run with write caching, a node says
+    /// it has all of a stream once it followed the stream's other nodes, whether or not a node the
+    /// stream is not on answers: one down for good would keep every reader of every stream waiting.
+    #[tokio::test]
+    async fn a_node_back_from_write_caching_waits_for_a_stream_s_own_nodes_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let member = |id: u32| Member {
+            id,
+            domain: format!("d{id}"),
+            addr: format!("tcp://127.0.0.1:{}", 1 + id),
+            group: None,
+        };
+        let mut cfg = single(0, "d0", d.path().join("0"), "tok".into());
+        cfg.flush_delay_ms = 60_000;
+        cfg.target_copies = 3;
+        for behind in [false, true] {
+            let n = Node::open(cfg.clone()).await.unwrap();
+            assert_eq!(n.catch_up.behind(), behind);
+            n.looked.store(true, Ordering::Release);
+            let nodes = (0..4).map(member).collect();
+            let m = Members::new(&cfg, 2, nodes, cfg.rules(), &[]).unwrap();
+            *n.members.write() = Arc::new(m);
+            n.since.lock().clear();
+            // (nodes 1 and 2 followed after every other was told, node 3 told alone)
+            (1..4).for_each(|p| n.catch_up.followed(p, Ids::new()));
+            let told = n.catch_up.told();
+            (1..3).for_each(|p| n.catch_up.followed(p, told.clone()));
+            let (mut whole, mut waits) = (0, 0);
+            for stream in (0..200).map(|i| format!("s{i}")) {
+                let on = n.nodes_of(&stream);
+                if on.contains(&0) {
+                    let waited = behind && on.contains(&3);
+                    assert_eq!(n.unsettled(&stream), waited, "{stream} on {on:?}");
+                    *(if waited { &mut waits } else { &mut whole }) += 1;
+                }
+            }
+            assert!(whole > 0 && (waits > 0) == behind, "{whole} {waits}");
+            n.shutdown().await;
+        }
+    }
+
     /// Why: a node its list leaves out sends a client on to where a node of the list says the
     /// stream is. One on its config's list names itself with no address: passed on so, the
     /// client could not reach it. Any other answer names no node, and a client told none of the
@@ -2499,6 +2628,8 @@ mod model_settle_order {
     struct Peer1 {
         node: Arc<Node>,
         gone: Arc<AtomicBool>,
+        /// Node 1 drops the connection it is asked for its copy on, and answers all else.
+        mute: Arc<AtomicBool>,
         /// Node 1 is gone once it answered what it is next asked for its copy.
         last: Arc<AtomicBool>,
         /// What node 0 adopts as node 1 is next asked for its copy: a list, and its copies.
@@ -2542,6 +2673,8 @@ mod model_settle_order {
         let serves = front.clone();
         let gone = Arc::new(AtomicBool::new(false));
         let down = gone.clone();
+        let mute = Arc::new(AtomicBool::new(false));
+        let silent = mute.clone();
         let newer = Arc::new(parking_lot::Mutex::new(None));
         let (asker, adopts) = (n.clone(), newer.clone());
         let last = Arc::new(AtomicBool::new(false));
@@ -2551,6 +2684,7 @@ mod model_settle_order {
                 let (mut s, _) = l.accept().await.unwrap();
                 let (node, down) = (serves.clone(), down.clone());
                 let (asker, adopts) = (asker.clone(), adopts.clone());
+                let silent = silent.clone();
                 let goes = goes.clone();
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
@@ -2560,6 +2694,9 @@ mod model_settle_order {
                         }
                         let asks = serde_json::from_slice::<Control>(&f.body);
                         if f.kind == Kind::Control && matches!(asks, Ok(Control::Owned { .. })) {
+                            if silent.load(Ordering::Acquire) {
+                                return;
+                            }
                             node.local.owned_control(own(Some(1), 0)).await.unwrap();
                             node.local.owned_control(own(None, 2)).await.unwrap();
                             // (this answer is sent, and none after)
@@ -2594,6 +2731,7 @@ mod model_settle_order {
         let peer = Peer1 {
             node,
             gone,
+            mute,
             last,
             newer,
         };
@@ -2638,14 +2776,40 @@ mod model_settle_order {
         let d = tempfile::tempdir().unwrap();
         let (n, peer) = two(d.path()).await;
         let sources = n.members().peers.clone();
-        peer.gone.store(true, Ordering::Release);
+        peer.mute.store(true, Ordering::Release);
         let e = n.pull_copies(&sources).await.unwrap_err().to_string();
         assert!(e.contains("peer 1's copy of \"own/1\""), "{e}");
+        // (nor as it is asked which streams it knows: OwnedSettle rule `asks_owned`)
+        peer.gone.store(true, Ordering::Release);
+        let e = n.pull_copies(&sources).await.unwrap_err().to_string();
+        assert!(e.contains("peer 1's owned streams"), "{e}");
         // (looked at what it holds, as a pass does before it settles)
         n.look.store(false, Ordering::Release);
         n.record_handed_off(&n.members(), &[]).await.unwrap();
         // (the peer is still gone: asked, it would fail the pull)
         assert!(n.pull_copies(&sources).await.unwrap().is_empty());
+    }
+
+    /// Why (OwnedLists rule `settle_pulls`): a node that cannot read which owned streams it
+    /// holds asks no peer for their copies. Taken for a node that holds none, it settled without
+    /// what they would have told it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_cannot_read_what_it_holds_does_not_settle_without_the_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(d.path()).await;
+        let sources = n.members().peers.clone();
+        n.local.store.absorb();
+        n.local.checkpoint().await.unwrap();
+        let idle = leader0_node::store::Dormancy {
+            idle_ms: 0,
+            budget: 0,
+        };
+        n.local.store.evict(idle, 0);
+        n.local.store.set_failpoint(Some("summary:read"));
+        let pulled = n.pull_copies(&sources).await;
+        n.local.store.set_failpoint(None);
+        assert!(pulled.is_err(), "{pulled:?}");
+        assert_eq!(n.pull_copies(&sources).await.unwrap().len(), 1);
     }
 
     /// Why (OwnedSettle rule `look_first`): the copy a node answered says how far it holds the
@@ -2665,15 +2829,15 @@ mod model_settle_order {
         assert!(!n.handed_off.load(Ordering::Acquire));
     }
 
-    /// Why: a node that settles asks only of a stream whose nodes changed, and only those a list
-    /// names for it: any other, slow or down, would hold up its settle for nothing. Its config's
+    /// Why: a node that settles asks for copies only of a stream whose nodes changed, and only
+    /// those a list names for it: any other, slow or down, would hold up its settle for nothing. Its config's
     /// list may place a stream where it never was: by it, every node is asked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settle_asks_only_the_nodes_the_lists_name_of_a_stream_that_moved() {
         let d = tempfile::tempdir().unwrap();
         let (n, peer) = two(d.path()).await;
         let sources = n.members().peers.clone();
-        peer.gone.store(true, Ordering::Release);
+        peer.mute.store(true, Ordering::Release);
         let (nodes, rules) = (n.members().nodes.clone(), n.members().rules.clone());
         let listed = |version, nodes: Vec<Member>| {
             let rules = rules.clone();
@@ -2834,6 +2998,59 @@ mod model_settle_order {
         );
     }
 
+    /// Why (SkippedLists rule `log_says`): a node back from the time of an older list takes the
+    /// newest from the control plane's log, before it heard any peer. It knows the one it skipped
+    /// from then on, so it speaks for no stream's end by its own log alone; the log is told of the
+    /// newer of what the giver names and the giver's own.
+    #[tokio::test]
+    async fn the_log_s_list_says_the_one_a_node_skipped() {
+        use crate::control::{Command, State};
+        let dir = tempfile::tempdir().unwrap();
+        let (n, _peer) = two(dir.path()).await;
+        let (nodes, v) = (n.members().nodes.clone(), n.members().version);
+        let of = |version| {
+            Box::new(Listed {
+                version,
+                nodes: nodes.clone(),
+                rules: n.members().rules.clone(),
+            })
+        };
+        assert!(n.adopt(v + 1, nodes.clone()).await.unwrap());
+        let mut state = State::default();
+        let c = Command::Replace {
+            from: v + 2,
+            nodes: nodes.clone(),
+            rules: n.members().rules.clone(),
+            before: Some(of(v + 2)),
+        };
+        state.apply(&c).unwrap();
+        n.plane
+            .confirmed(crate::clock::tokio_now(), Arc::new(state));
+        n.go_by_log().await;
+        assert_eq!(n.members().version, v + 3);
+        assert_eq!(n.members().before, Some(of(v + 2)));
+        let since: Vec<u64> = n.since.lock().iter().map(|l| l.version).collect();
+        assert_eq!(since[since.len() - 2..], [v + 1, v + 2], "{since:?}");
+
+        let said =
+            |named: Option<u64>, own| newest_before(4, named.map(of), *of(own)).map(|l| l.version);
+        assert_eq!(said(None, 0), None, "a config's list");
+        assert_eq!(said(None, 3), Some(3));
+        assert_eq!(said(Some(3), 2), Some(3));
+        assert_eq!(said(Some(2), 3), Some(3));
+        assert_eq!(said(Some(4), 5), None, "not before it");
+
+        // (the leader's own list, without the node it replaces)
+        let m = n.members();
+        let left = without(&m.nodes, 1);
+        assert_eq!(left.iter().map(|n| n.id).collect::<Vec<_>>(), [0]);
+        let mut state = State::default();
+        state.apply(&replaces(&m, left.clone())).unwrap();
+        let given = state.list().unwrap();
+        assert_eq!((given.version, &given.nodes), (m.version + 1, &left));
+        assert_eq!(given.before, Some(of(m.version)));
+    }
+
     /// Why (Replace rule `waits_anew`): a node that learns of a list it skipped has that list's nodes
     /// to hear too. What its last pass waited for is not all it waits for.
     #[tokio::test]
@@ -2891,13 +3108,15 @@ mod model_settle_order {
     /// peer has it learn that one later, once it fetched something.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_on_its_config_s_list_learns_the_one_it_skipped_unless_empty() {
-        for holds in [
+        let holds = [
             "nothing",
             "a peer's batch",
             "a batch",
             "a batch before it started",
             "an owner's log",
-        ] {
+        ];
+        // (whether a peer or the control plane's log brings the list first)
+        for (holds, by_log) in holds.into_iter().flat_map(|h| [(h, false), (h, true)]) {
             let d = tempfile::tempdir().unwrap();
             let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
             cfg.repair_interval_ms = 0;
@@ -2953,11 +3172,26 @@ mod model_settle_order {
                 let before = Some(Box::new(before.clone()));
                 n.adopt_after(5, nodes, rules, before).await.unwrap()
             };
-            assert!(hear().await);
+            if by_log {
+                let mut state = crate::control::State::default();
+                let c = crate::control::Command::Replace {
+                    from: 4,
+                    nodes: m.nodes.clone(),
+                    rules: m.rules.clone(),
+                    before: Some(Box::new(before.clone())),
+                };
+                state.apply(&c).unwrap();
+                n.plane
+                    .confirmed(crate::clock::tokio_now(), Arc::new(state));
+                n.go_by_log().await;
+                assert_eq!(n.members().version, 5);
+            } else {
+                assert!(hear().await);
+            }
             let lists = || n.since.lock().iter().map(|l| l.version).collect::<Vec<_>>();
             let empty = ["a peer's batch", "nothing"].contains(&holds);
             let learns: &[u64] = if empty { &[0] } else { &[0, 4] };
-            assert_eq!(lists(), learns, "{holds}");
+            assert_eq!(lists(), learns, "{holds}, by the log: {by_log}");
             write(&n).await;
             assert!(!hear().await);
             assert_eq!(lists(), learns, "{holds}, named again");
@@ -3227,6 +3461,7 @@ mod model_settle_order {
             member: m.member,
             peers: m.peers.clone(),
             all_hold: m.all_hold,
+            keys: m.keys.clone(),
             placed: Default::default(),
             ask_key: m.ask_key,
         });
@@ -3810,7 +4045,10 @@ mod model_archive {
             give(&a, &log, 40 + seq..41 + seq).await;
         }
         a.local.apply_retention().await.unwrap();
-        let (kept, kept_late) = (a.local.store.begins(&log).0, a.local.store.begins(&late).0);
+        let (kept, kept_late) = (
+            a.local.store.begins(&log).unwrap().0,
+            a.local.store.begins(&late).unwrap().0,
+        );
         assert!(
             kept > 40 && kept_late > 0 && kept_late < 40,
             "{kept} {kept_late}"
@@ -3833,7 +4071,7 @@ mod model_archive {
         a.local.apply_retention().await.unwrap();
         dest(&a).packer.faults.lock().down = false;
         a.archive_pass().await.unwrap();
-        let lost = a.local.store.begins(&late).0 - 40;
+        let lost = a.local.store.begins(&late).unwrap().0 - 40;
         assert!(lost > 0);
         assert_eq!(stat(&a, |s| &s.skipped), kept + lost);
         assert_eq!(stat(&a, |s| &s.unknown_starts), 1);
@@ -6515,12 +6753,15 @@ mod props_audit {
                 group: None,
             }],
             rules: Rules {
+                zones: false,
                 scheme: 1,
                 target_copies: 3,
                 copies: Default::default(),
                 owned: Default::default(),
                 groups: vec![],
+                keys: Default::default(),
             },
+            before: None,
         };
         assert!(
             matches!(on.logged(tenant()), Command::Logged { command, .. } if *command == tenant())
@@ -6640,11 +6881,13 @@ mod model_replace {
 
     fn rules() -> Rules {
         Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 3,
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         }
     }
 
@@ -6752,7 +6995,7 @@ mod model_replace {
                         prop_assert!(s.now.duration_since(last) > GRACE);
                         prop_assert!(!s.always_up[x as usize], "node {} answered every probe", x);
                         let left: Vec<Member> = nodes.into_iter().filter(|m| m.id != x).collect();
-                        let c = Command::Replace { from: v, nodes: left.clone(), rules: rules() };
+                        let c = Command::Replace { from: v, nodes: left.clone(), rules: rules(), before: None };
                         let newest = s.log.list().map_or(0, |l| l.version);
                         let took = s.log.apply(&c);
                         // Commit: refused exactly when a list was given from a newer one
@@ -6920,6 +7163,20 @@ mod model_replace {
         let e = Node::open(cfg).await.err().expect("refused");
         let e = format!("{e:#}");
         assert!(e.contains("replace_voters_after_ms needs control"), "{e}");
+    }
+
+    /// Why: with no control plane there is no log to give a list through, and a node that
+    /// started so would take lists as if the setting were off.
+    #[tokio::test]
+    async fn lists_through_the_log_need_the_control_plane() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = leader0_node::test_util::single(0, "a", d.path().join("n"), "t".into());
+        cfg.place_through_log = true;
+        let e = Node::open(cfg.clone()).await.err().expect("refused");
+        let e = format!("{e:#}");
+        assert!(e.contains("place_through_log needs control"), "{e}");
+        cfg.control = true;
+        Node::open(cfg).await.unwrap();
     }
 
     /// Why: a leader that just started has heard from no one. It must give every node the
@@ -7456,6 +7713,41 @@ mod model_acked {
         );
     }
 
+    /// Why (Caching rules `follows` and `tells_first`): back from a run with write caching, a node
+    /// is done with following each peer twice by the first pass that reached them all, under a
+    /// list it settled. One that never was would ask its peers twice in every pass for good, and
+    /// wait for each node a later list adds.
+    #[tokio::test]
+    async fn the_pass_that_follows_every_peer_ends_the_catching_up() {
+        let d = tempfile::tempdir().unwrap();
+        let caching = |c: &mut NodeConfig| c.flush_delay_ms = 60_000;
+        for node in configured_pair(d.path(), Some(0), caching).await {
+            node.shutdown().await;
+        }
+        let nodes = configured_pair(d.path(), Some(0), caching).await;
+        let n = &nodes[1];
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+        let ack = nodes[0].append_timed(1, b, vec![]).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert!(n.catch_up.behind());
+        let before = Listed {
+            version: 0,
+            nodes: n.members().nodes.clone(),
+            rules: n.members().rules.clone(),
+        };
+        *n.since.lock() = vec![before];
+        assert_eq!(n.repair_pass().await, (1, vec![]));
+        assert!(n.catch_up.behind(), "a list it has not settled");
+        n.since.lock().clear();
+        assert_eq!(n.repair_pass().await, (0, vec![]));
+        assert!(!n.catch_up.behind(), "it followed every peer");
+    }
+
     /// Why: a pass follows a peer's log to its end a page at a time, saving the cursor after
     /// each (`repair_peer`). A pass that ended at its first saved page left the rest of a peer
     /// with more logs than a page names to later passes. Past `INVENTORY_FEW` streams a page
@@ -7849,8 +8141,21 @@ mod model_acked {
             }
             let held = || nodes[0].local.store.frontier(&log).contiguous;
             let (_, errors) = nodes[0].repair_pass().await;
-            assert_eq!(held(), 0, "{damage}: the peer read none");
             assert!(!errors.is_empty(), "{damage}: a pass that missed batches");
+            if damage == "index" {
+                // (the peer rebuilds its index meanwhile: a pass with no error is one that
+                // missed nothing, and there is one with nothing done to the file)
+                let mut passes = 0;
+                while !nodes[0].repair_pass().await.1.is_empty() {
+                    passes += 1;
+                    assert!(passes < 2000, "the peer's index is not rebuilt");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(held(), 3, "passed for good");
+                assert_eq!(std::fs::read(&idx).unwrap(), whole);
+                continue;
+            }
+            assert_eq!(held(), 0, "{damage}: the peer read none");
             let lacks = |i: &usize| nodes[0].local.store.frontier(&other(*i)).contiguous == 0;
             let lacks: Vec<_> = (0..others).filter(lacks).collect();
             assert!(lacks.is_empty(), "{damage}: not repaired: {lacks:?}");
@@ -7872,7 +8177,6 @@ mod model_acked {
             let wait = |s| past_unread_wait(Duration::from_secs(s)).as_secs();
             assert_eq!([wait(0), wait(2), wait(3600)], [0, 20, 60]);
             nodes[1].local.store.set_failpoint(None);
-            std::fs::write(&idx, &whole).unwrap();
             assert_eq!(nodes[0].repair_pass().await.1, Vec::<String>::new());
             assert_eq!(held(), 3, "{damage}: passed for good");
         }
@@ -8809,9 +9113,61 @@ mod model_acked {
             let [_, last] = rules.clone();
             assert!(of.adopt_list(1, list.clone(), last).await.unwrap());
         }
+        let leaves = || n.leaving.lock().streams.contains("s");
+        n.leaving.lock().streams.insert("s".into());
         assert!(!n.hand_off_stream("s", &first).await.unwrap());
         assert!(n.local.store.held("s").is_some());
+        assert!(leaves());
         assert!(n.hand_off_stream("s", &n.members()).await.unwrap());
+        // (off as it is given up, not by the pass after: a copy stored since puts it back,
+        // Placement rule `forgets_at_once`)
+        assert!(!leaves());
+    }
+
+    /// Why (Placement rules `puts_back` and `refuses_settled`): a peer's copy waits to be written
+    /// as its node takes a list that leaves the stream elsewhere. Written before the node
+    /// settles, it is a copy, and one to hand off first; after, the node may be taken away, and
+    /// it is none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_written_after_its_node_settled_without_it_is_none() {
+        for settles in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = linked_pair(dir.path()).await;
+            let n = nodes[0].clone();
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+            let held_up = n.local.hold_plain_writes().await;
+            let mut copy = std::pin::pin!(n.replicate(b, true, (1, 0), None));
+            let waits = tokio::time::timeout(Duration::from_millis(100), &mut copy).await;
+            assert!(waits.is_err(), "{waits:?}");
+            let mut list = n.members().nodes.clone();
+            list.retain(|m| m.id == 1);
+            for of in &nodes {
+                assert!(of.adopt(1, list.clone()).await.unwrap());
+            }
+            for _ in 0..200 {
+                if !settles || n.handed_off.load(Ordering::Acquire) {
+                    break;
+                }
+                n.repair_pass().await;
+                n.hand_off().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(n.handed_off.load(Ordering::Acquire), settles);
+            drop(held_up);
+            let ack = copy.await;
+            assert_eq!(n.local.store.held("s").map(|h| h.0), Some(1), "written");
+            let leaves = n.leaving.lock().streams.contains("s");
+            let want = match settles {
+                true => (AckStatus::Unknown, 0, false),
+                false => (AckStatus::Ok, 1, true),
+            };
+            assert_eq!((ack.status, ack.copies, leaves), want);
+        }
     }
 
     /// Why (Replace rule `clears_first`): who gives a list goes by what each node says of itself. A node
@@ -9759,6 +10115,12 @@ mod props_relay {
 
     /// Two nodes over TCP, stream "big" on one of them (one copy): the other relays its feeds.
     async fn two() -> (tempfile::TempDir, Vec<Arc<Node>>, Vec<std::net::SocketAddr>) {
+        two_with(|_| {}).await
+    }
+
+    async fn two_with(
+        with: impl Fn(&mut NodeConfig),
+    ) -> (tempfile::TempDir, Vec<Arc<Node>>, Vec<std::net::SocketAddr>) {
         let dir = tempfile::tempdir().unwrap();
         let (mut held, mut addrs) = (vec![], vec![]);
         for _ in 0..2 {
@@ -9785,6 +10147,7 @@ mod props_relay {
                 ..Default::default()
             };
             c.streams.insert("big".into(), one);
+            with(&mut c);
             let node = Node::open(c).await.unwrap();
             node.spawn_listeners().await.unwrap();
             nodes.push(node);
@@ -9886,6 +10249,111 @@ mod props_relay {
         let (_c3, _f3) = open(1).await;
         until(&[1, 1], "a link no feed holds is kept").await;
     }
+
+    /// Why (NodeKeys, `closes` and `asks`): a feed this node relayed from a node whose key was
+    /// taken out of the list went on, as did new feeds of the same client over the link it had:
+    /// the client was given what a revoked machine said. Its feeds end, and it is asked for none.
+    /// Another key's change ends none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relayed_feed_ends_with_the_key_of_the_node_it_is_of() {
+        use crate::node_key::NodeKey;
+        let own: Vec<String> = (0..2).map(|_| NodeKey::generate().unwrap()).collect();
+        let (_dir, nodes, addrs) = two_with(|c| {
+            (c.node_key, c.require_node_keys) = (Some(own[c.id as usize].clone()), true);
+        })
+        .await;
+        let holder = (0..2).find(|&i| nodes[i].holds("big")).unwrap();
+        let relay = 1 - holder;
+        let t = Duration::from_secs(10);
+        let member = |id: usize| Member {
+            group: None,
+            id: id as u32,
+            domain: ["a", "b"][id].into(),
+            addr: format!("tcp://{}", addrs[id]),
+        };
+        let list = |keys: &[usize]| {
+            let mut rules = nodes[0].members().rules.clone();
+            let public = |&i: &usize| (i.to_string(), NodeKey::parse(&own[i]).unwrap().public());
+            rules.keys = keys.iter().map(public).collect();
+            rules.scheme = rules.scheme_of();
+            rules
+        };
+        let all = vec![member(0), member(1)];
+        for n in &nodes {
+            n.adopt_list(1, all.clone(), list(&[0, 1])).await.unwrap();
+        }
+        let at = format!("tcp://{}", addrs[relay]).parse().unwrap();
+        let c = crate::transport::connect(&at, t).await.unwrap();
+        let hello = Hello {
+            token: "tok".into(),
+            node_id: None,
+            incarnation: None,
+            protocol: None,
+        };
+        let hello = serde_json::to_vec(&hello).unwrap().into();
+        c.call(Kind::Hello, hello, t).await.unwrap();
+        let one = Subscribe {
+            stream: "big".into(),
+            cursor: vec![],
+        };
+        let one = Bytes::from(serde_json::to_vec(&one).unwrap());
+        let many = SubscribeMany {
+            add: vec!["big".into()],
+            ..Default::default()
+        };
+        let many = Bytes::from(serde_json::to_vec(&many).unwrap());
+        let mut feeds = vec![
+            c.subscribe(Kind::Subscribe, one.clone(), 16).await.unwrap(),
+            c.subscribe(Kind::SubscribeMany, many, 16).await.unwrap(),
+        ];
+        // (a feed of several streams starts at what comes after its answer)
+        let f = tokio::time::timeout(t, feeds[1].recv()).await;
+        assert_eq!(f.unwrap().unwrap().kind, Kind::ControlResp);
+        // (each is relayed: an event of the stream comes by both)
+        let log = LogId {
+            stream: "big".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        for seq in 0..3 {
+            if seq == 1 {
+                // (keys that change, and not that node's: the feeds go on)
+                let took = nodes[relay]
+                    .adopt_list(2, all.clone(), list(&[holder]))
+                    .await;
+                assert!(took.unwrap());
+            }
+            let b = Batch::encode(&log, seq, &[(1, &b"x"[..])]).unwrap();
+            let f = Frame::new(Kind::Append, 1, encode_append(1, &b));
+            let ack = parse_frame_ack(&nodes[holder].handle(f, Ident::Client).await.unwrap());
+            assert!(ack.unwrap().is_success());
+            for rx in &mut feeds {
+                loop {
+                    let f = tokio::time::timeout(t, rx.recv()).await.unwrap().unwrap();
+                    assert_ne!(f.kind, Kind::Error, "{:?}", f.body);
+                    if f.kind == Kind::Push && !f.body.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        let took = nodes[relay].adopt_list(3, all, list(&[relay])).await;
+        assert!(took.unwrap());
+        feeds.push(c.subscribe(Kind::Subscribe, one, 16).await.unwrap());
+        for (i, mut rx) in feeds.into_iter().enumerate() {
+            let ended = async {
+                while let Some(f) = rx.recv().await {
+                    if f.kind == Kind::Error {
+                        return String::from_utf8_lossy(&f.body).into_owned();
+                    }
+                }
+                "closed".into()
+            };
+            let ended = tokio::time::timeout(t, ended).await;
+            assert!(ended.is_ok(), "feed {i} goes on from a node with no key");
+        }
+        assert!(!c.is_closed(), "the client's own connection stays");
+    }
 }
 
 /// A read's re-ask of the peers' lists (`Node::look`, Placement rule `config_agree`), against
@@ -9960,6 +10428,113 @@ mod props_reask {
             1,
             "the peer was asked once an append"
         );
+    }
+
+    /// A peer that answers every ask of its list with `list`.
+    async fn answers(l: tokio::net::TcpListener, list: Bytes) {
+        while let Ok((mut s, _)) = l.accept().await {
+            let list = list.clone();
+            tokio::spawn(async move {
+                let mut buf = BytesMut::new();
+                while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                    let (kind, body) = match f.kind {
+                        Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                        _ => (Kind::ControlResp, list.clone()),
+                    };
+                    let mut out = BytesMut::new();
+                    Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                    if s.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Why (GroupMove rule `look_half`, `MC_move_look_one`): one peer of five may be behind, as
+    /// the node that starts is. It answers no read and acknowledges nothing by that peer's word:
+    /// it waits for more than half of its list, itself among them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_of_five_has_not_looked_by_one_peer_s_word() {
+        let mut ls = vec![];
+        for _ in 0..4 {
+            ls.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = (ls.iter().zip(1..))
+            .map(|(l, id)| PeerConfig {
+                id,
+                domain: format!("d{id}"),
+                addr: format!("tcp://{}", l.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+                group: None,
+            })
+            .collect();
+        let node = Node::open(c).await.unwrap();
+        let mut up = ls.drain(..2);
+        let (first, second) = (up.next().unwrap(), up.next().unwrap());
+        drop(up);
+        drop(ls); // (the last two are down)
+        tokio::spawn(answers(first, super::list_answer()));
+        let at = second.local_addr().unwrap();
+        drop(second);
+        assert!(!node.look(false).await, "looked by one peer of four");
+        let second = tokio::net::TcpListener::bind(at).await.unwrap();
+        tokio::spawn(answers(second, super::list_answer()));
+        for p in node.members().peers.iter() {
+            *p.down_until.lock() = None;
+        }
+        assert!(node.look(false).await, "three of five are more than half");
+    }
+
+    /// Why (GroupMove rule `look_taken`, `MC_move_look_before`): one peer of three is enough, but
+    /// not of the four on the newer list that peer brings: it may be behind the other two, which
+    /// settled without either. The node goes by that list, and has not looked till it heard more
+    /// than half of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_takes_a_longer_list_has_not_looked_by_the_shorter_one() {
+        let mut ls = vec![];
+        for _ in 0..3 {
+            ls.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
+        let at = |i: usize| format!("tcp://{}", ls[i].local_addr().unwrap());
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = (0..2)
+            .map(|i| PeerConfig {
+                id: i as u32 + 1,
+                domain: format!("d{i}"),
+                addr: at(i).parse().unwrap(),
+                group: None,
+            })
+            .collect();
+        let added = Member {
+            group: None,
+            id: 3,
+            domain: "d2".into(),
+            addr: at(2),
+        };
+        let node = Node::open(c).await.unwrap();
+        let m = node.members();
+        let r = ControlResp::Placement {
+            logged: None,
+            before: None,
+            version: 1,
+            nodes: m.nodes.iter().cloned().chain([added]).collect(),
+            rules: m.rules.clone(),
+            settled: true,
+            waits: vec![],
+        };
+        let said = Bytes::from(serde_json::to_vec(&r).unwrap());
+        let third = ls.pop().unwrap();
+        drop(ls.pop()); // (node 2 is down)
+        tokio::spawn(answers(ls.pop().unwrap(), said.clone()));
+        assert!(!node.look(false).await, "two of four");
+        assert_eq!(node.members().version, 1, "it goes by the newer list");
+        tokio::spawn(answers(third, said));
+        assert!(node.look(true).await, "three of four");
     }
 
     /// Why (OwnedWriter rule `restart_looks`; mesh.feature, "A reader with only a node that
@@ -10086,6 +10661,7 @@ mod props_reask {
             rules: m.rules.clone(),
             settled: false,
             waits: vec![],
+            logged: None,
         };
         let said = Bytes::from(serde_json::to_vec(&said).unwrap());
         let asked = Arc::new(AtomicUsize::new(0));
@@ -10293,11 +10869,13 @@ mod model_settle_follow {
             },
         ];
         let rules = Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 2,
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         };
         assert!(
             node.adopt_list(1, nodes.clone(), rules.clone())
@@ -10311,6 +10889,7 @@ mod model_settle_follow {
             rules,
             settled: false,
             waits: vec![],
+            logged: None,
         };
         let said = Bytes::from(serde_json::to_vec(&said).unwrap());
         tokio::spawn(async move {
@@ -10586,6 +11165,7 @@ mod model_owned_class {
                 rules: rules(owned),
                 settled: true,
                 waits: vec![],
+                logged: None,
             };
             Bytes::from(serde_json::to_vec(&r).unwrap())
         };
@@ -10691,6 +11271,7 @@ mod model_owned_class {
             },
             settled: true,
             waits: vec![],
+            logged: None,
         };
         let said = Bytes::from(serde_json::to_vec(&r).unwrap());
         tokio::spawn(async move {
@@ -10786,14 +11367,17 @@ pub(crate) fn list_answer() -> Bytes {
         version: 0,
         nodes: vec![],
         rules: Rules {
+            zones: false,
             scheme: PLACEMENT_SCHEME,
             target_copies: 1,
             copies: Default::default(),
             owned: Default::default(),
             groups: vec![],
+            keys: Default::default(),
         },
         settled: true,
         waits: vec![],
+        logged: None,
     };
     Bytes::from(serde_json::to_vec(&r).unwrap())
 }
@@ -10839,6 +11423,8 @@ mod props_counted {
         gate: Option<[Arc<tokio::sync::Semaphore>; 2]>,
         lists: Vec<Vec<u32>>,
         ack: Duration,
+        /// (its copies are acknowledged once this lets them)
+        holds: Option<Arc<tokio::sync::Semaphore>>,
         page: Option<ControlResp>,
     }
     const BOTH: [bool; 2] = [true; 2];
@@ -10867,6 +11453,9 @@ mod props_counted {
                             Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
                             Kind::ReplicateTimed => {
                                 tokio::time::sleep(says.ack).await;
+                                if let Some(go) = &says.holds {
+                                    go.acquire().await.unwrap().forget();
+                                }
                                 let b = decode_replicate_timed(f.body).unwrap().1[0].1.clone();
                                 n.fetch_add(1, Ordering::SeqCst);
                                 let a = Ack {
@@ -10883,10 +11472,12 @@ mod props_counted {
                                 }
                                 Ok(Control::CursorAt { .. }) if says.answers[0] => {
                                     let r = json(ControlResp::Cursor {
+                                        taken: vec![],
                                         cursor: Some(vec![]),
                                         order: vec![],
                                         generation: 0,
                                         gaps: vec![],
+                                        missed: vec![],
                                     });
                                     (Kind::ControlResp, r)
                                 }
@@ -11173,11 +11764,13 @@ mod props_counted {
             let mut nodes = vec![node(0, ""), node(1, "")];
             nodes.extend((8..8 + cannot).map(|id| node(id, "tls://127.0.0.1:1")));
             let rules = Rules {
+                zones: false,
                 groups: Default::default(),
                 scheme: PLACEMENT_SCHEME,
                 target_copies: 2,
                 copies: Default::default(),
                 owned: Default::default(),
+                keys: Default::default(),
             };
             let list = Listed {
                 version: 1,
@@ -11222,6 +11815,54 @@ mod props_counted {
             e.contains("not acknowledged") && e.contains("nodes: [0]"),
             "{e}"
         );
+    }
+
+    /// Why (rule `at_ack`, `deletes/MC_recorded`): readers go by the list of nodes in force once a
+    /// delete is answered. One whose node took lists while its record was on the way is done only
+    /// once two of the stream's nodes by each of them have applied it, as by the list it began
+    /// with: the nodes of a list taken since may have settled without the record, and serve the
+    /// stream. It is not said to be done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_in_flight_as_its_node_takes_a_list_counts_by_that_list_too() {
+        let cases: [&[&[u32]]; 5] = [
+            &[],
+            &[&[0, 1, 2]],
+            &[&[1, 2]],
+            &[&[2, 3]],
+            &[&[2, 3], &[0, 1, 2]],
+        ];
+        for taken in cases {
+            let go = Arc::new(tokio::sync::Semaphore::new(0));
+            let holds = Some(go.clone());
+            let (at, stored) = peer(1, Says { holds, ..both() }).await;
+            let (_d, n) = pair(&at).await;
+            n.since.lock().clear();
+            let mut all = n.members().nodes.clone();
+            all.extend((2..4).map(|id| Member {
+                group: None,
+                id,
+                domain: format!("d{id}"),
+                // (nothing listens there)
+                addr: format!("tcp://127.0.0.1:{id}"),
+            }));
+            let asking = n.clone();
+            let delete = tokio::spawn(async move { asking.delete_stream("s").await });
+            // (its record is on the way once it is counted below target)
+            while n.under.lock().is_empty() {
+                assert!(!delete.is_finished());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            for (v, ids) in (1..).zip(taken) {
+                let on = all.iter().filter(|m| ids.contains(&m.id)).cloned();
+                assert!(n.adopt(v, on.collect()).await.unwrap());
+            }
+            assert_eq!(stored.load(Ordering::SeqCst), 0, "stored before the lists");
+            go.add_permits(1);
+            let r = delete.await.unwrap();
+            assert_eq!(stored.load(Ordering::SeqCst), 1);
+            let on = |l: &&[u32]| l.iter().filter(|&&id| id < 2).count() >= 2;
+            assert_eq!(r.is_ok(), taken.iter().all(on), "{taken:?}: {r:?}");
+        }
     }
 
     /// Why: a delete's record goes to the nodes of the stream it deletes. Those of an earlier

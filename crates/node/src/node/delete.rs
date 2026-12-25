@@ -50,7 +50,7 @@ impl<A: Addon> LocalNode<A> {
             !stream.is_empty() && stream.len() <= MAX_NAME && !stream.starts_with("__"),
             "cannot delete stream {stream:?}"
         );
-        let mut epochs: Vec<u64> = (self.store.cursor_at(stream, u64::MAX).keys())
+        let mut epochs: Vec<u64> = (self.store.cursor_at(stream, u64::MAX)?.keys())
             .map(|l| l.epoch)
             .collect();
         // a tier stream's logs in the object store are its writers too, where no node knows
@@ -87,9 +87,7 @@ impl<A: Addon> LocalNode<A> {
         // (the delete's time is its event's: the bound counts from it on every node, one
         // that learns of it late by repair too: the Followed model in crates/models/src/deletes.rs, ByDeleteTime)
         let at = crate::store::now_ms();
-        // (format 1, as the release before 3 wrote it: the node's own record, which its peers
-        // of that release take)
-        let b = Batch::encode_v1(&self.floor_log, seq, &[(at * 1000, &event)])?;
+        let b = Batch::encode(&self.floor_log, seq, &[(at * 1000, &event)])?;
         Ok(Some((epoch, at, b)))
     }
 
@@ -178,11 +176,11 @@ impl<A: Addon> LocalNode<A> {
     /// ids of the new stream of its name go too if the delete's record arrives late (repair),
     /// so an event sent twice across that moment is stored twice; ids per epoch if it matters.
     pub(super) fn forget_deleted(&self, stream: &str, epoch: u64, at: u64) {
-        if let Some(m) = self.compact.lock().get_mut(stream) {
-            m.retain(|_, ((_, _, e, _), ..)| *e >= epoch);
+        if let Some(m) = self.compact.get(stream) {
+            m.lock().retain(|_, ((_, _, e, _), ..)| *e >= epoch);
         }
-        if let Some(d) = self.dedup.lock().as_mut() {
-            d.forget(stream);
+        if let Some(d) = &self.dedup {
+            d.lock().forget(stream);
         }
         // (and its dedup ids in the export's list, at its next pass)
         #[cfg(feature = "export")]

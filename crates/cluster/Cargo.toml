@@ -36,7 +36,7 @@ leader0-node-agents = { path = "../node-agents", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true, features = ["no_thp"] }
 # (its options: the purge delay, `leader0-node`'s `purge_at_once`)
 libmimalloc-sys = { version = "0.1", default-features = false, optional = true, features = ["extended"] }
-leader0-wire = { path = "../wire", default-features = false }
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 leader0-node = { path = "../node", default-features = false }
 anyhow = "1"
 bytes = "1"
@@ -65,18 +65,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 turmoil = { version = "0.7.2", optional = true }
 
 [dev-dependencies]
-# (the acceptance suite's World and one-node steps, for tests/acceptance's mesh steps)
-leader0-acceptance = { path = "../acceptance" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
 gungraun = "0.19.4"
 proptest = "1"
-cucumber = "0.23"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
-# (the SDK depends on this crate: a dev-dependency back, for the acceptance scenarios it drives)
+# (the SDK depends on this crate: a dev-dependency back, for the tests that go through it)
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 # (the tests' own frames, packs and TLS clients: src/node/tests.rs, tests/)
@@ -84,15 +81,6 @@ crc32c = "0.6"
 lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
 zstd = { version = "0.14.4", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-
-# Feature files under tests/acceptance/features driven against real leader0-node processes.
-# Not a default test target (minutes, and its runner has no `--list` for nextest):
-# run it with `cargo test -p leader0-cluster --test acceptance`.
-[[test]]
-name = "acceptance"
-path = "tests/acceptance/main.rs"
-harness = false
-test = false
 
 # Instruction-count gate (CI fails a PR that adds more than 2% instructions)
 [[bench]]

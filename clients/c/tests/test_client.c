@@ -762,7 +762,13 @@ static action reader_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uin
     } else if (!strcmp(op, "latest")) {
         buf_str(out, "{\"op\":\"latest\",\"entries\":[],\"order\":[],\"floor\":0}");
     } else if (!strcmp(op, "cursor_at")) {
-        buf_str(out, "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,3]]}");
+        /* (3: a node behind; 4: an answer that does not read; 5: one that lacks what the others
+         * logged since; 6: one whose retention took it) */
+        buf_str(out, f->state == 3   ? "{\"op\":\"cursor\",\"cursor\":[]}"
+                     : f->state == 5 ? "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,9]],\"gaps\":[[\"w\",1,3]]}"
+                     : f->state == 6 ? "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,9]],\"taken\":[[\"w\",1,9]]}"
+                     : f->state == 4 ? "{\"op\":\"cursor\",\"cursor\":7}"
+                                     : "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,3]]}");
     } else if (!strcmp(op, "position")) {
         buf_str(out, f->state == 2 ? "{\"op\":\"cursor\",\"cursor\":[[\"w\",1,2]],\"generation\":4}"
                                    : "{\"op\":\"cursor\",\"cursor\":null}");
@@ -863,6 +869,11 @@ static void consumers(void) {
     l0_close(two);
     five[0]->state = 0;
     l0_client *all = client_of(five, 5, 200, 1000);
+    /* ... and a start asks as many of those five as of a stream on five: any may not be its own */
+    for (int i = 2; i < 5; i++) five[i]->state = 9;
+    CHECK(l0_consumer_open(all, "s", "g", L0_START_END, 0, &u) != L0_OK && !u);
+    five[2]->state = 0;
+    five[3]->state = five[4]->state = 8;
     REQUIRE(l0_consumer_at(all, "s", NULL, &u) == L0_OK);
     CHECK(l0_consumer_poll(u, 1 << 20, &ev) == L0_OK && ev.n == 0);
     CHECK(l0_latest(all, "s", &es) == L0_OK && es.n == 0);
@@ -908,6 +919,52 @@ static void consumers(void) {
     REQUIRE(l0_consumer_open(c, "s", "g", L0_START_COMMITTED_OR_END, 0, &r) == L0_OK);
     CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
     l0_consumer_free(r);
+    /* Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
+     * stream answers a time with less than the others, and a reader that asked it alone read events
+     * logged before that time. Enough of the stream's nodes are asked and the furthest taken,
+     * wherever the node behind is, for the end too; with too few that answer, opening fails. */
+    for (int i = 0; i < 3; i++) {
+        fs[i]->state = 3;
+        REQUIRE(l0_consumer_open(c, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+        CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+        l0_consumer_free(r);
+        REQUIRE(l0_consumer_open(c, "s", "g", L0_START_END, 0, &r) == L0_OK);
+        CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+        l0_consumer_free(r);
+        for (int odd = 5; odd <= 6; odd++) {
+            fs[i]->state = odd;
+            REQUIRE(l0_consumer_open(c, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+            CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+            l0_consumer_free(r);
+        }
+        fs[i]->state = 3;
+        /* (no node says where the stream is: an error) */
+        for (int k = 0; k < 3; k++) fs[k]->json = "{\"op\":\"none\"}";
+        l0_client *unsaid = client_of(fs, 3, 300, 1000);
+        CHECK(l0_consumer_open(unsaid, "s", "g", L0_START_TIME, 5, &r) != L0_OK && !r);
+        CHECK(strstr(l0_errmsg(unsaid), "where a reader of s starts") != NULL);
+        l0_close(unsaid);
+        for (int k = 0; k < 3; k++) fs[k]->json = nodes;
+        /* (one address of three is not enough of them) */
+        l0_client *one = client_of(fs + (i + 1) % 3, 1, 300, 1000);
+        CHECK(l0_consumer_open(one, "s", "g", L0_START_TIME, 5, &r) != L0_OK && !r);
+        CHECK(strstr(l0_errmsg(one), "given the addresses of 1") != NULL);
+        /* (and it says how the others are named, to be spelled so) */
+        char named[400];
+        snprintf(named, sizeof named, "as the nodes name themselves: %s, %s, %s", fs[0]->addr, fs[1]->addr, fs[2]->addr);
+        CHECK(strstr(l0_errmsg(one), named) != NULL);
+        l0_close(one);
+        /* (a client given two of the stream's three nodes asks both) */
+        l0_client *two = client_of(fs, 2, 300, 1000);
+        REQUIRE(l0_consumer_open(two, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
+        CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
+        l0_consumer_free(r);
+        l0_close(two);
+        fs[i]->state = 4;
+        fs[(i + 1) % 3]->state = 9;
+        CHECK(l0_consumer_open(c, "s", "g", L0_START_TIME, 5, &r) != L0_OK && !r);
+        fs[i]->state = fs[(i + 1) % 3]->state = 0;
+    }
     for (int i = 0; i < 3; i++) fs[i]->state = 2;
     REQUIRE(l0_consumer_open(c, "s", "g", L0_START_COMMITTED_OR_BEGINNING, 0, &r) == L0_OK);
     CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 2);
@@ -931,6 +988,16 @@ static void consumers(void) {
 
 /* A tail: confirmed by an empty push, then each push's events past its cursor; its end an error,
  * its cursor kept to open another from. */
+static void start_refused(void) {
+    fake *f = fake_new(answers);
+    f->json = "!forbidden";
+    l0_client *c = client_of(&f, 1, 200, 1000);
+    l0_consumer *r;
+    CHECK(l0_consumer_open(c, "s", NULL, L0_START_END, 0, &r) == L0_REMOTE && !r);
+    CHECK(strstr(l0_errmsg(c), "forbidden") != NULL);
+    l0_close(c);
+}
+
 static void tails(void) {
     fake *f = fake_new(acks_ok);
     l0_client *c = client_of(&f, 1, 300, 300);
@@ -1303,6 +1370,7 @@ int main(void) {
     producer_refused_in_a_flush();
     producer_sync_tells_its_flush_refusal();
     consumers();
+    start_refused();
     tails();
     streams();
     if (check_failed) return 1;

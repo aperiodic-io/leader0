@@ -3,7 +3,8 @@
 Status: proposed; the owner's decisions are [recorded](#decisions) (2026-12-23). Nothing here is
 built unless it says so. Line numbers are of `77dc67c`
 (2026-12-23). No benchmark was run for this plan: a number is from the code, from the docs, or
-marked *estimate*.
+marked *estimate*. The engine it plans for is to be replaced ([cell.md](cell.md)), so what is not
+built here waits, to be planned again on the new one.
 
 [scale-out.md](scale-out.md) is about a cluster with many nodes. This is about one node with many
 cores, disks and streams, and about the costs outside that proposal that still grow with the
@@ -23,8 +24,8 @@ group** commits positions.
    models, and reserve each stream a share of the cap, within what the node can afford to copy.
 2. **Then the manifest.** A log holds at most 1,336 segments, 1.3 TiB at the default size. Let the
    manifest's slots grow, writing the new format only once a log needs it.
-3. **Then the append path's locks.** Every client append takes the dedup lock, even with dedup off,
-   which is the default. That is a small fix.
+3. **Then the append path's locks.** Every client append took the dedup lock, even with dedup off,
+   which is the default. That was a small fix, and is built.
 4. **Use several disks by running one node per disk.** Placement supports it; losing a whole machine
    of such nodes needs work first. Splitting one process into shards is designed below, and is
    built only if a measurement calls for it.
@@ -39,7 +40,7 @@ group** commits positions.
 | Point | State | Where |
 |---|---|---|
 | One mutex over the store's index | confirmed | `Store::inner`, `crates/node/src/store.rs:1153` |
-| Dedup and compaction locks on every append | confirmed | `begin_local`, `crates/node/src/node/append.rs:23` |
+| Dedup and compaction locks on every append | confirmed, and fixed since (section 3) | `begin_local`, `crates/node/src/node/append.rs:23` |
 | One WAL thread, one directory, blocking I/O | confirmed; partly addressed with write caching | `crates/node/src/wal.rs:307`, `:823` |
 | About 1.3 TiB a node | confirmed: 1,336 segments, not 1,149 | `MF_SLOT`, `crates/storage/src/log.rs:91` |
 | A roll stalls about 300 ms to write an index | already fixed, before the public history | the `leader0-seal` thread, `log.rs:3083` |
@@ -53,7 +54,7 @@ group** commits positions.
 | Lists of streams ask one peer after another, and two silent nodes fail them | confirmed | `streams_of_all`, `crates/cluster/src/node.rs:1131` |
 | A hand-off sends a batch per request | partly addressed: 64 at once, one stream at a time; #128 models several | `hand_off_stream`, `crates/cluster/src/node.rs:3076` |
 | Control-plane state of 12 MiB in one message | confirmed | `MAX_STATE_BYTES`, `crates/cluster/src/control.rs:63` |
-| Batches as JSON arrays | addressed for peers of protocol 11 on; protocols 9 and 10 still get JSON | `encode_owner`, `proto.rs:2062`; `Control::Own`, `proto.rs:1829` |
+| Batches as JSON arrays | addressed | `encode_owner`, `crates/wire/src/proto.rs` |
 | Control events recognised by their payload | confirmed for readers; no safety rule rests on it | `ControlEvent::parse`, `crates/wire/src/owned.rs` |
 | Large events rebuilt in the reader's memory | confirmed, up to 256 MiB for each writer log | `crates/wire/src/chunks.rs` |
 
@@ -269,6 +270,8 @@ migration.
 
 ### The limit
 
+(As it was before options 1 and 2 below, which are built.)
+
 A client's append takes, in turn, the compaction lock, the dedup lock, and inside that the store's
 lock (`reserve_fenced`), the compaction lock again and the queueing of the write. With write caching
 the queueing is the write itself, so the dedup lock is held over a system call. After the write the
@@ -303,15 +306,18 @@ log, which leaves each store as it is.
 Separately, count the time spent waiting for these locks (`leader0_lock_wait_seconds{lock}`). It is a
 few lines, and the number that later decides section 4.
 
+1, 2 and the metric are built, with the longest hold of each lock by who held it
+(`leader0_lock_hold_max_seconds{lock,caller}`), which [500k-streams.md](500k-streams.md) needs.
+
 ### Invariants and verification
 
 - *Batch identity* and the claim order: `finish_local` fences the node when a batch that claimed ids
   fails to be stored. That stays.
 - No format or protocol changes, so a rollback needs nothing.
-- `wal::model_shuttle` and a new shuttle test of `begin_local` with two threads on one stream and on
-  two, against `dedup::model`. The config with the stripe chosen by writer instead of stream must
+- `wal::model_shuttle` and a shuttle test of `begin_local` with two threads on one stream and on
+  two (`node::model_shuttle`, built). For option 3, against `dedup::model` too: the config with the stripe chosen by writer instead of stream must
   fail: two producers' copies of one event would then both be stored.
-- No scenario can see it. `dedup.feature` and `storage.feature` would notice a wrong answer.
+- No scenario can see it but by the metrics (`metrics.feature`). `dedup.feature` and `storage.feature` would notice a wrong answer.
 
 ## 4. Several disks and many cores
 
@@ -457,7 +463,7 @@ two domains are down and it is refused.
   checkpoint (`Control::Own`'s `ckpt`), and a hand-off is advice that fences nothing. A node parses
   one event when it looks for the latest checkpoint or hand-off, not each event it stores. The fix
   is a flag in the batch. Add it at the next change of the batch format, not as a format change of
-  its own: `PCB3` allowed no rollback, and another would cost every operator the same. The event's
+  its own: `PCB4` reads nothing before it, and another would cost every operator the same. The event's
   key cannot carry it, since readers take a key as a dedup id.
 - **Large events.** A reader holds one whole event per writer log, up to 256 MiB. The Rust SDK can
   already hand over its parts as they arrive (`Consumer::set_parts`). Document that as the way to

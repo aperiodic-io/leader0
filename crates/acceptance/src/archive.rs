@@ -1,6 +1,6 @@
 //! The archive steps' helpers the one-node scenarios share (features/tiered.feature, drain,
 //! the export): a node's config edited and the nodes restarted, a metric of a node's, the nodes up.
-//! The archive's own steps are leader0-cluster's (tests/acceptance/mesh).
+//! The archive's own steps are `mesh::archive`'s.
 
 use super::*;
 use std::collections::BTreeMap;

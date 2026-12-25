@@ -56,30 +56,53 @@ pub async fn damage_index(w: &mut Mesh, i: usize) {
     patch(&idx, at, &[b ^ 0xA5]);
 }
 
-/// Where the bytes of the oldest sealed segment's index are kept while its file is emptied.
-fn index_and_copy(w: &Mesh, i: usize) -> (PathBuf, PathBuf) {
+/// Of a running node, which holds the file open: written in place, once it is whole. Zeroed: a
+/// disk that gives back zeros, and no error.
+#[when(
+    regex = r"^node (\d+)'s index of its oldest sealed segment is (emptied|zeroed) while it runs$"
+)]
+pub async fn empty_index(w: &mut Mesh, i: usize, how: String) {
     let idx = segments(w, i).remove(0).with_extension("idx");
-    (idx, w.root().join(format!("n{i}.idx")))
-}
-
-/// Of a running node, which holds the file open: written in place, once it is whole.
-#[when(regex = r"^node (\d+)'s index of its oldest sealed segment is emptied while it runs$")]
-pub async fn empty_index(w: &mut Mesh, i: usize) {
-    let (idx, copy) = index_and_copy(w, i);
     for _ in 0..200 {
         if idx.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    std::fs::copy(&idx, &copy).unwrap();
-    std::fs::write(&idx, b"").unwrap();
+    let left = match how.as_str() {
+        "zeroed" => vec![0u8; std::fs::metadata(&idx).unwrap().len() as usize],
+        _ => vec![],
+    };
+    std::fs::write(&idx, left).unwrap();
 }
 
-#[when(regex = r"^node (\d+)'s index of its oldest sealed segment is put back$")]
-pub async fn put_index_back(w: &mut Mesh, i: usize) {
-    let (idx, copy) = index_and_copy(w, i);
-    std::fs::write(&idx, std::fs::read(&copy).unwrap()).unwrap();
+/// A consumer that starts at a time asks for its cursor there (`Control::CursorAt`).
+async fn seek_first(w: &Mesh, i: usize) -> anyhow::Result<Vec<(String, u64, u64)>> {
+    let first = Control::CursorAt {
+        stream: w.writers.last().unwrap().stream.clone(),
+        time_ms: 0,
+        settled: false,
+    };
+    let at = w.client().control(i, &first).await?;
+    Ok(at.cursor().unwrap_or_default())
+}
+
+#[then(
+    regex = r#"^a consumer that seeks to the first batch by time on node (\d+) is refused, saying "([^"]+)"$"#
+)]
+pub async fn seek_refused(w: &mut Mesh, i: usize, why: String) {
+    let e = seek_first(w, i)
+        .await
+        .expect_err("placed past what it was never given");
+    assert!(format!("{e:#}").contains(&why), "{e:#}");
+}
+
+#[then(
+    regex = r"^with no restart a consumer that seeks to the first batch by time on node (\d+) starts at the first batch$"
+)]
+pub async fn seek_starts(w: &mut Mesh, i: usize) {
+    let at = soon(async || seek_first(w, i).await).await;
+    assert!(at.len() == 1 && at[0].2 == 0, "{at:?}");
 }
 
 /// A consumer's read of the writer's stream from its start (`Control::ReadCursor`).
@@ -105,9 +128,23 @@ pub async fn read_refused(w: &mut Mesh, i: usize) {
     );
 }
 
-#[then(regex = r"^a consumer that reads from the start on node (\d+) is given the first batch$")]
+/// The first answer of `ask` that is no error, within 20 s.
+async fn soon<T>(ask: impl AsyncFn() -> anyhow::Result<T>) -> T {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match ask().await {
+            Ok(t) => return t,
+            Err(e) => assert!(std::time::Instant::now() < until, "{e:#}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    regex = r"^with no restart a consumer that reads from the start on node (\d+) is given the first batch$"
+)]
 pub async fn read_starts(w: &mut Mesh, i: usize) {
-    let body = read_start(w, i).await.unwrap().body;
+    let body = soon(async || read_start(w, i).await).await.body;
     let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
     assert_eq!(Batch::parse(body.slice(4..4 + n)).unwrap().id.first_seq, 0);
 }

@@ -4,7 +4,7 @@ An audit of every structure and allocation in a node whose size depends on what 
 files on disk or the operator's config give it: what bounds it, and what happens at the bound.
 It was made by reading the code (`crates/node/src`, `crates/cluster/src`, `crates/storage/src`), not the docs, and
 each row that says "unbounded" or "weak" was then driven by a scenario of the memory suite
-(`crates/cluster/tests/acceptance/features/memory.feature`, "The suite" below), which runs real
+(`crates/acceptance/features/memory.feature`, "The suite" below), which runs real
 `leader0-node` processes under a cgroup limit.
 
 How to read the last column:
@@ -76,7 +76,7 @@ How to read the last column:
 | Structure | Grows with | Bound | At the bound |
 |---|---|---|---|
 | The active segment's index (`Vec<IdxEntry>`: 64 B plus the key per record) | records in the active segment | `segment_size` / the smallest record | sealed: written to `seg-<id>.idx` (a transient of ~100 B a record at the seal) |
-| Per sealed segment: its key table (8 B per distinct key) and two file handles | writer logs × segments | nothing | **weak**: 8 B × logs in the segment × segments |
+| Per sealed segment: its key table (8 B per distinct key), the checksums of its index file (4 B per 4 KiB of it: 0.1%, ~0.1 B a record) and two file handles | writer logs × segments; records | nothing | **weak**: 8 B × logs in the segment × segments |
 | The tail cache | recent payloads | `tail_cache_bytes` (64 MiB), counting payloads only (not ~90 B and the key per record) | oldest dropped |
 | The summaries' cache (redb) | summaries read and written | `summary_cache_bytes` (64 MiB) | redb's own eviction |
 | A read of a record (`Reader::read_disk`, `Reader::read_payload_many`) | the length the index file states | its header and key up to `MAX_RECORD`, and `offset + len` without overflow, checked for every entry read from an index file (`Seg::check_span`, `props_bounds`) | **refused** (`Error::Corrupt`) before allocating (finding 12, fixed) |
@@ -260,7 +260,7 @@ suite at a size the node survives. 6 and 7 (`Status`) and 12 are fixed; 8,
 
 ## The suite
 
-`crates/cluster/tests/acceptance/features/memory.feature` (steps in `crates/acceptance/src/memory.rs`).
+`crates/acceptance/features/memory.feature` (steps in `crates/acceptance/src/memory.rs`).
 Each scenario starts real `leader0-node` processes in a memory cgroup of their own (v2
 `memory.max`, or v1 `memory.limit_in_bytes`; no swap), so a node that outgrows its limit is
 killed by the kernel, and ends with one check: no node was killed or exited, every node still
