@@ -12,7 +12,6 @@ version.workspace = true
 leader0-gateway = { path = "../gateway" }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
-leader0-node = { path = "../node", default-features = false }
 leader0-wire = { path = "../wire", default-features = false }
 anyhow = "1"
 base64 = "0.22"

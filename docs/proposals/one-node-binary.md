@@ -2,7 +2,7 @@
 
 Status: proposed; the owner decided on 2026-12-23 that **both moves are done**: Leader0's one
 engine carries forks, extents and event reads for every user, and the gateway and its adapters
-stop linking the node. Nothing here is built. Line numbers are of `e4b1c48` (2026-12-23). A
+stop linking the node. What is built is marked in [Order](#order). Line numbers are of `e4b1c48` (2026-12-23). A
 number is from the code, or measured where it says so, or marked *estimate*.
 
 Words used below. An **extents class** is a stream class whose events are stored as what each adds
@@ -604,7 +604,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | PR | Title | Size | Moved | Hours | After |
 |---|---|---|---|---|---|
 | | **Move 2** | | | | |
-| 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`) | S | | 3-5 | |
+| 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
 | 2 | `refactor(wire): move the keys and their comparison out of the node` | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node` | M | 900 | 6-10 | 2 |
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |
