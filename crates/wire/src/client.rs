@@ -756,9 +756,9 @@ impl MeshClient {
     /// `append_to`'s first attempt, at `nodes[0]`, queued in that node's next frame before this
     /// returns (`Link::queue`): a writer that starts its batches in sequence sends them in it,
     /// whatever runs the tasks that wait for them. `append_started` goes on from it. None: the
-    /// node is marked down, or no connection to it opened within a hedge delay (`Link::hedge`:
-    /// `append_started` sends it, hedged; the dial goes on, and marks a node that does not take
-    /// it down).
+    /// node is marked down. A node with no connection open within a hedge delay (`Link::hedge`)
+    /// is not sent the batch: the attempt says `NotSent` at once, so `append_started` goes to the
+    /// next, and the dial goes on, to mark a node that does not take it down.
     pub async fn start_append(
         &self,
         nodes: &[usize],
@@ -777,7 +777,16 @@ impl MeshClient {
                 let (l, token, t) = (link.clone(), self.token.clone(), self.rpc_timeout);
                 let dial = tokio::spawn(async move { l.conn(&token, t, true).await });
                 let hedge = link.hedge(self.hedge_after, batch.len());
-                tokio::time::timeout(hedge, dial).await.ok()?.ok()?.ok()?
+                match tokio::time::timeout(hedge, dial).await {
+                    Ok(Ok(Ok(c))) => c,
+                    // (this node is sent nothing: a frozen one must not get the batch once
+                    // it runs again)
+                    _ => {
+                        let e = NotSent(anyhow::anyhow!("no connection within {hedge:?}"));
+                        let answer = tokio::spawn(async { Attempt::Ok(Err(e.into())) });
+                        return Some(Started { node: i, answer });
+                    }
+                }
             }
         };
         Some(self.started(i, &link, &c, batch, copies))
@@ -3238,9 +3247,9 @@ mod model_nodes {
     }
 
     /// Why: an append's first attempt is queued before `start_append` returns, after a dial of
-    /// its node if none is open. A frozen node takes the dial and says nothing: the append is
-    /// given to `append_started`, which hedges it, after a hedge delay, and the dial goes on
-    /// to mark the node down. A node that answers the dial in time is sent the batch.
+    /// its node if none is open. A frozen node takes the dial and says nothing: it is not waited
+    /// for past a hedge delay, and is not sent the batch, which it would store when it runs again.
+    /// A node that answers the dial in time is sent it.
     #[tokio::test]
     async fn a_first_attempt_does_not_wait_out_the_dial_of_a_frozen_node() {
         let live = node(ControlResp::Event { gone: false }).await;
@@ -3249,7 +3258,12 @@ mod model_nodes {
         Arc::get_mut(&mut c).unwrap().rpc_timeout = Duration::from_secs(5);
         let b = Bytes::from_static(b"batch");
         let first = tokio::time::timeout(Duration::from_secs(1), c.start_append(&[0], &b, 1));
-        assert!(first.await.expect("waited for the dial").is_none());
+        let first = first.await.expect("waited for the dial").unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), first.answer).await;
+        let Attempt::Ok(Err(e)) = answer.expect("queued on the frozen node").unwrap() else {
+            panic!("sent");
+        };
+        assert!(e.downcast_ref::<NotSent>().is_some(), "{e:#}");
         // (its dial goes on: another waits for no second one)
         assert!(c.links.read()[0].connecting.try_lock().is_err());
         assert!(c.start_append(&[1], &b, 1).await.is_some());
