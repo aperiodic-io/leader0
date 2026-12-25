@@ -101,6 +101,8 @@ const ACK: Partial<Record<Way, number>> = { ok: 0, dup: 1, conflict: 2, unknown:
 
 interface MeshModel {
   ways: Way[];
+  /** preferred node -> the node that took an append in its place */
+  detours: Map<number, number>;
 }
 interface MeshReal {
   c: Client;
@@ -108,12 +110,23 @@ interface MeshReal {
   seq: bigint;
 }
 
-/** The reference: the nodes from the preferred one, round-robin; the first that settles decides. */
-function meshOutcome(ways: Way[], pref: number): "stored" | "conflict" | "rejected" | "unknown" | "notsent" {
+/**
+ * The reference: the nodes from the preferred one (`home`), or from the one that took an append in
+ * its place (`detours`, which this keeps), round-robin; the first that settles decides.
+ */
+function meshOutcome(ways: Way[], home: number, detours: Map<number, number>): "stored" | "conflict" | "rejected" | "unknown" | "notsent" {
+  const pref = detours.get(home) ?? home;
   let unsure = false;
   for (let k = 0; k < ways.length; k++) {
     const w = ways[(pref + k) % ways.length];
-    if (w === "ok" || w === "dup") return "stored";
+    if (w === "ok" || w === "dup") {
+      if (k) {
+        const took = (pref + k) % ways.length;
+        if (took === home) detours.delete(home);
+        else detours.set(home, took);
+      }
+      return "stored";
+    }
     if (w === "conflict" || w === "rejected") return unsure ? "unknown" : w;
     if (w !== "down") unsure = true; // (sent: it may have been stored)
   }
@@ -152,7 +165,7 @@ class MeshAppend implements fc.AsyncCommand<MeshModel, MeshReal> {
   async run(m: MeshModel, r: MeshReal): Promise<void> {
     const seq = r.seq++;
     const before = r.ns.map((n) => n.of(K.Append).length);
-    const want = meshOutcome(m.ways, r.c.preferred(this.stream));
+    const want = meshOutcome(m.ways, r.c.preferred(this.stream), m.detours);
     const got = await r.c.append(this.stream, "w", 1n, seq, [{ timeUs: seq, payload: `e${seq}` }]).then(
       () => "stored",
       (e: unknown) =>
@@ -186,7 +199,7 @@ test("model: the mesh's retry and failover against a reference, nodes answering,
         }
         const c = Client.connect(ns.map((x) => x.addr), "tok", { rpcTimeoutMs: 40, appendDeadlineMs: 150 });
         clients.push(c);
-        const m: MeshModel = { ways };
+        const m: MeshModel = { ways, detours: new Map() };
         await fc.asyncModelRun(() => ({ model: m, real: { c, ns, seq: 0n } }), cmds);
         c.close();
       },

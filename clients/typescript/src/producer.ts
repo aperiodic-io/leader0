@@ -52,6 +52,8 @@ export class Producer {
   #flBytes = 0;
   #asked = false;
   #home = 0;
+  /** the node the last first attempt went to */
+  #at = 0;
   #copies: number;
   #lock: Promise<unknown> = Promise.resolve();
 
@@ -161,7 +163,7 @@ export class Producer {
     this.#next += BigInt(n);
     for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
     if (!behind) {
-      f.first = this.#c.call(this.#home, K.Append, f.body).then(
+      f.first = this.#c.call((this.#at = this.#c.from(this.#home)), K.Append, f.body).then(
         (fr) => ({ f: fr }),
         (err: unknown) => ({ err }),
       );
@@ -207,7 +209,7 @@ export class Producer {
       f.deadline = Date.now() + this.#c.appendDeadlineMs;
       throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message}`, f.t.unknown, { cause: f.t.last });
     }
-    const out = await this.#c.appendFrom(this.#home + 1, f.body, f.t, f.deadline);
+    const out = await this.#c.appendFrom(this.#c.after(this.#home, this.#at), f.body, f.t, f.deadline, this.#home);
     if (f.t.expired) {
       f.t.expired = false;
       f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its next try's)
