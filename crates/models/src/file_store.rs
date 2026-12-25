@@ -6,7 +6,7 @@
 //!
 //! Actions: `Link` (`put_file`: the name is in its directory), `Fsync` by the PUT or a read
 //! (`sync_dir`: it succeeds, fails, or the directory cannot be opened), `Note` (its failure is
-//! noted), `Read` (a GET or a list sees the name, `settle`), `Restart` (the process dies: what
+//! noted), `Other` (another change in the directory, whose fsync may fail), `Read` (a GET or a list sees the name, `settle`), `Restart` (the process dies: what
 //! it noted is gone).
 //!
 //! Invariant `AnsweredIsStored`: a name answered for is there and on disk.
@@ -20,8 +20,12 @@
 //!   read's fsync between the two succeeds.
 //! - `take_back`: a create-only name whose directory's fsync failed is unlinked. Off: after a
 //!   restart a read syncs the directory, successfully, and answers for it.
+//! - `hold`: the PUT holds the directory's lock from before its name is there, so no read syncs
+//!   it in between. Off: a read answers, then another change makes the PUT's fsync fail, and it
+//!   unlinks a name that was answered for.
+//!
 //! - `keep`: a name whose directory could not be opened stays (`is_not_synced`). Off: it is
-//!   unlinked though a read may have synced it and answered for it.
+//!   unlinked, though a read that had opened it may sync the directory and answer for it.
 //!
 //! Not modelled: a restart after a failed fsync whose name was not taken back (a read's, an
 //! overwrite's, a process that died before the unlink): what a filesystem keeps of that name is
@@ -52,6 +56,15 @@ struct State {
     answered: bool,
     /// A read's fsync failed: the name is not the read's to take back.
     read_failed: bool,
+    /// Another change in the directory: none yet, unsynced, or gone by.
+    other: Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Other {
+    Not,
+    Unsynced,
+    Past,
 }
 
 struct FileStore {
@@ -59,6 +72,7 @@ struct FileStore {
     refuse: bool,
     locked: bool,
     take_back: bool,
+    hold: bool,
     keep: bool,
 }
 
@@ -94,6 +108,10 @@ impl FileStore {
         if self.locked && other == Step::Failed {
             return;
         }
+        // (and by the PUT from before its name is there)
+        if self.hold && who == Who::Read && s.put == Step::Sees {
+            return;
+        }
         if s.refused {
             let mut ns = *s;
             self.note(&mut ns, who);
@@ -102,15 +120,21 @@ impl FileStore {
         }
         // it succeeds
         let mut ns = *s;
+        if ns.other == Other::Unsynced {
+            ns.other = Other::Past;
+        }
         ns.durable |= ns.dirty;
         ns.dirty = false;
         ns.answered = true;
         *Self::at(&mut ns, who) = Step::Done;
         out.push(ns);
         // it fails: only what it had to write is lost
-        if s.dirty {
+        if s.dirty || s.other == Other::Unsynced {
             let mut ns = *s;
             ns.dirty = false;
+            if ns.other == Other::Unsynced {
+                ns.other = Other::Past;
+            }
             *Self::at(&mut ns, who) = Step::Failed;
             ns.read_failed |= who == Who::Read;
             out.push(ns);
@@ -139,6 +163,7 @@ impl Model for FileStore {
             restarted: false,
             answered: false,
             read_failed: false,
+            other: Other::Not,
         }]
     }
 
@@ -177,6 +202,11 @@ impl Model for FileStore {
             }
             _ => {}
         }
+        if s.other == Other::Not {
+            let mut ns = *s;
+            ns.other = Other::Unsynced;
+            out.push(ns);
+        }
         // the process dies: a new one reads what the filesystem still shows
         if !s.restarted && !s.read_failed && s.put != Step::Failed {
             let mut ns = *s;
@@ -193,12 +223,14 @@ impl Model for FileStore {
     }
 }
 
-fn run(settle: bool, refuse: bool, locked: bool, take_back: bool, keep: bool) -> CheckResult {
+fn run(rules: [bool; 6]) -> CheckResult {
+    let [settle, refuse, locked, take_back, hold, keep] = rules;
     check_safety(&FileStore {
         settle,
         refuse,
         locked,
         take_back,
+        hold,
         keep,
     })
 }
@@ -214,23 +246,24 @@ pub fn cases() -> Vec<Case> {
     };
     let lost = Some("AnsweredIsStored");
     vec![
-        case("file_store/MC_file_store", None, || {
-            run(true, true, true, true, true)
-        }),
+        case("file_store/MC_file_store", None, || run([true; 6])),
         case("file_store/MC_file_store_unsettled_read", lost, || {
-            run(false, true, true, true, true)
+            run([false, true, true, true, true, true])
         }),
         case("file_store/MC_file_store_synced_again", lost, || {
-            run(true, false, true, true, true)
+            run([true, false, true, true, true, true])
         }),
         case("file_store/MC_file_store_unlocked", lost, || {
-            run(true, true, false, true, true)
+            run([true, true, false, true, true, true])
         }),
         case("file_store/MC_file_store_left", lost, || {
-            run(true, true, true, false, true)
+            run([true, true, true, false, true, true])
+        }),
+        case("file_store/MC_file_store_read_between", lost, || {
+            run([true, true, true, true, false, true])
         }),
         case("file_store/MC_file_store_unopened_taken", lost, || {
-            run(true, true, true, true, false)
+            run([true, true, true, true, true, false])
         }),
     ]
 }
@@ -248,6 +281,7 @@ mod tests {
             refuse: true,
             locked: true,
             take_back: true,
+            hold: true,
             keep: false,
         };
         let mut s = m.init()[0];
@@ -267,7 +301,7 @@ mod tests {
             assert_eq!(r.violated, c.expect, "{}", c.name);
             // the design's state graph, pinned: a model's step changed changes it
             if c.name == "file_store/MC_file_store" {
-                assert_eq!(r.distinct, 31, "{}", c.name);
+                assert_eq!(r.distinct, 70, "{}", c.name);
             }
         }
     }
