@@ -77,7 +77,7 @@ which extents need, is not. It depends on `anyhow` and `zstd`, and `leader0-wire
 | `gateway` | `keys::{parse_key, digest, reaches_ledger, LEDGER}`, `constant_time_eq`, `rate_key`, `TokenConfig`, `TlsConfig`, `warn_unbounded`, `Need`, `need`, `names_its_writers`, `answer_bound`, `Feeds`, `Stalled`, `retried`, four bounds, `clock` | 198, 121 |
 | `kafka` | `constant_time_eq`, `TlsConfig`, `Stalled` | 192, 96 |
 | `router` | `keys::is_id`, `retried` | 202, 162 |
-| `otlp`, `durable`, `agents` | nothing: a doc comment and tests; each `Cargo.toml` still names it as a normal dependency | 199 each; 122, 125, 162 |
+| `otlp`, `durable`, `agents` | nothing: a comment and tests (a dev-dependency; they get it through `gateway`) | 199 each; 122, 125, 162 |
 | `proxy`, `cli` | nothing; they get it through `gateway` | 199, 159 (`proxy`) |
 | `gateway-community` | `dev` runs a `LocalNode<Agents>` in its own process | |
 
