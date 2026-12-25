@@ -770,25 +770,7 @@ impl MeshClient {
         if link.passed_over() {
             return None;
         }
-        let open = link.conn.lock().clone().filter(|c| !c.is_closed());
-        let c = match open {
-            Some(c) => c,
-            None => {
-                let (l, token, t) = (link.clone(), self.token.clone(), self.rpc_timeout);
-                let dial = tokio::spawn(async move { l.conn(&token, t, true).await });
-                let hedge = link.hedge(self.hedge_after, batch.len());
-                match tokio::time::timeout(hedge, dial).await {
-                    Ok(Ok(Ok(c))) => c,
-                    // (this node is sent nothing: a frozen one must not get the batch once
-                    // it runs again)
-                    _ => {
-                        let e = NotSent(anyhow::anyhow!("no connection within {hedge:?}"));
-                        let answer = tokio::spawn(async { Attempt::Ok(Err(e.into())) });
-                        return Some(Started { node: i, answer });
-                    }
-                }
-            }
-        };
+        let c = link.conn(&self.token, self.rpc_timeout, true).await.ok()?;
         Some(self.started(i, &link, &c, batch, copies))
     }
 
@@ -3244,29 +3226,6 @@ mod model_nodes {
             asked.expect("waited for the frozen node").unwrap(),
             [(1, 4)]
         );
-    }
-
-    /// Why: an append's first attempt is queued before `start_append` returns, after a dial of
-    /// its node if none is open. A frozen node takes the dial and says nothing: it is not waited
-    /// for past a hedge delay, and is not sent the batch, which it would store when it runs again.
-    /// A node that answers the dial in time is sent it.
-    #[tokio::test]
-    async fn a_first_attempt_does_not_wait_out_the_dial_of_a_frozen_node() {
-        let live = node(ControlResp::Event { gone: false }).await;
-        let c = MeshClient::new(vec![frozen(), live], String::new());
-        let mut c = c.unwrap();
-        Arc::get_mut(&mut c).unwrap().rpc_timeout = Duration::from_secs(5);
-        let b = Bytes::from_static(b"batch");
-        let first = tokio::time::timeout(Duration::from_secs(1), c.start_append(&[0], &b, 1));
-        let first = first.await.expect("waited for the dial").unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(1), first.answer).await;
-        let Attempt::Ok(Err(e)) = answer.expect("queued on the frozen node").unwrap() else {
-            panic!("sent");
-        };
-        assert!(e.downcast_ref::<NotSent>().is_some(), "{e:#}");
-        // (its dial goes on: another waits for no second one)
-        assert!(c.links.read()[0].connecting.try_lock().is_err());
-        assert!(c.start_append(&[1], &b, 1).await.is_some());
     }
 
     /// Why: a request to a node that could not be dialled was sent nothing (`NotSent`, which
