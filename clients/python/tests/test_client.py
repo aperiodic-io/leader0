@@ -909,26 +909,39 @@ def test_reads_refuse_answers_that_do_not_read() -> None:
         ns = await nodes(
             1,
             lambda n, k, b: (
-                [(codec.K_BATCHES, b"\x05\x00")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+                [(codec.K_BATCHES, b"\x05\x00")]
+                if b"read_cursor" in b
+                else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
             ),
         )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):
                 await c.consumer_at("s", None).poll()
         ns = await nodes(
-            1, lambda n, k, b: [(codec.K_ACK, b"")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+            1,
+            lambda n, k, b: (
+                [(codec.K_ACK, b"")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+            ),
         )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):
                 await c.consumer_at("s", None).poll()
         ns = await nodes(
-            1, lambda n, k, b: [(codec.K_CONTROL_RESP, b"{")] if b"cursor_at" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+            1,
+            lambda n, k, b: (
+                [(codec.K_CONTROL_RESP, b"{")] if b"cursor_at" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+            ),
         )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):
                 await c.consumer("s", None, Start.END)
         ns = await nodes(
-            1, lambda n, k, b: [ctl({"op": "cursor", "cursor": 3})] if b"cursor_at" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+            1,
+            lambda n, k, b: (
+                [ctl({"op": "cursor", "cursor": 3})]
+                if b"cursor_at" in b
+                else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+            ),
         )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):

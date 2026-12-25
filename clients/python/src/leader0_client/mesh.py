@@ -427,8 +427,8 @@ class Mesh:
         need = need_of(max(total, len(its)))
         if len(its) < need:
             try:  # (the names only help: without them the error is this one still)
-                asked, d = await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
-                said = (m.get("addr") if isinstance(m, dict) else None for m in d.get("nodes") or [])
+                asked, said_of = await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+                said = (m.get("addr") if isinstance(m, dict) else None for m in said_of.get("nodes") or [])
                 names = ", ".join(str(a or self._addrs[asked].text) for a in said)
             except Leader0Error:
                 names = "(none said)"
