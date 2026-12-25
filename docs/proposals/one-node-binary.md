@@ -2,7 +2,7 @@
 
 Status: proposed; the owner decided on 2026-12-23 that **both moves are done**: Leader0's one
 engine carries forks, extents and event reads for every user, and the gateway and its adapters
-stop linking the node. Nothing here is built. Line numbers are of `e4b1c48` (2026-12-23). A
+stop linking the node. What is built is marked in [Order](#order). Line numbers are of `e4b1c48` (2026-12-23). A
 number is from the code, or measured where it says so, or marked *estimate*.
 
 Words used below. An **extents class** is a stream class whose events are stored as what each adds
@@ -77,7 +77,7 @@ which extents need, is not. It depends on `anyhow` and `zstd`, and `leader0-wire
 | `gateway` | `keys::{parse_key, digest, reaches_ledger, LEDGER}`, `constant_time_eq`, `rate_key`, `TokenConfig`, `TlsConfig`, `warn_unbounded`, `Need`, `need`, `names_its_writers`, `answer_bound`, `Feeds`, `Stalled`, `retried`, four bounds, `clock` | 198, 121 |
 | `kafka` | `constant_time_eq`, `TlsConfig`, `Stalled` | 192, 96 |
 | `router` | `keys::is_id`, `retried` | 202, 162 |
-| `otlp`, `durable`, `agents` | nothing: a doc comment and tests; each `Cargo.toml` still names it as a normal dependency | 199 each; 122, 125, 162 |
+| `otlp`, `durable`, `agents` | nothing: a comment and tests (a dev-dependency; they get it through `gateway`) | 199 each; 122, 125, 162 |
 | `proxy`, `cli` | nothing; they get it through `gateway` | 199, 159 (`proxy`) |
 | `gateway-community` | `dev` runs a `LocalNode<Agents>` in its own process | |
 
@@ -604,7 +604,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | PR | Title | Size | Moved | Hours | After |
 |---|---|---|---|---|---|
 | | **Move 2** | | | | |
-| 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`) | S | | 3-5 | |
+| 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
 | 2 | `refactor(wire): move the keys and their comparison out of the node` | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node` | M | 900 | 6-10 | 2 |
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |

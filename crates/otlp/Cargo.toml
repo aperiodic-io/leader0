@@ -10,7 +10,6 @@ version.workspace = true
 
 [dependencies]
 leader0-gateway = { path = "../gateway" }
-leader0-node = { path = "../node", default-features = false }
 leader0-wire = { path = "../wire", default-features = false }
 anyhow = "1"
 base64 = "0.22"
