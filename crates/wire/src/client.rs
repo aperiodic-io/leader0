@@ -436,8 +436,13 @@ impl MeshClient {
             ControlResp::Nodes { nodes, dedup, .. } => Ok((nodes, dedup)),
             r => bail!("unexpected {r:?}"),
         };
+        // (a producer's first append waits for this: the next node is asked as soon as an
+        // append would be hedged, `Link::hedge`)
+        let n = self.node_count();
+        let first = self.links.read()[turn(start, 0, n)].clone();
+        let hedge = first.hedge(self.hedge_after, body.len());
         let asked = self
-            .ask_in_turn(start, Kind::Control, body, true, said)
+            .ask_hedged(start, Kind::Control, body, true, Some(hedge), said)
             .await;
         let (asked, (nodes, dedup)) =
             asked.with_context(|| format!("no node says where stream {stream:?} is"))?;
@@ -535,9 +540,24 @@ impl MeshClient {
         repeat: bool,
         take: impl Fn(Frame) -> Result<T>,
     ) -> Result<(usize, T)> {
-        let t = crate::rpc::deadline(self.rpc_timeout, body.len());
         let third = self.rpc_timeout / 3;
         let hedge = repeat.then(|| crate::rpc::deadline(third, body.len()));
+        self.ask_hedged(start, kind, body, repeat, hedge, take)
+            .await
+    }
+
+    /// `ask_in_turn`, the next node asked beside one that has not answered within `hedge`.
+    async fn ask_hedged<T>(
+        &self,
+        start: usize,
+        kind: Kind,
+        body: Bytes,
+        repeat: bool,
+        hedge: Option<Duration>,
+        take: impl Fn(Frame) -> Result<T>,
+    ) -> Result<(usize, T)> {
+        let t = crate::rpc::deadline(self.rpc_timeout, body.len());
+        let third = self.rpc_timeout / 3;
         let ask = |link: Arc<Link>, once: bool, more: bool| {
             let reach = if repeat || !more {
                 Duration::MAX
@@ -736,7 +756,9 @@ impl MeshClient {
     /// `append_to`'s first attempt, at `nodes[0]`, queued in that node's next frame before this
     /// returns (`Link::queue`): a writer that starts its batches in sequence sends them in it,
     /// whatever runs the tasks that wait for them. `append_started` goes on from it. None: the
-    /// node is marked down, or no connection to it opened (`append_started` tries the next).
+    /// node is marked down. A node with no connection open within a hedge delay (`Link::hedge`)
+    /// is not sent the batch: the attempt says `NotSent` at once, so `append_started` goes to the
+    /// next, and the dial goes on, to mark a node that does not take it down.
     pub async fn start_append(
         &self,
         nodes: &[usize],
@@ -748,7 +770,25 @@ impl MeshClient {
         if link.passed_over() {
             return None;
         }
-        let c = link.conn(&self.token, self.rpc_timeout, true).await.ok()?;
+        let open = link.conn.lock().clone().filter(|c| !c.is_closed());
+        let c = match open {
+            Some(c) => c,
+            None => {
+                let (l, token, t) = (link.clone(), self.token.clone(), self.rpc_timeout);
+                let dial = tokio::spawn(async move { l.conn(&token, t, true).await });
+                let hedge = link.hedge(self.hedge_after, batch.len());
+                match tokio::time::timeout(hedge, dial).await {
+                    Ok(Ok(Ok(c))) => c,
+                    // (this node is sent nothing: a frozen one must not get the batch once
+                    // it runs again)
+                    _ => {
+                        let e = NotSent(anyhow::anyhow!("no connection within {hedge:?}"));
+                        let answer = tokio::spawn(async { Attempt::Ok(Err(e.into())) });
+                        return Some(Started { node: i, answer });
+                    }
+                }
+            }
+        };
         Some(self.started(i, &link, &c, batch, copies))
     }
 
@@ -3175,6 +3215,58 @@ mod model_nodes {
         assert_eq!(c.nodes_of("s", 2).await.unwrap(), [(2, 4), (3, 5)]);
         let none = MeshClient::new(vec![dead], String::new()).unwrap();
         assert!(none.nodes_and_dedup("s", 0).await.is_err());
+    }
+
+    /// A node frozen (SIGSTOP), as `tests::frozen`.
+    fn frozen() -> Addr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        std::mem::forget(l);
+        addr
+    }
+
+    /// Why: a producer asks where its stream is before its first append. A frozen node asked
+    /// first is hedged as an append to it is, not waited for a third of the timeout.
+    #[tokio::test]
+    async fn where_a_stream_is_is_asked_of_the_next_node_within_a_hedge_delay() {
+        let says = ControlResp::Nodes {
+            nodes: vec![member(4, "")],
+            dedup: None,
+            earlier: 0,
+        };
+        let c = MeshClient::new(vec![frozen(), node(says).await], String::new());
+        let mut c = c.unwrap();
+        Arc::get_mut(&mut c).unwrap().rpc_timeout = Duration::from_secs(9);
+        let asked = tokio::time::timeout(Duration::from_secs(1), c.nodes_of("s", 0)).await;
+        assert_eq!(
+            asked.expect("waited for the frozen node").unwrap(),
+            [(1, 4)]
+        );
+    }
+
+    /// Why: an append's first attempt is queued before `start_append` returns, after a dial of
+    /// its node if none is open. A frozen node takes the dial and says nothing: it is not waited
+    /// for past a hedge delay, and is not sent the batch, which it would store when it runs again.
+    /// A node that answers the dial in time is sent it.
+    #[tokio::test]
+    async fn a_first_attempt_does_not_wait_out_the_dial_of_a_frozen_node() {
+        let live = node(ControlResp::Event { gone: false }).await;
+        let c = MeshClient::new(vec![frozen(), live], String::new());
+        let mut c = c.unwrap();
+        Arc::get_mut(&mut c).unwrap().rpc_timeout = Duration::from_secs(5);
+        let b = Bytes::from_static(b"batch");
+        let first = tokio::time::timeout(Duration::from_secs(1), c.start_append(&[0], &b, 1));
+        let first = first.await.expect("waited for the dial").unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), first.answer).await;
+        let Attempt::Ok(Err(e)) = answer.expect("queued on the frozen node").unwrap() else {
+            panic!("sent");
+        };
+        assert!(e.downcast_ref::<NotSent>().is_some(), "{e:#}");
+        // (its dial goes on: another waits for no second one)
+        assert!(c.links.read()[0].connecting.try_lock().is_err());
+        assert!(c.start_append(&[1], &b, 1).await.is_some());
     }
 
     /// Why: a request to a node that could not be dialled was sent nothing (`NotSent`, which
