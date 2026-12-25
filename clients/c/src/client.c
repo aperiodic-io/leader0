@@ -1242,6 +1242,25 @@ void l0_consumer_free(l0_consumer *r) {
 
 const l0_cursor *l0_consumer_cursor(const l0_consumer *r) { return &r->cursor; }
 
+/* The stream's nodes by the names a node has for them, comma-separated into s (cut if too long);
+ * the asked one's own, which it does not say, as this client has it. */
+static void node_names(l0_client *c, const char *stream, char *s, size_t cap) {
+    buf req = {0};
+    jdoc d;
+    size_t asked, len = 0;
+    s[0] = 0;
+    ctl_stream(&req, "nodes", stream);
+    if (control(c, l0_preferred(c, stream), &req, &d, &asked) == L0_OK) {
+        const jval *ns = json_get(&d.root, "nodes");
+        for (size_t m = 0; ns && ns->t == J_ARR && m < ns->n && len < cap; m++) {
+            const char *a = json_str(json_get(&ns->kids[m], "addr"));
+            len += (size_t)snprintf(s + len, cap - len, "%s%s", m ? ", " : "", a && a[0] ? a : c->addrs[asked]);
+        }
+        json_free(&d);
+    }
+    buf_free(&req);
+}
+
 /* Where a reader that starts at a time starts (UINT64_MAX: the end; Rust's Client::cursor_at), from
  * as many of the stream's nodes as meet every two that acknowledged a batch: one node behind, or that
  * holds nothing of the stream yet, answers a start before events logged long before that time
@@ -1254,8 +1273,34 @@ static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l
     ctl_cursor_at(&req, stream, time_ms);
     if (!its || !said || req.oom) goto done;
     readers(c, stream, l0_preferred(c, stream), its, &k, &total, NULL);
-    /* (of the stream's nodes, not of those of them this client was given) */
-    size_t need = need_of(total) < k ? need_of(total) : k;
+    /* (no node said where the stream is: the request's own error, if it failed) */
+    if (!total) {
+        buf q = {0};
+        jdoc d;
+        size_t asked;
+        ctl_stream(&q, "nodes", stream);
+        st = control(c, l0_preferred(c, stream), &q, &d, &asked);
+        buf_free(&q);
+        if (st == L0_OK) {
+            json_free(&d);
+            seterr(c, "leader0: where a reader of %s starts: no node says where the stream is", stream);
+            st = L0_IO;
+        }
+        goto done;
+    }
+    /* (of the stream's nodes, not of those of them this client was given; with none of the names its
+     * own, any address may not be the stream's) */
+    size_t need = need_of(total > k ? total : k);
+    if (k < need) {
+        char names[sizeof c->err / 2];
+        node_names(c, stream, names, sizeof names);
+        seterr(c,
+               "leader0: where a reader of %s starts needs %zu nodes, and this client was given the addresses of %zu "
+               "of the stream's: spell them as the nodes name themselves: %s",
+               stream, need, k, names);
+        st = L0_IO;
+        goto done;
+    }
     for (size_t i = 0; i < k && answered < need; i++) {
         uint8_t kind;
         bool sent;

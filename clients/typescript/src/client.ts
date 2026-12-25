@@ -503,6 +503,13 @@ export class Client {
     return { its, total, dedup, answered: true };
   }
 
+  /** The stream's nodes by the names the first node that answers from `start` has for them; its own, which it does not say, as this client has it. */
+  async names(stream: string, start: number): Promise<string[]> {
+    const { node: asked, doc } = await this.control(start, ctlStream("nodes", stream));
+    const nodes = Array.isArray(doc.nodes) ? doc.nodes : [];
+    return nodes.map((m) => (isObject(m) && typeof m.addr === "string" && m.addr) || this.#addrs[asked].text);
+  }
+
   /**
    * The newest epoch of `writer` the nodes of `stream` that answer Control::Ends name: the epoch
    * below which they take no batch of it (`Client::newest`). 0 if none answers (R18).
@@ -577,7 +584,7 @@ export class Client {
     return { cursor: found ? best : null, generation: gen };
   }
 
-  /** A group's committed position on a stream, or null if none. */
+  /** A group's committed position on a stream, or null if none. It is read from the nodes this client was given, not the stream's: give it every node. */
   async position(stream: string, group: string): Promise<Cursor | null> {
     return (await this.positionOf(stream, group)).cursor;
   }

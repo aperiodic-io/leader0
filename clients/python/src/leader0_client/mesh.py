@@ -419,9 +419,23 @@ class Mesh:
         behind, or that holds nothing of the stream yet, answers a start before events logged long
         before that time (crates/models/src/start_time.rs, rule ``quorum``)."""
         its, total, _, _ = await self._readers(stream, self.preferred(stream))
-        # (of the stream's nodes, not of those of them this client was given; 0: no node said, and it
-        # is on as many as this client's)
-        need = min(need_of(total or len(its)), len(its))
+        if not total:  # (no node said where the stream is: the request's own error, if it failed)
+            await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+            raise TransportError(f"leader0: where a reader of {stream} starts: no node says where the stream is")
+        # (of the stream's nodes, not of those of them this client was given; with none of the names
+        # its own, any address may not be the stream's)
+        need = need_of(max(total, len(its)))
+        if len(its) < need:
+            try:  # (the names only help: without them the error is this one still)
+                asked, said_of = await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+                said = (m.get("addr") if isinstance(m, dict) else None for m in said_of.get("nodes") or [])
+                names = ", ".join(str(a or self._addrs[asked].text) for a in said)
+            except Leader0Error:
+                names = "(none said)"
+            raise TransportError(
+                f"leader0: where a reader of {stream} starts needs {need} nodes, and this client was given the "
+                f"addresses of {len(its)} of the stream's: spell them as the nodes name themselves: {names}"
+            )
         req = codec.ctl_cursor_at(stream, time_ms)
         answers: list[tuple[Cursor, Cursor, Cursor]] = []
         last: Leader0Error = TransportError(f"leader0: no node answered where a start in {stream} is")

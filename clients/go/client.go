@@ -17,6 +17,7 @@ package leader0
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -1045,9 +1046,20 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (Cursor, error) {
 	start := cl.preferred(stream)
 	its, n, err := cl.nodesOf(ctx, stream, start)
+	if n == 0 { // (no node said where the stream is: an error, as Rust)
+		return nil, fmt.Errorf("leader0: where a reader of %s starts: %w", stream, cmp.Or(err, errors.New("no node says where the stream is")))
+	}
 	nodes := readers(its, err, len(cl.addrs), start)
-	n = max(n, len(nodes))                 // (the stream's, if a node said, not those of them this client has)
-	need := min(n-min(n, 2)+1, len(nodes)) // the producers' copies: two at most
+	n = max(n, len(nodes))    // (with none of its names this client's, any address may not be the stream's)
+	need := n - min(n, 2) + 1 // the producers' copies: two at most
+	if len(nodes) < need {
+		asked, r, _ := cl.control(ctx, start, control{Op: "nodes", Stream: stream})
+		names := make([]string, len(r.Nodes))
+		for i, m := range r.Nodes {
+			names[i] = cmp.Or(m.Addr, cl.addrs[asked]) // (the one asked names itself by none)
+		}
+		return nil, fmt.Errorf("leader0: where a reader of %s starts needs %d nodes, and this client was given the addresses of %d of the stream's: spell them as the nodes name themselves: %s", stream, need, len(nodes), strings.Join(names, ", "))
+	}
 	req := control{Op: "cursor_at", Stream: stream, TimeMs: &timeMs}
 	answers, err := cl.askQuorum(ctx, nodes, need, req, "cursor")
 	if err != nil {

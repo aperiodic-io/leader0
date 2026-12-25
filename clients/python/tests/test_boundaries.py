@@ -633,7 +633,7 @@ def test_the_blocking_client_passes_every_argument() -> None:
                 return [ctl({"op": "cursor", "cursor": None})]
             if op == "streams":
                 return [ctl({"op": "streams", "names": [], "more": False})]
-            return [ctl({"op": "committed"})] if op == "commit" else [ctl({"op": "nodes", "nodes": []})]
+            return [ctl({"op": "committed"})] if op == "commit" else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
         return acks_ok(n, k, b)
 
     loop = asyncio.new_event_loop()

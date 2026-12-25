@@ -146,7 +146,8 @@ class Client(Mesh):
         return Producer(self, stream, writer, _codec.epoch_now() if epoch is None else epoch, next_seq)
 
     async def position(self, stream: str, group: str) -> Cursor | None:
-        """A group's committed position on a stream: None if none."""
+        """A group's committed position on a stream: None if none. It is read from the nodes this
+        client was given, not the stream's: give it every node."""
         return (await self._position(stream, group))[0]
 
     async def rewind(self, stream: str, group: str, cursor: Cursor | None) -> None:
