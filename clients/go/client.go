@@ -521,6 +521,8 @@ type Client struct {
 	// sets them to 1.5 s and 30 s; 0 or less is that default too. Set them before the first
 	// request.
 	RPCTimeout, AppendDeadline time.Duration
+
+	detours sync.Map // preferred node -> detour (Client.from)
 }
 
 // link is a node's connection: c, read without a lock (an append queued under a producer's lock
@@ -565,6 +567,25 @@ func (cl *Client) Close() error {
 		l.mu.Unlock()
 	}
 	return nil
+}
+
+// awayFor is how long appends that begin at a node go on at the one that took one in its place,
+// before the node is tried again.
+const awayFor = 10 * time.Second
+
+type detour struct {
+	node  int
+	until time.Time
+}
+
+// from is the node an append that begins at `preferred` is sent to first: a node that did not
+// settle one lately is left for the one that did (a node cut off from its cluster answers only
+// after its timeout, if it does).
+func (cl *Client) from(preferred int) int {
+	if d, ok := cl.detours.Load(preferred); ok && time.Now().Before(d.(detour).until) {
+		return d.(detour).node
+	}
+	return preferred
 }
 
 // preferred is the node a stream's clients try first.
@@ -941,7 +962,7 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred i
 	defer cancel()
 	body := encodeAppend(copies, batch)
 	n := len(cl.addrs)
-	node := preferred % n
+	node := cl.from(preferred % n)
 	var t tries
 	for t.attempt = 1; ; t.attempt++ {
 		var f frame
@@ -952,6 +973,13 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred i
 			f, err = cl.appendOnce(ctx, node, body)
 		}
 		if done, err := t.settle(f, err); done {
+			if err == nil && t.attempt > 1 {
+				if node == preferred%n {
+					cl.detours.Delete(preferred % n)
+				} else {
+					cl.detours.Store(preferred%n, detour{node, time.Now().Add(awayFor)})
+				}
+			}
 			return err
 		}
 		if ctx.Err() != nil {
@@ -1660,7 +1688,7 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 		return
 	}
 	start := time.Now()
-	queued := cl.queueNow(node%len(cl.addrs), encodeAppend(copies, b), func(a answer) {
+	queued := cl.queueNow(cl.from(node%len(cl.addrs)), encodeAppend(copies, b), func(a answer) {
 		t := tries{attempt: 1}
 		if done, err := t.settle(a.f, a.err); done {
 			g.answered(cl, err, ch)
