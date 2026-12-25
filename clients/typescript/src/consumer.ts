@@ -164,7 +164,8 @@ async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Curs
   const { its, total } = await c.readers(stream, c.preferred(stream));
   // (of the stream's nodes, not of those of them this client was given; 0: no node said, and it is
   // on as many as this client's)
-  const need = needOf(total || its.length);
+  // (with none of the names its own, every address: any of them may not be the stream's)
+  const need = needOf(Math.max(total, its.length));
   if (its.length < need) {
     throw new TransportError(`leader0: where a reader of ${stream} starts needs ${need} nodes (the stream has ${total} nodes, and this client was given the addresses of ${its.length})`);
   }

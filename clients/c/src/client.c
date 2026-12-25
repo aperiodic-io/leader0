@@ -1255,7 +1255,7 @@ static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l
     if (!its || !said || req.oom) goto done;
     readers(c, stream, l0_preferred(c, stream), its, &k, &total, NULL);
     /* (of the stream's nodes, not of those of them this client was given) */
-    size_t need = need_of(total ? total : k);
+    size_t need = need_of(total > k ? total : k);
     if (k < need) {
         seterr(c, "leader0: a start in %s needs %zu nodes (the stream has %zu nodes, and this client was given the addresses of %zu)",
                stream, need, total, k);

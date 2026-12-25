@@ -1584,3 +1584,23 @@ def test_an_event_sent_while_a_flush_waits_is_kept_for_the_next() -> None:
             assert p.next_seq == 2
 
     run(go)
+
+
+def test_a_start_of_more_addresses_than_the_stream_has_nodes_asks_as_many_as_those() -> None:
+    """Why: nodes that name each other as this client does not match none of its addresses, so
+    every one it has is a candidate, and any of them may not be the stream's: two answers of five
+    are not enough."""
+
+    async def go() -> None:
+        def answer(n: FakeNode, k: int, body: bytes) -> Reply:
+            if json.loads(body)["op"] == "nodes":
+                return [ctl({"op": "nodes", "nodes": [{"addr": f"tcp://in:{i}"} for i in range(3)]})]
+            i = ns.index(n)
+            return [ctl({"op": "cursor", "cursor": []})] if i < 2 else [(codec.K_ERROR, b"no")]
+
+        ns = await nodes(5, answer)
+        async with client(ns) as c:
+            with pytest.raises(errors.RemoteError):
+                await c.consumer("s", None, Start.END)
+
+    run(go)

@@ -869,6 +869,11 @@ static void consumers(void) {
     l0_close(two);
     five[0]->state = 0;
     l0_client *all = client_of(five, 5, 200, 1000);
+    /* ... and a start asks as many of those five as of a stream on five: any may not be its own */
+    for (int i = 2; i < 5; i++) five[i]->state = 9;
+    CHECK(l0_consumer_open(all, "s", "g", L0_START_END, 0, &u) != L0_OK && !u);
+    five[2]->state = 0;
+    five[3]->state = five[4]->state = 8;
     REQUIRE(l0_consumer_at(all, "s", NULL, &u) == L0_OK);
     CHECK(l0_consumer_poll(u, 1 << 20, &ev) == L0_OK && ev.n == 0);
     CHECK(l0_latest(all, "s", &es) == L0_OK && es.n == 0);
@@ -932,7 +937,6 @@ static void consumers(void) {
             CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);
             l0_consumer_free(r);
         }
-        /* (a client given two of the stream's three nodes asks both) */
         fs[i]->state = 3;
         /* (no node says which are the stream's: it is on as many as the client's) */
         for (int k = 0; k < 3; k++) fs[k]->json = "{\"op\":\"none\"}";
@@ -947,6 +951,7 @@ static void consumers(void) {
         CHECK(l0_consumer_open(one, "s", "g", L0_START_TIME, 5, &r) != L0_OK && !r);
         CHECK(strstr(l0_errmsg(one), "given the addresses of 1") != NULL);
         l0_close(one);
+        /* (a client given two of the stream's three nodes asks both) */
         l0_client *two = client_of(fs, 2, 300, 1000);
         REQUIRE(l0_consumer_open(two, "s", "g", L0_START_TIME, 5, &r) == L0_OK);
         CHECK(l0_cursor_get(l0_consumer_cursor(r), "w", 1, &seq) && seq == 3);

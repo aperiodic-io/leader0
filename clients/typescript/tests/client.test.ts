@@ -770,6 +770,19 @@ describe("reads", () => {
     await assert.rejects(c.consumer("s", null, Start.committed(Start.beginning())), /group/);
   });
 
+  // Why: nodes that name each other as this client does not match none of its addresses, so every
+  // one it has is a candidate, and any of them may not be the stream's.
+  test("a start with more addresses than the stream has nodes asks as many as those", async () => {
+    const ns = await cluster(5);
+    ns.forEach((n, i) => {
+      n.handler = (r) => {
+        if (r.json?.op === "nodes") return json({ op: "nodes", nodes: [0, 1, 2].map((id) => ({ id, domain: "", addr: `tcp://in:${id}` })) });
+        return i < 2 ? json({ op: "cursor", cursor: [] }) : { kind: K.Error, body: enc.encode("no") };
+      };
+    });
+    await assert.rejects(client(ns).consumer("s", null, Start.end()), RemoteError);
+  });
+
   // Why (crates/models/src/start_time.rs, MC_start_one_node): a node that holds nothing of the
   // stream, or not its last batches, answers a time with less than the others, and a reader that
   // asked it alone read events logged before that time. Enough of the stream's nodes are asked and

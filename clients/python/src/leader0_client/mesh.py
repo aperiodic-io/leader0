@@ -421,7 +421,7 @@ class Mesh:
         its, total, _, _ = await self._readers(stream, self.preferred(stream))
         # (of the stream's nodes, not of those of them this client was given; 0: no node said, and it
         # is on as many as this client's)
-        need = need_of(total or len(its))
+        need = need_of(max(total, len(its)))  # (with none of the names its own: any may not be the stream's)
         if len(its) < need:
             raise TransportError(
                 f"leader0: where a reader of {stream} starts needs {need} nodes (the stream has {total} nodes, "
