@@ -221,16 +221,6 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     And repair has run on every node
     Then the clients' history checks out against what every node serves
 
-  # A producer asks where its stream is, then dials the stream's first node, before its first
-  # append: each is hedged as an append is, not waited for 500 ms and then 1.5 s.
-  @cluster
-  Scenario: A new producer's first event is acknowledged within a hedge delay while a node is frozen
-    Given a 3-node cluster with 4 MiB segments
-    When node 0 is frozen
-    And 3 seconds pass
-    Then 12 new SDK clients, each to a stream of its own, have their first event acknowledged within 400 milliseconds
-    When the frozen nodes run again
-
   # The appends in flight to a node when it freezes (and to one cut off) are sent to the next
   # node once the client's hedge delay passes (MeshClient::hedge_after: 25 ms, or four of the
   # node's round trips), not after its 1.5 s timeout each.

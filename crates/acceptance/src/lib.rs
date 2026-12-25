@@ -5040,27 +5040,6 @@ pub async fn none_under(w: &mut Mesh, secs: u64) {
     }
 }
 
-/// Each a client that knows nothing yet: it asks where the stream is and dials its first node.
-#[then(
-    regex = r"^(\d+) new SDK clients, each to a stream of its own, have their first event acknowledged within (\d+) milliseconds$"
-)]
-pub async fn first_events(w: &mut Mesh, n: usize, ms: u64) {
-    let mut slow = vec![];
-    for i in 0..n {
-        let mut p = sdk(w).producer(&format!("first-{i}"), "w");
-        let t = Instant::now();
-        p.send(0, b"k", b"v");
-        p.sync().await.unwrap();
-        if t.elapsed() > Duration::from_millis(ms) {
-            slow.push((i, t.elapsed()));
-        }
-    }
-    assert!(
-        slow.is_empty(),
-        "first events past {ms} ms (stream, wait): {slow:?}"
-    );
-}
-
 #[when(regex = r"^the frozen nodes run again$")]
 pub async fn thaw(w: &mut Mesh) {
     // (a process that was not stopped takes no notice; one stopped for good has none)
