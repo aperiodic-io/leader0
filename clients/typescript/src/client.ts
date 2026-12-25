@@ -365,7 +365,7 @@ export class Client {
       if (out !== undefined) {
         if (out === null && (passed || t.attempt > 1)) {
           if (node % n === home) this.#detours.delete(home);
-          else this.#detours.set(home, { node: node % n, until: performance.now() + AWAY_FOR_MS });
+          else if (this.from(home) !== node % n) this.#detours.set(home, { node: node % n, until: performance.now() + AWAY_FOR_MS });
         }
         return out;
       }

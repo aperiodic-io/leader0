@@ -2,6 +2,7 @@ package leader0
 
 import (
 	"context"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,5 +136,35 @@ func TestAProducerChangesNodesOnlyWithNothingInFlight(t *testing.T) {
 	send("three")
 	if err := <-ch; err != nil || atSecond.Load() != 1 {
 		t.Fatalf("%v: %d batches at the node that took the last one", err, atSecond.Load())
+	}
+}
+
+// Why: a producer whose node cannot be reached must not wait it out with every batch for as long
+// as its sends overlap.
+func TestABusyProducerLeavesAnUnreachableNode(t *testing.T) {
+	mute, err := net.Listen("tcp", "127.0.0.1:0") // (accepted by the kernel, never answered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mute.Close()
+	b, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) { return kindAck, ackOK, true })
+	cl, err := Connect([]string{"tcp://" + mute.Addr().String(), b}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	cl.RPCTimeout = 200 * time.Millisecond
+	g := gate{busy: 1} // one batch of its stays unanswered throughout
+	ch := make(chan error, 1)
+	for _, batch := range []string{"one", "two"} {
+		g.mu.Lock()
+		g.send(cl, 0, 1, []byte(batch), ch)
+		g.mu.Unlock()
+		if err := <-ch; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if g.at != 1 {
+		t.Fatalf("still sending at node %d", g.at)
 	}
 }

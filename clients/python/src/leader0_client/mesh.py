@@ -299,7 +299,7 @@ class Mesh:
                 if out is None and (passed or t.attempt > 1):
                     if node % n == home:
                         self._detours.pop(home, None)
-                    else:
+                    elif self._from(home) != node % n:  # (set once for its time, not renewed)
                         self._detours[home] = (node % n, loop.time() + AWAY_FOR)
                 return out
             if loop.time() >= deadline:

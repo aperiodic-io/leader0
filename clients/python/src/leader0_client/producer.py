@@ -69,6 +69,7 @@ class Producer:
         self._asked = False
         self._home = c.preferred(stream)
         self._at = self._home  # the node the connection is to
+        self._failed = False
         self._copies = c._copies(0)
 
     @property
@@ -186,7 +187,8 @@ class Producer:
             if not any(x.fut is not None for x in self._flights):
                 self._link.close()
                 self._link = None
-            elif node != self._home:
+                self._failed = False
+            elif self._failed and node != self._home:
                 return
         if self._link is None or self._link.dead is not None:
             self._at = node
@@ -222,6 +224,7 @@ class Producer:
                 settled, out = c._settle(f.tries, None, kind, ack)
                 if settled:
                     return await self._done(out)
+                self._failed = True  # (a batch of its own did not settle where it sends)
         if loop.time() >= f.deadline:
             # (never answered on the window: unknown at its deadline, sent again by the next sync)
             f.deadline = loop.time() + c.append_deadline

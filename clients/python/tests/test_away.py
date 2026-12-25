@@ -94,9 +94,10 @@ def test_a_producer_leaves_a_node_that_stops_saying_what_became_of_its_batches()
     run(body)
 
 
-def test_a_batch_behind_one_in_flight_is_not_sent_at_another_node() -> None:
-    """Why: a writer's batches leave in sequence: with one unanswered on a connection, the next
-    does not overtake it on another because some other append has left the node since."""
+def test_a_healthy_producer_keeps_sending_when_another_append_leaves_its_node() -> None:
+    """Why: a writer's batches leave in sequence and without waiting for each other: one unanswered
+    append of some other writer must neither move a producer past its own batches in flight nor
+    make it wait for them."""
 
     async def body() -> None:
         ns = [await FakeNode(acks_ok).start(), await FakeNode(acks_ok).start()]
@@ -109,9 +110,8 @@ def test_a_batch_behind_one_in_flight_is_not_sent_at_another_node() -> None:
         p.send(1, b"", b"x")
         await p.flush()
         await asyncio.sleep(0.05)
-        assert not ns[1].of(codec.K_APPEND), "overtook"
+        assert (len(ns[0].of(codec.K_APPEND)), len(ns[1].of(codec.K_APPEND))) == (2, 0)
         await p.sync()
-        assert len(ns[1].of(codec.K_APPEND)) == 1
         await p.close()
         await c.close()
         for n in ns:

@@ -1415,9 +1415,10 @@ static void a_producer_leaves_the_node_that_stops_saying(void) {
     l0_close(c);
 }
 
-/* Why: a writer's batches leave in sequence: with one unanswered on a connection, the next does
- * not overtake it on another because some other append has left the node since. */
-static void a_batch_behind_one_in_flight_is_not_sent_elsewhere(void) {
+/* Why: a writer's batches leave in sequence and without waiting for each other: one unanswered
+ * append of some other writer must neither move a producer past its own batches in flight nor
+ * make it wait for them. */
+static void a_healthy_producer_keeps_sending_when_another_append_leaves_its_node(void) {
     fake *fs[2] = {fake_new(acks_until_cut), fake_new(acks_ok)};
     fs[0]->state = 2;
     l0_client *c = client_of(fs, 2, 500, 5000);
@@ -1429,15 +1430,15 @@ static void a_batch_behind_one_in_flight_is_not_sent_elsewhere(void) {
     CHECK(l0_append(c, s, "w", 1, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OK && fs[1]->appends == 1);
     PUT();
     nanosleep(&(struct timespec){0, 50000000}, NULL);
-    CHECK(fs[1]->appends == 1); /* (not overtaken) */
-    CHECK(l0_producer_sync(p) == L0_OK && fs[1]->appends == 3 && fs[0]->appends == 2);
+    CHECK(fs[0]->appends == 3 && fs[1]->appends == 1);
+    CHECK(l0_producer_sync(p) == L0_OK);
     l0_producer_free(p);
     l0_close(c);
 }
 
 int main(void) {
     a_producer_leaves_the_node_that_stops_saying();
-    a_batch_behind_one_in_flight_is_not_sent_elsewhere();
+    a_healthy_producer_keeps_sending_when_another_append_leaves_its_node();
     connect_and_hello();
     appends_go_on_at_the_node_that_took_the_last_one();
     follows();

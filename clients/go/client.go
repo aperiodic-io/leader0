@@ -986,7 +986,9 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 				if node == preferred%n {
 					cl.detours.Delete(preferred % n)
 				} else {
-					cl.detours.Store(preferred%n, detour{node, time.Now().Add(awayFor)})
+					if cl.from(preferred%n) != node { // (set for its time once, not renewed by each batch)
+						cl.detours.Store(preferred%n, detour{node, time.Now().Add(awayFor)})
+					}
 				}
 			}
 			return err
@@ -1699,8 +1701,12 @@ type held struct {
 // TestAWritersBatchesReachTheNodeInSequenceOrder). The connection's reader takes its answer: a
 // goroutine only for the attempts after one that did not settle it.
 func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) {
-	if home := node % len(cl.addrs); g.busy == 0 || g.passed || g.home != home {
+	// (passed stays till nothing is unanswered: a batch sent before the detour is stored must not
+	// leave the gate on the node that just failed)
+	if home := node % len(cl.addrs); g.busy == 0 || g.home != home {
 		g.home, g.at, g.passed = home, cl.from(home), false
+	} else if g.passed {
+		g.at = cl.from(home)
 	}
 	at := g.at
 	g.busy++
@@ -1723,6 +1729,8 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 		}()
 	})
 	if !queued {
+		// (no open link: each goes by its own goroutine, in no order, and may not reach the node)
+		g.passed = true
 		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, nil), ch) }()
 	}
 }

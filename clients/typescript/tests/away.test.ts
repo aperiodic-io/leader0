@@ -69,7 +69,7 @@ test("a producer sends nothing back to the node it left, and nothing overtakes",
   c.close();
 });
 
-test("a batch behind one in flight is not sent at another node", async () => {
+test("a healthy producer keeps sending when another append leaves its node", async () => {
   const first = await FakeNode.start(() => undefined);
   const well = await FakeNode.start(() => ({ kind: K.Ack, body: ack(0) }));
   nodes.push(first, well);
@@ -84,8 +84,7 @@ test("a batch behind one in flight is not sent at another node", async () => {
   p.send(1n, "", "x");
   await p.flush();
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal(well.of(K.Append).length, before, "overtook");
+  assert.deepEqual([first.of(K.Append).length, well.of(K.Append).length], [3, before], "held or moved");
   await p.sync();
-  assert.equal(first.of(K.Append).length, 2, "sent back");
   c.close();
 });

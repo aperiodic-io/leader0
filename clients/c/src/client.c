@@ -567,7 +567,8 @@ static l0_status append_from(l0_client *c, size_t node, const buf *body, tries *
         bool sent;
         l0_status st = call(c, node % c->n, K_APPEND, body->p, body->len, &kind, &resp, &sent);
         if (settle(c, t, st, sent, kind, resp.p, resp.len, &out)) {
-            if (out == L0_OK && (passed || t->attempt > 1))
+            /* (set once for its time: a batch the node in its place takes does not renew it) */
+            if (out == L0_OK && (passed || t->attempt > 1) && (node % c->n == home || from_node(c, home) != node % c->n))
                 c->detours[home] = (struct detour){node % c->n, node % c->n == home ? 0 : now_ms() + AWAY_FOR_MS};
             break;
         }
@@ -727,6 +728,7 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
 struct l0_producer {
     l0_client *c;
     size_t at; /* the node `pk` is to */
+    bool failed; /* a batch of its own did not settle there */
     char *stream, *writer;
     uint64_t epoch, next;
     l0_codec codec;
@@ -967,6 +969,7 @@ static l0_status settle_oldest(l0_producer *p) {
         f->on_pk = f->acked = false;
         if (!bad && settle_ack(c, &f->t, f->ack, &out)) goto settled;
         if (bad) seterr(c, "leader0: %s: a bad ack", c->addrs[p->home]);
+        p->failed = true;
     }
     if (now_ms() >= f->deadline) {
         /* (never answered on the window: unknown at its deadline, sent again by the next sync) */
@@ -998,7 +1001,8 @@ static void launch(l0_producer *p, struct flight *f) {
         if (!waiting) {
             conn_free(p->pk);
             p->pk = NULL;
-        } else if (node != p->home) {
+            p->failed = false;
+        } else if (p->failed && node != p->home) {
             return;
         }
     }
