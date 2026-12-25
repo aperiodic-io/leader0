@@ -3,7 +3,8 @@
 Status: proposed; the owner's decisions are [recorded](#decisions) (2026-12-23). Nothing here is
 built unless it says so. Line numbers are of `77dc67c`
 (2026-12-23). No benchmark was run for this plan: a number is from the code, from the docs, or
-marked *estimate*.
+marked *estimate*. The engine it plans for is to be replaced ([cell.md](cell.md)), so what is not
+built here waits, to be planned again on the new one.
 
 [scale-out.md](scale-out.md) is about a cluster with many nodes. This is about one node with many
 cores, disks and streams, and about the costs outside that proposal that still grow with the

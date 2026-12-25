@@ -2,7 +2,8 @@
 
 Status: approved, 2026-12-23 ([Decisions](#decisions)). PRs 1, 2 and 15 are built. Lines are of `95ba370`. Every number is
 measured, with its command [below](#how-it-was-measured), unless marked *code* (read, not run) or
-*estimate*.
+*estimate*. The engine it plans for is to be replaced ([cell.md](cell.md)), so what is not built here
+waits, to be planned again on the new one.
 
 [node-scale-up.md](node-scale-up.md) is about a node with more cores and disks,
 [scale-out.md](scale-out.md) about a cluster with more nodes. This is about a node with more
