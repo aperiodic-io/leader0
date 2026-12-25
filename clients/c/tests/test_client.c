@@ -1358,8 +1358,31 @@ static void follows(void) {
     l0_close(c);
 }
 
+/* Why: a node cut off from its cluster, which its clients still reach, takes each append and
+ * answers nothing, or that it does not know, only after its timeout. Appends that begin at it
+ * must not each wait that out: the node that took one last takes the next. */
+static void appends_go_on_at_the_node_that_took_the_last_one(void) {
+    handler cut[2] = {hangs, acks_unknown};
+    for (size_t k = 0; k < 2; k++) {
+        fake *fs[2] = {fake_new(cut[k]), fake_new(acks_ok)};
+        l0_client *c = client_of(fs, 2, 100, 2000);
+        char s[32];
+        strcpy(s, stream_at(c, 0));
+        for (uint64_t i = 0; i < 3; i++) CHECK(l0_append(c, s, "w", 1, i, &EV, 1, L0_CODEC_NONE, 1) == L0_OK);
+        CHECK(fs[0]->appends == 1 && fs[1]->appends == 3);
+        l0_batch_in b = {s, "a", 1, 0, &EV, 1, L0_OK};
+        CHECK(l0_append_many(c, &b, 1, L0_CODEC_NONE, 1) == L0_OK && fs[0]->appends == 1);
+        l0_producer *p;
+        CHECK(l0_producer_new(c, s, "p", &p) == L0_OK && l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_sync(p) == L0_OK && fs[0]->appends == 1);
+        l0_producer_free(p);
+        l0_close(c);
+    }
+}
+
 int main(void) {
     connect_and_hello();
+    appends_go_on_at_the_node_that_took_the_last_one();
     follows();
     owners();
     own_past_a_fence();
