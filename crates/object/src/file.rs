@@ -909,9 +909,23 @@ mod model_durable {
     #[test]
     fn a_directory_that_cannot_be_opened_is_not_synced() {
         let gone = std::path::Path::new("/nothing/here");
-        // (and says that nothing was tried)
-        assert!(is_not_synced(&Fsync(true).dir(gone).unwrap_err()));
+        // (and says that nothing was tried, and why)
+        let e = Fsync(true).dir(gone).unwrap_err();
+        assert!(is_not_synced(&e));
+        let why = File::open(gone).unwrap_err().to_string();
+        assert_eq!(e.to_string(), why);
         assert!(Fsync(false).dir(gone).is_ok());
+    }
+
+    /// Why ("Ack means durable"): a PUT's bytes are synced by the machine's fsync, so what it
+    /// refuses fails the PUT. Linux refuses one of `/dev/null`; compared with the call itself,
+    /// which a run that skips syncs answers too.
+    #[test]
+    fn a_file_is_synced_by_the_machine_s_fsync() {
+        let null = File::open("/dev/null").unwrap();
+        let ours = Fsync(true).file(&null).map_err(|e| e.kind());
+        assert_eq!(ours, null.sync_all().map_err(|e| e.kind()));
+        assert!(Fsync(false).file(&null).is_ok());
     }
 
     /// Why: a PUT answered is stored: a file where a directory should be is none, and a new

@@ -239,6 +239,27 @@ pub fn cases() -> Vec<Case> {
 mod tests {
     use super::*;
 
+    /// Why: a read that cannot open the directory tried no sync and put nothing there: only a
+    /// PUT has a name of its own to take back.
+    #[test]
+    fn only_a_put_takes_its_name_back() {
+        let m = FileStore {
+            settle: true,
+            refuse: true,
+            locked: true,
+            take_back: true,
+            keep: false,
+        };
+        let mut s = m.init()[0];
+        (s.there, s.dirty) = (true, true);
+        for (who, stays) in [(Who::Put, false), (Who::Read, true)] {
+            let mut out = Vec::new();
+            m.fsync(&s, who, &mut out);
+            let unopened = out.last().unwrap();
+            assert_eq!(unopened.there, stays);
+        }
+    }
+
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
         for c in cases().into_iter().filter(|c| !c.nightly) {
