@@ -8,7 +8,8 @@ mod clock;
 pub mod control;
 pub mod cursor;
 pub mod import;
-#[cfg(feature = "serve")]
+// (under test always: `cargo test -p leader0-wire` and a mutant's run have its tests)
+#[cfg(any(test, feature = "serve"))]
 pub mod keys;
 pub mod owned;
 pub mod placement;

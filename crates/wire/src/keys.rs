@@ -181,9 +181,8 @@ mod props {
                     let text = std::fs::read_to_string(&p).unwrap_or_default();
                     for name in ["constant_time_eq", "parse_key"] {
                         let defined = text.lines().filter(|l| {
-                            let l = l.trim_start();
-                            l.starts_with(&format!("pub fn {name}("))
-                                || l.starts_with(&format!("fn {name}("))
+                            (l.split_once(&format!("fn {name}(")))
+                                .is_some_and(|(before, _)| !before.contains(['"', '/', '`']))
                         });
                         let at = p.strip_prefix(&root).unwrap().to_owned();
                         found.extend(defined.map(|_| (name, at.clone())));

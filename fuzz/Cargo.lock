@@ -1254,6 +1254,7 @@ dependencies = [
  "futures",
  "lz4_flex",
  "parking_lot",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
