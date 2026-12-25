@@ -1,15 +1,15 @@
 //! Placement groups (`Rules::groups`, scheme 3) as an operator gives them with `leader0-node
 //! place`, and where the streams then are.
 
-use leader0_acceptance::*;
-use leader0_cluster::placement::group_of;
-use leader0_cluster::proto::{Control, ControlResp, Group, Member, Rules};
+use crate::*;
+use leader0_wire::placement::group_of;
+use leader0_wire::proto::{Control, ControlResp, Group, Member, Rules};
 use std::collections::BTreeSet;
 
 /// The nodes a scenario names in groups 0 and 1, as an operator's file lists them.
 fn grouped(w: &Mesh, zero: &str, one: &str) -> serde_json::Value {
     let of = |ids: &str, group: u32| {
-        let mut nodes = members(w, leader0_acceptance::ids(ids).into_iter());
+        let mut nodes = members(w, crate::ids(ids).into_iter());
         for n in nodes.as_array_mut().unwrap() {
             n["group"] = group.into();
         }
@@ -194,9 +194,7 @@ pub async fn nodes_refuse_scheme(w: &mut Mesh) {
 
 #[then(regex = r"^within (\d+) seconds every node up goes by list (\d+), of nodes ([\d, and]+)$")]
 pub async fn goes_by_nodes(w: &mut Mesh, secs: u64, version: u64, nodes: String) {
-    let want: Vec<u32> = (leader0_acceptance::ids(&nodes).iter())
-        .map(|&i| i as u32)
-        .collect();
+    let want: Vec<u32> = (crate::ids(&nodes).iter()).map(|&i| i as u32).collect();
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let mut lists = vec![];
@@ -218,7 +216,7 @@ pub async fn goes_by_nodes(w: &mut Mesh, secs: u64, version: u64, nodes: String)
 fn in_zones(w: &Mesh, zones: &[(&str, &str)]) -> serde_json::Value {
     let mut out = vec![];
     for (zone, ids) in zones {
-        let mut nodes = members(w, leader0_acceptance::ids(ids).into_iter());
+        let mut nodes = members(w, crate::ids(ids).into_iter());
         for n in nodes.as_array_mut().unwrap() {
             n["domain"] = format!("{zone}/rack-{}", n["id"]).into();
             n["group"] = 0.into();

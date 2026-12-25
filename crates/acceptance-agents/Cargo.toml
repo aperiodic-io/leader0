@@ -10,7 +10,6 @@ publish = false
 
 [dev-dependencies]
 leader0-acceptance = { path = "../acceptance" }
-leader0-cluster = { path = "../cluster", features = ["export"] }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
 leader0-gateway = { path = "../gateway" }

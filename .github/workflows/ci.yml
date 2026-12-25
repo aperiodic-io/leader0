@@ -46,7 +46,7 @@ jobs:
       - run: scripts/locks.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # (`test = false` keeps the acceptance suites out of `--all-targets`)
-      - run: cargo clippy -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings
+      - run: cargo clippy -p leader0-acceptance -p leader0-acceptance-agents --test acceptance -- -D warnings
       - run: scripts/shipped-features.sh
       - if: ${{ !cancelled() }}
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2
@@ -306,15 +306,15 @@ jobs:
         run: go test -race ./...
 
   # The acceptance scenarios, a suite a job:
-  # - node: crates/cluster/tests/acceptance/features against the one-node binary (`@node`,
-  #   `@community`), built with its test hooks, as the cluster's is in its test build: the
+  # - node: crates/acceptance/features against the one-node binary (`@node`,
+  #   `@community`), built with its test hooks, as the cluster's is: the
   #   scenarios' faults, `LEADER0_PANIC_AT`; a release builds it without. `enterprise` and `export`
   #   as the release's build has them, from leader0-cluster's;
   # - cluster: the same features against the cluster's binary (`@cluster`, `@core`);
   # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`, and
   #   `leader0-node-core-agents` for the `@cluster` ones.
   # Not the scenarios that need a cgroup or minutes (`@memory`, `@nightly`, `@stress`): scale.yml,
-  # by hand, runs leader0-cluster's. Nor these, which no job runs: `@disk` (it compares two
+  # by hand, runs Core's. Nor these, which no job runs: `@disk` (it compares two
   # writers' rates on a disk of their own, and a runner's is shared), `@upgrade` (there is no
   # rolling upgrade to keep before v1.0) and the agents' one `@nightly`.
   acceptance:

@@ -16,8 +16,8 @@ allow = [
 ]
 # the unpublished crates (`publish = false`)
 private = { ignore = true }
-# cucumber's macros (BlueOak-1.0.0, a permissive licence): the acceptance suite's step library,
-# leader0-cluster's `acceptance` feature, which only its tests and a build's own suite turn on
+# cucumber's macros (BlueOak-1.0.0, a permissive licence): the acceptance suites' step library
+# (crates/acceptance), in no build that ships
 exceptions = [
   { allow = ["BlueOak-1.0.0"], crate = "synthez" },
   { allow = ["BlueOak-1.0.0"], crate = "synthez-codegen" },

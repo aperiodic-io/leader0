@@ -1,7 +1,7 @@
 //! What a node says of the nodes it settled without (`leader0_settled_without`:
 //! docs/runbooks/replace-a-node.md).
 
-use leader0_acceptance::*;
+use crate::*;
 
 #[then(
     regex = r"^node (\d+)'s metrics say it settled without (?:nodes? ([\d, and]+)|no node), within (\d+) seconds$"

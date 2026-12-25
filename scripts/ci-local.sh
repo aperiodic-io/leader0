@@ -44,7 +44,7 @@ lint() {
   cargo fmt --all --check &&
     scripts/locks.sh &&
     cargo clippy --locked --workspace --all-targets -- -D warnings &&
-    cargo clippy --locked -p leader0-cluster -p leader0-acceptance-agents --test acceptance -- -D warnings &&
+    cargo clippy --locked -p leader0-acceptance -p leader0-acceptance-agents --test acceptance -- -D warnings &&
     scripts/shipped-features.sh &&
     if command -v cargo-deny > /dev/null; then cargo deny check advisories bans licenses sources; else echo "note: no cargo-deny, CI runs it"; fi
 }
@@ -208,7 +208,7 @@ STUB
   has "$(cat "$t/ran")" "TMPDIR=$t/w/target/ci-local/tmp"; [ ! -e "$t/w/target/ci-local/tmp" ] || { echo "FAIL the temp directory stayed"; exit 1; }
   has "$(cat "$t/ran")" "nextest --locked -p leader0-a"
   has "$(cat "$t/ran")" "acceptance.py x.feature"
-  has "$(cat "$t/ran")" "clippy --locked -p leader0-cluster -p leader0-acceptance-agents --test acceptance"
+  has "$(cat "$t/ran")" "clippy --locked -p leader0-acceptance -p leader0-acceptance-agents --test acceptance"
   # (the disk's own tests keep their fsync; CI's filters are read, not empty)
   hasnt "$(grep 'and (package(leader0-storage)' "$t/ran")" nosync
   has "$(grep 'and not (package(leader0-storage)' "$t/ran")" nosync

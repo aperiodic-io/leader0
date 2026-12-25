@@ -2,9 +2,8 @@
 //! archives it to its tenant's destination as an operator configures them, and an empty
 //! cluster is restored from the stores alone with the operator's commands.
 
-pub use leader0_acceptance::archive::{gauge, reconfigure, series, start_all, up};
-use leader0_acceptance::*;
-use leader0_cluster as _;
+pub use crate::archive::{gauge, reconfigure, series, start_all, up};
+use crate::*;
 use std::collections::BTreeMap;
 
 pub fn store(w: &Mesh) -> PathBuf {
@@ -28,7 +27,7 @@ pub async fn archived_cluster(
     two: String,
 ) {
     let none = String::new;
-    leader0_acceptance::cluster(
+    crate::cluster(
         w,
         n,
         seg_mb,
@@ -55,7 +54,7 @@ pub async fn archived_cluster(
         "compact_grace_ms": 1000,
     });
     if to == "the S3 stand-in" {
-        archive = leader0_acceptance::tiered::s3_store(w, &store(w), archive).await;
+        archive = crate::tiered::s3_store(w, &store(w), archive).await;
     }
     for name in [one, two].iter().filter(|n| !n.is_empty()) {
         std::fs::create_dir_all(dest(w, name)).unwrap();
@@ -225,7 +224,7 @@ pub struct Packed {
 /// The live chunks of each writer log under a destination's directory (or a scope of it), in
 /// order, by the packs' indexes and marks as a restore judges them (`Stored::dead`).
 pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
-    use leader0_cluster::archive::{Entry, Held, Stored, pack_index};
+    use leader0_node::archive::{Entry, Held, Stored, pack_index};
     let (mut packs, mut dirs) = (vec![], vec![dir.to_path_buf()]);
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -420,8 +419,7 @@ pub async fn taken_over(w: &mut Mesh, secs: u64) {
 
 #[when(regex = r#"^the operator archives tenant "(\w+)" to destination "(\w+)"$"#)]
 pub async fn archive_to(w: &mut Mesh, tenant: String, name: String) {
-    let (ok, said) =
-        leader0_acceptance::operator(w, &["tenant", "--id", &tenant, "--archive", &name]).await;
+    let (ok, said) = crate::operator(w, &["tenant", "--id", &tenant, "--archive", &name]).await;
     assert!(ok, "{said}");
 }
 
@@ -462,7 +460,7 @@ pub async fn holds_only(w: &mut Mesh, name: String, tenant: String) {
     let files: Vec<&Packed> = by_log.values().flatten().collect();
     let stored: u64 = files.iter().map(|c| c.len).sum();
     let named: u64 = files.iter().map(|c| c.to - c.from).sum();
-    let one = leader0_acceptance::tenant_batch(&format!("{tenant}/session-1"), 0, 500).len() as u64;
+    let one = crate::tenant_batch(&format!("{tenant}/session-1"), 0, 500).len() as u64;
     println!(
         "      ({named} batches of {} bytes; {} chunks of {stored} bytes, {:.3} of one copy)",
         named * one,
@@ -554,14 +552,14 @@ pub async fn restore_cluster(
     restore_nodes(w, &more).await;
     if early {
         // (the operator has given the new cluster a tenant of its own meanwhile)
-        let (ok, said) = leader0_acceptance::operator(w, &["tenant", "--id", "early"]).await;
+        let (ok, said) = crate::operator(w, &["tenant", "--id", "early"]).await;
         assert!(ok, "{said}");
     }
     let config = w.root().join("node-0.json");
     let mut args = vec!["restore-tenants", "--config", config.to_str().unwrap()];
     args.extend(more);
     args.extend(from.iter().flat_map(|f| ["--from", *f]));
-    let (ok, said) = leader0_acceptance::operator(w, &args).await;
+    let (ok, said) = crate::operator(w, &args).await;
     // A run whose answer was lost after its commit is sent again (by `operator`, or by the
     // command itself to the next node), and the second time is refused what the first did:
     // the tenant exists, or was deleted. That is a restore done, which is what the nodes
@@ -587,7 +585,7 @@ pub async fn tenants_of(w: &Mesh, i: usize) -> Vec<(String, usize)> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match w.client().control(i, &q).await {
-            Err(e) if leader0_acceptance::timed_out(&e) && Instant::now() < deadline => {}
+            Err(e) if crate::timed_out(&e) && Instant::now() < deadline => {}
             Ok(leader0_wire::proto::ControlResp::Tenants { tenants }) => return tenants,
             other => panic!("node {i}: {other:?}"),
         }
@@ -618,7 +616,7 @@ pub async fn append_known(
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match w.client().append(i, bytes, copies).await {
-            Err(e) if leader0_acceptance::timed_out(&e) && Instant::now() < deadline => {}
+            Err(e) if crate::timed_out(&e) && Instant::now() < deadline => {}
             Ok(r) if r.ack.status == AckStatus::Unknown && Instant::now() < deadline => {}
             r => return r,
         }
@@ -754,7 +752,7 @@ pub async fn retry_is_a_duplicate(w: &mut Mesh) {
         // (refused: a node's word, not a call that went unanswered)
         let refused = match &r {
             Ok(r) => !r.ack.is_success() && r.ack.status != AckStatus::Unknown,
-            Err(e) => !leader0_acceptance::timed_out(e),
+            Err(e) => !crate::timed_out(e),
         };
         assert!(refused, "other bytes as {:?}: {r:?}", b.id);
     }
@@ -767,10 +765,10 @@ pub async fn retry_is_a_duplicate(w: &mut Mesh) {
 pub async fn key_reads(w: &mut Mesh, key: String, n: usize, stream: String) {
     // (a node takes a key once it has confirmed its copy of the control plane: seconds)
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mc = leader0_acceptance::key_client(w, &key);
+    let mc = crate::key_client(w, &key);
     for node in 0..w.n {
         loop {
-            let got = leader0_acceptance::tenant_read(&mc, node, &stream).await;
+            let got = crate::tenant_read(&mc, node, &stream).await;
             if got.as_ref().is_ok_and(|g| g.len() == n) {
                 break;
             }

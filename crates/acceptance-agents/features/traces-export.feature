@@ -1,6 +1,6 @@
 @export @otlp
 Feature: What a tenant sends the gateway is exported as it sent it, its traces as tables
-  A node's derived export (crates/cluster/tests/acceptance/features/export.feature) holds a class's events as
+  A node's derived export (crates/acceptance/features/export.feature) holds a class's events as
   the tenant sent them, though the gateway stores them encoded. Spans the gateway stored can be
   exported as an `otel_traces` table, which DuckDB queries by trace id and service name: every
   attribute a map (a convention's typed), events and links as columns, and log records found
