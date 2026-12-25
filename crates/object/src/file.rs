@@ -1,8 +1,11 @@
 //! A directory as a store (`file:///dir`): a name's parts are its directories and file. A PUT
 //! writes aside, syncs, renames (or links, create-only) into place and syncs the directory, so
-//! that an answer means stored. A name is in its directory before that sync, so a read syncs
-//! the directory of what it found before it answers: what another PUT, or a process that died,
-//! left there is not yet on disk.
+//! that an answer means stored. A name is in its directory before that sync, so a GET, a list
+//! and "already there" sync the directory of what they found before they answer: what another
+//! PUT, or a process that died, left there is not yet on disk. A ranged GET reads what one of
+//! those has answered for, and syncs nothing. The rules, and what each is for: the model
+//! `FileStore` (`crates/models/src/file_store.rs`): `settle`, `refuse`, `locked`, `take_back`,
+//! `keep`.
 
 use crate::path::Path;
 use crate::time::Time;
@@ -16,14 +19,24 @@ use std::sync::{Arc, Mutex};
 
 const STORE: &str = "file";
 
-/// Each directory whose entry in its parent was synced (true), or whose own sync failed
-/// (false): nothing at or under one is answered for again until the node restarts.
-type Synced = Mutex<HashMap<PathBuf, bool>>;
+/// What a process holds of its directories' syncs.
+#[derive(Debug, Default)]
+struct Synced {
+    /// Each directory whose entry in its parent was synced (true), or whose own sync failed
+    /// (false): nothing at or under one is answered for again until the node restarts.
+    dirs: Mutex<HashMap<PathBuf, bool>>,
+    /// A directory's lock, held while it is synced and what came of it noted: the kernel
+    /// reports a failed sync once, so a second one beside it would succeed.
+    syncing: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone)]
 pub struct LocalFileSystem {
     root: PathBuf,
-    fsync: bool,
     disk: Arc<dyn Disk>,
     synced: Arc<Synced>,
 }
@@ -84,6 +97,10 @@ fn not_synced(e: std::io::Error) -> std::io::Error {
     std::io::Error::new(e.kind(), NotSynced(e))
 }
 
+fn is_not_synced(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<NotSynced>())
+}
+
 /// The machine's, or none for a store that syncs nothing.
 #[derive(Debug)]
 struct Fsync(bool);
@@ -104,13 +121,9 @@ impl Disk for Fsync {
     }
 }
 
-fn held(synced: &Synced) -> std::sync::MutexGuard<'_, HashMap<PathBuf, bool>> {
-    synced.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// An error if a sync of `dir`, or of a directory above it, failed.
 fn refused(dir: &std::path::Path, synced: &Synced) -> std::io::Result<()> {
-    let held = held(synced);
+    let held = locked(&synced.dirs);
     match dir.ancestors().find(|a| held.get(*a) == Some(&false)) {
         Some(at) => {
             let why = format!("{}: its directory sync failed", at.display());
@@ -121,32 +134,31 @@ fn refused(dir: &std::path::Path, synced: &Synced) -> std::io::Result<()> {
 }
 
 /// Syncs `dir`. A sync that failed is never tried again ("Never retry an fsync and then ack"):
-/// the directory is refused from then on. `others`: a directory this PUT did not fill, which
-/// may be one that cannot be opened or synced at all (a mount point, a directory the node may
-/// only pass through), is passed over.
+/// the directory is refused from then on. `others`: a directory above an object's, found
+/// there, may be one that cannot be opened or synced at all (a mount point, a directory the
+/// node may only pass through), and is passed over; an object's own never is.
 fn sync_dir(
     dir: &std::path::Path,
     synced: &Synced,
     sync: &dyn Fn(&std::path::Path) -> std::io::Result<()>,
     others: bool,
 ) -> std::io::Result<()> {
-    use std::io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+    let one = locked(&synced.syncing)
+        .entry(dir.to_path_buf())
+        .or_default()
+        .clone();
+    let _one = locked(&one);
     refused(dir, synced)?;
     match sync(dir) {
         Ok(()) => Ok(()),
-        Err(e)
-            if others
-                && matches!(
-                    e.kind(),
-                    PermissionDenied | InvalidInput | Unsupported | ReadOnlyFilesystem
-                ) =>
-        {
+        Err(e) if others && matches!(e.kind(), PermissionDenied | InvalidInput | Unsupported) => {
             Ok(())
         }
         Err(e) => {
             // (one that could not be opened was not synced: nothing is lost by trying again)
-            if !e.get_ref().is_some_and(|i| i.is::<NotSynced>()) {
-                held(synced).insert(dir.to_path_buf(), false);
+            if !is_not_synced(&e) {
+                locked(&synced.dirs).insert(dir.to_path_buf(), false);
             }
             Err(e)
         }
@@ -165,7 +177,7 @@ fn make_dirs(
     // (looked at before what is held of it: who makes a directory again forgets the old one's
     // sync first)
     let there = dir.is_dir();
-    if there && held(synced).get(dir) == Some(&true) {
+    if there && locked(&synced.dirs).get(dir) == Some(&true) {
         return Ok(());
     }
     let Some(parent) = dir.parent() else {
@@ -174,7 +186,7 @@ fn make_dirs(
     make_dirs(parent, synced, sync)?;
     if !there {
         // (an operator may have removed it: the next to find it syncs it too)
-        let mut held = held(synced);
+        let mut held = locked(&synced.dirs);
         if held.get(dir) == Some(&true) {
             held.remove(dir);
         }
@@ -187,7 +199,9 @@ fn make_dirs(
         }
     };
     sync_dir(parent, synced, sync, found)?;
-    held(synced).entry(dir.to_path_buf()).or_insert(true);
+    locked(&synced.dirs)
+        .entry(dir.to_path_buf())
+        .or_insert(true);
     Ok(())
 }
 
@@ -196,7 +210,7 @@ fn make_dirs(
 fn settle(dir: &std::path::Path, synced: &Synced, disk: &dyn Disk) -> Result<()> {
     let sync = |d: &std::path::Path| disk.dir(d);
     make_dirs(dir, synced, &sync)
-        .and_then(|()| sync_dir(dir, synced, &sync, true))
+        .and_then(|()| sync_dir(dir, synced, &sync, false))
         .map_err(|e| Error::generic(STORE, format!("{}: {e}", dir.display())))
 }
 
@@ -276,6 +290,8 @@ fn put_file(
 ) -> Result<PutResult> {
     let dir = above(at);
     let (mut file, aside) = staging(at, synced, disk)?;
+    // (renamed away, the staging name may be another PUT's by now)
+    let mut moved = false;
     let put = (|| {
         file.write_all(bytes)?;
         disk.file(&file)?;
@@ -287,16 +303,21 @@ fn put_file(
                 if let Err(e) = std::fs::hard_link(&aside, at) {
                     // ("already there" is said of a name that is on disk)
                     if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        sync_dir(dir, synced, &|d| disk.dir(d), true)?;
+                        sync_dir(dir, synced, &|d| disk.dir(d), false)?;
                     }
                     return Err(e);
                 }
             }
-            _ => std::fs::rename(&aside, at)?,
+            _ => {
+                std::fs::rename(&aside, at)?;
+                moved = true;
+            }
         }
         if let Err(e) = sync_dir(dir, synced, &|d| disk.dir(d), false) {
-            // (the name was free and is this PUT's: taken back, so no read finds it)
-            if mode == PutMode::Create {
+            // (the name was free and is this PUT's, and no read has synced it: taken back,
+            // so none after a restart takes it for stored. Not where nothing was tried: a
+            // read may have synced it since)
+            if mode == PutMode::Create && !is_not_synced(&e) {
                 let _ = std::fs::remove_file(at);
             }
             return Err(e);
@@ -313,7 +334,9 @@ fn put_file(
             version: None,
         }),
         Err(e) => {
-            let _ = std::fs::remove_file(&aside);
+            if !moved {
+                let _ = std::fs::remove_file(&aside);
+            }
             let path = at.display().to_string();
             match e.kind() {
                 std::io::ErrorKind::AlreadyExists => Err(Error::AlreadyExists {
@@ -453,14 +476,12 @@ impl LocalFileSystem {
     pub fn new() -> LocalFileSystem {
         LocalFileSystem {
             root: "/".into(),
-            fsync: false,
             disk: Arc::new(Fsync(false)),
             synced: Default::default(),
         }
     }
 
     pub fn with_fsync(mut self, fsync: bool) -> Self {
-        self.fsync = fsync;
         self.disk = Arc::new(Fsync(fsync));
         self
     }
@@ -554,12 +575,10 @@ impl ObjectStore for LocalFileSystem {
     fn get_range<'a>(&'a self, path: &'a Path, range: Range<u64>) -> BoxFuture<'a, Result<Bytes>> {
         async move {
             let at = self.at(path)?;
-            let (synced, disk) = (self.synced.clone(), self.disk.clone());
+            let synced = self.synced.clone();
             blocking(move || {
                 refused(above(&at), &synced).map_err(|e| Error::generic(STORE, e))?;
-                let bytes = read_range(&at, range)?;
-                settle(above(&at), &synced, &*disk)?;
-                Ok(bytes)
+                read_range(&at, range)
             })
             .await
         }
@@ -678,11 +697,14 @@ mod model_durable {
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("a");
         std::fs::create_dir(&a).unwrap();
-        let cannot = |p: &std::path::Path| match p == a.as_path() {
-            true => Ok(()),
-            false => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
-        };
-        make_dirs(&a, &Synced::default(), &cannot).unwrap();
+        use std::io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+        for kind in [InvalidInput, PermissionDenied, Unsupported] {
+            let cannot = |p: &std::path::Path| match p == a.as_path() {
+                true => Ok(()),
+                false => Err(std::io::Error::from(kind)),
+            };
+            make_dirs(&a, &Synced::default(), &cannot).unwrap();
+        }
     }
 
     /// Why: the deadline of a list is a page's (`obj::Bucket::pages`): a store that holds much
@@ -731,6 +753,8 @@ mod model_durable {
     struct Recorded {
         calls: Mutex<Vec<&'static str>>,
         fail: Option<&'static str>,
+        /// The object's name, which must not be there when its file is synced.
+        unnamed: Option<PathBuf>,
     }
 
     impl Recorded {
@@ -745,6 +769,7 @@ mod model_durable {
 
     impl Disk for Recorded {
         fn file(&self, _: &File) -> std::io::Result<()> {
+            assert!(!self.unnamed.as_ref().is_some_and(|at| at.exists()));
             self.call("file")
         }
 
@@ -764,7 +789,10 @@ mod model_durable {
         let at = d.path().join("store/x");
         for mode in [PutMode::Overwrite, PutMode::Create] {
             let _ = std::fs::remove_file(&at);
-            let disk = Recorded::default();
+            let disk = Recorded {
+                unnamed: Some(at.clone()),
+                ..Default::default()
+            };
             put_file(&at, b"x", mode, &Synced::default(), &disk).unwrap();
             assert_eq!(
                 *disk.calls.lock().unwrap(),
@@ -881,7 +909,8 @@ mod model_durable {
     #[test]
     fn a_directory_that_cannot_be_opened_is_not_synced() {
         let gone = std::path::Path::new("/nothing/here");
-        assert!(Fsync(true).dir(gone).is_err());
+        // (and says that nothing was tried)
+        assert!(is_not_synced(&Fsync(true).dir(gone).unwrap_err()));
         assert!(Fsync(false).dir(gone).is_ok());
     }
 
@@ -954,7 +983,7 @@ mod model_durable {
                 ..Default::default()
             };
             assert!(put_file(&at, b"x", mode.clone(), &store.synced, &disk).is_err());
-            // (nothing else holds a create-only name, so the failed PUT takes it back)
+            // (a create-only name is this PUT's, and no read can have synced it: taken back)
             assert_eq!(at.exists(), mode == PutMode::Overwrite);
             let dir = root(&d).join("store");
             let got = store.get(&dir.clone().join("x")).await.map(|g| g.meta);
@@ -998,7 +1027,7 @@ mod model_durable {
         let seen = std::cell::Cell::new(None);
         make_dirs(&a, &synced, &|p| {
             if p == d.path() {
-                seen.set(Some(synced.lock().unwrap().get(&a).copied()));
+                seen.set(Some(locked(&synced.dirs).get(&a).copied()));
             }
             Ok(())
         })
@@ -1046,7 +1075,7 @@ mod model_durable {
     /// drops what a power loss takes back.
     #[tokio::test]
     async fn what_a_read_finds_is_synced_before_it_answers() {
-        for how in 0..4 {
+        for how in [0, 2, 3] {
             let d = tempfile::tempdir().unwrap();
             std::fs::create_dir(d.path().join("store")).unwrap();
             std::fs::write(d.path().join("store/x"), b"x").unwrap();
@@ -1054,7 +1083,6 @@ mod model_durable {
             let name = dir.clone().join("x");
             let read = async |store: &LocalFileSystem| match how {
                 0 => store.get(&name).await.map(|_| ()),
-                1 => store.get_range(&name, 0..1).await.map(|_| ()),
                 2 => (store.list(Some(&dir)).try_collect::<Vec<_>>().await).map(|_| ()),
                 _ => store.list_with_delimiter(Some(&dir)).await.map(|_| ()),
             };
@@ -1111,5 +1139,158 @@ mod model_durable {
         let put = store.put_opts(&name, "x".into(), create).await;
         assert!(matches!(put, Err(Error::Generic { .. })), "{put:?}");
         assert!(d.path().join("store/x").exists(), "another PUT's object");
+    }
+
+    /// Fails the sync of the object's directory as `kind` says, after doing `meanwhile`.
+    struct FailsAfter<F: Fn() + Send + Sync>(std::io::ErrorKind, bool, F);
+
+    impl<F: Fn() + Send + Sync> std::fmt::Debug for FailsAfter<F> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailsAfter({:?})", self.0)
+        }
+    }
+
+    impl<F: Fn() + Send + Sync> Disk for FailsAfter<F> {
+        fn file(&self, _: &File) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+            if dir.file_name().is_none_or(|n| n != "store") {
+                return Ok(());
+            }
+            (self.2)();
+            let e = std::io::Error::from(self.0);
+            Err(if self.1 { not_synced(e) } else { e })
+        }
+    }
+
+    /// Why: a name whose directory was never synced for want of opening it lost nothing: a
+    /// read may have synced it since and a node dropped its batches, so it is not taken back.
+    #[test]
+    fn a_put_that_could_not_open_its_directory_takes_nothing_back() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("store/x");
+        let disk = FailsAfter(std::io::ErrorKind::Other, true, || {});
+        let put = put_file(&at, b"x", PutMode::Create, &Synced::default(), &disk);
+        assert!(put.is_err());
+        assert!(at.exists());
+    }
+
+    /// Why: once renamed, the staging name is no longer this PUT's: another PUT of the object
+    /// may have taken it, and removing it would fail that PUT or publish half a file.
+    #[test]
+    fn a_failed_put_removes_no_staging_file_that_is_not_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("store/x");
+        let theirs = d.path().join("store/x#1");
+        let disk = FailsAfter(std::io::ErrorKind::Other, false, || {
+            std::fs::write(&theirs, b"theirs").unwrap()
+        });
+        let put = put_file(&at, b"x", PutMode::Overwrite, &Synced::default(), &disk);
+        assert!(put.is_err());
+        assert!(theirs.exists());
+    }
+
+    /// Why: a filesystem that aborted its journal answers a directory's sync as read-only, and
+    /// one that cannot sync it has not stored its names: the object's own directory is never
+    /// passed over, so no read vouches for what is in it.
+    #[tokio::test]
+    async fn a_read_passes_over_no_failed_sync_of_the_object_s_directory() {
+        use std::io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+        for kind in [
+            ReadOnlyFilesystem,
+            InvalidInput,
+            PermissionDenied,
+            Unsupported,
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir(d.path().join("store")).unwrap();
+            std::fs::write(d.path().join("store/x"), b"x").unwrap();
+            let mut store = LocalFileSystem::new().with_fsync(true);
+            store.disk = Arc::new(FailsAfter(kind, false, || {}));
+            let name = root(&d).join("store").join("x");
+            let got = store.get(&name).await.map(|g| g.meta);
+            assert!(
+                matches!(got, Err(Error::Generic { .. })),
+                "{kind:?}: {got:?}"
+            );
+            let create = PutOptions {
+                mode: PutMode::Create,
+            };
+            let put = store.put_opts(&name, "x".into(), create).await;
+            assert!(
+                matches!(put, Err(Error::Generic { .. })),
+                "{kind:?}: {put:?}"
+            );
+        }
+    }
+
+    /// Why: the kernel reports a failed sync once. A second one running beside it would answer
+    /// for the directory before the first one's failure is known.
+    #[test]
+    fn a_directory_is_not_synced_twice_at_once() {
+        use std::sync::mpsc::channel;
+        let d = tempfile::tempdir().unwrap();
+        let synced = Synced::default();
+        let (entered, is_in) = channel();
+        let (release, held_back) = channel::<()>();
+        let held_back = Mutex::new(held_back);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| {
+                let sync = |_: &std::path::Path| {
+                    entered.send(()).unwrap();
+                    held_back.lock().unwrap().recv().unwrap();
+                    Err(std::io::Error::other("disk"))
+                };
+                sync_dir(d.path(), &synced, &sync, false)
+            });
+            is_in.recv().unwrap();
+            let second = s.spawn(|| sync_dir(d.path(), &synced, &|_| Ok(()), false));
+            // (time for one that does not wait to answer)
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            release.send(()).unwrap();
+            assert!(first.join().unwrap().is_err());
+            assert!(second.join().unwrap().is_err());
+        });
+    }
+
+    /// Why: a cold read asks for a range of an object a list or a PUT already answered for: it
+    /// syncs nothing, so reading does not wait for the disk's commits.
+    #[tokio::test]
+    async fn a_ranged_get_syncs_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("store")).unwrap();
+        std::fs::write(d.path().join("store/x"), b"x").unwrap();
+        let disk = Arc::new(Failing::default());
+        let name = root(&d).join("store").join("x");
+        over(disk.clone()).get_range(&name, 0..1).await.unwrap();
+        assert_eq!(disk.synced.load(SeqCst), 0);
+    }
+
+    /// Why: a process that died after making a directory left its entry unsynced: a read of
+    /// what is in it syncs the entries above it too.
+    #[test]
+    fn a_read_syncs_the_entries_above_what_it_found() {
+        #[derive(Debug, Default)]
+        struct Every(Mutex<Vec<PathBuf>>);
+        impl Disk for Every {
+            fn file(&self, _: &File) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(dir.to_path_buf());
+                Ok(())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let b = d.path().join("a/b");
+        std::fs::create_dir_all(&b).unwrap();
+        let disk = Every::default();
+        settle(&b, &Synced::default(), &disk).unwrap();
+        let synced = disk.0.lock().unwrap();
+        for dir in [d.path(), &d.path().join("a"), &b] {
+            assert!(synced.iter().any(|s| s == dir), "{dir:?} in {synced:?}");
+        }
     }
 }

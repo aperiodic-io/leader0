@@ -263,7 +263,7 @@ mod props {
                 prop_assert!(prefix.as_ref().ends_with(&under), "{prefix}");
                 if url.starts_with("file:") {
                     let debug = format!("{store:?}");
-                    prop_assert!(debug.contains("fsync: true"), "{}", debug);
+                    prop_assert!(debug.contains("disk: Fsync(true)"), "{}", debug);
                 }
                 let name = prefix.join("x");
                 let got = run.block_on(async {

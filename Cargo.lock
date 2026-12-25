@@ -1970,7 +1970,6 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "apache-avro",
- "async-trait",
  "blake3",
  "bytes",
  "clap",

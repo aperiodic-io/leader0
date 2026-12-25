@@ -27,6 +27,7 @@ mod emptiest;
 mod export;
 mod export_compactor;
 mod export_iceberg;
+mod file_store;
 mod frozen;
 mod gate;
 mod groups;
@@ -114,6 +115,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(identity::cases());
     out.extend(kafka::cases());
     out.extend(seed::cases());
+    out.extend(file_store::cases());
     out.extend(chunked_dedup::cases());
     out.extend(skips::cases());
     out.extend(start_time::cases());
@@ -279,6 +281,7 @@ mod tests {
                 ("restore", restore::cases().len(), 9),
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
+                ("file_store", file_store::cases().len(), 6),
                 ("skips", skips::cases().len(), 8),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
