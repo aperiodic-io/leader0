@@ -119,7 +119,12 @@ impl Link {
         if window == 0 {
             let t = crate::rpc::deadline(timeout, body.len());
             let (link, c) = (self.clone(), c.clone());
-            return Box::pin(async move { ack_of(link.timed(&c, Kind::Append, body, t).await) });
+            return Box::pin(async move {
+                let sent = crate::clock::now();
+                let a = ack_of(link.ask(&c, Kind::Append, body, t).await);
+                link.learn(sent, a.iter());
+                a
+            });
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let start = {
@@ -169,7 +174,8 @@ impl Link {
                 }
             };
             let t = crate::rpc::deadline(timeout, body.len());
-            let answer = self.timed_in_order(&c, kind, body, t, order).await;
+            let sent = crate::clock::now();
+            let answer = self.ask_in_order(&c, kind, body, t, order).await;
             // ack i is append i's, and an answer that is not one ack each fails them all (the
             // model's `ack_per_batch`): each is then retried on its own (`MeshClient::append`)
             let acks = match (kind, answer) {
@@ -178,6 +184,7 @@ impl Link {
                     .and_then(RpcClient::answer)
                     .and_then(|f| decode_acks(f.body, group.len())),
             };
+            self.learn(sent, acks.iter().flatten());
             match acks {
                 Ok(acks) => {
                     for ((_, tx), a) in group.into_iter().zip(acks) {
@@ -225,25 +232,8 @@ impl Link {
         crate::rpc::deadline(floor.max(srtt), bytes)
     }
 
-    /// `ask` of an append or a frame of them, its answer's round trip learnt (`answered_in`):
-    /// from when it is sent, not from when an append joined the queue for its frame.
-    async fn timed(
-        &self,
-        c: &Arc<RpcClient>,
-        kind: Kind,
-        body: Bytes,
-        t: Duration,
-    ) -> Result<Frame> {
-        let sent = crate::clock::now();
-        let r = self.ask(c, kind, body, t).await;
-        if r.is_ok() {
-            self.answered_in(crate::clock::now() - sent);
-        }
-        r
-    }
-
-    /// `timed`, its frame on the connection's way out before `order` (`sending`) is let go.
-    async fn timed_in_order(
+    /// `ask`, its frame on the connection's way out before `order` (`sending`) is let go.
+    async fn ask_in_order(
         &self,
         c: &Arc<RpcClient>,
         kind: Kind,
@@ -263,10 +253,19 @@ impl Link {
         };
         let r = r.await;
         self.after(c, heard, &r);
-        if r.is_ok() {
+        r
+    }
+
+    /// Learns the round trip of appends sent at `sent` and answered with `acks`, if each says
+    /// what became of its batch. One that does not (`Unknown`) is no round trip: a node cut off
+    /// from its cluster answers so after its own timeout, and a hedge that waited as long for it
+    /// would never ask another node in time. A frame with one `Unknown` teaches nothing: its
+    /// acks come together, so the late one delayed the others.
+    fn learn<'a>(&self, sent: tokio::time::Instant, acks: impl Iterator<Item = &'a Ack>) {
+        let mut acks = acks.peekable();
+        if acks.peek().is_some() && acks.all(|a| a.status != AckStatus::Unknown) {
             self.answered_in(crate::clock::now() - sent);
         }
-        r
     }
 
     /// An append answered in `rtt` (`hedge`): an average that moves an eighth of the way.
@@ -309,7 +308,7 @@ fn ack_of(answer: Result<Frame>) -> Result<Ack> {
 /// One attempt of an append at a node (`MeshClient::append`): Err if it was not sent (the
 /// node passed over, or not reached), else the node's answer. It runs to its end in a task
 /// of its own, even once another node settled the append: a node that does not answer is
-/// marked down by it (`Link::ask`), and a late answer tells the link its round trip.
+/// marked down by it (`Link::ask`), and a late ack that says what became of the batch tells the link its round trip.
 async fn attempt(
     link: Arc<Link>,
     token: String,
@@ -1300,7 +1299,7 @@ mod props {
             let order = link.sending.lock().await;
             let t = Duration::from_millis(1);
             let e = (link
-                .timed_in_order(&c, Kind::Append, Bytes::new(), t, order)
+                .ask_in_order(&c, Kind::Append, Bytes::new(), t, order)
                 .await)
                 .expect_err("no answer ever comes");
             match e.downcast_ref::<NotSent>() {
@@ -1991,6 +1990,59 @@ mod props {
             }
         });
         addr
+    }
+
+    /// Why: a node cut off from its cluster, which its clients still reach, takes each append and
+    /// answers after its own timeout that it does not know. Learnt as that node's round trip, it
+    /// put the next append's hedge past that answer: every append waited the node's timeout
+    /// before another node was asked.
+    #[test]
+    fn a_node_that_answers_late_that_it_does_not_know_is_still_hedged_at_once() {
+        paused().block_on(async {
+            let late = Duration::from_millis(400);
+            for window in [0, 8] {
+                let nodes = vec![
+                    answering(Answer::Unknown, late).await,
+                    answering(Answer::Acks, Duration::ZERO).await,
+                ];
+                let mut client = MeshClient::new(nodes, String::new()).unwrap();
+                Arc::get_mut(&mut client).unwrap().append_window = window;
+                for i in 0..4 {
+                    let start = crate::clock::now();
+                    let r = client.append(0, &batch(0, i, 1).bytes, 1).await.unwrap();
+                    let took = crate::clock::now() - start;
+                    assert_eq!(r.node, 1);
+                    assert!(took < late / 2, "append {i}, window {window}: {took:?}");
+                    // (until the first node's answer came)
+                    tokio::time::sleep(late).await;
+                }
+            }
+        });
+    }
+
+    /// Why: only an answer that says what became of every batch is a round trip; an attempt
+    /// that failed (no acks) and a frame with an `Unknown` in it teach nothing.
+    #[test]
+    fn a_round_trip_is_learnt_only_from_acks_that_all_say_what_became_of_their_batch() {
+        use AckStatus::{Duplicate, Ok, Unknown};
+        let client = MeshClient::new(vec!["tcp://127.0.0.1:1".parse().unwrap()], String::new());
+        let link = client.unwrap().links.read()[0].clone();
+        let ack = |status| Ack {
+            status,
+            copies: 1,
+            nodes: vec![],
+            crc: 0,
+        };
+        let learnt = |of: &[AckStatus]| {
+            link.srtt_us.store(0, Ordering::Relaxed);
+            let acks: Vec<Ack> = of.iter().map(|s| ack(*s)).collect();
+            link.learn(crate::clock::now() - Duration::from_millis(10), acks.iter());
+            link.srtt_us.load(Ordering::Relaxed) > 0
+        };
+        assert!(!learnt(&[]));
+        assert!(!learnt(&[Unknown]));
+        assert!(!learnt(&[Ok, Unknown]));
+        assert!(learnt(&[Ok, Duplicate]));
     }
 
     /// Why: a round is as many attempts that settled nothing as there are nodes, however many
