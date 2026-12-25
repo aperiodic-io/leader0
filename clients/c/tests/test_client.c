@@ -938,7 +938,7 @@ static void consumers(void) {
             l0_consumer_free(r);
         }
         fs[i]->state = 3;
-        /* (no node says where the stream is: an error, not a guess) */
+        /* (no node says where the stream is: an error) */
         for (int k = 0; k < 3; k++) fs[k]->json = "{\"op\":\"none\"}";
         l0_client *unsaid = client_of(fs, 3, 300, 1000);
         CHECK(l0_consumer_open(unsaid, "s", "g", L0_START_TIME, 5, &r) != L0_OK && !r);
@@ -988,6 +988,16 @@ static void consumers(void) {
 
 /* A tail: confirmed by an empty push, then each push's events past its cursor; its end an error,
  * its cursor kept to open another from. */
+static void start_refused(void) {
+    fake *f = fake_new(answers);
+    f->json = "!forbidden";
+    l0_client *c = client_of(&f, 1, 200, 1000);
+    l0_consumer *r;
+    CHECK(l0_consumer_open(c, "s", NULL, L0_START_END, 0, &r) == L0_REMOTE && !r);
+    CHECK(strstr(l0_errmsg(c), "forbidden") != NULL);
+    l0_close(c);
+}
+
 static void tails(void) {
     fake *f = fake_new(acks_ok);
     l0_client *c = client_of(&f, 1, 300, 300);
@@ -1360,6 +1370,7 @@ int main(void) {
     producer_refused_in_a_flush();
     producer_sync_tells_its_flush_refusal();
     consumers();
+    start_refused();
     tails();
     streams();
     if (check_failed) return 1;

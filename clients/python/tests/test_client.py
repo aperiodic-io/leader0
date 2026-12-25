@@ -748,7 +748,7 @@ def test_a_reader_starts_past_what_a_node_behind_missed(behind: dict[str, Any] |
             def answer(_n: FakeNode, _kind: int, body: bytes) -> Reply:
                 if json.loads(body)["op"] == "nodes":
                     if not said:
-                        return [(codec.K_ERROR, b"no")]
+                        return [ctl({"op": "nodes", "nodes": []})]
                     return [
                         ctl(
                             {
@@ -767,7 +767,7 @@ def test_a_reader_starts_past_what_a_node_behind_missed(behind: dict[str, Any] |
                 for start in (Start.TIME, Start.END):
                     r = await c.consumer("s", None, start, time_ms=5)
                     assert r.cursor.to_json() == held, f"node {i} behind"
-            # (no node says where the stream is: an error, not a guess)
+            # (no node says where the stream is: an error)
             said = False
             async with client(ns) as c:
                 with pytest.raises(errors.TransportError, match="where a reader of s starts"):
@@ -1594,8 +1594,8 @@ def test_an_event_sent_while_a_flush_waits_is_kept_for_the_next() -> None:
 
 def test_a_start_of_more_addresses_than_the_stream_has_nodes_asks_as_many_as_those() -> None:
     """Why: nodes that name each other as this client does not match none of its addresses, so
-    every one it has is a candidate, and any of them may not be the stream's: two answers of five
-    are not enough."""
+    every one it has is a candidate, and any of them may not be the stream's: all but one of five
+    must answer."""
 
     async def go() -> None:
         def answer(n: FakeNode, k: int, body: bytes) -> Reply:
@@ -1607,6 +1607,16 @@ def test_a_start_of_more_addresses_than_the_stream_has_nodes_asks_as_many_as_tho
         ns = await nodes(5, answer)
         async with client(ns) as c:
             with pytest.raises(errors.RemoteError):
+                await c.consumer("s", None, Start.END)
+
+    run(go)
+
+
+def test_a_start_whose_node_list_is_refused_raises_that_refusal() -> None:
+    async def go() -> None:
+        ns = await nodes(1, lambda n, k, b: [(codec.K_ERROR, b"forbidden")])
+        async with client(ns) as c:
+            with pytest.raises(errors.RemoteError, match="forbidden"):
                 await c.consumer("s", None, Start.END)
 
     run(go)

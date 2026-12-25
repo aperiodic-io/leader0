@@ -101,7 +101,7 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 	if _, err := open(held, held, held); !strings.Contains(err.Error(), "as the nodes name themselves: "+strings.Join(listed, ", ")) {
 		t.Fatalf("the names are not told: %v (%v)", err, listed)
 	}
-	// (no node says where the stream is: an error, not a guess)
+	// (no node says where the stream is: an error)
 	leave, unsaid = 0, true
 	if got, err := open(held, held, held); err == nil || !strings.Contains(err.Error(), "where a reader of s starts") {
 		t.Fatalf("no node said: %v, %v", got, err)

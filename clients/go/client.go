@@ -1046,7 +1046,7 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 func (cl *Client) cursorAt(ctx context.Context, stream string, timeMs uint64) (Cursor, error) {
 	start := cl.preferred(stream)
 	its, n, err := cl.nodesOf(ctx, stream, start)
-	if n == 0 { // (no node said where the stream is: an error, not a guess, as Rust)
+	if n == 0 { // (no node said where the stream is: an error, as Rust)
 		return nil, fmt.Errorf("leader0: where a reader of %s starts: %w", stream, cmp.Or(err, errors.New("no node says where the stream is")))
 	}
 	nodes := readers(its, err, len(cl.addrs), start)

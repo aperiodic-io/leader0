@@ -770,6 +770,12 @@ describe("reads", () => {
     await assert.rejects(c.consumer("s", null, Start.committed(Start.beginning())), /group/);
   });
 
+  test("a start whose node list is refused raises that refusal", async () => {
+    const [n] = await cluster(1);
+    n.handler = () => ({ kind: K.Error, body: enc.encode("forbidden") });
+    await assert.rejects(client([n]).consumer("s", null, Start.end()), (e) => e instanceof RemoteError && /forbidden/.test(e.message));
+  });
+
   // Why: nodes that name each other as this client does not match none of its addresses, so every
   // one it has is a candidate, and any of them may not be the stream's.
   test("a start with more addresses than the stream has nodes asks as many as those", async () => {
@@ -796,7 +802,8 @@ describe("reads", () => {
       ns.forEach((n, i) => {
         n.handler = (r) => {
           if (r.json?.op === "nodes" && said) return json({ op: "nodes", nodes: ns.map((m, id) => ({ id, domain: "", addr: m.addr })) });
-          return answers[i] === null || r.json?.op === "nodes" ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
+          if (r.json?.op === "nodes") return json({ op: "nodes", nodes: [] });
+          return answers[i] === null ? { kind: K.Error, body: enc.encode("no") } : json({ op: "cursor", ...answers[i] });
         };
       });
       const c = client(ns.slice(0, given));
@@ -812,7 +819,7 @@ describe("reads", () => {
         }
       }
     }
-    // (no node says where the stream is: an error, not a guess)
+    // (no node says where the stream is: an error)
     await assert.rejects(open([held, held, held], 3, false), /where a reader of s starts/);
     // (a client given two of the stream's three nodes asks both)
     for (const answers of [[none, held, held], [held, none, held]]) {

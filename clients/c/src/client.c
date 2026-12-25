@@ -1273,10 +1273,19 @@ static l0_status cursor_at(l0_client *c, const char *stream, uint64_t time_ms, l
     ctl_cursor_at(&req, stream, time_ms);
     if (!its || !said || req.oom) goto done;
     readers(c, stream, l0_preferred(c, stream), its, &k, &total, NULL);
-    /* (no node said where the stream is: an error, not a guess, as Rust) */
+    /* (no node said where the stream is: the request's own error, if it failed) */
     if (!total) {
-        seterr(c, "leader0: where a reader of %s starts: no node says where the stream is", stream);
-        st = L0_IO;
+        buf q = {0};
+        jdoc d;
+        size_t asked;
+        ctl_stream(&q, "nodes", stream);
+        st = control(c, l0_preferred(c, stream), &q, &d, &asked);
+        buf_free(&q);
+        if (st == L0_OK) {
+            json_free(&d);
+            seterr(c, "leader0: where a reader of %s starts: no node says where the stream is", stream);
+            st = L0_IO;
+        }
         goto done;
     }
     /* (of the stream's nodes, not of those of them this client was given; with none of the names its
