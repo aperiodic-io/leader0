@@ -1,4 +1,4 @@
-//! The node's config (`NodeConfig`, `TokenConfig`, `StreamConfig`), its defaults and the memory plan, and the edition's rules.
+//! The node's config (`NodeConfig`, `StreamConfig`), its defaults and the memory plan, and the edition's rules.
 
 use super::*;
 

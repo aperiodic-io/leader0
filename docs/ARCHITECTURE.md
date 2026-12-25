@@ -1339,7 +1339,7 @@ Limits.
 - Reads and live feeds are not limited, nor is the unscoped token or a peer.
 - Rates are static config, as tokens are.
 
-Tests: `node::model_limiter` (properties: what is admitted keeps to the rate plus one burst over
+Tests: `leader0_wire::serve::model_limiter` and the cluster's `model_limiter` (properties: what is admitted keeps to the rate plus one burst over
 every stretch, a refusal charges nothing, a writer at its rate never waits; on a node, a token
 over its rate waits, then is refused and stores nothing, while a token without a rate is held by
 none) and `features/limits.feature` (real node processes: a tenant slowed, refused and retried

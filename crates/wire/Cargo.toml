@@ -11,9 +11,9 @@ keywords = ["streaming", "broker", "protocol"]
 categories = ["network-programming", "encoding"]
 
 [features]
-# The simulation's sockets (`transport`): dev-only, for `crates/cluster/tests/sim.rs`.
+# The simulation's sockets (`transport`) and time (`clock::now`): dev-only, for `crates/cluster/tests/sim.rs`.
 sim = ["dep:turmoil"]
-# What a server of the protocol checks (`keys`), shared by the node and the doors in front of it.
+# What a server of the protocol checks (`keys`, `serve`) and its `clock`, shared by the node and the doors in front of it.
 # Not part of the API that a client may build on: it may change in any minor version.
 serve = ["dep:ring"]
 

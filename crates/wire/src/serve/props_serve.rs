@@ -303,12 +303,13 @@ fn a_request_reserves_what_its_answer_may_take() {
 /// Why: a door takes from here what it shares with a node, so that it is built, and released,
 /// without the node's storage. One that links the node again drags all of it in, and nothing else
 /// says so: it compiles either way. (A node its tests or its `testkit` run is not linked: a
-/// dev-dependency, or optional.)
+/// dev-dependency, or optional. This reads the manifests' own lines: a node reached through another
+/// crate is for the check of the adapters' workspace, docs/proposals/one-node-binary.md.)
 #[test]
 fn the_doors_link_no_node() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     for door in [
-        "gateway", "kafka", "router", "otlp", "proxy", "durable", "agents",
+        "gateway", "kafka", "router", "otlp", "proxy", "durable", "agents", "cli",
     ] {
         let toml = std::fs::read_to_string(crates.join(door).join("Cargo.toml")).unwrap();
         let (_, deps) = toml.split_once("\n[dependencies]\n").unwrap();

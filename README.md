@@ -297,7 +297,7 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
 | `crates/cluster` | Clustered node: replication, repair, placement, moves, control plane and archive |
 | `crates/node` | Streams, deduplication, retention and the single-node binary |
 | `crates/storage` | Segment log, group commit, indexes and crash recovery |
-| `crates/wire` | Wire protocol, RPC framing and transport |
+| `crates/wire` | Wire protocol, RPC framing and transport, and what a server of the protocol checks |
 | `crates/kafka` | Experimental Kafka listener |
 | `crates/wire-agents`, `crates/node-agents` | Agent sessions: context extents, forks and the traces export, as an addon to the node |
 | `crates/gateway`, `crates/gateway-community` | The gateway: streams over HTTP, and its binary `leader0-gateway-community` |
