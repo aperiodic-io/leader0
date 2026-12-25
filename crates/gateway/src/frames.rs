@@ -678,6 +678,14 @@ impl Gateway {
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
+                    // (and what a reader folds its cursor by, of all the stream's nodes: one that
+                    // has not heard of a log had it dropped. The CursorBound model in
+                    // crates/models/src/cursor.rs, Fold and Forget)
+                    Control::Ends { ref stream } => {
+                        let (ends, newest) = self.client.ends_as_one(stream).await?;
+                        let r = ControlResp::Ends { ends, newest };
+                        Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
+                    }
                     // (and what a reader has not read: nothing only by as many of the stream's
                     // nodes as a caught-up reader needs)
                     Control::ReadCursor { ref stream, .. } => {
@@ -1943,6 +1951,59 @@ mod model_latest {
         let body = Bytes::from(serde_json::to_vec(&read).unwrap());
         let e = sdk.mesh().call(0, Kind::Control, body).await.unwrap_err();
         assert_eq!(format!("{e:#}"), "remote error: no");
+    }
+
+    /// Why (crates/models/src/cursor.rs, Fold and Forget): a tenant's SDK reads the gateway as one
+    /// node, so what the door says of the stream's writer logs is all it folds its cursor by. The
+    /// door passed on one node's answer: a log that node had not heard of read as gone, and the
+    /// tenant dropped it from its cursor. Whichever node is asked first, the answer holds the log
+    /// the others have, and a writer's fence only where each of them has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_door_says_of_a_stream_s_logs_is_of_all_its_nodes() {
+        let ends = |end: Option<u64>, fence: u64| ControlResp::Ends {
+            ends: end.map(|e| ("w".into(), fence, 0, e)).into_iter().collect(),
+            newest: vec![("w".into(), fence)],
+        };
+        let its = Arc::new(parking_lot::Mutex::new(vec![]));
+        // one that has not heard of the log, one behind, one with every batch
+        let mut nodes = vec![];
+        for (end, fence) in [(None, 3), (Some(2), 4), (Some(5), 4)] {
+            let (its, said) = (its.clone(), ends(end, fence));
+            let node = node_that(move |c| match c {
+                Control::Nodes { .. } => Some(ControlResp::Nodes {
+                    nodes: its.lock().clone(),
+                    dedup: None,
+                    earlier: 0,
+                }),
+                Control::Ends { .. } => Some(said.clone()),
+                _ => None,
+            });
+            nodes.push(node.await);
+        }
+        let member = |(addr, id): (&String, u32)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.clone(),
+            group: None,
+        };
+        *its.lock() = nodes.iter().zip(0..).map(member).collect();
+        let ask = Control::Ends {
+            stream: "acme/s".into(),
+        };
+        let body = Bytes::from(serde_json::to_vec(&ask).unwrap());
+        for _ in 0..3 {
+            nodes.rotate_left(1);
+            let sdk = sdk_of(&nodes).await;
+            let f = sdk
+                .mesh()
+                .call(0, Kind::Control, body.clone())
+                .await
+                .unwrap();
+            let said: ControlResp = serde_json::from_slice(&f.body).unwrap();
+            let (ends, newest) = said.ends().unwrap();
+            assert_eq!(ends, [("w".to_string(), 4, 0, 5)], "{nodes:?}");
+            assert_eq!(newest, [("w".to_string(), 3)], "{nodes:?}");
+        }
     }
 
     /// Why: a commit names only writer logs its stream has, and the door asked one node which

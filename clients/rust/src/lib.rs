@@ -823,6 +823,26 @@ impl Client {
         Ok(out)
     }
 
+    /// `ends`, as the one answer of a door that is one node to its readers (the gateway's frames
+    /// door): of as many rounds as a reader that asks the nodes itself would take before it
+    /// forgot a log (one more than the nodes: a batch copied between two nodes can hide from a
+    /// round), and every node must answer each.
+    #[cfg(feature = "wire")]
+    pub async fn ends_as_one(&self, stream: &str) -> Result<crate::proto::EndsAnswer> {
+        let ask = async {
+            let mut all = self.ends(stream).await?;
+            for _ in 0..all.len() {
+                all.extend(self.ends(stream).await?);
+            }
+            let (ends, fences) = as_one(&all);
+            let ends = ends
+                .into_iter()
+                .map(|(l, (t, e))| (l.writer, l.epoch, t, e));
+            anyhow::Ok((ends.collect(), fences.into_iter().collect()))
+        };
+        ask.await.map_err(Error)
+    }
+
     /// The newest epoch of `writer` the nodes of `stream` that answer name
     /// (`Control::Ends`): the epoch below which they take no batch of it. 0 if none answers.
     async fn newest(&self, stream: &str, writer: &str) -> u64 {
@@ -2071,6 +2091,30 @@ fn next_fold(len: usize, folded: bool, now: std::time::Instant) -> (usize, std::
 /// per writer the epoch it fences below.
 type Ends = (BTreeMap<LogId, (u64, u64)>, BTreeMap<String, u64>);
 
+/// What a door that is one node to its readers says of the stream's writer logs, for `answers`
+/// of its nodes: a fold of it drops no log that a fold of all of them keeps. A writer's fence is
+/// the lowest, and named only if each has one; a log's end is the furthest and its trim the least
+/// of those that know it, or its end where retention took all each of them has.
+#[cfg(any(test, feature = "wire"))]
+fn as_one(answers: &[Ends]) -> Ends {
+    let Some(((_, first), rest)) = answers.split_first() else {
+        return Ends::default();
+    };
+    let mut fences = first.clone();
+    for (_, n) in rest {
+        fences.retain(|w, f| n.get(w).inspect(|&&x| *f = (*f).min(x)).is_some());
+    }
+    let mut logs = BTreeMap::<LogId, (u64, u64, bool)>::new();
+    for (l, &(trim, end)) in answers.iter().flat_map(|a| &a.0) {
+        let of = logs.entry(l.clone()).or_insert((trim, end, true));
+        *of = (of.0.min(trim), of.1.max(end), of.2 && trim >= end);
+    }
+    let ends = logs
+        .into_iter()
+        .map(|(l, (trim, end, taken))| (l, (if taken { end } else { trim.min(end) }, end)));
+    (ends.collect(), fences)
+}
+
 /// Folds `cursor` of `stream` by what each of its nodes says (`Client::ends`; the
 /// CursorBound model, Fold). Per writer, an epoch below the one every node fences below takes
 /// no new batch (AllNewer); one the cursor stands at the end of on every node (AllEnds,
@@ -3006,6 +3050,45 @@ impl<R: Rebuild> Consumer<R> {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why (crates/models/src/cursor.rs, Fold and Forget): a reader behind a door folds its
+    /// cursor by the door's one answer, so what that drops must be what every node's would, and
+    /// what is gone must be the same.
+    #[test]
+    fn a_fold_of_the_door_s_one_answer_drops_no_log_the_nodes_keep() {
+        let log = |w: u8, epoch| LogId {
+            stream: "s".into(),
+            writer: format!("w{w}"),
+            epoch,
+        };
+        let node = || {
+            (
+                prop::collection::btree_map((0u8..2, 1u64..4), (0u64..4, 0u64..4), 0..5),
+                prop::collection::btree_map(0u8..2, 0u64..5, 0..3),
+            )
+        };
+        let nodes = prop::collection::vec(node(), 1..5);
+        let cursor = prop::collection::btree_map(
+            (0u8..2, 1u64..4),
+            prop_oneof![4 => 0u64..4, 1 => Just(FOLDED)],
+            0..5,
+        );
+        proptest!(|(nodes in nodes, cursor in cursor)| {
+            let answers: Vec<Ends> = nodes.into_iter().map(|(ends, fences)| (
+                ends.into_iter().map(|((w, e), x)| (log(w, e), x)).collect(),
+                fences.into_iter().map(|(w, f)| (format!("w{w}"), f)).collect(),
+            )).collect();
+            let cursor: Cursor = cursor.into_iter().map(|((w, e), x)| (log(w, e), x)).collect();
+            let one = [as_one(&answers)];
+            prop_assert_eq!(gone(&cursor, &one), gone(&cursor, &answers));
+            let (mut all, mut door) = (cursor.clone(), cursor.clone());
+            fold(&mut all, "s", &answers);
+            fold(&mut door, "s", &one);
+            for l in cursor.keys() {
+                prop_assert!(door.contains_key(l) || !all.contains_key(l), "{:?} {:?} {:?}", l, door, all);
+            }
+        });
+    }
 
     /// Why: an application sizes the frames of appends its nodes take (`MeshClient::
     /// append_window`), or turns them off with 0; a window set on a client in use would race
