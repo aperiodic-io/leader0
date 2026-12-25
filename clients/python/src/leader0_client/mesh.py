@@ -419,13 +419,17 @@ class Mesh:
         behind, or that holds nothing of the stream yet, answers a start before events logged long
         before that time (crates/models/src/start_time.rs, rule ``quorum``)."""
         its, total, _, _ = await self._readers(stream, self.preferred(stream))
-        # (of the stream's nodes, not of those of them this client was given; 0: no node said, and it
-        # is on as many as this client's)
-        need = need_of(max(total, len(its)))  # (with none of the names its own: any may not be the stream's)
+        if not total:  # (no node said where the stream is: an error, not a guess, as Rust)
+            raise TransportError(f"leader0: where a reader of {stream} starts: no node says where the stream is")
+        # (of the stream's nodes, not of those of them this client was given; with none of the names
+        # its own, any address may not be the stream's)
+        need = need_of(max(total, len(its)))
         if len(its) < need:
+            asked, d = await self._control(self.preferred(stream), codec.ctl_stream("nodes", stream))
+            names = ", ".join(str(m.get("addr") or self._addrs[asked].text) for m in d.get("nodes") or [])
             raise TransportError(
-                f"leader0: where a reader of {stream} starts needs {need} nodes (the stream has {total} nodes, "
-                f"and this client was given the addresses of {len(its)})"
+                f"leader0: where a reader of {stream} starts needs {need} nodes, and this client was given the "
+                f"addresses of {len(its)} of the stream's: spell them as the nodes name themselves: {names}"
             )
         req = codec.ctl_cursor_at(stream, time_ms)
         answers: list[tuple[Cursor, Cursor, Cursor]] = []

@@ -693,7 +693,7 @@ def batch(first: int, n: int, w: str = "w", e: int = 1) -> bytes:
     return codec.encode_batch("s", w, e, first, [EventIn(first + i, b"", f"e{first + i}".encode()) for i in range(n)])
 
 
-def reader(store: list[bytes]) -> Callable[[FakeNode, int, bytes], Reply]:
+def reader(store: list[bytes], named: tuple[str, ...] = ()) -> Callable[[FakeNode, int, bytes], Reply]:
     """A node holding `store`'s batches: a read answers those its cursor has not passed."""
 
     def on(n: FakeNode, k: int, body: bytes) -> Reply:
@@ -706,7 +706,7 @@ def reader(store: list[bytes]) -> Callable[[FakeNode, int, bytes], Reply]:
                 return [(codec.K_TIMED_BATCHES, len(out).to_bytes(4, "little") + bytes(8 * len(out)) + batches(*out))]
             return [(codec.K_BATCHES, batches(*out[:1]))]
         if op == "nodes":
-            return [ctl({"op": "nodes", "nodes": []})]
+            return [ctl({"op": "nodes", "nodes": [{"addr": a} for a in named]})]
         if op == "position":
             return [ctl((n.state or {}).get(req["group"]) or {"op": "cursor", "cursor": None})]
         if op == "commit":
@@ -767,16 +767,18 @@ def test_a_reader_starts_past_what_a_node_behind_missed(behind: dict[str, Any] |
                 for start in (Start.TIME, Start.END):
                     r = await c.consumer("s", None, start, time_ms=5)
                     assert r.cursor.to_json() == held, f"node {i} behind"
-            # (no node says which are the stream's: it is on as many as the client's)
+            # (no node says where the stream is: an error, not a guess)
             said = False
             async with client(ns) as c:
-                r = await c.consumer("s", None, Start.TIME, time_ms=5)
-                assert r.cursor.to_json() == held, f"node {i} behind, no node said"
+                with pytest.raises(errors.TransportError, match="where a reader of s starts"):
+                    await c.consumer("s", None, Start.TIME, time_ms=5)
             said = True
             # (one address of three is not enough of them, however well it answers)
             async with client(ns[(i + 1) % 3 : (i + 1) % 3 + 1]) as c:
-                with pytest.raises(errors.TransportError, match="given the addresses of 1"):
+                with pytest.raises(errors.TransportError, match="given the addresses of 1") as told:
                     await c.consumer("s", None, Start.TIME, time_ms=5)
+                # (and it says how the others are named, to be spelled so)
+                assert f"as the nodes name themselves: {', '.join(m.addr for m in ns)}" in str(told.value)
             # (a client given two of the stream's three nodes asks both)
             async with client(ns[:2]) as c:
                 if behind is None and i < 2:
@@ -845,7 +847,7 @@ def test_consumer_skips_batches_it_has_passed() -> None:
 
 def test_consumer_starts_and_groups() -> None:
     async def go() -> None:
-        ns = await nodes(1, reader([batch(0, 5)]))
+        ns = await nodes(1, reader([batch(0, 5)], ("",)))
         async with client(ns) as c:
             assert await c.position("s", "g") is None
             r = await c.consumer("s", "g", Start.COMMITTED_OR_BEGINNING)
@@ -907,23 +909,27 @@ def test_reads_refuse_answers_that_do_not_read() -> None:
         ns = await nodes(
             1,
             lambda n, k, b: (
-                [(codec.K_BATCHES, b"\x05\x00")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": []})]
+                [(codec.K_BATCHES, b"\x05\x00")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
             ),
         )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):
                 await c.consumer_at("s", None).poll()
         ns = await nodes(
-            1, lambda n, k, b: [(codec.K_ACK, b"")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": []})]
+            1, lambda n, k, b: [(codec.K_ACK, b"")] if b"read_cursor" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
         )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):
                 await c.consumer_at("s", None).poll()
-        ns = await nodes(1, lambda n, k, b: [(codec.K_CONTROL_RESP, b"{")])
+        ns = await nodes(
+            1, lambda n, k, b: [(codec.K_CONTROL_RESP, b"{")] if b"cursor_at" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+        )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):
                 await c.consumer("s", None, Start.END)
-        ns = await nodes(1, lambda n, k, b: [ctl({"op": "cursor", "cursor": 3})])
+        ns = await nodes(
+            1, lambda n, k, b: [ctl({"op": "cursor", "cursor": 3})] if b"cursor_at" in b else [ctl({"op": "nodes", "nodes": [{"addr": ""}]})]
+        )
         async with client(ns) as c:
             with pytest.raises(errors.ProtocolError):
                 await c.consumer("s", None, Start.END)

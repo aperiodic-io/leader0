@@ -744,7 +744,7 @@ describe("reads", () => {
         committed = r.json;
         return json({ op: "committed" });
       }
-      if (op === "nodes") return json({ op: "nodes", nodes: [] });
+      if (op === "nodes") return json({ op: "nodes", nodes: [{ id: 0, domain: "", addr: "" }] });
       return { kind: K.Batches, body: batches() };
     };
     const c = client(ns);
@@ -812,12 +812,8 @@ describe("reads", () => {
         }
       }
     }
-    // (no node says which are the stream's: it is on as many as the client's)
-    for (let i = 0; i < 3; i++) {
-      for (const r of await open([0, 1, 2].map((k) => (k === i ? none : held)), 3, false)) {
-        assert.equal(r.cursor.get("a", 1n), 7n, `node ${i} behind, no node said`);
-      }
-    }
+    // (no node says where the stream is: an error, not a guess)
+    await assert.rejects(open([held, held, held], 3, false), /where a reader of s starts/);
     // (a client given two of the stream's three nodes asks both)
     for (const answers of [[none, held, held], [held, none, held]]) {
       for (const r of await open(answers, 2)) assert.equal(r.cursor.get("a", 1n), 7n);
@@ -825,6 +821,8 @@ describe("reads", () => {
     await assert.rejects(open([held, null, held], 2), RemoteError);
     // (one address of three is not enough of them, however well it answers)
     await assert.rejects(open([held, held, held], 1), /given the addresses of 1/);
+    // (and it says how the others are named, to be spelled so)
+    await assert.rejects(open([held, held, held], 1), /as the nodes name themselves: tcp:\/\/[^,]+, tcp:\/\/[^,]+, tcp:\/\//);
     // (a refusal is told as one: a caller does not try again)
     await assert.rejects(open([held, null, null]), RemoteError);
     await assert.rejects(open([held, { cursor: 7 }, { cursor: 7 }]), ProtocolError);

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,8 @@ import (
 func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 	const held = `{"op":"cursor","cursor":[["a",1,7],["b",1,3]]}`
 	leave := 0 // (how many of the nodes the client is not given)
+	unsaid := false
+	var listed []string
 	open := func(answers ...string) ([]Cursor, error) {
 		var mu sync.Mutex // (the nodes list one another, and answer as they start)
 		var addrs []string
@@ -27,7 +30,7 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 				var c control
 				_ = json.Unmarshal(body, &c)
 				switch {
-				case c.Op == "nodes":
+				case c.Op == "nodes" && !unsaid:
 					mu.Lock()
 					defer mu.Unlock()
 					var ms []string
@@ -44,6 +47,7 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 			addrs = append(addrs, addr)
 			mu.Unlock()
 		}
+		listed = slices.Clone(addrs)
 		cl, err := Connect(addrs[:len(addrs)-leave], "tok")
 		if err != nil {
 			t.Fatal(err)
@@ -92,6 +96,15 @@ func TestAReaderStartsPastWhatANodeBehindMissed(t *testing.T) {
 	leave = 2
 	if got, err := open(held, held, held); err == nil || !strings.Contains(err.Error(), "given the addresses of 1") {
 		t.Fatalf("given one of three nodes: %v, %v", got, err)
+	}
+	// (and it says how the others are named, to be spelled so)
+	if _, err := open(held, held, held); !strings.Contains(err.Error(), "as the nodes name themselves: "+strings.Join(listed, ", ")) {
+		t.Fatalf("the names are not told: %v (%v)", err, listed)
+	}
+	// (no node says where the stream is: an error, not a guess)
+	leave, unsaid = 0, true
+	if got, err := open(held, held, held); err == nil || !strings.Contains(err.Error(), "where a reader of s starts") {
+		t.Fatalf("no node said: %v, %v", got, err)
 	}
 }
 

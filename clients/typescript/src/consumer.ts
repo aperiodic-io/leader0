@@ -162,12 +162,15 @@ export class Consumer {
  */
 async function cursorAt(c: Client, stream: string, timeMs: bigint): Promise<Cursor> {
   const { its, total } = await c.readers(stream, c.preferred(stream));
+  // (no node said where the stream is: an error, not a guess, as Rust)
+  if (total === 0) throw new TransportError(`leader0: where a reader of ${stream} starts: no node says where the stream is`);
   // (of the stream's nodes, not of those of them this client was given; 0: no node said, and it is
   // on as many as this client's)
   // (with none of the names its own, every address: any of them may not be the stream's)
   const need = needOf(Math.max(total, its.length));
   if (its.length < need) {
-    throw new TransportError(`leader0: where a reader of ${stream} starts needs ${need} nodes (the stream has ${total} nodes, and this client was given the addresses of ${its.length})`);
+    const names = (await c.names(stream, c.preferred(stream))).join(", ");
+    throw new TransportError(`leader0: where a reader of ${stream} starts needs ${need} nodes, and this client was given the addresses of ${its.length} of the stream's: spell them as the nodes name themselves: ${names}`);
   }
   const req = ctlCursorAt(stream, asU64(timeMs) ?? END);
   const answers: StartAnswer[] = [];
