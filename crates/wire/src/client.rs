@@ -1285,6 +1285,68 @@ mod props {
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    /// Why: a node speaks only for its own copy. One that says an event is gone (its retention
+    /// ran ahead) does not hide it from a reader while another node still holds it.
+    #[tokio::test]
+    async fn an_event_one_node_says_is_gone_is_read_from_the_node_that_holds_it() {
+        use tokio::io::AsyncWriteExt;
+        async fn node(holds: bool) -> Addr {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("tcp://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = l.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = bytes::BytesMut::new();
+                        while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                            let gone = ControlResp::Event { gone: true };
+                            let (kind, body) = match f.kind {
+                                Kind::Hello => {
+                                    let v = PEER_PROTOCOL.to_le_bytes();
+                                    (Kind::Ack, Bytes::copy_from_slice(&v))
+                                }
+                                _ if holds => (Kind::Batches, Bytes::from_static(b"the event")),
+                                _ => (Kind::ControlResp, serde_json::to_vec(&gone).unwrap().into()),
+                            };
+                            let mut out = bytes::BytesMut::new();
+                            Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                            c.write_all(&out).await.unwrap();
+                        }
+                    });
+                }
+            });
+            addr.parse().unwrap()
+        }
+        let nodes = vec![node(false).await, node(true).await];
+        let client = MeshClient::new(nodes, "t".into()).unwrap();
+        let q = Bytes::from_static(b"q");
+        let got = client.read_event(0, q, Duration::from_secs(10)).await;
+        let got = got.unwrap();
+        assert_eq!(got.kind, Kind::Batches);
+        assert_eq!(&got.body[..], b"the event");
+    }
+
+    /// Why: a caller that gave an append a deadline has given up on it past that: a batch sent
+    /// again after it could land once the caller has gone on.
+    #[tokio::test]
+    async fn a_failed_answer_past_the_deadline_sends_nothing_more() {
+        let (_held, addr) = refusing();
+        let client = MeshClient::new(vec![addr], String::new()).unwrap();
+        let answer: tokio::task::JoinHandle<Attempt> =
+            tokio::spawn(async { Ok(Err(anyhow::anyhow!("lost"))) });
+        while !answer.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let first = Some(Started { node: 0, answer });
+        let b = batch(0, 0, 1).bytes;
+        let mut flying = Flying::new();
+        let e = client
+            .append_within(&[0], &b, 1, first, Duration::ZERO, false, &mut flying)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("after 1 attempts"), "{e}");
+    }
+
     /// Why: a frame of appends that times out before the connection's way out takes it was
     /// sent nothing (`NotSent`): its appends are a definite failure, retried as such, not an
     /// outcome unknown. One that timed out waiting for its answer was sent, and is not one.

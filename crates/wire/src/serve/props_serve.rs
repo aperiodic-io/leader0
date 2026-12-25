@@ -1,5 +1,7 @@
 use super::*;
 use proptest::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 proptest! {
     /// Why: a token's prefix is its tenant's boundary (P1: `acme` reached `acme-corp/...`).
@@ -65,8 +67,65 @@ fn a_prefix_that_reaches_past_its_name_is_warned_of() {
     for p in ["acme/", "acme.", ""] {
         assert!(!open_prefix(p), "{p}");
     }
-    // (warned of at the start, as `NodeConfig::parse` and the gateway's doors do)
-    warn_unbounded(&[t("acme"), t("acme/")]);
+    // (warned of at the start, as `NodeConfig::parse` and the gateway's doors do: once, for
+    // the one of the two that ends open)
+    let warned = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::with_default(Count(warned.clone()), || {
+        warn_unbounded(&[t("acme"), t("acme/")])
+    });
+    assert_eq!(warned.load(Ordering::Relaxed), 1);
+}
+
+/// Counts the events logged under it.
+struct Count(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for Count {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Why: the owner's own log holds batches no reader is shown yet, so a token that only reads
+/// must not fetch it by sequence; a writer's log it may.
+#[test]
+fn the_owner_s_log_is_fetched_with_write_and_a_writer_s_with_read() {
+    let fetch = |writer: &str| Control::FetchLog {
+        log: LogId {
+            stream: "s".into(),
+            writer: writer.into(),
+            epoch: 1,
+        },
+        from_seq: 0,
+        max_bytes: 1,
+        times: false,
+        end: None,
+    };
+    assert_eq!(need(&fetch(OWNER)), Need::Write("s"));
+    assert_eq!(need(&fetch("w")), Need::Read("s"));
+}
+
+/// Why: a connection's room is what bounds the memory a slow client holds, and a read is
+/// counted against it at the most its answer can be, whatever it asks for.
+#[test]
+fn a_connection_s_room_and_a_read_s_largest_answer() {
+    assert_eq!(CONN_OUT_BYTES, 64 << 20);
+    let read = Control::ReadCursor {
+        stream: "s".into(),
+        cursor: vec![],
+        max_bytes: u32::MAX,
+        times: false,
+    };
+    assert_eq!(answer_bound(&read), MAX_FRAME_BYTES / 2 + MAX_BATCH_BYTES);
 }
 
 /// Why: a token with `read` alone reads its prefixes and writes nothing; one with both does
