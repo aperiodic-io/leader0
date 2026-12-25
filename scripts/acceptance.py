@@ -11,6 +11,7 @@ usage: scripts/acceptance.py [node|cluster|agents]...   # whole suites; all thre
 What a change reaches is a guess by name, for a run before CI's, which runs them all: the feature
 files it changes, those that share a word (their name's, or a tag's) with a source file it changes
 (`crates/node/src/node/delete.rs`: delete.feature), and the SMOKE ones for any crate of a node.
+A change under every scenario (the wire crate, the Rust SDK) reaches them all.
 """
 import hashlib
 import os
@@ -36,6 +37,8 @@ BUILDS = {
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
 NODES = ("crates/storage/", "crates/node/", "crates/wire/", "crates/object/", "crates/cluster/src/", "crates/acceptance/")
+# Under every scenario, so a change of one reaches them all: what the steps and the nodes talk by
+UNDER = ("crates/wire/src/", "clients/rust/src/")
 # (words of a path that say nothing of what it does)
 PLAIN = {"src", "crates", "clients", "tests", "acceptance", "features", "node", "cluster", "leader0", "lib", "mod", "main", "model", "props", "test", "one", "single", "core", "community", "large", "stress", "nightly", "fault"}
 # What the agents' scenarios import, pinned and hashed whole: they run the SDKs and other tools'
@@ -66,6 +69,8 @@ def reached(changed, features):
     out = {f for f in changed if f in features}
     source = [f for f in changed if f.endswith((".rs", ".py")) and f.startswith(("crates/", "clients/rust"))]
     source = [f for f in source if not f.startswith(("crates/models/", "crates/bench/"))]
+    if any(f.startswith(UNDER) for f in source):
+        return sorted(features)
     said = set().union(*(words(re.sub(r"\.\w+$", "", "/".join(f.split("/")[2:]))) for f in source))
     said |= set().union(*(words(f.split("/")[1]) for f in source))
     for f, text in features.items():
@@ -177,6 +182,9 @@ def test():
     assert names("crates/otlp/src/lib.rs") == [a + "otlp.feature"]
     assert names("crates/cluster/src/move.rs") == [c + "moves.feature", c + "single-node.feature"]
     assert c + "moves.feature" in names("crates/cluster/tests/acceptance/mesh/settled.rs")
+    # every scenario goes through the wire's client and the Rust SDK, whatever its name says
+    for under in ("crates/wire/src/client.rs", "clients/rust/src/consumer.rs"):
+        assert reached([under], f) == sorted(f), reached([under], f)
     # a feature file reaches itself alone; documentation and the models nothing
     assert names(CORE + "owned.feature") == [c + "owned.feature"]
     assert names("docs/OWNED.md", "crates/models/src/owned.rs") == []
