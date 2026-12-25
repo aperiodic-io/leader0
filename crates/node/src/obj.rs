@@ -477,7 +477,7 @@ mod props {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("file://{}", dir.path().display());
         let (store, _) = open_store(&url, &BTreeMap::new()).unwrap();
-        assert!(format!("{store:?}").contains("fsync: true"));
+        assert!(format!("{store:?}").contains("disk: Fsync(true)"));
     }
 
     /// Why: the uploader and the archive open their stores by one function, from a URL an
