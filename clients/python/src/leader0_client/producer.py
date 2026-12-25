@@ -68,6 +68,7 @@ class Producer:
         self._link: Link | None = None
         self._asked = False
         self._home = c.preferred(stream)
+        self._at = self._home  # the node the connection is to
         self._copies = c._copies(0)
 
     @property
@@ -178,12 +179,13 @@ class Producer:
         c = self._c
         loop = asyncio.get_running_loop()
         if self._link is None or self._link.dead is not None:
+            node = self._at = c._from(self._home)
             try:
-                r, w = await c._dial(self._home, loop.time() + c.rpc_timeout)
+                r, w = await c._dial(node, loop.time() + c.rpc_timeout)
             except Leader0Error:
                 self._link = None
                 return
-            self._link = Link(r, w, c._addrs[self._home].text)
+            self._link = Link(r, w, c._addrs[node].text)
         try:
             f.fut = self._link.start(codec.K_APPEND, f.body)
             await asyncio.wait_for(self._link.w.drain(), c.rpc_timeout)
@@ -214,7 +216,7 @@ class Producer:
             # (never answered on the window: unknown at its deadline, sent again by the next sync)
             f.deadline = loop.time() + c.append_deadline
             raise StillInFlight(f"leader0: append outcome unknown so far, sent again: {f.tries.last}", f.tries.unknown)
-        out = await c._append_from(self._home + 1, f.body, f.tries, f.deadline)
+        out = await c._append_from(c._after(self._home, self._at), f.body, f.tries, f.deadline, self._home)
         if f.tries.expired:
             f.tries.expired = False
             f.deadline = loop.time() + c.append_deadline  # (its next try's)

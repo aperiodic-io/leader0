@@ -100,10 +100,12 @@ class Client(Mesh):
                 bodies[i] = bytes([cp]) + _codec.encode_batch(b.stream, b.writer, b.epoch, b.first_seq, b.events, codec)
             except Leader0Error as e:
                 out[i], done[i] = e, True
+        sent_to: dict[int, int] = {}
         # each preferred node's batches in frames of at most MAX_PARTS_PER_FRAME and of its bytes:
         # an ack each, in order (crates/models/src/append_many.rs)
         for node in range(n):
             mine = [i for i, b in enumerate(batches) if not done[i] and self.preferred(b.stream) == node]
+            to = self._from(node)
             while mine:
                 parts: list[int] = []
                 size = 0
@@ -117,11 +119,11 @@ class Client(Mesh):
                 err: Leader0Error | None = None
                 try:
                     if one:
-                        kind, resp = await self._call(node, _codec.K_APPEND, bodies[parts[0]])
+                        kind, resp = await self._call(to, _codec.K_APPEND, bodies[parts[0]])
                         acks = [resp]
                     else:
                         kind, resp = await self._call(
-                            node, _codec.K_APPEND_MANY, _codec.append_many_body(bodies[i] for i in parts)
+                            to, _codec.K_APPEND_MANY, _codec.append_many_body(bodies[i] for i in parts)
                         )
                         if kind != _codec.K_ACK:
                             raise ProtocolError(f"leader0: an answer of kind {kind} to appends")
@@ -130,6 +132,7 @@ class Client(Mesh):
                     err, kind = e, 0
                 for j, i in enumerate(parts):
                     tries[i].attempt = 1
+                    sent_to[i] = to
                     if err is not None:
                         done[i], out[i] = self._settle(tries[i], err)
                     else:
@@ -137,7 +140,8 @@ class Client(Mesh):
         # what did not settle there, alone, from the next node
         for i, b in enumerate(batches):
             if not done[i]:
-                out[i] = await self._append_from(self.preferred(b.stream) + 1, bodies[i], tries[i], deadline)
+                home = self.preferred(b.stream)
+                out[i] = await self._append_from(self._after(home, sent_to[i]), bodies[i], tries[i], deadline, home)
         return out
 
     def producer(self, stream: str, writer: str, *, epoch: int | None = None, next_seq: int = 0) -> Producer:
