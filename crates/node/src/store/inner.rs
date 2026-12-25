@@ -1079,7 +1079,8 @@ impl Inner {
         true
     }
 
-    /// A batch of `log` just indexed at `lsn` (it became durable, or a restart replayed it).
+    /// A batch of `log` just indexed (it became durable, or a restart replayed it); `age`: its
+    /// time, first sequence and LSN, as `index` was given them.
     /// One of a deleted log (reserved before its stream's floor arrived) is deleted with it,
     /// as if it had been durable when the floor came (the Delete model in crates/models/src/mesh_a.rs, Recheck); its
     /// record is never served (`run`, `live`, `tail`). So is one older than its stream's own
@@ -1091,23 +1092,22 @@ impl Inner {
         db: &Db,
         r: &Reader,
         log: &LogId,
-        lsn: Lsn,
+        age: Age,
         batch: impl FnOnce() -> Option<Batch>,
     ) {
+        let lsn = age.2;
         // or older than what its stream's own retention already forgot (written before that
         // trim and durable after it, or after it with an older age): gone with them now, as
         // `kept` would hide it once absorbed (the Dormant model in crates/models/src/store.rs, Mark with
         // ForgetBelowFloor)
-        let old = self.order.get(&lsn).is_some_and(|&(ix, _, first)| {
-            let s = self.stream_of(ix);
-            (s.order.get(&lsn)).is_some_and(|&time| (time, first, lsn) < s.floor)
-        });
-        let deleted = log.epoch < self.epoch_floor(&log.stream);
+        let s = self.streams.get(&log.stream);
+        let old = s.is_some_and(|s| age < s.floor);
+        let deleted = s.is_some_and(|s| log.epoch < s.epoch_floor);
         if deleted {
             // (a batch of a deleted log durable after its delete: doomed from the delete's
             // time, or, the stream out of RAM since, from the oldest delete still doomed;
             // the Followed model, LateDeleteTime)
-            let at = (self.streams.get(&log.stream).map(|s| s.deleted_at))
+            let at = (s.map(|s| s.deleted_at))
                 .filter(|&t| t > 0)
                 .or(self.doomed.values().next().copied())
                 .unwrap_or_else(now_ms);
