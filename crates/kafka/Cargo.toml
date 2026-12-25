@@ -11,10 +11,8 @@ version.workspace = true
 
 [dependencies]
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
-# (`serve`: `keys::constant_time_eq`)
+# (`serve`: `keys::constant_time_eq`, the slow-client socket and the operator's TLS settings)
 leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
-# (the slow-client socket `stalled::Stalled` and the operator's TLS settings, `node::TlsConfig`)
-leader0-node = { path = "../node", default-features = false }
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

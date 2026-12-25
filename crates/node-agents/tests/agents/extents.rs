@@ -59,7 +59,8 @@ async fn client(c: &One) -> Arc<MeshClient> {
 mod props_extents_class {
     use super::*;
     use leader0_client_agents::{ConsumerExt, ExtentsReader, ExtentsWriter, ProducerExt};
-    use leader0_node::node::{StreamConfig, TokenConfig};
+    use leader0_node::node::StreamConfig;
+    use leader0_wire::serve::TokenConfig;
 
     /// The class: extents streams kept `age_ms`.
     fn class(age_ms: u64) -> StreamConfig {

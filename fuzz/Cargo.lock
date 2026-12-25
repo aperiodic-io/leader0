@@ -1178,7 +1178,6 @@ dependencies = [
  "flate2",
  "futures",
  "leader0-client",
- "leader0-node",
  "leader0-wire",
  "lz4_flex",
  "parking_lot",

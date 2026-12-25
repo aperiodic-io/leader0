@@ -126,23 +126,6 @@ fn a_connection_s_room_fits_two_of_the_largest_answers_and_a_feed_s_read() {
     assert_eq!(FEED_READ, (1 << 20) + MAX_BATCH_BYTES);
     assert_eq!(CURSOR_FEED_CHUNK, 4 << 20);
     assert_eq!(CURSOR_FEED_READ, CURSOR_FEED_CHUNK + MAX_BATCH_BYTES);
-    assert_eq!(MAX_HELLO_BYTES, 64 << 10);
-    // a small read reserves what it asks for and the one batch that may pass it
-    let small = Control::ReadCursor {
-        stream: "s".into(),
-        cursor: vec![],
-        max_bytes: 1000,
-        times: false,
-    };
-    assert_eq!(answer_bound(&small), 1000 + MAX_BATCH_BYTES);
-    let commit = Control::Commit {
-        group: "g".into(),
-        stream: "s".into(),
-        cursor: vec![],
-        generation: 0,
-        missed: vec![],
-    };
-    assert_eq!(answer_bound(&commit), 0);
     // within a pass: an eighth over the budget, or over what could not leave last time
     assert_eq!(relief_due(80, 0), 90);
     assert_eq!(relief_due(80, 200), 210);

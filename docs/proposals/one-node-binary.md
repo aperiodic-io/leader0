@@ -225,7 +225,7 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 | Module | Holds | From |
 |---|---|---|
 | `leader0_wire::keys` | `parse_key`, `digest`, `constant_time_eq`, `is_id`, `LEDGER`, `reaches_ledger`, the audit stream's name, the key's times, `Presented` | `crates/node/src/keys.rs`, whole |
-| `leader0_wire::serve` | what any server of the protocol checks: `Need`, `need`, `names_its_writers`, `answer_bound`, `TokenConfig`, `TlsConfig`, `warn_unbounded`, `Limiter`, `rate_key`, `Feeds`, `Stalled`, `retried`, the connection's bounds, `private_dir`, `private_file` | `node.rs`, `node/config.rs`, `node/feeds.rs`, `stalled.rs` |
+| `leader0_wire::serve` | what any server of the protocol checks: `Need`, `need`, `names_its_writers`, `answer_bound`, `TokenConfig`, `key_allows`, `TlsConfig`, `warn_unbounded`, `Limiter`, `rate_key`, `Feeds`, `Stalled`, `retried`, the connection's bounds, `private_dir`, `private_file` | `node.rs`, `node/config.rs`, `node/feeds.rs`, `stalled.rs` |
 
 - **The key code moves and is never copied.** The file moves whole, in a pull request that changes
   nothing else, so its diff is a rename. The old paths go in the same pull request, with no
@@ -238,8 +238,8 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
   `tokio-rustls`.
 - *Considered:* a new unpublished crate for these types. It keeps them off crates.io, but `need`
   matches on every `Control`, so each new request would be a change in two crates.
-- **`clock`.** The gateway re-exports `leader0_storage::clock`. `leader0-wire` has a private clock of
-  its own with two of the functions; it gets the rest, and is public under `serve`. The simulator
+- **`clock`.** The gateway re-exports `leader0_wire::clock`: `leader0-wire`'s own clock, which has
+  the functions of `leader0_storage::clock` and is public under `serve`. The simulator
   needs one clock to be read by all, so `leader0-storage`'s stays the node's.
 
 ### A node for the tests: `apps/testkit`
@@ -608,7 +608,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | | **Move 2** | | | | |
 | 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
 | 2 | `refactor(wire): move the keys and their comparison out of the node`: built | S | 150 | 3-5 | |
-| 3 | `refactor(wire): move what a server of the protocol checks out of the node` | M | 900 | 6-10 | 2 |
+| 3 | `refactor(wire): move what a server of the protocol checks out of the node`: built | M | 900 | 6-10 | 2 |
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |
 | 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |

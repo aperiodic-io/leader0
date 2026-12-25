@@ -5,8 +5,8 @@
 use crate::admit::{self, Held};
 use crate::frames::Shared;
 use leader0_kafka::admit::{Admission, Grant, Refused, Use};
-use leader0_node::node::TokenConfig;
 use leader0_wire::keys::constant_time_eq;
+use leader0_wire::serve::TokenConfig;
 use std::sync::Arc;
 
 /// Who signs in at the Kafka door, and how much it may do: the gateway's tenancy, the same one

@@ -223,7 +223,7 @@ impl<A: Addon> LocalNode<A> {
         self.connections[role].fetch_add(1, Ordering::Relaxed);
         // (a client that takes none of its answers is dropped: `write_timeout_ms`)
         let after = Duration::from_millis(self.cfg.write_timeout_ms.max(1));
-        let w = Box::new(crate::stalled::Stalled::new(w, after));
+        let w = Box::new(leader0_wire::serve::Stalled::new(w, after));
         (self.clone())
             .serve_frames(r, buf, w, (hello, protocol), ident, rekeyed)
             .await;

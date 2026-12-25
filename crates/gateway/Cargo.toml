@@ -9,8 +9,6 @@ publish = false
 version.workspace = true
 
 [dependencies]
-leader0-node = { path = "../node", default-features = false }
-leader0-node-agents = { path = "../node-agents", optional = true }
 leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 # (the Kafka door, `listen_kafka`: Core's listener with the gateway's tenancy, `kafka`)
@@ -33,12 +31,14 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-# (`testkit`)
+# (`testkit`: the node its doors stand before)
+leader0-node = { path = "../node", default-features = false, optional = true }
+leader0-node-agents = { path = "../node-agents", optional = true }
 tempfile = { version = "3", optional = true }
 
 [features]
 # The doors its products' tests build, in their own crates (`leader0_gateway::testkit`)
-testkit = ["dep:tempfile", "leader0-node/test-util", "dep:leader0-node-agents"]
+testkit = ["dep:tempfile", "dep:leader0-node", "leader0-node/test-util", "dep:leader0-node-agents"]
 
 [dev-dependencies]
 leader0-node-agents = { path = "../node-agents" }

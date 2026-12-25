@@ -44,13 +44,13 @@ use leader0_client_agents::{ExtentsReader, ExtentsWriter, ForkRefused, ProducerE
 type Producer = leader0_client::Producer<ExtentsWriter>;
 /// A reader of the door: an extents consumer, but on a raw stream (`raw_stream`).
 type Consumer = leader0_client::Consumer<ExtentsReader>;
-use leader0_node::node::TokenConfig;
 use leader0_wire::client::Refused;
 use leader0_wire::cursor::{cursor_from_wire, cursor_to_wire};
 use leader0_wire::keys::LEDGER;
 use leader0_wire::keys::constant_time_eq;
 use leader0_wire::proto::{OWNER, Refused as OwnerRefused, WireCursor};
 use leader0_wire::rpc::Meter;
+use leader0_wire::serve::TokenConfig;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -226,11 +226,11 @@ pub struct Http {
     pub body_timeout: Duration,
     /// `Config::tail_max_ms` (None: 0, tails last).
     pub(crate) tail_max: Option<Duration>,
-    /// `Config::write_timeout_ms` (`leader0_node::stalled::Stalled`).
+    /// `Config::write_timeout_ms` (`leader0_wire::serve::Stalled`).
     write_timeout: Duration,
     pub tails: Arc<Semaphore>,
     pub conns: Arc<Semaphore>,
-    pub tls: Option<leader0_node::node::TlsConfig>,
+    pub tls: Option<leader0_wire::serve::TlsConfig>,
     /// `KEEP_ALIVE` (a field for its test, which does not wait that long).
     pub keep_alive: Duration,
     /// `FORK_TIMEOUT` (a field for its test).
@@ -415,7 +415,7 @@ impl Http {
             while let Ok(permit) = door.conns.clone().acquire_owned().await {
                 let s = crate::frames::accepted(&l).await;
                 let _ = s.set_nodelay(true);
-                let s = leader0_node::stalled::Stalled::new(s, door.write_timeout);
+                let s = leader0_wire::serve::Stalled::new(s, door.write_timeout);
                 let (door, tls) = (door.clone(), tls.clone());
                 tokio::spawn(async move {
                     let cut = crate::conn::Cut::default();
@@ -779,7 +779,8 @@ impl Http {
                         };
                         let has = end.keys().map(|l| (l.writer.clone(), l.epoch)).collect();
                         let wire = cursor_to_wire(&cursor, stream);
-                        if let Err(why) = leader0_node::node::names_its_writers(stream, &wire, &has)
+                        if let Err(why) =
+                            leader0_wire::serve::names_its_writers(stream, &wire, &has)
                         {
                             return refuse(StatusCode::BAD_REQUEST, format!("{why:#}"));
                         }

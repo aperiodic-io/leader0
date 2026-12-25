@@ -419,7 +419,7 @@ mod props_extents_class {
             ..Default::default()
         };
         c.streams.insert("acme/*".into(), class);
-        c.tokens.push(leader0_cluster::node::TokenConfig {
+        c.tokens.push(leader0_wire::serve::TokenConfig {
             token: "bolt".into(),
             prefixes: vec!["bolt/".into()],
             read: true,

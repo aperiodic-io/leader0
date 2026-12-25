@@ -14,8 +14,9 @@
 
 use bytes::Bytes;
 use leader0_cluster::client::MeshClient;
-use leader0_cluster::node::{Node, NodeConfig, PeerConfig, TokenConfig};
+use leader0_cluster::node::{Node, NodeConfig, PeerConfig};
 use leader0_cluster::proto::{Batch, LogId};
+use leader0_wire::serve::TokenConfig;
 use std::time::{Duration, Instant};
 
 fn log(stream: &str) -> LogId {

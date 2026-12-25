@@ -28,7 +28,6 @@ mod smallmap;
 pub use leader0_wire::proto;
 pub use leader0_wire::rpc;
 pub mod sigterm;
-pub mod stalled;
 pub mod store;
 pub mod summary;
 #[cfg(any(test, feature = "test-util"))]

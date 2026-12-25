@@ -5,9 +5,8 @@
 //! first run makes it and keeps it in `./.leader0/token`, so a restart serves the same clients.
 use anyhow::{Context, Result};
 use leader0_gateway::Config;
-use leader0_node::node::{
-    LocalNode, NodeConfig, TokenConfig, copies_of, private_dir, private_file,
-};
+use leader0_node::node::{LocalNode, NodeConfig, copies_of};
+use leader0_wire::serve::{TokenConfig, private_dir, private_file};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;

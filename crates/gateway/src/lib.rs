@@ -47,7 +47,7 @@
 pub mod admit;
 pub mod agui;
 pub mod chain;
-pub use leader0_node::clock;
+pub use leader0_wire::clock;
 pub mod conn;
 pub mod export;
 pub mod frames;
@@ -62,7 +62,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use frames::Gateway;
-use leader0_node::node::{TlsConfig, TokenConfig};
+use leader0_wire::serve::{TlsConfig, TokenConfig};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
@@ -277,7 +277,7 @@ pub fn doors(cfg: &Config, make: MakeAdmit, products: http::Products) -> Result<
     if let Some(ca) = cfg.tls.as_ref().and_then(|t| t.ca.as_ref()) {
         leader0_wire::transport::trust(ca)?;
     }
-    leader0_node::node::warn_unbounded(&cfg.tokens);
+    leader0_wire::serve::warn_unbounded(&cfg.tokens);
     // a tenant's ledger, its rate and the keys are the gateway's, one each whichever doors
     // listen (`Shared`)
     let shared = frames::Shared::open(cfg, make).context("config")?;

@@ -224,7 +224,7 @@ async fn run<A: crate::addon::Addon>(cmd: Cmd, stop: Option<crate::sigterm::Stop
             retention_mb,
         } => {
             crate::node::edition_command(nodes, false, false)?;
-            crate::node::private_dir(&dir)?;
+            leader0_wire::serve::private_dir(&dir)?;
             let token = crate::proto::hex_encode(&rand::random::<[u8; 16]>());
             let mut cfg = NodeConfig::single(
                 0,
@@ -237,7 +237,7 @@ async fn run<A: crate::addon::Addon>(cmd: Cmd, stop: Option<crate::sigterm::Stop
             cfg.listen_tcp = Some(format!("127.0.0.1:{base_port}").parse()?);
             cfg.segment_size = segment_mb << 20;
             cfg.retention_bytes = retention_mb.map(|m| m << 20);
-            crate::node::private_file(
+            leader0_wire::serve::private_file(
                 &dir.join("node-0.json"),
                 &serde_json::to_vec_pretty(&cfg.as_written())?,
             )?;
@@ -246,7 +246,7 @@ async fn run<A: crate::addon::Addon>(cmd: Cmd, stop: Option<crate::sigterm::Stop
                 nodes: vec![format!("tcp://127.0.0.1:{base_port}")],
                 ca: None,
             };
-            crate::node::private_file(
+            leader0_wire::serve::private_file(
                 &dir.join("cluster.json"),
                 &serde_json::to_vec_pretty(&cluster)?,
             )?;
