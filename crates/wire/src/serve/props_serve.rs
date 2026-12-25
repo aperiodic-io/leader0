@@ -382,5 +382,13 @@ fn the_doors_link_no_node() {
             .filter(|l| !l.contains("optional = true"))
             .collect();
         assert!(linked.is_empty(), "leader0-{door} links a node: {linked:?}");
+        // (and whose tests start a node process, crates/testkit, name none at all: PRs 4 and 5 of
+        // docs/proposals/one-node-binary.md)
+        if ["kafka", "router"].contains(&door) {
+            assert!(
+                !toml.contains("leader0-node"),
+                "leader0-{door} tests with a node it links"
+            );
+        }
     }
 }

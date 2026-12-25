@@ -9,6 +9,7 @@ usage: scripts/ci-paths.py                 # checks every tracked file
        scripts/ci-paths.py test            # and its own check: a pattern that leaves a file out is caught
        scripts/ci-paths.py needs <range>   # the workflows that a change (a...b) must run
        scripts/ci-paths.py packages <range>  # the packages whose build holds a change
+       scripts/ci-paths.py starts-a-node <package>...  # those whose tests start a node process
        scripts/ci-paths.py inputs <package>  # a hash of what decides its proofs' result
        scripts/ci-paths.py released <range>  # true if a change (a...b) can change a release's artifacts
 """
@@ -119,6 +120,15 @@ def changed(range):
     return subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", range], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
 
 
+TESTKIT, ITS_NODE = "crates/testkit/", "leader0-node-agents"
+
+
+def starts_a_node(names):
+    """Those of the packages whose tests start a node process (crates/testkit), which is built from
+    no dependency of theirs: cargo neither builds it for them nor tells that it changed."""
+    return [n for n in names if TESTKIT in closure([n], dev=[n])]
+
+
 def packages(files):
     """The packages to test for a change: those whose build, their tests' too, compiles a changed
     crate's directory; every one for what decides them all. (Not the models: models.yml's.)"""
@@ -130,7 +140,9 @@ def packages(files):
     names.pop("leader0-models", None)
     if any(f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or f.startswith(".config/") for f in files):
         return sorted(names)
-    return sorted(n for n in names if any(f.startswith(d) for d in closure([n], dev=[n]) for f in files))
+    node = closure([ITS_NODE])
+    built = {n: [*closure([n], dev=[n]), *(node if starts_a_node([n]) else [])] for n in names}
+    return sorted(n for n in names if any(f.startswith(d) for d in built[n] for f in files))
 
 
 def undrafted(text, light=()):
@@ -192,6 +204,9 @@ def main():
     if sys.argv[1:2] == ["packages"]:
         print(*packages(changed(sys.argv[2])), sep="\n")
         return
+    if sys.argv[1:2] == ["starts-a-node"]:
+        print(*starts_a_node(sys.argv[2:]), sep="\n")
+        return
     if sys.argv[1:2] == ["inputs"]:
         print(inputs(sys.argv[2]))
         return
@@ -219,11 +234,14 @@ def main():
         # a change is tested by its crate and what is built from it, not by what is not
         assert {"leader0-storage", "leader0-node", "leader0-cluster"} <= set(packages(["crates/storage/src/log.rs"]))
         assert "leader0-otlp" in packages(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in packages(["crates/otlp/src/lib.rs"])
+        # (and what its tests start as a process, though they link none of it)
+        assert {"leader0-kafka", "leader0-router"} <= set(packages(["crates/storage/src/log.rs"])) and "leader0-otlp" not in starts_a_node(["leader0-otlp"])
+        assert starts_a_node(["leader0-kafka", "leader0-client", "leader0-storage"]) == ["leader0-kafka"]
         assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
         # a proof's inputs hold the crates that only a feature builds in, and its own
-        assert "crates/node/" in closure(["leader0-kafka"], dev=["leader0-kafka"], optional=True)
+        assert "crates/testkit/" in closure(["leader0-kafka"], dev=["leader0-kafka"], optional=True)
         assert {"crates/node-agents/", "crates/cluster/"} <= set(closure(["leader0-cluster"], optional=True)) > set(closure(["leader0-cluster"]))
         assert len({inputs(p) for p in ("leader0-storage", "leader0-node", "leader0-codec")}) == 3
         lock = {"package": [{"name": "a", "version": "1", "dependencies": ["b 2", "c"]}, {"name": "b", "version": "1"}, {"name": "b", "version": "2"},

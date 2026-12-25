@@ -1937,7 +1937,7 @@ dependencies = [
  "flate2",
  "futures",
  "leader0-client",
- "leader0-node",
+ "leader0-testkit",
  "leader0-wire",
  "lz4_flex",
  "parking_lot",
@@ -2105,9 +2105,8 @@ dependencies = [
  "hyper-util",
  "leader0-client",
  "leader0-client-agents",
- "leader0-gateway",
- "leader0-node",
  "leader0-otlp",
+ "leader0-testkit",
  "leader0-wire",
  "proptest",
  "rand 0.9.5",
@@ -2140,6 +2139,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "turmoil",
+]
+
+[[package]]
+name = "leader0-testkit"
+version = "0.9.0"
+dependencies = [
+ "leader0-client",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,354 @@
+//! A node for a test, as a process of its own: what stands in front of the nodes (a gateway, the
+//! Kafka listener, the trace router) is tested against the node's binary and links no node.
+//!
+//! ```no_run
+//! # async fn a_test() {
+//! let mut node = leader0_testkit::node().start().await;
+//! let client = node.client();
+//! node.kill(); // SIGKILL
+//! node.restart().await; // on its directory and its port
+//! # }
+//! ```
+//!
+//! The binary is `LEADER0_NODE_BIN`, else `leader0-node-single-agents` where cargo put this test's
+//! own. It is never built here: two tests would wait on one build lock. The process ends with its
+//! handle, and with the test's process however that ends.
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::mpsc::{Sender, channel};
+use std::time::{Duration, SystemTime};
+
+/// The one-node binary with every stream class a test asks for (the agents' build).
+const BIN: &str = "leader0-node-single-agents";
+/// The sources it is built from, under the workspace's root.
+const SOURCES: [&str; 6] = [
+    "crates/node/src",
+    "crates/node-agents/src",
+    "crates/object/src",
+    "crates/storage/src",
+    "crates/wire/src",
+    "crates/wire-agents/src",
+];
+/// How long a start, or a stop, may take before the test fails.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// The node's token (`Node::client` presents it).
+pub const TOKEN: &str = "tok";
+
+/// A node to start, with its config as an operator writes it.
+pub struct Builder(Value);
+
+/// A node of one, on a free port of this machine, with a directory of its own.
+pub fn node() -> Builder {
+    Builder(json!({
+        "id": 0,
+        "domain": "d0",
+        "token": TOKEN,
+        "peers": [],
+        // (a test's writes are taken on a host with little free; a segment is zero-filled at the
+        // start, and 1 GiB of them took longer than the test)
+        "disk_reserve_bytes": 0,
+        "memory_reserve_bytes": 0,
+        "segment_size": 1 << 20,
+        "streams": {},
+    }))
+}
+
+impl Builder {
+    /// Sets a field of the node's config.
+    pub fn set(mut self, field: &str, value: impl Into<Value>) -> Builder {
+        self.0[field] = value.into();
+        self
+    }
+
+    /// Adds a class of streams: `streams.<pattern>` of the config.
+    pub fn stream(mut self, pattern: &str, class: Value) -> Builder {
+        self.0["streams"][pattern] = class;
+        self
+    }
+
+    /// Starts the node, and returns once it takes connections.
+    pub async fn start(mut self) -> Node {
+        let bin = bin();
+        let dir = tempfile::tempdir().unwrap();
+        // (held for the node's life: bound and not listening, so no other test is given the port,
+        // also while the node restarts)
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.set_reuseaddr(true).unwrap();
+        held.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let at = held.local_addr().unwrap();
+        self.0["listen_tcp"] = json!(at);
+        self.0["data_dir"] = json!(dir.path().join("data"));
+        std::fs::write(dir.path().join("node.json"), self.0.to_string()).unwrap();
+        let mut node = Node {
+            child: None,
+            at,
+            bin,
+            dir,
+            _held: held,
+        };
+        node.restart().await;
+        node
+    }
+}
+
+/// A running node. Dropped, it is killed and its directory removed.
+pub struct Node {
+    child: Option<Child>,
+    at: SocketAddr,
+    bin: PathBuf,
+    dir: tempfile::TempDir,
+    _held: tokio::net::TcpSocket,
+}
+
+impl Node {
+    /// Where it listens.
+    pub fn addr(&self) -> SocketAddr {
+        self.at
+    }
+
+    /// Where it listens, as a client's or a gateway's config names a node.
+    pub fn url(&self) -> String {
+        format!("tcp://{}", self.at)
+    }
+
+    /// A client of it, with its token.
+    pub fn client(&self) -> leader0_client::Client {
+        leader0_client::Client::connect(&[self.url()], TOKEN).unwrap()
+    }
+
+    /// Its process, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Kills it (SIGKILL): nothing it held in RAM is written.
+    pub fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Stops it as a supervisor does (SIGTERM): it answers what it took, syncs and exits 0.
+    pub async fn stop(&mut self) {
+        let Some(mut c) = self.child.take() else {
+            return;
+        };
+        signal(c.id(), libc::SIGTERM);
+        for _ in 0..PATIENCE.as_millis() / 10 {
+            if let Some(status) = c.try_wait().unwrap() {
+                assert!(status.success(), "the node ended {status}:\n{}", self.log());
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+        panic!("the node did not stop in {PATIENCE:?}:\n{}", self.log());
+    }
+
+    /// Starts it again on its directory and its port; stops it first if it runs.
+    pub async fn restart(&mut self) {
+        self.stop().await;
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir.path().join("node.log"))
+            .unwrap();
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("serve")
+            .arg("--config")
+            .arg(self.dir.path().join("node.json"))
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        if std::env::var_os("RUST_LOG").is_none() {
+            cmd.env("RUST_LOG", "warn");
+        }
+        let child = spawn(cmd).unwrap_or_else(|e| panic!("start {}: {e}", self.bin.display()));
+        let child = self.child.insert(child);
+        for _ in 0..PATIENCE.as_millis() / 5 {
+            if tokio::net::TcpStream::connect(self.at).await.is_ok() {
+                return;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the node ended at its start, {status}:\n{}", self.log());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the node did not listen in {PATIENCE:?}:\n{}", self.log());
+    }
+
+    /// What it logged so far (warnings and worse, unless `RUST_LOG` says).
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("node.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[allow(unsafe_code)]
+fn signal(pid: u32, signal: i32) {
+    // SAFETY: a signal to a child that was not waited for yet, so the id is still its own.
+    unsafe { libc::kill(pid as i32, signal) };
+}
+
+/// Starts `cmd` so that the kernel kills it once this process ends, whatever ends it (an abort,
+/// a runner's SIGKILL: no `Drop` runs). Linux sends that signal when the *thread* that started the
+/// child ends, and a test's thread may end before the test, so one thread kept for the process's
+/// life starts them all.
+fn spawn(cmd: Command) -> std::io::Result<Child> {
+    type Ask = (Command, Sender<std::io::Result<Child>>);
+    static STARTER: OnceLock<Sender<Ask>> = OnceLock::new();
+    let starter = STARTER.get_or_init(|| {
+        let (to, asks) = channel::<Ask>();
+        std::thread::Builder::new()
+            .name("testkit-starter".into())
+            .spawn(move || {
+                for (mut cmd, answer) in asks {
+                    ends_with_us(&mut cmd);
+                    let _ = answer.send(cmd.spawn());
+                }
+            })
+            .unwrap();
+        to
+    });
+    let (answer, got) = channel();
+    starter.send((cmd, answer)).unwrap();
+    got.recv().unwrap()
+}
+
+#[allow(unsafe_code)]
+fn ends_with_us(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: between the fork and the exec the closure makes one system call, on the child
+    // alone, with no pointer, allocation or lock.
+    unsafe {
+        cmd.pre_exec(
+            || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            },
+        );
+    }
+}
+
+/// The node's binary, once per process: found, and said to be old if it is.
+fn bin() -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let named = std::env::var_os("LEADER0_NODE_BIN").map(PathBuf::from);
+        let bin = find(named, &std::env::current_exe().unwrap()).unwrap_or_else(|e| panic!("{e}"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if let Some(newer) = newer_than(&bin, SOURCES.map(|s| root.join(s))) {
+            eprintln!(
+                "leader0-testkit: {} is older than {}: build it again ({})",
+                bin.display(),
+                newer.display(),
+                build()
+            );
+        }
+        bin
+    })
+    .clone()
+}
+
+fn build() -> String {
+    format!("cargo build -p leader0-node-agents --bin {BIN}")
+}
+
+/// The binary `named`, else the one beside `test`, a test's executable (`target/<profile>/deps/`).
+fn find(named: Option<PathBuf>, test: &Path) -> Result<PathBuf, String> {
+    let beside = || {
+        let deps = test.parent()?;
+        Some(deps.parent()?.join(BIN))
+    };
+    let bin = named.or_else(beside).unwrap_or_else(|| BIN.into());
+    match bin.is_file() {
+        true => Ok(bin),
+        false => Err(format!(
+            "no node binary at {}: run `{}`, or name one in LEADER0_NODE_BIN",
+            bin.display(),
+            build()
+        )),
+    }
+}
+
+/// A source file changed after `bin` was built, if there is one: a test would pass or fail on the
+/// node as it was.
+fn newer_than(bin: &Path, sources: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let time = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let built: SystemTime = time(bin)?;
+    let mut todo: Vec<PathBuf> = sources.into_iter().collect();
+    while let Some(p) = todo.pop() {
+        if p.is_dir() {
+            todo.extend(std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()));
+        } else if p.extension().is_some_and(|x| x == "rs") && time(&p)? > built {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+
+    /// Why: a test with no node binary says what to run, and one is taken from where the test was
+    /// built (a coverage run and a mutant's have target directories of their own), unless named.
+    #[test]
+    fn the_binary_is_the_one_named_or_the_one_built_beside_the_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let test = dir.path().join("debug/deps/a_test-0123");
+        std::fs::create_dir_all(test.parent().unwrap()).unwrap();
+        let missing = find(None, &test).unwrap_err();
+        assert!(
+            missing.contains(&build()) && missing.contains("LEADER0_NODE_BIN"),
+            "{missing}"
+        );
+        let beside = dir.path().join("debug").join(BIN);
+        std::fs::write(&beside, "").unwrap();
+        assert_eq!(find(None, &test), Ok(beside));
+        let named = dir.path().join("other");
+        assert!(
+            find(Some(named.clone()), &test).is_err(),
+            "never another than the one named"
+        );
+        std::fs::write(&named, "").unwrap();
+        assert_eq!(find(Some(named.clone()), &test), Ok(named));
+    }
+
+    /// Why: a node built before a change to its sources tests the code as it was: the newer file
+    /// is named, however deep, and a file that is no source is none.
+    #[test]
+    fn a_source_newer_than_the_binary_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, src) = (dir.path().join("bin"), dir.path().join("src"));
+        std::fs::create_dir_all(src.join("a/b")).unwrap();
+        let at = |p: &Path, s: u64| {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(s))
+                .unwrap();
+        };
+        at(&bin, 100);
+        at(&src.join("a/old.rs"), 99);
+        at(&src.join("a/b/notes.md"), 200);
+        assert_eq!(newer_than(&bin, [src.clone()]), None);
+        at(&src.join("a/b/new.rs"), 101);
+        assert_eq!(
+            newer_than(&bin, [src.clone()]),
+            Some(src.join("a/b/new.rs"))
+        );
+        for s in SOURCES {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(s);
+            assert!(p.is_dir(), "{s} moved: SOURCES names it");
+        }
+    }
+}

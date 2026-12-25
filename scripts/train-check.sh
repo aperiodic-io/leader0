@@ -42,7 +42,7 @@ compile() { # [directory of a crate]...
 }
 
 lib() { # ["<package> <test>"]...
-  local p packages=() only=()
+  local p node packages=() only=()
   if [ "$#" -gt 0 ]; then crates=$(printf '%s\n' "${@%% *}" | sort -u); fi
   for p in $crates; do
     # (a crate that an earlier merge of the train does not have yet)
@@ -50,6 +50,11 @@ lib() { # ["<package> <test>"]...
   done
   for p in "$@"; do only+=("(package(${p% *}) & test(=${p#* }))"); done
   if [ "$#" -gt 0 ]; then only=(-E "$(printf '%s|' "${only[@]}" | sed 's/|$//')"); fi
+  # (the node process that some of them start; an earlier merge of the train may not have the script)
+  if [ -x scripts/test-node.sh ]; then
+    node=$(scripts/test-node.sh $crates) || return 1
+    [ -z "$node" ] || export LEADER0_NODE_BIN=$node
+  fi
   # (fsync is a no-op, as in scripts/mutants.sh: these tests wait on the disk half their time, and
   # none can tell)
   cc -shared -fPIC -o "$dir/nosync.so" "$here/mutants-nosync.c" 2> /dev/null || rm -f "$dir/nosync.so"

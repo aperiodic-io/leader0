@@ -248,7 +248,7 @@ An unpublished crate, `leader0-testkit`, which depends on `leader0-client`, `lea
 node crate. It starts a node process and gives its address and a client:
 
 ```rust
-let node = leader0_testkit::node().stream("acme/*", json!({ "extents": true })).start().await;
+let mut node = leader0_testkit::node().stream("acme/*", json!({ "extents": true })).start().await;
 node.addr(); node.client(); node.kill(); node.restart().await;
 ```
 
@@ -296,8 +296,10 @@ their code still runs in the test. What the adapters' tests cover of `crates/nod
 counted for it; PR 5 measures the node's coverage with and without before it lands, and a line that
 only an adapter's test ran gets a test in `crates/node`. For mutants: one of the node no longer
 builds and runs the adapters' tests, and one of an adapter runs against a node with no mutant in it.
-`scripts/mutants.sh` and the `cargo llvm-cov` jobs use target directories of their own, where no
-node binary is, so PR 4 has both build the node once, before the tests, and set `LEADER0_NODE_BIN`.
+A run of the whole workspace's tests builds the node beside them, coverage's too, and the testkit
+looks there. A run of a few packages does not, so `scripts/ci-local.sh`, `scripts/mutants.sh` and
+`scripts/train-check.sh` build it once before the tests (`scripts/test-node.sh`) and set
+`LEADER0_NODE_BIN`; `scripts/ci-paths.py packages` counts the node's sources as those tests' own.
 
 ### `leader0 dev`
 
@@ -609,7 +611,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
 | 2 | `refactor(wire): move the keys and their comparison out of the node`: built | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node`: built | M | 900 | 6-10 | 2 |
-| 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |
+| 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router`: built, in `crates/testkit` until PR 9 | M | | 6-10 | |
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |
 | 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |
 | 7 | `test(acceptance): take the Kafka steps out of Core's World` | S | 800 | 3-5 | |
