@@ -2,6 +2,7 @@ package leader0
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -230,5 +231,19 @@ func TestAProducerRejectedAfterAnUnknownAttemptGoesPastTheNewestEpoch(t *testing
 	}
 	if p.log.Epoch != ahead+1 {
 		t.Fatalf("epoch %d; want %d, past the newest", p.log.Epoch, uint64(ahead+1))
+	}
+}
+
+// Why: a door that is one node to its clients names a writer's fence twice, the highest of its
+// nodes' first and the lowest last: a fold goes by the last, and a producer refused by the node
+// with the highest must go past that one.
+func TestAWriterNamedTwiceIsFoldedByTheLastAndPassedByTheHighest(t *testing.T) {
+	var r controlResp
+	if err := json.Unmarshal([]byte(`{"op":"ends","ends":[],"newest":[["w",9],["w",3]]}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	a, err := r.ends()
+	if err != nil || a.fences["w"] != 3 || a.top["w"] != 9 {
+		t.Fatalf("fence %d, top %d (%v)", a.fences["w"], a.top["w"], err)
 	}
 }

@@ -573,10 +573,11 @@ type member struct {
 type ends struct {
 	logs   map[Log][2]uint64
 	fences map[string]uint64
+	top    map[string]uint64 // per writer, the highest it is named with (a producer's)
 }
 
 func (r *controlResp) ends() (ends, error) {
-	a := ends{logs: map[Log][2]uint64{}, fences: map[string]uint64{}}
+	a := ends{logs: map[Log][2]uint64{}, fences: map[string]uint64{}, top: map[string]uint64{}}
 	if r.Op != "ends" {
 		return a, fmt.Errorf("leader0: a node's answer to ends is %s", r.Op)
 	}
@@ -595,7 +596,8 @@ func (r *controlResp) ends() (ends, error) {
 		if err := errors.Join(json.Unmarshal(n[0], &w), json.Unmarshal(n[1], &f)); err != nil {
 			return a, err
 		}
-		a.fences[w] = f
+		a.fences[w] = f // (of a writer named twice, the last: a fold's)
+		a.top[w] = max(a.top[w], f)
 	}
 	return a, nil
 }

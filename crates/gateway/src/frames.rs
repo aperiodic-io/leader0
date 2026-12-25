@@ -678,11 +678,15 @@ impl Gateway {
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
-                    // (and what a reader folds its cursor by, of all the stream's nodes: one that
-                    // has not heard of a log had it dropped. The CursorBound model in
-                    // crates/models/src/cursor.rs, Fold and Forget)
+                    // (and what a reader folds its cursor by, of all the stream's nodes, as a
+                    // direct reader asks them: the CursorBound model in crates/models/src/cursor.rs,
+                    // Fold and Forget. Said before the tenant's SDK gives up on this door)
                     Control::Ends { ref stream } => {
-                        let (ends, newest) = self.client.ends_as_one(stream).await?;
+                        let asked = self.client.ends_as_one(stream);
+                        let (ends, newest) =
+                            tokio::time::timeout(self.mc.rpc_timeout * 5 / 6, asked)
+                                .await
+                                .with_context(|| format!("the ends of {stream}: try again"))??;
                         let r = ControlResp::Ends { ends, newest };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
@@ -1954,14 +1958,14 @@ mod model_latest {
     }
 
     /// Why (crates/models/src/cursor.rs, Fold and Forget): a tenant's SDK reads the gateway as one
-    /// node, so what the door says of the stream's writer logs is all it folds its cursor by. The
-    /// door passed on one node's answer: a log that node had not heard of read as gone, and the
-    /// tenant dropped it from its cursor. Whichever node is asked first, the answer holds the log
-    /// the others have, and a writer's fence only where each of them has it.
+    /// node, so what the door says of the stream's writer logs is all it folds its cursor by, and
+    /// all a refused producer learns a newer epoch from. Whichever node is asked first, the answer
+    /// holds the log the others have, names a writer's fence highest first and lowest last, and is
+    /// an error, said in time, while a node does not answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_the_door_says_of_a_stream_s_logs_is_of_all_its_nodes() {
         let ends = |end: Option<u64>, fence: u64| ControlResp::Ends {
-            ends: end.map(|e| ("w".into(), fence, 0, e)).into_iter().collect(),
+            ends: end.map(|e| ("w".into(), 4, 0, e)).into_iter().collect(),
             newest: vec![("w".into(), fence)],
         };
         let its = Arc::new(parking_lot::Mutex::new(vec![]));
@@ -1994,16 +1998,20 @@ mod model_latest {
         for _ in 0..3 {
             nodes.rotate_left(1);
             let sdk = sdk_of(&nodes).await;
-            let f = sdk
-                .mesh()
-                .call(0, Kind::Control, body.clone())
-                .await
-                .unwrap();
-            let said: ControlResp = serde_json::from_slice(&f.body).unwrap();
+            let f = sdk.mesh().call(0, Kind::Control, body.clone()).await;
+            let said: ControlResp = serde_json::from_slice(&f.unwrap().body).unwrap();
             let (ends, newest) = said.ends().unwrap();
             assert_eq!(ends, [("w".to_string(), 4, 0, 5)], "{nodes:?}");
-            assert_eq!(newest, [("w".to_string(), 3)], "{nodes:?}");
+            let fences = [("w".to_string(), 4), ("w".to_string(), 3)];
+            assert_eq!(newest, fences, "{nodes:?}");
         }
+        // (never accepted: a frozen node's kernel completes the handshake)
+        let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("tcp://{}", frozen.local_addr().unwrap());
+        its.lock()[2].addr = at;
+        let sdk = sdk_of(&nodes[..2]).await;
+        let e = sdk.mesh().call(0, Kind::Control, body).await.unwrap_err();
+        assert!(format!("{e:#}").starts_with("remote error"), "{e:#}");
     }
 
     /// Why: a commit names only writer logs its stream has, and the door asked one node which
