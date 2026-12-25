@@ -142,3 +142,33 @@ def test_a_producer_that_never_waits_is_not_slowed_to_one_batch_at_a_time() -> N
             await n.stop()
 
     run(body)
+
+
+def test_a_producer_whose_connection_drops_does_not_overtake_at_another_node() -> None:
+    """Why: batches unanswered on a connection that closed are still to be sent: the next one does
+    not go to another node ahead of them."""
+
+    async def body() -> None:
+        ns = [await FakeNode(lambda n, k, b: HANG).start(), await FakeNode(acks_ok).start()]
+        c = client(ns)
+        stream = next(s for s in "abcdefgh" if c.preferred(s) == 0)
+        p = c.producer(stream, "p")
+        for _ in range(3):
+            p.send(1, b"", b"x")
+            await p.flush()
+        await asyncio.sleep(0.05)
+        await ns[0].drop_conns()
+        await asyncio.sleep(0.05)
+        c._detours[0] = (1, asyncio.get_running_loop().time() + 60)
+        p.send(1, b"", b"x")
+        await p.flush()
+        await asyncio.sleep(0.05)
+        assert not ns[1].of(codec.K_APPEND), "overtook"
+        await p.sync()
+        assert len(ns[1].of(codec.K_APPEND)) == 4
+        await p.close()
+        await c.close()
+        for n in ns:
+            await n.stop()
+
+    run(body)

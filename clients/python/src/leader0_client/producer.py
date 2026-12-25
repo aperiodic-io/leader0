@@ -179,13 +179,14 @@ class Producer:
         c = self._c
         loop = asyncio.get_running_loop()
         node = c._from(self._home)
-        # (with batches unanswered on its connection, leaving would let this one overtake them: it
-        # moves once none is)
-        if self._link is not None and node != self._at and not any(x.fut is not None for x in self._flights):
+        # (with batches unanswered on its connection, open or not, leaving would let this one
+        # overtake them: it moves once none is)
+        waiting = any(x.fut is not None for x in self._flights)
+        if self._link is not None and node != self._at and not waiting:
             self._link.close()
             self._link = None
         if self._link is None or self._link.dead is not None:
-            self._at = node
+            node = self._at = self._at if waiting else node
             try:
                 r, w = await c._dial(node, loop.time() + c.rpc_timeout)
             except Leader0Error:
