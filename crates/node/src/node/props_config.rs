@@ -371,9 +371,9 @@ fn an_archive_section_is_refused_naming_object_store() {
 fn the_defaults_an_operator_leaves_out_and_the_audit_stream_s_name() {
     let e: EntitlementConfig = serde_json::from_str(r#"{"path": "/e"}"#).unwrap();
     assert_eq!(e.reload_ms, 60_000);
-    let audit = crate::keys::audit_stream("acme");
+    let audit = leader0_wire::keys::audit_stream("acme");
     assert_eq!(audit, "acme/_audit");
-    assert!(crate::keys::is_audit(audit.as_bytes()));
+    assert!(leader0_wire::keys::is_audit(audit.as_bytes()));
 }
 
 /// Why: one WAL holds every partition of a node, so Redpanda's per-partition 256 KiB of

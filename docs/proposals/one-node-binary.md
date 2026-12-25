@@ -228,8 +228,8 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 - **The key code moves and is never copied.** The file moves whole, in a pull request that changes
   nothing else, so its diff is a rename. The old paths go in the same pull request, with no
   re-export: `leader0-node` is not published, and no compatibility is kept before v1.0. A test greps
-  the workspace for a second definition of `constant_time_eq`, `parse_key` or `digest` and fails on
-  one.
+  the workspace for a second definition of `constant_time_eq` or `parse_key` and fails on one
+  (`digest` is a name that other code has for other things).
 - **The feature keeps the SDK's surface as it is.** `leader0-wire` is on crates.io only because
   `leader0-client` needs it. `serve` is documented as the servers' half, which may change in any
   minor version. `ring` becomes a direct dependency of it; it is in the tree already, through
@@ -605,7 +605,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 |---|---|---|---|---|---|
 | | **Move 2** | | | | |
 | 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
-| 2 | `refactor(wire): move the keys and their comparison out of the node` | S | 150 | 3-5 | |
+| 2 | `refactor(wire): move the keys and their comparison out of the node`: built | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node` | M | 900 | 6-10 | 2 |
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |

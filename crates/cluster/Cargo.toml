@@ -36,7 +36,7 @@ leader0-node-agents = { path = "../node-agents", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true, features = ["no_thp"] }
 # (its options: the purge delay, `leader0-node`'s `purge_at_once`)
 libmimalloc-sys = { version = "0.1", default-features = false, optional = true, features = ["extended"] }
-leader0-wire = { path = "../wire", default-features = false }
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 leader0-node = { path = "../node", default-features = false }
 anyhow = "1"
 bytes = "1"

@@ -30,8 +30,8 @@ mod status;
 mod suspend;
 
 use crate::addon::{Addon, NoAddon};
-use crate::keys::Presented;
 use leader0_wire::control::Scope;
+use leader0_wire::keys::{Presented, constant_time_eq};
 
 use crate::dedup::{self, Streams};
 
@@ -521,7 +521,7 @@ impl Limiter {
 /// digest, so the token is not sent about. The nodes and the gateways that hold one token
 /// count it once.
 pub fn rate_key(token: &str) -> String {
-    let d = crate::keys::digest(token.as_bytes());
+    let d = leader0_wire::keys::digest(token.as_bytes());
     let hex: String = d[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("token/{hex}")
 }
@@ -1575,7 +1575,9 @@ pub fn key_allows(s: &Scope, need: Need<'_>) -> bool {
 /// seconds of its key. Never for a token of the config: its feed has no timer.
 pub async fn key_asked_again(ident: Ident) {
     match ident {
-        Ident::Key(_) => tokio::time::sleep(Duration::from_millis(crate::keys::CONFIRM_MS)).await,
+        Ident::Key(_) => {
+            tokio::time::sleep(Duration::from_millis(leader0_wire::keys::CONFIRM_MS)).await
+        }
         _ => std::future::pending().await,
     }
 }
@@ -1854,8 +1856,6 @@ pub fn process() -> Option<(f64, u64, u64)> {
     let (hz, page) = (u64::try_from(hz).ok()?, u64::try_from(page).ok()?);
     Some((ticks as f64 / hz as f64, pages.saturating_mul(page), fds))
 }
-
-pub use crate::keys::constant_time_eq;
 
 /// Whether an answer is an `Ack` of a batch stored (`Ack::is_success`), without its nodes.
 pub fn ack_frame_is_success(f: &Frame) -> bool {

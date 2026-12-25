@@ -56,7 +56,7 @@ pub async fn copy(
 ) -> Result<Copied> {
     settled(to).await?;
     let mut names = streams(from, prefix).await?;
-    let theirs = |n: &str| n != prefix && leader0_node::keys::is_audit(n.as_bytes());
+    let theirs = |n: &str| n != prefix && leader0_wire::keys::is_audit(n.as_bytes());
     names.retain(|n| !theirs(n));
     let done = Copied {
         streams: names.len(),

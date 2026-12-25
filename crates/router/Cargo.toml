@@ -13,6 +13,7 @@ leader0-client = { path = "../../clients/rust", default-features = false, featur
 leader0-client-agents = { path = "../../clients/rust-agents" }
 leader0-node = { path = "../node", default-features = false }
 leader0-otlp = { path = "../otlp" }
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 anyhow = "1"
 base64 = "0.22"
 rand = "0.9"
