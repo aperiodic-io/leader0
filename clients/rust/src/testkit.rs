@@ -433,7 +433,7 @@ fn config(o: &Options, i: usize, nodes: &[String], listen: &(String, String)) ->
         "data_dir": "/tmp/leader0",
         "token": o.token,
         "tokens": [],
-        "peer_token": null,
+        "peer_token": (nodes.len() > 1).then_some("testkit-peers"),
         "listen_tcp": listen.0,
         "listen_metrics": listen.1,
         "tls": null,
@@ -488,6 +488,22 @@ mod props {
     fn the_default_image_is_this_release() {
         let release = env!("CARGO_PKG_VERSION");
         assert_eq!(IMAGE, format!("ghcr.io/aperiodic-io/leader0:{release}"));
+    }
+
+    /// Why: nodes that share no token of their own take a client's for a peer's, which is
+    /// given the whole log.
+    #[test]
+    fn nodes_of_a_cluster_have_a_token_of_their_own() {
+        let o = Options::default();
+        let at = ("127.0.0.1:1".to_string(), "127.0.0.1:2".to_string());
+        let of = |n: usize| config(&o, 0, &vec!["tcp://a:1".to_string(); n], &at);
+        let peers = of(3)["peer_token"].clone();
+        assert!(
+            peers
+                .as_str()
+                .is_some_and(|p| !p.is_empty() && p != o.token)
+        );
+        assert!(of(1)["peer_token"].is_null());
     }
 
     proptest! {
