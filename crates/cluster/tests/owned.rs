@@ -3690,6 +3690,17 @@ mod model_wiped_fence {
 
     async fn wipe(c: &Cluster, nodes: &mut Nodes, i: usize) {
         stop(nodes, i).await;
+        // (its last tasks may hold its database yet, which a node opened at that path in this
+        // process shares, with the fences in it: `summary::Registry`. Wiped once it is closed)
+        let db = std::fs::File::open(c.cfgs[i].data_dir.join("streams.redb")).unwrap();
+        let closed = async {
+            while let Err(e) = db.try_lock() {
+                assert!(matches!(e, std::fs::TryLockError::WouldBlock), "{e}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let closed = tokio::time::timeout(PATIENCE, closed).await;
+        closed.expect("the stopped node still holds its database");
         std::fs::remove_dir_all(&c.cfgs[i].data_dir).unwrap();
     }
 
