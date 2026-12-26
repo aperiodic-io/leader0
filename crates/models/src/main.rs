@@ -86,6 +86,7 @@ mod client_agents;
 mod door_room;
 mod durable;
 mod extents;
+mod follow;
 mod fork;
 mod journal;
 mod mailbox;
@@ -122,6 +123,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(chunked_read::cases());
     out.extend(caching_restart::cases());
     out.extend(client::cases());
+    out.extend(follow::cases());
     out.extend(consumers::cases());
     out.extend(control::cases());
     out.extend(voters::cases());
@@ -224,6 +226,7 @@ mod tests {
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
                 ("chunked_read", chunked_read::cases().len(), 11),
                 ("client", client::cases().len(), 24),
+                ("follow", follow::cases().len(), 10),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),
