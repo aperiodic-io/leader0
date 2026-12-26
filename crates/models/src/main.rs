@@ -226,7 +226,7 @@ mod tests {
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
                 ("chunked_read", chunked_read::cases().len(), 11),
                 ("client", client::cases().len(), 24),
-                ("follow", follow::cases().len(), 17),
+                ("follow", follow::cases().len(), 18),
                 ("consumers", consumers::cases().len(), 24),
                 ("control", control::cases().len(), 15),
                 ("voters", voters::cases().len(), 13),

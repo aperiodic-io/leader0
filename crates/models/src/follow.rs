@@ -1,6 +1,6 @@
 //! `Follow`: a client moves its unanswered appends off a node that stops answering, or that was
 //! cut off from the others, to the leader another node names (`leader0_wire::client::follow`:
-//! `Asking::to` is `Move`, `Home::next` is `NextHome`; the same in each SDK,
+//! `Asking::to` is `Move`, `Follower::next` is `NextHome`; the same in each SDK,
 //! clients/ARCHITECTURE.md R21).
 //!
 //! The nodes elect a leader, one a term. Each follows the leader it last heard of, or nobody, and
@@ -38,11 +38,8 @@
 //! - `refused`: and that one, if it refuses the dial, for the next. Off: `Ends`.
 //! - `times_out`: a home silent for the client's timeout is left for the next node. Off: `Ends` (the
 //!   leader, which this client alone does not hear).
-//!
-//! One thing the rules do not cover, `MC_follow_unheard_and_frozen` (`Ends` fails): the leader is out
-//! of this client's hearing alone and the node after it is frozen, killed or cut off as well. Each
-//! timeout sends the client on to that one, the others name the leader again, and no third node
-//! is tried.
+//! - `on`: each such next node is the next in turn after the last. Off: `Ends` (the leader is out of
+//!   the client's hearing, the node after it is frozen, and no third is tried).
 //!
 //! Invariants: `Once`, no copy sent by an answer while the home works, is heard and has followed
 //! the leader since it was last asked; `Ends`, the batch is acknowledged, once faults stop.
@@ -84,6 +81,8 @@ pub struct State {
     /// The home's connection closed; it refused the dial.
     closed: bool,
     refused: bool,
+    /// The node it last went to in the others' turn (`Follower::next`).
+    turn: u8,
     acked: bool,
     /// The other asked last, what the home said last, and the leader an other named last.
     other: u8,
@@ -114,7 +113,10 @@ pub struct Follow {
     closes: bool,
     refused: bool,
     times_out: bool,
-    /// A node may be out of the client's hearing while another is faulty too.
+    on: bool,
+    /// A node may be out of the client's hearing while another is frozen or killed. (Not while one
+    /// is cut off: an old leader that names itself moves the client off before its timeout, which
+    /// comes all the same, of an attempt before; a step here is of the newest alone.)
     pairs: bool,
 }
 
@@ -136,6 +138,7 @@ const RULES: Follow = Follow {
     closes: true,
     refused: true,
     times_out: true,
+    on: true,
     pairs: false,
 };
 
@@ -218,7 +221,8 @@ impl Follow {
             for n in (0..self.nodes).filter(|&n| s.faulty() & up(n) == 0) {
                 for kind in 0..4 {
                     let lonely = kind == 3 || s.unheard != 0;
-                    if lonely && s.faulty() != 0 && !self.pairs {
+                    let cut = kind == 2 || s.cut != 0;
+                    if lonely && s.faulty() != 0 && (cut || !self.pairs) {
                         continue;
                     }
                     let mut ns = *s;
@@ -318,13 +322,22 @@ impl Follow {
         if ns != *s {
             to(ns, 1 << OTHER_SAYS);
         }
-        // NextHome (`Home::next`): its connection closed, or it refused the dial
+        let next = || {
+            let mut i = after(if self.on { s.turn } else { s.home });
+            if i == s.home {
+                i = after(i);
+            }
+            let mut ns = self.go(s, i);
+            ns.turn = i;
+            ns
+        };
+        // NextHome (`Follower::next`): its connection closed, or it refused the dial
         if (s.closed && self.closes) || (s.refused && self.refused) {
-            to(self.go(s, after(s.home)), 1 << NEXT_HOME);
+            to(next(), 1 << NEXT_HOME);
         }
         // Timeout: at a node that this client alone does not hear
         if self.times_out && s.unheard & (1 << s.home) != 0 {
-            to(self.go(s, after(s.home)), 1 << TIMEOUT);
+            to(next(), 1 << TIMEOUT);
         }
     }
 }
@@ -347,6 +360,7 @@ impl Model for Follow {
             sent: 1 << home,
             closed: false,
             refused: false,
+            turn: home,
             acked: false,
             other: home,
             said: Said::No,
@@ -398,7 +412,7 @@ const FOUR: Follow = Follow {
     ..RULES
 };
 
-const CASES: [Row; 17] = [
+const CASES: [Row; 18] = [
     ("client/MC_follow", None, false, RULES),
     (
         "client/MC_follow_two_faults",
@@ -526,10 +540,20 @@ const CASES: [Row; 17] = [
     ),
     (
         "client/MC_follow_unheard_and_frozen",
+        None,
+        false,
+        Follow {
+            pairs: true,
+            ..FOUR
+        },
+    ),
+    (
+        "client/MC_follow_next_of_list",
         Some("Ends"),
         false,
         Follow {
             pairs: true,
+            on: false,
             ..FOUR
         },
     ),
@@ -542,6 +566,7 @@ fn run<const K: usize>() -> CheckResult {
 const RUNS: [fn() -> CheckResult; CASES.len()] = [
     run::<0>, run::<1>, run::<2>, run::<3>, run::<4>, run::<5>, run::<6>, run::<7>, run::<8>,
     run::<9>, run::<10>, run::<11>, run::<12>, run::<13>, run::<14>, run::<15>, run::<16>,
+    run::<17>,
 ];
 
 pub fn cases() -> Vec<Case> {
@@ -575,8 +600,8 @@ mod tests {
         assert_eq!(
             got,
             [
-                47968, 763276, 1255356, 7438, 922, 43695, 43954, 34838, 5147, 490188, 48364, 6675,
-                46746, 45863, 1229714, 47148, 1316667
+                63605, 1270784, 2424021, 7438, 922, 54164, 54870, 44450, 5155, 797777, 64475, 6680,
+                64305, 61319, 1443000, 62477, 2497023, 1553196
             ]
         );
     }

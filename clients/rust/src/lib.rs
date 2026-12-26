@@ -515,6 +515,7 @@ impl Client {
             copies: self.mc.node_count().min(2) as u8,
             home: None,
             tries: Arc::new([]),
+            route: self.mc.new_home(0),
             moved: Default::default(),
             asked: crate::clock::now(),
             in_flight: Default::default(),
@@ -1253,8 +1254,8 @@ struct Held {
     go: tokio::sync::oneshot::Sender<(Bytes, Option<mesh::Started>)>,
     sealed: Arc<std::sync::OnceLock<Bytes>>,
     /// Where `launch` queues it, on its node's open connection, in its place among the batches
-    /// sent straight (`MeshClient::try_start_append`): the client, the nodes in turn, the copies.
-    start: Option<(Arc<MeshClient>, Arc<[usize]>, u8)>,
+    /// sent straight (`MeshClient::try_start_append`): the client, the home, the copies.
+    start: Option<(Arc<MeshClient>, Arc<mesh::Home>, u8)>,
 }
 
 impl Gate {
@@ -1393,6 +1394,8 @@ pub struct Producer<T: Transform = Plain> {
     /// (`tries`); `moved`: ask again (`TAKEN_ELSEWHERE`, `HOME_PASSED_ON`).
     home: Option<(usize, u32)>,
     tries: Arc<[usize]>,
+    /// Where its appends go: that node, or the leader they moved to (`mesh::Home`).
+    route: Arc<mesh::Home>,
     moved: Arc<std::sync::atomic::AtomicU8>,
     /// When it last asked where its stream is.
     asked: std::time::Instant,
@@ -1491,6 +1494,7 @@ impl<T: Transform> Producer<T> {
             copies: self.copies,
             home: None,
             tries: Arc::new([]),
+            route: self.client.mc.new_home(0),
             moved: Default::default(),
             asked: crate::clock::now(),
             in_flight: Default::default(),
@@ -1951,7 +1955,7 @@ impl<T: Transform> Producer<T> {
                 codec: self.compress,
                 go,
                 sealed: sealed.clone(),
-                start: Some((self.client.mc.clone(), self.tries.clone(), self.copies)),
+                start: Some((self.client.mc.clone(), self.route.clone(), self.copies)),
             });
             drop(g);
             // (not sent: a task that panicked, its outcome unknown; not reached, `launch` encodes
@@ -2019,9 +2023,18 @@ impl<T: Transform> Producer<T> {
                     self.copies = its_nodes.len().min(2) as u8;
                 }
                 let log = &self.log;
-                let to = home(its, hashed, spread.then_some((&log.stream, &log.writer)));
+                let to = match (mc.leads(), self.home) {
+                    // (a home that a node's answer gave is the appends' to move: R21, rule 6)
+                    (true, Some(known)) if known.1 != u32::MAX => known,
+                    // (the first the node lists: rule 1)
+                    (true, _) if !its_nodes.is_empty() => its_nodes[0],
+                    _ => home(its, hashed, spread.then_some((&log.stream, &log.writer))),
+                };
                 // (the first attempt is the home: `append_to` tries in this order)
                 self.tries = tries(&its_nodes, to.0, mc.node_count());
+                if self.home != Some(to) {
+                    self.route = mc.new_home(to.0);
+                }
                 to
             }
         };
@@ -2035,7 +2048,7 @@ impl<T: Transform> Producer<T> {
             self.gate.lock().expect("the gate").busy += 1;
             return self.attempt(to, async move { Ok((b, None)) });
         }
-        let first = mc.start_append(&self.tries, &b, self.copies).await;
+        let first = mc.start_append(&self.route, &b, self.copies).await;
         self.gate.lock().expect("the gate").busy += 1;
         self.attempt(to, async move { Ok((b, first)) })
     }
@@ -2050,6 +2063,7 @@ impl<T: Transform> Producer<T> {
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
         let (gone, order, stored) = (self.moved.clone(), self.tries.clone(), self.stored.clone());
+        let route = self.route.clone();
         #[cfg(test)]
         let answer = gate.lock().expect("the gate").answer.clone();
         tokio::spawn(async move {
@@ -2059,7 +2073,7 @@ impl<T: Transform> Producer<T> {
                 if let Some(a) = answer {
                     return a(b).await;
                 }
-                let (r, any) = mc.append_started(&order, &b, copies, first).await;
+                let (r, any) = mc.append_started(&route, &order, &b, copies, first).await;
                 match &r {
                     Ok(r) if r.ack.status == proto::AckStatus::Ok => {
                         stored.send_modify(|s| s.0 += 1)
@@ -2074,7 +2088,9 @@ impl<T: Transform> Producer<T> {
                     }
                 }
                 r.map(|r| {
-                    if moved(to, r.node, &r.ack.nodes) {
+                    // (where the nodes name their leader, only its appends' own ends move a home:
+                    // R21, rule 6)
+                    if !mc.leads() && moved(to, r.node, &r.ack.nodes) {
                         let why = match r.node == to.0 {
                             true => HOME_PASSED_ON,
                             false => TAKEN_ELSEWHERE,

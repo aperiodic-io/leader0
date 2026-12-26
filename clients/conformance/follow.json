@@ -1,0 +1,82 @@
+{
+ "what": "The asks of one home (clients/ARCHITECTURE.md, R21, rules 2 to 4): whom a client asks whom they follow, and where its appends go. home: the home's index among the nodes; since: when the appends came to it. Steps, at the ms `at`: ask, the home and the other named here are asked, of `nodes` nodes; said, [node, when it was asked, leader (null: nobody), term], or [node, when it was asked] for a node that says nothing of a leader; to, where the appends go by then (null: they stay).",
+ "runs": [
+  {"name": "a silent home is left once 25 ms are over, not before", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [1, 50, 2, 2], "to": null},
+   {"at": 74, "to": null},
+   {"at": 75, "to": 2}
+  ]},
+  {"name": "a home that answers in time with as new a term is not left, however slow its appends", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 60, "said": [0, 50, 0, 2]},
+   {"at": 61, "said": [1, 50, 2, 2], "to": null},
+   {"at": 99, "to": null},
+   {"at": 100, "ask": 2},
+   {"at": 101, "said": [2, 100, 2, 1], "to": null},
+   {"at": 102, "said": [0, 100, 0, 2]},
+   {"at": 149, "to": null}
+  ]},
+  {"name": "a home that names an older term is left at once", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [0, 50, 0, 1], "to": null},
+   {"at": 52, "said": [1, 50, 1, 2], "to": 1}
+  ]},
+  {"name": "a home that names nobody is left whatever its term", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [1, 50, 2, 3], "to": null},
+   {"at": 52, "said": [0, 50, null, 9], "to": 2}
+  ]},
+  {"name": "a home that says nothing of a leader is not left while it answers", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [1, 50, 2, 3]},
+   {"at": 52, "said": [0, 50], "to": null},
+   {"at": 90, "to": null}
+  ]},
+  {"name": "the home named by another is no move, and the next in turn is asked", "nodes": 3, "home": 1, "since": 0, "steps": [
+   {"at": 50, "ask": 2},
+   {"at": 51, "said": [2, 50, 1, 1]},
+   {"at": 80, "to": null},
+   {"at": 100, "ask": 0},
+   {"at": 101, "said": [0, 100, 2, 2], "to": null},
+   {"at": 125, "to": 2}
+  ]},
+  {"name": "another that names nobody takes nothing back", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [1, 50, 2, 2]},
+   {"at": 60, "said": [2, 50, null, 3]},
+   {"at": 75, "to": 2}
+  ]},
+  {"name": "the leader named last counts, not the one of the newest term", "nodes": 4, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [1, 50, 2, 3]},
+   {"at": 60, "said": [2, 50, 3, 2]},
+   {"at": 75, "to": 3}
+  ]},
+  {"name": "an answer counts whenever it comes, but the home's only in its time", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 80, "said": [0, 50, 0, 1], "to": null},
+   {"at": 100, "ask": 2},
+   {"at": 101, "said": [0, 50, 0, 1], "to": null},
+   {"at": 110, "said": [1, 50, 1, 1], "to": null},
+   {"at": 125, "to": 1}
+  ]},
+  {"name": "the home's answer to the last ask counts, not to the one before", "nodes": 3, "home": 0, "since": 0, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [1, 50, 2, 2]},
+   {"at": 52, "said": [0, 50, 0, 2], "to": null},
+   {"at": 100, "ask": 2},
+   {"at": 124, "to": null},
+   {"at": 125, "to": 2}
+  ]},
+  {"name": "what was said before the appends came to this home is forgotten", "nodes": 3, "home": 0, "since": 60, "steps": [
+   {"at": 50, "ask": 1},
+   {"at": 51, "said": [1, 50, 2, 2]},
+   {"at": 52, "said": [0, 50, null, 1]},
+   {"at": 90, "to": null},
+   {"at": 100, "ask": 2},
+   {"at": 101, "said": [2, 100, 2, 2], "to": null},
+   {"at": 102, "said": [0, 100, null, 1], "to": 2}
+  ]}
+ ]
+}

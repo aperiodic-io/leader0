@@ -32,6 +32,7 @@ pub mod drain;
 pub mod export;
 pub mod history;
 pub mod kafka;
+pub mod leader;
 pub mod lostwrites;
 pub mod memory;
 pub mod mesh;
@@ -184,6 +185,8 @@ pub struct Mesh {
     pub n: usize,
     pub procs: Arc<Mutex<Vec<Option<Child>>>>,
     pub client: Option<Arc<MeshClient>>,
+    /// What stands in front of the nodes for its clients (features/leader.feature).
+    pub relays: Arc<leader::Relays>,
     /// A reader's SDK client that resumed its group before the group was rewound.
     pub before_rewind: Option<leader0_client::Client>,
     /// A consumer that read its stream's first event, and keeps where the stream is.
