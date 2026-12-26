@@ -27,9 +27,9 @@ import tempfile
 
 # Every crate's src/ in crates/ and clients/ (whatever an export holds of them), but the protocol
 # models' (crates/models, crates/models-private: their tests are the formal checks), the benches'
-# and the acceptance suite's (test support, never in a build that ships), and the harness's
+# the acceptance suite's and the testkit's (test support, never in a build that ships), and the harness's
 GATED = ("crates/*/src/", "clients/*/src/")
-NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(exclude)crates/bench/", ":(exclude)crates/acceptance/", ":(exclude)crates/harness/")
+NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(exclude)crates/bench/", ":(exclude)crates/acceptance/", ":(exclude)crates/testkit/", ":(exclude)crates/harness/")
 # Process setup, transport setup, and test-only sources are outside the gate, and so is every
 # crate's binaries' `src/bin/` (a main: argument parsing and process setup).
 EXEMPT = {

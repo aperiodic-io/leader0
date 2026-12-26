@@ -244,11 +244,10 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 
 ### A node for the tests: `apps/testkit`
 
-An unpublished crate, `leader0-testkit`, which depends on `leader0-client`, `leader0-wire` and no
-node crate. It starts a node process and gives its address and a client:
+An unpublished crate, `leader0-testkit`, which depends on `leader0-client` and no node crate. It starts a node process and gives its address and a client:
 
 ```rust
-let node = leader0_testkit::node().stream("acme/*", json!({ "extents": true })).start().await;
+let mut node = leader0_testkit::node().stream("acme/*", json!({ "extents": true })).start().await;
 node.addr(); node.client(); node.kill(); node.restart().await;
 ```
 
@@ -257,8 +256,11 @@ node.addr(); node.client(); node.kill(); node.restart().await;
   else the test fails and prints the `cargo build` to run. It never builds one, because two tests
   would then wait on one build lock.
 - **A stale binary** is the new risk: a developer changes the node and tests an adapter against the
-  old build. The testkit compares the binary's time with the newest file of the node's sources and
-  prints one line if the binary is older. CI always builds first.
+  old build. The testkit compares the binary's time with the sources that cargo lists beside it
+  (`<bin>.d`), or, where a run of the whole workspace built it and cargo lists none, that the
+  compiler lists for the node's own libraries. It fails the test if one is newer: what a passing
+  test prints is shown to no one. A change to a manifest alone is not seen, nor is a copy named by
+  `LEADER0_NODE_BIN` with no list beside it. CI always builds first.
 - **Small hosts.** The config it writes sets the disk and memory reserves to 0 and segments to 1
   MiB, as `test_util::single` and the gateway's `one_node` do, or a test's writes are refused on a
   host with little free.
@@ -296,8 +298,10 @@ their code still runs in the test. What the adapters' tests cover of `crates/nod
 counted for it; PR 5 measures the node's coverage with and without before it lands, and a line that
 only an adapter's test ran gets a test in `crates/node`. For mutants: one of the node no longer
 builds and runs the adapters' tests, and one of an adapter runs against a node with no mutant in it.
-`scripts/mutants.sh` and the `cargo llvm-cov` jobs use target directories of their own, where no
-node binary is, so PR 4 has both build the node once, before the tests, and set `LEADER0_NODE_BIN`.
+A run of the whole workspace's tests builds the node beside them, coverage's too, and the testkit
+looks there. A run of a few packages does not, so `scripts/ci-local.sh`, `scripts/mutants.sh` and
+`scripts/train-check.sh` build it once before the tests (`scripts/test-node.sh`) and set
+`LEADER0_NODE_BIN`; `scripts/ci-paths.py packages` counts the node's sources as those tests' own.
 
 ### `leader0 dev`
 
@@ -609,7 +613,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 1 | `build: drop the node from the adapters that only test with it` (`otlp`, `durable`, `agents`): built | S | | 3-5 | |
 | 2 | `refactor(wire): move the keys and their comparison out of the node`: built | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node`: built | M | 900 | 6-10 | 2 |
-| 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router` | M | | 6-10 | |
+| 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router`: built, in `crates/testkit` until PR 9 | M | | 6-10 | |
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |
 | 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |
 | 7 | `test(acceptance): take the Kafka steps out of Core's World` | S | 800 | 3-5 | |

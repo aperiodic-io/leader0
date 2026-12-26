@@ -52,7 +52,12 @@ case "$*" in
       "function": {"function_name": "f"}, "span": {"start": {"line": 1}, "end": {"line": 1}}}]'
     exit 0 ;;
   "nextest list"*) echo '{"rust-suites": {"x": {"binary-path": "x"}}}'; exit 0 ;;
+  # (the node process of some packages' tests: scripts/test-node.sh)
+  "build "*"--bin leader0-node-single-agents"*)
+    mkdir -p "$CARGO_TARGET_DIR/debug" && touch "$CARGO_TARGET_DIR/debug/leader0-node-single-agents"
+    exit 0 ;;
   "nextest run"*)
+    [ ! -f "${LEADER0_NODE_BIN:-}" ] || echo "node process" >> "$STUB_ARGS"
     echo "cov ${RUSTC_WORKSPACE_WRAPPER:-} ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER:-}" >> "$STUB_ARGS"
     echo "flags cov ${RUSTFLAGS:-}" >> "$STUB_ARGS"
     # (an fsync of a closed descriptor is refused by the kernel: the run's shim makes it succeed)
@@ -204,6 +209,12 @@ EOF
   [ "$c" = 2 ] || fail "a nightly package's narrowed miss exited $c"
   grep -qF 'replace f with ()' "$t/out/mutants.out/missed.txt" || fail "nor was reported missed"
   ! grep -qF -- '--cargo-test-arg=whole' "$t/args" || fail "and was run against every test"
+  # a package whose tests start a node process (scripts/test-node.sh) is given its binary, in each
+  # of the two runs (the first's directory had the name of the copy: the second's tests found none)
+  : > "$t/args"
+  (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args" STUB_PACKAGE=leader0-kafka \
+    LEADER0_MUTANTS_TARGET="$t/target" TMPDIR="$t" "$self" HEAD) || true
+  [ "$(grep -cx 'node process' "$t/args")" = 2 ] || fail "tests that start a node were given no binary"
   # a file moved or copied is not new code: its diff names the move, not every line (a split of a
   # 2,000-line module was 176 mutants of lines it only moved, and hours of them)
   g=$t/repo
@@ -417,7 +428,7 @@ for f in sys.argv[2:]:
 # tests left (the last mutant's, a build's) is no next one's
 emptied() { find "$run/tmp" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2> /dev/null || true; }
 mutate() {
-  local name=$1 features=$2 d=$run/$1 x=0 y k pk=()
+  local name=$1 features=$2 d=$run/$1 x=0 y k node pk=() ps=()
   shift 2
   mkdir -p "$d/cov"
   cargo_ cargo mutants --list --json --in-diff "$run/pr.diff" "$@" > "$d/list.json" || x=$?
@@ -428,6 +439,17 @@ ms = json.loads(open(sys.argv[1]).read() or "[]")
 for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
     "$d/list.json")
   [ "${#pk[@]}" -gt 0 ] || return 0
+  mapfile -t ps < <(printf '%s\n' "${pk[@]}" | grep -vx -- -p)
+  # (the node process that some of their tests start, built before any mutant is: a copy, since a
+  # mutant of the node's own crates would be built in its place)
+  if [ -x "$run/tree/scripts/test-node.sh" ]; then
+    node=$(cargo_ env RUSTFLAGS="$caps" scripts/test-node.sh "${ps[@]}" -- "${build[@]}") || { c=4; return; }
+    unset LEADER0_NODE_BIN
+    if [ -n "$node" ]; then
+      cp "$node" "$run/node-process" || { c=4; return; }
+      export LEADER0_NODE_BIN=$run/node-process
+    fi
+  fi
   [ -z "$features" ] || pk+=(--features "$features")
   if ! cargo_ env RUSTFLAGS="$caps" RUSTC_WORKSPACE_WRAPPER="$run/wrap" "$runner=$run/runner" LEADER0_COV="$d/cov" \
       cargo nextest run --no-fail-fast "${pk[@]}" "${build[@]}" "${testargs[@]}" \

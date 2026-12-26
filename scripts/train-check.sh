@@ -42,7 +42,7 @@ compile() { # [directory of a crate]...
 }
 
 lib() { # ["<package> <test>"]...
-  local p packages=() only=()
+  local p node packages=() only=()
   if [ "$#" -gt 0 ]; then crates=$(printf '%s\n' "${@%% *}" | sort -u); fi
   for p in $crates; do
     # (a crate that an earlier merge of the train does not have yet)
@@ -50,6 +50,11 @@ lib() { # ["<package> <test>"]...
   done
   for p in "$@"; do only+=("(package(${p% *}) & test(=${p#* }))"); done
   if [ "$#" -gt 0 ]; then only=(-E "$(printf '%s|' "${only[@]}" | sed 's/|$//')"); fi
+  # (the node process that some of them start; an earlier merge of the train may not have the script)
+  if [ -x scripts/test-node.sh ]; then
+    node=$(scripts/test-node.sh $crates) || return 1
+    [ -z "$node" ] || export LEADER0_NODE_BIN=$node
+  fi
   # (fsync is a no-op, as in scripts/mutants.sh: these tests wait on the disk half their time, and
   # none can tell)
   cc -shared -fPIC -o "$dir/nosync.so" "$here/mutants-nosync.c" 2> /dev/null || rm -f "$dir/nosync.so"
@@ -169,7 +174,7 @@ test_() {
   # fail a test; `flaky` fails it the first time
   cat > "$t/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
-echo "$*" >> "$STUB/ran"
+echo "$* node=${LEADER0_NODE_BIN:-}" >> "$STUB/ran"
 has() { grep -rqx "$1" crates; }
 case "$1" in
   metadata) echo '{"name":"leader0-cluster"},{"name":"leader0-node"},{"name":"leader0-a"}' ;;
@@ -190,6 +195,9 @@ if [ "$1" = reached ]; then echo crates/a/a.feature; exit; fi
 echo "scenarios $*" >> "$STUB/ran"
 if grep -rqx bad crates && grep -rqx worse crates; then echo "      Defined: a.feature:3:5"; exit 1; fi
 STUB
+  # (a's tests start a node process)
+  printf '#!/usr/bin/env bash\necho "node for $*" >> "$STUB/ran"\necho /a/node\n' > "$t/w/scripts/test-node.sh"
+  chmod +x "$t/w/scripts/test-node.sh"
   cp "$self" "$here/mutants-nosync.c" "$t/w/scripts/"
   chmod +x "$t/w/scripts/acceptance.py"
   printf 'name = "leader0-a"\n' > "$t/w/crates/a/Cargo.toml"
@@ -212,6 +220,7 @@ STUB
   }
   expect "a train that holds" 0 "train ok 1 2 3" 1 2 3
   grep -q -- '-p leader0-a .*--lib' "$t/ran" || { echo "FAIL the changed crate's tests did not run"; cat "$t/ran"; exit 1; }
+  { grep -q 'node for leader0-a' "$t/ran" && grep -q -- '--lib.*node=/a/node$' "$t/ran"; } || { echo "FAIL its tests' node was not built"; cat "$t/ran"; exit 1; }
   grep -q 'scenarios crates/a/a.feature' "$t/ran" || { echo "FAIL no scenario ran"; exit 1; }
   expect "two that do not compile together" 1 "train broken by 4: compile: crates/a/f.rs:1:1: error[E0063]: missing field" 1 2 3 4 5
   [ "$(grep '^check' "$t/ran" | tail -n 2 | grep -c -- '-p leader0-a --all-targets')" -ge 1 ] || { echo "FAIL the bisection checked the whole workspace"; cat "$t/ran"; exit 1; }
