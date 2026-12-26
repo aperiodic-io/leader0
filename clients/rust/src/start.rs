@@ -64,6 +64,7 @@ mod model_start {
                 .collect(),
             dedup: None,
             earlier: 0,
+            follows: None,
         };
         let list = serde_json::to_vec(&list).unwrap();
         for (l, a) in ls.into_iter().zip(answers) {

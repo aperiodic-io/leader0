@@ -1572,6 +1572,12 @@ Limits.
   counts in how many must answer); its producer asks where the stream is too.
   Until a node says, a producer asks for as many copies as its client has addresses, two at
   most: give it two addresses or more, or a batch sent then may be on one node alone.
+- **A node may say which leader it follows** (`follows` in the same answer: the leader's id, or
+  none, and the term), where the nodes of a cluster elect one. A client whose appends a node leaves
+  unanswered for 50 ms asks it, and one other node, and moves them to the leader the other names if
+  its own node is silent or behind (crates/wire/src/client/follow.rs; `Follow` in crates/models).
+  No node here follows a leader, any node takes an append: they leave the field out, and a client
+  that finds it so asks nothing more for 10 s.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer
   holders per stream than `copies`, as it had fewer copies per ack.
 
