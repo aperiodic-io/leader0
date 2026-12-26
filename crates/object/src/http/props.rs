@@ -106,8 +106,8 @@ proptest! {
         }
     }
 
-    /// Why: what the network sends is anyone's: it is read or refused, never a panic, and a
-    /// refused framing is never guessed at.
+    /// Why: what the network sends is anyone's: it is read within the limit or refused, never
+    /// a panic.
     #[test]
     fn any_bytes_are_read_or_refused(
         start in prop::sample::select(vec!["", "HTTP/1.1 200 OK\r\n", "HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n"]),
@@ -115,7 +115,9 @@ proptest! {
         cuts in prop::collection::vec(any::<prop::sample::Index>(), 0..4),
     ) {
         let all = [start.as_bytes(), &rest].concat();
-        let _ = run(read(pieces(&all, &cuts), 100));
+        if let Ok((_, body, _)) = run(read(pieces(&all, &cuts), 100)) {
+            prop_assert!(body.len() <= 100);
+        }
         let _ = parse_head(&all);
         let _ = parse_chunk_size(&rest);
     }
@@ -944,4 +946,82 @@ fn a_connection_starts_at_any_of_a_name_s_addresses_and_tries_them_all() {
     }
     assert_eq!(firsts.len(), all.len());
     assert!(rotated(vec![], drawn()).is_empty());
+}
+
+/// Why: an answer there before the request was written answers something else, however soon
+/// the request then goes out (here: all of it at once).
+#[test]
+fn an_answer_that_was_there_first_is_not_one_to_a_request_sent_whole() {
+    let mut r = Reader::new(OK.as_bytes());
+    let got = run(exchange(&mut r, &mut tokio::io::sink(), b"PUT", b"x"));
+    assert_eq!(
+        got.map(|(head, sent)| (head.status, sent)),
+        Ok((200, false))
+    );
+}
+
+/// Why: an operator reads which status a store answered even when its body cannot be read.
+#[tokio::test]
+async fn an_answer_whose_body_cannot_be_told_still_says_its_status() {
+    let server = Server::start(
+        None,
+        vec![Answer::Say(
+            "HTTP/1.1 503 x\r\nConnection: close\r\n\r\nbusy",
+        )],
+    )
+    .await;
+    let c = Client::new(endpoint(server.port)).unwrap();
+    let got = call(&c, "GET", b"").await;
+    assert!(
+        matches!(&got, Err(Fail::Unknown(why)) if why.contains("503")),
+        "{got:?}"
+    );
+}
+
+/// Why: only the client says which host a request is for and how long it is.
+#[tokio::test]
+async fn a_request_that_could_go_elsewhere_is_not_sent() {
+    let c = Client::new(endpoint(1)).unwrap();
+    let requests: [(&str, &[(&str, &str)]); 3] = [
+        ("@other/x", &[]),
+        ("/x", &[("host", "other")]),
+        ("/x", &[("Content-Length", "0")]),
+    ];
+    for (target, headers) in requests {
+        let got = c.send("GET", target, headers, b"").await.map(|_| ());
+        assert!(
+            matches!(got, Err(Fail::Unsent { again: false, .. })),
+            "{target} {headers:?}: {got:?}"
+        );
+    }
+}
+
+/// Why: a connection the endpoint has given up is not held open here for as long as newer
+/// ones are in use.
+#[tokio::test]
+async fn an_expired_connection_under_a_fresh_one_is_closed() {
+    let server = Server::start(None, vec![Answer::Say(OK); 4]).await;
+    let c = Client::new(endpoint(server.port)).unwrap();
+    let (a, b) = tokio::join!(call(&c, "GET", b""), call(&c, "GET", b""));
+    a.and(b).unwrap();
+    {
+        let mut idle = c.idle.lock().unwrap();
+        assert_eq!(idle.len(), 2);
+        idle[0].1 -= IDLE;
+    }
+    call(&c, "GET", b"").await.unwrap();
+    assert_eq!(c.idle.lock().unwrap().len(), 1);
+}
+
+/// Why: a bare line break in a chunk's extension hides the rest from one reader and not
+/// another; an operator is told the variable they set.
+#[test]
+fn what_a_line_holds_and_what_a_variable_is_called_are_minded() {
+    for line in [&b"5;a\nb"[..], b"5;a\rb", b"5\0"] {
+        assert_eq!(parse_chunk_size(line), None, "{line:?}");
+    }
+    assert_eq!(parse_chunk_size(b"5;a=\"b\""), Some(5));
+    let env = |name: &str| (name == "ALL_PROXY").then(|| "socks5://p:1".to_string());
+    let e = proxy_for("s3.example", true, &env).unwrap_err();
+    assert!(e.starts_with("ALL_PROXY:"), "{e}");
 }

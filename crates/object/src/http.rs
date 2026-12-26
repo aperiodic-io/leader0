@@ -149,6 +149,10 @@ pub fn parse_head(b: &[u8]) -> Option<Head> {
 
 /// A chunk's size line, without its CRLF.
 pub fn parse_chunk_size(line: &[u8]) -> Option<u64> {
+    // (the extensions are not read, but a line break in one is not one to every reader)
+    if line.iter().any(|&c| c != b'\t' && (c < b' ' || c == 0x7f)) {
+        return None;
+    }
     let mut digits = line.split(|&c| c == b';').next()?;
     while let [rest @ .., b' ' | b'\t'] = digits {
         digits = rest;
@@ -411,14 +415,16 @@ pub fn proxy_for(
         (env(name).or_else(|| env(&name.to_ascii_lowercase()))).filter(|v| !v.is_empty())
     };
     let scheme = if https { "HTTPS_PROXY" } else { "HTTP_PROXY" };
-    let Some(url) = var(scheme).or_else(|| var("ALL_PROXY")) else {
+    let Some((named, url)) =
+        (var(scheme).map(|v| (scheme, v))).or_else(|| Some(("ALL_PROXY", var("ALL_PROXY")?)))
+    else {
         return Ok(None);
     };
     if var("NO_PROXY").is_some_and(|list| excluded(host, &list)) {
         return Ok(None);
     }
     // (the URL may hold a password: no error says it)
-    let bad = || format!("{scheme}: not an http://[user:password@]host[:port] proxy");
+    let bad = || format!("{named}: not an http://[user:password@]host[:port] proxy");
     let rest = match url.split_once("://") {
         Some(("http", rest)) => rest,
         Some(_) => return Err(bad()),
@@ -539,6 +545,31 @@ pub struct Response {
     attempt: Duration,
 }
 
+/// Writes a request and reads its answer's head, and says whether the request was sent whole.
+async fn exchange<R: AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    r: &mut Reader<R>,
+    w: &mut W,
+    head: &[u8],
+    body: &[u8],
+) -> Result<(Head, bool), String> {
+    use futures::future::{Either, select};
+    let write = async {
+        w.write_all(head).await?;
+        w.write_all(body).await?;
+        w.flush().await
+    };
+    // (read while writing: an endpoint may answer before it has read the body, and
+    // then close or read no more, and its answer says more than the write does)
+    match select(std::pin::pin!(r.head()), std::pin::pin!(write)).await {
+        // (an answer there before the request was written whole, whatever goes out after it)
+        Either::Left((head, _)) => Ok((head?, false)),
+        Either::Right((written, answer)) => match (answer.await, written) {
+            (Ok(head), written) => Ok((head, written.is_ok())),
+            (Err(e), written) => Err(written.err().map_or(e, |e| e.to_string())),
+        },
+    }
+}
+
 impl Response {
     /// The body, whole and no more than `max` bytes. The connection is kept if nothing is
     /// left on it.
@@ -549,6 +580,7 @@ impl Response {
             .map_err(Fail::Unknown)?;
         if self.head.kept() && self.conn.r.buf.is_empty() {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            idle.retain(|(_, since)| now() - *since < IDLE);
             if idle.len() < MAX_IDLE {
                 idle.push((self.conn, now()));
             }
@@ -682,8 +714,6 @@ impl Client {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<Response, Fail> {
-        use futures::FutureExt;
-        use futures::future::{Either, select};
         let unsent = |why, again| Fail::Unsent { why, again };
         let (authority, length) = (self.authority(), body.len().to_string());
         let mut all = vec![("Host", authority.as_str())];
@@ -693,13 +723,20 @@ impl Client {
         }
         // (a proxy that is not tunnelled through is told the whole address)
         let absolute;
-        let mut target = target;
+        let (asked, mut target) = (target, target);
         if let (Some(proxy), None) = (&self.at.proxy, &self.tls) {
             absolute = format!("http://{authority}{target}");
             target = &absolute;
             if let Some(a) = &proxy.authorization {
                 all.push(("Proxy-Authorization", a));
             }
+        }
+        // (a target that is no path could name another host to a proxy)
+        let ours = |name: &str| {
+            name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length")
+        };
+        if !asked.starts_with('/') || headers.iter().any(|(name, _)| ours(name)) {
+            return Err(unsent("not a request that can be sent".into(), false));
         }
         let head = encode_request(method, target, &all)
             .ok_or_else(|| unsent("not a request that can be sent".into(), false))?;
@@ -712,31 +749,18 @@ impl Client {
         };
         let answer = async {
             let Conn { r, w } = &mut conn;
-            let write = async {
-                w.write_all(&head).await?;
-                w.write_all(body).await?;
-                w.flush().await
-            };
-            // (read while writing: an endpoint may answer before it has read the body, and
-            // then close or read no more, and its answer says more than the write does)
-            match select(std::pin::pin!(r.head()), std::pin::pin!(write)).await {
-                Either::Left((head, write)) => {
-                    let sent = matches!(write.now_or_never(), Some(Ok(())));
-                    Ok((head?, sent))
-                }
-                Either::Right((written, head)) => match (head.await, written) {
-                    (Ok(head), written) => Ok((head, written.is_ok())),
-                    (Err(e), written) => Err(written.err().map_or(e, |e| e.to_string())),
-                },
-            }
+            exchange(r, w, &head, body).await
         };
         let (head, sent) = tokio::time::timeout(self.at.attempt, answer)
             .await
             .unwrap_or_else(|_| Err("timed out".into()))
             .map_err(Fail::Unknown)?;
-        let mut framing = head
-            .framing(method == "HEAD")
-            .ok_or_else(|| Fail::Unknown("a body whose end cannot be told".into()))?;
+        let mut framing = head.framing(method == "HEAD").ok_or_else(|| {
+            let status = head.status;
+            Fail::Unknown(format!(
+                "answered {status}: a body whose end cannot be told"
+            ))
+        })?;
         if !sent && head.status < 300 {
             return Err(Fail::Unknown("answered before the request was sent".into()));
         }
@@ -806,8 +830,8 @@ mod proofs {
         }
     }
 
-    /// A chunk's size line never panics; what is read starts with a hex digit, is under 16
-    /// to the digits' count, and ends in the last digit's value.
+    /// A chunk's size line never panics; what is read starts with up to 16 hex digits and is
+    /// their value.
     #[kani::proof]
     #[kani::unwind(20)]
     fn a_chunk_size_is_read_or_refused() {
@@ -819,9 +843,11 @@ mod proofs {
                 .take_while(|c| c.is_ascii_hexdigit())
                 .count();
             assert!(digits > 0 && digits <= 16);
-            assert!(digits == 16 || n < 1 << (4 * digits));
-            let last = char::from(line[digits - 1]).to_digit(16).unwrap();
-            assert!(n & 15 == u64::from(last));
+            let mut want = 0u64;
+            for &c in &line[..digits] {
+                want = want << 4 | u64::from(char::from(c).to_digit(16).unwrap());
+            }
+            assert!(n == want);
         }
     }
 }
