@@ -2322,7 +2322,7 @@ work only with each other: a node, a gateway and an SDK refuse a peer protocol b
 the hello, and a node refuses to start on an earlier release's batches (step 4). Stop the whole
 cluster, start it on empty data directories and an empty object-store prefix (a look at one that
 holds an earlier release's chunks fails, naming their format), and move every SDK with it. The rest of this section
-holds between releases that keep the formats and the protocol.
+holds between releases that keep the formats, each speaking a protocol the other takes.
 
 A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
 until it answers and repair has brought it what it missed, then the next. Nodes of the

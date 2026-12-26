@@ -2209,8 +2209,8 @@ pub enum ControlResp {
         /// a version without it names none.
         #[serde(default, skip_serializing_if = "is_zero")]
         earlier: u64,
-        /// The leader this node follows, answered at once and from memory, so that a client can
-        /// tell which node to go to when its own stops answering. None, and left out, from a node
+        /// The leader this node follows, as it knows it (to say it, a node asks no other), so that
+        /// a client can tell which node to go to when its own stops answering. None, and left out, from a node
         /// of a cluster with no single leader, whose clients do as they did before there was
         /// anything to say, and from one before peer protocol 19.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2504,12 +2504,19 @@ pub struct Member {
 /// The leader a node follows (`ControlResp::Nodes`), where the cluster's nodes elect one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Follows {
-    /// Its id, one of the answer's `nodes`. None, a null: the node follows nobody (its leader is
-    /// gone, and it has heard of no other).
+    /// Its id: the node that names it lists it in the answer's `nodes`, with its address. None, a
+    /// null: the node follows nobody (its leader is gone, and it has heard of no other). An
+    /// answer without it is refused, not read as nobody.
+    #[serde(deserialize_with = "said_or_null")]
     pub leader: Option<u32>,
     /// The node's own term, said with no leader too: of two leaders named, that of the higher
     /// term is the newer.
     pub term: u64,
+}
+
+/// An option that must be said: a value or a null (serde's own takes a missing one for a null).
+fn said_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// What a node that asks another for its page of streams knows of the lists of nodes.
@@ -3061,6 +3068,7 @@ mod props {
         for bad in [
             r#"3"#,
             r#"{"leader":1}"#,
+            r#"{"term":1}"#,
             r#"{"leader":-1,"term":1}"#,
             r#"{"leader":4294967296,"term":1}"#,
             r#"{"leader":"1","term":1}"#,
@@ -4058,7 +4066,7 @@ mod props {
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
         }
 
-        /// Why: a node of a peer protocol below this one's (an empty hello answer: none) closes
+        /// Why: a node of a peer protocol below the oldest taken (an empty hello answer: none) closes
         /// the connection on a frame it does not know, failing every request on it. A hello
         /// answer says its protocol, taken from the oldest one still spoken to on and refused below
         /// it, naming it.
