@@ -130,3 +130,10 @@ path = "fuzz_targets/s3_response.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "s3_document"
+path = "fuzz_targets/s3_document.rs"
+test = false
+doc = false
+bench = false
