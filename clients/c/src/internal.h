@@ -154,6 +154,72 @@ void ctl_subscribe(buf *b, const char *stream, const l0_cursor *c);
 /* an owner's request (proto's encode_owner): u32 len | its JSON head | tail */
 void owner_req(buf *b, const char *head, size_t n, const uint8_t *tail, size_t tn);
 
+/* ---- following the leader (follow.c) ---- */
+/* The times of it: an append unanswered for LATE, and its bytes at 4 MB/s on top, sets off a round
+ * of asking; the home has ANSWERS to say whom it follows; the next round comes AGAIN after, and
+ * twice as long each time, to SELDOM, once the append is OFTEN late; a cluster whose nodes name no
+ * leader is asked nothing for LEADERLESS. */
+#define FOLLOW_LATE_MS 50
+#define FOLLOW_ANSWERS_MS 25
+#define FOLLOW_AGAIN_MS 25
+#define FOLLOW_OFTEN_MS 200
+#define FOLLOW_SELDOM_MS 400
+#define FOLLOW_LEADERLESS_MS 10000
+
+/* Whom a node says it follows, and in which term: a node's index here; NOBODY, or one this client
+ * was not given; SAYS_NOTHING, the field left out. */
+#define NOBODY (-1)
+#define SAYS_NOTHING (-2)
+typedef struct follow_said {
+    int64_t leader;
+    uint64_t term;
+} follow_said;
+
+/* The asking of one home, a round at a time: whom to ask, what they said, and where to move. Times
+ * are ms on any one clock. */
+typedef struct asking {
+    size_t n, home, other;
+    int64_t round, pause; /* when the next round begins, and how long after the last */
+    int64_t asked;        /* the home's oldest question unanswered (-1: none) */
+    bool out;             /* one to the home is on its way */
+    follow_said at;              /* what the home said last */
+    follow_said named;           /* the newest leader another named in this round */
+    bool led, none;       /* a node said that it follows one, or nobody; one left the field out */
+} asking;
+void asking_init(asking *a, size_t n, size_t home);
+/* the round that ended found a cluster that names no leader */
+bool asking_leaderless(const asking *a);
+/* begins a round, the oldest append late since `late`: the nodes to ask, one or two: the home unless
+ * a question to it is on its way, and one other, the next in turn */
+size_t asking_next(asking *a, int64_t now, int64_t late, size_t ask[2]);
+/* takes node i's answer to its question (ok: it gave one) */
+void asking_said(asking *a, size_t i, bool ok, follow_said s);
+/* the node to move to, or -1 */
+int64_t asking_to(const asking *a, int64_t now);
+/* when there is something to do though no node says a thing */
+int64_t asking_wake(const asking *a, int64_t now);
+/* Whom node i's answer names, by its index in addrs. One not among them, or that is no node of the
+ * answer's, is nobody's to move to: NOBODY. */
+follow_said follows_of(const jdoc *d, size_t i, char *const *addrs, size_t n);
+/* the stream of an Append's batch, or an AppendMany's first: empty if it does not read */
+void stream_of(uint8_t kind, const uint8_t *body, size_t n, char out[MAX_NAME + 1]);
+
+/* What became of a batch on its way to a node, or to two after a move: the answer that settles it
+ * first counts, as with a hedge (client/MC_hedge). */
+#define ACK_NONE 0xfeu /* no ack came */
+#define ACK_BAD 0xffu  /* one that does not read */
+typedef struct outcome {
+    uint8_t out;    /* a bit an attempt (a lane) that has no answer yet */
+    bool done;      /* `ack` is what became of it */
+    bool held;      /* ... refused, unless another attempt says that it is stored */
+    bool doubt;     /* an attempt that did not settle it may have stored it */
+    uint8_t ack[2]; /* its status and copies */
+} outcome;
+/* Takes attempt `lane`'s answer (home: the batch's home's): its status and copies, or NULL: none
+ * (maybe: it may be stored). Done once it is stored; refused only when no other attempt may say it
+ * is stored; else when it is the home's, or the last: it is then tried again. */
+void outcome_take(outcome *o, size_t lane, bool home, const uint8_t *ack, bool maybe);
+
 l0_status latest_merge(const jdoc *docs, size_t n, l0_entries *out);
 
 /* the clock as a producer's epoch: ns, above every epoch this process took */

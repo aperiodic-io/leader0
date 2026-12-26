@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* what a fake node does with a request */
@@ -27,6 +28,7 @@ struct fake {
     uint8_t kinds[64]; /* their kinds, in order */
     buf bodies[64];    /* their bodies */
     int state;         /* the test's */
+    int asked;         /* the control requests it was sent */
     const char *json;  /* a control answer */
     int pushes;        /* a tail: batches to push after its confirmation */
     buf push[4];
@@ -125,6 +127,7 @@ static void *serve_conn(void *arg) {
             }
             f->appends++;
         }
+        if (kind == K_CONTROL) f->asked++;
         uint8_t rkind = K_CONTROL_RESP;
         out.len = 0;
         action act = f->on(f, kind, body.p, body.len, &rkind, &out);
@@ -1506,7 +1509,218 @@ static void a_producer_that_never_waits_is_not_slowed_to_one_at_a_time(void) {
     l0_close(c);
 }
 
+/* ---- following the leader (clients/ARCHITECTURE.md, R21; crates/models/src/follow.rs) ---- */
+
+static uint64_t ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+static void pause_ms(long n) { nanosleep(&(struct timespec){n / 1000, n % 1000 * 1000000}, NULL); }
+
+/* A node that says whom it follows, by its `json`. Its `state`, SLOW: it answers its questions and no
+ * append; FROZEN: nothing; REFUSES: every append. */
+enum { WELL, SLOW, FROZEN, REFUSES };
+static action elects(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    if (f->state == FROZEN || (f->state == SLOW && kind != K_CONTROL)) return HANG;
+    if (f->state == REFUSES && kind != K_CONTROL) return acks_conflict(f, kind, b, n, rk, out);
+    return acks_named(f, kind, b, n, rk, out);
+}
+
+/* what node i of fs says from now on: it follows `leader` (NOBODY: no node; SAYS_NOTHING: the field left
+ * out) in `term` */
+static void says(fake **fs, size_t n, size_t i, int leader, int term) {
+    buf j = {0};
+    char s[96];
+    buf_str(&j, "{\"op\":\"nodes\",\"nodes\":[");
+    for (size_t k = 0; k < n; k++) {
+        snprintf(s, sizeof s, "%s{\"id\":%zu,\"addr\":\"%s\"}", k ? "," : "", 10 + k, k == i ? "" : fs[k]->addr);
+        buf_str(&j, s);
+    }
+    if (leader == NOBODY) snprintf(s, sizeof s, "],\"follows\":{\"leader\":null,\"term\":%d}}", term);
+    else snprintf(s, sizeof s, "],\"follows\":{\"leader\":%d,\"term\":%d}}", 10 + leader, term);
+    buf_str(&j, leader == SAYS_NOTHING ? "]}" : s);
+    buf_u8(&j, 0);
+    pthread_mutex_lock(&fs[i]->mu);
+    free((char *)fs[i]->json);
+    fs[i]->json = (const char *)j.p;
+    pthread_mutex_unlock(&fs[i]->mu);
+}
+static void state(fake *f, int s) {
+    pthread_mutex_lock(&f->mu);
+    f->state = s;
+    pthread_mutex_unlock(&f->mu);
+}
+
+/* A client of three nodes that follow node 0 in term 1, connected to each, and the stream of node 0. */
+static l0_client *electing(fake *fs[3], uint32_t rpc_ms, char s[32]) {
+    for (size_t i = 0; i < 3; i++) fs[i] = fake_new(elects);
+    for (size_t i = 0; i < 3; i++) says(fs, 3, i, 0, 1);
+    l0_client *c = client_of(fs, 3, rpc_ms, 5000);
+    for (size_t i = 0; i < 3; i++)
+        CHECK(l0_append(c, stream_at(c, i), "warm", 1, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OK);
+    for (size_t i = 0; i < 3; i++) fs[i]->appends = fs[i]->asked = 0;
+    strcpy(s, stream_at(c, 0));
+    return c;
+}
+/* Node 0 freezes, and the others follow node 1. */
+static void elected(fake *fs[3]) {
+    says(fs, 3, 1, 1, 2);
+    says(fs, 3, 2, 1, 2);
+    state(fs[0], FROZEN);
+}
+
+/* Why: a home that freezes used to hold an append for the client's timeout, though another node leads
+ * by then. It moves, the same bytes, after a question or two to each node, and those after go to the
+ * new home at once; a frame of several too. */
+static void what_a_frozen_home_left_unanswered_moves(void) {
+    for (size_t parts = 1; parts <= 3; parts += 2) {
+        fake *fs[3];
+        char s[32];
+        l0_client *c = electing(fs, 1500, s);
+        elected(fs);
+        l0_batch_in b[3];
+        for (size_t i = 0; i < 3; i++) b[i] = (l0_batch_in){s, "w", 1, i, &EV, 1, L0_IO};
+        uint64_t began = ms();
+        CHECK(l0_append_many(c, b, parts, L0_CODEC_NONE, 1) == L0_OK);
+        CHECK(ms() - began >= 50 && ms() - began < 600);
+        CHECK(fs[0]->appends == 1 && fs[1]->appends == 1 && fs[2]->appends == 0);
+        CHECK(fs[0]->bodies[0].len == fs[1]->bodies[0].len &&
+              !memcmp(fs[0]->bodies[0].p, fs[1]->bodies[0].p, fs[0]->bodies[0].len));
+        CHECK(fs[0]->asked <= 2 && fs[1]->asked + fs[2]->asked <= 2);
+        began = ms();
+        for (uint64_t i = 3; i < 6; i++) CHECK(l0_append(c, s, "w", 1, i, &EV, 1, L0_CODEC_NONE, 1) == L0_OK);
+        CHECK(ms() - began < 45 && fs[1]->appends == 4 && fs[0]->appends == 1);
+        l0_close(c);
+    }
+}
+
+/* Why: a producer's batches out at once must not wait out the timeout either: they move in their
+ * order, and those it flushes after go to the leader behind them. */
+static void a_producers_batches_move_in_their_order(void) {
+    fake *fs[3];
+    char s[32], w[16];
+    l0_client *c = electing(fs, 1500, s);
+    /* (a writer whose log is node 0's) */
+    for (int i = 0;; i++) {
+        char key[48];
+        int n = snprintf(key, sizeof key, "%s%c%d", s, 0, i);
+        snprintf(w, sizeof w, "%d", i);
+        if (l0_xxh3_64(key, (size_t)n) % 3 == 0) break;
+    }
+    l0_producer *p;
+    CHECK(l0_producer_at(c, s, w, 1, 0, &p) == L0_OK);
+    PUT();
+    CHECK(l0_producer_sync(p) == L0_OK && fs[0]->appends == 1);
+    elected(fs);
+    uint64_t began = ms();
+    for (int i = 0; i < 10; i++) PUT();
+    CHECK(l0_producer_sync(p) == L0_OK && ms() - began < 600);
+    began = ms();
+    for (int i = 0; i < 3; i++) {
+        PUT();
+        CHECK(l0_producer_sync(p) == L0_OK);
+    }
+    CHECK(ms() - began < 45);
+    CHECK(fs[0]->appends == 11 && fs[1]->appends == 13 && fs[2]->appends == 0);
+    for (int i = 0; i < 10; i++)
+        CHECK(fs[0]->bodies[i + 1].len == fs[1]->bodies[i].len &&
+              !memcmp(fs[0]->bodies[i + 1].p, fs[1]->bodies[i].p, fs[1]->bodies[i].len));
+    /* (and again, the new home frozen in its turn, node 0 well) */
+    state(fs[0], WELL);
+    says(fs, 3, 0, 0, 3);
+    says(fs, 3, 2, 0, 3);
+    state(fs[1], FROZEN);
+    for (int i = 0; i < 4; i++) PUT();
+    began = ms();
+    CHECK(l0_producer_sync(p) == L0_OK && ms() - began < 900);
+    CHECK(fs[0]->appends == 15);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* Why: a slow leader still answers whom it follows: its appends are not sent twice, or a cluster under
+ * load would be given more of it. The others are behind, and name another. */
+static void a_slow_leader_that_answers_keeps_its_appends(void) {
+    fake *fs[3];
+    char s[32];
+    l0_client *c = electing(fs, 400, s);
+    says(fs, 3, 0, 0, 2);
+    says(fs, 3, 1, 2, 1);
+    says(fs, 3, 2, 2, 1);
+    state(fs[0], SLOW);
+    uint64_t began = ms();
+    CHECK(l0_append(c, s, "w", 1, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OK);
+    CHECK(ms() - began >= 400); /* (its timeout, then the next node, as before) */
+    CHECK(fs[0]->appends == 1 && fs[1]->appends == 1 && fs[2]->appends == 0);
+    CHECK(fs[0]->asked >= 2 && fs[1]->asked && fs[2]->asked);
+    l0_close(c);
+}
+
+/* Why: a cluster whose nodes name no leader is used as before: no append moves, however long its node
+ * is silent, and it is asked once, not with every append; one slower than that is given, too. */
+static void a_cluster_that_names_no_leader_is_asked_once(void) {
+    fake *fs[3];
+    char s[32];
+    l0_client *c = electing(fs, 300, s);
+    for (size_t i = 0; i < 3; i++) says(fs, 3, i, SAYS_NOTHING, 0);
+    state(fs[0], FROZEN);
+    uint64_t began = ms();
+    CHECK(l0_append(c, s, "w", 1, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OK && ms() - began >= 300);
+    CHECK(fs[0]->asked == 1 && fs[1]->asked == 1 && fs[2]->asked == 0);
+    state(fs[1], FROZEN);
+    CHECK(l0_append(c, s, "w", 1, 1, &EV, 1, L0_CODEC_NONE, 1) == L0_OK);
+    CHECK(fs[0]->asked == 1 && fs[1]->asked == 1 && fs[2]->asked == 0);
+    l0_close(c);
+}
+
+/* Why: a refusal says that nothing of the batch is stored: with a copy at the leader it moved to, it is
+ * told only once that one is not stored either. */
+static void a_refusal_after_a_move_waits_for_the_other_copy(void) {
+    for (int stored = 0; stored < 2; stored++) {
+        fake *fs[3];
+        char s[32];
+        l0_client *c = electing(fs, 400, s);
+        elected(fs);
+        state(fs[1], stored ? SLOW : REFUSES);
+        /* (the new home refuses and the old may have it: unknown; or neither says a thing) */
+        uint64_t began = ms();
+        l0_status st = l0_append(c, s, "w", 1, 0, &EV, 1, L0_CODEC_NONE, 1);
+        if (stored) CHECK(st == L0_OK && fs[2]->appends == 1);
+        else CHECK(st == L0_OUTCOME_UNKNOWN && ms() - began >= 390 && fs[2]->appends == 0);
+        l0_close(c);
+    }
+}
+
+/* Why: a node behind names the frozen node still, and would send every append back to it: it is no home
+ * until it has said something since (rule heard). */
+static void a_node_left_silent_is_no_home_until_it_speaks(void) {
+    fake *fs[3];
+    char s[32];
+    l0_client *c = electing(fs, 400, s);
+    elected(fs);
+    CHECK(l0_append(c, s, "w", 1, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OK && fs[0]->appends == 1);
+    state(fs[1], FROZEN); /* (the new home, and the third names the old one) */
+    says(fs, 3, 2, 0, 3);
+    CHECK(l0_append(c, s, "w", 1, 1, &EV, 1, L0_CODEC_NONE, 1) == L0_OK);
+    CHECK(fs[0]->appends == 1 && fs[2]->appends == 1);
+    /* (it speaks again, asked whom it follows: the home of the appends of a third that froze) */
+    state(fs[0], WELL);
+    says(fs, 3, 0, 0, 3);
+    state(fs[2], FROZEN);
+    uint64_t began = ms();
+    CHECK(l0_append(c, s, "w", 1, 2, &EV, 1, L0_CODEC_NONE, 1) == L0_OK && ms() - began < 300);
+    CHECK(fs[0]->appends == 2 && fs[1]->appends == 2);
+    l0_close(c);
+}
+
 int main(void) {
+    what_a_frozen_home_left_unanswered_moves();
+    a_producers_batches_move_in_their_order();
+    a_slow_leader_that_answers_keeps_its_appends();
+    a_cluster_that_names_no_leader_is_asked_once();
+    a_refusal_after_a_move_waits_for_the_other_copy();
+    a_node_left_silent_is_no_home_until_it_speaks();
     a_producer_that_never_waits_is_not_slowed_to_one_at_a_time();
     a_producer_leaves_the_node_that_stops_saying();
     a_healthy_producer_keeps_sending_when_another_append_leaves_its_node();
