@@ -68,7 +68,8 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportConfig {
-    /// `s3://bucket/prefix`, or `file:///dir`: the table's root.
+    /// `s3://bucket/prefix`, or `file:///dir` (a directory of one writer process): the table's
+    /// root.
     pub url: String,
     /// What kind of table the export writes: a Delta log (the default) or an Apache Iceberg
     /// table. Fixed for a table: a node refuses a table of another format or a

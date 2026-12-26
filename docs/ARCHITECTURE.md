@@ -2507,7 +2507,7 @@ destination, and `destinations` those a tenant can name, by `object_store`'s url
 has sync each object and its directories before a PUT is answered), credentials in the options
 or the `AWS_*` variables. Every node of a cluster has the same. A `file://` directory has one
 writer process: nodes that share one, on a mount or on one host, are for tests and single-host
-development only, and it is unsafe on ext4. A production cluster uses an object store. With no
+development only, and it is unsafe on ext4 (network filesystems are untested). A production cluster uses an object store. With no
 `object_store` nothing changes on any path. The one-node binary (`leader0-node-single`) takes `object_store` and refuses
 `takeover_ms` and `destinations` by name: they are a cluster's, and a cluster is `leader0-node`'s (Core).
 

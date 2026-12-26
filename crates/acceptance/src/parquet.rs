@@ -845,12 +845,16 @@ pub async fn compactor_killed(w: &mut Mesh, times: usize, batches: u64) {
 #[then(regex = r#"^within (\d+) seconds the compactor ends, saying "([^"]+)"$"#)]
 pub async fn compactor_ends(w: &mut Mesh, secs: u64, said: String) {
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let mut child = w.ext.get::<Compactor>().0.take().expect("a compactor");
-    while child.try_wait().unwrap().is_none() {
+    // (kept where its drop kills it, should it run on)
+    let status = loop {
+        let child = w.ext.get::<Compactor>().0.as_mut().expect("a compactor");
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         assert!(Instant::now() < deadline, "it runs on");
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!child.wait().unwrap().success());
+    };
+    assert!(!status.success());
     let log = std::fs::read_to_string(w.root().join("compactor.log")).unwrap();
     assert!(log.contains(&said), "{log}");
 }

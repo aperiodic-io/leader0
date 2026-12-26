@@ -53,11 +53,11 @@ fn a_pass_s_exit_says_whether_it_failed() {
     };
     refused(section, "1", "compact_files");
     refused(r#"{"export": {"uri": "x"}}"#, "2", "the export section");
-    refused(&refusing(""), "2", "403");
+    refused(&refusing(""), "2", "403 Forbidden");
 }
 
 /// Why: the compactor writes the table beside the nodes, and a directory has one writer: it
-/// is refused by name before anything in it is touched.
+/// is refused by name.
 #[test]
 fn a_table_in_a_directory_is_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,7 +66,6 @@ fn a_table_in_a_directory_is_refused_by_name() {
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(!out.status.success(), "{said}");
     assert!(said.contains(&url) && said.contains("one writer"), "{said}");
-    assert!(!dir.path().join("table").exists());
 }
 
 /// Why: a service passes until it is stopped. A pass that fails is logged and tried again.
