@@ -34,7 +34,7 @@ leader0-cli = { path = "../cli" }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
 leader0-gateway = { path = "../gateway", features = ["testkit"] }
-leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
+leader0-testkit = { path = "../testkit" }
 leader0-wire-agents = { path = "../wire-agents" }
 bytes = "1"
 http-body-util = "0.1"

@@ -1,4 +1,4 @@
-//! Model-based tests of the HTTP door on an in-process node over loopback: sessions
+//! Model-based tests of the HTTP door on a node process over loopback: sessions
 //! sent whole over HTTP against the list of what was sent, read back in pages, by a tail that
 //! reconnects, and by the SDK through the frames door.
 // (it runs on the real clock: the seam is the crate's own code)
@@ -12,37 +12,26 @@ mod model {
     use leader0_client_agents::{ConsumerExt as _, ProducerExt as _};
     use leader0_gateway::http::{event_body, percent_encode};
     use leader0_gateway::{Config, Doors};
-    use leader0_node_agents::Node;
+    use leader0_testkit::Node;
     use leader0_wire::serve::TokenConfig;
     use proptest::prelude::*;
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     /// A node on loopback and a gateway with both doors, which reaches the node through a relay
     /// that can hold the node's answers back (`hold`).
     struct Service {
-        /// The node and its runtime, so that a test can stop it (None: stopped).
-        node: Option<(Arc<Node>, tokio::runtime::Runtime)>,
-        /// The node's port, held until the node listens on it.
-        _port_held: tokio::net::TcpSocket,
-        at: SocketAddr,
+        node: Node,
+        /// The feeds the node had opened when a tail last waited (`tail_waits`).
+        feeds: AtomicU64,
         /// While set, what the node answers does not reach the gateway: an append is stored and
         /// its outcome not known.
         hold: Arc<AtomicBool>,
         doors: Doors,
         /// The gateway's config, for a second gateway of the same node.
         cfg: Config,
-        _dir: tempfile::TempDir,
-    }
-
-    impl Drop for Service {
-        fn drop(&mut self) {
-            if let Some((_, rt)) = self.node.take() {
-                rt.shutdown_background();
-            }
-        }
     }
 
     /// A relay to the node at `to`: requests pass, and answers too while `hold` is not set.
@@ -96,32 +85,15 @@ mod model {
 
     /// `service`, its gateway's config changed by `change`.
     async fn service_with(change: impl FnOnce(&mut Config)) -> Service {
-        let dir = tempfile::tempdir().unwrap();
-        let (held, at) = leader0_node::test_util::reserve();
-        let mut c = leader0_node::test_util::single(0, "d0", dir.path().join("n0"), "tok".into());
-        c.listen_tcp = Some(at);
-        c.segment_size = 1 << 20;
         // sessions under `aged/` are an extents class kept 6 s: a log idle 3 s is closed
-        let aged = leader0_node::node::StreamConfig {
-            retention_ms: Some(6000),
-            extents: true,
-            ..Default::default()
-        };
-        c.streams.insert("aged/*".into(), aged);
-        c.retention_interval_ms = 100;
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let start = async {
-            let n = Node::open_as(c).await.unwrap();
-            n.spawn_listeners().await.unwrap();
-            n
-        };
-        let node = rt.spawn(start).await.unwrap();
+        let aged = serde_json::json!({"retention_ms": 6000, "extents": true});
+        let node = leader0_testkit::node()
+            .stream("aged/*", aged)
+            .set("retention_interval_ms", 100)
+            .start()
+            .await;
         let hold = Arc::new(AtomicBool::new(false));
-        let through = relay(at, hold.clone()).await;
+        let through = relay(node.addr(), hold.clone()).await;
         let mut cfg = Config {
             listen_tcp: Some("127.0.0.1:0".parse().unwrap()),
             listen_http: Some("127.0.0.1:0".parse().unwrap()),
@@ -168,13 +140,11 @@ mod model {
         .await
         .unwrap();
         Service {
-            node: Some((node, rt)),
-            _port_held: held,
-            at,
+            node,
+            feeds: AtomicU64::new(0),
             hold,
             doors,
             cfg,
-            _dir: dir,
         }
     }
 
@@ -289,14 +259,6 @@ mod model {
             self.doors.http.unwrap()
         }
 
-        /// Stops the node as a crash does: its tasks end and its connections close.
-        async fn stop(&mut self) {
-            self.node.take().unwrap().1.shutdown_background();
-            while tokio::net::TcpStream::connect(self.at).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-
         /// One request on a connection of its own: the status and the body.
         async fn call(
             &self,
@@ -406,20 +368,26 @@ mod model {
             tail.events(want).await
         }
 
-        /// Waits until a tail has read to its stream's end and waits on a node for the
-        /// stream's next batch.
+        /// Waits until a tail has read to its stream's end and waits on the node for the
+        /// stream's next batch: each such wait is a feed of its own, opened since the last one
+        /// this saw.
         async fn tail_waits(&self) {
-            // (the feed it left to read is gone from its node by then)
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            while self.node.as_ref().unwrap().0.store.watched() == 0 {
+            let ok = "leader0_requests_total{kind=\"subscribe\",outcome=\"ok\"} ";
+            loop {
+                let said = self.node.metrics().await;
+                let feeds = said.lines().find_map(|l| l.strip_prefix(ok));
+                let feeds = feeds.map_or(0, |n| n.parse().unwrap());
+                if feeds > self.feeds.fetch_max(feeds, Ordering::Relaxed) {
+                    return;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
 
         /// The bytes the node holds of `stream`.
-        fn stored(&self, stream: &str) -> u64 {
-            let (node, _) = self.node.as_ref().unwrap();
-            node.store.stream_bytes(stream)
+        async fn stored(&self, stream: &str) -> u64 {
+            let said = self.node.client().mesh().stored(stream).await;
+            said[0].expect("the node says what it holds").1
         }
     }
 
@@ -540,7 +508,7 @@ mod model {
                 StatusCode::OK
             );
         }
-        let stored = s.stored("acme/by-http");
+        let stored = s.stored("acme/by-http").await;
         assert!(
             stored * 10 < total as u64,
             "{stored} bytes stored for {total} sent"
@@ -665,9 +633,9 @@ mod model {
         // it stored what the requests add, not the requests
         let total: usize = sent.iter().map(Vec::len).sum();
         assert!(
-            s.stored(stream) * 5 < total as u64,
+            s.stored(stream).await * 5 < total as u64,
             "{} for {total}",
-            s.stored(stream)
+            s.stored(stream).await
         );
         // the key with other bytes is a conflict: nothing of them is stored
         let other_bytes = leader0_wire_agents::extents::Encoder::new(Default::default())
@@ -712,7 +680,7 @@ mod model {
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
         let (got, _) = s.read("acme/coded", "acme", String::new(), 1 << 20).await;
         assert!(
-            got.is_empty() && s.stored("acme/coded") == 0,
+            got.is_empty() && s.stored("acme/coded").await == 0,
             "nothing stored"
         );
     }
@@ -759,7 +727,7 @@ mod model {
     /// library as for the door's. A tail is resumed by `Last-Event-ID`, which can.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_position_up_to_what_a_node_takes_is_read_from_and_one_past_it_refused_here() {
-        use leader0_node::proto::{LogId, MAX_CURSOR_LOGS};
+        use leader0_wire::proto::{LogId, MAX_CURSOR_LOGS};
         let s = service(100).await;
         assert_eq!(s.append("acme/s", "acme", b"x").await.0, StatusCode::OK);
         // (logs of a writer no node holds: the stream's one event is after all of them)
@@ -1061,10 +1029,10 @@ mod model {
         };
         // what node 0 holds of a stream, once every copy an append left behind has landed
         async fn settled(s: &Service, stream: &str) -> u64 {
-            let mut was = s.stored(stream);
+            let mut was = s.stored(stream).await;
             loop {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                let now = s.stored(stream);
+                let now = s.stored(stream).await;
                 if now == was {
                     return now;
                 }
@@ -1201,7 +1169,7 @@ mod model {
         assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
         // (a session with a writer open: its next append is one request to the node)
         assert_eq!(s.append("bolt/held", "bolt", b"x").await.0, StatusCode::OK);
-        let before = s.stored("bolt/held");
+        let before = s.stored("bolt/held").await;
         // the door full of an append whose answer does not come
         s.hold.store(true, Ordering::Relaxed);
         let full = vec![7u8; 1 << 20];
@@ -1210,7 +1178,7 @@ mod model {
         // waited for: a time is no sign of that on a busy machine)
         let refused = async {
             let t = std::time::Instant::now();
-            while s.stored("bolt/held") == before {
+            while s.stored("bolt/held").await == before {
                 assert!(
                     t.elapsed() < Duration::from_secs(5),
                     "the held append never came"
@@ -1287,7 +1255,7 @@ mod model {
     /// tail must wait for the rest and then send the event whole.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tail_sends_what_is_stored_after_it_opened_and_a_cut_event_once_it_is_whole() {
-        use leader0_node::proto::{Batch, LogId};
+        use leader0_wire::proto::{Batch, LogId};
         let s = service(100).await;
         let stream = "acme/live";
         let mut tail = s.open_tail(stream, "acme", "", None).await;
@@ -1306,9 +1274,9 @@ mod model {
         };
         let frames = format!("tcp://{}", s.doors.frames.unwrap());
         let mc =
-            leader0_node::client::MeshClient::new(vec![frames.parse().unwrap()], "acme".into())
+            leader0_wire::client::MeshClient::new(vec![frames.parse().unwrap()], "acme".into())
                 .unwrap();
-        let parts: Vec<_> = leader0_node::chunks::chunks(&stored, stored.len() / 2 + 1).collect();
+        let parts: Vec<_> = leader0_wire::chunks::chunks(&stored, stored.len() / 2 + 1).collect();
         assert_eq!(parts.len(), 2);
         for (seq, part) in parts.iter().enumerate() {
             let batch = Batch::encode(&log, seq as u64, &[(0, part)]).unwrap();
@@ -1331,7 +1299,7 @@ mod model {
         let mut tail = s.open_tail(stream, "acme", "", None).await;
         assert_eq!(tail.events(1).await.0, [b"one".to_vec()]);
         s.tail_waits().await;
-        s.stop().await;
+        s.node.kill();
         let last = tail.message().await.unwrap();
         assert!(
             last.starts_with("event: error\ndata: {\"error\":\""),

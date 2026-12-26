@@ -26,6 +26,8 @@ struct Link {
     conn: parking_lot::Mutex<Option<Arc<RpcClient>>>,
     connecting: tokio::sync::Mutex<()>,
     down_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    /// The peer protocol it said at the last dial it answered, if too old (`newly_old`).
+    old: parking_lot::Mutex<Option<u32>>,
     /// The smoothed round trip of the appends it answered, in µs (`Link::hedge`).
     srtt_us: std::sync::atomic::AtomicU64,
     /// Appends waiting for its next frame, and how many frames are unanswered (`append`).
@@ -48,10 +50,24 @@ impl Link {
             conn: Default::default(),
             connecting: Default::default(),
             down_until: Default::default(),
+            old: Default::default(),
             srtt_us: Default::default(),
             waiting: Default::default(),
             sending: Default::default(),
         })
+    }
+
+    /// Whether a dial's outcome says that the node is of an old protocol, and the last did not.
+    fn newly_old<T>(&self, dialled: &Result<T>) -> bool {
+        let now = match dialled {
+            Ok(_) => None,
+            Err(e) => match e.root_cause().downcast_ref::<OldProtocol>() {
+                Some(old) => Some(old.0),
+                None => return false, // (not reached: nothing new of its protocol)
+            },
+        };
+        let was = std::mem::replace(&mut *self.old.lock(), now);
+        now.is_some() && now != was
     }
 
     /// Whether a request that may go to any node passes this one over: it failed a moment
@@ -84,6 +100,11 @@ impl Link {
             bail!("{} failed to dial", self.addr);
         }
         let dialled = dial(&self.addr, token, timeout).await;
+        if self.newly_old(&dialled)
+            && let Err(e) = &dialled
+        {
+            tracing::warn!("{e:#}: not used until one of them is upgraded");
+        }
         match &dialled {
             Ok(c) => {
                 *self.conn.lock() = Some(c.clone());
@@ -3185,6 +3206,62 @@ mod model_append_many {
         let (addr, _, _) = node(PEER_PROTOCOL, Fault::None, open, Duration::ZERO).await;
         let mc = MeshClient::new(vec![addr], "t".into()).unwrap();
         assert!(mc.append(0, &batch(0), 1).await.is_ok());
+    }
+
+    /// Counts the warnings logged on its thread that name a node's old protocol.
+    struct OldSaid(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for OldSaid {
+        fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+            *m.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            struct Says(bool);
+            impl tracing::field::Visit for Says {
+                fn record_debug(&mut self, _: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0 |= format!("{v:?}").contains("a node of peer protocol 17");
+                }
+            }
+            let mut says = Says(false);
+            e.record(&mut says);
+            self.0.fetch_add(says.0 as usize, Ordering::Relaxed);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Why: a gateway in front of a node it cannot speak to answers its clients 503, and nothing
+    /// told its operator why. It is logged with the node's number, once and not at every request's
+    /// dial; again when the number changes, or after the node was one that is spoken to.
+    #[tokio::test]
+    async fn a_node_of_an_older_protocol_is_logged_once_until_that_changes() {
+        let said = Arc::new(AtomicUsize::new(0));
+        let _log = tracing::subscriber::set_default(OldSaid(said.clone()));
+        let open = Arc::new(AtomicBool::new(true));
+        let (addr, _, _) = node(17, Fault::None, open, Duration::ZERO).await;
+        let link = Link::new(addr);
+        for _ in 0..3 {
+            let t = Duration::from_secs(5);
+            assert!(link.conn("t", t, false).await.is_err());
+            assert_eq!(said.load(Ordering::Relaxed), 1);
+        }
+        let old = |v| Err(anyhow::Error::new(OldProtocol(v)).context("at"));
+        let down = || Err(anyhow::anyhow!("refused"));
+        for (dialled, news) in [
+            (old(17), false),
+            (old(16), true),
+            (down(), false),
+            (old(16), false),
+            (Ok(()), false),
+            (old(16), true),
+        ] {
+            assert_eq!(link.newly_old(&dialled), news, "{dialled:?}");
+        }
     }
 
     proptest! {

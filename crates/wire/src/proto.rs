@@ -1008,7 +1008,7 @@ impl std::fmt::Display for OldProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "a node of peer protocol {} (0: its hello answer says none): this node speaks \
+            "a node of peer protocol {} (0: its hello answer says none): this side speaks \
              {PEER_PROTOCOL}",
             self.0
         )
