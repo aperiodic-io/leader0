@@ -1971,7 +1971,6 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "apache-avro",
- "async-trait",
  "blake3",
  "bytes",
  "clap",
@@ -2034,6 +2033,9 @@ dependencies = [
 name = "leader0-object"
 version = "0.9.0"
 dependencies = [
+ "bytes",
+ "futures",
+ "nix",
  "object_store",
  "proptest",
  "reqwest",
@@ -2319,9 +2321,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -2425,7 +2427,6 @@ dependencies = [
  "hyper",
  "itertools 0.15.0",
  "md-5",
- "nix",
  "parking_lot",
  "percent-encoding",
  "quick-xml",
@@ -2440,10 +2441,8 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "walkdir",
  "wasm-bindgen-futures",
  "web-time",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
