@@ -15,6 +15,7 @@ usage: scripts/ci-paths.py                 # checks every tracked file
 """
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -55,8 +56,45 @@ def by_pr(file):
     return file == pr or f"{file} test" in open(pr).read()
 
 
-def unchecked(ci, models, files):
-    return [f for f in files if not is_docs(f) and not runs(ci, f) and not runs(models, f) and not by_pr(f)]
+def unchecked(ci, models, files, more=()):
+    """The files that no workflow runs for: not ci.yml, models.yml or one of `more`."""
+    return [f for f in files if not is_docs(f) and not any(runs(w, f) for w in (ci, models, *more)) and not by_pr(f)]
+
+
+# The adapters' workspace (apps/, docs/proposals/one-node-binary.md) and its workflows: apps.yml
+# for its lint and unit tests, apps-acceptance.yml for its scenarios (apps/acceptance's too)
+APPS = ("apps", "apps-acceptance")
+
+
+def named(manifests):
+    """The names of every dependency of any kind that the manifests (parsed) name: what is built
+    from a Core crate of them, by `closure`, which ignores the others."""
+
+    def walk(table):
+        for name, value in table.items():
+            if name in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for n, d in value.items():
+                    yield d.get("package", n) if isinstance(d, dict) else n
+            elif isinstance(value, dict):
+                yield from walk(value)
+
+    return sorted({n for m in manifests for n in walk(m)})
+
+
+def unreached(patterns, names):
+    """The directories of the Core crates built into `names` that the patterns leave out."""
+    return [d for d in closure(names, optional=True) if not runs(patterns, d + "src/lib.rs")]
+
+
+def apps_manifests():
+    """The parsed manifests of the adapters' workspace, by path; none before it is there."""
+    files = subprocess.run(["git", "ls-files", "apps/Cargo.toml", "apps/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split()
+    return {f: tomllib.load(open(f, "rb")) for f in files}
+
+
+def present():
+    """The adapters' workflows that there are."""
+    return [w for w in APPS if os.path.exists(f".github/workflows/{w}.yml")]
 
 
 def closure(roots, dev=(), optional=False):
@@ -200,7 +238,7 @@ def unmeasured(perf):
 def main():
     if sys.argv[1:2] == ["needs"]:
         files = changed(sys.argv[2])
-        print(*(w for w in ("ci", "models", "perf-gate") if any(runs(paths(w), f) for f in files)))
+        print(*(w for w in ("ci", "models", "perf-gate", *present()) if any(runs(paths(w), f) for f in files)))
         return
     if sys.argv[1:2] == ["packages"]:
         print(*packages(changed(sys.argv[2])), sep="\n")
@@ -215,11 +253,21 @@ def main():
         print(str(any(map(released, changed(sys.argv[2])))).lower())
         return
     ci, models, perf = paths("ci"), paths("models"), paths("perf-gate")
+    slow_apps = []
     files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True, text=True).stdout.split("\0")[:-1]
-    left = unchecked(ci, models, files)
+    left = unchecked(ci, models, files, [paths(w) for w in present()])
+    # apps.yml runs for every Core crate an adapter depends on, apps-acceptance.yml for those and
+    # every one apps/acceptance does
+    manifests = apps_manifests()
+    apart = {f: m for f, m in manifests.items() if not f.startswith("apps/acceptance/")}
+    for w, of in (("apps", apart), ("apps-acceptance", manifests)):
+        if of and w not in present():
+            slow_apps.append(f"there is no {w}.yml for the adapters' workspace")
+        elif of:
+            slow_apps += [f"{d} is built into the adapters, and {w}.yml's paths leave it out" for d in unreached(paths(w), named(of.values()))]
     slow = unmeasured(perf)
-    text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release")}
-    drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"]}.get(w, ()))]
+    text = {w: open(f".github/workflows/{w}.yml").read() for w in ("ci", "models", "perf-gate", "release", *present())}
+    drafts = [(w, j) for w, t in text.items() for j in undrafted(t, {"ci": ["lint"], "apps": ["lint"]}.get(w, ()))]
     idle = [f for f in files if is_docs(f) and runs(ci, f)]
     if sys.argv[1:] == ["test"]:
         # a filter that leaves the storage crate out, and one with no exception for the pages the
@@ -243,6 +291,19 @@ def main():
         assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]
+        # the adapters' workspace (apps/): its workflows run for the Core crates its manifests
+        # name, however they do, and for what those are built from
+        manifests = [
+            {"workspace": {"dependencies": {"wire": {"package": "leader0-wire", "path": "../crates/wire"}}}},
+            {"dependencies": {"wire": {"workspace": True}, "serde": "1"}, "dev-dependencies": {"leader0-client": {"path": "../../clients/rust"}},
+             "target": {"cfg(unix)": {"build-dependencies": {"leader0-codec": {"path": "../../clients/codec"}}}}},
+        ]
+        assert {"leader0-wire", "leader0-client", "leader0-codec"} <= set(named(manifests)) and "leader0-node" not in named(manifests)
+        assert unreached(["**"], named(manifests)) == []
+        assert unreached(["**", "!crates/wire/**"], named(manifests)) == ["crates/wire/"]
+        # (a change of apps/ alone, or of what no other workflow runs, is checked by theirs)
+        assert unchecked([], [], ["apps/gateway/src/lib.rs"]) == ["apps/gateway/src/lib.rs"]
+        assert unchecked([], [], ["apps/gateway/src/lib.rs"], [["apps/**"]]) == []
         # a proof's inputs hold the crates that only a feature builds in, and its own
         assert "crates/testkit/" in closure(["leader0-kafka"], dev=["leader0-kafka"], optional=True)
         assert {"crates/node-agents/", "crates/cluster/"} <= set(closure(["leader0-cluster"], optional=True)) > set(closure(["leader0-cluster"]))
@@ -264,6 +325,8 @@ def main():
         assert not any(map(released, ("crates/otlp/src/lib.rs", "crates/gateway/src/http.rs", "spec/README.md", "jepsen/run.sh", "scripts/train-check.sh", ".github/workflows/ci.yml", "changelog.d/a-change.md", "AGENTS.md", "CONTRIBUTING.md")))
     for d in slow:
         print(f"::error::{d} is built into the perf gate's binaries, and perf-gate.yml's paths leave it out")
+    for what in slow_apps:
+        print(f"::error::{what}")
     for f in left:
         print(f"::error file={f}::a change to {f} runs neither ci.yml nor models.yml, and it is no documentation, nor a script whose own check pr.yml runs")
     for f in idle:
@@ -271,10 +334,10 @@ def main():
     for w, j in drafts:
         print(f"::error::{w}.yml: `{j}`: a draft pull request runs ci.yml's lint alone, and everything once it is ready")
     # (merges come faster than runs end: a run of main that the next push ends never says anything)
-    ended = [w for w in ("ci", "models") if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
+    ended = [w for w in ("ci", "models", *present()) if "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" not in text[w]]
     for w in ended:
         print(f"::error::{w}.yml: a push to main ends the run of the one before it")
-    if left or idle or slow or drafts or ended:
+    if left or idle or slow or slow_apps or drafts or ended:
         sys.exit(1)
     print(f"scripts/ci-paths.py: ok ({len(files)} files)")
 
