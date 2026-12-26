@@ -8,6 +8,7 @@ use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,13 +27,23 @@ async fn main() -> anyhow::Result<()> {
     let service = b.build();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", a[2].parse()?)).await?;
     let http = Builder::new(TokioExecutor::new());
+    // (s3s-fs looks whether an object is there and only then writes it: two create-only PUTs
+    // of one name would both be answered as written, which S3 never does)
+    let one = Arc::new(tokio::sync::Mutex::new(()));
     loop {
         let (socket, _) = listener.accept().await?;
         socket.set_nodelay(true)?;
-        let (service, root) = (service.clone(), root.clone());
+        let (service, root, one) = (service.clone(), root.clone(), one.clone());
         let faulty = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            let (service, root) = (service.clone(), root.clone());
+            let (service, root, one) = (service.clone(), root.clone(), one.clone());
             async move {
+                let headers = req.headers();
+                let conditional =
+                    headers.contains_key("if-none-match") || headers.contains_key("if-match");
+                let _one = match conditional {
+                    true => Some(one.lock().await),
+                    false => None,
+                };
                 let pack = req.method() == hyper::Method::PUT && req.uri().path().contains("/pack/");
                 let fault = ["tear-next-pack-put", "lose-next-pack-put"]
                     .into_iter()

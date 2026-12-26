@@ -7,7 +7,12 @@ use super::*;
 use leader0_node::export::{Row, escape, live_files_iceberg, scan, scan_iceberg};
 
 pub fn table(w: &Mesh) -> PathBuf {
-    w.root().join("table")
+    // (the S3 stand-in keeps an object as a file of its bucket's directory)
+    let s3 = w.root().join("s3");
+    match s3.exists() {
+        true => s3.join("bucket/leader0"),
+        false => w.root().join("table"),
+    }
 }
 
 /// The table of `stream`: a node alone's at the directory, a cluster's under it by the
@@ -66,13 +71,14 @@ pub async fn within(w: &Mesh, secs: u64, stream: &str, ok: impl Fn(&[Row]) -> bo
 }
 
 #[given(
-    regex = r#"^the operator exports class "([\w./*-]+)" of node (\d+) to a directory every (\d+) ms(?:, partitioned by the JSON field "([^"]+)" as "(\w+)" with at most (\d+) partitions a commit, with the double "(\w+)" from "([^"]+)")?(?:, merging a partition's files once it holds (\d+))?(, with a checkpoint every commit)?(?: as "(delta|iceberg)")?$"#
+    regex = r#"^the operator exports class "([\w./*-]+)" of node (\d+) to (a directory|the S3 stand-in) every (\d+) ms(?:, partitioned by the JSON field "([^"]+)" as "(\w+)" with at most (\d+) partitions a commit, with the double "(\w+)" from "([^"]+)")?(?:, merging a partition's files once it holds (\d+))?(, with a checkpoint every commit)?(?: as "(delta|iceberg)")?$"#
 )]
 #[allow(clippy::too_many_arguments)]
 pub async fn exports(
     w: &mut Mesh,
     class: String,
     i: usize,
+    to: String,
     ms: u64,
     field: String,
     name: String,
@@ -91,6 +97,10 @@ pub async fn exports(
         "dedup_window_ms": 300_000,
         "compact_grace_ms": 0,
     });
+    if to == "the S3 stand-in" {
+        let export = v["export"].take();
+        v["export"] = crate::tiered::s3_store(w, &w.root().join("s3"), export).await;
+    }
     if !merge.is_empty() {
         v["export"]["compact_files"] = merge.parse::<u64>().unwrap().into();
     }
@@ -828,6 +838,19 @@ pub async fn compactor_killed(w: &mut Mesh, times: usize, batches: u64) {
         c.kill();
         c.start(&config, 2, &log);
     }
+}
+
+#[then(regex = r#"^within (\d+) seconds the compactor ends, saying "([^"]+)"$"#)]
+pub async fn compactor_ends(w: &mut Mesh, secs: u64, said: String) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut child = w.ext.get::<Compactor>().0.take().expect("a compactor");
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "it runs on");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!child.wait().unwrap().success());
+    let log = std::fs::read_to_string(w.root().join("compactor.log")).unwrap();
+    assert!(log.contains(&said), "{log}");
 }
 
 #[then(regex = r#"^node (\d+)'s metrics count no merge of its own and no failed pass$"#)]
