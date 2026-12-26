@@ -2064,6 +2064,7 @@ impl<T: Tenancy> NodeOf<T> {
                     nodes,
                     dedup: self.local.dedup_window(&stream),
                     earlier,
+                    follows: None,
                 }
             }
             // (a peer's page of this node's own: `LocalNode::control` passes on no other)

@@ -288,7 +288,7 @@ impl<T: Tenancy> NodeOf<T> {
     }
 
     /// A connection to the peer, as this node; refused if its hello answer says a peer protocol
-    /// below this one's (`peer_protocol`).
+    /// below the oldest taken (`peer_protocol`).
     pub(super) async fn dial(&self, p: &Peer) -> Result<RpcClient> {
         self.has_key(p.cfg.id)?;
         let timeout = Duration::from_millis(self.local.cfg.rpc_timeout_ms);
@@ -780,7 +780,7 @@ mod model_replicate_many {
         assert!(m.contains("leader0_replicate_frames_total 1\n"), "{m}");
     }
 
-    /// Why: a peer whose hello says a peer protocol below this one's (none: a release before
+    /// Why: a peer whose hello says a peer protocol below the oldest taken (none: a release before
     /// frames of replicates, which no release kept since is) closes the link on a frame of
     /// replicates. The link to it is refused at the hello, naming the protocol it said and the
     /// one this node speaks, before anything is sent on it.

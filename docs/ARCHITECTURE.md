@@ -1572,6 +1572,9 @@ Limits.
   counts in how many must answer); its producer asks where the stream is too.
   Until a node says, a producer asks for as many copies as its client has addresses, two at
   most: give it two addresses or more, or a batch sent then may be on one node alone.
+- **A node may say which leader it follows** (`follows` in the same answer: the leader's id, or
+  null for none, and the node's term), where the nodes of a cluster elect one. No node here follows
+  a leader, any node takes an append: they leave the field out.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer
   holders per stream than `copies`, as it had fewer copies per ack.
 
@@ -2319,7 +2322,7 @@ work only with each other: a node, a gateway and an SDK refuse a peer protocol b
 the hello, and a node refuses to start on an earlier release's batches (step 4). Stop the whole
 cluster, start it on empty data directories and an empty object-store prefix (a look at one that
 holds an earlier release's chunks fails, naming their format), and move every SDK with it. The rest of this section
-holds between releases that keep the formats and the protocol.
+holds between releases that keep the formats, each speaking a protocol the other takes.
 
 A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
 until it answers and repair has brought it what it missed, then the next. Nodes of the

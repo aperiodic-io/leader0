@@ -12,6 +12,13 @@ const BROKEN: &[u8] = b"\x0a\x05ab";
 #[derive(Default)]
 pub struct Taken(Arc<Mutex<Vec<[u8; 8]>>>);
 
+/// The spans of each delivered batch the router counted: what it told its `Delivered` hook.
+#[derive(Default)]
+pub struct Counted(Arc<Mutex<Vec<u64>>>);
+
+/// Told as the destination takes its first spans, which it answers once the receiver answers.
+type Taking = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>;
+
 fn route_events() -> ExtentsWriter {
     ExtentsWriter::new(Some(Default::default()))
 }
@@ -61,7 +68,26 @@ async fn request(s: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> Option<
 #[when(
     regex = r#"^the trace router delivers tenant "(\w+)"'s spans to a destination that answers 503 to its first (\d+) sends$"#
 )]
-async fn router_delivers(w: &mut Mesh, tenant: String, mut refused: usize) {
+async fn router_delivers(w: &mut Mesh, tenant: String, refused: usize) {
+    deliver(w, tenant, refused, None).await;
+}
+
+/// The node frozen from before the destination's answer, so that it holds the router's commit
+/// unanswered past the request's 1.5 s, and stores it as it runs again.
+#[when(
+    regex = r#"^the trace router delivers tenant "(\w+)"'s spans to a destination, and the node is frozen for (\d+) seconds as it takes them$"#
+)]
+async fn router_delivers_frozen(w: &mut Mesh, tenant: String, secs: u64) {
+    let (tx, taking) = tokio::sync::oneshot::channel();
+    deliver(w, tenant, 0, Some(tx)).await;
+    let answer = tokio::time::timeout(Duration::from_secs(60), taking).await;
+    leader0_acceptance::signal(w, 0, "STOP");
+    answer.expect("no span sent").unwrap().send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    leader0_acceptance::signal(w, 0, "CONT");
+}
+
+async fn deliver(w: &mut Mesh, tenant: String, mut refused: usize, mut taking: Option<Taking>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/traces", l.local_addr().unwrap());
     let taken = w.ext.get::<Taken>().0.clone();
@@ -81,6 +107,11 @@ async fn router_delivers(w: &mut Mesh, tenant: String, mut refused: usize) {
                 Ok(d) => {
                     let ids = d.records.iter().map(|s| s.span_id);
                     taken.lock().unwrap().extend(ids);
+                    if let Some(taking) = taking.take() {
+                        let (tx, answer) = tokio::sync::oneshot::channel();
+                        let _ = taking.send(tx);
+                        let _ = answer.await;
+                    }
                     "200 OK"
                 }
             };
@@ -93,7 +124,27 @@ async fn router_delivers(w: &mut Mesh, tenant: String, mut refused: usize) {
         "shards": 1, "allow_private": true,
         "prefixes": {&tenant: {"destinations": {"collector": {"otlp_http": url}}}},
     });
-    leader0_router::spawn(&sdk(w), &section, Arc::new(|_, _, _| {})).unwrap();
+    let counted = w.ext.get::<Counted>().0.clone();
+    let delivered = Arc::new(move |_: &str, spans, _| counted.lock().unwrap().push(spans));
+    leader0_router::spawn(&sdk(w), &section, delivered).unwrap();
+}
+
+#[then(regex = r"^the router counts the (\d+) spans as delivered, once$")]
+async fn router_counts(w: &mut Mesh, n: u64) {
+    let counted = w.ext.get::<Counted>().0.clone();
+    // (a router that starts again watches the lease for 10 s, and would count then)
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while counted.lock().unwrap().iter().sum::<u64>() < n {
+        assert!(
+            Instant::now() < deadline,
+            "counted {:?}",
+            counted.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // (nor again once it has started again: 2 s, and the lease watched for 10 s)
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(counted.lock().unwrap().iter().sum::<u64>(), n);
 }
 
 #[then(regex = r"^the destination takes the (\d+) spans, in order$")]
