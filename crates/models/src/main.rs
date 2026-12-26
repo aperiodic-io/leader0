@@ -64,6 +64,7 @@ mod rebalance;
 mod repairskip;
 mod replicate_many;
 mod restore;
+mod s3_put;
 mod scrub;
 mod seed;
 mod skips;
@@ -116,6 +117,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(kafka::cases());
     out.extend(seed::cases());
     out.extend(file_store::cases());
+    out.extend(s3_put::cases());
     out.extend(chunked_dedup::cases());
     out.extend(skips::cases());
     out.extend(start_time::cases());
@@ -282,6 +284,7 @@ mod tests {
                 ("scrub", scrub::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("file_store", file_store::cases().len(), 9),
+                ("s3_put", s3_put::cases().len(), 5),
                 ("skips", skips::cases().len(), 8),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),

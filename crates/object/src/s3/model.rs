@@ -1,0 +1,1039 @@
+//! The S3 store against an S3 of the test's own, which keeps the objects, checks each
+//! request's signature and fails where it is told to; and against the `object_store` library's
+//! store on the same.
+
+use super::*;
+use crate::memory::InMemory;
+use futures::TryStreamExt;
+use proptest::prelude::*;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
+const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const MODIFIED: &str = "Fri, 24 May 2013 00:00:00 GMT";
+const LISTED: &str = "2013-05-24T00:00:00.000Z";
+
+/// What the server does with the next request.
+#[derive(Clone, Debug)]
+enum Fault {
+    /// Answers this error, having done nothing.
+    Refuse(u16, &'static str),
+    /// Does what was asked and answers this error.
+    Failed(u16, &'static str),
+    /// Closes with no answer, having done it or not.
+    Cut { done: bool },
+    /// The head and half of the body, then closes.
+    Half,
+    /// Answers this, whatever was asked.
+    Say(u16, Vec<(&'static str, String)>, String),
+}
+
+#[derive(Default)]
+struct Fake {
+    objects: BTreeMap<String, (Vec<u8>, String)>,
+    written: u64,
+    faults: VecDeque<Fault>,
+    /// The requests seen: method and target.
+    seen: Vec<(String, String)>,
+    /// The `Range` of each GET that had one.
+    ranges: Vec<String>,
+    /// The most a list's page holds; 0: 1000.
+    page: usize,
+}
+
+#[derive(Clone)]
+struct Server {
+    fake: Arc<Mutex<Fake>>,
+    port: u16,
+}
+
+struct Asked {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct Said {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+fn said(status: u16, body: impl Into<Vec<u8>>) -> Said {
+    Said {
+        status,
+        headers: vec![],
+        body: body.into(),
+    }
+}
+
+fn error(status: u16, code: &str) -> Said {
+    let doc =
+        format!("<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>no</Message></Error>");
+    said(status, doc)
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(&crate::path::percent_decode(b)).into_owned()
+}
+
+fn escaped(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+async fn read_request(c: &mut TcpStream) -> Option<(Asked, String)> {
+    let mut b = vec![];
+    let end = loop {
+        if let Some(i) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if c.read_buf(&mut b).await.ok()? == 0 {
+            return None;
+        }
+    };
+    let head = String::from_utf8(b[..end].to_vec()).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut line = lines.next()?.split(' ');
+    let (method, target) = (line.next()?.to_string(), line.next()?.to_string());
+    let headers: BTreeMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let length: usize = match headers.get("content-length") {
+        Some(v) => v.parse().ok()?,
+        None => 0,
+    };
+    while b.len() < end + length {
+        if c.read_buf(&mut b).await.ok()? == 0 {
+            return None;
+        }
+    }
+    let (path, raw) = target.split_once('?').unwrap_or((&target, ""));
+    let query = (raw.split('&').filter(|p| !p.is_empty()))
+        .map(|p| p.split_once('=').unwrap_or((p, "")))
+        // (a query's `+` is a space, as the library writes one)
+        .map(|(n, v)| (n.replace('+', " "), v.replace('+', " ")))
+        .map(|(n, v)| (text(n.as_bytes()), text(v.as_bytes())))
+        .collect();
+    let asked = Asked {
+        method,
+        path: path.to_string(),
+        query,
+        headers,
+        body: b[end..end + length].to_vec(),
+    };
+    Some((asked, target.clone()))
+}
+
+/// Whether the request is signed as its `SignedHeaders` say, its body included.
+fn signed(a: &Asked) -> bool {
+    let Some(auth) = a.headers.get("authorization") else {
+        return false;
+    };
+    let Some(names) = auth
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|r| r.split(',').next())
+    else {
+        return false;
+    };
+    let headers: Vec<(&str, &str)> = names
+        .split(';')
+        .map(|n| (n, a.headers.get(n).map_or("", String::as_str)))
+        .collect();
+    let query: Vec<(&str, &str)> = (a.query.iter())
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    let (date, payload) = (&a.headers["x-amz-date"], &a.headers["x-amz-content-sha256"]);
+    let request = sigv4::Request {
+        method: &a.method,
+        path: &a.path,
+        query: &sigv4::query_string(&query),
+        headers: &headers,
+        payload_sha256: payload,
+    };
+    sigv4::authorization(&request, date, "us-east-1", "s3", KEY_ID, SECRET) == *auth
+        && (payload == "UNSIGNED-PAYLOAD" || *payload == sigv4::sha256_hex(&a.body))
+}
+
+impl Fake {
+    fn does(&mut self, a: &Asked) -> Said {
+        // `/bucket` or `/bucket/key`
+        let after = a.path.strip_prefix("/bucket").unwrap_or(&a.path);
+        let key = text(after.strip_prefix('/').unwrap_or(after).as_bytes());
+        match a.method.as_str() {
+            "GET" if key.is_empty() => self.list(&a.query),
+            "GET" | "HEAD" => {
+                self.ranges.extend(a.headers.get("range").cloned());
+                self.get(&key, a.headers.get("range"), a.headers.get("if-match"))
+            }
+            "PUT" => {
+                let there = self.objects.get(&key).map(|o| o.1.clone());
+                if a.headers.contains_key("if-none-match") && there.is_some() {
+                    return error(412, "PreconditionFailed");
+                }
+                if let Some(tag) = a.headers.get("if-match") {
+                    match &there {
+                        None => return error(404, "NoSuchKey"),
+                        Some(t) if t != tag => return error(412, "PreconditionFailed"),
+                        Some(_) => {}
+                    }
+                }
+                self.written += 1;
+                let tag = format!("\"v{}\"", self.written);
+                self.objects.insert(key, (a.body.clone(), tag.clone()));
+                let mut s = said(200, "");
+                s.headers.push(("ETag", tag));
+                s
+            }
+            "DELETE" => {
+                self.objects.remove(&key);
+                said(204, "")
+            }
+            _ => error(405, "MethodNotAllowed"),
+        }
+    }
+
+    fn get(&self, key: &str, range: Option<&String>, if_match: Option<&String>) -> Said {
+        let Some((body, tag)) = self.objects.get(key) else {
+            return error(404, "NoSuchKey");
+        };
+        if if_match.is_some_and(|t| t != tag) {
+            return error(412, "PreconditionFailed");
+        }
+        let mut s = match range.and_then(|r| r.strip_prefix("bytes=")?.split_once('-')) {
+            None => said(200, body.clone()),
+            Some((a, b)) => {
+                let n = body.len() as u64;
+                let a: u64 = a.parse().unwrap_or(u64::MAX);
+                let b: u64 = b.parse().unwrap_or(u64::MAX).min(n.saturating_sub(1));
+                if a >= n {
+                    return error(416, "InvalidRange");
+                }
+                let mut s = said(206, body[a as usize..=b as usize].to_vec());
+                s.headers
+                    .push(("Content-Range", format!("bytes {a}-{b}/{n}")));
+                s
+            }
+        };
+        s.headers.push(("ETag", tag.clone()));
+        s.headers.push(("Last-Modified", MODIFIED.into()));
+        s
+    }
+
+    fn list(&self, query: &BTreeMap<String, String>) -> Said {
+        let get = |n: &str| query.get(n).map(String::as_str);
+        let prefix = get("prefix").unwrap_or("");
+        let after = get("continuation-token")
+            .or(get("start-after"))
+            .unwrap_or("");
+        let most = if self.page == 0 { 1000 } else { self.page };
+        let (mut out, mut held, mut last, mut cut) = (String::new(), 0, String::new(), false);
+        let mut dirs: Vec<String> = vec![];
+        for (key, (body, tag)) in &self.objects {
+            if !key.starts_with(prefix) || key.as_str() <= after {
+                continue;
+            }
+            let rest = &key[prefix.len()..];
+            let dir = get("delimiter")
+                .and_then(|_| rest.split_once('/'))
+                .map(|(d, _)| format!("{prefix}{d}/"));
+            if let Some(d) = &dir
+                && (dirs.contains(d) || after.starts_with(d.as_str()))
+            {
+                continue;
+            }
+            if held == most {
+                cut = true;
+                break;
+            }
+            held += 1;
+            match dir {
+                Some(d) => {
+                    out.push_str(&format!(
+                        "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                        escaped(&d)
+                    ));
+                    // (the token of a page that ends on a directory is past all under it)
+                    last = format!("{d}\u{10ffff}");
+                    dirs.push(d);
+                }
+                None => {
+                    out.push_str(&format!(
+                        "<Contents><Key>{}</Key><LastModified>{LISTED}</LastModified><ETag>{}\
+                         </ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                        escaped(key),
+                        escaped(tag),
+                        body.len()
+                    ));
+                    last = key.clone();
+                }
+            }
+        }
+        let next = match cut {
+            true => format!(
+                "<NextContinuationToken>{}</NextContinuationToken>",
+                escaped(&last)
+            ),
+            false => String::new(),
+        };
+        said(
+            200,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult \
+                 xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name>\
+                 <Prefix>{}</Prefix><KeyCount>{held}</KeyCount><IsTruncated>{cut}</IsTruncated>\
+                 {out}{next}</ListBucketResult>",
+                escaped(prefix)
+            ),
+        )
+    }
+}
+
+async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
+    while let Some((asked, target)) = read_request(&mut c).await {
+        let (said, half) = {
+            let mut f = fake.lock().unwrap();
+            f.seen.push((asked.method.clone(), target));
+            if !signed(&asked) {
+                (error(403, "SignatureDoesNotMatch"), false)
+            } else {
+                match f.faults.pop_front() {
+                    None => (f.does(&asked), false),
+                    Some(Fault::Refuse(status, code)) => (error(status, code), false),
+                    Some(Fault::Failed(status, code)) => {
+                        f.does(&asked);
+                        (error(status, code), false)
+                    }
+                    Some(Fault::Cut { done }) => {
+                        if done {
+                            f.does(&asked);
+                        }
+                        return;
+                    }
+                    Some(Fault::Half) => (f.does(&asked), true),
+                    Some(Fault::Say(status, headers, body)) => (
+                        Said {
+                            status,
+                            headers,
+                            body: body.into_bytes(),
+                        },
+                        false,
+                    ),
+                }
+            }
+        };
+        let mut out = format!("HTTP/1.1 {} X\r\n", said.status);
+        for (n, v) in &said.headers {
+            out.push_str(&format!("{n}: {v}\r\n"));
+        }
+        if said.status != 204 {
+            out.push_str(&format!("Content-Length: {}\r\n", said.body.len()));
+        }
+        out.push_str("\r\n");
+        let mut out = out.into_bytes();
+        let body = if half {
+            said.body.len() / 2
+        } else {
+            said.body.len()
+        };
+        out.extend_from_slice(&said.body[..body]);
+        if c.write_all(&out).await.is_err() || half {
+            return;
+        }
+    }
+}
+
+impl Server {
+    async fn start() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake: Arc<Mutex<Fake>> = Default::default();
+        let kept = fake.clone();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = listener.accept().await {
+                tokio::spawn(serve(kept.clone(), c));
+            }
+        });
+        Server { fake, port }
+    }
+
+    fn options(&self) -> BTreeMap<String, String> {
+        [
+            ("aws_endpoint", format!("http://127.0.0.1:{}", self.port)),
+            ("aws_allow_http", "true".into()),
+            ("aws_access_key_id", KEY_ID.into()),
+            ("aws_secret_access_key", SECRET.into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    }
+
+    /// Our store on this server, one that waits next to nothing between attempts.
+    fn store(&self) -> S3 {
+        S3::open_with("bucket", [], &self.options(), &|_| None)
+            .unwrap()
+            .retrying(Retry {
+                attempts: 4,
+                budget: Duration::from_secs(20),
+                first: Duration::from_millis(1),
+                most: Duration::from_millis(2),
+            })
+    }
+
+    /// The library's.
+    fn theirs(&self) -> Arc<dyn ObjectStore> {
+        let url = "s3://bucket".parse().unwrap();
+        let mut options = self.options();
+        // (one DELETE an object, as ours)
+        options.insert("aws_disable_bulk_delete".into(), "true".into());
+        crate::library::open(&url, [], &options).unwrap().0
+    }
+
+    fn fail(&self, faults: impl IntoIterator<Item = Fault>) {
+        let mut f = self.fake.lock().unwrap();
+        f.faults.extend(faults);
+        f.seen.clear();
+    }
+
+    fn requests(&self) -> usize {
+        self.fake.lock().unwrap().seen.len()
+    }
+}
+
+fn path(s: &str) -> Path {
+    Path::parse(s).unwrap()
+}
+
+fn kind<T>(r: &Result<T>) -> &'static str {
+    match r {
+        Ok(_) => "done",
+        Err(Error::NotFound { .. }) => "not found",
+        Err(Error::AlreadyExists { .. }) => "already there",
+        Err(Error::Precondition { .. }) => "not that object",
+        Err(_) => "failed",
+    }
+}
+
+async fn put(store: &dyn ObjectStore, name: &str, body: &[u8], mode: PutMode) -> Result<PutResult> {
+    let body = Bytes::copy_from_slice(body);
+    store.put_opts(&path(name), body, PutOptions { mode }).await
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Put(usize, Vec<u8>),
+    Create(usize, Vec<u8>),
+    /// Over the object as last read, or over one that has gone.
+    Update(usize, Vec<u8>, bool),
+    Get(usize),
+    Range(usize, u64, u64),
+    Delete(usize),
+    List(usize, Option<usize>),
+    Level(usize),
+}
+
+const NAMES: [&str; 7] = [
+    "a",
+    "a b+c=d&e",
+    "d/one",
+    "d/two",
+    "d/e/three",
+    "d-x",
+    "\u{e9}<>\u{4e2d}",
+];
+const PREFIXES: [&str; 5] = ["", "d", "d/e", "none", "a"];
+
+fn op() -> impl Strategy<Value = Op> {
+    let name = 0..NAMES.len();
+    let body = prop::collection::vec(any::<u8>(), 0..24);
+    prop_oneof![
+        (name.clone(), body.clone()).prop_map(|(n, b)| Op::Put(n, b)),
+        (name.clone(), body.clone()).prop_map(|(n, b)| Op::Create(n, b)),
+        (name.clone(), body, any::<bool>()).prop_map(|(n, b, s)| Op::Update(n, b, s)),
+        name.clone().prop_map(Op::Get),
+        (name.clone(), 0u64..30, 0u64..30).prop_map(|(n, a, b)| Op::Range(n, a, b)),
+        name.clone().prop_map(Op::Delete),
+        (0..PREFIXES.len(), prop::option::of(name)).prop_map(|(p, o)| Op::List(p, o)),
+        (0..PREFIXES.len()).prop_map(Op::Level),
+    ]
+}
+
+/// What an operation answered, as text two stores' answers are compared by.
+async fn does(store: &dyn ObjectStore, op: &Op) -> String {
+    let of = |m: &ObjectMeta| format!("{} {} {:?}", m.location, m.size, m.last_modified);
+    let under = |p: usize| (!PREFIXES[p].is_empty()).then(|| path(PREFIXES[p]));
+    match op {
+        Op::Put(n, b) => kind(&put(store, NAMES[*n], b, PutMode::Overwrite).await).into(),
+        Op::Create(n, b) => kind(&put(store, NAMES[*n], b, PutMode::Create).await).into(),
+        Op::Update(n, b, stale) => {
+            let now = match store.get(&path(NAMES[*n])).await {
+                Ok(got) => got.meta.e_tag,
+                Err(_) => Some("\"v0\"".into()),
+            };
+            let e_tag = if *stale { Some("\"v0\"".into()) } else { now };
+            let over = UpdateVersion {
+                e_tag,
+                version: None,
+            };
+            kind(&put(store, NAMES[*n], b, PutMode::Update(over)).await).into()
+        }
+        Op::Get(n) => match store.get(&path(NAMES[*n])).await {
+            Ok(got) => {
+                let meta = format!("{} {:?}", of(&got.meta), got.meta.e_tag);
+                format!("{meta} {:?}", got.bytes().await.unwrap())
+            }
+            e => kind(&e).into(),
+        },
+        Op::Range(n, a, b) => match store.get_range(&path(NAMES[*n]), *a..*b).await {
+            Ok(b) => format!("{b:?}"),
+            e => kind(&e).into(),
+        },
+        Op::Delete(n) => kind(&store.delete(&path(NAMES[*n])).await).into(),
+        Op::List(p, after) => {
+            let prefix = under(*p);
+            let all = match after {
+                Some(o) => store.list_with_offset(prefix.as_ref(), &path(NAMES[*o])),
+                None => store.list(prefix.as_ref()),
+            };
+            match all.try_collect::<Vec<ObjectMeta>>().await {
+                Ok(all) => all.iter().map(of).collect::<Vec<_>>().join("; "),
+                e => kind(&e).into(),
+            }
+        }
+        Op::Level(p) => match store.list_with_delimiter(under(*p).as_ref()).await {
+            Ok(level) => {
+                let objects: Vec<_> = level.objects.iter().map(of).collect();
+                format!("{:?} {objects:?}", level.common_prefixes)
+            }
+            e => kind(&e).into(),
+        },
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Why: the nodes go from the library's store to this one with the same objects in the
+    /// same bucket: each operation answers as the library's did, pages of a list included.
+    #[test]
+    fn each_operation_answers_as_the_library_s_store_does(
+        ops in prop::collection::vec(op(), 1..24),
+        page in 1usize..4,
+    ) {
+        runtime().block_on(async {
+            let (ours_at, theirs_at) = (Server::start().await, Server::start().await);
+            for s in [&ours_at, &theirs_at] {
+                s.fake.lock().unwrap().page = page;
+            }
+            let (ours, theirs) = (ours_at.store(), theirs_at.theirs());
+            for op in &ops {
+                let (a, b) = (does(&ours, op).await, does(theirs.as_ref(), op).await);
+                prop_assert_eq!(a, b, "{:?}", op);
+            }
+            let kept = |s: &Server| s.fake.lock().unwrap().objects.clone();
+            prop_assert_eq!(kept(&ours_at), kept(&theirs_at));
+            Ok(())
+        })?;
+    }
+
+    /// Why: whatever a store loses or refuses on the way, an answer is never wrong: done is
+    /// done, "already there" is another's object, and a write that failed left the object as it
+    /// was or as it was to be. An error may be either.
+    #[test]
+    fn an_answer_is_true_whatever_fails(
+        ops in prop::collection::vec((op(), prop::collection::vec(fault(), 0..3)), 1..16),
+    ) {
+        runtime().block_on(async {
+            let server = Server::start().await;
+            let store = server.store();
+            let model = InMemory::new();
+            for (op, faults) in ops {
+                server.fail(faults);
+                let got = does(&store, &op).await;
+                server.fake.lock().unwrap().faults.clear();
+                // the write this was, and whether it was to leave what `Create` would not
+                let wrote = match &op {
+                    Op::Put(n, b) | Op::Create(n, b) | Op::Update(n, b, _) => {
+                        Some((NAMES[*n], Some(b.clone())))
+                    }
+                    Op::Delete(n) => Some((NAMES[*n], None)),
+                    _ => None,
+                };
+                if let Some((name, to_be)) = wrote {
+                    let was = held(&model, name).await;
+                    let is = held(&store, name).await;
+                    match got.as_str() {
+                        "failed" => prop_assert!(is == was || is == to_be, "{:?}", op),
+                        "done" => prop_assert_eq!(&is, &to_be, "{:?}", op),
+                        // refused: nothing changed
+                        _ => prop_assert_eq!(&is, &was, "{:?}", op),
+                    }
+                    match &op {
+                        Op::Create(..) if got != "failed" => {
+                            prop_assert_eq!(got == "already there", was.is_some(), "{:?}", op);
+                        }
+                        Op::Update(_, _, true) => prop_assert_ne!(got, "done", "{:?}", op),
+                        _ => {}
+                    }
+                    // the reference follows what the store now holds
+                    match is {
+                        Some(b) => drop(put(&model, name, &b, PutMode::Overwrite).await),
+                        None => drop(model.delete(&path(name)).await),
+                    }
+                    continue;
+                }
+                if got == "failed" {
+                    continue;
+                }
+                let want = does(&model, &op).await;
+                match &op {
+                    // (the memory store's ETag and dates are its own)
+                    Op::Get(..) if want != "not found" => {
+                        let tail = |s: &str| s.rsplit_once(" b\"").map(|x| x.1.to_string());
+                        prop_assert_eq!(tail(&got), tail(&want), "{:?}", op);
+                    }
+                    Op::List(..) | Op::Level(..) => {
+                        prop_assert_eq!(undated(&got), undated(&want), "{:?}", op);
+                    }
+                    _ => prop_assert_eq!(got, want, "{:?}", op),
+                }
+            }
+            Ok(())
+        })?;
+    }
+}
+
+/// The bytes `name` holds.
+async fn held(store: &dyn ObjectStore, name: &str) -> Option<Vec<u8>> {
+    match store.get(&path(name)).await {
+        Ok(got) => Some(got.bytes().await.unwrap().to_vec()),
+        Err(Error::NotFound { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A list without its objects' dates, which are each store's own.
+fn undated(listed: &str) -> String {
+    let mut out = String::new();
+    let mut rest = listed;
+    while let Some((before, after)) = rest.split_once("Time(") {
+        out.push_str(before);
+        rest = after.split_once(')').map_or("", |x| x.1);
+    }
+    out + rest
+}
+
+fn fault() -> impl Strategy<Value = Fault> {
+    // after it was done, or not: the answers that do not say which
+    let either = prop_oneof![
+        Just((500, "InternalError")),
+        Just((503, "ServiceUnavailable")),
+        Just((400, "RequestTimeout")),
+        Just((502, "")),
+        Just((504, "")),
+        Just((408, "")),
+    ];
+    // only ever before
+    let before = prop_oneof![
+        Just((503, "SlowDown")),
+        Just((409, "ConditionalRequestConflict")),
+        Just((429, "TooManyRequests")),
+    ];
+    prop_oneof![
+        either.clone().prop_map(|(s, c)| Fault::Failed(s, c)),
+        either.prop_map(|(s, c)| Fault::Refuse(s, c)),
+        before.prop_map(|(s, c)| Fault::Refuse(s, c)),
+        any::<bool>().prop_map(|done| Fault::Cut { done }),
+        Just(Fault::Half),
+    ]
+}
+
+/// The faults that pass: a request that may be repeated is, and succeeds.
+fn passing() -> Vec<Fault> {
+    vec![
+        Fault::Refuse(503, "SlowDown"),
+        Fault::Refuse(500, "InternalError"),
+        Fault::Refuse(502, ""),
+        Fault::Refuse(504, ""),
+        Fault::Refuse(408, ""),
+        Fault::Refuse(429, ""),
+        Fault::Refuse(400, "RequestTimeout"),
+        Fault::Cut { done: false },
+    ]
+}
+
+/// Why: a busy or failing moment of the store must not fail what a repeat does no harm to.
+#[tokio::test]
+async fn what_is_the_same_done_twice_is_tried_again() {
+    let server = Server::start().await;
+    let store = server.store();
+    put(&store, "a", b"body", PutMode::Overwrite).await.unwrap();
+    for fault in passing() {
+        for op in [
+            Op::Put(0, b"body".to_vec()),
+            Op::Get(0),
+            Op::Range(0, 1, 3),
+            Op::List(0, None),
+            Op::Level(0),
+            Op::Delete(3),
+        ] {
+            server.fail([fault.clone()]);
+            let got = does(&store, &op).await;
+            assert_ne!(got, "failed", "{fault:?} {op:?}");
+            assert_eq!(server.requests(), 2, "{fault:?} {op:?}");
+        }
+    }
+    // and not for ever
+    server.fail(std::iter::repeat_n(Fault::Refuse(503, "SlowDown"), 9));
+    let e = store.get(&path("a")).await.err().unwrap();
+    assert!(e.to_string().contains("503 SlowDown"), "{e}");
+    assert_eq!(server.requests(), 4);
+}
+
+/// Why: a create-only PUT done twice meets itself and says the object is another's
+/// (model `S3Put`, rules `once`, `slow_down`, `conflict`).
+#[tokio::test]
+async fn a_conditional_put_is_sent_again_only_if_nothing_was_done() {
+    let server = Server::start().await;
+    let store = server.store();
+    let nothing_done = [
+        Fault::Refuse(503, "SlowDown"),
+        Fault::Refuse(429, ""),
+        Fault::Refuse(409, "ConditionalRequestConflict"),
+    ];
+    for (i, fault) in nothing_done.into_iter().enumerate() {
+        server.fail([fault.clone()]);
+        let done = put(&store, &format!("n{i}"), b"mine", PutMode::Create).await;
+        done.unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+        assert_eq!(server.requests(), 2, "{fault:?}");
+    }
+    let not_known = [
+        Fault::Cut { done: true },
+        Fault::Cut { done: false },
+        Fault::Failed(500, "InternalError"),
+        Fault::Failed(502, ""),
+        Fault::Failed(503, "ServiceUnavailable"),
+        Fault::Failed(504, ""),
+        Fault::Failed(408, ""),
+        Fault::Failed(400, "RequestTimeout"),
+    ];
+    for (i, fault) in not_known.into_iter().enumerate() {
+        server.fail([fault.clone()]);
+        let e = put(&store, &format!("u{i}"), b"mine", PutMode::Create).await;
+        let e = e.expect_err("an outcome not known is no success");
+        assert!(matches!(e, Error::Generic { .. }), "{fault:?}: {e}");
+        assert!(e.to_string().contains("not known"), "{fault:?}: {e}");
+        assert_eq!(server.requests(), 1, "{fault:?}");
+    }
+    // a conflict that does not pass is no "already there"
+    server.fail(std::iter::repeat_n(
+        Fault::Refuse(409, "ConditionalRequestConflict"),
+        9,
+    ));
+    let e = put(&store, "c", b"mine", PutMode::Create).await;
+    assert_eq!(kind(&e), "failed");
+}
+
+/// Why: the node drops its copy of the bytes on a PUT's answer ("Ack means durable"): only a
+/// store's own 200 says stored.
+#[tokio::test]
+async fn only_a_200_with_an_etag_says_stored() {
+    let server = Server::start().await;
+    let store = server.store();
+    let tag = vec![("ETag", "\"x\"".to_string())];
+    for say in [
+        Fault::Say(200, vec![], String::new()),
+        Fault::Say(200, vec![("ETag", String::new())], String::new()),
+        Fault::Say(202, tag.clone(), String::new()),
+        Fault::Say(204, tag.clone(), String::new()),
+        Fault::Say(301, tag.clone(), String::new()),
+    ] {
+        for mode in [PutMode::Overwrite, PutMode::Create] {
+            server.fail([say.clone()]);
+            let done = put(&store, "a", b"x", mode).await;
+            assert_eq!(kind(&done), "failed", "{say:?}");
+        }
+    }
+    // a GET is answered 200 and nothing else, a ranged one 206 with what was asked
+    put(&store, "a", b"0123456789", PutMode::Overwrite)
+        .await
+        .unwrap();
+    server.fail([Fault::Say(203, tag.clone(), "x".into())]);
+    assert_eq!(kind(&store.get(&path("a")).await), "failed");
+    let meta = |range: &str| {
+        let mut h = tag.clone();
+        h.push(("Content-Range", range.to_string()));
+        h
+    };
+    for say in [
+        Fault::Say(200, tag.clone(), "0123456789".into()),
+        Fault::Say(206, tag.clone(), "23".into()),
+        Fault::Say(206, meta("bytes 0-1/10"), "01".into()),
+        Fault::Say(206, meta("bytes 2-4/10"), "234".into()),
+        Fault::Say(206, meta("bytes 2-3/*"), "23".into()),
+        Fault::Say(206, meta("items 2-3/10"), "23".into()),
+        Fault::Say(200, meta("bytes 2-3/10"), "23".into()),
+    ] {
+        server.fail([say.clone()]);
+        let got = store.get_range(&path("a"), 2..4).await;
+        assert_eq!(kind(&got), "failed", "{say:?}");
+    }
+    // a body that is not the range's length, however often it is asked
+    server.fail(std::iter::repeat_n(
+        Fault::Say(206, meta("bytes 2-3/10"), "2".into()),
+        4,
+    ));
+    assert_eq!(kind(&store.get_range(&path("a"), 2..4).await), "failed");
+    server.fail([]);
+    assert_eq!(
+        &store.get_range(&path("a"), 8..20).await.unwrap()[..],
+        b"89"
+    );
+    assert_eq!(kind(&store.get_range(&path("a"), 10..20).await), "failed");
+    server.fail([]);
+    assert_eq!(kind(&store.get_range(&path("a"), 3..3).await), "failed");
+    assert_eq!(server.requests(), 0);
+}
+
+/// Why: a body cut on the way is asked for again, and is the same object's or an error.
+#[tokio::test]
+async fn a_body_cut_short_is_read_again_from_the_same_object() {
+    let server = Server::start().await;
+    let store = server.store();
+    put(&store, "a", b"0123456789", PutMode::Overwrite)
+        .await
+        .unwrap();
+    server.fail([Fault::Half]);
+    assert_eq!(
+        &store.get_range(&path("a"), 2..8).await.unwrap()[..],
+        b"234567"
+    );
+    assert_eq!(server.requests(), 2);
+    server.fail([Fault::Half]);
+    let got = store.get(&path("a")).await.unwrap();
+    assert_eq!(&got.bytes().await.unwrap()[..], b"0123456789");
+    assert_eq!(server.requests(), 2);
+    // replaced meanwhile: not the object the answer described
+    server.fail([Fault::Half]);
+    let got = store.get(&path("a")).await.unwrap();
+    put(&store, "a", b"another!!!", PutMode::Overwrite)
+        .await
+        .unwrap();
+    let e = got.bytes().await.unwrap_err();
+    assert!(matches!(e, Error::Generic { .. }), "{e}");
+}
+
+/// Why: a large object over a slow link is cut again and again: what has arrived is kept and
+/// the rest asked for, so the read ends.
+#[tokio::test]
+async fn a_cut_body_is_resumed_where_it_stopped() {
+    let server = Server::start().await;
+    let store = server.store();
+    put(&store, "a", b"0123456789", PutMode::Overwrite)
+        .await
+        .unwrap();
+    server.fail([Fault::Half, Fault::Half]);
+    let got = store.get(&path("a")).await.unwrap();
+    assert_eq!(&got.bytes().await.unwrap()[..], b"0123456789");
+    let ranges = server.fake.lock().unwrap().ranges.clone();
+    assert_eq!(ranges, ["bytes=5-9", "bytes=7-9"]);
+}
+
+/// Why: "not found" is what a node deletes or rebuilds on: only a store that has looked says
+/// so, not a wrong endpoint or bucket.
+#[tokio::test]
+async fn only_no_such_key_is_not_found() {
+    let server = Server::start().await;
+    let store = server.store();
+    assert_eq!(kind(&store.get(&path("a")).await), "not found");
+    for code in ["NoSuchBucket", "", "NoSuchUpload"] {
+        server.fail([Fault::Refuse(404, code)]);
+        assert_eq!(kind(&store.get(&path("a")).await), "failed", "{code}");
+    }
+    server.fail([Fault::Say(404, vec![], "<html>not here</html>".into())]);
+    assert_eq!(kind(&store.get(&path("a")).await), "failed");
+    // what a store says is in the error, cut and printable
+    let long = "x".repeat(10_000);
+    server.fail([Fault::Say(
+        403,
+        vec![],
+        format!("<Error><Code>AccessDenied</Code><Message>no&#10;{long}</Message></Error>"),
+    )]);
+    let e = store.get(&path("a")).await.err().unwrap().to_string();
+    assert!(e.contains("403 AccessDenied no\\n"), "{e}");
+    assert!(e.len() < 600 && !e.contains('\n'), "{e}");
+}
+
+/// A list's answer holding `inner`.
+fn listing(inner: &str) -> Fault {
+    let doc = format!("<ListBucketResult>{inner}</ListBucketResult>");
+    Fault::Say(200, vec![], doc)
+}
+
+fn entry(key: &str) -> String {
+    format!(
+        "<Contents><Key>{key}</Key><LastModified>{LISTED}</LastModified><Size>0</Size></Contents>"
+    )
+}
+
+/// Why: what is listed is what a node deletes or restores: a list that cannot be trusted is an
+/// error, never a shorter list.
+#[tokio::test]
+async fn a_list_that_cannot_be_trusted_is_refused() {
+    let server = Server::start().await;
+    let store = server.store();
+    let done = "<IsTruncated>false</IsTruncated>";
+    let next = "<IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken>";
+    let under = Some(path("d"));
+    let all = async |prefix: Option<&Path>| -> Result<Vec<String>> {
+        let all: Vec<ObjectMeta> = store.list(prefix).try_collect().await?;
+        Ok(all.iter().map(|m| m.location.to_string()).collect())
+    };
+    // a directory marker is no object
+    server.fail([listing(&format!("{done}{}{}", entry("d/"), entry("d/a")))]);
+    assert_eq!(all(under.as_ref()).await.unwrap(), ["d/a"]);
+    for inner in [
+        entry("d/a"),
+        format!("{done}{}", entry("e/a")),
+        format!("{done}{}", entry("d//a")),
+        format!("{done}<Contents><Key>d/a</Key><Size>0</Size></Contents>"),
+        format!("<IsTruncated>true</IsTruncated>{}", entry("d/a")),
+        format!("<IsTruncated>yes</IsTruncated>{}", entry("d/a")),
+    ] {
+        server.fail([listing(&inner)]);
+        assert!(all(under.as_ref()).await.is_err(), "{inner}");
+    }
+    server.fail([Fault::Say(200, vec![], "<Error/>".into())]);
+    assert!(all(under.as_ref()).await.is_err());
+    // the same page again and again
+    server.fail([listing(next), listing(next), listing(next)]);
+    assert!(all(None).await.is_err());
+    assert_eq!(server.requests(), 2);
+    server.fail([listing(next), listing(next)]);
+    assert!(store.list_with_delimiter(None).await.is_err());
+    // a key at or before the offset
+    server.fail([listing(&format!("{done}{}", entry("d/a")))]);
+    let after = store.list_with_offset(None, &path("d/a"));
+    assert!(after.try_collect::<Vec<_>>().await.is_err());
+}
+
+/// Why: a setting the node does not act on (encryption, unsigned requests) must stop it at its
+/// start, not be passed over; and no key is in any log.
+#[test]
+fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
+    let options = |more: &[(&str, &str)]| {
+        let mut o: BTreeMap<String, String> = [
+            ("aws_access_key_id", KEY_ID),
+            ("aws_secret_access_key", SECRET),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        o.extend(more.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        o
+    };
+    let open = |env: &[(&str, &str)], o: &BTreeMap<String, String>| {
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        S3::open_with("bucket", env, o, &|_| None)
+    };
+    for name in [
+        "AWS_SERVER_SIDE_ENCRYPTION",
+        "AWS_SSE_KMS_KEY_ID",
+        "AWS_SSE_CUSTOMER_KEY_BASE64",
+        "AWS_SKIP_SIGNATURE",
+        "AWS_UNSIGNED_PAYLOAD",
+        "AWS_CHECKSUM_ALGORITHM",
+        "AWS_REQUEST_PAYER",
+        "AWS_CONDITIONAL_PUT",
+        "AWS_PROXY_URL",
+        "AWS_S3_EXPRESS",
+        "AWS_TIMEOUT",
+        "AWS_DEFAULT_CONTENT_TYPE",
+        "AWS_DISABLE_SYSTEM_CERTIFICATES",
+    ] {
+        let value = if name.ends_with("CERTIFICATES") || name.ends_with("EXPRESS") {
+            "true"
+        } else {
+            "x"
+        };
+        let e = open(&[(name, value)], &options(&[])).expect_err(name);
+        assert!(e.to_string().to_uppercase().contains(name), "{e}");
+    }
+    // where to get credentials matters only to a node with none of its own: a pod of EKS or
+    // ECS has these whatever its store is
+    for name in [
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_ROLE_ARN",
+    ] {
+        open(&[(name, "x")], &options(&[])).expect(name);
+        let e = open(&[(name, "x")], &BTreeMap::new()).expect_err(name);
+        assert!(e.to_string().contains(name), "{e}");
+    }
+    // one turned off is not acted on, and what this store does anyway may be asked for
+    let off = [
+        ("AWS_SKIP_SIGNATURE", "false"),
+        ("AWS_S3_EXPRESS", "false"),
+        ("AWS_DISABLE_SYSTEM_CERTIFICATES", "0"),
+    ];
+    open(&off, &options(&[])).unwrap();
+    let done = [
+        ("aws_disable_bulk_delete", "true"),
+        ("aws_disable_tagging", "true"),
+    ];
+    open(&[], &options(&done)).unwrap();
+    assert!(open(&[], &options(&[("aws_disable_bulk_delete", "no!")])).is_err());
+    // another service's variables are not ours to judge
+    let other = [
+        ("AWS_EXECUTION_ENV", "x"),
+        ("AWS_PROFILE", "p"),
+        ("PATH", "/"),
+    ];
+    let store = open(&other, &options(&[])).unwrap();
+    assert!(!format!("{store:?} {store}").contains(SECRET));
+    assert!(format!("{store:?}").contains("https://s3.us-east-1.amazonaws.com/bucket"));
+    assert!(open(&[], &options(&[("aws_skip_signatur", "x")])).is_err());
+    assert!(open(&[], &BTreeMap::new()).is_err());
+    let endpoints = [
+        ("AWS_ENDPOINT", "https://generic.example"),
+        ("AWS_ENDPOINT_URL_S3", "https://s3.example:9000/base/"),
+    ];
+    let store = open(&endpoints, &options(&[])).unwrap();
+    assert!(
+        format!("{store:?}").contains("https://s3.example:9000/base/bucket"),
+        "{store:?}"
+    );
+    let region = [("AWS_DEFAULT_REGION", "eu-west-1")];
+    let style = options(&[("aws_virtual_hosted_style_request", "true")]);
+    let store = open(&region, &style).unwrap();
+    assert!(
+        format!("{store:?}").contains("https://bucket.s3.eu-west-1.amazonaws.com"),
+        "{store:?}"
+    );
+    for bad in [
+        ("aws_endpoint", "http://s3.example"),
+        ("aws_endpoint", "ftp://s3.example"),
+        ("aws_endpoint", "https://u:p@s3.example"),
+        ("aws_endpoint", "https://s3.example:port"),
+        ("aws_endpoint", "https://s3.example/?x"),
+        ("aws_allow_http", "perhaps"),
+    ] {
+        assert!(open(&[], &options(&[bad])).is_err(), "{bad:?}");
+    }
+}
