@@ -891,6 +891,11 @@ async fn a_read_again_that_goes_wrong_ends_whole_or_in_an_error() {
     server.fail([Fault::Half, rest("bytes 4-9/10", "456789")]);
     let got = store.get(&path("a")).await.unwrap();
     assert!(got.bytes().await.is_err());
+    // cut as often as there are attempts
+    server.fail(std::iter::repeat_n(Fault::Half, 4));
+    let got = store.get(&path("a")).await.unwrap();
+    assert!(got.bytes().await.is_err());
+    assert_eq!(server.requests(), 4);
     // with no ETag there is no asking for the same object's rest
     server.fail([Fault::UntaggedHalf]);
     let got = store.get(&path("a")).await.unwrap();
