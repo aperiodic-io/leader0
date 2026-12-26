@@ -117,11 +117,11 @@ func TestPropsEveryAppendIsAnsweredOnceInWriterOrder(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for s := range each {
-					cl.queue(0, c, []byte{2, byte(w), byte(s)}, func(answer) {
+					cl.queue(0, c, &outgoing{body: []byte{2, byte(w), byte(s)}, answer: func(answer) {
 						amu.Lock()
 						answers[w][s]++
 						amu.Unlock()
-					})
+					}})
 					if int(queued.Add(1)) == closeAt {
 						c.fail(errors.New("closed by the test"))
 					}
@@ -154,7 +154,7 @@ func TestPropsEveryAppendIsAnsweredOnceInWriterOrder(t *testing.T) {
 		}
 		amu.Unlock()
 		c.qmu.Lock()
-		out, waiting := c.out, len(c.waiting)
+		out, waiting := len(c.frames), len(c.waiting)
 		c.qmu.Unlock()
 		c.mu.Lock()
 		pending := len(c.pending)

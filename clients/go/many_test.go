@@ -288,15 +288,15 @@ func TestAnOlderNodesRefusalAnswersAnAppendOnlyWhenNothingElseMayHaveStoredIt(t 
 // maxPartsPerFrame appends (a frame of tiny parts held millions of tasks and an answer past what
 // a frame holds). The next frame takes as many as fit, of both, and at least one.
 func TestAFrameTakesAsManyAppendsAsFitAndNoMoreThanMaxPartsPerFrame(t *testing.T) {
-	tiny := make([]waiter, maxPartsPerFrame+2)
+	tiny := make([]*outgoing, maxPartsPerFrame+2)
 	for i := range tiny {
-		tiny[i].body = []byte{1}
+		tiny[i] = &outgoing{body: []byte{1}}
 	}
 	if n := frameOf(tiny); n != maxPartsPerFrame {
 		t.Fatalf("%d tiny appends in a frame, want %d", n, maxPartsPerFrame)
 	}
 	half := maxFrameBytes / 2
-	big := []waiter{{body: make([]byte, half)}, {body: make([]byte, half)}}
+	big := []*outgoing{{body: make([]byte, half)}, {body: make([]byte, half)}}
 	if n := frameOf(big); n != 1 {
 		t.Fatalf("%d appends of half a frame each in one, want 1", n)
 	}

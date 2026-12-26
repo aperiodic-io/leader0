@@ -551,6 +551,9 @@ type controlResp struct {
 	Ends   [][4]json.RawMessage `json:"ends"`
 	Newest [][2]json.RawMessage `json:"newest"`
 	Nodes  []member             `json:"nodes"`
+	// nodes: the leader the node follows, and its term (absent from one of a cluster with no
+	// single leader, and from a node before 19: follow.go)
+	Follows *follows `json:"follows"`
 	// the nodes' dedup window and cap of ids per stream (ms, ids): a consumer keeps the ids it
 	// delivered for as long; absent from a node without one, or of a version before it
 	Dedup *[2]uint64 `json:"dedup"`
@@ -560,6 +563,12 @@ type controlResp struct {
 	Held    uint64      `json:"held"`
 	Refused *Refused    `json:"refused"`
 	Ckpt    *uint64     `json:"ckpt"` // its checkpoint (F1-4); absent from a node before it
+}
+
+// follows is whom a node follows: the leader's id, nil if nobody, and the term it leads in.
+type follows struct {
+	Leader *uint32 `json:"leader"`
+	Term   uint64  `json:"term"`
 }
 
 // member is one of a stream's nodes (`Control::Nodes`): an empty addr is the node that answered.
