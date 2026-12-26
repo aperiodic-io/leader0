@@ -163,6 +163,11 @@ fn ended(status: ExitStatus, log: &Path) -> String {
     )
 }
 
+/// What `dev` says of a node it stopped that ended with `status`: nothing of a clean drain.
+fn failed(status: ExitStatus, log: &Path) -> Option<String> {
+    (!status.success()).then(|| ended(status, log))
+}
+
 /// The status `dev` exits with when its node ended with `status`: the node's own, or 128 and the
 /// signal that killed it, as a shell says it.
 fn code(status: ExitStatus) -> i32 {
@@ -237,8 +242,8 @@ impl Dev {
                 }
             }
         };
-        if !status.success() {
-            eprintln!("{}", ended(status, &self.log));
+        if let Some(said) = failed(status, &self.log) {
+            eprintln!("{said}");
         }
         Ok(code(status))
     }
@@ -475,6 +480,17 @@ mod model {
         tx.send(()).await.unwrap();
         tx.send(()).await.unwrap();
         assert_eq!(dev.serve(rx).await.unwrap(), 0);
+    }
+
+    /// Why: a developer who stops `dev` is told of a node that did not drain cleanly, and of
+    /// nothing otherwise.
+    #[test]
+    fn a_stopped_node_is_said_only_if_it_did_not_end_well() {
+        let log = Path::new("/nowhere/node.log");
+        assert_eq!(failed(ExitStatus::from_raw(0), log), None);
+        // (a wait status: the exit code in its second byte)
+        let said = failed(ExitStatus::from_raw(70 << 8), log).unwrap();
+        assert!(said.contains("exit status: 70"), "{said}");
     }
 
     /// Why: a node that cannot start says why in its log, which `dev` shows: a developer is not
