@@ -79,14 +79,19 @@ impl<A: Addon> LocalNode<A> {
         }
     }
 
-    /// The batch that claimed `ids` of `stream` (`Queued::claims`) was acknowledged: a later copy
-    /// of one within the window is a duplicate from now on (rule `drop_acked_only`).
-    pub fn confirm(&self, stream: &str, ids: &[u64]) {
+    /// Batch `id`, which claimed `ids` (`Queued::claims`), was acknowledged: a later copy of
+    /// one within the window is a duplicate from now on (rule `drop_acked_only`). A refused batch's
+    /// follower keeps its ids until it is settled (the DedupGap model's `claim_left`).
+    pub fn confirm(&self, id: &BatchId, ids: &[u64]) {
         if ids.is_empty() {
             return;
         }
         if let Some(d) = &self.dedup {
-            d.lock().confirm(stream, ids);
+            // (under the dedup lock: a newer epoch's release, in `begin_local`, is before or after)
+            let mut d = d.lock();
+            if !self.store.stranded(id) {
+                d.confirm(&id.log.stream, ids);
+            }
         }
     }
 
@@ -378,7 +383,7 @@ impl<A: Addon> LocalNode<A> {
         match self.finish_local(&batch, submitted).await {
             Ok(l @ (Local::Stored | Local::Duplicate)) => {
                 // (acknowledged at its one copy: its claims stand)
-                self.confirm(&batch.id.log.stream, &claims);
+                self.confirm(&batch.id, &claims);
                 if let Local::Stored = l {
                     self.count(&batch.id.log.stream, |c| {
                         c.appended_events += batch.kept();

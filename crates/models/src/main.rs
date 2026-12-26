@@ -219,7 +219,7 @@ mod tests {
                 ("archive", archive::cases().len(), 21),
                 ("archive_pack", archive_pack::cases().len(), 21),
                 ("caching_restart", caching_restart::cases().len(), 9),
-                ("dedup_gap", dedup_gap::cases().len(), 9),
+                ("dedup_gap", dedup_gap::cases().len(), 13),
                 ("dedup_read", dedup_read::cases().len(), 17),
                 ("chunked_dedup", chunked_dedup::cases().len(), 6),
                 ("chunked_read", chunked_read::cases().len(), 11),

@@ -335,13 +335,16 @@ impl Store {
             .collect()
     }
 
-    /// Whether the batch lies past a gap of its log and its writer has a newer epoch here:
-    /// never read, so its ids claim nothing (`stranded_by`).
+    /// Whether the batch lies past a gap of its log and its writer has a newer epoch here,
+    /// stored or arrived (`stranded_by`): never read, so its ids claim nothing.
     pub fn stranded(&self, id: &BatchId) -> bool {
         let mut g = self.inner.lock();
         let inner = &mut *g;
         let log = &id.log;
-        (inner.newest(&self.db, &log.stream, &log.writer)).is_ok_and(|n| n > log.epoch)
+        let arrived = (inner.streams.get(&log.stream))
+            .and_then(|s| s.released.get(&log.writer))
+            .is_some_and(|&e| e > log.epoch);
+        (arrived || (inner.newest(&self.db, &log.stream, &log.writer)).is_ok_and(|n| n > log.epoch))
             && inner
                 .log(log)
                 .is_some_and(|(_, l)| id.first_seq >= l.contiguous())

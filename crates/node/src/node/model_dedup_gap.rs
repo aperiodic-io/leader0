@@ -205,3 +205,47 @@ async fn a_restart_keeps_a_stranded_event_s_id_released() {
     let want: Vec<Vec<u8>> = vec![b"w".to_vec(), b"x".to_vec(), b"y".to_vec()];
     assert_eq!(read(&node), want);
 }
+
+/// Appends `b` in the two steps a client's batch takes: queued to the log, its ids claimed;
+/// then stored and acknowledged, its claims confirmed.
+fn queue(node: &Node, b: Bytes) -> (Batch, Option<Queued>) {
+    node.begin_local(Batch::parse(b).unwrap()).unwrap()
+}
+
+async fn acknowledge(node: &Node, (batch, queued): (Batch, Option<Queued>)) {
+    let claims = queued.as_ref().unwrap().claims.clone();
+    node.finish_local(&batch, queued).await.unwrap();
+    node.confirm(&batch.id, &claims);
+}
+
+/// Why: a refused batch's follower keeps its dedup ids until it is settled (the model's
+/// `claim_left`): here `y` is written across `p`'s new epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_written_across_a_new_epoch() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let y = queue(&node, keyed("p", 1, 1, b"y"));
+    append(&node, keyed("p", 2, 0, b"x")).await;
+    acknowledge(&node, y).await;
+    append(&node, keyed("p", 2, 1, b"y")).await;
+    assert_eq!(read(&node), [b"x".to_vec(), b"y".to_vec()]);
+    append(&node, keyed("q", 1, 0, b"y")).await;
+    assert_eq!(
+        read(&node).len(),
+        2,
+        "the resend's claim drops a later copy"
+    );
+}
+
+/// Why: as above, where `y` arrives after the new epoch's first batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_arriving_after_a_new_epoch() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    let x = queue(&node, keyed("p", 2, 0, b"x"));
+    let y = queue(&node, keyed("p", 1, 1, b"y"));
+    acknowledge(&node, x).await;
+    acknowledge(&node, y).await;
+    append(&node, keyed("p", 2, 1, b"y")).await;
+    assert_eq!(read(&node), [b"x".to_vec(), b"y".to_vec()]);
+}

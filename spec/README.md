@@ -5402,9 +5402,16 @@ and `readable_only` (option A: a batch's ids recorded only once it is readable).
 | `dedup/MC_gap_release_at_fence` (expect) | the same, the stranded ids also released when `P`'s key is revoked (`dead` 1) | `AckedAreRead` fails |
 | `dedup/MC_gap_release_on_expiry` (expect) | the same, released once the gap outlives the window (`dead` 2: at any step after the refusal, of an epoch `P` left) | `AckedAreRead` fails |
 | `dedup/MC_gap_release_dead` | `release` and `dead` 2, a refusal of `x` alone | holds, 175 states |
+| `dedup/MC_gap_split` (expect) | `release`, writes of two steps (`split`), no `Q` | `AckedAreRead` fails |
+| `dedup/MC_gap_split_defer` (expect) | `split`, `defer`, the refusal `x`'s own (`own`) | `AckedAreRead` fails |
+| `dedup/MC_gap_split_claim_left` | `split` and `claim_left` | holds, 94 states |
+| `dedup/MC_gap_split_claim_left_own` | the same, `own` | holds, 63 states |
 
 Option A breaks dedup between two feeds whenever a pipelined batch is stored before the one ahead
-of it, so the code takes B. **At the code:** `Store::stranded_by` (the writer's older logs in RAM
+of it, so the code takes B. A node writes a batch in two steps, and a refused batch's
+follower keeps its dedup ids until it is settled (`claim_left`, `LocalNode::confirm`;
+`model_dedup_gap`'s two follower tests). `OneCopy` is not checked under `split`: two feeds'
+copies both still being written are both kept. **At the code:** `Store::stranded_by` (the writer's older logs in RAM
 with a gap, when a batch's epoch is newer than any its writer has a durable batch of here) and
 `LocalNode::release_stranded` (their batches past the gap leave the window, `Streams::release`),
 from `begin_local` and `Node::replicate`, before the batch is stored, once per writer epoch (the
