@@ -85,5 +85,18 @@ fn a_node_ends_with_the_process_that_started_it_however_that_ends() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let _ = Command::new("kill").args(["-9", &pid]).status();
     panic!("the node {pid} outlived the test's process");
+}
+
+/// Why: a test that starts several nodes in turn keeps none of the dropped ones running, with their
+/// ports and directories.
+#[tokio::test]
+async fn a_dropped_node_is_gone() {
+    let node = leader0_testkit::node().start().await;
+    let proc = format!("/proc/{}", node.pid().unwrap());
+    let proc = std::path::Path::new(&proc);
+    assert!(proc.exists());
+    drop(node);
+    assert!(!proc.exists());
 }

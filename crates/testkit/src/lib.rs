@@ -130,16 +130,20 @@ impl Node {
             return;
         };
         signal(c.id(), libc::SIGTERM);
-        for _ in 0..PATIENCE.as_millis() / 10 {
-            if let Some(status) = c.try_wait().unwrap() {
-                self.child = None;
-                assert!(status.success(), "the node ended {status}:\n{}", self.log());
-                return;
+        let ended = async {
+            loop {
+                if let Some(status) = c.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        self.kill();
-        panic!("the node did not stop in {PATIENCE:?}:\n{}", self.log());
+        };
+        let Ok(status) = tokio::time::timeout(PATIENCE, ended).await else {
+            self.kill();
+            panic!("the node did not stop in {PATIENCE:?}:\n{}", self.log());
+        };
+        self.child = None;
+        assert!(status.success(), "the node ended {status}:\n{}", self.log());
     }
 
     /// Starts it again on its directory and its port; stops it first if it runs.
@@ -162,16 +166,20 @@ impl Node {
         }
         let child = spawn(cmd).unwrap_or_else(|e| panic!("start {}: {e}", self.bin.display()));
         let child = self.child.insert(child);
-        for _ in 0..PATIENCE.as_millis() / 5 {
-            if tokio::net::TcpStream::connect(self.at).await.is_ok() {
-                return;
+        let listens = async {
+            while tokio::net::TcpStream::connect(self.at).await.is_err() {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Err(status);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("the node ended at its start, {status}:\n{}", self.log());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(())
+        };
+        match tokio::time::timeout(PATIENCE, listens).await {
+            Ok(Ok(())) => {}
+            Ok(Err(status)) => panic!("the node ended at its start, {status}:\n{}", self.log()),
+            Err(_) => panic!("the node did not listen in {PATIENCE:?}:\n{}", self.log()),
         }
-        panic!("the node did not listen in {PATIENCE:?}:\n{}", self.log());
     }
 
     /// What it logged so far (warnings and worse, unless `RUST_LOG` says).
@@ -205,7 +213,7 @@ fn spawn(cmd: Command) -> std::io::Result<Child> {
             .name("testkit-starter".into())
             .spawn(move || {
                 for (mut cmd, answer) in asks {
-                    ends_with_us(&mut cmd);
+                    ends_with(&mut cmd, std::process::id());
                     let _ = answer.send(cmd.spawn());
                 }
             })
@@ -217,18 +225,23 @@ fn spawn(cmd: Command) -> std::io::Result<Child> {
     got.recv().unwrap()
 }
 
+/// The kernel kills `cmd`'s process once the thread of `parent`, this process, that starts it ends.
 #[allow(unsafe_code)]
-fn ends_with_us(cmd: &mut Command) {
+fn ends_with(cmd: &mut Command, parent: u32) {
     use std::os::unix::process::CommandExt;
-    // SAFETY: between the fork and the exec the closure makes one system call, on the child
+    // SAFETY: between the fork and the exec the closure makes two system calls, about the child
     // alone, with no pointer, allocation or lock.
     unsafe {
-        cmd.pre_exec(
-            || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            },
-        );
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // (a parent that ended before the call sends no signal: the child has another by now)
+            match libc::getppid() == parent as i32 {
+                true => Ok(()),
+                false => Err(std::io::ErrorKind::BrokenPipe.into()),
+            }
+        });
     }
 }
 
@@ -301,7 +314,9 @@ mod props {
         std::fs::create_dir_all(test.parent().unwrap()).unwrap();
         let missing = find(None, &test).unwrap_err();
         assert!(
-            missing.contains(&build()) && missing.contains("LEADER0_NODE_BIN"),
+            missing
+                .contains("`cargo build -p leader0-node-agents --bin leader0-node-single-agents`")
+                && missing.contains("LEADER0_NODE_BIN"),
             "{missing}"
         );
         let beside = dir.path().join("debug").join(BIN);
@@ -314,6 +329,19 @@ mod props {
         );
         std::fs::write(&named, "").unwrap();
         assert_eq!(find(Some(named.clone()), &test), Ok(named));
+    }
+
+    /// Why: a test's process killed between the fork and the `prctl` sends no signal for it: that
+    /// node would run on. Its parent is another by then, and it does not start.
+    #[test]
+    fn a_node_whose_parent_ended_before_it_asked_for_the_signal_does_not_start() {
+        let start = |parent| {
+            let mut cmd = Command::new("true");
+            ends_with(&mut cmd, parent);
+            cmd.spawn().map(|mut c| c.wait().unwrap().success())
+        };
+        assert!(start(std::process::id()).unwrap());
+        assert!(start(std::os::unix::process::parent_id()).is_err());
     }
 
     /// Why: a node built before a change to its sources tests the code as it was, and passes. The
