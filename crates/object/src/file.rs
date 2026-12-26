@@ -5,7 +5,7 @@
 //! PUT, or a process that died, left there is not yet on disk. A ranged GET reads what one of
 //! those has answered for, and syncs nothing. The rules, and what each is for: the model
 //! `FileStore` (`crates/models/src/file_store.rs`): `settle`, `refuse`, `locked`, `take_back`,
-//! `hold`, `keep`, `process` (what failed is held by the process, for every store that syncs).
+//! `hold`, `keep`, `again`, `process` (what failed is held by the process, for every store that syncs).
 
 use crate::path::Path;
 use crate::time::Time;
@@ -1467,13 +1467,17 @@ mod model_durable {
     /// Runs a failed sync of `dir` as the bytes are synced: after the staging file is made,
     /// before the PUT holds the directory.
     #[derive(Debug)]
-    struct FailsAside(PathBuf, Arc<Synced>);
+    struct FailsAside(PathBuf, Arc<Synced>, AtomicU32);
 
     impl Disk for FailsAside {
         fn file(&self, _: &File) -> std::io::Result<()> {
             let failed = |_: &std::path::Path| Err(std::io::Error::other("disk"));
             assert!(sync_dir(&self.0, &self.1, &failed, false).is_err());
             Ok(())
+        }
+
+        fn linked(&self) {
+            self.2.fetch_add(1, SeqCst);
         }
 
         fn dir(&self, _: &std::path::Path) -> std::io::Result<()> {
@@ -1487,13 +1491,16 @@ mod model_durable {
     fn a_put_replaces_nothing_in_a_directory_refused_meanwhile() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("store")).unwrap();
-        let at = d.path().join("store/x");
-        std::fs::write(&at, b"durable").unwrap();
-        let synced = Arc::new(Synced::default());
-        let disk = FailsAside(d.path().join("store"), synced.clone());
-        for mode in [PutMode::Overwrite, PutMode::Create] {
+        std::fs::write(d.path().join("store/x"), b"durable").unwrap();
+        // (a create-only PUT over no object, which only the refusal keeps out)
+        for (mode, name) in [(PutMode::Overwrite, "x"), (PutMode::Create, "y")] {
+            let at = d.path().join("store").join(name);
+            let synced = Arc::new(Synced::default());
+            let store = d.path().join("store");
+            let disk = FailsAside(store, synced.clone(), Default::default());
             assert!(put_file(&at, b"new", mode, &synced, &disk).is_err());
-            assert_eq!(std::fs::read(&at).unwrap(), b"durable");
+            assert_eq!(disk.2.load(SeqCst), 0, "{name} placed");
         }
+        assert_eq!(std::fs::read(d.path().join("store/x")).unwrap(), b"durable");
     }
 }

@@ -24,6 +24,9 @@
 //!   it in between. Off: a read answers, then another change makes the PUT's fsync fail, and it
 //!   unlinks a name that was answered for.
 //!
+//! - `again`: a PUT that holds the directory looks once more whether it is refused before it
+//!   places its name. Off: it renames into a directory refused since it began
+//!   (`NothingPlacedInRefused`).
 //! - `process`: what failed, and each directory's lock, are the process's: a second store opened
 //!   on the directory goes by them. Off: it syncs the directory again, successfully, and answers.
 //! - `keep`: a name whose directory could not be opened stays (`is_not_synced`). Off: it is
@@ -62,6 +65,9 @@ struct State {
     other: Other,
     /// A read by a second store opened on the same directory.
     second: Step,
+    /// The PUT placed its name in a directory already refused: over an object there, one on
+    /// disk would be gone.
+    placed_refused: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -79,6 +85,7 @@ struct FileStore {
     hold: bool,
     keep: bool,
     process: bool,
+    again: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -180,14 +187,21 @@ impl Model for FileStore {
             read_failed: false,
             other: Other::Not,
             second: Step::Start,
+            placed_refused: false,
         }]
     }
 
     fn next(&self, s: &State, out: &mut Vec<State>) {
         match s.put {
+            Step::Start if self.again && s.refused => {
+                let mut ns = *s;
+                ns.put = Step::Done;
+                out.push(ns);
+            }
             Step::Start => {
                 let mut ns = *s;
                 (ns.there, ns.dirty, ns.put) = (true, true, Step::Sees);
+                ns.placed_refused = s.refused;
                 out.push(ns);
             }
             Step::Sees => self.fsync(s, Who::Put, out),
@@ -225,6 +239,15 @@ impl Model for FileStore {
             ns.other = Other::Unsynced;
             out.push(ns);
         }
+        // another PUT's sync of the directory fails, unless this one holds it
+        if s.other == Other::Unsynced && !(self.hold && s.put == Step::Sees) {
+            let mut ns = *s;
+            (ns.other, ns.dirty) = (Other::Past, false);
+            ns.refused |= self.refuse;
+            // (a name it covered is no one's to take back: see Not modelled)
+            ns.read_failed |= s.dirty;
+            out.push(ns);
+        }
         // the process dies: a new one reads what the filesystem still shows
         if !s.restarted && !s.read_failed && s.put != Step::Failed {
             let mut ns = *s;
@@ -235,6 +258,9 @@ impl Model for FileStore {
     }
 
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
+        if s.placed_refused {
+            return Err("NothingPlacedInRefused");
+        }
         match s.answered && !(s.there && s.durable) {
             true => Err("AnsweredIsStored"),
             false => Ok(()),
@@ -242,8 +268,17 @@ impl Model for FileStore {
     }
 }
 
-fn run(rules: [bool; 7]) -> CheckResult {
-    let [settle, refuse, locked, take_back, hold, keep, process] = rules;
+fn run(rules: [bool; 8]) -> CheckResult {
+    let [
+        settle,
+        refuse,
+        locked,
+        take_back,
+        hold,
+        keep,
+        process,
+        again,
+    ] = rules;
     check_safety(&FileStore {
         settle,
         refuse,
@@ -252,6 +287,7 @@ fn run(rules: [bool; 7]) -> CheckResult {
         hold,
         keep,
         process,
+        again,
     })
 }
 
@@ -266,28 +302,33 @@ pub fn cases() -> Vec<Case> {
     };
     let lost = Some("AnsweredIsStored");
     vec![
-        case("file_store/MC_file_store", None, || run([true; 7])),
+        case("file_store/MC_file_store", None, || run([true; 8])),
         case("file_store/MC_file_store_unsettled_read", lost, || {
-            run([false, true, true, true, true, true, true])
+            run([false, true, true, true, true, true, true, true])
         }),
         case("file_store/MC_file_store_synced_again", lost, || {
-            run([true, false, true, true, true, true, true])
+            run([true, false, true, true, true, true, true, true])
         }),
         case("file_store/MC_file_store_unlocked", lost, || {
-            run([true, true, false, true, true, true, true])
+            run([true, true, false, true, true, true, true, true])
         }),
         case("file_store/MC_file_store_left", lost, || {
-            run([true, true, true, false, true, true, true])
+            run([true, true, true, false, true, true, true, true])
         }),
         case("file_store/MC_file_store_read_between", lost, || {
-            run([true, true, true, true, false, true, true])
+            run([true, true, true, true, false, true, true, true])
         }),
         case("file_store/MC_file_store_unopened_taken", lost, || {
-            run([true, true, true, true, true, false, true])
+            run([true, true, true, true, true, false, true, true])
         }),
         case("file_store/MC_file_store_store_of_its_own", lost, || {
-            run([true, true, true, true, true, true, false])
+            run([true, true, true, true, true, true, false, true])
         }),
+        case(
+            "file_store/MC_file_store_placed_after_refused",
+            Some("NothingPlacedInRefused"),
+            || run([true, true, true, true, true, true, true, false]),
+        ),
     ]
 }
 
@@ -307,6 +348,7 @@ mod tests {
             hold: true,
             keep: false,
             process: true,
+            again: true,
         };
         let mut s = m.init()[0];
         (s.there, s.dirty) = (true, true);
@@ -330,6 +372,7 @@ mod tests {
             hold: true,
             keep: true,
             process: false,
+            again: true,
         };
         for (who, refused) in [(Who::Put, true), (Who::Read, true), (Who::Second, false)] {
             let mut s = m.init()[0];
@@ -345,7 +388,7 @@ mod tests {
             assert_eq!(r.violated, c.expect, "{}", c.name);
             // the design's state graph, pinned: a model's step changed changes it
             if c.name == "file_store/MC_file_store" {
-                assert_eq!(r.distinct, 230, "{}", c.name);
+                assert_eq!(r.distinct, 279, "{}", c.name);
             }
         }
     }
