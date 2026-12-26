@@ -12,9 +12,9 @@ from typing import Any
 
 import pytest
 
-from leader0_client import BatchIn, OutcomeUnknown, Refused, codec, follow
+from leader0_client import BatchIn, Client, OutcomeUnknown, Refused, codec, follow
 from leader0_client.codec import EventIn
-from leader0_client.errors import Timeout
+from leader0_client.errors import Leader0Error, Timeout
 from leader0_client.mesh import Answer, Outgoing, Tries, settle
 
 from .fakenode import HANG, FakeNode, Reply, ack, ctl
@@ -402,5 +402,27 @@ def test_model_a_cancelled_append_leaves_nothing_behind() -> None:
         await asyncio.sleep(0.1)
         assert e.appends(1) == [] and e.asked(1) == 0 and not c._tasks
         await e.stop(c)
+
+    run(body)
+
+
+def test_model_an_append_ends_whatever_ends_its_attempt() -> None:
+    """Why: an attempt is a task beside the append, and one that ended without an answer left the
+    append waiting for ever: a client closed before the attempt's first step, and an address that no
+    resolver takes, which is told as it is."""
+
+    async def body() -> None:
+        e = Electing(2, follow.Said(0, 1))
+        c = await e.start()
+        t = asyncio.create_task(c.append(home_0(c), "w", 1, 0, ONE))
+        await asyncio.sleep(0)
+        await c.close()
+        with pytest.raises(Leader0Error):
+            await asyncio.wait_for(t, 2)
+        await e.stop(c)
+        c = Client(["tcp://a..b:1"], "t")
+        with pytest.raises(UnicodeError):
+            await asyncio.wait_for(c.append("s", "w", 1, 0, ONE), 2)
+        await c.close()
 
     run(body)

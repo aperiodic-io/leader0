@@ -109,7 +109,7 @@ class Outgoing:
         self.home = -1
         self.since = 0.0
         self.on: set[int] = set()  # the nodes that have not answered it
-        self.tasks: list[asyncio.Task[None]] = []
+        self.tasks: list[asyncio.Task[tuple[int, bytes]]] = []
         self.done: asyncio.Future[list[Answer]] = asyncio.get_running_loop().create_future()
         self._stored: dict[int, Answer] = {}
         self._refused: dict[int, Answer] = {}  # (held while another may yet say it is stored)
@@ -386,18 +386,21 @@ class Mesh:
         """Puts ``o`` on its way to node i, its home from now on, unless it is already. (Tasks begin
         in the order they were made: appends leave in the order they are sent.)"""
 
-        async def attempt() -> None:
-            try:
-                kind, body = await self._call(i, o.kind, o.body)
-                o.take(i, None, kind, body)
-            except Leader0Error as e:
-                o.take(i, e)
-            except asyncio.CancelledError:
+        def ended(t: asyncio.Task[tuple[int, bytes]]) -> None:
+            # (however it ended: a task cancelled before its first step runs none of its code)
+            if t.cancelled():
                 o.take(i, Closed("leader0: client closed"))
-                raise
+            elif (e := t.exception()) is None:
+                o.take(i, None, *t.result())
+            elif isinstance(e, Leader0Error):
+                o.take(i, e)
+            elif not o.done.done():
+                o.done.set_exception(e)
 
         if o.sent(i):
-            o.tasks.append(self._spawn(attempt()))
+            t = self._spawn(self._call(i, o.kind, o.body))
+            t.add_done_callback(ended)
+            o.tasks.append(t)
         self._watch(i, o)
 
     def _watch(self, i: int, o: Outgoing) -> None:
