@@ -368,7 +368,15 @@ fn a_request_reserves_what_its_answer_may_take() {
 fn the_doors_link_no_node() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     for door in [
-        "gateway", "kafka", "router", "otlp", "proxy", "durable", "agents", "cli",
+        "gateway",
+        "kafka",
+        "router",
+        "otlp",
+        "proxy",
+        "durable",
+        "agents",
+        "cli",
+        "gateway-community",
     ] {
         let toml = std::fs::read_to_string(crates.join(door).join("Cargo.toml")).unwrap();
         let (_, deps) = toml.split_once("\n[dependencies]\n").unwrap();

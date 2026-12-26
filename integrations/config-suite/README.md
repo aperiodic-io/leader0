@@ -5,7 +5,7 @@ pages in [`docs/integrations/`](../../docs/integrations) print what to set, and 
 they print.
 
 ```sh
-cargo build -p leader0-gateway-community
+cargo build -p leader0-gateway-community -p leader0-node-agents
 integrations/config-suite/run.py            # every tool but the heavy; or name some: run.py litellm
 integrations/config-suite/run.py --nightly  # the heavy and the flaky: n8n (needs Node 24), Agent Router
 ```
