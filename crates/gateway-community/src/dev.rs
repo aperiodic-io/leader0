@@ -45,11 +45,13 @@ pub fn find_node(named: Option<PathBuf>, exe: &Path, path: Option<OsString>) -> 
             .chain((path.iter()).flat_map(|p| std::env::split_paths(p).map(|d| d.join(NODE))))
             .collect(),
     };
-    let found = looked.iter().find(|p| p.is_file()).cloned();
+    // (absolute: a name alone would be looked for on PATH when started)
+    let found = looked.iter().find(|p| p.is_file());
+    let found = found.map(std::path::absolute).transpose()?;
     found.with_context(|| {
         format!(
             "no node binary at {}: install {NODE} beside this binary or on PATH (from a clone: \
-             `cargo build --release -p leader0-node-agents`), or name one with --node-bin",
+             `cargo build -p leader0-node-agents`, with the profile this binary was built with), or name one with --node-bin",
             looked[0].display()
         )
     })
@@ -119,7 +121,10 @@ pub struct Dev {
 /// kernel's signal follows the thread that spawned.
 #[allow(unsafe_code)]
 fn spawn(bin: &Path, dir: &Path, log: &Path) -> Result<Child> {
-    let out = std::fs::File::create(log).with_context(|| format!("write {}", log.display()))?;
+    // (appended to: a run before may have left why it ended, and a second `dev` here, refused by
+    // the first's node, must not cut the first's log)
+    let out = std::fs::File::options().create(true).append(true).open(log);
+    let out = out.with_context(|| format!("write {}", log.display()))?;
     let mut c = Command::new(bin);
     c.arg("serve")
         .arg("--config")
@@ -216,7 +221,7 @@ impl Dev {
             status = self.node.wait() => {
                 let status = status?;
                 eprintln!("{}", ended(status, &self.log));
-                return Ok(code(status).max(1));
+                return Ok(code(status));
             }
             _ = stop.recv() => {
                 let pid = self.node.id().and_then(|p| rustix::process::Pid::from_raw(p as i32));
@@ -400,6 +405,13 @@ mod model {
         );
         std::fs::write(&named, "").unwrap();
         assert_eq!(find(Some(named.clone())).unwrap(), named);
+        // (a name alone is the file here, never one the shell's PATH would give: this test's
+        // directory has the manifest)
+        let here = find(Some("Cargo.toml".into())).unwrap();
+        assert!(
+            here.is_absolute() && here.ends_with("Cargo.toml"),
+            "{here:?}"
+        );
     }
 
     /// Why: one command is the whole service on a machine: what it acknowledged is read back
@@ -432,8 +444,16 @@ mod model {
         let token = dev.token.clone();
         assert_eq!(stopped(dev).await, 0);
 
+        let first = std::fs::read_to_string(dir.join("node.log")).unwrap();
+        assert!(!first.is_empty());
         let dev = start(&dir, here, false, node_bin()).await.unwrap();
         assert_eq!(dev.token, token);
+        // (the log of the run before, which a developer reads after a crash, is kept)
+        let both = std::fs::read_to_string(dir.join("node.log")).unwrap();
+        assert!(
+            both.starts_with(&first) && both.len() > first.len(),
+            "{both}"
+        );
         let got = ask(dev.http, "GET", path, &dev.token, "").await;
         assert!(got.contains("hello from dev"), "{got}");
         let other = ask(dev.http, "GET", "/v1/streams/acme/x/events", &dev.token, "").await;

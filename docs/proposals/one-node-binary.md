@@ -314,7 +314,7 @@ process.
 - **The directory stays**: `./.leader0/token` and `./.leader0/node`, so a developer's streams are
   there after the upgrade. The node's config is written as JSON to `./.leader0/node.json`,
   owner-only, with a new node token each run, as today.
-- **They end together.** Ctrl-C ends the door's requests and then drains the node. A terminal sends
+- **They end together.** Ctrl-C drains the node, with the door still answering, and then ends. A terminal sends
   SIGINT to every process in the foreground group, and the node drains on SIGTERM alone
   (`crates/node/src/sigterm.rs`), so the child gets a process group of its own and the door sends it
   SIGTERM. A door that is killed takes its node with it (the parent-death signal, SIGKILL, set on

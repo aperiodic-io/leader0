@@ -29,7 +29,7 @@ The key reaches the streams under dev/. The viewer: http://127.0.0.1:8080/ui
 Paste the two `export` lines into another shell. The key reaches the streams whose names start
 with `dev/`, and nothing else. A stream exists once something is appended to it. A restart serves
 the same key and keeps the streams, under `./.leader0`, where the node also writes its log
-(`node.log`). Ctrl-C ends the door and then drains the node. The door listens on a loopback address
+(`node.log`). Ctrl-C drains the node and then ends. The door listens on a loopback address
 alone; `--http 0.0.0.0:8080 --listen` serves beyond the machine, and whoever reaches it with the
 key reads and writes the streams.
 

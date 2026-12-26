@@ -26,11 +26,12 @@ Feature: One command runs a node and its door on a developer's machine
     When the developer runs "leader0-gateway-community dev --listen" on address 0.0.0.0 in an empty directory
     Then a client with no SDK appends 5 events to stream "dev/session-1" with the printed key
 
-  Scenario: an interrupt ends the door and drains the node
+  Scenario: an interrupt drains the node and ends dev
     When the developer runs "leader0-gateway-community dev" in an empty directory
     And a client with no SDK appends 5 events to stream "dev/session-1" with the printed key
     And the developer presses Ctrl-C
     Then dev ends with status 0, and its node is gone
+    And the node's log says "drained: exiting"
     When the developer runs "leader0-gateway-community dev" again in the same directory
     Then a client with no SDK reads the 5 events from stream "dev/session-1" with the printed key
 

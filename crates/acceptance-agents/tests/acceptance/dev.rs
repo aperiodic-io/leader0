@@ -57,11 +57,14 @@ async fn gone(pid: u32) {
 async fn start_dev(w: &mut Mesh) {
     let root = w.ext.get::<Dev>().cwd.as_ref().unwrap().path();
     let (cwd, out, err) = (root.join("run"), root.join("out"), root.join("err"));
+    use std::os::unix::process::CommandExt;
     let child = Command::new(gateway_bin())
+        // (its own group, as in a terminal, where Ctrl-C reaches the whole foreground group)
+        .process_group(0)
         .arg("dev")
         .args(&w.ext.get::<Dev>().args)
         .current_dir(&cwd)
-        .env("RUST_LOG", "warn")
+        .env("RUST_LOG", "warn,leader0_node=info")
         .env("RUST_BACKTRACE", "0")
         .stdout(std::fs::File::create(&out).unwrap())
         .stderr(std::fs::File::create(&err).unwrap())
@@ -142,7 +145,7 @@ async fn killed_node_gone(w: &mut Mesh) {
 async fn interrupts(w: &mut Mesh) {
     let pid = w.gateway.lock().unwrap().as_ref().unwrap().id();
     let sent = Command::new("kill")
-        .args(["-INT", &pid.to_string()])
+        .args(["-INT", "--", &format!("-{pid}")])
         .status();
     assert!(sent.unwrap().success());
 }
@@ -172,6 +175,13 @@ async fn ends_with_node(w: &mut Mesh, status: i32) {
     assert_eq!(ended(w).await, status);
     let node = w.ext.get::<Dev>().node;
     gone(node).await;
+}
+
+#[then(regex = r#"^the node's log says "(.+)"$"#)]
+async fn node_logged(w: &mut Mesh, said: String) {
+    let cwd = w.ext.get::<Dev>().cwd.as_ref().unwrap().path().join("run");
+    let log = std::fs::read_to_string(cwd.join(".leader0/node.log")).unwrap();
+    assert!(log.contains(&said), "{log}");
 }
 
 #[then(regex = r#"^dev ends with status (\d+), saying "(.+)"$"#)]
