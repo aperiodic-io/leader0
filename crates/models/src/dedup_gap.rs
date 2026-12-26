@@ -38,6 +38,13 @@
 //!   arrived with nothing released (`every_path`), or with the release still to come
 //!   (`before_store`).
 //!
+//! - `past_pending` (with `lead`): an older epoch releases past its first sequence that is
+//!   neither stored nor being written. Off: nothing of a log whose gap is still being written.
+//!   The code: `Store::stranded_by`.
+//!
+//! `lead`: `P`'s first batch of epoch 1, of no dedup id, is being written from the start and
+//! stored whenever; its keyed batches follow it.
+//!
 //! `own`: the refusal is of the first batch alone (too large, say), not of its epoch.
 //!
 //! Checks: `OneCopy` (no event read twice), `AckedAreRead` (once nothing moves, every event
@@ -103,10 +110,12 @@ pub(crate) struct DedupGap {
     own: bool,
     every_path: bool,
     before_store: bool,
+    lead: bool,
+    past_pending: bool,
 }
 
 /// `P`'s ids claimed past the gaps of its epochs below `epoch` leave the window.
-fn release_below(s: &mut State, epoch: usize) {
+fn release_below(s: &mut State, epoch: usize, past_pending: bool) {
     for k in 0..E as usize {
         let w = s.window[k];
         if (1..Q).contains(&w) {
@@ -114,7 +123,11 @@ fn release_below(s: &mut State, epoch: usize) {
             // (not one still being written, nor past one: its gap may fill)
             let end = durable(s, we);
             let writing = |seq: usize| s.writing & bit(we, seq) != 0;
-            if we < epoch && wseq >= end && !writing(wseq) && (end == SEQS || !writing(end)) {
+            let past = match past_pending {
+                true => wseq >= contiguous(&s.slots[we]),
+                false => wseq >= end && (end == SEQS || !writing(end)),
+            };
+            if we < epoch && past && !writing(wseq) {
                 s.window[k] = 0;
             }
         }
@@ -199,10 +212,10 @@ impl Model for DedupGap {
     fn init(&self) -> Vec<State> {
         vec![State {
             epoch: 0,
-            next_seq: 0,
+            next_seq: self.lead as u8,
             pending: (1 << E) - 1,
             flight: [None; 2],
-            slots: [[0; SEQS]; 2],
+            slots: [[if self.lead { DROPPED } else { 0 }, 0, 0], [0; SEQS]],
             q: 0,
             // (two feeds' copies still being written are both kept, by design: no `Q` then)
             q_sent: self.split,
@@ -211,7 +224,7 @@ impl Model for DedupGap {
             refusals: 0,
             acked: 0,
             gap: [0; 2],
-            writing: 0,
+            writing: self.lead as u8,
             released: false,
         }]
     }
@@ -248,7 +261,7 @@ impl Model for DedupGap {
                 out.push(ns);
                 continue;
             }
-            if s.refusals == 0 && e == 0 && (!self.own || f.seq == 0) {
+            if s.refusals == 0 && e == 0 && (!self.own || f.seq == self.lead as u8) {
                 let mut ns = *s;
                 ns.refusals = 1;
                 ns.refusing |= match () {
@@ -257,19 +270,19 @@ impl Model for DedupGap {
                     _ => 1,
                 };
                 if self.dead == 1 && self.for_good {
-                    release_below(&mut ns, 2);
+                    release_below(&mut ns, 2, self.past_pending);
                 }
                 refused(&mut ns);
                 out.push(ns);
             }
             // (`own`: the first batch is only ever refused)
-            if self.own && e == 0 && f.seq == 0 {
+            if self.own && e == 0 && f.seq == self.lead as u8 {
                 continue;
             }
             let mut ns = *s;
             if self.release && !(self.split && ns.released) {
                 if self.every_path && self.before_store {
-                    release_below(&mut ns, e);
+                    release_below(&mut ns, e, self.past_pending);
                 }
                 ns.released = self.split && e > 0 && !(self.defer && ns.writing & 0b111 != 0);
             }
@@ -284,6 +297,12 @@ impl Model for DedupGap {
             }
             out.push(ns);
         }
+        // `lead`: the keyless first batch is stored
+        if self.lead && s.writing & bit(0, 0) != 0 {
+            let mut ns = *s;
+            ns.writing &= !bit(0, 0);
+            out.push(ns);
+        }
         // a batch of P is stored, in either order, and acknowledged
         for i in 0..2 {
             let Some(f) = s.flight[i].filter(|f| f.outcome == WRITING) else {
@@ -294,7 +313,7 @@ impl Model for DedupGap {
             ns.writing &= !bit(e, seq);
             ns.flight[i].as_mut().unwrap().outcome = OK;
             if !self.before_store && self.every_path {
-                release_below(&mut ns, e);
+                release_below(&mut ns, e, self.past_pending);
             }
             let left = ns.released && e == 0 && seq >= durable(&ns, e);
             let k = f.ev as usize;
@@ -307,7 +326,7 @@ impl Model for DedupGap {
         if self.dead == 2 && s.refusals > 0 {
             let mut ns = *s;
             // (of an epoch P left: a gap of its current one may still fill, within any window)
-            release_below(&mut ns, s.epoch as usize);
+            release_below(&mut ns, s.epoch as usize, self.past_pending);
             if ns != *s {
                 out.push(ns);
             }
@@ -372,6 +391,8 @@ fn run_claimed(for_good: bool) -> crate::checker::CheckResult {
         own: false,
         every_path: true,
         before_store: true,
+        lead: false,
+        past_pending: true,
     })
 }
 
@@ -389,6 +410,8 @@ fn run_split(claim_left: bool, defer: bool, own: bool) -> crate::checker::CheckR
         own,
         every_path: true,
         before_store: true,
+        lead: false,
+        past_pending: true,
     })
 }
 
@@ -406,6 +429,27 @@ fn run_release(every_path: bool, before_store: bool) -> crate::checker::CheckRes
         own: false,
         every_path,
         before_store,
+        lead: false,
+        past_pending: true,
+    })
+}
+
+/// Every rule of the release, behind a first batch still being written.
+fn run_lead(past_pending: bool) -> crate::checker::CheckResult {
+    check_safety(&DedupGap {
+        release: true,
+        readable_only: false,
+        for_good: false,
+        dead: 0,
+        acked_only: true,
+        split: true,
+        claim_left: true,
+        defer: false,
+        own: false,
+        every_path: true,
+        before_store: true,
+        lead: true,
+        past_pending,
     })
 }
 
@@ -427,6 +471,8 @@ fn run_dead(
         own: false,
         every_path: true,
         before_store: true,
+        lead: false,
+        past_pending: true,
     })
 }
 
@@ -490,6 +536,10 @@ pub fn cases() -> Vec<Case> {
         case("dedup/MC_gap_split_late", Some("AckedAreRead"), || {
             run_release(true, false)
         }),
+        case("dedup/MC_gap_lead", Some("AckedAreRead"), || {
+            run_lead(false)
+        }),
+        case("dedup/MC_gap_lead_past_pending", None, || run_lead(true)),
         case("dedup/MC_gap_split_claim_left", None, || {
             run_split(true, false, false)
         }),

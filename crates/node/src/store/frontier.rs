@@ -308,7 +308,8 @@ impl Store {
     }
 
     /// When `log` is an epoch newer than any its writer has a durable batch of here: the
-    /// writer's older logs in RAM holding batches past a gap, each with its gap. Those batches
+    /// writer's older logs in RAM holding batches past a sequence neither stored nor on its way,
+    /// each with that sequence. Those batches
     /// are never read (a client's or a peer's batch of their epochs is refused from now on,
     /// `reserve_fenced`), so their dedup ids go (the DedupGap model's `release`).
     /// Limitation: a retired log's stranded batches keep their ids till the window ends; wake
@@ -336,12 +337,24 @@ impl Store {
         };
         // the newest epoch held only: an older one's were released when it came (or left out
         // by a restart's rebuild), and its successors' ids may be claimed by readable copies
-        // since. Not a log whose gap batch is still on its way: it may yet fill the gap
+        // since. Past what is stored or on its way (a batch still being written may yet fill its
+        // gap), the rule `past_pending`
+        let inner = &*inner;
         (inner.ix.range(id(n)..id(log.epoch)))
-            .map(|(_, &ix)| &inner.logs[ix as usize])
-            .filter(|l| l.contiguous() < l.high)
-            .filter(|l| !l.batches.get(&l.contiguous()).is_some_and(|e| !e.durable()))
-            .map(|l| (l.id.clone(), l.contiguous()))
+            .filter_map(|(_, &ix)| {
+                let l = &inner.logs[ix as usize];
+                // (in RAM or in a sealed segment's index: one that does not read keeps its ids)
+                let mut end = l.contiguous();
+                let walked = inner.log_from(&self.reader, ix, (end, u64::MAX), |first, e| {
+                    let next = first <= l.past_gone(end);
+                    if next {
+                        end = l.past_gone(end).max(first + e.count as u64);
+                    }
+                    next
+                });
+                let end = l.past_gone(end);
+                (walked.is_ok() && end < l.high).then(|| (l.id.clone(), end))
+            })
             .collect()
     }
 

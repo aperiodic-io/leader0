@@ -5406,6 +5406,8 @@ and `readable_only` (option A: a batch's ids recorded only once it is readable).
 | `dedup/MC_gap_split_defer` (expect) | `split`, `defer`, the refusal `x`'s own (`own`) | `AckedAreRead` fails |
 | `dedup/MC_gap_split_one_path` (expect) | `split`, `claim_left`, `every_path` off | `AckedAreRead` fails |
 | `dedup/MC_gap_split_late` (expect) | the same, `before_store` off | `AckedAreRead` fails |
+| `dedup/MC_gap_lead` (expect) | a keyless first batch still being written (`lead`), `past_pending` off | `AckedAreRead` fails |
+| `dedup/MC_gap_lead_past_pending` | the same, `past_pending` | holds, 188 states |
 | `dedup/MC_gap_split_claim_left` | `split` and `claim_left` | holds, 94 states |
 | `dedup/MC_gap_split_claim_left_own` | the same, `own` | holds, 63 states |
 
@@ -5421,8 +5423,8 @@ from `begin_local` and, for every batch stored without one (a replica's copy, re
 `before_store`), once per writer epoch (the
 writer's newest epoch here counts only durable batches: each batch of the new epoch in flight
 before then released again, and took the id its own readable resend had claimed; a later epoch
-releases only the newest held, so a restart cannot release a resend's id either), and not a
-log whose gap batch is still on its way; a restart's rebuild of the
+releases only the newest held, so a restart cannot release a resend's id either), past the first sequence
+neither durable nor on its way (`past_pending`); a restart's rebuild of the
 window and repair's record skip a batch `Store::stranded` says lies past such a gap. Tests:
 `node::model_dedup_gap` (the resend read and a later copy dropped; once an epoch and never a
 gap still filling; the release kept across a restart and a later epoch), the cluster's `node::tests::model_dedup_gap` (a replica releasing on the newer epoch's

@@ -263,3 +263,48 @@ async fn a_new_epoch_stored_as_a_copy_releases_as_one_appended() {
     append(&node, keyed("p", 2, 1, b"y")).await;
     assert_eq!(read(&node), [b"x".to_vec(), b"y".to_vec()]);
 }
+
+/// Why: a refused batch's follower keeps its dedup ids until it is settled (the model's
+/// `past_pending`): here the batch before the refused one is still being written as `p`'s new
+/// epoch arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_behind_a_batch_still_being_written_is_settled() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    append(&node, keyed("p", 1, 2, b"y")).await;
+    let first = queue(&node, keyed("p", 1, 0, b"w"));
+    append(&node, keyed("p", 2, 0, b"x")).await;
+    acknowledge(&node, first).await;
+    append(&node, keyed("p", 2, 1, b"y")).await;
+    assert_eq!(read(&node), [b"w".to_vec(), b"x".to_vec(), b"y".to_vec()]);
+}
+
+/// Why: nothing is missing behind a batch still being written, wherever the batch after it
+/// lies (here in a sealed segment's index): its ids are kept, or a second feed's copy of an
+/// event a reader reads is stored too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_batch_behind_one_still_being_written_keeps_its_ids() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    append(&node, keyed("p", 1, 1, b"y")).await;
+    node.wal.seal_when_ready().await.unwrap();
+    node.store.absorb();
+    let first = queue(&node, keyed("p", 1, 0, b"w"));
+    append(&node, keyed("p", 2, 0, b"x")).await;
+    acknowledge(&node, first).await;
+    append(&node, keyed("q", 1, 0, b"y")).await;
+    // (`y`, stored before `w`, is read by the cursor's next page)
+    let (mut at, mut ys) = (Cursor::new(), 0);
+    loop {
+        let (bs, next) = node.store.read_cursor("s", &at, 1 << 20).unwrap();
+        if bs.is_empty() {
+            break;
+        }
+        for b in bs {
+            let b = Batch::parse(b).unwrap();
+            ys += b.keys().flatten().filter(|&k| k == b"y").count();
+        }
+        at = next;
+    }
+    assert_eq!(ys, 1);
+}

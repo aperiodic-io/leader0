@@ -1,0 +1,1 @@
+- A refused batch's follower is settled though a batch before the refused one is still being written.
