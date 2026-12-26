@@ -1,6 +1,6 @@
 [package]
 name = "leader0-gateway-community"
-description = "The Community gateway's process: the doors with the products they serve, `dev`, and the binary"
+description = "The Community gateway's process: the doors with the products they serve, `dev` (a node process and its door), and the binary"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -14,8 +14,6 @@ path = "src/main.rs"
 
 [dependencies]
 leader0-gateway = { path = "../gateway" }
-leader0-node = { path = "../node", default-features = false }
-leader0-node-agents = { path = "../node-agents" }
 # (`serve`: the dev token, and the files that hold it)
 leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 leader0-otlp = { path = "../otlp" }
@@ -25,11 +23,13 @@ leader0-agents = { path = "../agents" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rand = "0.9"
+rustix = { version = "1", features = ["process"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+libc = "0.2"
 leader0-cli = { path = "../cli" }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
@@ -40,7 +40,6 @@ bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-libc = "0.2"
 proptest = "1"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"

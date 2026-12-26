@@ -1,7 +1,7 @@
 //! The Community gateway's process (`leader0-gateway-community`, and another
 //! gateway's over its own `Admit`): leader0-gateway's doors with the products they serve
-//! (`PRODUCTS`), its arguments (`serve`), and `dev`, a node and its door in one process.
-#![forbid(unsafe_code)]
+//! (`PRODUCTS`), its arguments (`serve`), and `dev`, a node's process and its door.
+#![deny(unsafe_code)]
 
 pub mod dev;
 pub mod serve;
