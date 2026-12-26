@@ -1435,4 +1435,16 @@ mod model_durable {
         let without = store().with_fsync(false);
         assert!(!Arc::ptr_eq(&store().synced, &without.synced));
     }
+
+    /// Why: a directory is held by the one name the machine has for it, before it is made too.
+    #[test]
+    fn a_directory_is_known_by_what_exists_of_it() {
+        let d = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(d.path()).unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("link")).unwrap();
+        assert_eq!(canonical(&d.path().join("link/a/b")), real.join("a/b"));
+        // (no name to go by: as written)
+        let up = std::path::Path::new("/nothing/here/..");
+        assert_eq!(canonical(up), up);
+    }
 }
