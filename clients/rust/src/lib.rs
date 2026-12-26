@@ -828,6 +828,40 @@ impl Client {
         Ok(out)
     }
 
+    /// `ends`, as the one answer of a door that is one node to its readers (the gateway's frames
+    /// door). A reader behind it asks it twice before it forgets a log, so each answer is of
+    /// half the rounds a direct reader takes (one more than the nodes: a batch copied between two
+    /// nodes can hide from a round). The nodes of a round are asked together, and every one must
+    /// answer.
+    #[cfg(feature = "wire")]
+    pub async fn ends_as_one(&self, stream: &str) -> Result<crate::proto::EndsAnswer> {
+        let ask = async {
+            let its = self.mc.nodes_of(stream, self.preferred(stream)).await?;
+            let mut all = vec![];
+            for _ in 0..(its.len() + 2) / 2 {
+                let mut round = tokio::task::JoinSet::new();
+                for &(node, _) in &its {
+                    let (mc, stream) = (self.mc.clone(), stream.to_string());
+                    round.spawn(async move {
+                        let q = Control::Ends {
+                            stream: stream.clone(),
+                        };
+                        let r = mc.control(node, &q).await?;
+                        let r = r
+                            .ends()
+                            .context("a node's answer to ends is of another kind")?;
+                        anyhow::Ok(read_ends(&stream, r))
+                    });
+                }
+                while let Some(a) = round.join_next().await {
+                    all.push(a??);
+                }
+            }
+            anyhow::Ok(as_one(&all))
+        };
+        ask.await.map_err(Error)
+    }
+
     /// The newest epoch of `writer` the nodes of `stream` that answer name
     /// (`Control::Ends`): the epoch below which they take no batch of it. 0 if none answers.
     async fn newest(&self, stream: &str, writer: &str) -> u64 {
@@ -2120,6 +2154,50 @@ fn next_fold(len: usize, folded: bool, now: std::time::Instant) -> (usize, std::
 /// per writer the epoch it fences below.
 type Ends = (BTreeMap<LogId, (u64, u64)>, BTreeMap<String, u64>);
 
+/// A node's answer to `Control::Ends` as a fold reads it: of a writer named twice, the last.
+#[cfg(any(test, feature = "wire"))]
+fn read_ends(stream: &str, (ends, newest): crate::proto::EndsAnswer) -> Ends {
+    let log = |writer, epoch| LogId {
+        stream: stream.into(),
+        writer,
+        epoch,
+    };
+    let ends = (ends.into_iter()).map(|(w, e, t, end)| (log(w, e), (t, end)));
+    (ends.collect(), newest.into_iter().collect())
+}
+
+/// What a door that is one node to its readers says of the stream's writer logs, for `answers`
+/// of its nodes: a fold of it drops no log that a fold of all of them keeps, and a producer
+/// refused learns the newest epoch any of them names. A log's end is the furthest and its trim
+/// the least of those that know it, or its end where retention took all each of them has. A
+/// writer is named with the highest fence of them, for the producer, and then, where they
+/// differ, with the lowest (0 if one has none), which is what a fold reads.
+#[cfg(any(test, feature = "wire"))]
+fn as_one(answers: &[Ends]) -> crate::proto::EndsAnswer {
+    let mut logs = BTreeMap::<LogId, (u64, u64, bool)>::new();
+    for (l, &(trim, end)) in answers.iter().flat_map(|a| &a.0) {
+        let of = logs.entry(l.clone()).or_insert((trim, end, true));
+        *of = (of.0.min(trim), of.1.max(end), of.2 && trim >= end);
+    }
+    let ends = logs.into_iter().map(|(l, (trim, end, taken))| {
+        let trim = if taken { end } else { trim.min(end) };
+        (l.writer, l.epoch, trim, end)
+    });
+    let writers: std::collections::BTreeSet<&String> =
+        answers.iter().flat_map(|a| a.1.keys()).collect();
+    let mut newest = vec![];
+    for w in writers {
+        let of = |a: &Ends| a.1.get(w).copied().unwrap_or(0);
+        let top = answers.iter().map(of).max().unwrap_or(0);
+        let low = answers.iter().map(of).min().unwrap_or(0);
+        newest.push((w.clone(), top));
+        if low != top {
+            newest.push((w.clone(), low));
+        }
+    }
+    (ends.collect(), newest)
+}
+
 /// Folds `cursor` of `stream` by what each of its nodes says (`Client::ends`; the
 /// CursorBound model, Fold). Per writer, an epoch below the one every node fences below takes
 /// no new batch (AllNewer); one the cursor stands at the end of on every node (AllEnds,
@@ -3055,6 +3133,53 @@ impl<R: Rebuild> Consumer<R> {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why (crates/models/src/cursor.rs, Fold and Forget): a reader behind a door folds its
+    /// cursor by the door's one answer, so what that drops must be what every node's would, and
+    /// what is gone must be the same.
+    #[test]
+    fn a_fold_of_the_door_s_one_answer_drops_no_log_the_nodes_keep() {
+        let log = |w: u8, epoch| LogId {
+            stream: "s".into(),
+            writer: format!("w{w}"),
+            epoch,
+        };
+        let node = || {
+            (
+                prop::collection::btree_map((0u8..2, 1u64..4), (0u64..4, 0u64..4), 0..5),
+                prop::collection::btree_map(0u8..2, 0u64..5, 0..3),
+            )
+        };
+        let nodes = prop::collection::vec(node(), 1..5);
+        let cursor = prop::collection::btree_map(
+            (0u8..2, 1u64..4),
+            prop_oneof![4 => 0u64..4, 1 => Just(FOLDED)],
+            0..5,
+        );
+        proptest!(|(nodes in nodes, cursor in cursor)| {
+            let answers: Vec<Ends> = nodes.into_iter().map(|(ends, fences)| (
+                ends.into_iter().map(|((w, e), x)| (log(w, e), x)).collect(),
+                fences.into_iter().map(|(w, f)| (format!("w{w}"), f)).collect(),
+            )).collect();
+            let cursor: Cursor = cursor.into_iter().map(|((w, e), x)| (log(w, e), x)).collect();
+            let wire = as_one(&answers);
+            // (a producer refused takes the highest a writer is named with)
+            for a in &answers {
+                for (w, &f) in &a.1 {
+                    let told = wire.1.iter().filter(|x| &x.0 == w).map(|x| x.1).max();
+                    prop_assert!(told >= Some(f), "{:?} {:?}", w, wire);
+                }
+            }
+            let one = [read_ends("s", wire)];
+            prop_assert_eq!(gone(&cursor, &one), gone(&cursor, &answers));
+            let (mut all, mut door) = (cursor.clone(), cursor.clone());
+            fold(&mut all, "s", &answers);
+            fold(&mut door, "s", &one);
+            for l in cursor.keys() {
+                prop_assert!(door.contains_key(l) || !all.contains_key(l), "{:?} {:?} {:?}", l, door, all);
+            }
+        });
+    }
 
     /// Why: an application sizes the frames of appends its nodes take (`MeshClient::
     /// append_window`), or turns them off with 0; a window set on a client in use would race

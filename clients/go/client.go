@@ -1508,7 +1508,7 @@ func (cl *Client) newest(ctx context.Context, stream, writer string) uint64 {
 			continue
 		}
 		if a, err := r.ends(); err == nil {
-			top = max(top, a.fences[writer])
+			top = max(top, a.top[writer])
 		}
 	}
 	return top
