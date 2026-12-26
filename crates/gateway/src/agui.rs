@@ -647,12 +647,8 @@ mod model {
     /// covers its events.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_posts_that_fit_one_at_a_time_are_both_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = leader0_node_agents::Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let post = |t: &str| {
             json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": "m", "delta": format!("{t}{}", "x".repeat(1000))})
                 .to_string()
@@ -708,12 +704,8 @@ mod model {
     /// nothing else. Random steps against a reference that takes the same ones.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_thread_through_the_door_agrees_with_its_reference_after_every_step() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let _node = leader0_node_agents::Node::open_as(node).await.unwrap();
-        _node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let secret = |h: &mut crate::http::Http| {
             let keep_alive = std::time::Duration::from_millis(100);
             (h.share_secret, h.keep_alive) = (Some([7u8; 32].to_vec()), keep_alive);
@@ -1118,12 +1110,8 @@ mod model {
     /// input's too, every time, not soon after.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_at_once_after_a_post_holds_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let _node = leader0_node_agents::Node::open_as(node).await.unwrap();
-        _node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (_door, at) = door_to(node_at, |_| {}).await;
         let (mut events, mut inputs) = (vec![], vec![]);
         for i in 0..30 {

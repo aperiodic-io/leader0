@@ -1429,21 +1429,16 @@ mod model {
     }
 
     /// A door to a node of its own that proxies `anthropic` to `upstream`.
-    async fn door(upstream: SocketAddr) -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
-        let (node_at, node, dir) = node().await;
+    async fn door(upstream: SocketAddr) -> (SocketAddr, Node) {
+        let (node_at, node) = node().await;
         let at = door_to(node_at, upstream, serde_json::json!({})).await;
-        (at, node, dir)
+        (at, node)
     }
 
     /// A node alone, and where it listens.
-    async fn node() -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = leader0_gateway::testkit::one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        (node_at, node, dir)
+    async fn node() -> (SocketAddr, Node) {
+        let node = leader0_gateway::testkit::one_node().start().await;
+        (node.addr(), node)
     }
 
     /// A door to the node at `node_at` that proxies `anthropic` to `upstream`, its config
@@ -1608,7 +1603,7 @@ mod model {
     async fn a_call_reaches_the_provider_comes_back_whole_and_is_recorded_and_replayed() {
         let (answer, chunks) = anthropic();
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (at, _node, _dir) = door(p.at).await;
+        let (at, _node) = door(p.at).await;
         let body = br#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
         let more =
             "leader0-key: acme\r\nleader0-session: acme/s1\r\nconnection: x-mine\r\nx-mine: 1\r\n";
@@ -1707,7 +1702,7 @@ mod model {
     #[tokio::test]
     async fn a_key_in_the_query_reaches_the_provider_and_no_recording() {
         let p = provider(SSE, vec![b"data: [DONE]\n\n".to_vec()], 9).await;
-        let (at, _node, _dir) = door(p.at).await;
+        let (at, _node) = door(p.at).await;
         let to = |key: &str| format!("/v1/proxy/anthropic/v1/messages?alt=sse&key={key}");
         let live = "leader0-key: acme\r\nleader0-session: acme/q\r\n";
         assert_eq!(call(at, &to("sk-query-1"), live, b"{}").await.0, 200);
@@ -1758,7 +1753,7 @@ mod model {
     #[tokio::test]
     async fn a_call_is_refused_unless_it_names_its_tenant_session_and_upstream() {
         let p = provider(SSE, vec![], 0).await;
-        let (at, _node, _dir) = door(p.at).await;
+        let (at, _node) = door(p.at).await;
         let path = "/v1/proxy/anthropic/v1/messages";
         let cases = [
             ("", path, 401),
@@ -1839,7 +1834,7 @@ mod model {
     /// chunked body); the agent's connection is cut instead, as the provider's was.
     #[tokio::test]
     async fn an_answer_the_provider_broke_off_is_not_ended_as_a_whole_one() {
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         for (last, whole) in [
             (CLOSE.to_vec(), false),
             (b"data: [DONE]\n\n".to_vec(), true),
@@ -1863,7 +1858,7 @@ mod model {
     /// counted as answered, the retry was given the next one's answer, or refused.
     #[tokio::test]
     async fn a_replay_s_call_that_failed_is_the_same_call_when_sent_again() {
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let (relay, cut) = leader0_gateway::testkit::relay(node_at).await;
         let more = serde_json::json!({ "rpc_timeout_ms": 300 });
         let at = door_to(relay, node_at, more).await;
@@ -1914,7 +1909,7 @@ mod model {
             "{SSE}\r\nset-cookie: s=1\r\naccess-control-allow-origin: *\r\naccess-control-allow-credentials: true"
         );
         let p = provider(&head, vec![b"data: [DONE]\n\n".to_vec()], 1).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let up = serde_json::json!({ "scoped": format!("http://{}/scoped/v1", p.at) });
         let at = door_to(node_at, p.at, serde_json::json!({ "proxy_upstreams": up })).await;
         let more = "leader0-key: acme\r\nleader0-session: acme/scoped\r\n";
@@ -1950,7 +1945,7 @@ mod model {
     async fn an_agent_that_goes_away_leaves_the_answer_recorded_whole() {
         let (answer, chunks) = anthropic();
         let p = provider(SSE, chunks, 1).await;
-        let (at, _node, _dir) = door(p.at).await;
+        let (at, _node) = door(p.at).await;
         let more = "leader0-key: acme\r\nleader0-session: acme/gone\r\n";
         let mut s = send(at, "/v1/proxy/anthropic/v1/messages", more, b"{}").await;
         let mut b = [0; 4096];
@@ -1973,7 +1968,7 @@ mod model {
             9,
         )
         .await;
-        let (at, _node2, _dir2) = door(json.at).await;
+        let (at, _node2) = door(json.at).await;
         let more = "leader0-key: acme\r\nleader0-session: acme/json\r\n";
         let (status, _, got) = call(at, "/v1/proxy/anthropic/v1/messages", more, b"{}").await;
         assert_eq!((status, got.as_slice()), (200, &b"{\"a\":1}"[..]));
@@ -1996,7 +1991,7 @@ mod model {
             CLOSE.to_vec(),
         ];
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let more = serde_json::json!({ "body_timeout_ms": 300, "open_streams": 2 });
         let at = door_to(node_at, p.at, more).await;
         let path = "/v1/proxy/anthropic/v1/messages";
@@ -2148,7 +2143,7 @@ mod model {
     #[tokio::test]
     async fn a_replay_reads_only_as_far_as_its_call() {
         let p = provider(SSE, vec![], 0).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let (at, _http, counted) = door_with(node_at, p.at, serde_json::json!({})).await;
         let request = |c: &str, b: &str| serde_json::json!({"type": "request", "call": c, "upstream": "anthropic", "method": "POST", "path": "/v1/messages", "body": b});
         let head = |c: &str| serde_json::json!({"type": "response", "call": c, "status": 200, "headers": {}});
@@ -2210,7 +2205,7 @@ mod model {
         let chunks = vec![event.into_bytes(); 120];
         let all = chunks.concat();
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let more = serde_json::json!({ "body_timeout_ms": 300 });
         let (at, http, _) = door_with(node_at, p.at, more).await;
         // (the door's accept holds one place while it waits for a connection)
@@ -2246,7 +2241,7 @@ mod model {
     #[tokio::test]
     async fn a_whole_answer_ends_with_its_last_chunk_and_keeps_the_connection() {
         let p = provider(SSE, vec![b"data: [DONE]\n\n".to_vec()], usize::MAX >> 4).await;
-        let (at, _node, _dir) = door(p.at).await;
+        let (at, _node) = door(p.at).await;
         let mut s = TcpStream::connect(at).await.unwrap();
         let head = "POST /v1/proxy/anthropic/v1/messages HTTP/1.1\r\nhost: x\r\n\
                     leader0-key: acme\r\nleader0-session: acme/whole\r\ncontent-length: 2\r\n\r\n{}";
@@ -2276,7 +2271,7 @@ mod model {
         let chunks = vec![event.into_bytes(); 120];
         let all = chunks.concat();
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let more = serde_json::json!({ "body_timeout_ms": 600_000, "write_timeout_ms": 500 });
         let (at, http, _) = door_with(node_at, p.at, more).await;
         let idle = leader0_gateway::frames::MAX_CONNS - 1;
@@ -2302,7 +2297,7 @@ mod model {
     async fn a_recording_cut_off_from_the_nodes_stops_and_the_answer_goes_on() {
         let (answer, chunks) = anthropic();
         let p = provider(SSE, chunks, 1).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let (via, relay) = leader0_gateway::testkit::relay(node_at).await;
         let more = serde_json::json!({ "append_deadline_ms": 1000, "rpc_timeout_ms": 300 });
         let at = door_to(via, p.at, more).await;
@@ -2331,7 +2326,7 @@ mod model {
     async fn an_answer_s_end_waits_for_its_recording_no_longer_than_the_body_timeout() {
         let (answer, chunks) = anthropic();
         let p = provider(SSE, chunks, 1).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let (via, relay) = leader0_gateway::testkit::relay(node_at).await;
         let more = serde_json::json!({ "body_timeout_ms": 500, "append_deadline_ms": 60_000 });
         let at = door_to(via, p.at, more).await;
@@ -2356,7 +2351,7 @@ mod model {
     /// stream that ends without the provider's last event is not done.
     #[tokio::test]
     async fn the_recording_keeps_up_with_the_answer_and_says_whether_it_ended() {
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let rec = |s: &str| format!("leader0-key: acme\r\nleader0-session: acme/{s}\r\n");
         let path = "/v1/proxy/anthropic/v1/messages";
 
@@ -2442,7 +2437,7 @@ mod model {
     async fn time_travel_replays_the_first_calls_and_records_the_rest_live() {
         let (answer, chunks) = small();
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let at = door_to(node_at, p.at, serde_json::json!({})).await;
         let path = "/v1/proxy/anthropic/v1/messages";
         record(at, "acme/rec", &[b"1", b"2", b"3"]).await;
@@ -2493,7 +2488,7 @@ mod model {
     async fn time_travel_copies_each_call_once_and_refuses_a_second_run() {
         let (answer, chunks) = small();
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (at, _node, _dir) = door(p.at).await;
+        let (at, _node) = door(p.at).await;
         let path = "/v1/proxy/anthropic/v1/messages";
         record(at, "acme/rec", &[b"1", b"2"]).await;
 
@@ -2551,7 +2546,7 @@ mod model {
         let p = provider(SSE, chunks.clone(), usize::MAX >> 4).await;
         let broken = [chunks, vec![CLOSE.to_vec()]].concat();
         let broken = provider(SSE, broken, usize::MAX >> 4).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let via = slow_relay(node_at, Duration::from_millis(100)).await;
         // (read through a door of its own, straight to the node)
         let direct = door_to(node_at, p.at, serde_json::json!({})).await;
@@ -2607,7 +2602,7 @@ mod model {
     async fn a_time_travel_call_dropped_mid_copy_and_sent_again_is_copied_once() {
         let (answer, chunks) = small();
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let at = door_to(node_at, p.at, serde_json::json!({})).await;
         record(at, "acme/rec", &[b"1", b"2"]).await;
         let via = slow_relay(node_at, Duration::from_millis(20)).await;
@@ -2637,7 +2632,7 @@ mod model {
     async fn each_time_travel_session_has_its_own_lock_and_a_bounded_wait() {
         let (answer, chunks) = small();
         let p = provider(SSE, chunks, usize::MAX >> 4).await;
-        let (node_at, _node, _dir) = node().await;
+        let (node_at, _node) = node().await;
         let at = door_to(node_at, p.at, serde_json::json!({})).await;
         record(at, "acme/rec", &[b"1", b"2"]).await;
         let via = slow_relay(node_at, Duration::from_millis(100)).await;

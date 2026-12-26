@@ -2194,22 +2194,31 @@ mod model_latest {
 #[cfg(test)]
 mod model_append_many {
     use super::*;
-    use leader0_node::node::NodeConfig;
-    use leader0_node_agents::Node;
+    use leader0_testkit::Node;
     use leader0_wire::rpc::RpcClient;
     use leader0_wire::transport::Addr;
     use proptest::prelude::*;
 
     /// A door to a node alone, for tenant `acme` (`acme/`), and a tenant's connection to it,
     /// past its hello, with the protocol the hello's answer said.
-    async fn door(dir: &std::path::Path) -> (Arc<Node>, RpcClient, u32) {
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(0, "d0", dir.into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(at));
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        let (c, speaks) = open_door(&format!("tcp://{at}")).await;
+    async fn door() -> (Node, RpcClient, u32) {
+        let node = leader0_testkit::node().start().await;
+        let (c, speaks) = open_door(&node.url()).await;
         (node, c, speaks)
+    }
+
+    /// The batches of `stream` that `node` holds, from its first.
+    async fn held(node: &Node, stream: &str) -> Bytes {
+        let q = Control::ReadCursor {
+            stream: stream.into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let q = Bytes::from(serde_json::to_vec(&q).unwrap());
+        let said = node.client().mesh().raw(0, Kind::Control, q).await.unwrap();
+        assert_ne!(said.kind, Kind::Error, "{said:?}");
+        said.body
     }
 
     /// A tenant's connection to a gateway in front of the node at `nodes`, and the protocol
@@ -2254,12 +2263,8 @@ mod model_append_many {
     /// refuses it: none of its batches would be taken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_door_acks_in_the_layout_the_client_s_hello_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(3, "d0", dir.path().into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(at));
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = leader0_testkit::node().set("id", 3).start().await;
+        let at = node.addr();
         let t = Duration::from_secs(5);
         let parts = [append(0, 0, false, false), append(2, 0, false, false)];
         for (protocol, len) in [(None, 10), (Some(PEER_PROTOCOL), 12)] {
@@ -2329,13 +2334,12 @@ mod model_append_many {
     /// before it, or an answer that is not where the stream is) it says none of.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_door_says_its_nodes_dedup_window_where_a_stream_is() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(at));
-        (node.dedup_window_ms, node.dedup_max_entries) = (Some(60_000), 7);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = leader0_testkit::node()
+            .set("dedup_window_ms", 60_000)
+            .set("dedup_max_entries", 7)
+            .start()
+            .await;
+        let at = node.addr();
         let (c, _) = open_door(&format!("tcp://{at}")).await;
         let ControlResp::Nodes { nodes, dedup, .. } = nodes_said(&c).await else {
             panic!("not where the stream is");
@@ -2425,12 +2429,8 @@ mod model_append_many {
     /// the opening of a feed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_is_answered_within_its_timeout_while_the_node_asked_first_is_frozen() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(at));
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = leader0_testkit::node().start().await;
+        let at = node.addr();
         // (never accepted: the backlog completes the handshakes, as a frozen node's kernel does)
         let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let nodes = format!("tcp://{}\", \"tcp://{at}", frozen.local_addr().unwrap());
@@ -2447,8 +2447,7 @@ mod model_append_many {
             };
             let batch = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
             if ask != "append" {
-                let held = node.clone().append(1, batch.clone()).await;
-                assert!(held.is_success(), "{held:?}");
+                crate::testkit::store(&node, &batch).await;
             }
             match ask {
                 "append" => {
@@ -2508,12 +2507,8 @@ mod model_append_many {
     /// that node took is sent to no other at all.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_append_the_nodes_refuse_or_do_not_answer_is_said_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(at));
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = leader0_testkit::node().start().await;
+        let at = node.addr();
         // (a node that says hello and then nothing: a request to it is taken)
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let silent_at = silent.local_addr().unwrap();
@@ -2531,7 +2526,7 @@ mod model_append_many {
                 held.push(c);
             }
         });
-        let (_free, none) = leader0_node::test_util::reserve();
+        let (_free, none) = leader0_testkit::reserve();
         let stream = (0..).map(|i| format!("acme/{i}"));
         let stream = stream.into_iter().find(|s| preferred(s, 2) == 0).unwrap();
         let log = LogId {
@@ -2540,8 +2535,7 @@ mod model_append_many {
             epoch: 1,
         };
         let batch = |payload| Batch::encode(&log, 0, &[(0, payload)]).unwrap();
-        let held = node.clone().append(1, batch(&b"held"[..])).await;
-        assert!(held.is_success(), "{held:?}");
+        crate::testkit::store(&node, &batch(&b"held"[..])).await;
         for (nodes, want) in [
             (format!("tcp://{at}"), AckStatus::Conflict),
             (
@@ -2598,8 +2592,7 @@ mod model_append_many {
     /// node for it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_s_scope_of_is_refused_at_the_door() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, c, _) = door(dir.path()).await;
+        let (_node, c, _) = door().await;
         let q = Control::ScopeOf {
             tenant: "acme".into(),
             key: "k1".into(),
@@ -2654,8 +2647,7 @@ mod model_append_many {
         ) {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             rt.block_on(async {
-                let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-                let ((many, mc, protocol), (one, oc, _)) = (door(d.path()).await, door(e.path()).await);
+                let ((many, mc, protocol), (one, oc, _)) = (door().await, door().await);
                 prop_assert_eq!(protocol, PEER_PROTOCOL);
                 let t = Duration::from_secs(10);
                 for f in &frames {
@@ -2680,8 +2672,7 @@ mod model_append_many {
                     }
                 }
                 for s in ["acme/0", "acme/1", "bolt/0"] {
-                    let held = |n: &Node| n.store.read_cursor(s, &Default::default(), 1 << 20).unwrap().0;
-                    prop_assert_eq!(held(&many), held(&one), "{}", s);
+                    prop_assert_eq!(held(&many, s).await, held(&one, s).await, "{}", s);
                 }
                 Ok(())
             })?;
@@ -2694,8 +2685,6 @@ mod model_append_many {
 mod model_admit {
     use super::*;
     use crate::admit::testing::{Counted, Room};
-    use leader0_node::node::NodeConfig;
-    use leader0_node_agents::Node;
     use leader0_wire::client::Fed;
     use leader0_wire::transport::Addr;
 
@@ -2709,7 +2698,7 @@ mod model_admit {
     }
 
     /// A door over one node, its tenancy one that counts: `acme` a token for `acme/`. The
-    /// directory and the port are the node's, held as long as the door is used.
+    /// node ends when what comes last is dropped.
     async fn door() -> (Arc<Gateway>, Arc<Counted>, Addr, impl Sized) {
         door_by(async |node| vec![node]).await
     }
@@ -2718,13 +2707,8 @@ mod model_admit {
     async fn door_by(
         ways: impl AsyncFnOnce(SocketAddr) -> Vec<SocketAddr>,
     ) -> (Arc<Gateway>, Arc<Counted>, Addr, impl Sized) {
-        let dir = tempfile::tempdir().unwrap();
-        let (held, node_at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(node_at));
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        let ways = ways(node_at).await;
+        let node = leader0_testkit::node().start().await;
+        let ways = ways(node.addr()).await;
         let nodes: Vec<_> = ways.iter().map(|at| format!("tcp://{at}")).collect();
         let cfg: Config = serde_json::from_value(serde_json::json!({
             "nodes": nodes, "node_token": "tok",
@@ -2737,7 +2721,7 @@ mod model_admit {
         let gw = Gateway::open_with(cfg, shared);
         let at = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
         let addr: Addr = format!("tcp://{}", at.unwrap()).parse().unwrap();
-        (gw, counted, addr, (dir, held, node))
+        (gw, counted, addr, node)
     }
 
     /// Why: a client whose ack was lost or late sends its batch again, and the node, which
@@ -2982,12 +2966,8 @@ mod model_admit {
     /// is refused, saying so, before it reaches a node.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tenant_s_commits_through_the_door_count_against_its_rate() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
-        (node.segment_size, node.listen_tcp) = (1 << 20, Some(node_at));
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = leader0_testkit::node().start().await;
+        let node_at = node.addr();
         let rate = crate::http::CLAIM_BYTES;
         let config = format!(
             r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
