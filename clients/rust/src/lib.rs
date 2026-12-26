@@ -1749,6 +1749,7 @@ impl<T: Transform> Producer<T> {
         self.log.epoch = next_epoch(now, old, 0);
         self.next_seq = 0;
         self.drop_rest();
+        self.leave_epoch();
         if let Some(r) = fence.filter(|_| self.refused.is_none()) {
             self.refused = Some(anyhow::Error::new(r).context("a batch was refused"));
             let newest = self.client.newest(&self.log.stream, &self.log.writer).await;
@@ -1758,6 +1759,31 @@ impl<T: Transform> Producer<T> {
         match self.unsure {
             true => Err(OutcomeUnknown::append(format!("{e:#}")).into()),
             false => Err(e),
+        }
+    }
+
+    /// After a refusal: the younger batches of its epoch are sent no more and their answers not
+    /// waited for (a node answers a batch behind a gap only once the gap is filled), the one
+    /// held is never sent, and what is unanswered holds no batch of the next epoch back (a gate
+    /// of its own). Not while one carries dedup ids: the producer waits for their answers, as
+    /// before.
+    fn leave_epoch(&mut self) {
+        if self.in_flight.iter().any(|f| !f.ids.is_empty()) {
+            return;
+        }
+        let gate = Gate {
+            #[cfg(test)]
+            answer: self.gate.lock().expect("the gate").answer.clone(),
+            ..Default::default()
+        };
+        let old = std::mem::replace(&mut self.gate, Arc::new(std::sync::Mutex::new(gate)));
+        old.lock().expect("the gate").held = None;
+        for f in &mut self.in_flight {
+            // (a rider has no task, and is counted by that)
+            if let Some(t) = &mut f.task {
+                t.abort();
+                *t = tokio::spawn(async { Ok(()) });
+            }
         }
     }
 
@@ -3569,6 +3595,87 @@ mod props {
         assert_eq!(p.flying, [1, 3].into());
         assert!(p.take_oldest().await.is_err(), "past the refused one");
         assert_eq!(p.flying, [3].into());
+    }
+
+    /// Why: a node answers a batch behind a gap only once the gap is filled. Once the batch
+    /// before it is refused nothing fills it, so waiting for its answer, and counting it as
+    /// unanswered, holds the writer's new epoch up until its deadline.
+    #[tokio::test]
+    async fn a_refusal_does_not_wait_for_the_younger_batches_of_its_epoch() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = sent.clone();
+        p.gate.lock().expect("the gate").answer = Some(Arc::new(move |_| {
+            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                match i {
+                    0 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        refused_with(proto::AckStatus::Rejected)
+                    }
+                    1 => std::future::pending().await, // (waits at the gap)
+                    _ => Ok(()),
+                }
+            })
+        }));
+        // (two batches, each too big to join the other: both are sent)
+        let big = vec![0; MAX_BATCH_BYTES / 2 + 1];
+        for _ in 0..2 {
+            p.send(1, b"", &big);
+            p.send(1, b"", &big);
+            p.flush().await.unwrap();
+        }
+        let within = std::time::Duration::from_secs(5);
+        assert!(p.sync().await.is_err(), "the refused one");
+        p.send(2, b"", b"x");
+        p.flush().await.unwrap();
+        let younger = tokio::time::timeout(within, p.sync()).await;
+        assert!(
+            younger.expect("waited for it").is_err(),
+            "past the refused one"
+        );
+        let next = tokio::time::timeout(within, p.sync()).await;
+        next.expect("held behind it").unwrap();
+    }
+
+    /// Why: a producer whose younger batches carry dedup ids keeps waiting after a refusal, as
+    /// before.
+    #[tokio::test]
+    async fn a_refusal_waits_for_the_younger_batches_that_carry_dedup_ids() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stored = Arc::new(tokio::sync::Notify::new());
+        let (n, told) = (sent.clone(), stored.clone());
+        p.gate.lock().expect("the gate").answer = Some(Arc::new(move |_| {
+            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let told = told.clone();
+            Box::pin(async move {
+                match i {
+                    0 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        refused_with(proto::AckStatus::Rejected)
+                    }
+                    1 => {
+                        told.notified().await;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            })
+        }));
+        let big = vec![0; MAX_BATCH_BYTES / 2 + 1];
+        for id in [b"x", b"y"] {
+            p.send(1, id, &big);
+            p.flush().await.unwrap();
+        }
+        assert!(p.sync().await.is_err(), "the refused one");
+        let soon = std::time::Duration::from_millis(200);
+        let younger = tokio::time::timeout(soon, p.sync()).await;
+        assert!(younger.is_err(), "told before its answer");
+        stored.notify_one();
+        assert!(p.sync().await.is_err(), "past the refused one");
     }
 
     /// Why: a cursor reads a writer log only as far as it goes on without a gap. A batch

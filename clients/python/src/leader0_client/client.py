@@ -137,11 +137,20 @@ class Client(Mesh):
                         done[i], out[i] = self._settle(tries[i], err)
                     else:
                         done[i], out[i] = self._settle(tries[i], None, kind, acks[j])
-        # what did not settle there, alone, from the next node
+        # what did not settle there, alone, from the next node: the logs as the caller first
+        # names them, each in sequence order, for one behind another of its log is acked only
+        # once that one is stored
+        first: dict[tuple[str, str, int], int] = {}
         for i, b in enumerate(batches):
-            if not done[i]:
-                home = self.preferred(b.stream)
-                out[i] = await self._append_from(self._after(home, sent_to[i]), bodies[i], tries[i], deadline, home)
+            first.setdefault((b.stream, b.writer, b.epoch), i)
+
+        def place(i: int) -> tuple[int, int]:
+            b = batches[i]
+            return first[b.stream, b.writer, b.epoch], b.first_seq
+
+        for i in sorted((i for i in range(len(batches)) if not done[i]), key=place):
+            home = self.preferred(batches[i].stream)
+            out[i] = await self._append_from(self._after(home, sent_to[i]), bodies[i], tries[i], deadline, home)
         return out
 
     def producer(self, stream: str, writer: str, *, epoch: int | None = None, next_seq: int = 0) -> Producer:
