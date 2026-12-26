@@ -598,6 +598,7 @@ impl Gateway {
                         nodes: vec![here],
                         dedup,
                         earlier: 0,
+                        follows: None,
                     };
                     let body = Bytes::from(serde_json::to_vec(&nodes)?);
                     return Ok((Frame::new(Kind::ControlResp, id, body), None));
@@ -1493,6 +1494,7 @@ mod model_latest {
                     nodes: nodes.collect(),
                     dedup: None,
                     earlier: 0,
+                    follows: None,
                 })
             }
             _ => None,
@@ -1604,6 +1606,7 @@ mod model_latest {
                     nodes: its.get()?.clone(),
                     dedup: None,
                     earlier: 0,
+                    follows: None,
                 }),
                 Control::CursorAt { settled: true, .. } => Some(ControlResp::Cursor {
                     taken: vec![],
@@ -1729,6 +1732,7 @@ mod model_latest {
                                     nodes: its.get()?.clone(),
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 };
                                 let r = serde_json::to_vec(&r).unwrap();
                                 Some((Kind::ControlResp, r.into()))
@@ -1811,6 +1815,7 @@ mod model_latest {
                         nodes,
                         dedup,
                         earlier,
+                        follows: None,
                     };
                     Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
                 }
@@ -1853,6 +1858,7 @@ mod model_latest {
                         nodes,
                         dedup,
                         earlier,
+                        follows: None,
                     };
                     Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
                 }
@@ -1915,6 +1921,7 @@ mod model_latest {
                         nodes,
                         dedup,
                         earlier,
+                        follows: None,
                     };
                     Some((Kind::ControlResp, serde_json::to_vec(&r).unwrap().into()))
                 }
@@ -1960,6 +1967,7 @@ mod model_latest {
                         nodes: its.get()?.clone(),
                         dedup: None,
                         earlier: 0,
+                        follows: None,
                     }),
                     Control::CursorAt { .. } => Some(ControlResp::Cursor {
                         cursor: Some(match i == behind {

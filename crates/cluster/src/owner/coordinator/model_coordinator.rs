@@ -122,6 +122,7 @@ impl SimNode {
                     })
                     .collect(),
                 dedup: None,
+                follows: None,
                 earlier: 2,
             },
             Control::Promise { epoch, .. } => {
@@ -415,6 +416,7 @@ impl Net for Sim {
                     nodes: vec![],
                     dedup: None,
                     earlier: 0,
+                    follows: None,
                 }),
                 _ => resp(&ControlResp::Deleted { epoch: 0 }),
             }),
