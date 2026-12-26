@@ -6,8 +6,6 @@ release; how one is cut is [docs/RELEASING.md](docs/RELEASING.md).
 
 ## [Unreleased]
 
-- The trace router counts a delivered batch whose commit's answer is lost, in `leader0_router_spans_total` and in
-  what a gateway's `Delivered` hook is told. Before, if the commit had landed, the batch was in neither.
 - With the new `replace_voters_after_ms` set, the control plane's leader replaces a voter that has not answered
   for that long, or that the operator's list leaves out, with a learner. Before, an operator ran
   `leader0-node voters --replace`, and another voter down meanwhile stopped the control plane.
