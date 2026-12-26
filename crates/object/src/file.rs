@@ -1425,4 +1425,14 @@ mod model_durable {
         let answered = locked(&disk.answered).take().unwrap().recv().unwrap();
         assert!(!answered || at.exists(), "answered for a name taken back");
     }
+
+    /// Why: what a store that syncs nothing takes for synced is not, so no store that syncs
+    /// goes by it; those that do all go by one.
+    #[test]
+    fn only_stores_that_sync_share_what_is_synced() {
+        let store = || LocalFileSystem::new().with_fsync(true);
+        assert!(Arc::ptr_eq(&store().synced, &store().synced));
+        let without = store().with_fsync(false);
+        assert!(!Arc::ptr_eq(&store().synced, &without.synced));
+    }
 }
