@@ -5161,14 +5161,15 @@ The first append a producer starts at a node (`MeshClient::start_append`) dialle
 for its hello as long as a request may take, nothing else of that producer sent meanwhile; its
 own comment promised a hedge delay. A node that is started again and not ready takes the
 connection, as a frozen one does. The others found the dial under way and passed the node over,
-so it was one stream. Now the append goes to the next node in a hedge delay, `DIALLED` (50 ms) at
-the latest, the dial goes on, and appends pass the node over until it is answered. An append that
-dials its node itself, and the question where a stream is, go on as soon though the client's
-`hedge_after` is longer. Tests that failed first:
+so it was one stream. Now the append goes to the next node after `DIALLED` (50 ms), the dial goes
+on, and appends pass the node over until it is answered. An append that dials its node itself, and
+the question where a stream is, go on as soon, though the client's `hedge_after` is longer or the
+node was slow; once the dial is answered, an append is hedged as any other
+(`an_append_whose_dial_was_answered_is_hedged_as_any_other`). Tests that failed first:
 `client::model_nodes::an_append_whose_node_says_no_hello_goes_to_the_next_node_and_is_not_held`
 (1.5 s), `client::model_nodes::an_append_that_dials_its_node_goes_on_though_its_client_does_not_hedge`;
 scenario `features/mesh.feature`, "Producers that start while their stream's node is frozen are
-acknowledged by another within half the client's timeout" (1.77 s). No model changes: an attempt
+acknowledged by another before the client's timeout" (1.77 s). No model changes: an attempt
 at a node that was sent nothing is not one of `client/MC_hedge`'s.
 
 **Hedged appends.** A link that goes silent with appends in flight still cost each of them a

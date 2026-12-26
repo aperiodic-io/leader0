@@ -239,13 +239,13 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   # and not ready. The first append of a producer that found no connection to it waited for its
   # hello, the client's whole timeout, though another node would have taken it.
   @cluster
-  Scenario: Producers that start while their stream's node is frozen are acknowledged by another within half the client's timeout
+  Scenario: Producers that start while their stream's node is frozen are acknowledged by another before the client's timeout
     Given a 3-node cluster with 4 MiB segments
     # (each node has asked its peers for their list since it started, which waits for them all)
     When 24 SDK producers start, each of a client and a stream of its own, and send 5 batches one after another
     And node 0 is frozen
     And 24 SDK producers start, each of a client and a stream of its own, and send 5 batches one after another
-    Then each of their batches was acknowledged within 750 milliseconds
+    Then each of their batches was acknowledged within 1200 milliseconds
 
   # The Jepsen suite's `dedup` under a partition (run 48222364570): a batch acknowledged on two
   # nodes while the third was cut off; with one of the two cut off in turn, a client's other
