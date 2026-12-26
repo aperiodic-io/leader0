@@ -38,6 +38,12 @@ lock = toml("Cargo.lock")
 for pkg in lock["package"]:
     if pkg["name"] in ("leader0-wire", "leader0-client") and "source" not in pkg:
         line(f"Cargo.lock {pkg['name']}", pkg["version"])
+# (the adapters' workspace, once it is there)
+if (root / "apps/Cargo.toml").exists():
+    line("apps/Cargo.toml", toml("apps/Cargo.toml")["workspace"]["package"]["version"])
+    for pkg in toml("apps/Cargo.lock")["package"]:
+        if pkg["name"].startswith("leader0-") and "source" not in pkg:
+            line(f"apps/Cargo.lock {pkg['name']}", pkg["version"])
 line("clients/typescript/package.json", json.loads((root / "clients/typescript/package.json").read_text())["version"])
 plock = json.loads((root / "clients/typescript/package-lock.json").read_text())
 line("clients/typescript/package-lock.json", plock["version"])
@@ -263,7 +269,8 @@ def lock(t):
         if re.search(r'^name = "leader0-[\w-]+"$', b, re.M) and not re.search(r'^source = ', b, re.M):
             blocks[i] = re.sub(r'^version = "' + q + '"$', 'version = "' + new + '"', b, count=1, flags=re.M)
     return "\n[[package]]\n".join(blocks)
-for l in ("Cargo.lock", "fuzz/Cargo.lock", "jepsen/sidecar/Cargo.lock"):
+edit("apps/Cargo.toml", once(r'(\[workspace\.package\][^\[]*?\nversion = ")' + q + '"', r'\g<1>' + new + '"'))
+for l in ("Cargo.lock", "apps/Cargo.lock", "fuzz/Cargo.lock", "jepsen/sidecar/Cargo.lock"):
     edit(l, lock)
 edit("clients/typescript/package.json", once(r'"version": "' + q + '"', '"version": "' + new + '"'))
 # (the lockfile's own version and its root package's: its first two)
@@ -378,6 +385,13 @@ self_test() {
   cp "$root/scripts/release.sh" "$t/scripts/"
   cp "$root/docs/releases/$old.md" "$t/docs/releases/"
   for f in $VERSIONED; do mkdir -p "$t/$(dirname "$f")"; cp "$root/$f" "$t/$f"; done
+  # the adapters' workspace (docs/proposals/one-node-binary.md), stood in for until it is there:
+  # its version and its lockfile's are version sources too
+  mkdir -p "$t/apps"
+  printf '[workspace.package]\nversion = "%s"\n' "$old" > "$t/apps/Cargo.toml"
+  printf 'version = 4\n\n[[package]]\nname = "leader0-gateway"\nversion = "0.0.1"\n' > "$t/apps/Cargo.lock"
+  ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: a stale apps/Cargo.lock passed"
+  sed -i "s/0\.0\.1/$old/" "$t/apps/Cargo.lock"
   "$t/scripts/release.sh" versions "$old" > /dev/null || die "self-test: the copy is not at $old"
   # (the pull requests' entries, one file each, over the copy's Unreleased section as it is)
   mkdir -p "$t/changelog.d"
@@ -393,6 +407,8 @@ self_test() {
   [ -z "$(ls -A "$t/changelog.d" 2> /dev/null)" ] || die "self-test: set-version left changelog fragments"
   "$t/scripts/release.sh" versions "$new" > /dev/null || die "self-test: after set-version, a source is not at $new"
   ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: after set-version, versions still passes for $old"
+  grep -q "^version = \"$new\"" "$t/apps/Cargo.lock" && grep -q "^version = \"$new\"" "$t/apps/Cargo.toml" \
+    || die "self-test: set-version left the apps workspace at $old"
   grep -q "^## \[$new\] - 2026-01-02$" "$t/CHANGELOG.md" || die "self-test: no CHANGELOG heading for $new"
   grep -q "^## \[Unreleased\]$" "$t/CHANGELOG.md" || die "self-test: no new Unreleased section"
   grep -q "^\[$new\]: https://github.com/aperiodic-io/leader0/releases/tag/v$new$" "$t/CHANGELOG.md" || die "self-test: no link for $new"
