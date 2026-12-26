@@ -57,6 +57,17 @@ impl Link {
         })
     }
 
+    /// A new connection to the node (`dial`). A node found to be of an old protocol is logged.
+    async fn dial(&self, token: &str, timeout: Duration) -> Result<Arc<RpcClient>> {
+        let dialled = dial(&self.addr, token, timeout).await;
+        if self.newly_old(&dialled)
+            && let Err(e) = &dialled
+        {
+            tracing::warn!("{e:#}: not used until one of them is upgraded");
+        }
+        dialled
+    }
+
     /// Whether a dial's outcome says that the node is of an old protocol, and the last did not.
     fn newly_old<T>(&self, dialled: &Result<T>) -> bool {
         let now = match dialled {
@@ -99,12 +110,7 @@ impl Link {
         if once && (down != failed || down.is_some_and(|t| crate::clock::tokio_now() < t)) {
             bail!("{} failed to dial", self.addr);
         }
-        let dialled = dial(&self.addr, token, timeout).await;
-        if self.newly_old(&dialled)
-            && let Err(e) = &dialled
-        {
-            tracing::warn!("{e:#}: not used until one of them is upgraded");
-        }
+        let dialled = self.dial(token, timeout).await;
         match &dialled {
             Ok(c) => {
                 *self.conn.lock() = Some(c.clone());
@@ -691,7 +697,7 @@ impl MeshClient {
     ) -> Result<(Arc<RpcClient>, u64, tokio::sync::mpsc::Receiver<Frame>)> {
         let open = |link: Arc<Link>, _, _| {
             let (token, t) = (self.token.clone(), self.rpc_timeout);
-            async move { dial(&link.addr, &token, t).await }
+            async move { link.dial(&token, t).await }
         };
         let hedge = Some(self.rpc_timeout / 3);
         let (_, c) = self.in_turn(start, hedge, open, Ok).await?;
@@ -701,8 +707,8 @@ impl MeshClient {
 
     /// A new connection to node `i`, past its hello.
     async fn dial(&self, i: usize) -> Result<Arc<RpcClient>> {
-        let addr = self.links.read()[i].addr.clone();
-        dial(&addr, &self.token, self.rpc_timeout).await
+        let link = self.links.read()[i].clone();
+        link.dial(&self.token, self.rpc_timeout).await
     }
 
     /// The connection to node `i` (`Link::conn`).
@@ -3249,6 +3255,22 @@ mod model_append_many {
             let t = Duration::from_secs(5);
             assert!(link.conn("t", t, false).await.is_err());
             assert_eq!(said.load(Ordering::Relaxed), 1);
+        }
+        // (a client that only opens feeds dials each its own connection)
+        for in_turn in [false, true] {
+            said.store(0, Ordering::Relaxed);
+            let mc = MeshClient::new(vec![link.addr.clone()], "t".into()).unwrap();
+            for _ in 0..2 {
+                let refused = match in_turn {
+                    true => mc
+                        .feed_in_turn(0, Kind::Subscribe, Bytes::new(), 1)
+                        .await
+                        .is_err(),
+                    false => mc.feed(0, Bytes::new()).await.is_err(),
+                };
+                assert!(refused);
+                assert_eq!(said.load(Ordering::Relaxed), 1, "in turn: {in_turn}");
+            }
         }
         let old = |v| Err(anyhow::Error::new(OldProtocol(v)).context("at"));
         let down = || Err(anyhow::anyhow!("refused"));

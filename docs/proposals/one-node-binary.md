@@ -272,8 +272,8 @@ node.addr(); node.client(); node.kill(); node.restart().await;
   thread it keeps for the process's life.
 - **Faults get closer to real.** `node.kill()` is SIGKILL, which no test in one process can do.
 - **What tests lose.** The places that reach into the node read `/metrics`, `Status` or the
-  stream instead. `store.watched` has no such answer; its test moves to `crates/node`, or the count
-  becomes a metric. No test on tokio's paused clock starts a node today, and none may: a paused clock
+  stream instead. `store.watched` has no such answer; its test counts the feeds the node accepted
+  (`leader0_requests_total{kind="subscribe"}`). No test on tokio's paused clock starts a node today, and none may: a paused clock
   jumps ahead while a process answers.
 - **Docker.** `clients/rust` already has a `testkit` feature that runs a cluster from the published
   image, for users. This one is for the workspace, where the binary is the code under test.
@@ -614,7 +614,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 2 | `refactor(wire): move the keys and their comparison out of the node`: built | S | 150 | 3-5 | |
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node`: built | M | 900 | 6-10 | 2 |
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router`: built, in `crates/testkit` until PR 9 | M | | 6-10 | |
-| 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |
+| 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products): built | L | | 12-20 | 4 |
 | 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |
 | 7 | `test(acceptance): take the Kafka steps out of Core's World` | S | 800 | 3-5 | |
 | 8 | `ci: teach the gates a second workspace` | M | | 6-10 | |
