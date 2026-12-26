@@ -126,8 +126,8 @@ pub struct Retry {
     #[serde(default = "max_backoff_ms")]
     pub max_backoff_ms: u64,
     /// How long a send waits for its answer.
-    #[serde(default = "timeoutagems")]
-    pub timeoutagems: u64,
+    #[serde(default = "timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 impl Default for Retry {
@@ -135,7 +135,7 @@ impl Default for Retry {
         Retry {
             max_attempts: max_attempts(),
             max_backoff_ms: max_backoff_ms(),
-            timeoutagems: timeoutagems(),
+            timeout_ms: timeout_ms(),
         }
     }
 }
@@ -150,7 +150,7 @@ fn max_backoff_ms() -> u64 {
     60_000
 }
 
-fn timeoutagems() -> u64 {
+fn timeout_ms() -> u64 {
     10_000
 }
 
@@ -423,7 +423,8 @@ const REFUSALS: u32 = 150;
 // Limitation: a heartbeat an event, kept as long as the route class keeps `_route/`; a
 // compacted lease stream if that grows
 struct Lease {
-    owner: Arc<tokio::sync::Mutex<leader0_client::owned::Owner>>,
+    /// The owner, and whether its heartbeats go on.
+    owner: Arc<tokio::sync::Mutex<(leader0_client::owned::Owner, bool)>>,
     renewing: tokio::task::JoinHandle<()>,
 }
 
@@ -462,15 +463,17 @@ impl Lease {
             owner
                 .append(&[(leader0_client::now_ms() * 1000, b"")])
                 .await?;
-            let owner = Arc::new(tokio::sync::Mutex::new(owner));
-            // (a heartbeat refused ends the task: the lease then lapses, and `held` says so
-            // once another takes it)
+            let owner = Arc::new(tokio::sync::Mutex::new((owner, true)));
+            // (a heartbeat refused or not answered ends the task: the lease then lapses, and
+            // `held` says so)
             let (o, renew) = (owner.clone(), t.renew);
             let renewing = tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(renew).await;
                     let now = leader0_client::now_ms() * 1000;
-                    if o.lock().await.append(&[(now, b"")]).await.is_err() {
+                    let mut o = o.lock().await;
+                    if o.0.append(&[(now, b"")]).await.is_err() {
+                        o.1 = false;
                         return;
                     }
                 }
@@ -481,17 +484,16 @@ impl Lease {
 
     /// Whether another worker is known to have taken it: not if no node says.
     async fn lost(&self) -> bool {
-        matches!(self.owner.lock().await.current().await, Ok(false))
+        matches!(self.owner.lock().await.0.current().await, Ok(false))
     }
 
     /// An error if another worker took it: its holder stops before its next send. And if its
     /// heartbeats ended (one was not answered): another takes it soon, maybe in mid-send.
     async fn held(&self) -> Result<()> {
-        ensure!(!self.renewing.is_finished(), "the lease is not renewed");
-        ensure!(
-            self.owner.lock().await.current().await?,
-            "the lease was taken over"
-        );
+        // (one on its way holds the lock: its answer is waited for)
+        let owner = self.owner.lock().await;
+        ensure!(owner.1, "the lease is not renewed");
+        ensure!(owner.0.current().await?, "the lease was taken over");
         Ok(())
     }
 }
@@ -570,7 +572,8 @@ pub fn http(allow_private: bool) -> Result<reqwest::Client> {
 
 impl Worker {
     /// Runs until the process ends: takes the lease, delivers, and on any failure (the lease
-    /// lost, a node's) starts again from the group's committed position.
+    /// lost, a node's) starts again from the group's committed position; a commit not answered
+    /// is asked for again first.
     pub async fn run(self) {
         loop {
             if let Err(e) = self.deliver().await {
@@ -662,8 +665,8 @@ impl Worker {
                 ensure!(!lease.lost().await, "the lease was taken over");
             }
             // (counted once committed past: a batch sent again after a crash before its commit
-            // is counted again, as it was delivered again. Not counted: one whose worker is gone,
-            // lost its lease or gave up, between its commit and the answer)
+            // is counted again, as it was delivered again. Not counted: one whose commit landed
+            // and whose worker was gone, lost its lease or gave up before a node said so)
             let bad = bad.len() as u64;
             let count = |outcome, n| self.metrics.count(&self.prefix, &self.dest, outcome, n);
             count("filtered", all.saturating_sub(bad + sent));
@@ -717,7 +720,7 @@ impl Worker {
     /// One send: the destination's status, or none.
     async fn post(&self, key: &str, body: &[u8], headers: Vec<(String, HeaderValue)>) -> Answer {
         let mut req = (self.http.post(&self.cfg.otlp_http))
-            .timeout(Duration::from_millis(self.cfg.retry.timeoutagems))
+            .timeout(Duration::from_millis(self.cfg.retry.timeout_ms))
             .header("content-type", "application/x-protobuf")
             .header("idempotency-key", key)
             .body(body.to_vec());
@@ -907,7 +910,7 @@ impl Metrics {
         family(
             "leader0_router_lag_seconds",
             "gauge",
-            "Age of the oldest span not yet delivered, of the shards this gateway holds",
+            "Age of the oldest span not yet delivered and committed, of the shards this gateway holds",
             &|l, r, o| {
                 let ms = r.lag_ms.values().max().copied().unwrap_or(0);
                 let _ = writeln!(o, "{l}}} {}", ms as f64 / 1000.0);
@@ -1099,6 +1102,23 @@ mod props {
         assert!(Config::of(&own).is_ok());
     }
 
+    /// Why: an operator writes the keys that docs/TRACE-ROUTER.md names, and a config with a key
+    /// that is not known stops the start.
+    #[test]
+    fn a_destination_s_documented_keys_are_read() {
+        let cfg = Config::of(&acme(serde_json::json!({
+            "otlp_http": "https://c.example/", "headers": {"a": "b"}, "batch": {"max_bytes": 6},
+            "retry": {"max_attempts": 3, "max_backoff_ms": 4, "timeout_ms": 5},
+        })));
+        let d = &cfg.unwrap().prefixes["acme"].destinations["d"];
+        let retry = Retry {
+            max_attempts: 3,
+            max_backoff_ms: 4,
+            timeout_ms: 5,
+        };
+        assert_eq!((d.retry, d.batch.max_bytes), (retry, 6));
+    }
+
     /// Why: what an operator leaves out of a destination is what the doc says
     /// (`max_bytes` 1 MiB, 20 attempts, a minute's longest wait, 10 s for an answer); the
     /// streams are named as the door writes them and an operator reads them; a header's
@@ -1115,7 +1135,7 @@ mod props {
             (
                 d.retry.max_attempts,
                 d.retry.max_backoff_ms,
-                d.retry.timeoutagems
+                d.retry.timeout_ms
             ),
             (20, 60_000, 10_000)
         );
@@ -1357,7 +1377,7 @@ mod props {
             max_backoff_ms in 1u64..5000,
             jitter in 0.0f64..1.0,
         ) {
-            let retry = Retry { max_attempts, max_backoff_ms, timeoutagems: 1 };
+            let retry = Retry { max_attempts, max_backoff_ms, timeout_ms: 1 };
             let mut sends = 0;
             let mut last_wait = Duration::ZERO;
             for (i, &a) in answers.iter().enumerate() {
@@ -1587,7 +1607,7 @@ mod model {
         let retry = Retry {
             max_attempts: 5,
             max_backoff_ms: 50,
-            timeoutagems: 2000,
+            timeout_ms: 2000,
         };
         let mut wa = worker(&client, "a", &url_a, retry);
         let mut wb = worker(&client, "b", &url_b, retry);
@@ -1995,6 +2015,30 @@ mod model {
         }
     }
 
+    /// Why (`lease`): a worker that looks at its lease while a heartbeat is on its way waits for
+    /// it, and one that is not answered is the last: the lease lapses under a send begun then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lease_whose_heartbeat_is_lost_is_not_held() {
+        use leader0_node::proto::{OwnerReq, decode_owner};
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, direct) = node(dir.path()).await;
+        let appends = Arc::new(AtomicUsize::new(0));
+        let n = appends.clone();
+        // (the first is the lease's own, as it is taken)
+        let client = by_way_of(&direct, move |f| match decode_owner::<OwnerReq>(&f.body) {
+            Ok((OwnerReq::Append { .. }, _)) if n.fetch_add(1, Ordering::SeqCst) > 0 => Way::Lost,
+            _ => Way::Answered,
+        })
+        .await;
+        let stream = lease_stream("acme", "d", 0);
+        let lease = Lease::take(&client, &stream, &FAST).await.unwrap();
+        lease.held().await.unwrap();
+        until("a heartbeat lost", || appends.load(Ordering::SeqCst) > 1).await;
+        assert!(!lease.renewing.is_finished(), "no longer on its way");
+        let e = lease.held().await.unwrap_err();
+        assert!(e.to_string().contains("not renewed"), "{e:#}");
+    }
+
     /// Why (`ask_again`): the worker that has the lease now sends the batch again if the commit did
     /// not land, and counts it. The one before stops asking, and counts nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2048,7 +2092,7 @@ mod model {
         let mut w = worker(&client, "d", &url, Retry::default());
         w.delivered = Arc::new(|_, _, _| panic!("counted"));
         ingest(&direct, &[span(1)]).await;
-        let end = tokio::time::timeout(Duration::from_secs(60), w.deliver()).await;
+        let end = tokio::time::timeout(Duration::from_secs(300), w.deliver()).await;
         let e = end.expect("it asks on").unwrap_err();
         assert!(format!("{e:#}").contains("refused"), "{e:#}");
     }
@@ -2376,7 +2420,7 @@ mod model {
         let retry = Retry {
             max_attempts: 4,
             max_backoff_ms: 900,
-            timeoutagems: 5000,
+            timeout_ms: 5000,
         };
         let one = tokio::spawn(worker(&client, "d", &url, retry).run());
         let two = tokio::spawn(worker(&client, "d", &url, retry).run());
@@ -2505,7 +2549,7 @@ mod model {
         let retry = Retry {
             max_attempts: 2,
             max_backoff_ms: 20,
-            timeoutagems: 2000,
+            timeout_ms: 2000,
         };
         let w = worker(&client, "d", &url, retry);
         let metrics = w.metrics.clone();

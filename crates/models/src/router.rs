@@ -33,8 +33,9 @@
 //! destination), `RewindResends` (after a rewind, no span the rewind owes is passed unsent), and
 //! `NoDuplicateWithoutFault` (a destination gets a span twice only after a fault: a crash, a
 //! lapsed lease, a timeout or a rewind), and `DeliveredIsCounted` (once nothing is left to do,
-//! a span that a destination has is counted for it, unless a gateway crashed or a lease lapsed:
-//! the count is the worker's own, and goes with it). Delivery is at-least-once by design:
+//! a span that a destination has is counted for it, unless a gateway crashed, a lease lapsed or
+//! a worker gave up a commit refused too often: the count is the worker's own, and goes with
+//! it). Delivery is at-least-once by design:
 //! `MC_router_at_most_once` keeps the counterexample of a span sent twice across a takeover
 //! (`AtMostOnceSend`).
 //!
@@ -61,8 +62,8 @@
 //! - `generation`: a commit carries the generation the worker resumed at, and one of an older
 //!   generation is refused. Off: a worker mid-send across a rewind commits past what the rewind
 //!   owes (`RewindResends`).
-//! - `ask_again`: a commit whose answer is lost is asked for again, till it is answered or the
-//!   lease is another's. Off: the worker starts again from the group's position, which may be
+//! - `ask_again`: a commit whose answer is lost is asked for again, till it is answered, the
+//!   lease is another's or it was refused too often (`REFUSALS`). Off: the worker starts again from the group's position, which may be
 //!   past a span that it delivered and never counted (`DeliveredIsCounted`).
 //! - `count_expired`: spans retention cut under a cursor are counted expired for the
 //!   destination. Off: skipped silently (`CommitNeverPassesUndelivered`).
@@ -146,7 +147,7 @@ struct State {
     faults: u8,
     /// A fault that excuses a duplicate has happened.
     excuse: bool,
-    /// A worker that may have had a span to count is gone, or lost its lease.
+    /// A worker that may have had a span to count is gone, lost its lease or gave up.
     gone: bool,
 }
 
@@ -394,6 +395,15 @@ impl Router {
                 out.push(ns);
             }
             Phase::Commit(to) | Phase::Again(to) => {
+                // Refused too often (`REFUSALS`): it gives up, and starts again
+                if fault && matches!(sl.phase, Phase::Again(_)) {
+                    let mut ns = *s;
+                    ns.faults += 1;
+                    ns.excuse = true;
+                    ns.gone = true;
+                    ns.slot[w][d].phase = Phase::Idle;
+                    out.push(ns);
+                }
                 let mut ns = *s;
                 self.commit(&mut ns, w, d, to);
                 ns.dest[d].counted |= bit(s.route[to as usize - 1]);
@@ -719,7 +729,7 @@ mod tests {
             let r = (c.run)();
             assert_eq!(r.violated, c.expect, "{}", c.name);
             if c.name == "router/MC_router" {
-                assert_eq!(r.distinct, 4334470, "{}: the states it reaches", c.name);
+                assert_eq!(r.distinct, 4341382, "{}: the states it reaches", c.name);
             }
         }
     }

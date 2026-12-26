@@ -111,6 +111,10 @@ Redaction happens at delivery: the session stream and the route stream keep the 
 - A batch that is retried holds back the rest of its destination's shard. Keep the route stream's
   retention well above the longest a destination may be down: with the defaults, one batch is
   retried for 5 to 14 minutes.
+- Once a batch is delivered, the worker commits its position, and asks again until a node answers. It then
+  counts the batch. A worker that stops, loses its lease or is refused the commit for five minutes before
+  that starts again without the count: the batch is sent again and counted, or, if the commit had landed,
+  is in no count.
 - An event of the route stream that does not decode is dead-lettered with its own reason. The
   other events of its batch are delivered.
 - A secret missing from the secrets file holds the batch. Nothing is dead-lettered for it.
@@ -118,7 +122,8 @@ Redaction happens at delivery: the session stream and the route stream keep the 
 - Two gateways may run the same config: a lease, held in a stream, lets one deliver each
   destination and shard. A worker waits 10 seconds with no heartbeat before it takes a lease,
   so delivery starts about 10 seconds after a start, also when the lease's stream was
-  deleted before. Of the workers that find a lease free
+  deleted before. A worker whose heartbeat is not answered takes its lease anew before its next
+  send, which takes as long, and counts the attempts of a batch from the first again. Of the workers that find a lease free
   together, one takes it; the others wait a random moment and watch again.
 - Destinations must be `https` and resolve to public addresses unless `allow_private` is set.
   Redirects are not followed, and proxy environment variables are ignored.
@@ -131,7 +136,7 @@ At `listen_metrics`, each with `prefix` (the `<name>`) and `destination` labels:
 |---|---|
 | `leader0_router_spans_total{outcome}` | `delivered`, `filtered` (no route sent it here), `dead_lettered` |
 | `leader0_router_requests_total{code}` | Sends by answer: `2xx`, `4xx`, `429`, `5xx` (any other status), `none` |
-| `leader0_router_lag_seconds` | Age of the oldest span not yet delivered |
+| `leader0_router_lag_seconds` | Age of the oldest span not yet delivered and committed |
 | `leader0_router_leases` | Shards this process holds |
 
 ## Limits

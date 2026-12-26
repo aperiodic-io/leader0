@@ -142,7 +142,8 @@ async fn router_counts(w: &mut Mesh, n: u64) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // (nor again once it has started again: 2 s, and the lease watched for 10 s)
+    tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(counted.lock().unwrap().iter().sum::<u64>(), n);
 }
 
