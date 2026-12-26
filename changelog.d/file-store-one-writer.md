@@ -1,0 +1,1 @@
+- Docs: run one writer process per `file://` directory; keep `leader0-export-compactor` to tables in an object store.

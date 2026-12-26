@@ -102,6 +102,9 @@ of a broker's CPU or memory (the nodes still write a file again to drop a delete
 above). Build it from source (no release ships it yet), and set
 `export.compact_files` to 0 on the nodes:
 
+It is a second writer of the table, so use it with a table in an object store: a `file://`
+directory has one writer process.
+
 ```sh
 cargo build --release -p leader0-node --features export --bin leader0-export-compactor
 leader0-export-compactor --config node.json --compact-files 10
