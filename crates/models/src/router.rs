@@ -19,6 +19,8 @@
 //! - DeadLetter: `Worker::dead_letter` (an append to `_route/{tenant}/dead/{destination}`).
 //! - Commit: `Control::Commit` of the destination's group, `route:{destination}`, with the
 //!   generation it resumed at; a commit of an older one is refused (the Resume model's rule A).
+//!   Its answer may be lost, whether it landed or not. The span is counted (`Metrics`, the
+//!   tenant's ledger) once it is answered.
 //! - Crash: a gateway dies, its sends in flight land or not; it keeps its lease record until it
 //!   lapses or it takes it again when it restarts.
 //! - Trim: the route class's retention cuts the stream under a lagging cursor.
@@ -30,7 +32,9 @@
 //! (once nothing is left to do, every span the door acknowledged is one of these for every
 //! destination), `RewindResends` (after a rewind, no span the rewind owes is passed unsent), and
 //! `NoDuplicateWithoutFault` (a destination gets a span twice only after a fault: a crash, a
-//! lapsed lease, a timeout or a rewind). Delivery is at-least-once by design:
+//! lapsed lease, a timeout or a rewind), and `DeliveredIsCounted` (once nothing is left to do,
+//! a span that a destination has is counted for it, unless a gateway crashed or a lease lapsed:
+//! the count is the worker's own, and goes with it). Delivery is at-least-once by design:
 //! `MC_router_at_most_once` keeps the counterexample of a span sent twice across a takeover
 //! (`AtMostOnceSend`).
 //!
@@ -57,6 +61,9 @@
 //! - `generation`: a commit carries the generation the worker resumed at, and one of an older
 //!   generation is refused. Off: a worker mid-send across a rewind commits past what the rewind
 //!   owes (`RewindResends`).
+//! - `ask_again`: a commit whose answer is lost is asked for again, till it is answered or the
+//!   lease is another's. Off: the worker starts again from the group's position, which may be
+//!   past a span that it delivered and never counted (`DeliveredIsCounted`).
 //! - `count_expired`: spans retention cut under a cursor are counted expired for the
 //!   destination. Off: skipped silently (`CommitNeverPassesUndelivered`).
 
@@ -96,6 +103,8 @@ enum Phase {
     AppendDead,
     /// To commit this position.
     Commit(u8),
+    /// The same, asked for before with no answer.
+    Again(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -114,6 +123,8 @@ struct Dest {
     delivered: u8,
     dead: u8,
     expired: u8,
+    /// Counted as delivered, by any worker.
+    counted: u8,
     /// Spans a rewind owes: to be sent (or dead-lettered, or expired) again.
     owed: u8,
     dup: bool,
@@ -135,6 +146,8 @@ struct State {
     faults: u8,
     /// A fault that excuses a duplicate has happened.
     excuse: bool,
+    /// A worker that may have had a span to count is gone, or lost its lease.
+    gone: bool,
 }
 
 struct Router {
@@ -147,6 +160,7 @@ struct Router {
     dead_letter_first: bool,
     generation: bool,
     count_expired: bool,
+    ask_again: bool,
     /// Check `AtMostOnceSend` (the evidence that delivery is at-least-once).
     at_most_once: bool,
     /// Check `NeverAcked`: the evidence that the door does acknowledge spans, so
@@ -373,11 +387,38 @@ impl Router {
                 ns.slot[w][d].phase = Phase::Ready;
                 out.push(ns);
             }
-            Phase::Commit(to) => {
+            // The lease is another's: that one resumes at whatever this one committed
+            Phase::Again(_) if !self.holds(s, w, d) => {
+                let mut ns = *s;
+                ns.slot[w][d].phase = Phase::Idle;
+                out.push(ns);
+            }
+            Phase::Commit(to) | Phase::Again(to) => {
                 let mut ns = *s;
                 self.commit(&mut ns, w, d, to);
+                ns.dest[d].counted |= bit(s.route[to as usize - 1]);
                 ns.slot[w][d].phase = Phase::Ready;
                 out.push(ns);
+                if !fault {
+                    return;
+                }
+                // Its answer is lost: it landed or not
+                for landed in [false, true] {
+                    let mut ns = *s;
+                    ns.faults += 1;
+                    ns.excuse = true;
+                    if landed {
+                        self.commit(&mut ns, w, d, to);
+                    }
+                    ns.slot[w][d] = Slot {
+                        phase: match self.ask_again {
+                            true => Phase::Again(to),
+                            false => Phase::Idle,
+                        },
+                        ..sl
+                    };
+                    out.push(ns);
+                }
             }
         }
     }
@@ -405,6 +446,7 @@ impl Router {
                     }
                 }
                 ns.slot[w] = [Slot::default(); DESTS];
+                ns.gone = true;
                 out.push(ns);
             }
         }
@@ -413,6 +455,7 @@ impl Router {
             if self.lease && s.dest[d].holder != NOBODY {
                 let mut ns = base;
                 ns.dest[d].holder = NOBODY;
+                ns.gone = true;
                 out.push(ns);
             }
             // Rewind to the stream's start: a commit of the next generation
@@ -442,6 +485,7 @@ impl Model for Router {
             delivered: 0,
             dead: 0,
             expired: 0,
+            counted: 0,
             owed: 0,
             dup: false,
             holder: NOBODY,
@@ -457,6 +501,7 @@ impl Model for Router {
             slot: [[Slot::default(); DESTS]; WORKERS],
             faults: 0,
             excuse: false,
+            gone: false,
         }]
     }
 
@@ -496,6 +541,10 @@ impl Model for Router {
                 if s.dest[d].owed != 0 {
                     return Err("RewindResends");
                 }
+                let dd = s.dest[d];
+                if !s.gone && dd.delivered & !(dd.counted | dd.dead | dd.expired) != 0 {
+                    return Err("DeliveredIsCounted");
+                }
             }
         }
         Ok(())
@@ -512,6 +561,7 @@ const ALL: Router = Router {
     dead_letter_first: true,
     generation: true,
     count_expired: true,
+    ask_again: true,
     at_most_once: false,
     never_acked: false,
     max_faults: 2,
@@ -626,6 +676,16 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         ),
+        case(
+            "router/MC_router_commit_asked_once",
+            Some("DeliveredIsCounted"),
+            || {
+                run(Router {
+                    ask_again: false,
+                    ..ALL
+                })
+            },
+        ),
         // spans are acknowledged (the base config's `AckedIsDelivered` is about some)
         case("router/MC_router_acks", Some("NeverAcked"), || {
             run(Router {
@@ -658,7 +718,7 @@ mod tests {
             let r = (c.run)();
             assert_eq!(r.violated, c.expect, "{}", c.name);
             if c.name == "router/MC_router" {
-                assert_eq!(r.distinct, 4042102, "{}: the states it reaches", c.name);
+                assert_eq!(r.distinct, 4351590, "{}: the states it reaches", c.name);
             }
         }
     }

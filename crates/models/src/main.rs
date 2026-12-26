@@ -302,7 +302,7 @@ mod tests {
                 ("journal", journal::cases().len(), 5),
                 ("mailbox", mailbox::cases().len(), 5),
                 ("otlp", otlp::cases().len(), 7),
-                ("router", router::cases().len(), 13),
+                ("router", router::cases().len(), 14),
                 ("router_lease", router_lease::cases().len(), 3),
                 ("session", session::cases().len(), 8),
                 ("session_store", session_store::cases().len(), 10),

@@ -476,6 +476,11 @@ impl Lease {
         }
     }
 
+    /// Whether another worker is known to have taken it: not if no node says.
+    async fn lost(&self) -> bool {
+        matches!(self.owner.lock().await.current().await, Ok(false))
+    }
+
     /// An error if another worker took it: its holder stops before its next send.
     async fn held(&self) -> Result<()> {
         ensure!(
@@ -636,9 +641,17 @@ impl Worker {
                 p.sync().await.context("a dead letter")?;
             }
             // (`commit_after`)
-            c.commit().await?;
+            // (`ask_again`: one whose answer is lost may have landed, and a worker that started
+            // again would pass by a batch it never counted. The same commit again changes nothing)
+            while let Err(e) = c.commit().await {
+                let (prefix, dest, shard) = (&self.prefix, &self.dest, self.shard);
+                tracing::warn!("router: {prefix}/{dest}/{shard} commits again: {e:#}");
+                tokio::time::sleep(t.renew).await;
+                ensure!(!lease.lost().await, "the lease was taken over");
+            }
             // (counted once committed past: a batch sent again after a crash before its commit
-            // is counted again, as it was delivered again)
+            // is counted again, as it was delivered again. Not counted: one whose worker is gone,
+            // or lost its lease, between its commit and the answer)
             let bad = bad.len() as u64;
             let count = |outcome, n| self.metrics.count(&self.prefix, &self.dest, outcome, n);
             count("filtered", all.saturating_sub(bad + sent));
@@ -1867,6 +1880,94 @@ mod model {
             .unwrap();
         assert_eq!(taken.status(), 200);
         assert_eq!(d.spans(), ids(1..=1));
+    }
+
+    /// A client of the node that `direct` reaches, by way of one that loses the answer of a commit
+    /// for each of `lost`, and the commit itself where that says false.
+    async fn losing(direct: &Client, lost: Arc<Mutex<std::vec::IntoIter<bool>>>) -> Client {
+        use leader0_node::proto::{Control, Frame, Kind, PEER_PROTOCOL};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let mc = direct.mesh().clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (mc, lost) = (mc.clone(), lost.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = leader0_node::rpc::read_frame(&mut c, &mut buf).await {
+                        let control = serde_json::from_slice(&f.body);
+                        let commit = matches!(control, Ok(Control::Commit { .. }));
+                        let lose = commit.then(|| lost.lock().unwrap().next()).flatten();
+                        let ack = PEER_PROTOCOL.to_le_bytes().to_vec();
+                        let mut out = match f.kind {
+                            Kind::Hello => Frame::new(Kind::Ack, 0, ack.into()),
+                            _ if lose == Some(false) => continue,
+                            k => mc.raw(0, k, f.body).await.unwrap(),
+                        };
+                        if lose.is_some() {
+                            continue;
+                        }
+                        out.req_id = f.req_id;
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        c.write_all(&b).await.unwrap();
+                    }
+                });
+            }
+        });
+        Client::connect(&[at], "tok").unwrap()
+    }
+
+    /// Why (`ask_again`): a commit whose answer is lost may have landed. A worker that started again
+    /// then went on past the batch, and what it had delivered was in no count and no ledger.
+    /// It is counted once, whether each lost commit landed or not, and sent once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_whose_commit_s_answer_is_lost_is_counted_once() {
+        for landed in [vec![true], vec![false], vec![false, true, false]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_node, direct) = node(dir.path()).await;
+            let lost = Arc::new(Mutex::new(landed.clone().into_iter()));
+            let client = losing(&direct, lost.clone()).await;
+            let (d, url) = destination(&[]).await;
+            let mut w = worker(&client, "d", &url, Retry::default());
+            let billed = Arc::new(Mutex::new(vec![]));
+            let bill = billed.clone();
+            w.delivered = Arc::new(move |_, spans, _| bill.lock().unwrap().push(spans));
+            ingest(&direct, &[span(1), span(2)]).await;
+            let run = tokio::spawn(w.run());
+            until("the answers lost", || lost.lock().unwrap().len() == 0).await;
+            // (a batch after it: all that is to come of the first has)
+            ingest(&direct, &[span(3)]).await;
+            until("billed", || billed.lock().unwrap().last() == Some(&1)).await;
+            assert_eq!(*billed.lock().unwrap(), [2, 1], "{landed:?}");
+            assert_eq!(d.spans().len(), 3, "{landed:?}");
+            run.abort();
+        }
+    }
+
+    /// Why (`ask_again`): the worker that has the lease now sends the batch again if the commit did
+    /// not land, and counts it. The one before stops asking, and counts nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_whose_commit_is_not_answered_stops_once_its_lease_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, direct) = node(dir.path()).await;
+        let lost = Arc::new(Mutex::new(vec![false; 1000].into_iter()));
+        let client = losing(&direct, lost.clone()).await;
+        let (d, url) = destination(&[]).await;
+        let mut w = worker(&client, "d", &url, Retry::default());
+        w.delivered = Arc::new(|_, _, _| panic!("counted"));
+        ingest(&direct, &[span(1)]).await;
+        let run = tokio::spawn(async move { w.deliver().await });
+        until("asked again", || lost.lock().unwrap().len() <= 998).await;
+        let lease = lease_stream("acme", "d", 0);
+        let at = look(&direct, &lease).await.unwrap() + 1;
+        let taken = claim(&direct, &lease, at).await.unwrap();
+        assert!(matches!(taken, Claimed::Owner(_)));
+        let end = tokio::time::timeout(Duration::from_secs(60), run).await;
+        let e = end.expect("it asks on").unwrap().unwrap_err();
+        assert!(e.to_string().contains("taken over"), "{e:#}");
+        assert_eq!(d.spans().len(), 1);
     }
 
     /// Why (`lease`): the end tells a holder's heartbeats, and a claim fences: neither needs every
