@@ -38,6 +38,8 @@ struct Fake {
     faults: VecDeque<Fault>,
     /// The requests seen: method and target.
     seen: Vec<(String, String)>,
+    /// The session token of each request that had one.
+    tokens: Vec<String>,
     /// The `Range` of each GET that had one.
     ranges: Vec<String>,
     /// The most a list's page holds; 0: 1000.
@@ -144,6 +146,13 @@ fn signed(a: &Asked) -> bool {
     else {
         return false;
     };
+    // (what S3 requires to be among the signed ones)
+    let unsigned = (a.headers.keys())
+        .filter(|n| *n == "host" || n.starts_with("x-amz-"))
+        .any(|n| !names.split(';').any(|s| s == n));
+    if unsigned {
+        return false;
+    }
     let headers: Vec<(&str, &str)> = names
         .split(';')
         .map(|n| (n, a.headers.get(n).map_or("", String::as_str)))
@@ -302,6 +311,8 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
         let (said, half) = {
             let mut f = fake.lock().unwrap();
             f.seen.push((asked.method.clone(), target));
+            f.tokens
+                .extend(asked.headers.get("x-amz-security-token").cloned());
             if !signed(&asked) {
                 (error(403, "SignatureDoesNotMatch"), false)
             } else {
@@ -837,6 +848,67 @@ async fn a_body_cut_short_is_read_again_from_the_same_object() {
         .unwrap();
     let e = got.bytes().await.unwrap_err();
     assert!(matches!(e, Error::Generic { .. }), "{e}");
+    // a store that passes over `If-Match` answers with another object's bytes
+    put(&store, "a", b"0123456789", PutMode::Overwrite)
+        .await
+        .unwrap();
+    let other = vec![
+        ("ETag", "\"other\"".to_string()),
+        ("Content-Range", "bytes 5-9/10".to_string()),
+    ];
+    server.fail([Fault::Half, Fault::Say(206, other, "!!!!!".into())]);
+    let got = store.get(&path("a")).await.unwrap();
+    assert!(got.bytes().await.is_err());
+}
+
+/// Why: an operator reads the error: one that says refused, or not sent, of a write an earlier
+/// attempt may have done misleads.
+#[tokio::test]
+async fn a_write_says_when_an_earlier_attempt_may_have_done_it() {
+    let server = Server::start().await;
+    let store = server.store();
+    for done in [true, false] {
+        let faults = [Fault::Cut { done }, Fault::Refuse(403, "ExpiredToken")];
+        server.fail(faults.clone());
+        let e = put(&store, "a", b"x", PutMode::Overwrite).await;
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("not known"), "{e}");
+        server.fail(faults);
+        let e = store.delete(&path("a")).await.unwrap_err().to_string();
+        assert!(e.contains("not known"), "{e}");
+    }
+    server.fail([Fault::Refuse(403, "AccessDenied")]);
+    let e = put(&store, "a", b"x", PutMode::Overwrite).await;
+    let e = e.unwrap_err().to_string();
+    assert!(!e.contains("not known"), "{e}");
+}
+
+/// Why: an empty `If-Match` may be passed over, which makes the PUT unconditional, and
+/// `DELETE /bucket/` is the bucket's own.
+#[tokio::test]
+async fn an_empty_etag_or_name_is_not_sent() {
+    let server = Server::start().await;
+    let store = server.store();
+    server.fail([]);
+    let over = PutMode::Update(crate::UpdateVersion {
+        e_tag: Some(String::new()),
+        version: None,
+    });
+    assert!(put(&store, "a", b"x", over).await.is_err());
+    assert!(store.delete(&Path::default()).await.is_err());
+    assert_eq!(server.requests(), 0);
+}
+
+/// Why: a session's credentials are refused without their token, and it must be signed.
+#[tokio::test]
+async fn a_session_token_is_sent_and_signed() {
+    let server = Server::start().await;
+    let mut options = server.options();
+    options.insert("aws_session_token".into(), "the-token".into());
+    let store = S3::open_with("bucket", [], &options, &|_| None).unwrap();
+    put(&store, "a", b"x", PutMode::Create).await.unwrap();
+    let tokens = server.fake.lock().unwrap().tokens.clone();
+    assert_eq!(tokens, ["the-token"]);
 }
 
 /// Why: a large object over a slow link is cut again and again: what has arrived is kept and
@@ -915,6 +987,10 @@ async fn a_list_that_cannot_be_trusted_is_refused() {
         format!("{done}<Contents><Key>d/a</Key><Size>0</Size></Contents>"),
         format!("<IsTruncated>true</IsTruncated>{}", entry("d/a")),
         format!("<IsTruncated>yes</IsTruncated>{}", entry("d/a")),
+        // more to come, or not: it says both
+        format!("{done}<NextContinuationToken>t</NextContinuationToken>"),
+        format!("{done}<Contents></Contents>"),
+        format!("{done}<Contents/>"),
     ] {
         server.fail([listing(&inner)]);
         assert!(all(under.as_ref()).await.is_err(), "{inner}");
@@ -998,6 +1074,27 @@ fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
         ("aws_disable_tagging", "true"),
     ];
     open(&[], &options(&done)).unwrap();
+    // what this store does anyway, and what is turned off, as an option too
+    for (name, value) in [
+        ("aws_conditional_put", "etag"),
+        ("aws_http1_only", "true"),
+        ("aws_copy_if_not_exists", "multipart"),
+        ("aws_skip_signature", "false"),
+    ] {
+        open(&[], &options(&[(name, value)])).expect(name);
+        open(&[(&name.to_uppercase(), value)], &options(&[])).expect(name);
+    }
+    for name in ["AWS_READ_TIMEOUT", "AWS_USER_AGENT"] {
+        assert!(open(&[(name, "x")], &options(&[])).is_err(), "{name}");
+    }
+    for url in [
+        "https://me:hunter2@host",
+        "http://host/me:hunter2@x",
+        "ftp://me:hunter2@host",
+    ] {
+        let e = open(&[], &options(&[("aws_endpoint", url)])).expect_err(url);
+        assert!(!e.to_string().contains("hunter2"), "{e}");
+    }
     assert!(open(&[], &options(&[("aws_disable_bulk_delete", "no!")])).is_err());
     // another service's variables are not ours to judge
     let other = [

@@ -173,7 +173,10 @@ fn setting(name: &str) -> Option<&'static str> {
         "aws_endpoint_url_s3" => "s3_endpoint",
         "aws_allow_http" | "allow_http" => "allow_http",
         "aws_virtual_hosted_style_request" | "virtual_hosted_style_request" => "virtual_hosted",
-        // (what this store does anyway)
+        // (what this store does anyway, or never does)
+        "aws_conditional_put" | "conditional_put" => "conditional_put",
+        "aws_http1_only" | "http1_only" => "http1_only",
+        "aws_copy_if_not_exists" | "copy_if_not_exists" => "no_copy",
         "aws_disable_bulk_delete" | "disable_bulk_delete" => "no_bulk_delete",
         "aws_disable_tagging" | "disable_tagging" => "no_tagging",
         _ => return None,
@@ -182,20 +185,19 @@ fn setting(name: &str) -> Option<&'static str> {
 
 /// The `AWS_*` variables the library acted on, on what is stored or how it is reached and
 /// trusted, and this store does not: to pass one over would be to store unencrypted, or reach
-/// the store as the operator did not say, without a word.
-const NOT_TAKEN: [&str; 21] = [
+/// the store as the operator did not say, without a word. (Those that only tune the library's
+/// connections, `AWS_POOL_*`, `AWS_HTTP2_*`, `AWS_RANDOMIZE_ADDRESSES`, are passed over.)
+const NOT_TAKEN: [&str; 20] = [
     "allow_invalid_certificates",
     "checksum_algorithm",
-    "conditional_put",
     "connect_timeout",
-    "copy_if_not_exists",
     "default_content_type",
     "disable_system_certificates",
-    "http1_only",
     "http2_only",
     "proxy_ca_certificate",
     "proxy_excludes",
     "proxy_url",
+    "read_timeout",
     "request_payer",
     "s3_express",
     "server_side_encryption",
@@ -205,6 +207,7 @@ const NOT_TAKEN: [&str; 21] = [
     "sse_kms_key_id",
     "timeout",
     "unsigned_payload",
+    "user_agent",
 ];
 
 /// The `AWS_*` variables that say where credentials come from: the library took static keys
@@ -329,9 +332,20 @@ impl S3 {
             }
         }
         for (name, value) in options {
-            let s = setting(&name.to_ascii_lowercase())
-                .ok_or_else(|| refuse(format!("{name}: an option that is not taken")))?;
-            set.insert(s, value.clone());
+            let lower = name.to_ascii_lowercase();
+            if let Some(s) = setting(&lower) {
+                set.insert(s, value.clone());
+                continue;
+            }
+            let aws = lower.strip_prefix("aws_").unwrap_or(&lower);
+            // (one turned off asks for nothing)
+            if !NOT_TAKEN.contains(&aws) || !matches!(truth(name, Some(value)), Ok(false)) {
+                return Err(refuse(format!("{name}: an option that is not taken")));
+            }
+        }
+        // (the one conditional PUT there is here)
+        if set.get("conditional_put").is_some_and(|v| v != "etag") {
+            return Err(refuse("aws_conditional_put: only etag is taken"));
         }
         let region = (set.get("region").or(set.get("default_region")))
             .cloned()
@@ -346,10 +360,15 @@ impl S3 {
             None => format!("https://s3.{region}.amazonaws.com"),
         };
         let allow_http = truth("aws_allow_http", set.get("allow_http"))?;
+        // (what stands before an `@` may be a password: it is in no error)
+        let shown = match url.rsplit_once('@') {
+            Some((_, after)) => format!("***@{after}"),
+            None => url.clone(),
+        };
         let (https, host, port, base) =
-            endpoint(&url).ok_or_else(|| refuse(format!("not an endpoint: {url}")))?;
+            endpoint(&url).ok_or_else(|| refuse(format!("not an endpoint: {shown}")))?;
         if !https && !allow_http {
-            return Err(refuse(format!("endpoint {url}: needs aws_allow_http")));
+            return Err(refuse(format!("endpoint {shown}: needs aws_allow_http")));
         }
         // (virtual-host style: an endpoint of the operator's names the bucket itself)
         let base = match virtual_hosted {
@@ -449,6 +468,8 @@ impl S3 {
 
     /// The answer that says `ask` was done, its body unread; or why not.
     async fn call(&self, ask: &Ask, attempts: &mut Attempts) -> Result<Response, Refused> {
+        // whether an attempt before this one may have been done
+        let mut maybe = false;
         loop {
             let (mut status, mut code, mut message) = (None, String::new(), String::new());
             let failed;
@@ -471,7 +492,9 @@ impl S3 {
                 (_, Some(status)) => End::Status(status, &code),
                 _ => End::Unknown,
             };
+            let unsure = !matches!(end, End::Unsent { .. }) && !nothing_done(end);
             if sent_again(ask.conditional, end) && attempts.again().await {
+                maybe |= unsure;
                 continue;
             }
             let method = ask.method;
@@ -482,7 +505,8 @@ impl S3 {
                     status.unwrap_or_default()
                 ),
             };
-            if ask.writes() && failed.is_none() && !nothing_done(end) {
+            // (of the last attempt, a failure to answer says it in its own words)
+            if ask.writes() && (maybe || failed.is_none() && unsure) {
                 what.push_str(" (the outcome is not known)");
             }
             return Err(Refused { status, code, what });
@@ -510,7 +534,8 @@ impl S3 {
             PutMode::Overwrite => {}
             PutMode::Create => ask.headers.push(("if-none-match", "*".into())),
             PutMode::Update(v) => {
-                let tag = (v.e_tag.clone()).ok_or_else(|| refuse("no ETag to PUT over"))?;
+                let tag = v.e_tag.clone().filter(|t| !t.is_empty());
+                let tag = tag.ok_or_else(|| refuse("no ETag to PUT over"))?;
                 ask.headers.push(("if-match", tag));
             }
         }
@@ -557,7 +582,7 @@ impl S3 {
             location: path.clone(),
             last_modified,
             size,
-            e_tag: header("etag").map(str::to_string),
+            e_tag: header("etag").filter(|t| !t.is_empty()).map(str::to_string),
             version: header("x-amz-version-id").map(str::to_string),
         })
     }
@@ -596,6 +621,10 @@ impl S3 {
                 }
                 let next = store.call(&ask, &mut attempts).await;
                 r = next.map_err(|e| refuse(format!("{path}: read again: {}", e.what)))?;
+                // (not every store acts on `If-Match`)
+                if r.head.header("etag") != Some(tag) {
+                    return Err(refuse(format!("{path}: read again: another object")));
+                }
                 let told = r.head.header("content-range").and_then(content_range);
                 if from > 0 && told != Some((from, size - 1, size)) {
                     return Err(refuse(format!(
@@ -647,6 +676,10 @@ impl S3 {
     }
 
     async fn delete_now(&self, path: &Path) -> Result<()> {
+        // (`DELETE /bucket/` is the bucket's own)
+        if path.as_ref().is_empty() {
+            return Err(refuse("a DELETE of no object"));
+        }
         let ask = Ask::new("DELETE", self.object(path), &[200, 204]);
         let r = self.call(&ask, &mut self.attempts()).await;
         let _ = r.map_err(|e| Self::error(path, e))?.body(ERROR).await;
@@ -784,7 +817,8 @@ fn parse_list(body: &[u8]) -> Option<Listed> {
             ("/Contents/LastModified", Some(v)) => at = Time::parse_iso(&v),
             ("/Contents/Size", Some(v)) => size = v.parse::<u64>().ok(),
             ("/Contents/ETag", Some(v)) => tag = Some(v),
-            ("/Contents", None) => match (key.take(), at.take(), size.take(), tag.take()) {
+            // (an element with nothing in it is visited once, with its text)
+            ("/Contents", _) => match (key.take(), at.take(), size.take(), tag.take()) {
                 (Some(key), _, _, _) if key.ends_with('/') => {}
                 (Some(key), Some(last_modified), Some(size), e_tag) => {
                     // (a name we would not give an object is not passed over)
@@ -812,7 +846,7 @@ fn parse_list(body: &[u8]) -> Option<Listed> {
     })?;
     let next = match (bad || !root, cut?, next) {
         (false, true, Some(next)) => Some(next),
-        (false, false, _) => None,
+        (false, false, None) => None,
         _ => return None,
     };
     Some(Listed {
