@@ -297,6 +297,16 @@ impl Store {
             .collect()
     }
 
+    /// Whether `log`'s epoch is newer than what this node holds of its writer and not yet
+    /// released for: only then has `stranded_by` anything to say (asked without the dedup lock).
+    pub fn newer_epoch(&self, log: &LogId) -> bool {
+        let mut g = self.inner.lock();
+        let inner = &mut *g;
+        matches!(inner.newest(&self.db, &log.stream, &log.writer), Ok(n) if n < log.epoch)
+            && (inner.streams.get(&log.stream))
+                .is_some_and(|s| s.released.get(&log.writer).is_none_or(|&r| r < log.epoch))
+    }
+
     /// When `log` is an epoch newer than any its writer has a durable batch of here: the
     /// writer's older logs in RAM holding batches past a gap, each with its gap. Those batches
     /// are never read (a client's or a peer's batch of their epochs is refused from now on,

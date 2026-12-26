@@ -5405,6 +5405,8 @@ and `readable_only` (option A: a batch's ids recorded only once it is readable).
 | `dedup/MC_gap_release_dead` | `release` and `dead` 2, a refusal of `x` alone | holds, 175 states |
 | `dedup/MC_gap_split` (expect) | `release`, writes of two steps (`split`), no `Q` | `AckedAreRead` fails |
 | `dedup/MC_gap_split_defer` (expect) | `split`, `defer`, the refusal `x`'s own (`own`) | `AckedAreRead` fails |
+| `dedup/MC_gap_split_one_path` (expect) | `split`, `claim_left`, `every_path` off | `AckedAreRead` fails |
+| `dedup/MC_gap_split_late` (expect) | the same, `before_store` off | `AckedAreRead` fails |
 | `dedup/MC_gap_split_claim_left` | `split` and `claim_left` | holds, 94 states |
 | `dedup/MC_gap_split_claim_left_own` | the same, `own` | holds, 63 states |
 
@@ -5415,7 +5417,9 @@ follower keeps its dedup ids until it is settled (`claim_left`, `LocalNode::conf
 still being written are both kept. **At the code:** `Store::stranded_by` (the writer's older logs in RAM
 with a gap, when a batch's epoch is newer than any its writer has a durable batch of here) and
 `LocalNode::release_stranded` (their batches past the gap leave the window, `Streams::release`),
-from `begin_local` and `Node::replicate`, before the batch is stored, once per writer epoch (the
+from `begin_local` and, for every batch stored without one (a replica's copy, repair's),
+`LocalNode::release_for` in `store_unexpired`, before the batch is stored (`every_path`,
+`before_store`), once per writer epoch (the
 writer's newest epoch here counts only durable batches: each batch of the new epoch in flight
 before then released again, and took the id its own readable resend had claimed; a later epoch
 releases only the newest held, so a restart cannot release a resend's id either), and not a
@@ -5423,7 +5427,7 @@ log whose gap batch is still on its way; a restart's rebuild of the
 window and repair's record skip a batch `Store::stranded` says lies past such a gap. Tests:
 `node::model_dedup_gap` (the resend read and a later copy dropped; once an epoch and never a
 gap still filling; the release kept across a restart and a later epoch), the cluster's `node::tests::model_dedup_gap` (a replica releasing on the newer epoch's
-copy), `features/control.feature` (a key revoked mid-window, the refused events sent again under
+copy, before it is stored, and a node the epoch reaches by repair), `features/control.feature` (a key revoked mid-window, the refused events sent again under
 their ids with a new key, each read once; it fails on the code before).
 
 **Not verified.** B's ceiling: a writer refused for good never sends a newer epoch, so a second
@@ -5445,7 +5449,8 @@ revocation reaching a node between a batch and the one after it): it asserts som
 refused, and failed on the code before in the runs made. A writer's retired log (out of RAM) keeps
 its stranded batches' ids till the window ends (`Limitation:` in `stranded_by`). A batch confirmed past a gap once its writer's newer epoch
 has arrived claims nothing, though the gap may yet fill (the batch before it still being written,
-late, or repaired): a later copy of its events is stored again. An event told
+late, or repaired): a later copy of its events is stored again. A release may also come before a gap is filled (repair brings
+batches in any order): a later copy of its events is then stored again. An event told
 outcome unknown is unchanged: its copy may be read already, so sending it again may store it twice.
 
 ## Deterministic simulation: `private:tenant-suite/tests/sim.rs`

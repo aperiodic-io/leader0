@@ -1,0 +1,1 @@
+- A refused batch's follower is settled however its writer's newer epoch reaches a node.

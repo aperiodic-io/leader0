@@ -250,3 +250,16 @@ async fn a_follower_arriving_after_a_new_epoch() {
     append(&node, keyed("p", 2, 1, b"y")).await;
     assert_eq!(read(&node), [b"x".to_vec(), b"y".to_vec()]);
 }
+
+/// Why: a batch stored with no `begin_local` (a replica's copy, repair's) releases as one a
+/// client appended, or the resend meets ids no reader reads still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_epoch_stored_as_a_copy_releases_as_one_appended() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    append(&node, keyed("p", 1, 1, b"y")).await;
+    let x = Batch::parse(keyed("p", 2, 0, b"x")).unwrap();
+    node.store_local(&x, false).await.unwrap();
+    append(&node, keyed("p", 2, 1, b"y")).await;
+    assert_eq!(read(&node), [b"x".to_vec(), b"y".to_vec()]);
+}
