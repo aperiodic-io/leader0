@@ -1,16 +1,14 @@
 use super::*;
 use crate::admit::testing::{Counted, Room};
+use crate::testkit::Node;
 use leader0_client_agents::agent::{Mailboxes as _, Messages as _};
-use leader0_node_agents::Node;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub(crate) use crate::testkit::{ask_with, one_node, relay, revoked, tenant_of};
 
 /// A door to a cluster of one node, serving this crate's products (`testkit::door`).
-pub(crate) async fn door(
-    change: impl FnOnce(&mut Http),
-) -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
+pub(crate) async fn door(change: impl FnOnce(&mut Http)) -> (SocketAddr, Node) {
     crate::testkit::door(crate::NO_PRODUCTS, change).await
 }
 
@@ -101,12 +99,8 @@ async fn ask_raw(at: SocketAddr, path: &str, token: &str) -> (u16, String) {
 /// `calls` are its calls. A format it does not make is refused, not answered as another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_exports_as_its_events_a_row_each_within_the_reader_s_rules() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let mut node = one_node().start().await;
+    let node_at = node.addr();
     let (http, at, counted) =
         door_counted(node_at, |h| h.tails = Arc::new(Semaphore::new(1))).await;
     let read = || counted.used("acme/", Use::ReadBytes);
@@ -345,7 +339,7 @@ async fn a_stream_exports_as_its_events_a_row_each_within_the_reader_s_rules() {
     let (_gone, nowhere) = door_to("127.0.0.1:1".parse().unwrap(), |_| {}).await;
     let (status, said) = ask_raw(nowhere, "/v1/streams/acme/s/export", "acme").await;
     assert_eq!(status, 502, "{said}");
-    node.shutdown().await;
+    node.stop().await;
     assert_eq!(
         ask_raw(at, "/v1/streams/acme/s/export", "acme").await.0,
         502
@@ -358,8 +352,8 @@ async fn a_stream_exports_as_its_events_a_row_each_within_the_reader_s_rules() {
 /// asks before it reads or waits, `Http::still`).
 #[tokio::test]
 async fn a_tail_ends_when_its_key_is_revoked_or_its_link_expired() {
-    let (_at, node, _dir) = door(|_| {}).await;
-    let (http, at) = door_to(node.cfg.listen_tcp.unwrap(), |_| {}).await;
+    let (_at, node) = door(|_| {}).await;
+    let (http, at) = door_to(node.addr(), |_| {}).await;
     let (status, a) = ask(at, "POST", "/v1/streams/acme/s/events", "acme", b"held").await;
     assert_eq!(status, 200, "{a}");
     let t = tenant_of(&http, 0);
@@ -390,12 +384,8 @@ async fn a_tail_ends_when_its_key_is_revoked_or_its_link_expired() {
 /// `beyond_end`; a plain stream 409 `not_owned`; another tenant's stream 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_forks_an_owned_stream_through_the_door() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (_http, at, counted) = door_counted(node_at, |_| {}).await;
     let appended = || counted.used("acme/", Use::AppendedBytes);
     let (status, c) = ask(at, "POST", "/v1/streams/acme/a/claim", "acme", b"").await;
@@ -629,7 +619,7 @@ async fn ask_until_answered(
 /// past A's end is `beyond_end`, one with nothing in its way finishes, and `conflict` or
 /// `exists` only once B holds another's event or a copy past the walk's `at`.
 async fn fork_walk(at0: u64, steps: Vec<Walk>) -> Result<(), TestCaseError> {
-    let (at, _node, _dir) = door(|_| {}).await;
+    let (at, _node) = door(|_| {}).await;
     let (status, c) = ask_until_answered(at, "POST", "/v1/streams/acme/a/claim", b"").await;
     prop_assert_eq!(status, 200, "{}", c);
     let a_epoch = format!("leader0-owner-epoch: {}\r\n", c["epoch"]);
@@ -774,12 +764,8 @@ proptest::proptest! {
 /// (503: asked again, it goes on).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_is_held_to_the_door_s_room_and_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (http, at) = door_to(node_at, |h| h.body_timeout = Duration::from_millis(200)).await;
     let (status, c) = ask(at, "POST", "/v1/streams/acme/a/claim", "acme", b"").await;
     assert_eq!(status, 200, "{c}");
@@ -814,12 +800,8 @@ async fn a_fork_is_held_to_the_door_s_room_and_time() {
 /// idle client was answered first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_head_with_no_body_holds_no_room_a_ready_append_needs() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (http, at) = door_to(node_at, |h| {
         h.admitted = Meter::new(1 << 20);
         h.body_timeout = Duration::from_secs(20);
@@ -848,12 +830,8 @@ async fn a_head_with_no_body_holds_no_room_a_ready_append_needs() {
 /// length at the first part, the second waits holding nothing until the first is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_bodies_that_fit_one_at_a_time_are_both_served() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (http, at) = door_to(node_at, |h| {
         h.admitted = Meter::new(1 << 20);
         h.body_timeout = Duration::from_secs(10);
@@ -992,14 +970,12 @@ async fn a_writer_lets_go_when_idle_and_the_writers_are_held_to_their_limits() {
 /// `deleted`. An encoded event is checked as an encoded append's is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_owns_a_stream_through_the_door() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    // (segments that take the largest owner's event: a node takes no batch past its own)
-    node.segment_size = 16 << 20;
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node()
+        // (segments that take the largest owner's event: a node takes no batch past its own)
+        .set("segment_size", 16 << 20)
+        .start()
+        .await;
+    let node_at = node.addr();
     let (door, at) = door_to(node_at, |_| {}).await;
     let s = "/v1/streams/acme/s";
     let claim = |at| async move { ask(at, "POST", &format!("{s}/claim"), "acme", b"").await };
@@ -1146,12 +1122,8 @@ async fn a_tenant_owns_a_stream_through_the_door() {
 /// 'two readers'). An owner's control event is answered so too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owned_append_answered_is_read_at_once_from_any_connection() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let s = "/v1/streams/acme/ryw";
     let (status, c) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
@@ -1226,8 +1198,8 @@ async fn loses_an_ack(node: SocketAddr, late: Option<Duration>) -> (SocketAddr, 
 /// and its tenant is charged for it once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_whose_ack_the_node_s_link_lost_is_answered_and_metered_once() {
-    let (_at, node, _dir) = door(|_| {}).await;
-    let (link, appends) = loses_an_ack(node.cfg.listen_tcp.unwrap(), None).await;
+    let (_at, node) = door(|_| {}).await;
+    let (link, appends) = loses_an_ack(node.addr(), None).await;
     let (_door, at, counted) = door_counted(link, |_| {}).await;
     let events = "/v1/streams/acme/lost/events";
     let (status, said) = ask(at, "POST", events, "acme", b"hi").await;
@@ -1243,9 +1215,9 @@ async fn an_event_whose_ack_the_node_s_link_lost_is_answered_and_metered_once() 
 /// would be free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keyed_event_whose_client_hung_up_and_sent_it_again_is_metered_once() {
-    let (_at, node, _dir) = door(|_| {}).await;
+    let (_at, node) = door(|_| {}).await;
     let late = Some(Duration::from_millis(500));
-    let (link, appends) = loses_an_ack(node.cfg.listen_tcp.unwrap(), late).await;
+    let (link, appends) = loses_an_ack(node.addr(), late).await;
     let (_door, at, counted) = door_counted(link, |_| {}).await;
     let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
     let body = enc.encode(0, b"hi").unwrap();
@@ -1411,8 +1383,8 @@ async fn a_keyed_event_whose_second_node_answers_duplicate_first_is_metered_once
 /// (`Http::open`) is the Community one: a token's rate refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_s_tenant_and_its_links_are_its_tenancy_s_to_say() {
-    let (_at, node, _dir) = door(|_| {}).await;
-    let node_at = node.cfg.listen_tcp.unwrap();
+    let (_at, node) = door(|_| {}).await;
+    let node_at = node.addr();
     let secret = |h: &mut Http| h.share_secret = Some(SECRET.to_vec());
     let (_door, at, counted) = door_counted(node_at, secret).await;
     let key = "pk_kilo_k1_s3cret"; // gitleaks:allow (a test's)
@@ -1453,12 +1425,8 @@ async fn a_key_s_tenant_and_its_links_are_its_tenancy_s_to_say() {
 /// the same from every gateway; the SDKs, which resend their own bytes, write zstd.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (_door, at, counted) = door_counted(node_at, |_| {}).await;
     let mut enc = leader0_wire_agents::extents::Encoder::new(Default::default());
     let encoded = enc.encode(0, &[b'x'; 300]).unwrap();
@@ -1487,12 +1455,8 @@ async fn an_encoded_event_goes_in_an_lz4_batch_the_same_on_every_retry() {
 /// stream over reads the same; the door reads a stream an SDK owner wrote as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owned_stream_s_events_are_read_and_tailed_back_whoever_wrote_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let client = Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
     let s = "/v1/streams/acme/owned";
@@ -1655,13 +1619,8 @@ async fn an_agent_s_stream_is_raw_by_its_name_and_no_append_changes_a_stream_s_m
     ] {
         assert_eq!(raw_stream(name), raw, "{name}");
     }
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    node.dedup_window_ms = Some(60_000);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().set("dedup_window_ms", 60_000).start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let client = Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
     let inbox = "/v1/streams/acme/agents/a1/inbox";
@@ -1793,13 +1752,8 @@ async fn an_agent_s_stream_is_raw_by_its_name_and_no_append_changes_a_stream_s_m
 ///
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_s_stream_takes_raw_events_in_one_record_and_refuses_what_was_encoded_before() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    node.segment_size = 16 << 20;
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().set("segment_size", 16 << 20).start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let inbox = "/v1/streams/acme/agents/a1/inbox";
     let frame = |len: usize| [&b"[\"r\",\"\"]\n"[..], &vec![b'x'; len - 9]].concat();
@@ -1918,12 +1872,8 @@ async fn an_agent_s_stream_takes_raw_events_in_one_record_and_refuses_what_was_e
 /// purpose with `?rewind=true`, the next generation, which the position says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_commit_through_the_door_moves_nothing_and_a_rewind_takes_the_group_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let s = "/v1/streams/acme/s";
     for i in 0..2 {
@@ -1997,12 +1947,8 @@ async fn a_late_commit_through_the_door_moves_nothing_and_a_rewind_takes_the_gro
 /// commits it, and it is the same group a Rust agent's `mailbox` reads from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_s_position_is_committed_and_read_back_by_any_client() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let s = "/v1/streams/acme/agents/a1/inbox";
     for id in ["r-1", "r-2"] {
@@ -2128,12 +2074,8 @@ async fn a_group_s_position_is_committed_and_read_back_by_any_client() {
 /// there (AGENTS.md: old data reads or is refused loudly, never silently truncated).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_the_door_cannot_decode_is_refused_not_passed_over() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let client = Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
     let mut p = client.producer("acme/plain", "not-encoded");
@@ -2153,12 +2095,8 @@ async fn an_event_the_door_cannot_decode_is_refused_not_passed_over() {
 /// owner to take over again: its next append is refused, never acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_append_cancelled_mid_flight_leaves_the_owner_to_take_over_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let client = Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
     let mut owner = client.own("acme/c").await.unwrap();
     // (polled once and dropped: whether the node got it is not known to the owner)
@@ -2179,12 +2117,8 @@ async fn an_append_cancelled_mid_flight_leaves_the_owner_to_take_over_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_behind_an_unknown_outcome_is_told_to_reclaim() {
     use futures::FutureExt;
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (door, at) = door_to(node_at, |_| {}).await;
     let (status, c) = ask(at, "POST", "/v1/streams/acme/q/claim", "acme", b"").await;
     assert_eq!(status, 200, "{c}");
@@ -2211,12 +2145,8 @@ async fn a_request_behind_an_unknown_outcome_is_told_to_reclaim() {
 /// would wait longer than a request may).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_s_claims_count_against_its_rate() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let config = format!(
         r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
                 "tokens": [{{"token": "slow", "prefixes": ["slow/"], "append_bytes_per_s": {}}}]}}"#,
@@ -2302,12 +2232,8 @@ proptest::proptest! {
 /// asking fences no owner, and a node that does not say is no owner's word.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let config = format!(
         r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
             "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
@@ -2325,7 +2251,12 @@ async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
         stream: "acme/tried".into(),
         epoch: 7,
     };
-    node.owned_control(promise).await.unwrap();
+    let kept = crate::testkit::as_peer(&node, &promise).await;
+    use leader0_wire::proto::ControlResp;
+    assert!(
+        matches!(kept, ControlResp::Copy { fence: 7, .. }),
+        "{kept:?}"
+    );
     assert!(!http.has_owner("acme/tried").await, "a fence alone");
 
     let mut owner = http.client.own("acme/owned").await.unwrap();
@@ -2357,12 +2288,8 @@ async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
 /// its tenant's rate as its claims do, so no key keeps the nodes busy with them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_s_commits_count_against_its_rate() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let config = format!(
         r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
                 "tokens": [{{"token": "slow", "prefixes": ["slow/"], "append_bytes_per_s": {CLAIM_BYTES}}}]}}"#
@@ -2389,12 +2316,8 @@ async fn a_tenant_s_commits_count_against_its_rate() {
 /// tail's from_time is checked though Last-Event-ID wins over it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seek_counts_against_its_tenant_s_rate_and_reads() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let config = format!(
         r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
                 "tokens": [{{"token": "slow", "prefixes": ["slow/"], "append_bytes_per_s": {}}}]}}"#,
@@ -2488,12 +2411,8 @@ async fn a_list_asks_which_prefix_of_a_tenant_of_several_and_no_node_is_unavaila
 /// rule (`Http::admit`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_at_its_quota_claims_no_more() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (door, _, counted) = door_counted(node_at, |_| {}).await;
     let tenant = |quota| Tenant {
         cfg: door.tenants[0].cfg.clone(),
@@ -2534,14 +2453,12 @@ async fn a_checkpoint_and_a_handoff_reach_the_next_claim() {
     // checkpoint and is told its last word if a handoff, and a handoff fences no one (the
     // next claim is not its `to`'s); a control event is an owner's append, with its
     // epoch's fence and its expected number, and a body that says what it is.
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    // (segments that take the largest owner's event: a node takes no batch past its own)
-    node.segment_size = 16 << 20;
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node()
+        // (segments that take the largest owner's event: a node takes no batch past its own)
+        .set("segment_size", 16 << 20)
+        .start()
+        .await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let s = "/v1/streams/acme/ck";
     let epoch = |c: &serde_json::Value| format!("leader0-owner-epoch: {}\r\n", c["epoch"]);
@@ -2666,12 +2583,8 @@ async fn a_key_or_a_ledger_no_node_speaks_for_is_the_service_s_fault() {
 /// wait for it, and they give it back before their events' appends ask for room of their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_parsed_as_json_holds_the_room_of_what_it_parses_to() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let config = format!(
         r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok", "inflight_bytes": 1048576,
             "body_timeout_ms": 1000, "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
@@ -2715,12 +2628,8 @@ async fn a_body_parsed_as_json_holds_the_room_of_what_it_parses_to() {
 /// taken once it is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chunked_post_holds_the_room_of_its_own_length() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     const ROOM: usize = 64 << 20;
     let (door, at) = door_to(node_at, |h| {
         (h.admitted, h.budget) = (Meter::new(ROOM), ROOM);
@@ -2760,41 +2669,20 @@ async fn a_chunked_post_holds_the_room_of_its_own_length() {
     }
 }
 
-/// `node` again at `at`, from its directory: it holds no owner it held before.
-async fn restarted(node: Arc<Node>, at: SocketAddr, dir: &std::path::Path) -> Arc<Node> {
-    node.shutdown().await;
-    drop(node);
-    // (on its address again: the old listener's port can take a moment to free)
-    loop {
-        let mut again = one_node(dir);
-        again.listen_tcp = Some(at);
-        let node = Node::open_as(again).await.unwrap();
-        if node.spawn_listeners().await.is_ok() {
-            return node;
-        }
-        node.shutdown().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// Why: a node that restarted holds no owner it held, and stored nothing of a post it so
 /// refuses (`reclaim`): the door claims the thread again and sends the post again. It told the
 /// client another door had taken the thread over, and the event was lost.
 #[tokio::test]
 async fn a_post_after_the_thread_s_node_restarted_is_stored() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let mut node = one_node().start().await;
+    let node_at = node.addr();
     let (_door, at) = door_to(node_at, |_| {}).await;
     let (_other, other) = door_to(node_at, |_| {}).await;
     let path = "/v1/agui/threads/t/events";
     let event = |n: u8| format!(r#"{{"type":"RAW","event":{n}}}"#);
     let (status, a) = ask(at, "POST", path, "acme", event(1).as_bytes()).await;
     assert_eq!((status, a["next_seq"].as_u64()), (200, Some(1)), "{a}");
-    let _node = restarted(node, node_at, dir.path()).await;
+    node.restart().await;
     let (status, a) = ask(at, "POST", path, "acme", event(2).as_bytes()).await;
     assert_eq!((status, a["next_seq"].as_u64()), (200, Some(2)), "{a}");
     // (another door took the thread over: one that says its offset is sent again, one that does
@@ -2810,12 +2698,8 @@ async fn a_post_after_the_thread_s_node_restarted_is_stored() {
 
 #[tokio::test]
 async fn an_owner_reads_its_claim_s_log() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let mut node = one_node().start().await;
+    let node_at = node.addr();
     let (door, at, counted) = door_counted(node_at, |_| {}).await;
     let s = "/v1/streams/acme/j";
     let epoch = |c: &serde_json::Value| format!("leader0-owner-epoch: {}\r\n", c["epoch"]);
@@ -2887,7 +2771,7 @@ async fn an_owner_reads_its_claim_s_log() {
     // a node that restarted holds no owner it held: the claim is to be made again, by a read's
     // answer and by an append's
     let (_, c3) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
-    let node = restarted(node, node_at, dir.path()).await;
+    node.restart().await;
     let (status, r) = read(at, epoch(&c3), "").await;
     assert_eq!((status, r["code"].as_str()), (409, Some("reclaim")), "{r}");
     // (let go of: A2A's writes go on as the owner held, and tried this one again to the last)
@@ -2899,7 +2783,7 @@ async fn an_owner_reads_its_claim_s_log() {
     let (_, c3) = ask(at, "POST", &format!("{s}/claim"), "acme", b"").await;
     let (status, a) = ask_with(at, "POST", &events, "acme", &epoch(&c3), b"one").await;
     assert_eq!(status, 200, "{a}");
-    node.shutdown().await;
+    node.stop().await;
     let (status, r) = read(at, epoch(&c3), "").await;
     assert_eq!(
         (status, r["code"].as_str()),
@@ -2917,12 +2801,8 @@ async fn an_owner_reads_its_claim_s_log() {
 /// more, or for as long as it said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_s_appends_and_reads_on_its_behalf_keep_the_door_s_rules() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (door, http, counted) = door_counted(node_at, |h| {
         (h.admitted, h.body_timeout) = (Meter::new(1 << 20), Duration::from_millis(50));
     })
@@ -3086,7 +2966,7 @@ async fn a_tenant_s_appends_and_reads_on_its_behalf_keep_the_door_s_rules() {
 /// is stored, as the next message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tail_sends_what_is_stored_and_then_each_new_event() {
-    let (at, _node, _dir) = door(|d| d.keep_alive = Duration::from_secs(30)).await;
+    let (at, _node) = door(|d| d.keep_alive = Duration::from_secs(30)).await;
     let events = "/v1/streams/acme/quiet/events";
     assert_eq!(ask(at, "POST", events, "acme", b"first").await.0, 200);
     let (mut s, mut got) = tail(at, "data:", 1).await;
@@ -3130,8 +3010,8 @@ const SECRET: [u8; 32] = [7; 32];
 /// week. Only a tenant that reads a stream shares it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_share_link_reads_and_tails_its_stream_alone() {
-    let (_, node, _dir) = door(|_| {}).await;
-    let node_at = node.cfg.listen_tcp.unwrap();
+    let (_, node) = door(|_| {}).await;
+    let node_at = node.addr();
     let (_door, at, counted) =
         door_counted(node_at, |h| h.share_secret = Some(SECRET.to_vec())).await;
     for (stream, body) in [("acme/s1", "one"), ("acme/s10", "ten")] {
@@ -3406,7 +3286,7 @@ async fn tail_shared(
 /// end, saying why, once it has, not follow the stream for as long as it stays open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tail_by_a_share_link_ends_when_the_link_expires() {
-    let (at, _node, _dir) = door(|h| {
+    let (at, _node) = door(|h| {
         (h.share_secret, h.keep_alive) = (Some(SECRET.to_vec()), Duration::from_millis(100));
     })
     .await;
@@ -3441,7 +3321,7 @@ async fn a_tail_by_a_share_link_ends_when_the_link_expires() {
 /// still tails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_link_s_tails_take_no_place_of_its_tenant_s() {
-    let (at, _node, _dir) = door(|h| h.share_secret = Some(SECRET.to_vec())).await;
+    let (at, _node) = door(|h| h.share_secret = Some(SECRET.to_vec())).await;
     let (status, given) = ask(at, "POST", "/v1/streams/acme/quiet/share", "acme", b"").await;
     assert_eq!(status, 200, "{given}");
     let share = given["share"].as_str().unwrap().to_string();
@@ -3483,7 +3363,7 @@ async fn a_link_s_tails_take_no_place_of_its_tenant_s() {
 /// with no token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_page_of_a_listed_origin_calls_the_door_and_another_does_not() {
-    let (at, _node, _dir) = door(|h| h.cors_origins = vec!["https://app.example".into()]).await;
+    let (at, _node) = door(|h| h.cors_origins = vec!["https://app.example".into()]).await;
     let (listed, other) = (
         "origin: https://app.example\r\n",
         "origin: https://evil.example\r\n",
@@ -3530,7 +3410,7 @@ async fn a_page_of_a_listed_origin_calls_the_door_and_another_does_not() {
     assert!(got.contains("vary: origin"), "{got}");
     // `*` lets any page call it, and says `*`: never a page's origin given back, which a
     // browser would take with credentials (failed first: the origin came back)
-    let (any, _node, _dir) = door(|h| h.cors_origins = vec!["*".into()]).await;
+    let (any, _node) = door(|h| h.cors_origins = vec!["*".into()]).await;
     let got = raw(any, "OPTIONS", "/v1/streams", other).await;
     assert!(
         got.starts_with("HTTP/1.1 204") && got.contains("access-control-allow-origin: *\r\n"),
@@ -3629,7 +3509,7 @@ async fn tail_of(at: SocketAddr, stream: &str, until: &str, times: usize) -> (Tc
 /// again and again, as a comment a client's parser passes over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tail_with_nothing_to_send_says_so_as_often_as_its_keep_alive() {
-    let (at, _node, _dir) = door(|d| d.keep_alive = Duration::from_millis(50)).await;
+    let (at, _node) = door(|d| d.keep_alive = Duration::from_millis(50)).await;
     let (_s, got) = tail(at, ": nothing new\n\n", 3).await;
     assert!(got.starts_with("HTTP/1.1 200"), "{got}");
     assert!(got.contains("content-type: text/event-stream"), "{got}");
@@ -3641,8 +3521,8 @@ async fn a_tail_with_nothing_to_send_says_so_as_often_as_its_keep_alive() {
 /// of an empty stream answered an empty page after its 20 s, its event posted meanwhile).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_append_between_a_wait_s_read_and_its_feed_ends_the_wait() {
-    let (_at, node, _dir) = door(|_| {}).await;
-    let (http, at) = door_to(node.cfg.listen_tcp.unwrap(), |_| {}).await;
+    let (_at, node) = door(|_| {}).await;
+    let (http, at) = door_to(node.addr(), |_| {}).await;
     let tenant = http.tenants[0].clone();
     for (stream, before) in [("acme/empty", false), ("acme/some", true)] {
         let path = format!("/v1/streams/{stream}/events");
@@ -3673,7 +3553,7 @@ async fn an_append_between_a_wait_s_read_and_its_feed_ends_the_wait() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tail_ends_at_its_lifetime_and_its_last_id_goes_on_from_there() {
     let life = Duration::from_millis(800);
-    let (at, _node, _dir) =
+    let (at, _node) =
         door(|d| (d.tail_max, d.keep_alive) = (Some(life), Duration::from_millis(100))).await;
     let post = |body: &'static str| async move {
         let path = "/v1/streams/acme/life/events";
@@ -3763,8 +3643,8 @@ fn a_tail_lives_an_hour_unless_the_config_says_otherwise() {
 /// then, which a busy machine lets the door run ahead of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tail_behind_an_event_that_never_completes_waits_and_says_nothing_is_new() {
-    let (_at, node, _dir) = door(|_| {}).await;
-    let (via, relay) = relay(node.cfg.listen_tcp.unwrap()).await;
+    let (_at, node) = door(|_| {}).await;
+    let (via, relay) = relay(node.addr()).await;
     let (_door, at) = door_to(via, |d| d.keep_alive = Duration::from_millis(100)).await;
     let log = leader0_wire::proto::LogId {
         stream: "acme/quiet".into(),
@@ -3775,7 +3655,7 @@ async fn a_tail_behind_an_event_that_never_completes_waits_and_says_nothing_is_n
         .next()
         .unwrap();
     let b = leader0_wire::proto::Batch::encode(&log, 0, &[(0, &first[..])]).unwrap();
-    assert!(node.append(1, b).await.is_success());
+    crate::testkit::store(&node, &b).await;
     let (mut s, mut got) = tail(at, ": nothing new\n\n", 5).await;
     // the node goes: the tail's next read fails, it says so and ends, and opens no feed
     relay.abort();
@@ -3791,7 +3671,7 @@ async fn a_tail_behind_an_event_that_never_completes_waits_and_says_nothing_is_n
         got.matches("data:"),
     );
     assert_eq!(events.count(), 1, "the error alone: {got}");
-    let feeds = node.metrics();
+    let feeds = node.metrics().await;
     let feeds = feeds
         .lines()
         .find(|l| l.starts_with("leader0_requests_total{kind=\"subscribe\",outcome=\"ok\"}"));
@@ -3807,7 +3687,7 @@ async fn a_tail_behind_an_event_that_never_completes_waits_and_says_nothing_is_n
 /// a tail whose client has gone must give its place to the next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tail_past_the_door_s_bound_is_refused_until_one_closes() {
-    let (at, _node, _dir) = door(|d| {
+    let (at, _node) = door(|d| {
         d.tails = Arc::new(Semaphore::new(1));
         d.keep_alive = Duration::from_millis(50);
     })
@@ -3838,7 +3718,7 @@ async fn a_tail_past_the_door_s_bound_is_refused_until_one_closes() {
 /// place while it reads, so that digests are bounded as tails are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_digest_reads_a_bounded_prefix_and_holds_a_tail_s_place() {
-    let (at, _node, _dir) = door(|d| {
+    let (at, _node) = door(|d| {
         d.digest_bytes = 1;
         d.tails = Arc::new(Semaphore::new(1));
         d.keep_alive = Duration::from_millis(50);
@@ -3881,12 +3761,8 @@ async fn a_digest_reads_a_bounded_prefix_and_holds_a_tail_s_place() {
 /// metered to none, so a tenant is not billed twice for one span.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_door_s_own_append_is_stored_and_metered_to_no_tenant() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, node_at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(node_at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
+    let node = one_node().start().await;
+    let node_at = node.addr();
     let (door, _at, counted) =
         crate::testkit::door_counted(node_at, crate::NO_PRODUCTS, |_| {}).await;
     door.append_own("_route/acme/0", Bytes::from_static(b"\x0a\x01x"))

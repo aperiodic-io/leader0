@@ -8,37 +8,49 @@ use crate::admit::{self, testing::Counted};
 use crate::frames::Shared;
 use crate::http::{Http, Key, Products, Tenant};
 use anyhow::Result;
-use leader0_node::node::NodeConfig;
-pub use leader0_node_agents::Node;
+pub use leader0_testkit::{Node, node as one_node};
+use leader0_wire::proto::{
+    ControlResp, Hello, Kind, PEER_PROTOCOL, encode_append, parse_frame_ack,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// A node alone, with the default settings but small segments. The default's 1 GiB is
-/// zero-filled at open and again by the spare preallocator: 2 GiB of writes per test, and
-/// on a disk shared with the other tests' nodes this node's appends and commits wait
-/// behind theirs, past an append's deadline (30 s seen in CI).
-pub fn one_node(dir: &std::path::Path) -> NodeConfig {
-    let mut node = NodeConfig::single(0, "d0", dir.into(), "tok".into());
-    node.segment_size = 1 << 20;
-    node
+/// A door to one node, changed by `change` before it listens.
+pub async fn door(products: Products, change: impl FnOnce(&mut Http)) -> (SocketAddr, Node) {
+    let node = one_node().start().await;
+    let (http, at) = door_to(node.addr(), products, change).await;
+    drop(http);
+    (at, node)
 }
 
-/// A door to one node, changed by `change` before it listens.
-pub async fn door(
-    products: Products,
-    change: impl FnOnce(&mut Http),
-) -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, at) = leader0_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(at);
-    let node = Node::open_as(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
-    let (http, at) = door_to(at, products, change).await;
-    drop(http);
-    (at, node, dir)
+/// What `node` answers another node of its cluster that asks it `q`: what only a peer may.
+pub async fn as_peer(node: &Node, q: &leader0_wire::proto::Control) -> ControlResp {
+    let t = std::time::Duration::from_secs(10);
+    let peer = leader0_wire::transport::connect(&node.url().parse().unwrap(), t).await;
+    let (peer, hello) = (
+        peer.unwrap(),
+        Hello {
+            token: leader0_testkit::TOKEN.into(),
+            node_id: Some(1),
+            incarnation: None,
+            protocol: Some(PEER_PROTOCOL),
+        },
+    );
+    let hello = serde_json::to_vec(&hello).unwrap().into();
+    peer.call(Kind::Hello, hello, t).await.unwrap();
+    let q = serde_json::to_vec(q).unwrap().into();
+    let said = peer.call(Kind::Control, q, t).await.unwrap();
+    ControlResp::decode(&said.body).unwrap()
+}
+
+/// Has `node` store `batch` as it is, past any door: what a door's own client would not send.
+pub async fn store(node: &Node, batch: &bytes::Bytes) {
+    let (mesh, append) = (node.client(), encode_append(1, batch));
+    let said = mesh.mesh().raw(0, Kind::Append, append).await.unwrap();
+    let ack = parse_frame_ack(&said).unwrap();
+    assert!(ack.is_success(), "{ack:?}");
 }
 
 /// The door's `i`th tenant of its config.

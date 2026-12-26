@@ -408,7 +408,8 @@ side refuses the other's by name: a hello answer below 18
 (`proto::props::a_hello_answer_older_than_this_release_is_refused_naming_it`,
 `proto::props::a_hello_answer_says_its_peer_protocol_and_one_below_this_one_s_is_refused`,
 `model_replicate_many::a_peer_whose_hello_says_an_older_protocol_is_refused_naming_it`,
-`model_append_many::a_node_whose_hello_says_an_older_protocol_is_refused_naming_it`, the Go
+`model_append_many::a_node_whose_hello_says_an_older_protocol_is_refused_naming_it` (and logged
+once, not at every dial: `a_node_of_an_older_protocol_is_logged_once_until_that_changes`), the Go
 SDK's `TestANodeWhoseHelloSaysAnOlderProtocolIsRefusedNamingIt`), and a hello that says one
 below 18, at a node and at a gateway (`hello_protocol`:
 `model_append_many::a_hello_of_a_protocol_older_than_this_node_takes_is_refused_naming_both`, failed

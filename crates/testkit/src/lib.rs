@@ -21,6 +21,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
 
 /// The one-node binary with every stream class a test asks for (the agents' build).
 const BIN: &str = "leader0-node-single-agents";
@@ -67,13 +69,10 @@ impl Builder {
     pub async fn start(mut self) -> Node {
         let bin = bin();
         let dir = tempfile::tempdir().unwrap();
-        // (held for the node's life: bound and not listening, so no other test is given the port,
-        // also while the node restarts)
-        let held = tokio::net::TcpSocket::new_v4().unwrap();
-        held.set_reuseaddr(true).unwrap();
-        held.bind(([127, 0, 0, 1], 0).into()).unwrap();
-        let at = held.local_addr().unwrap();
+        // (held for the node's life, also while it restarts)
+        let [(held, at), (held_metrics, metrics_at)] = [reserve(), reserve()];
         self.0["listen_tcp"] = json!(at);
+        self.0["listen_metrics"] = json!(metrics_at);
         self.0["data_dir"] = json!(dir.path().join("data"));
         std::fs::write(dir.path().join("node.json"), self.0.to_string()).unwrap();
         let mut node = Node {
@@ -81,7 +80,8 @@ impl Builder {
             at,
             bin,
             dir,
-            _held: held,
+            metrics_at,
+            _held: [held, held_metrics],
         };
         node.restart().await;
         node
@@ -94,7 +94,18 @@ pub struct Node {
     at: SocketAddr,
     bin: PathBuf,
     dir: tempfile::TempDir,
-    _held: tokio::net::TcpSocket,
+    metrics_at: SocketAddr,
+    _held: [TcpSocket; 2],
+}
+
+/// A port of this machine that no other test is given while the socket is held: bound, and not
+/// listening, so a call to it is refused until a node binds it too.
+pub fn reserve() -> (TcpSocket, SocketAddr) {
+    let held = TcpSocket::new_v4().unwrap();
+    held.set_reuseaddr(true).unwrap();
+    held.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let at = held.local_addr().unwrap();
+    (held, at)
 }
 
 impl Node {
@@ -111,6 +122,17 @@ impl Node {
     /// A client of it, with its token.
     pub fn client(&self) -> leader0_client::Client {
         leader0_client::Client::connect(&[self.url()], TOKEN).unwrap()
+    }
+
+    /// What it says at `/metrics`.
+    pub async fn metrics(&self) -> String {
+        let mut s = TcpStream::connect(self.metrics_at).await.unwrap();
+        s.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut said = String::new();
+        s.read_to_string(&mut said).await.unwrap();
+        let (head, body) = said.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains(" 200 "), "{head}");
+        body.into()
     }
 
     /// Its process, while it runs.
@@ -171,7 +193,7 @@ impl Node {
         let child = spawn(cmd).unwrap_or_else(|e| panic!("start {}: {e}", self.bin.display()));
         let child = self.child.insert(child);
         let listens = async {
-            while tokio::net::TcpStream::connect(self.at).await.is_err() {
+            while TcpStream::connect(self.at).await.is_err() {
                 if let Some(status) = child.try_wait().unwrap() {
                     return Err(status);
                 }

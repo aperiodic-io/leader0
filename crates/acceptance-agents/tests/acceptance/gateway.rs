@@ -334,3 +334,60 @@ pub async fn gateway_with_router(w: &mut Mesh, tenant: String) {
     });
     proxy::start_with(w, &cfg);
 }
+
+/// A stand-in at a node's address, until it is dropped.
+#[derive(Default)]
+pub struct StandIn(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|t| t.abort());
+    }
+}
+
+/// A node of a release before: it answers a hello with its protocol, and nothing else.
+#[when(regex = r"^a node that says peer protocol (\d+) takes the place of node (\d+)$")]
+pub async fn old_node(w: &mut Mesh, protocol: u32, i: usize) {
+    use leader0_wire::proto::{Frame, Kind};
+    use tokio::io::AsyncWriteExt;
+    w.kill(i);
+    let at = w.addrs[i].to_string();
+    let at: std::net::SocketAddr = at.strip_prefix("tcp://").unwrap().parse().unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(at).unwrap();
+    let l = socket.listen(64).unwrap();
+    let node = tokio::spawn(async move {
+        let mut open = tokio::task::JoinSet::new();
+        while let Ok((mut c, _)) = l.accept().await {
+            open.spawn(async move {
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut c, &mut buf).await {
+                    if f.kind == Kind::Hello {
+                        let says = protocol.to_le_bytes().to_vec();
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(Kind::Hello, f.req_id, says.into()).encode_into(&mut out);
+                        c.write_all(&out).await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    w.ext.get::<StandIn>().0 = Some(node);
+}
+
+#[when(regex = r"^node (\d+) is back in its place$")]
+pub async fn node_back(w: &mut Mesh, i: usize) {
+    let old = w.ext.get::<StandIn>().0.take().unwrap();
+    old.abort();
+    let _ = old.await;
+    w.start(i);
+    w.wait_ready(i).await;
+}
+
+#[then(regex = r#"^an event of tenant "(\w+)" for stream "([\w/-]+)" is answered (\d+)$"#)]
+pub async fn event_answered(w: &mut Mesh, tenant: String, stream: String, status: u16) {
+    let path = format!("/v1/streams/{stream}/events");
+    let (got, said) = curl(w, &tenant, &["-X", "POST", "--data-binary", "x"], &path);
+    assert_eq!(got, status, "{said}");
+}
