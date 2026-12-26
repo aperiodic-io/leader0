@@ -268,11 +268,16 @@ impl Link {
         }
     }
 
-    /// An append answered in `rtt` (`hedge`): an average that moves an eighth of the way.
+    /// An append answered in `rtt` (`hedge`): an average that moves an eighth of the way, to
+    /// twice itself at the most: an ack may be late for a reason of its batch's own (a gap
+    /// behind it), not of the node's.
     fn answered_in(&self, rtt: Duration) {
         let us = rtt.as_micros() as u64;
         let old = self.srtt_us.load(Ordering::Relaxed);
-        let new = if old == 0 { us } else { old - old / 8 + us / 8 };
+        let new = match old {
+            0 => us,
+            _ => old - old / 8 + us.min(2 * old) / 8,
+        };
         self.srtt_us.store(new, Ordering::Relaxed);
     }
 }
@@ -2108,6 +2113,24 @@ mod props {
         assert!(!learnt(&[Unknown]));
         assert!(!learnt(&[Ok, Unknown]));
         assert!(learnt(&[Ok, Duplicate]));
+    }
+
+    /// Why: a node answers a batch behind a gap only once the gap is filled, so its ack can be
+    /// seconds late. One such ack must not make every later hedge wait that long, while a node
+    /// that did slow down is still learnt within some appends.
+    #[test]
+    fn one_late_ack_moves_the_round_trip_little_and_a_slowdown_is_still_learnt() {
+        let client = MeshClient::new(vec!["tcp://127.0.0.1:1".parse().unwrap()], String::new());
+        let link = client.unwrap().links.read()[0].clone();
+        let ms = Duration::from_millis;
+        let srtt = || Duration::from_micros(link.srtt_us.load(Ordering::Relaxed));
+        link.answered_in(ms(10));
+        link.answered_in(ms(10_000));
+        assert!(srtt() < ms(15), "{:?}", srtt());
+        for _ in 0..60 {
+            link.answered_in(ms(100));
+        }
+        assert!(srtt() > ms(80), "{:?}", srtt());
     }
 
     /// Why: a round is as many attempts that settled nothing as there are nodes, however many

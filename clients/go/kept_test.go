@@ -375,7 +375,7 @@ func TestABatchHeldKeepsItsProducersCopies(t *testing.T) {
 	if err := p.Flush(context.Background()); err != nil || p.gate.held == nil {
 		t.Fatalf("not held: %v", err)
 	}
-	p.gate.answered(cl, nil, make(chan error, 1))
+	p.gate.answered(cl, p.gate.epoch, nil, make(chan error, 1))
 	if got := <-copies; got != 2 {
 		t.Fatalf("a batch held sent with %d copies", got)
 	}
