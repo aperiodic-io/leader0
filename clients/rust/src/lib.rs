@@ -7011,20 +7011,43 @@ mod model_send_order {
     /// frame by frame.
     async fn recording(delay: std::time::Duration) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
         let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        (one_of(delay, got.clone(), true).await, got)
+        (
+            one_of(delay, got.clone(), says(&[(0, "")], None)).await,
+            got,
+        )
     }
 
-    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is, or not.
+    /// A node's answer to where a stream is: the nodes (id, address), and whom it follows.
+    type Says = Arc<parking_lot::Mutex<Bytes>>;
+
+    fn says(nodes: &[(u32, &str)], follows: Option<proto::Follows>) -> Says {
+        let nodes = nodes.iter().map(|&(id, addr)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.into(),
+            group: None,
+        });
+        let r = ControlResp::Nodes {
+            nodes: nodes.collect(),
+            dedup: None,
+            earlier: 0,
+            follows,
+        };
+        let body = serde_json::to_vec(&r).unwrap();
+        Arc::new(parking_lot::Mutex::new(body.into()))
+    }
+
+    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is.
     async fn one_of(
         delay: std::time::Duration,
         g: Arc<parking_lot::Mutex<Vec<u64>>>,
-        says: bool,
+        says: Says,
     ) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((c, _)) = l.accept().await {
-                let g = g.clone();
+                let (g, says) = (g.clone(), says.clone());
                 tokio::spawn(async move {
                     let (mut r, w) = c.into_split();
                     let w = Arc::new(tokio::sync::Mutex::new(w));
@@ -7071,23 +7094,7 @@ mod model_send_order {
                                 });
                                 continue;
                             }
-                            _ if !says => Frame::new(Kind::ControlResp, f.req_id, "null".into()),
-                            _ => {
-                                let m = Member {
-                                    id: 0,
-                                    domain: String::new(),
-                                    addr: String::new(),
-                                    group: None,
-                                };
-                                let r = ControlResp::Nodes {
-                                    nodes: vec![m],
-                                    dedup: None,
-                                    earlier: 0,
-                                    follows: None,
-                                };
-                                let body = serde_json::to_vec(&r).unwrap();
-                                Frame::new(Kind::ControlResp, f.req_id, body.into())
-                            }
+                            _ => Frame::new(Kind::ControlResp, f.req_id, says.lock().clone()),
                         };
                         let mut b = bytes::BytesMut::new();
                         out.encode_into(&mut b);
@@ -7158,14 +7165,58 @@ mod model_send_order {
         tokio::time::timeout(wait, p.stored()).await.expect("told")
     }
 
+    /// Why (R21, rules 1 and 6): where nodes name their leader, a producer starts at the node they
+    /// list first, whatever its writer, and asked again for another reason they do not move it.
+    #[tokio::test]
+    async fn a_producers_home_is_the_node_listed_first_and_no_later_list_moves_it() {
+        let new = || Arc::new(parking_lot::Mutex::new(vec![]));
+        let (at_a, at_b) = (new(), new());
+        let (say_a, say_b) = (says(&[], None), says(&[], None));
+        let zero = std::time::Duration::ZERO;
+        let a = one_of(zero, at_a.clone(), say_a.clone()).await;
+        let b = one_of(zero, at_b.clone(), say_b.clone()).await;
+        let leader = |leader| {
+            Some(proto::Follows {
+                leader: Some(leader),
+                term: 1,
+            })
+        };
+        let lists = |first: u32| {
+            for (say, me) in [(&say_a, 1), (&say_b, 2)] {
+                let mut nodes = [(1, a.as_str()), (2, b.as_str())];
+                nodes[me - 1].1 = "";
+                nodes.sort_by_key(|n| n.0 != first);
+                *say.lock() = says(&nodes, leader(first)).lock().clone();
+            }
+        };
+        lists(2);
+        let client = Client::connect(&[a.as_str(), b.as_str()], "tok").unwrap();
+        for w in 0..16u64 {
+            lists(2);
+            let mut p = client.producer_at("s", &format!("w{w}"), 1, 0);
+            p.send(7, b"", b"x");
+            p.sync().await.unwrap();
+            lists(1);
+            p.moved
+                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
+            p.send(8, b"", b"y");
+            p.sync().await.unwrap();
+            assert_eq!(
+                (at_a.lock().len(), at_b.lock().len()),
+                (0, 2 * (w as usize + 1))
+            );
+        }
+    }
+
     /// Why: a batch's second node may say it held the batch before the first, slow, says it
     /// stored it. Its producer goes on at once, and `stored` waits for the first's answer.
     #[tokio::test]
     async fn a_batch_a_slow_node_stored_counts_once_that_node_says_so() {
         let late = std::time::Duration::from_millis(500);
         let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        let slow = one_of(late, got.clone(), false).await;
-        let quick = one_of(std::time::Duration::ZERO, got.clone(), false).await;
+        let none = || Arc::new(parking_lot::Mutex::new("null".into()));
+        let slow = one_of(late, got.clone(), none()).await;
+        let quick = one_of(std::time::Duration::ZERO, got.clone(), none()).await;
         let client = Client::connect(&[slow.as_str(), quick.as_str()], "tok").unwrap();
         let mut streams = (0..).map(|i| i.to_string());
         let s = streams.find(|s| client.preferred(s) == 0).unwrap();

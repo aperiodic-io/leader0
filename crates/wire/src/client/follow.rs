@@ -1030,6 +1030,85 @@ mod model_follow {
         });
     }
 
+    /// Why: after a move the turn may come to the node that has just failed: it is not its own
+    /// next, or the appends would wait there once more.
+    #[test]
+    fn a_home_that_fails_is_not_the_next_in_its_own_turn() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.new_home(0);
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            let one = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!((one.1.unwrap().node, home.node()), (1, 1));
+            k.nodes[1].slow.store(10_000, Ordering::Relaxed);
+            let one = start(&c, &home, 0, 1).await;
+            ms(5).await;
+            set(&k.nodes[1].dead);
+            let (took, r) = one.await.unwrap();
+            assert_eq!(r.unwrap().node, 2);
+            assert!(took < Duration::from_millis(20), "{took:?}");
+        });
+    }
+
+    /// Why: a home may be left before its dial has begun, or while it is out: that dial's end is
+    /// then no word on the home the appends have now, which stays, and is sent them once.
+    #[test]
+    fn a_dial_of_a_home_left_meanwhile_moves_nothing() {
+        for begun in [false, true] {
+            paused().block_on(async {
+                let k = Cluster::start(3).await;
+                let mut c = MeshClient::new(k.addrs.clone(), String::new()).unwrap();
+                Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_secs(3600);
+                c.nodes_of("s", 1).await.unwrap();
+                set(&k.nodes[0].frozen);
+                k.elect(&[1, 2], 1, 2);
+                let (home, f) = (c.new_home(0), c.follower());
+                let waits = f.begin(&home, encode_append(1, &batch(0, 0)), true);
+                if !begun {
+                    let mut g = home.0.lock();
+                    f.next(&mut g);
+                    f.send(&home, &mut g);
+                }
+                ms(5 * 1500).await; // (well past the end of node 0's dial)
+                assert_eq!((home.node(), home.0.lock().count), (1, 1), "begun: {begun}");
+                assert_eq!((k.sent(1), k.sent(2)), (vec![(0, 0)], vec![]));
+                drop(waits);
+            });
+        }
+    }
+
+    /// Why: where no node names a leader, a home that refuses its dial stays the home, and what
+    /// waits there is given back at once for its own attempts to take on.
+    #[test]
+    fn a_refused_dial_where_none_leads_gives_the_appends_back() {
+        paused().block_on(async {
+            let c = MeshClient::new(vec![frozen_addr(), frozen_addr()], String::new()).unwrap();
+            let home = c.new_home(0);
+            let waits = c
+                .follower()
+                .begin(&home, encode_append(1, &batch(0, 0)), true);
+            let told = tokio::time::timeout(Duration::from_millis(500), waits.sent()).await;
+            assert!(told.is_ok(), "not given back");
+            assert_eq!(home.node(), 0);
+            assert!(home.0.lock().out.values().all(|o| !o.due), "sent later too");
+        });
+    }
+
+    /// Why: an append's error is told as the node gave it, its causes with it: that its home was
+    /// gone is only for the home to know.
+    #[test]
+    fn an_append_whose_home_is_gone_says_its_error_as_it_was() {
+        let e = || {
+            anyhow::anyhow!("reset by peer")
+                .context("sending")
+                .context("node 1")
+        };
+        let gone = anyhow::Error::from(Gone(e()));
+        assert_eq!(format!("{gone:#}"), format!("{:#}", e()));
+    }
+
     /// Why: a node cut off from the others answers clients: what says that it no longer serves is
     /// whom it follows.
     #[test]
