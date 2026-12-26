@@ -1,1 +1,1 @@
-- `append_many` of the Python, C and C++ SDKs retries what did not settle in each log's sequence order. Batches of one log given out of order could use the whole append deadline waiting for a batch that was not sent yet.
+- `append_many` of the Python, C and C++ SDKs retries what did not settle in each log's sequence order, the logs in the order the caller first names them. Batches of one log given out of order could use the whole append deadline waiting for a batch that was not sent yet.

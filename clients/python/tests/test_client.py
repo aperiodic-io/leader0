@@ -226,6 +226,32 @@ def test_append_many_goes_as_one_frame_a_node_an_ack_each() -> None:
     run(go)
 
 
+def test_append_many_retries_logs_in_the_caller_s_order() -> None:
+    """Why: the retries share one deadline. A log stuck at a gap, sorted ahead by its name,
+    would use it up before a log the caller listed first is tried again."""
+
+    async def go() -> None:
+        tried = 0
+
+        def handler(n: FakeNode, k: int, b: bytes) -> Reply:
+            nonlocal tried
+            if k == codec.K_APPEND_MANY:
+                return [(codec.K_ACK, ack(3)[1] * 2)]
+            if k != codec.K_APPEND:
+                return acks_ok(n, k, b)
+            if codec.decode_batch(b[1:]).writer == "a":
+                return [ack(3)]
+            tried += 1
+            return [ack(0 if tried > 3 else 3)]
+
+        ns = await nodes(2, handler)
+        async with client(ns) as c:
+            out = await c.append_many([BatchIn("s", "z", 1, 0, EV), BatchIn("s", "a", 1, 5, EV)])
+            assert out[0] is None and isinstance(out[1], errors.OutcomeUnknown)
+
+    run(go)
+
+
 def test_append_many_retries_a_log_s_batches_in_its_order() -> None:
     """Why: a node answers a batch behind a gap with no ack until the one before it is stored.
     Retrying what did not settle in the caller's order spent the whole deadline on such a batch
