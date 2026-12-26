@@ -2087,8 +2087,12 @@ func (p *Producer) finish(err error) (bool, error) {
 
 // leaveEpoch, after a refusal: the younger batches of its epoch are told refused without their
 // answers (a node answers a batch behind a gap only once the gap is filled), the one held is
-// never sent, and what is unanswered holds no batch of the next epoch back.
+// never sent, and what is unanswered holds no batch of the next epoch back. Not while one
+// carries dedup ids: the producer waits for their answers, as before.
 func (p *Producer) leaveEpoch() {
+	if slices.ContainsFunc(p.inFlight, func(f flight) bool { return len(f.ids) > 0 }) {
+		return
+	}
 	p.gate.mu.Lock()
 	p.gate.epoch++
 	p.gate.busy, p.gate.held = 0, nil

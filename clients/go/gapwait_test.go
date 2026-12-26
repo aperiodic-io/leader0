@@ -55,3 +55,39 @@ func TestARefusalDoesNotWaitForTheYoungerBatchesOfItsEpoch(t *testing.T) {
 		t.Fatalf("the last sent is not of the new epoch: %v", err)
 	}
 }
+
+// Why: a producer whose younger batches carry dedup ids keeps waiting after a refusal, as before.
+func TestARefusalWaitsForTheYoungerBatchesThatCarryDedupIds(t *testing.T) {
+	var n atomic.Int32
+	stored := make(chan struct{})
+	p, _ := faked(t, func([]byte) error {
+		switch n.Add(1) {
+		case 1:
+			time.Sleep(50 * time.Millisecond)
+			return ErrRefused
+		case 2:
+			<-stored
+		}
+		return nil
+	})
+	ctx := context.Background()
+	big := make([]byte, MaxBatchBytes/2+1)
+	for _, id := range []string{"x", "y"} {
+		p.Send(1, []byte(id), big)
+		if err := p.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.Sync(ctx); !errors.Is(err, ErrRefused) {
+		t.Fatalf("want the refusal, got %v", err)
+	}
+	soon, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := p.Sync(soon); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("told before its answer: %v", err)
+	}
+	close(stored)
+	if err := p.Sync(ctx); !errors.Is(err, ErrRefused) {
+		t.Fatalf("want it refused, got %v", err)
+	}
+}
