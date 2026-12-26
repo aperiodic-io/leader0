@@ -27,6 +27,8 @@ enum Fault {
     Cut { done: bool },
     /// The head and half of the body, then closes.
     Half,
+    /// `Half`, of an answer with no `ETag`.
+    UntaggedHalf,
     /// Answers this, whatever was asked.
     Say(u16, Vec<(&'static str, String)>, String),
 }
@@ -330,6 +332,11 @@ async fn serve(fake: Arc<Mutex<Fake>>, mut c: TcpStream) {
                         return;
                     }
                     Some(Fault::Half) => (f.does(&asked), true),
+                    Some(Fault::UntaggedHalf) => {
+                        let mut said = f.does(&asked);
+                        said.headers.retain(|(n, _)| *n != "ETag");
+                        (said, true)
+                    }
                     Some(Fault::Say(status, headers, body)) => (
                         Said {
                             status,
@@ -861,6 +868,88 @@ async fn a_body_cut_short_is_read_again_from_the_same_object() {
     assert!(got.bytes().await.is_err());
 }
 
+/// Why: the read of a large object ends only as the whole of it or an error, however the
+/// answers after a cut go wrong.
+#[tokio::test]
+async fn a_read_again_that_goes_wrong_ends_whole_or_in_an_error() {
+    let server = Server::start().await;
+    let store = server.store();
+    let tag = put(&store, "a", b"0123456789", PutMode::Overwrite)
+        .await
+        .unwrap()
+        .e_tag
+        .unwrap();
+    let rest = |range: &str, body: &str| {
+        let headers = vec![("ETag", tag.clone()), ("Content-Range", range.to_string())];
+        Fault::Say(206, headers, body.to_string())
+    };
+    // fewer bytes than were asked for, with nothing cut: the rest is asked for again
+    server.fail([Fault::Half, rest("bytes 5-9/10", "56")]);
+    let got = store.get(&path("a")).await.unwrap();
+    assert_eq!(&got.bytes().await.unwrap()[..], b"0123456789");
+    // another part than the one asked for
+    server.fail([Fault::Half, rest("bytes 4-9/10", "456789")]);
+    let got = store.get(&path("a")).await.unwrap();
+    assert!(got.bytes().await.is_err());
+    // with no ETag there is no asking for the same object's rest
+    server.fail([Fault::UntaggedHalf]);
+    let got = store.get(&path("a")).await.unwrap();
+    assert!(got.bytes().await.is_err());
+    assert_eq!(server.requests(), 1);
+}
+
+/// Why: what was never sent is safe to send again, a conditional PUT too, and a request ends
+/// within its time budget.
+#[tokio::test]
+async fn a_request_that_cannot_be_sent_is_tried_again_within_its_budget() {
+    let gone = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let server = Server::start().await;
+    let mut options = server.options();
+    options.insert("aws_endpoint".into(), format!("http://127.0.0.1:{gone}"));
+    let store = S3::open("bucket", [], &options).unwrap().retrying(Retry {
+        attempts: 3,
+        budget: Duration::from_secs(20),
+        first: Duration::from_millis(1),
+        most: Duration::from_millis(2),
+    });
+    let e = put(&store, "a", b"x", PutMode::Create).await;
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains("not sent") && !e.contains("not known"), "{e}");
+    // no attempt that would end past the budget
+    let store = server.store().retrying(Retry {
+        attempts: 100,
+        budget: Duration::from_millis(1),
+        first: Duration::from_secs(5),
+        most: Duration::from_secs(5),
+    });
+    server.fail([Fault::Refuse(503, "SlowDown")]);
+    assert_eq!(kind(&store.get(&path("a")).await), "failed");
+    assert_eq!(server.requests(), 1);
+}
+
+/// Why: a setting read as other than it says sends the node's data elsewhere.
+#[test]
+fn an_endpoint_is_read_or_refused() {
+    let open = |more: (&str, &str)| {
+        let o: BTreeMap<String, String> = [
+            ("aws_access_key_id", KEY_ID),
+            ("aws_secret_access_key", SECRET),
+            more,
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        S3::open_with("bucket", [], &o, &|_| None)
+    };
+    let store = open(("aws_endpoint", "https://[::1]:9000")).unwrap();
+    assert!(format!("{store:?}").contains("::1"), "{store:?}");
+    assert!(open(("aws_endpoint", "https://[::1:9000")).is_err());
+    assert!(open(("aws_virtual_hosted_style_request", "maybe")).is_err());
+}
+
 /// Why: an operator reads the error: one that says refused, or not sent, of a write an earlier
 /// attempt may have done misleads.
 #[tokio::test]
@@ -991,6 +1080,7 @@ async fn a_list_that_cannot_be_trusted_is_refused() {
         format!("{done}<NextContinuationToken>t</NextContinuationToken>"),
         format!("{done}<Contents></Contents>"),
         format!("{done}<Contents/>"),
+        format!("{done}<CommonPrefixes><Prefix>d//</Prefix></CommonPrefixes>"),
     ] {
         server.fail([listing(&inner)]);
         assert!(all(under.as_ref()).await.is_err(), "{inner}");
