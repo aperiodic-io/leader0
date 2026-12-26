@@ -178,11 +178,7 @@ impl Model for S3Put {
     fn check_inv(&self, s: &State, _has_next: bool) -> Result<(), &'static str> {
         match s.answer {
             Answer::Stored if s.object != Object::Ours => Err("AnsweredIsStored"),
-            // (the other's object may be stored after the answer was given: checked at the end)
-            Answer::Taken if s.object == Object::Ours => Err("TakenIsTheirs"),
-            Answer::Taken if s.object == Object::None && s.other == Other::Done => {
-                Err("TakenIsTheirs")
-            }
+            Answer::Taken if s.object != Object::Theirs => Err("TakenIsTheirs"),
             _ => Ok(()),
         }
     }
