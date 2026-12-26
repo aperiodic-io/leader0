@@ -82,8 +82,8 @@ const SWEEP: Duration = Duration::from_secs(3600);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectStoreConfig {
-    /// `s3://bucket/prefix`, or `file:///dir` for a mounted filesystem: the default
-    /// destination, the streams of no tenant and of a tenant that names none.
+    /// `s3://bucket/prefix`, or `file:///dir` (a directory of one writer process: a cluster's
+    /// nodes share one in tests and development only): the default destination, the streams of no tenant and of a tenant that names none.
     pub url: String,
     /// The store's options by `object_store`'s names, over the `AWS_*` variables. A
     /// credential belongs in the environment, or in a file the options name.
@@ -132,7 +132,7 @@ pub struct ObjectStoreConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Destination {
-    /// `s3://bucket/prefix`, or `file:///dir`, as `url`.
+    /// `s3://bucket/prefix`, or `file:///dir`, as `ObjectStoreConfig::url`.
     pub url: String,
     /// The store's options by `object_store`'s names, over the `AWS_*` variables.
     #[serde(default)]

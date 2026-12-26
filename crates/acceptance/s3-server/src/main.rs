@@ -8,6 +8,7 @@ use hyper::service::Service;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,36 +27,52 @@ async fn main() -> anyhow::Result<()> {
     let service = b.build();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", a[2].parse()?)).await?;
     let http = Builder::new(TokioExecutor::new());
+    // (s3s-fs looks whether an object is there and only then writes it: two create-only PUTs
+    // of one name would both be answered as written, which S3 never does)
+    let one = Arc::new(tokio::sync::Mutex::new(()));
     loop {
         let (socket, _) = listener.accept().await?;
         socket.set_nodelay(true)?;
-        let (service, root) = (service.clone(), root.clone());
-        let faulty = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            let (service, root) = (service.clone(), root.clone());
-            async move {
-                let pack = req.method() == hyper::Method::PUT && req.uri().path().contains("/pack/");
-                let fault = ["tear-next-pack-put", "lose-next-pack-put"]
-                    .into_iter()
-                    .find(|f| pack && std::fs::remove_file(root.join(f)).is_ok());
-                let file = root.join(req.uri().path().trim_start_matches('/'));
-                let resp = Service::call(&service, req)
-                    .await
-                    .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-                match fault {
-                    Some("tear-next-pack-put") if resp.status().is_success() => {
-                        let f = std::fs::OpenOptions::new().write(true).open(&file)?;
-                        f.set_len(f.metadata()?.len() / 2)?;
+        let (service, root, one) = (service.clone(), root.clone(), one.clone());
+        let faulty =
+            hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let (service, root, one) = (service.clone(), root.clone(), one.clone());
+                // (a task of its own: a client that goes away leaves no write running unlocked)
+                let answer = tokio::spawn(async move {
+                    let headers = req.headers();
+                    let conditional =
+                        headers.contains_key("if-none-match") || headers.contains_key("if-match");
+                    let _one = match conditional {
+                        true => Some(one.lock().await),
+                        false => None,
+                    };
+                    let pack =
+                        req.method() == hyper::Method::PUT && req.uri().path().contains("/pack/");
+                    let fault = ["tear-next-pack-put", "lose-next-pack-put"]
+                        .into_iter()
+                        .find(|f| pack && std::fs::remove_file(root.join(f)).is_ok());
+                    let file = root.join(req.uri().path().trim_start_matches('/'));
+                    let resp = Service::call(&service, req)
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                    match fault {
+                        Some("tear-next-pack-put") if resp.status().is_success() => {
+                            let f = std::fs::OpenOptions::new().write(true).open(&file)?;
+                            f.set_len(f.metadata()?.len() / 2)?;
+                        }
+                        Some(_) => {
+                            let lost = hyper::Response::builder().status(500);
+                            return Ok(lost.body(s3s::Body::empty()).unwrap());
+                        }
+                        None => {}
                     }
-                    Some(_) => {
-                        let lost = hyper::Response::builder().status(500);
-                        return Ok(lost.body(s3s::Body::empty()).unwrap());
-                    }
-                    None => {}
-                }
-                Ok::<_, std::io::Error>(resp)
-            }
-        });
-        let conn = http.serve_connection(TokioIo::new(socket), faulty).into_owned();
+                    Ok::<_, std::io::Error>(resp)
+                });
+                async move { answer.await.map_err(std::io::Error::other)? }
+            });
+        let conn = http
+            .serve_connection(TokioIo::new(socket), faulty)
+            .into_owned();
         tokio::spawn(async move {
             let _ = conn.await;
         });

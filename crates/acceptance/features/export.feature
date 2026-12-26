@@ -75,7 +75,7 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
 
   Scenario: A compactor beside the node merges the table's files, killed as it does and started again
     Given a 1-node cluster with 1 MiB segments
-    And the operator exports class "raw.*" of node 0 to a directory every 100 ms, merging a partition's files once it holds 0
+    And the operator exports class "raw.*" of node 0 to the S3 stand-in every 100 ms, merging a partition's files once it holds 0
     When a writer appends 10 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
     And the operator runs the export's compactor with node 0's config, merging a partition's files once it holds 2
     And the compactor is killed 6 times at a moment of its passes, the writer appending 5 batches a pass apart before each, and started again
@@ -83,9 +83,15 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
     And within 30 seconds each of the export table's partitions of stream "raw.trades.binance" is one file
     And node 0's metrics count no merge of its own and no failed pass
 
-  Scenario: What was deleted leaves the table that a compactor beside the node merges
+  Scenario: A compactor is refused a table in a directory, which has one writer
     Given a 1-node cluster with 1 MiB segments
     And the operator exports class "raw.*" of node 0 to a directory every 100 ms, merging a partition's files once it holds 0
+    When the operator runs the export's compactor with node 0's config, merging a partition's files once it holds 2
+    Then within 10 seconds the compactor ends, saying "a file:// directory has one writer"
+
+  Scenario: What was deleted leaves the table that a compactor beside the node merges
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "raw.*" of node 0 to the S3 stand-in every 100 ms, merging a partition's files once it holds 0
     When the operator runs the export's compactor with node 0's config, merging a partition's files once it holds 2
     And a writer appends 20 batches of 100 bytes to stream "raw.trades.okx" with 1 copy
     And a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
@@ -97,7 +103,7 @@ Feature: An export class's streams are a Delta or Iceberg table of Parquet files
 
   Scenario: A node exports on after a compactor's merge and the log's cleanup, each event in the table once
     Given a 1-node cluster with 1 MiB segments
-    And the operator exports class "raw.*" of node 0 to a directory every 100 ms, merging a partition's files once it holds 0, with a checkpoint every commit
+    And the operator exports class "raw.*" of node 0 to the S3 stand-in every 100 ms, merging a partition's files once it holds 0, with a checkpoint every commit
     When a writer appends 10 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
     And within 30 seconds the export table holds 10 events of stream "raw.trades.binance"
     And the writer appends 10 more batches within 30 seconds

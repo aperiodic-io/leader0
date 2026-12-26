@@ -110,9 +110,9 @@ def build(suites):
             must("cargo", "build", "--locked", *BUILDS[s])
     for p in dict.fromkeys(SUITES[s][1] for s in suites):
         must("cargo", "test", "--locked", "-p", p, "--test", "acceptance", "--no-run")
-    if not Path("target/debug/packs-s3-server").exists():
-        must("cargo", "build", "--release", "--locked", "--manifest-path", "crates/acceptance/s3-server/Cargo.toml", "--target-dir", "target/s3-server")
-        must("cp", "target/s3-server/release/packs-s3-server", "target/debug/")
+    # (always: one built from older sources answers otherwise; cargo does nothing when fresh)
+    must("cargo", "build", "--release", "--locked", "--manifest-path", "crates/acceptance/s3-server/Cargo.toml", "--target-dir", "target/s3-server")
+    must("cp", "target/s3-server/release/packs-s3-server", "target/debug/")
 
 
 def tags(expression, features):

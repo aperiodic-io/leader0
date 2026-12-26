@@ -36,6 +36,15 @@ async fn main() -> anyhow::Result<()> {
     }
     let mut cfg: ExportConfig = serde_json::from_value(cfg).context("the export section")?;
     cfg.compact_files = args.compact_files;
+    // (the nodes write the table too, and what a directory keeps for several writers after a
+    // failed write is its filesystem's)
+    let scheme = cfg.url.split(':').next().unwrap_or_default();
+    anyhow::ensure!(
+        !scheme.eq_ignore_ascii_case("file"),
+        "{}: a file:// directory has one writer, so no compactor beside the nodes: \
+         use a table in an object store",
+        cfg.url
+    );
     let mut c = Compactor::open(&cfg)?;
     loop {
         let r = c.pass(leader0_node::store::now_ms()).await;
