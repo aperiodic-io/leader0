@@ -951,7 +951,11 @@ impl MeshClient {
         let mut order = vec![at];
         order.extend(nodes.iter().filter(|&&i| i != at));
         let among = order.len();
-        order.extend((0..n).filter(|i| *i != at && !nodes.contains(i)));
+        for i in 0..n {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
         let all = |busy: &[usize]| order.iter().all(|i| busy.contains(i));
         let body = encode_append(copies, batch);
         // (in a round the next node is asked before the caller's wait ends, however slow this

@@ -7208,6 +7208,63 @@ mod model_send_order {
         }
     }
 
+    /// Why (R21): a producer opened while no node can say where its stream is begins at a node all
+    /// the same, and at the one listed first once they can. Its appends may have moved since:
+    /// asked again, it leaves them there while the nodes name a leader, and once they name none
+    /// goes back to its own node, which nothing else would then.
+    #[tokio::test]
+    async fn a_producer_asks_again_and_keeps_its_appends_where_they_moved() {
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        let (say_a, say_b) = (says(&[], None), says(&[], None));
+        let zero = std::time::Duration::ZERO;
+        let a = one_of(zero, got.clone(), say_a.clone()).await;
+        let b = one_of(zero, got.clone(), say_b.clone()).await;
+        let lists = |follows: Option<proto::Follows>| {
+            *say_a.lock() = says(&[(2, &b), (1, "")], follows).lock().clone();
+            *say_b.lock() = says(&[(2, ""), (1, &a)], follows).lock().clone();
+        };
+        let leader = Some(2);
+        let named = Some(proto::Follows { leader, term: 1 });
+        lists(named);
+        let client = Client::connect(&[a.as_str(), b.as_str()], "tok").unwrap();
+        let mc = client.mc.clone();
+        mc.nodes_of("s", 0).await.unwrap();
+        async fn send(p: &mut Producer) {
+            p.moved
+                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
+            p.send(7, b"", b"x");
+            p.sync().await.unwrap();
+        }
+        let mut all = vec![];
+        for s in 0..8 {
+            for say in [&say_a, &say_b] {
+                *say.lock() = "null".into();
+            }
+            let mut p = client.producer_at(&format!("s{s}"), "w", 1, 0);
+            send(&mut p).await;
+            assert_eq!(p.home.unwrap().1, u32::MAX);
+            lists(named);
+            send(&mut p).await;
+            assert_eq!((p.home, p.route.node()), (Some((1, 2)), 1));
+            p.route = mc.new_home(0); // (its appends moved)
+            send(&mut p).await;
+            assert_eq!((p.home, p.route.node()), (Some((1, 2)), 0));
+            all.push(p);
+        }
+        lists(None);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        tokio::time::resume();
+        for p in &mut all {
+            send(p).await;
+            assert!(!mc.leads());
+            let home = p.home.unwrap().0;
+            p.route = mc.new_home(1 - home);
+            send(p).await;
+            assert_eq!((p.home.unwrap().0, p.route.node()), (home, home));
+        }
+    }
+
     /// Why: a batch's second node may say it held the batch before the first, slow, says it
     /// stored it. Its producer goes on at once, and `stored` waits for the first's answer.
     #[tokio::test]

@@ -754,6 +754,8 @@ mod model_follow {
         says: parking_lot::Mutex<Option<AckStatus>>,
         /// Refuses to say whom it follows.
         refuses: AtomicBool,
+        /// Knows the other nodes by a second address of theirs.
+        alias: AtomicBool,
         sent: parking_lot::Mutex<Vec<(u64, u64)>>,
         asked: AtomicU64,
     }
@@ -870,9 +872,14 @@ mod model_follow {
 
         fn names(&self, i: usize) -> Bytes {
             let (leader, term) = *self.nodes[i].follows.lock();
+            let alias = self.nodes[i].alias.load(Ordering::Relaxed);
+            let addr = |a: &Addr| match alias {
+                true => a.to_string().replace("127.0.0.1", "localhost"),
+                false => a.to_string(),
+            };
             let nodes = self.addrs.iter().enumerate().map(|(k, a)| Member {
                 id: 10 + k as u32,
-                addr: if k == i { String::new() } else { a.to_string() },
+                addr: if k == i { String::new() } else { addr(a) },
                 domain: String::new(),
                 group: None,
             });
@@ -1293,7 +1300,173 @@ mod model_follow {
             *k.nodes[0].says.lock() = Some(AckStatus::Unknown);
             let (_, r) = start(&c, &home, 0, 0).await.await.unwrap();
             assert_eq!((r.unwrap().node, home.node()), (1, 0));
+            assert_eq!(k.sent(0), [(0, 0)], "asked the same node again first");
         });
+    }
+
+    /// Why: the home sends an append once it is reached. Sent by the append's own attempt as
+    /// well, or to another node at once, every batch of a producer that starts goes out twice.
+    #[test]
+    fn a_home_that_is_still_dialled_is_sent_an_append_once_and_no_other_is() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let mut c = MeshClient::new(k.addrs.clone(), String::new()).unwrap();
+            Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_secs(3600);
+            c.nodes_of("s", 1).await.unwrap();
+            for i in [1, 2] {
+                c.link(i).await.unwrap();
+            }
+            set(&k.nodes[0].frozen);
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(DIALLED.as_millis() as u64 / 2).await;
+            k.nodes[0].frozen.store(false, Ordering::Relaxed);
+            assert_eq!(one.await.unwrap().1.unwrap().node, 0);
+            assert_eq!(
+                (k.sent(0), k.sent(1), k.sent(2)),
+                (vec![(0, 0)], vec![], vec![])
+            );
+        });
+    }
+
+    /// Why: an append that is settled, refused or given up must not be sent again when its home
+    /// moves, nor another's be let go in its place; and an attempt that its home began is told
+    /// to it even as it ends, for that one may store what another refused.
+    #[test]
+    fn a_home_lets_go_of_the_append_that_ended_and_of_no_other() {
+        paused().block_on(async {
+            let k = Cluster::start(2).await;
+            let c = k.client().await;
+            let (f, home) = (c.follower(), c.new_home(0));
+            set(&k.nodes[0].frozen);
+            let begin = |seq| f.begin(&home, encode_append(1, &batch(0, seq)), true);
+            let (a, b, last) = (begin(0), begin(1), begin(2));
+            let waits = || home.0.lock().out.keys().copied().collect::<Vec<_>>();
+            let ack = Ack {
+                status: AckStatus::Ok,
+                copies: 1,
+                nodes: vec![],
+                crc: 0,
+            };
+            f.ended(&home, last.id(), None, &Ok(Ok(ack)));
+            assert_eq!(waits(), [a.id(), b.id()]);
+            assert_eq!(b.close().len(), 1, "an attempt it was not told of");
+            assert_eq!(waits(), [a.id()]);
+            drop(a);
+            assert!(waits().is_empty());
+        });
+    }
+
+    /// Why (rule 5): only an attempt at the home speaks of the home. A node that another append
+    /// was passed on to may be down without one working home being left for it.
+    #[test]
+    fn an_attempt_at_another_node_that_fails_does_not_move_the_home() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let (f, home) = (c.follower(), c.new_home(0));
+            set(&k.nodes[0].dead);
+            set(&k.nodes[2].dead);
+            ms(5).await;
+            let body = encode_append(1, &batch(0, 0));
+            for (at, then) in [(2, 0), (0, 1)] {
+                let r = f.clone().attempt(at, 0, home.clone(), body.clone()).await;
+                assert!(r.is_err() || r.unwrap().is_err());
+                assert_eq!(home.node(), then, "after an attempt at {at}");
+            }
+        });
+    }
+
+    /// Why: the first wait, once every node has failed a home in turn, is the shortest there is:
+    /// a cluster that restarts is found again in milliseconds.
+    #[test]
+    fn a_home_that_every_node_failed_rests_a_short_while_first() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let (f, home) = (c.follower(), c.new_home(0));
+            let mut g = home.0.lock();
+            for _ in 0..2 {
+                f.next(&mut g);
+                assert_eq!(g.rest, None);
+            }
+            f.next(&mut g);
+            assert!(g.rest.unwrap() <= Duration::from_millis(25), "{:?}", g.rest);
+        });
+    }
+
+    /// Why: a client of one node has nobody else to ask, and its appends nowhere to go.
+    #[test]
+    fn a_client_of_one_node_asks_nobody() {
+        paused().block_on(async {
+            let k = Cluster::start(1).await;
+            let c = k.client().await;
+            let asked = k.asked();
+            k.nodes[0].slow.store(400, Ordering::Relaxed);
+            let (_, r) = start(&c, &c.new_home(0), 0, 0).await.await.unwrap();
+            assert_eq!((r.unwrap().node, k.asked()), (0, asked));
+        });
+    }
+
+    /// Why: the task that watches a home ends when no append waits; one that begins as it is
+    /// about to must be watched all the same, or it waits out the timeout.
+    #[test]
+    fn an_append_that_begins_as_the_watch_ends_is_watched() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.new_home(0);
+            start(&c, &home, 0, 0).await.await.unwrap().1.unwrap();
+            ms(70).await; // (it found none waiting at 50 ms, and ends at 100 if none does then)
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            let (took, r) = start(&c, &home, 0, 1).await.await.unwrap();
+            assert_eq!(r.unwrap().node, 1);
+            assert!(took < Duration::from_millis(200), "{took:?}");
+        });
+    }
+
+    /// Why: in a rolling upgrade some nodes name a leader and some do not: as long as one does,
+    /// homes move. With none, clients do as they did.
+    #[test]
+    fn nodes_have_no_leader_only_while_none_of_them_names_one() {
+        paused().block_on(async {
+            let f = Following::default();
+            assert_eq!((f.leaderless(), f.leads()), (false, false)); // (not asked yet)
+            f.heard(false);
+            assert_eq!((f.leaderless(), f.leads()), (true, false));
+            f.heard(true);
+            assert_eq!((f.leaderless(), f.leads()), (false, true));
+            f.heard(false);
+            assert_eq!((f.leaderless(), f.leads()), (false, true));
+        });
+    }
+
+    /// Why: the question goes to the node with the append's own token, which may ask of its
+    /// stream alone: one of another stream, or of none, is refused, and names no leader.
+    #[test]
+    fn the_nodes_are_asked_of_the_appends_own_stream() {
+        let q = question(&encode_append(1, &batch(0, 0)));
+        let q: Control = serde_json::from_slice(&q).unwrap();
+        assert!(matches!(q, Control::Nodes { stream } if stream == "s"));
+    }
+
+    /// Why: nodes that name their leader are told apart by id, a second address of one being no
+    /// other node, or the rule compares a node with itself; where none does, a client goes by the
+    /// addresses it is given, as it did.
+    #[test]
+    fn a_second_address_of_a_node_is_that_node_where_a_leader_is_named() {
+        for (term, known) in [(1, 3), (0, 5)] {
+            paused().block_on(async {
+                let k = Cluster::start(3).await;
+                for n in &k.nodes {
+                    *n.follows.lock() = (Some(0), term);
+                }
+                let c = k.client().await;
+                k.nodes.iter().for_each(|n| set(&n.alias));
+                c.nodes_of("s", 0).await.unwrap();
+                assert_eq!(c.node_count(), known, "term {term}");
+            });
+        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1438,6 +1611,8 @@ mod model_follow {
                 says(Some(11), 1),
             );
             assert_eq!(named, Some((Some(2), 1)));
+            let ids: Vec<_> = g.links.read().iter().map(|l| *l.id.lock()).collect();
+            assert_eq!(ids, [Some(10), None, Some(11)]);
             // node 1 says that it is node 11, and later node 0 names 11 by another address
             assert_eq!(
                 f.whom(1, &[m(11, "")], says(Some(11), 1)),
