@@ -15,6 +15,41 @@ pub struct Dev {
     before: String,
     banner: String,
     refused: Option<String>,
+    /// The node the running `dev` started.
+    node: u32,
+}
+
+/// The processes whose parent is `pid`.
+fn children(pid: u32) -> Vec<u32> {
+    let parent = |stat: String| -> Option<u32> {
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    let all = std::fs::read_dir("/proc").unwrap().filter_map(|e| {
+        let child: u32 = e.ok()?.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).ok()?;
+        (parent(stat) == Some(pid)).then_some(child)
+    });
+    all.collect()
+}
+
+/// Whether `pid` runs: not gone, and not a zombie waiting to be reaped.
+fn running(pid: u32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    (stat.rsplit_once(')')).is_some_and(|(_, s)| !s.trim_start().starts_with('Z'))
+}
+
+async fn gone(pid: u32) {
+    assert_ne!(pid, 0, "dev started no node");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running(pid) {
+        assert!(Instant::now() < deadline, "node {pid} still runs");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Starts `leader0-gateway-community dev` in the run's directory, and waits until it printed its
@@ -32,6 +67,7 @@ async fn start_dev(w: &mut Mesh) {
         .stderr(std::fs::File::create(&err).unwrap())
         .spawn()
         .expect("spawn leader0-gateway-community dev");
+    let dev = child.id();
     *w.gateway.lock().unwrap() = Some(child);
     let deadline = Instant::now() + Duration::from_secs(30);
     let printed = || std::fs::read_to_string(&out).unwrap();
@@ -43,6 +79,7 @@ async fn start_dev(w: &mut Mesh) {
         if let (Some(url), Some(key)) = (line("LEADER0_URL"), line("LEADER0_KEY")) {
             (w.ext.get::<Dev>().url, w.ext.get::<Dev>().key) = (url.into(), key.into());
             w.ext.get::<Dev>().banner = text.clone();
+            w.ext.get::<Dev>().node = children(dev).first().copied().unwrap_or(0);
             return;
         }
         let ended = (w.gateway.lock().unwrap().as_mut()).map(|c| c.try_wait().unwrap());
@@ -59,9 +96,9 @@ async fn start_dev(w: &mut Mesh) {
 }
 
 #[when(
-    regex = r#"^the developer runs "leader0-gateway-community dev( --listen)?"(?: on address ([\d.]+))? in an empty directory$"#
+    regex = r#"^the developer runs "leader0-gateway-community dev( --listen| --node-bin \S+)?"(?: on address ([\d.]+))? in an empty directory$"#
 )]
-async fn runs(w: &mut Mesh, listen: String, ip: String) {
+async fn runs(w: &mut Mesh, more: String, ip: String) {
     let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
     let ip = if ip.is_empty() {
         "127.0.0.1".into()
@@ -69,9 +106,8 @@ async fn runs(w: &mut Mesh, listen: String, ip: String) {
         ip
     };
     w.ext.get::<Dev>().args = vec!["--http".into(), format!("{ip}:{port}")];
-    if !listen.is_empty() {
-        w.ext.get::<Dev>().args.push("--listen".into());
-    }
+    let more = more.split_whitespace().map(String::from);
+    w.ext.get::<Dev>().args.extend(more);
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("run")).unwrap();
     w.ext.get::<Dev>().cwd = Some(root);
@@ -87,6 +123,67 @@ async fn killed_and_run_again(w: &mut Mesh) {
         c.wait().unwrap();
     }
     w.ext.get::<Dev>().before = std::mem::take(&mut w.ext.get::<Dev>().key);
+    let old = w.ext.get::<Dev>().node;
+    start_dev(w).await;
+    w.ext.get::<Killed>().0 = old;
+}
+
+/// The node of the run that was killed.
+#[derive(Debug, Default)]
+struct Killed(u32);
+
+#[then("the node the killed run started is gone")]
+async fn killed_node_gone(w: &mut Mesh) {
+    let pid = w.ext.get::<Killed>().0;
+    gone(pid).await;
+}
+
+#[when("the developer presses Ctrl-C")]
+async fn interrupts(w: &mut Mesh) {
+    let pid = w.gateway.lock().unwrap().as_ref().unwrap().id();
+    let sent = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
+#[when("the developer's node is killed")]
+async fn node_killed(w: &mut Mesh) {
+    let pid = w.ext.get::<Dev>().node;
+    assert_ne!(pid, 0, "dev started no node");
+    let sent = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    assert!(sent.unwrap().success());
+}
+
+async fn ended(w: &mut Mesh) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = (w.gateway.lock().unwrap().as_mut()).and_then(|c| c.try_wait().unwrap());
+        if let Some(status) = status {
+            return status.code().expect("it exited, not killed");
+        }
+        assert!(Instant::now() < deadline, "dev still runs");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[then(regex = r"^dev ends with status (\d+), and its node is gone$")]
+async fn ends_with_node(w: &mut Mesh, status: i32) {
+    assert_eq!(ended(w).await, status);
+    let node = w.ext.get::<Dev>().node;
+    gone(node).await;
+}
+
+#[then(regex = r#"^dev ends with status (\d+), saying "(.+)"$"#)]
+async fn ends_saying(w: &mut Mesh, status: i32, said: String) {
+    assert_eq!(ended(w).await, status);
+    let err = w.ext.get::<Dev>().cwd.as_ref().unwrap().path().join("err");
+    let err = std::fs::read_to_string(err).unwrap();
+    assert!(err.contains(&said), "{err}");
+}
+
+#[when(r#"the developer runs "leader0-gateway-community dev" again in the same directory"#)]
+async fn runs_again(w: &mut Mesh) {
     start_dev(w).await;
 }
 
@@ -156,7 +253,7 @@ async fn quickstart(w: &mut Mesh) {
     let mut kinds = vec![];
     for (kind, text) in blocks(&page) {
         // (what starts a gateway is not a block of its client's)
-        if !["sh", "js", "python"].contains(&&*kind) || text.starts_with("cargo run") {
+        if !["sh", "js", "python"].contains(&&*kind) || text.starts_with("cargo ") {
             continue;
         }
         let mut dir = dir.clone();

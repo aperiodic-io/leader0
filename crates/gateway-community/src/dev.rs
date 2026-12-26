@@ -1,20 +1,29 @@
-//! `leader0-gateway dev` (docs/QUICKSTART.md, "On your machine"): a Community node and the HTTP
-//! door in one process, with no config. The node keeps its data under `./.leader0/node` and
-//! listens on a loopback port of its own; the door listens on `127.0.0.1:8080`, and a
-//! non-loopback address only with `--listen`. One token reaches the streams under `dev/`: the
-//! first run makes it and keeps it in `./.leader0/token`, so a restart serves the same clients.
+//! `leader0-gateway-community dev` (docs/QUICKSTART.md, "On your machine"): a node and the HTTP
+//! door with no config. The node is a process of its own (`NODE`), found beside this binary or on
+//! PATH, that `dev` starts and ends with. It keeps its data under `./.leader0/node` and listens on
+//! a loopback port of its own; its config is `./.leader0/node.json` and its log
+//! `./.leader0/node.log`. The door listens on `127.0.0.1:8080`, and a non-loopback address only
+//! with `--listen`. One token reaches the streams under `dev/`: the first run makes it and keeps
+//! it in `./.leader0/token`, so a restart serves the same clients.
 use anyhow::{Context, Result};
 use leader0_gateway::Config;
-use leader0_node::node::{LocalNode, NodeConfig, copies_of};
 use leader0_wire::serve::{TokenConfig, private_dir, private_file};
+use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::Path;
-use std::sync::Arc;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc::Receiver;
 
 /// Where a dev run keeps its data, under the directory it runs in.
 pub const DIR: &str = ".leader0";
 /// The streams the dev token reaches.
 pub const PREFIX: &str = "dev/";
+/// The node `dev` starts: the one-node binary with the sessions' extents classes.
+pub const NODE: &str = "leader0-node-single-agents";
+/// The lines of the node's log that `dev` prints when the node ends.
+const TAIL: usize = 20;
 
 /// Whether the door may listen at `http`: on a loopback address, or anywhere with `--listen`.
 /// Anything else serves the token's streams to whoever reaches the machine, and is refused.
@@ -27,6 +36,25 @@ pub fn allowed(http: SocketAddr, listen: bool) -> Result<()> {
     Ok(())
 }
 
+/// The node to start: `named` if given, else `NODE` beside this binary (`exe`), else on `path`.
+pub fn find_node(named: Option<PathBuf>, exe: &Path, path: Option<OsString>) -> Result<PathBuf> {
+    let beside = exe.with_file_name(NODE);
+    let looked: Vec<PathBuf> = match named {
+        Some(named) => vec![named],
+        None => std::iter::once(beside)
+            .chain((path.iter()).flat_map(|p| std::env::split_paths(p).map(|d| d.join(NODE))))
+            .collect(),
+    };
+    let found = looked.iter().find(|p| p.is_file()).cloned();
+    found.with_context(|| {
+        format!(
+            "no node binary at {}: install {NODE} beside this binary or on PATH (from a clone: \
+             `cargo build --release -p leader0-node-agents`), or name one with --node-bin",
+            looked[0].display()
+        )
+    })
+}
+
 /// The node's config and the door's for a dev run under `dir`: the door at `http` holding
 /// `token` for `PREFIX`, the node at `node` (a loopback port) holding `node_token`.
 pub fn configs(
@@ -35,13 +63,18 @@ pub fn configs(
     node: SocketAddr,
     token: &str,
     node_token: &str,
-) -> (NodeConfig, Config) {
-    let mut n = NodeConfig::single(0, "dev", dir.join("node"), node_token.into());
-    n.listen_tcp = Some(node);
-    // (Community's one copy whatever this build's features)
-    n.target_copies = copies_of(1);
-    // (not the default 1 GiB, zero-filled at the first start and again for the spare)
-    n.segment_size = 64 << 20;
+) -> (serde_json::Value, Config) {
+    let n = serde_json::json!({
+        "id": 0,
+        "domain": "dev",
+        "data_dir": dir.join("node"),
+        "token": node_token,
+        "listen_tcp": node,
+        "peers": [],
+        "target_copies": 1,
+        // (not the default 1 GiB, zero-filled at the first start and again for the spare)
+        "segment_size": 64 << 20,
+    });
     let cors: &[&str] = if http.ip().is_loopback() { &["*"] } else { &[] };
     let gw = serde_json::json!({
         "listen_http": http,
@@ -74,36 +107,137 @@ pub fn token(dir: &Path) -> Result<String> {
 
 /// A dev run: its node, where its door listens, and the token.
 pub struct Dev {
-    pub node: Arc<leader0_node_agents::Node>,
+    node: Child,
+    log: PathBuf,
     pub http: SocketAddr,
     pub token: String,
 }
 
+/// Starts `bin serve` under `dir`: its log in `dir/node.log`, in a process group of its own (a
+/// terminal's Ctrl-C reaches `dev` alone, which ends the node after its door), and killed by the
+/// kernel if `dev` is, however that ends. Call it from the thread that lives as long as `dev`: the
+/// kernel's signal follows the thread that spawned.
+#[allow(unsafe_code)]
+fn spawn(bin: &Path, dir: &Path, log: &Path) -> Result<Child> {
+    let out = std::fs::File::create(log).with_context(|| format!("write {}", log.display()))?;
+    let mut c = Command::new(bin);
+    c.arg("serve")
+        .arg("--config")
+        .arg(dir.join("node.json"))
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .process_group(0)
+        .kill_on_drop(true);
+    let parent = std::process::id();
+    // SAFETY: between fork and exec, only the two system calls below, which are
+    // async-signal-safe, and no allocation.
+    unsafe {
+        c.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // (`dev` died before the call above: nothing will send the signal)
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::ErrorKind::NotConnected.into());
+            }
+            Ok(())
+        });
+    }
+    c.spawn()
+        .with_context(|| format!("start the node {}", bin.display()))
+}
+
+/// What `dev` says of a node that ended with `status`: that, and the end of its log.
+fn ended(status: ExitStatus, log: &Path) -> String {
+    let said = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = said.lines().collect();
+    let tail = lines[lines.len().saturating_sub(TAIL)..].join("\n");
+    format!(
+        "the node ended ({status}); the end of {}:\n{tail}",
+        log.display()
+    )
+}
+
+/// The status `dev` exits with when its node ended with `status`: the node's own, or 128 and the
+/// signal that killed it, as a shell says it.
+fn code(status: ExitStatus) -> i32 {
+    (status.code()).unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
 /// Starts a dev run under `dir` with its door at `http` (`listen`: anywhere, else loopback
-/// alone). Nothing is written before the address is allowed.
-pub async fn start(dir: &Path, http: SocketAddr, listen: bool) -> Result<Dev> {
+/// alone) and the node binary at `node_bin`, else the one `find_node` finds. Nothing is written
+/// before the address is allowed and a node is found.
+pub async fn start(
+    dir: &Path,
+    http: SocketAddr,
+    listen: bool,
+    node_bin: Option<PathBuf>,
+) -> Result<Dev> {
     allowed(http, listen)?;
+    let exe = std::env::current_exe().context("where this binary is")?;
+    let bin = find_node(node_bin, &exe, std::env::var_os("PATH"))?;
     let token = token(dir)?;
-    // the node's port, held while the node binds it (`leader0_node::test_util::reserve`)
+    // the node's port, held until the node listens on it (`SO_REUSEADDR` on both lets it)
     let held = tokio::net::TcpSocket::new_v4()?;
     held.set_reuseaddr(true)?;
     held.bind(([127, 0, 0, 1], 0).into())?;
     let at = held.local_addr()?;
     let node_token = format!("{:032x}", rand::random::<u128>());
     let (node, gw) = configs(dir, http, at, &token, &node_token);
-    // (the agents' build's node: the sessions' extents classes, `leader0_node::addon`)
-    let node = LocalNode::<leader0_node_agents::Agents>::start_as(node)
-        .await
-        .context("the node")?;
+    private_file(&dir.join("node.json"), &serde_json::to_vec_pretty(&node)?)?;
+    let log = dir.join("node.log");
+    let mut node = spawn(&bin, dir, &log)?;
+    // (no deadline: a node with much to recover takes long, and one that ends is said)
+    while tokio::net::TcpStream::connect(at).await.is_err() {
+        if let Some(status) = node.try_wait()? {
+            anyhow::bail!("{}", ended(status, &log));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     drop(held);
     let doors = leader0_gateway::open(gw, crate::PRODUCTS)
         .await
         .context("the door")?;
     let http = doors.http.expect("the HTTP door listens");
-    Ok(Dev { node, http, token })
+    Ok(Dev {
+        node,
+        log,
+        http,
+        token,
+    })
 }
 
 impl Dev {
+    /// Serves until `stop` says so or the node ends, and gives the status to exit with. The first
+    /// stop drains the node (SIGTERM, which it takes for that) while the door goes on, so that
+    /// requests under way are answered; a second kills it (everything acknowledged is on disk).
+    pub async fn serve(mut self, mut stop: Receiver<()>) -> Result<i32> {
+        let status = tokio::select! {
+            status = self.node.wait() => {
+                let status = status?;
+                eprintln!("{}", ended(status, &self.log));
+                return Ok(code(status).max(1));
+            }
+            _ = stop.recv() => {
+                let pid = self.node.id().and_then(|p| rustix::process::Pid::from_raw(p as i32));
+                if let Some(pid) = pid {
+                    rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+                }
+                tokio::select! {
+                    status = self.node.wait() => status?,
+                    _ = stop.recv() => {
+                        self.node.kill().await?;
+                        return Ok(0);
+                    }
+                }
+            }
+        };
+        if !status.success() {
+            eprintln!("{}", ended(status, &self.log));
+        }
+        Ok(code(status))
+    }
+
     /// The door's URL, as a client on this machine reaches it.
     pub fn url(&self) -> String {
         let mut at = self.http;
@@ -165,10 +299,10 @@ mod props {
             let node_at: SocketAddr = ([127, 0, 0, 1], node_port).into();
             let dir = Path::new("/nowhere/.leader0");
             let (node, gw) = configs(dir, http, node_at, "dev_t", "node_t");
-            prop_assert!(leader0_node::node::edition(&node, false).is_ok());
-            prop_assert_eq!(node.target_copies, 1);
-            prop_assert!(node.listen_tcp.is_some_and(|a| a.ip().is_loopback()));
-            prop_assert!(node.data_dir.starts_with(dir));
+            prop_assert_eq!(&node["target_copies"], 1);
+            let listens: SocketAddr = serde_json::from_value(node["listen_tcp"].clone()).unwrap();
+            prop_assert!(listens.ip().is_loopback());
+            prop_assert!(Path::new(node["data_dir"].as_str().unwrap()).starts_with(dir));
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let checked = rt.block_on(async { leader0_gateway::doors(&gw, leader0_gateway::DEFAULT_ADMIT, crate::PRODUCTS).map(|_| ()) });
             prop_assert!(checked.is_ok(), "{:?}", checked.err());
@@ -222,21 +356,71 @@ mod model {
         got
     }
 
+    /// The node binary the tests start: `LEADER0_NODE_BIN`, else where cargo put this test's own.
+    fn node_bin() -> Option<PathBuf> {
+        let exe = std::env::current_exe().unwrap();
+        let beside = exe.parent().unwrap().parent().unwrap().join(NODE);
+        let named = std::env::var_os("LEADER0_NODE_BIN").map(PathBuf::from);
+        Some(named.unwrap_or(beside))
+    }
+
+    /// Asks a dev run to stop, and waits for the status it would exit with.
+    async fn stopped(dev: Dev) -> i32 {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(()).await.unwrap();
+        let status = dev.serve(rx).await.unwrap();
+        drop(tx);
+        status
+    }
+
+    /// Why: a developer with no node installed is told what is missing and where it was looked
+    /// for, and a node beside `dev` wins over one on PATH, so a build's own two binaries go
+    /// together.
+    #[test]
+    fn the_node_is_the_named_one_else_the_one_beside_dev_else_the_one_on_path() {
+        let d = tempfile::tempdir().unwrap();
+        let (beside, on) = (d.path().join("bin"), d.path().join("path"));
+        for dir in [&beside, &on] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let exe = beside.join("leader0-gateway-community");
+        let path = Some(std::env::join_paths([d.path().join("none"), on.clone()]).unwrap());
+        let find = |named: Option<PathBuf>| find_node(named, &exe, path.clone());
+        let none = format!("{:#}", find(None).unwrap_err());
+        assert!(none.contains(beside.join(NODE).to_str().unwrap()), "{none}");
+        assert!(none.contains("--node-bin"), "{none}");
+        std::fs::write(on.join(NODE), "").unwrap();
+        assert_eq!(find(None).unwrap(), on.join(NODE));
+        std::fs::write(beside.join(NODE), "").unwrap();
+        assert_eq!(find(None).unwrap(), beside.join(NODE));
+        let named = d.path().join("named");
+        assert!(
+            find(Some(named.clone())).is_err(),
+            "never another than the named one"
+        );
+        std::fs::write(&named, "").unwrap();
+        assert_eq!(find(Some(named.clone())).unwrap(), named);
+    }
+
     /// Why: one command is the whole service on a machine: what it acknowledged is read back
-    /// with the token it printed, and again after a restart in the same directory, which
-    /// prints the same token. An address beyond the machine is refused before anything is
-    /// written.
+    /// with the token it printed, and again after a restart in the same directory, which prints
+    /// the same token. An address beyond the machine is refused before anything is written. A
+    /// node that ends ends `dev` with its status; a second stop kills a node that has not
+    /// drained.
     #[tokio::test]
     async fn a_dev_run_serves_its_token_and_keeps_its_streams_across_a_restart() {
         let cwd = tempfile::tempdir().unwrap();
         let dir = cwd.path().join(DIR);
         let anywhere: SocketAddr = "0.0.0.0:0".parse().unwrap();
-        let refused = start(&dir, anywhere, false).await.err().unwrap();
+        let refused = start(&dir, anywhere, false, node_bin())
+            .await
+            .err()
+            .unwrap();
         assert!(format!("{refused:#}").contains("--listen"), "{refused:#}");
         assert!(!dir.exists());
 
         let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let dev = start(&dir, here, false).await.unwrap();
+        let dev = start(&dir, here, false, node_bin()).await.unwrap();
         assert!(dev.http.ip().is_loopback() && dev.http.port() != 0);
         let banner = dev.banner();
         assert!(banner.contains(&format!("export LEADER0_URL={}", dev.url())));
@@ -245,23 +429,50 @@ mod model {
         let path = "/v1/streams/dev/hello/events";
         let put = ask(dev.http, "POST", path, &dev.token, "hello from dev").await;
         assert!(put.starts_with("HTTP/1.1 200"), "{put}");
-        let (token, node) = (dev.token.clone(), dev.node.clone());
-        node.shutdown().await;
-        drop((dev, node));
+        let token = dev.token.clone();
+        assert_eq!(stopped(dev).await, 0);
 
-        let dev = start(&dir, here, false).await.unwrap();
+        let dev = start(&dir, here, false, node_bin()).await.unwrap();
         assert_eq!(dev.token, token);
         let got = ask(dev.http, "GET", path, &dev.token, "").await;
         assert!(got.contains("hello from dev"), "{got}");
         let other = ask(dev.http, "GET", "/v1/streams/acme/x/events", &dev.token, "").await;
         assert!(other.starts_with("HTTP/1.1 403"), "{other}");
-        dev.node.shutdown().await;
+        let node = rustix::process::Pid::from_raw(dev.node.id().unwrap() as i32).unwrap();
+        rustix::process::kill_process(node, rustix::process::Signal::KILL).unwrap();
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        assert_eq!(dev.serve(rx).await.unwrap(), 128 + libc::SIGKILL);
 
         // a wildcard address with --listen is served, and named as this machine reaches it
-        let dev = start(&cwd.path().join("other"), anywhere, true)
+        let dev = start(&cwd.path().join("other"), anywhere, true, node_bin())
             .await
             .unwrap();
         assert!(dev.url().starts_with("http://127.0.0.1:"), "{}", dev.url());
-        dev.node.shutdown().await;
+        let node = rustix::process::Pid::from_raw(dev.node.id().unwrap() as i32).unwrap();
+        // (a frozen node does not drain: the second stop ends it)
+        rustix::process::kill_process(node, rustix::process::Signal::STOP).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(()).await.unwrap();
+        tx.send(()).await.unwrap();
+        assert_eq!(dev.serve(rx).await.unwrap(), 0);
+    }
+
+    /// Why: a node that cannot start says why in its log, which `dev` shows: a developer is not
+    /// left with a status alone.
+    #[tokio::test]
+    async fn a_node_that_does_not_start_is_said_with_the_end_of_its_log() {
+        let cwd = tempfile::tempdir().unwrap();
+        let fake = cwd.path().join("node");
+        std::fs::write(&fake, "#!/bin/sh\necho 'the disk is on fire' >&2\nexit 3\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = cwd.path().join(DIR);
+        let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let said = start(&dir, here, false, Some(fake)).await.err().unwrap();
+        let said = format!("{said:#}");
+        assert!(
+            said.contains("exit status: 3") && said.contains("on fire"),
+            "{said}"
+        );
     }
 }

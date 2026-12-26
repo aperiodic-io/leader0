@@ -305,7 +305,8 @@ looks there. A run of a few packages does not, so `scripts/ci-local.sh`, `script
 
 ### `leader0 dev`
 
-`leader0-gateway-community dev` starts `leader0-node` as a child and serves the door in its own
+`leader0-gateway-community dev` starts `leader0-node-single-agents` (the one-node binary with the
+sessions' extents classes, which `dev` has always had) as a child and serves the door in its own
 process.
 
 - **It finds the node** beside its own binary, then on `PATH`, or where `--node-bin` says. With none
@@ -316,8 +317,9 @@ process.
 - **They end together.** Ctrl-C ends the door's requests and then drains the node. A terminal sends
   SIGINT to every process in the foreground group, and the node drains on SIGTERM alone
   (`crates/node/src/sigterm.rs`), so the child gets a process group of its own and the door sends it
-  SIGTERM. A door that is killed takes its node with it (the parent-death signal, set on the main
-  thread; the child checks after it that its parent is still there. It needs one `unsafe` block,
+  SIGTERM. A door that is killed takes its node with it (the parent-death signal, SIGKILL, set on
+  the thread that spawns it; the child checks after it that its parent is still there. It needs
+  one `unsafe` block,
   which the workspace denies by default). A node that ends makes `dev` end with its status, and say
   so.
 - **The node's log** goes to `./.leader0/node.log`. `dev` prints its last lines if it fails to start.
@@ -615,7 +617,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 3 | `refactor(wire): move what a server of the protocol checks out of the node`: built | M | 900 | 6-10 | 2 |
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router`: built, in `crates/testkit` until PR 9 | M | | 6-10 | |
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products) | L | | 12-20 | 4 |
-| 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |
+| 6 | `feat(gateway-community): start the dev node as a process`: built | M | | 6-10 | 4 |
 | 7 | `test(acceptance): take the Kafka steps out of Core's World` | S | 800 | 3-5 | |
 | 8 | `ci: teach the gates a second workspace` | M | | 6-10 | |
 | 9 | `build: give the adapters a workspace of their own`, with its check and its two workflows | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |

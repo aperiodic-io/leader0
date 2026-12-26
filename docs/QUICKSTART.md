@@ -7,10 +7,12 @@ and followed as it grows: with `curl`, with the `leader0` command, in TypeScript
 
 ## On your machine
 
-One command runs a node and its door in one process, with no config:
+One command runs a node and its door, with no config. The node is a process of its own, built
+beside the gateway, so build both first:
 
 ```sh
-cargo run --release -p leader0-gateway-community -- dev
+cargo build --release -p leader0-node-agents -p leader0-gateway-community
+target/release/leader0-gateway-community dev
 ```
 
 It prints what the rest of this page reads, and the viewer's link:
@@ -26,7 +28,8 @@ The key reaches the streams under dev/. The viewer: http://127.0.0.1:8080/ui
 
 Paste the two `export` lines into another shell. The key reaches the streams whose names start
 with `dev/`, and nothing else. A stream exists once something is appended to it. A restart serves
-the same key and keeps the streams, under `./.leader0`. The door listens on a loopback address
+the same key and keeps the streams, under `./.leader0`, where the node also writes its log
+(`node.log`). Ctrl-C ends the door and then drains the node. The door listens on a loopback address
 alone; `--http 0.0.0.0:8080 --listen` serves beyond the machine, and whoever reaches it with the
 key reads and writes the streams.
 
