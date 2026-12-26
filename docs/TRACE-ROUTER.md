@@ -112,9 +112,11 @@ Redaction happens at delivery: the session stream and the route stream keep the 
   retention well above the longest a destination may be down: with the defaults, one batch is
   retried for 5 to 14 minutes.
 - Once a batch is delivered, the worker commits its position, and asks again until a node says it is
-  stored, however long too few nodes answer. It then counts the batch. A worker that stops, loses
-  its lease or is refused the commit 150 times (some five minutes) before that starts again without
-  the count: the batch is sent again and counted, or, if the commit had landed, is in no count.
+  stored, however long none answers or they do not know. It then counts the batch. A worker that
+  stops, loses its lease or is refused the commit 150 times (some five minutes; any other error is
+  a refusal) before that starts again without the count: the batch is sent again and counted, or,
+  if the commit had landed, is in no count. While nodes go on refusing the commit, the batch is
+  sent again about every five minutes, uncounted.
 - An event of the route stream that does not decode is dead-lettered with its own reason. The
   other events of its batch are delivered.
 - A secret missing from the secrets file holds the batch. Nothing is dead-lettered for it.

@@ -50,13 +50,17 @@ lint() {
 }
 
 tests() {
-  local formal disk packages=() p nosync=$out/nosync.so rc=0
+  local formal disk packages=() p node nosync=$out/nosync.so rc=0
+  unset LEADER0_NODE_BIN # (an acceptance run's: the tests are of this commit's node)
   formal=$(of_ci FORMAL) disk=$(of_ci DISK)
   if [ -z "$formal" ] || [ -z "$disk" ]; then echo "error: ci.yml has no FORMAL or DISK filter"; return 1; fi
   if [ "$full" = 1 ]; then packages=(--workspace --exclude leader0-models)
   else
     for p in $(scripts/ci-paths.py packages "$base...HEAD"); do packages+=(-p "$p"); done
     [ "${#packages[@]}" -gt 0 ] || { echo "no crate's build holds a change" > "$out/skip"; return 0; }
+    # (the node process that some of their tests start: the whole workspace's run builds it)
+    node=$(scripts/test-node.sh $(scripts/ci-paths.py packages "$base...HEAD")) || return 1
+    [ -z "$node" ] || export LEADER0_NODE_BIN=$node
   fi
   cc -shared -fPIC -o "$nosync" scripts/mutants-nosync.c -ldl 2> /dev/null || nosync=
   run() { cargo llvm-cov nextest --locked "${packages[@]}" --no-report --no-fail-fast --no-tests=pass "$@"; }
@@ -161,6 +165,7 @@ main() {
 # shellcheck disable=SC2016 # (the stubs' own `$`, and backquotes that are text)
 test_() {
   local t rc out_
+  unset LEADER0_NODE_BIN
   t=$(mktemp -d)
   # shellcheck disable=SC2064 # (now: `t` is local)
   trap "rm -rf '$t'" EXIT
@@ -169,13 +174,13 @@ test_() {
   # A cargo that writes a report, and fails as $STUB/fail says; scripts that say what they were given
   cat > "$t/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
-echo "cargo $* ${LD_PRELOAD:+nosync} TMPDIR=$TMPDIR" >> "$STUB/ran"
+echo "cargo $* ${LD_PRELOAD:+nosync} TMPDIR=$TMPDIR node=${LEADER0_NODE_BIN:-}" >> "$STUB/ran"
 while read -r word; do if [ -n "$word" ] && [[ "$*" == *"$word"* ]]; then cat "$STUB/says"; exit 101; fi; done < "$STUB/fail"
 while [ $# -gt 0 ]; do [ "$1" = --output-path ] && echo SF: > "$2"; shift; done
 exit 0
 STUB
   cp "$t/bin/cargo" "$t/bin/cargo-nextest"; cp "$t/bin/cargo" "$t/bin/cargo-llvm-cov"; cp "$t/bin/cargo" "$t/bin/cargo-deny"
-  for s in ci-paths.py acceptance.py formal-gate.py coverage-gate.sh shipped-features.sh locks.sh; do
+  for s in ci-paths.py acceptance.py formal-gate.py coverage-gate.sh shipped-features.sh locks.sh test-node.sh; do
     printf '#!/usr/bin/env bash\necho "%s $*" >> "$STUB/ran"\ncat "$STUB/%s.$1" 2> /dev/null || true\n' "$s" "$s" > "$t/w/scripts/$s"
   done
   cp "$self" "$(dirname "$self")/mutants-nosync.c" "$t/w/scripts/"
@@ -213,8 +218,12 @@ STUB
   hasnt "$(grep 'and (package(leader0-storage)' "$t/ran")" nosync
   has "$(grep 'and not (package(leader0-storage)' "$t/ran")" nosync
   hasnt "$(cat "$t/ran")" "coverage-gate.sh"
+  # (a crate whose tests start a node is given one built from this tree)
+  has "$(cat "$t/ran")" "test-node.sh leader0-a"; hasnt "$(cat "$t/ran")" "node=/"
+  echo /a/node > "$t/test-node.sh.leader0-a"; run 0; has "$(grep nextest "$t/ran")" "node=/a/node"; rm "$t/test-node.sh.leader0-a"
   # the whole of it
-  run 0 --full
+  LEADER0_NODE_BIN=/x/node run 0 --full
+  hasnt "$(cat "$t/ran")" test-node.sh; hasnt "$(grep nextest "$t/ran")" "node=/"
   has "$(cat "$t/ran")" "nextest --locked --workspace"; has "$(cat "$t/ran")" "coverage-gate.sh"; has "$(cat "$t/ran")" "leader0-models -- pr"
   # a failure is the summary's and the exit's, and the other jobs run
   echo "--no-report" > "$t/fail"; echo "        FAIL [   0.1s] (1/2) leader0-a a::t" > "$t/says"

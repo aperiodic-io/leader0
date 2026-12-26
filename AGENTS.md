@@ -92,6 +92,7 @@ in the pull request.
 | What CI would run, before it does | `scripts/ci-local.sh` (the committed branch against its merge base: lint, the tests of what the diff reaches, the formal gate, shuttle, the scenarios it reaches, the models where they changed; `--full` for every crate and scenario; `scripts/ci-local.sh lint tests` for some of it) |
 | Format, lint | `cargo fmt --all` then `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p leader0-acceptance -p leader0-acceptance-agents --test acceptance -- -D warnings` (`--all-targets` leaves the acceptance suites out) |
 | Unit and integration tests | `cargo nextest run --workspace` (or `cargo test --workspace`) |
+| The tests of one crate that start a node process (`crates/kafka`, `crates/router`) | `cargo build -p leader0-node-agents --bin leader0-node-single-agents` first, then `cargo nextest run -p leader0-kafka` (a run of the workspace builds it; `LEADER0_NODE_BIN` names another) |
 | Acceptance scenarios | `scripts/acceptance.py` builds what they run against and runs every suite as CI does; `scripts/acceptance.py node` (or `cluster`, `agents`) one suite, `scripts/acceptance.py <file.feature>...` those files. By tag: `cargo test -p leader0-acceptance --test acceptance -- --tags '@storage'` after `scripts/acceptance.py --build`, again after each change of a node or a plain `cargo build` (`LEADER0_NODE_BIN` names another node binary, `leader0-node-single` for the `@node` and `@community` ones; the agents' are `-p leader0-acceptance-agents`) |
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
@@ -148,6 +149,7 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/cli` | the `leader0` command: the HTTP door from a shell |
 | `crates/acceptance` | `leader0-acceptance`: the acceptance suite: its scenarios (`features/`), their runner, World and steps; no dependency on `leader0-cluster` |
 | `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, and the clustered `leader0-node` |
+| `crates/testkit` | `leader0-testkit`: a node process for a test of what stands in front of the nodes, which links none |
 | `crates/acceptance-agents` | the agents' acceptance scenarios (`features/cluster`: the ones of several nodes), on that World and its steps |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
 | `crates/bench`, `bench/perf-gate` | `leader0-bench`, the driver of the wall-clock perf gate and of many streams, and the gate that compares a pull request with its merge base |

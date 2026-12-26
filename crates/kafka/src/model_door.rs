@@ -1,4 +1,4 @@
-//! The listener against a real node in this process: Kafka frames over TCP, as a client sends
+//! The listener against a real node process: Kafka frames over TCP, as a client sends
 //! them, at every version the listener serves, and the answers checked against what the
 //! requests before them did (a reference by construction: the records produced, the offsets
 //! committed, the topics made). The admission here is `Scoped`, a test's, so that the
@@ -7,53 +7,22 @@
 use super::*;
 use crate::admit::Operator;
 use leader0_client::owned::Owner;
-use leader0_node::node::{LocalNode, NodeConfig};
+use leader0_testkit::Node;
 use std::sync::atomic::AtomicBool;
 use tokio::net::TcpStream;
 
 // ---------------------------------------------------------------------------
 // A node, a listener, and a client that speaks raw frames
 
-struct Node {
-    node: Arc<LocalNode>,
-    at: SocketAddr,
-    cfg: NodeConfig,
-    _dir: tempfile::TempDir,
-}
-
 async fn node() -> Node {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_env_filter("warn")
         .try_init();
-    let dir = tempfile::tempdir().unwrap();
-    let (held, at) = leader0_node::test_util::reserve();
-    let mut cfg = leader0_node::test_util::single(0, "d", dir.path().into(), "tok".into());
-    cfg.listen_tcp = Some(at);
-    cfg.segment_size = 4 << 20;
-    let node = LocalNode::open(cfg.clone()).await.unwrap();
-    drop(held);
-    node.spawn_listeners().await.unwrap();
-    Node {
-        node,
-        at,
-        cfg,
-        _dir: dir,
-    }
-}
-
-impl Node {
-    /// The node stopped and opened again on its directory and port.
-    async fn restart(&mut self) {
-        self.node.shutdown().await;
-        tokio::task::yield_now().await;
-        self.node = LocalNode::open(self.cfg.clone()).await.unwrap();
-        self.node.spawn_listeners().await.unwrap();
-    }
-
-    fn client(&self) -> leader0_client::Client {
-        leader0_client::Client::connect(&[format!("tcp://{}", self.at)], "tok").unwrap()
-    }
+    leader0_testkit::node()
+        .set("segment_size", 4 << 20)
+        .start()
+        .await
 }
 
 fn config(at: SocketAddr) -> Config {
@@ -685,7 +654,7 @@ async fn init_pid<S: AsyncRead + AsyncWrite + Unpin>(
 #[tokio::test]
 async fn sign_in_and_what_closes_a_connection() {
     let n = node().await;
-    let (d, at, admit) = door(n.at, |c| c.body_timeout_ms = 300).await;
+    let (d, at, admit) = door(n.addr(), |c| c.body_timeout_ms = 300).await;
     let at_k = at.kafka;
     // ApiVersions at v0 and v3 (flexible, its header still v0), and past what is known
     for v in [0, 3, 9] {
@@ -843,7 +812,7 @@ fn big(offset: i64, len: usize) -> Vec<u8> {
 #[tokio::test]
 async fn a_produce_of_many_partitions_over_8_mib_is_stored() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |_| {}).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     assert_eq!(
         create_code(&mut c, 0, &create(0, "t", 4, 1, false, false, false)).await,
@@ -867,7 +836,7 @@ async fn a_produce_of_many_partitions_over_8_mib_is_stored() {
 #[tokio::test]
 async fn a_fetch_of_a_backlog_at_8_mib_is_answered_in_parts() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |_| {}).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     assert_eq!(
         create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
@@ -898,7 +867,10 @@ async fn a_fetch_of_a_backlog_at_8_mib_is_answered_in_parts() {
 #[tokio::test]
 async fn a_request_with_no_room_in_the_budget_is_closed() {
     let n = node().await;
-    let (d, at, _) = door(n.at, |c| (c.inflight_bytes, c.body_timeout_ms) = (64, 300)).await;
+    let (d, at, _) = door(n.addr(), |c| {
+        (c.inflight_bytes, c.body_timeout_ms) = (64, 300)
+    })
+    .await;
     // a request of exactly the budget is served, and its bytes (and its length's) counted
     let mut x = Plain::connect(at.kafka).await;
     x.corr = 1;
@@ -944,7 +916,7 @@ async fn a_request_with_no_room_in_the_budget_is_closed() {
 #[tokio::test]
 async fn topics_are_made_as_asked_or_refused_and_never_deleted() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |_| {}).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     for (v, name, parts, replicas, assign, config, validate, want) in [
         (0, "t", 1, 1, false, true, false, INVALID_CONFIG),
@@ -1136,7 +1108,7 @@ async fn topics_are_made_as_asked_or_refused_and_never_deleted() {
 #[tokio::test]
 async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
     let n = node().await;
-    let (d, at, admit) = door(n.at, |_| {}).await;
+    let (d, at, admit) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     let b = create(0, "t", 2, 1, false, false, false);
     assert_eq!(create_code(&mut c, 0, &b).await, 0);
@@ -1370,7 +1342,7 @@ async fn records_come_back_at_their_offsets_and_bad_ones_store_nothing() {
 #[tokio::test]
 async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
     let n = node().await;
-    let (d, at, admit) = door(n.at, |_| {}).await;
+    let (d, at, admit) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     assert_eq!(
         create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
@@ -1434,7 +1406,7 @@ async fn catalog_offsets_and_timestamp_scans_are_held_to_the_tenancy() {
 #[tokio::test]
 async fn an_admission_is_charged_what_the_write_stores() {
     let n = node().await;
-    let (d, at, admit) = door(n.at, |_| {}).await;
+    let (d, at, admit) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     let made = create_code(&mut c, 0, &create(0, "a-topic", 3, 1, false, false, false)).await;
     assert_eq!(made, 0);
@@ -1473,7 +1445,7 @@ async fn an_admission_is_charged_what_the_write_stores() {
 #[tokio::test]
 async fn a_commit_waiting_for_its_admission_holds_up_no_member_of_its_group() {
     let n = node().await;
-    let (_d, at, admit) = door(n.at, |_| {}).await;
+    let (_d, at, admit) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     assert_eq!(
         create_code(&mut c, 0, &create(0, "t", 1, 1, false, false, false)).await,
@@ -1511,7 +1483,7 @@ async fn a_commit_waiting_for_its_admission_holds_up_no_member_of_its_group() {
 #[tokio::test]
 async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
     let n = node().await;
-    let (d, at, admit) = door(n.at, |_| {}).await;
+    let (d, at, admit) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     let b = create(0, "t", 1, 1, false, false, false);
     assert_eq!(create_code(&mut c, 0, &b).await, 0);
@@ -1551,7 +1523,7 @@ async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
         "a retry"
     );
     // a new listener on the same node: it reads the identities back from the log
-    let (_d2, at2, _) = door(n.at, |_| {}).await;
+    let (_d2, at2, _) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at2.kafka, "tenant").await;
     for (raw, want) in [
         (idempotent(&one, pid, 0, 0), (0, 0)),
@@ -1591,7 +1563,7 @@ async fn an_idempotent_producer_retries_without_duplicates_across_a_restart() {
 #[tokio::test]
 async fn what_a_peer_may_make_the_listener_hold_before_and_after_it_signs_in() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |_| {}).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
     let mut c = Plain::connect(at.kafka).await;
     c.s.write_i32(MAX_UNSIGNED_BYTES as i32 + 1).await.unwrap();
     assert!(c.closed().await, "unsigned: oversized");
@@ -1626,7 +1598,7 @@ async fn what_a_peer_may_make_the_listener_hold_before_and_after_it_signs_in() {
 #[tokio::test]
 async fn pipelined_produces_are_answered_in_order_and_stored_in_order() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |_| {}).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     assert_eq!(
         create_code(&mut c, 0, &create(0, "t", 2, 1, false, false, false)).await,
@@ -1698,7 +1670,7 @@ async fn pipelined_produces_are_answered_in_order_and_stored_in_order() {
 #[tokio::test]
 async fn groups_fence_stale_members_and_positions_survive_a_restart() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |_| {}).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     let b = create(0, "t", 1, 1, false, false, false);
     assert_eq!(create_code(&mut c, 0, &b).await, 0);
@@ -1905,7 +1877,7 @@ async fn groups_fence_stale_members_and_positions_survive_a_restart() {
             .is_empty()
     );
     // positions read back, before and after a new listener reads them from their stream
-    let (_d2, at2, _) = door(n.at, |_| {}).await;
+    let (_d2, at2, _) = door(n.addr(), |_| {}).await;
     for at in [at.kafka, at2.kafka] {
         let mut c = Plain::signed_in(at, "tenant").await;
         let (got, top) = offsets(&mut c, 5, "g", None).await;
@@ -1943,7 +1915,7 @@ async fn groups_fence_stale_members_and_positions_survive_a_restart() {
 #[tokio::test]
 async fn a_rebalance_waits_for_every_member() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |_| {}).await;
+    let (_d, at, _) = door(n.addr(), |_| {}).await;
     let join = |id: &str, protocol: &str| {
         let mut b = body(JOIN_GROUP, 0);
         b.string("g");
@@ -2034,7 +2006,7 @@ async fn a_rebalance_waits_for_every_member() {
 #[tokio::test]
 async fn claims_are_bounded_fenced_and_claimed_again() {
     let mut n = node().await;
-    let (d, _, _) = door(n.at, |c| c.open_streams = 2).await;
+    let (d, _, _) = door(n.addr(), |c| c.open_streams = 2).await;
     let st = d.tenant("acme/").await.unwrap();
     for p in 0..5 {
         let stream = st.part_stream("orders", p);
@@ -2159,7 +2131,7 @@ async fn read_all(st: &Tenant, stream: &str) -> Vec<(u64, Bytes)> {
 #[tokio::test]
 async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
     let n = node().await;
-    let (d, _, _) = door(n.at, |_| {}).await;
+    let (d, _, _) = door(n.addr(), |_| {}).await;
     let st = d.tenant("acme/").await.unwrap();
     let meta = st.meta_stream();
     let offs = st.offsets_stream();
@@ -2182,14 +2154,14 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
     )])
     .await
     .unwrap();
-    let (d2, _, _) = door(n.at, |_| {}).await;
+    let (d2, _, _) = door(n.addr(), |_| {}).await;
     let e = d2.tenant("acme/").await.err().unwrap();
     assert!(format!("{e:#}").contains("version"), "{e:#}");
     let mut o = Owner::takeover(Arc::clone(&mc), &meta, u64::MAX / 2)
         .await
         .unwrap();
     o.append(&[(1, b"not json")]).await.unwrap();
-    let (d3, _, _) = door(n.at, |_| {}).await;
+    let (d3, _, _) = door(n.addr(), |_| {}).await;
     let e = d3.tenant("acme/").await.err().unwrap();
     assert!(format!("{e:#}").contains("does not parse"), "{e:#}");
     // a partition whose producer history does not read is a storage error, never a write
@@ -2229,8 +2201,9 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
 /// retries, and nothing is acknowledged that was not stored.
 #[tokio::test]
 async fn with_the_node_gone_requests_are_refused_not_acknowledged() {
-    let n = node().await;
-    let (_d, at, _) = door(n.at, |c| c.rpc_timeout_ms = 200).await;
+    let mut n = node().await;
+    // (the claims before the stop wait for the node's fsyncs: 200 ms ran out on a busy disk)
+    let (_d, at, _) = door(n.addr(), |c| c.rpc_timeout_ms = 2_000).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     let b = create(0, "t", 4, 1, false, false, false);
     assert_eq!(create_code(&mut c, 0, &b).await, 0);
@@ -2253,7 +2226,7 @@ async fn with_the_node_gone_requests_are_refused_not_acknowledged() {
         (0, 0),
         "partition 3 claimed"
     );
-    n.node.shutdown().await;
+    n.stop().await;
     let raw = encode_record_batch(0, &records(1, 0)).unwrap();
     assert_eq!(
         produce_one(&mut c, "t", 0, &raw).await,
@@ -2305,7 +2278,7 @@ async fn with_tls_the_listener_speaks_tls_alone() {
         key: dir.path().join("key.pem"),
         ca: None,
     };
-    let (_d, at, _) = door(n.at, |c| {
+    let (_d, at, _) = door(n.addr(), |c| {
         c.tls = Some(tls);
         c.listen_metrics = None;
         c.advertised_addr = Some("kafka.example:9093".into());
@@ -2407,7 +2380,7 @@ fn a_config_that_would_not_confine_its_clients_is_refused() {
 #[tokio::test]
 async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
     let n = node().await;
-    let (_d, at, _) = door(n.at, |c| c.body_timeout_ms = 300).await;
+    let (_d, at, _) = door(n.addr(), |c| c.body_timeout_ms = 300).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     tokio::time::sleep(Duration::from_millis(900)).await;
     let b = Wr::new(false);
@@ -2428,7 +2401,7 @@ async fn a_client_that_signed_in_is_not_held_to_an_unsigned_peers_limits() {
 #[tokio::test]
 async fn a_topic_s_claims_stop_at_the_first_that_fails() {
     let n = node().await;
-    let (d, _, _) = door(n.at, |_| {}).await;
+    let (d, _, _) = door(n.addr(), |_| {}).await;
     let st = d.tenant("acme/").await.unwrap();
     let log = leader0_wire::proto::LogId {
         stream: st.part_stream("t", 0),
@@ -2436,7 +2409,14 @@ async fn a_topic_s_claims_stop_at_the_first_that_fails() {
         epoch: 1,
     };
     let b = leader0_wire::proto::Batch::encode(&log, 0, &[(0, &b"plain"[..])]).unwrap();
-    assert!(n.node.append(1, b).await.is_success());
+    let append = leader0_wire::proto::encode_append(1, &b);
+    let kind = leader0_wire::proto::Kind::Append;
+    let said = n.client().mesh().raw(0, kind, append).await.unwrap();
+    assert!(
+        leader0_wire::proto::parse_frame_ack(&said)
+            .unwrap()
+            .is_success()
+    );
     assert_eq!(st.set_topic("t", 3).await.unwrap(), 0);
     let map = &st.owners.lock().await.map;
     for p in 1..3 {

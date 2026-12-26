@@ -214,8 +214,8 @@ A property or model test is a test in a module named `props` or `model` (or `pro
 (for example in `crates/cluster/tests/cluster.rs`, `private:tenant-suite/tests/gateway_model.rs`, and
 `clients/rust/tests/model.rs`). The `gates` job reads what only those ran under
 `cargo llvm-cov` (each `test` shard runs them first and reports, then the rest) and fails if a line the pull request adds or changes in
-a crate's or a client's `src` that `scripts/formal-gate.py` names is not run by one (test code, lines llvm-cov does not instrument, the CLIs, and TCP
-dialing are not gated). A top-level test or proof module exempts its own lines using Rustfmt's
+a crate's or a client's `src` that `scripts/formal-gate.py` names is not run by one (test code, lines llvm-cov does not instrument, the CLIs, TCP
+dialing, and the node process the tests start, `crates/testkit`, are not gated). A top-level test or proof module exempts its own lines using Rustfmt's
 indentation. Production lines after it still require coverage. A changed
 file with lines to gate and no record in the lcov fails it
 (no data, or paths that are not the repository's, passed every line before: the codebase audit of
@@ -5796,7 +5796,7 @@ after each step, the five-batch window included. `group::model_group` drives `Gr
 joins, syncs (the leader's one of two assignments), heartbeats, commits (current or stale
 generation), leaves and time passing past sessions, against a reference of what the model holds
 (the live members, the generation, the installed assignment), and checks the three invariants
-after each step. `model_door` runs the listener against a node in the test's process, over TCP
+after each step. `model_door` runs the listener against a node process (`crates/testkit`), over TCP
 at every version served: the records produced read back at their offsets for every codec, the
 refusals of the table above, an idempotent retry across a new listener, a group fencing a stale
 and an expired member, positions read back by a new listener, claims bounded, fenced and

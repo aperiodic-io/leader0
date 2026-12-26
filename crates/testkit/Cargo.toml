@@ -1,0 +1,22 @@
+[package]
+name = "leader0-testkit"
+description = "A node for a test: starts a leader0 node process and links none"
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
+libc = "0.2"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["net", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true

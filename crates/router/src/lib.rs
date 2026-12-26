@@ -1418,8 +1418,8 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
-    use leader0_gateway::testkit::{Node, one_node};
     use leader0_otlp::Span;
+    use leader0_testkit::Node;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1509,14 +1509,19 @@ mod model {
         idle: Duration::from_millis(20),
     };
 
-    async fn node(dir: &std::path::Path) -> (Arc<Node>, Client) {
-        let (_held, at) = leader0_node::test_util::reserve();
-        let mut cfg = one_node(dir);
-        cfg.listen_tcp = Some(at);
-        let node = Node::open_as(cfg).await.unwrap();
-        node.spawn_listeners().await.unwrap();
-        let client = Client::connect(&[format!("tcp://{at}")], "tok").unwrap();
+    async fn node() -> (Node, Client) {
+        let node = leader0_testkit::node().start().await;
+        let client = node.client();
         (node, client)
+    }
+
+    /// An address of this machine that nothing listens at, while the socket is held.
+    fn reserve() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_reuseaddr(true).unwrap();
+        s.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let at = s.local_addr().unwrap();
+        (s, at)
     }
 
     fn worker(client: &Client, dest: &str, url: &str, retry: Retry) -> Worker {
@@ -1602,7 +1607,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_destination_gets_every_span_and_a_failing_one_holds_only_itself() {
         let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (a, url_a) = destination(&[503, 503]).await;
         let (b, url_b) = destination(&[]).await;
         let secrets = dir.path().join("secrets.json");
@@ -1696,8 +1701,7 @@ mod model {
     /// passed, its position committed, nothing sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn routes_send_each_destination_its_spans_redacted_as_they_say() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (a, url_a) = destination(&[]).await;
         let (b, url_b) = destination(&[]).await;
         let routes: Vec<transform::Route> = serde_json::from_value(serde_json::json!([
@@ -1780,10 +1784,9 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_gateway_s_router_serves_its_metrics_and_bills_what_it_delivers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
-        let (_held, at) = leader0_node::test_util::reserve();
+        let (_held, at) = reserve();
         let router = serde_json::json!({"shards": 1, "allow_private": true,
             "listen_metrics": at.to_string(),
             "prefixes": {"acme": {"destinations": {"d": {"otlp_http": url}}}}});
@@ -1826,8 +1829,7 @@ mod model {
     /// which a worker that stops holds no more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lag_is_the_oldest_undelivered_span_s_age_and_a_stopped_worker_holds_no_lease() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let w = worker(&client, "d", &url, Retry::default());
         let metrics = w.metrics.clone();
@@ -1862,8 +1864,7 @@ mod model {
     /// first send: a destination down for ten minutes showed as fresh.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_lag_grows_while_a_batch_is_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (_d, url) = destination(&[500; 1000]).await;
         let retry = Retry {
             max_attempts: 1000,
@@ -1929,9 +1930,9 @@ mod model {
     /// A client of the node that `direct` reaches, by way of one that asks `way` of each request.
     async fn by_way_of(
         direct: &Client,
-        way: impl Fn(&leader0_node::proto::Frame) -> Way + Send + Sync + 'static,
+        way: impl Fn(&leader0_wire::proto::Frame) -> Way + Send + Sync + 'static,
     ) -> Client {
-        use leader0_node::proto::{Frame, Kind, PEER_PROTOCOL};
+        use leader0_wire::proto::{Frame, Kind, PEER_PROTOCOL};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
@@ -1941,7 +1942,7 @@ mod model {
                 let (mc, way) = (mc.clone(), way.clone());
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
-                    while let Ok(Some(f)) = leader0_node::rpc::read_frame(&mut c, &mut buf).await {
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut c, &mut buf).await {
                         let (way, id) = (way(&f), f.req_id);
                         let ack = PEER_PROTOCOL.to_le_bytes().to_vec();
                         let mut out = match (f.kind, &way) {
@@ -1966,8 +1967,8 @@ mod model {
         Client::connect(&[at], "tok").unwrap()
     }
 
-    fn is_commit(f: &leader0_node::proto::Frame) -> bool {
-        use leader0_node::proto::Control;
+    fn is_commit(f: &leader0_wire::proto::Frame) -> bool {
+        use leader0_wire::proto::Control;
         matches!(serde_json::from_slice(&f.body), Ok(Control::Commit { .. }))
     }
 
@@ -1979,8 +1980,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_batch_whose_commit_s_answer_is_lost_is_counted_once() {
         for landed in [vec![true], vec![false], vec![false, true, false]] {
-            let dir = tempfile::tempdir().unwrap();
-            let (_node, direct) = node(dir.path()).await;
+            let (_node, direct) = node().await;
             let lost = Arc::new(Mutex::new(landed.clone().into_iter()));
             // (an outage: from the first commit to the last lost, nothing the lease asks is
             // answered either)
@@ -1993,7 +1993,7 @@ mod model {
                         Some(false) => Way::Lost,
                         None => Way::Answered,
                     },
-                    leader0_node::proto::Kind::Owner if (1..all).contains(&left.len()) => Way::Lost,
+                    leader0_wire::proto::Kind::Owner if (1..all).contains(&left.len()) => Way::Lost,
                     _ => Way::Answered,
                 }
             })
@@ -2025,9 +2025,8 @@ mod model {
     /// start again past the batch, in no count.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_worker_whose_commit_is_of_unknown_outcome_asks_on() {
-        use leader0_node::proto::{Ack, AckStatus};
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, direct) = node(dir.path()).await;
+        use leader0_wire::proto::{Ack, AckStatus};
+        let (_node, direct) = node().await;
         let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let n = asked.clone();
         let ack = Ack {
@@ -2070,9 +2069,8 @@ mod model {
     /// it, and one that is not answered is the last: the lease lapses under a send begun then.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_whose_heartbeat_is_lost_is_not_held() {
-        use leader0_node::proto::{OwnerReq, decode_owner};
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, direct) = node(dir.path()).await;
+        use leader0_wire::proto::{OwnerReq, decode_owner};
+        let (_node, direct) = node().await;
         let appends = Arc::new(AtomicUsize::new(0));
         let n = appends.clone();
         // (the first is the lease's own, as it is taken)
@@ -2093,8 +2091,7 @@ mod model {
     /// not land, and counts it. The one before stops asking, and counts nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_worker_whose_commit_is_not_answered_stops_once_its_lease_is_taken() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, direct) = node(dir.path()).await;
+        let (_node, direct) = node().await;
         let asked = Arc::new(AtomicUsize::new(0));
         let n = asked.clone();
         let client = by_way_of(&direct, move |f| match is_commit(f) {
@@ -2131,8 +2128,7 @@ mod model {
     /// starts again after a while: from what is committed, with a cursor made anew.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_worker_whose_commit_is_refused_for_good_starts_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, direct) = node(dir.path()).await;
+        let (_node, direct) = node().await;
         let client = by_way_of(&direct, |f| match is_commit(f) {
             true => Way::Refused("refused".into()),
             false => Way::Answered,
@@ -2154,8 +2150,7 @@ mod model {
     async fn a_lease_is_taken_from_nodes_that_have_not_settled() {
         use leader0_wire::proto::{Control, Frame, Kind, PEER_PROTOCOL};
         use tokio::io::AsyncWriteExt;
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         // before the node, one that answers for it, but for a settled end
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
@@ -2198,8 +2193,7 @@ mod model {
     /// stop, and its holder is told so before its next send.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_another_took_stops_its_heartbeats_and_is_not_held() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let stream = lease_stream("acme", "d", 0);
         let lease = Lease::take(&client, &stream, &FAST).await.unwrap();
         lease.held().await.unwrap();
@@ -2212,8 +2206,7 @@ mod model {
     /// more until it takes the lease again, once the other's heartbeats stop for `lease_ttl`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_worker_whose_lease_was_taken_sends_nothing_until_it_takes_it_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let t = tokio::spawn(worker(&client, "d", &url, Retry::default()).run());
         ingest(&client, &[span(1)]).await;
@@ -2239,8 +2232,7 @@ mod model {
     /// why, and the rest go on: it never holds its destination back for good.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_event_that_does_not_decode_is_dead_lettered_and_the_next_goes_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let mut w = worker(&client, "d", &url, Retry::default());
         w.routes = Arc::new(serde_json::from_value(serde_json::json!([{"to": ["d"]}])).unwrap());
@@ -2272,8 +2264,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_the_event_that_does_not_decode_is_dead_lettered_of_its_batch() {
         for routes in [serde_json::json!([]), serde_json::json!([{"to": ["d"]}])] {
-            let dir = tempfile::tempdir().unwrap();
-            let (_node, client) = node(dir.path()).await;
+            let (_node, client) = node().await;
             let (d, url) = destination(&[]).await;
             // (one batch: all of it stored before the worker first reads)
             let good = |i: u8| leader0_otlp::encode_spans(std::slice::from_ref(&span(i)));
@@ -2332,7 +2323,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hash_s_key_is_the_prefix_s_secret_and_a_missing_one_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let secrets = dir.path().join("secrets.json");
         std::fs::write(&secrets, b"{}").unwrap();
@@ -2392,7 +2383,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_secret_no_header_carries_holds_the_batch_until_it_is_right() {
         let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let secrets = dir.path().join("secrets.json");
         std::fs::write(&secrets, br#"{"acme/k": "key\n"}"#).unwrap();
@@ -2433,8 +2424,7 @@ mod model {
                 count.fetch_add(64 << 10, Ordering::SeqCst);
             }
         });
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let w = worker(&client, "d", &url, Retry::default());
         let t = leader0_client::now_ms();
         assert_eq!(w.post("k", b"", vec![]).await, Some(200));
@@ -2464,8 +2454,7 @@ mod model {
     /// reaching `max_attempts`); it is sent `max_attempts` times, once each, and dead-lettered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_destination_slower_than_the_lease_does_not_lose_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[503, 503, 503, 503]).await;
         let retry = Retry {
             max_attempts: 4,
@@ -2504,8 +2493,7 @@ mod model {
     /// claim would fence the first mid-send, and both send the batch with no fault.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn workers_that_find_a_lease_free_together_do_not_both_take_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         // (a ttl no stalled heartbeat of a loaded runner outlasts: a lapse is another story)
         const SLOW: Timing = Timing {
             lease_ttl: Duration::from_secs(3),
@@ -2550,8 +2538,7 @@ mod model {
     /// holds it since the delete, looked at so, is not fenced.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_lease_whose_stream_was_deleted_is_taken_after_one_ttl() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         // (long, against a loaded machine: one is told from two by a whole ttl)
         const SLOW: Timing = Timing {
             lease_ttl: Duration::from_secs(4),
@@ -2563,9 +2550,9 @@ mod model {
         client.delete_owned(&stream, old.epoch()).await.unwrap();
         // free since the delete; then lapsed under a holder above it
         for case in ["deleted", "held since"] {
-            let start = leader0_gateway::clock::now();
+            let start = leader0_wire::clock::now();
             let lease = Lease::take(&client, &stream, &SLOW).await.unwrap();
-            let took = leader0_gateway::clock::now() - start;
+            let took = leader0_wire::clock::now() - start;
             assert!(took >= SLOW.lease_ttl, "{case}: {took:?}");
             assert!(took < SLOW.lease_ttl * 2, "{case}: {took:?}");
             lease.held().await.unwrap();
@@ -2580,7 +2567,7 @@ mod model {
     /// (the worker starts again) and never an epoch to claim above.
     #[tokio::test]
     async fn a_claim_no_node_answers_is_an_error_not_a_fence() {
-        let (_held, at) = leader0_node::test_util::reserve();
+        let (_held, at) = reserve();
         let client = Client::connect(&[format!("tcp://{at}")], "tok").unwrap();
         let claimed = claim(&client, &lease_stream("acme", "d", 0), 1).await;
         assert!(claimed.is_err());
@@ -2593,8 +2580,7 @@ mod model {
     /// letter is stored.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_or_spent_batch_is_dead_lettered_and_the_next_goes_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[400, 500, 500, 200]).await;
         let retry = Retry {
             max_attempts: 2,
@@ -2636,8 +2622,7 @@ mod model {
     /// duplicate) and none is lost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_worker_killed_mid_send_is_followed_by_another_from_the_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_node, client) = node(dir.path()).await;
+        let (_node, client) = node().await;
         let (d, url) = destination(&[]).await;
         let retry = Retry::default();
         let one = tokio::spawn(worker(&client, "d", &url, retry).run());
