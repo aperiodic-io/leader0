@@ -318,6 +318,26 @@ mod tests {
         }
     }
 
+    /// Why: the rule is about a second store alone: the PUT's store goes by its own failed
+    /// syncs with the rule or without, and a store of its own by neither.
+    #[test]
+    fn only_a_second_store_may_be_one_of_its_own() {
+        let m = FileStore {
+            settle: true,
+            refuse: true,
+            locked: true,
+            take_back: true,
+            hold: true,
+            keep: true,
+            process: false,
+        };
+        for (who, refused) in [(Who::Put, true), (Who::Read, true), (Who::Second, false)] {
+            let mut s = m.init()[0];
+            m.note(&mut s, who);
+            assert_eq!(s.refused, refused);
+        }
+    }
+
     #[test]
     fn the_design_holds_and_each_rule_is_needed() {
         for c in cases().into_iter().filter(|c| !c.nightly) {
