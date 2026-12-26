@@ -226,6 +226,34 @@ def test_append_many_goes_as_one_frame_a_node_an_ack_each() -> None:
     run(go)
 
 
+def test_append_many_retries_a_log_s_batches_in_its_order() -> None:
+    """Why: a node answers a batch behind a gap with no ack until the one before it is stored.
+    Retrying what did not settle in the caller's order spent the whole deadline on such a batch
+    while the one before it was never sent."""
+
+    async def go() -> None:
+        have = 0  # (the log's batches stored: one event each)
+
+        def handler(n: FakeNode, k: int, b: bytes) -> Reply:
+            nonlocal have
+            if k == codec.K_APPEND_MANY:
+                return [(codec.K_ACK, ack(3)[1] * 2)]
+            if k != codec.K_APPEND:
+                return acks_ok(n, k, b)
+            seq = codec.decode_batch(b[1:]).first_seq
+            if seq > have:
+                return [ack(3)]  # (waits at the gap)
+            have = max(have, seq + 1)
+            return [ack(0)]
+
+        ns = await nodes(2, handler)
+        async with client(ns) as c:
+            out = await c.append_many([BatchIn("s", "w", 1, 1, EV), BatchIn("s", "w", 1, 0, EV)])
+            assert out == [None, None]
+
+    run(go)
+
+
 # ---- producers ----
 
 

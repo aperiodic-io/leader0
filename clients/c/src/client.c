@@ -621,6 +621,16 @@ l0_status l0_append(l0_client *c, const char *stream, const char *writer, uint64
     return st;
 }
 
+/* batches by their log, then their place in it */
+static int by_place(const void *x, const void *y) {
+    const l0_batch_in *a = *(l0_batch_in *const *)x, *b = *(l0_batch_in *const *)y;
+    int d = strcmp(a->stream, b->stream);
+    if (!d) d = strcmp(a->writer, b->writer);
+    if (!d) d = (a->epoch > b->epoch) - (a->epoch < b->epoch);
+    if (!d) d = (a->first_seq > b->first_seq) - (a->first_seq < b->first_seq);
+    return d;
+}
+
 l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec codec, uint8_t copies) {
     c->err[0] = 0;
     if (!batches && n) return L0_INVALID;
@@ -701,13 +711,23 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
             }
         }
     }
-    /* what did not settle there, alone, from the next node */
+    /* what did not settle there, alone, from the next node: each log's in sequence order, for one
+     * behind another of its log is acked only once that one is stored */
+    l0_batch_in **left = calloc(n ? n : 1, sizeof *left);
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!done[i]) {
+            if (left) left[k++] = &batches[i];
+            else batches[i].status = L0_NOMEM;
+        }
+    if (k) qsort(left, k, sizeof *left, by_place);
+    for (size_t j = 0; j < k; j++) {
+        size_t i = (size_t)(left[j] - batches), home = l0_preferred(c, batches[i].stream);
+        batches[i].status = append_from(c, after_node(c, home, sent_to[i]), &bodies[i], &t[i], deadline, home);
+    }
+    free(left);
     l0_status first = L0_OK;
     for (size_t i = 0; i < n; i++) {
-        if (!done[i]) {
-            size_t home = l0_preferred(c, batches[i].stream);
-            batches[i].status = append_from(c, after_node(c, home, sent_to[i]), &bodies[i], &t[i], deadline, home);
-        }
         if (batches[i].status && !first) first = batches[i].status;
         buf_free(&bodies[i]);
     }
