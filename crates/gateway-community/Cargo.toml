@@ -22,7 +22,6 @@ leader0-durable = { path = "../durable" }
 leader0-agents = { path = "../agents" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-libc = "0.2"
 rand = "0.9"
 rustix = { version = "1", features = ["process"] }
 serde_json = "1"
@@ -30,6 +29,7 @@ tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+libc = "0.2"
 leader0-cli = { path = "../cli" }
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }

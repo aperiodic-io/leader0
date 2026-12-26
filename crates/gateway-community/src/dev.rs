@@ -115,6 +115,17 @@ pub struct Dev {
     pub token: String,
 }
 
+/// In a child of `parent`, before its program starts: it is killed when its parent is, and does
+/// not start if the parent is gone already (nothing would send the signal).
+fn die_with(parent: u32) -> std::io::Result<()> {
+    use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    if getppid().map(Pid::as_raw_nonzero).map(|p| p.get() as u32) != Some(parent) {
+        return Err(std::io::ErrorKind::NotConnected.into());
+    }
+    Ok(())
+}
+
 /// Starts `bin serve` under `dir`: its log in `dir/node.log`, in a process group of its own (a
 /// terminal's Ctrl-C reaches `dev` alone, which ends the node after its door), and killed by the
 /// kernel if `dev` is, however that ends. Call it from the thread that lives as long as `dev`: the
@@ -134,20 +145,9 @@ fn spawn(bin: &Path, dir: &Path, log: &Path) -> Result<Child> {
         .process_group(0)
         .kill_on_drop(true);
     let parent = std::process::id();
-    // SAFETY: between fork and exec, only the two system calls below, which are
+    // SAFETY: between fork and exec, `die_with` alone: two system calls, which are
     // async-signal-safe, and no allocation.
-    unsafe {
-        c.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // (`dev` died before the call above: nothing will send the signal)
-            if libc::getppid() as u32 != parent {
-                return Err(std::io::ErrorKind::NotConnected.into());
-            }
-            Ok(())
-        });
-    }
+    unsafe { c.pre_exec(move || die_with(parent)) };
     c.spawn()
         .with_context(|| format!("start the node {}", bin.display()))
 }
@@ -468,6 +468,19 @@ mod model {
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
         assert_eq!(dev.serve(rx).await.unwrap(), 128 + libc::SIGKILL);
 
+        // a node that ends badly while it drains gives `dev` its status
+        let dev = start(&dir, here, false, node_bin()).await.unwrap();
+        let node = rustix::process::Pid::from_raw(dev.node.id().unwrap() as i32).unwrap();
+        rustix::process::kill_process(node, rustix::process::Signal::STOP).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(()).await.unwrap();
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            rustix::process::kill_process(node, rustix::process::Signal::KILL).unwrap();
+        });
+        assert_eq!(dev.serve(rx).await.unwrap(), 128 + libc::SIGKILL);
+        killer.await.unwrap();
+
         // a wildcard address with --listen is served, and named as this machine reaches it
         let dev = start(&cwd.path().join("other"), anywhere, true, node_bin())
             .await
@@ -480,6 +493,20 @@ mod model {
         tx.send(()).await.unwrap();
         tx.send(()).await.unwrap();
         assert_eq!(dev.serve(rx).await.unwrap(), 0);
+    }
+
+    /// Why: a node must never outlive its `dev`: the kernel is asked to kill it with its parent,
+    /// and one whose parent is already gone does not start.
+    #[test]
+    fn a_child_asks_to_die_with_its_parent_unless_that_is_already_gone() {
+        use rustix::process::{Signal, set_parent_process_death_signal as set};
+        die_with(std::os::unix::process::parent_id()).unwrap();
+        let asked = rustix::process::parent_process_death_signal().unwrap();
+        assert_eq!(asked, Some(Signal::KILL));
+        let gone = die_with(0).unwrap_err();
+        assert_eq!(gone.kind(), std::io::ErrorKind::NotConnected);
+        // (this test's own process is not to die with the runner)
+        set(None).unwrap();
     }
 
     /// Why: a developer who stops `dev` is told of a node that did not drain cleanly, and of
