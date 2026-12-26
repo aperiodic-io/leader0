@@ -952,7 +952,134 @@ fn an_endpoint_is_read_or_refused() {
     let store = open(("aws_endpoint", "https://[::1]:9000")).unwrap();
     assert!(format!("{store:?}").contains("::1"), "{store:?}");
     assert!(open(("aws_endpoint", "https://[::1:9000")).is_err());
+    assert!(open(("aws_endpoint", "https://[::1]")).is_ok());
+    assert!(open(("aws_endpoint", "https://a:b:443")).is_err());
+    let store = open(("aws_region", "eu-west-1")).unwrap();
+    for shown in [format!("{store:?}"), format!("{store}")] {
+        assert!(shown.contains("s3.eu-west-1.amazonaws.com"), "{shown}");
+    }
     assert!(open(("aws_virtual_hosted_style_request", "maybe")).is_err());
+}
+
+/// Why: a store that is struggling is given longer each time, never less than half the wait
+/// nor more than it, and no attempt is given up on that fits the budget.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::disallowed_methods)] // tokio's clock, which this test sets
+async fn the_waits_double_to_a_limit() {
+    let retry = Retry {
+        attempts: 7,
+        budget: Duration::from_secs(60),
+        first: Duration::from_millis(100),
+        most: Duration::from_millis(1000),
+    };
+    let mut attempts = Attempts {
+        retry,
+        began: tokio::time::Instant::now(),
+        made: 0,
+    };
+    for full in [100, 200, 400, 800, 1000, 1000] {
+        let before = tokio::time::Instant::now();
+        assert!(attempts.again().await);
+        let waited = before.elapsed().as_millis() as u64;
+        // (the clock's grain is a millisecond)
+        assert!(
+            (full / 2..=full + 2).contains(&waited),
+            "{waited} of {full}"
+        );
+    }
+    assert!(!attempts.again().await);
+    // a wait that ends as the budget does is within it
+    let mut attempts = Attempts {
+        retry: Retry {
+            budget: Duration::ZERO,
+            first: Duration::ZERO,
+            ..retry
+        },
+        began: tokio::time::Instant::now(),
+        made: 0,
+    };
+    assert!(attempts.again().await);
+}
+
+/// Why: a conditional PUT that was never sent is safe to send again, and is.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // real time, over a real socket
+async fn a_conditional_put_that_could_not_be_sent_is_tried_again() {
+    let gone = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut options = Server::start().await.options();
+    options.insert("aws_endpoint".into(), format!("http://127.0.0.1:{gone}"));
+    let store = S3::open_with("bucket", [], &options, &|_| None)
+        .unwrap()
+        .retrying(Retry {
+            attempts: 3,
+            budget: Duration::from_secs(20),
+            first: Duration::from_millis(40),
+            most: Duration::from_millis(80),
+        });
+    let began = std::time::Instant::now();
+    assert!(put(&store, "a", b"x", PutMode::Create).await.is_err());
+    // two waits, of at least half of 40 ms and of 80 ms
+    assert!(began.elapsed() >= Duration::from_millis(60));
+}
+
+/// Why: an operator tells a read that failed from a write that may have happened.
+#[tokio::test]
+async fn a_read_that_fails_says_nothing_of_an_outcome() {
+    let server = Server::start().await;
+    let store = server.store();
+    server.fail([Fault::Refuse(500, "InternalError"); 1]);
+    server.fail(std::iter::repeat_n(Fault::Refuse(500, "InternalError"), 3));
+    let e = store.get(&path("a")).await.err().unwrap().to_string();
+    assert!(e.contains("500") && !e.contains("not known"), "{e}");
+}
+
+/// Why: a body or a list cut on the way is asked for again, as often as there are attempts
+/// and no more, and only the bytes asked for are kept.
+#[tokio::test]
+async fn a_cut_answer_is_asked_for_again_as_often_as_there_are_attempts() {
+    let server = Server::start().await;
+    let store = server.store();
+    let tag = put(&store, "d/a", b"0123456789", PutMode::Overwrite)
+        .await
+        .unwrap()
+        .e_tag
+        .unwrap();
+    let listed: Vec<ObjectMeta> = store.list(None).try_collect().await.unwrap();
+    assert_eq!(listed[0].e_tag.as_deref(), Some(tag.as_str()));
+    server.fail([Fault::Half]);
+    let listed = store.list_with_delimiter(None).await.unwrap();
+    assert_eq!(listed.common_prefixes, [path("d")]);
+    assert_eq!(server.requests(), 2);
+    server.fail(std::iter::repeat_n(Fault::Half, 4));
+    assert!(store.list_with_delimiter(None).await.is_err());
+    assert_eq!(server.requests(), 4);
+    // more bytes than the rest: none of them is taken
+    let long = vec![
+        ("ETag", tag.clone()),
+        ("Content-Range", "bytes 5-9/10".to_string()),
+    ];
+    server.fail([Fault::Half, Fault::Say(206, long, "56789xx".into())]);
+    let got = store.get(&path("d/a")).await.unwrap();
+    assert_eq!(&got.bytes().await.unwrap()[..], b"0123456789");
+    // cut before its first byte: the whole is asked for, not a part of it
+    put(&store, "one", b"x", PutMode::Overwrite).await.unwrap();
+    server.fake.lock().unwrap().ranges.clear();
+    server.fail([Fault::Half]);
+    let got = store.get(&path("one")).await.unwrap();
+    assert_eq!(&got.bytes().await.unwrap()[..], b"x");
+    assert!(server.fake.lock().unwrap().ranges.is_empty());
+}
+
+/// Why: a part taken for another would join the wrong bytes.
+#[test]
+fn a_content_range_that_is_no_range_is_refused() {
+    assert_eq!(content_range("bytes 0-4/5"), Some((0, 4, 5)));
+    for value in ["bytes 1-0/5", "bytes 0-5/5", "bytes +1-2/5", "bytes 1-2/"] {
+        assert_eq!(content_range(value), None, "{value}");
+    }
 }
 
 /// Why: an operator reads the error: one that says refused, or not sent, of a write an earlier
@@ -1191,6 +1318,15 @@ fn a_setting_that_is_not_taken_is_refused_and_no_key_is_shown() {
         assert!(!e.to_string().contains("hunter2"), "{e}");
     }
     assert!(open(&[], &options(&[("aws_disable_bulk_delete", "no!")])).is_err());
+    // turned off or not, an option this store does not know is refused
+    for (name, value) in [("aws_bogus", "false"), ("aws_skip_signature", "true")] {
+        assert!(open(&[], &options(&[(name, value)])).is_err(), "{name}");
+    }
+    // half a pair of credentials is named as such, whatever else could give some
+    let half: BTreeMap<String, String> =
+        [("aws_access_key_id".to_string(), KEY_ID.to_string())].into();
+    let e = open(&[("AWS_ROLE_ARN", "x")], &half).expect_err("no secret");
+    assert!(e.to_string().contains("aws_secret_access_key"), "{e}");
     // another service's variables are not ours to judge
     let other = [
         ("AWS_EXECUTION_ENV", "x"),

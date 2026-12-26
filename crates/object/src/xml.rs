@@ -153,6 +153,8 @@ mod props {
         for doc in [
             "<A><!-- c --></A>",
             "<!DOCTYPE a><A/>",
+            "<A><!x></!x></A>",
+            "<A><?x></?x></A>",
             "<A><![CDATA[x]]></A>",
             "<A></B>",
             "</A>",
