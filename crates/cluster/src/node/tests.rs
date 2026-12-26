@@ -2547,6 +2547,7 @@ mod model_fewer {
             nodes: vec![member(1, ""), other.clone()],
             dedup: None,
             earlier: 1,
+            follows: None,
         }));
         let said = says.clone();
         tokio::spawn(async move {

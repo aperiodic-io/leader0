@@ -993,6 +993,7 @@ impl<A: Addon> LocalNode<A> {
                 }],
                 dedup: self.dedup_window(&stream),
                 earlier: 0,
+                follows: None,
             },
             Control::Stored { prefix } => {
                 let age = |n: &str| self.class(n)?.1.retention_ms;

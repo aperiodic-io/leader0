@@ -1592,6 +1592,7 @@ mod props_serve {
                     }],
                     dedup: None,
                     earlier: 0,
+                    follows: None,
                 };
                 let body = serde_json::to_vec(&nodes)?.into();
                 Ok(Frame::new(Kind::ControlResp, 0, body))

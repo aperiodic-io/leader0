@@ -983,10 +983,13 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// (`missed`); a node before it keeps none of them.
 /// 18: batch format 4, the only one a node or a client reads (`FORMAT`), so none before it is
 /// taken: an answer of one (`peer_protocol`) and a hello (`hello_protocol`) are refused alike.
+/// 19: `ControlResp::Nodes` may say which leader the node follows (`follows`); a node of 18, and
+/// one of a cluster with no single leader, leaves it out, so at 19 a hello answer of 18 is still
+/// taken.
 /// Protocols 1 to 17 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 18;
+pub const PEER_PROTOCOL: u32 = 19;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
@@ -2206,6 +2209,12 @@ pub enum ControlResp {
         /// a version without it names none.
         #[serde(default, skip_serializing_if = "is_zero")]
         earlier: u64,
+        /// The leader this node follows, as it knows it (to say it, a node asks no other), so that
+        /// a client can tell which node to go to when its own stops answering. None, and left out, from a node
+        /// of a cluster with no single leader, whose clients do as they did before there was
+        /// anything to say, and from one before peer protocol 19.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows: Option<Follows>,
     },
     Placement {
         version: u64,
@@ -2490,6 +2499,24 @@ pub struct Member {
     /// of no groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u32>,
+}
+
+/// The leader a node follows (`ControlResp::Nodes`), where the cluster's nodes elect one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Follows {
+    /// Its id: the node that names it lists it in the answer's `nodes`, with its address. None, a
+    /// null: the node follows nobody (its leader is gone, and it has heard of no other). An
+    /// answer without it is refused, not read as nobody.
+    #[serde(deserialize_with = "said_or_null")]
+    pub leader: Option<u32>,
+    /// The node's own term, said with no leader too: of two leaders named, that of the higher
+    /// term is the newer.
+    pub term: u64,
+}
+
+/// An option that must be said: a value or a null (serde's own takes a missing one for a null).
+fn said_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// What a node that asks another for its page of streams knows of the lists of nodes.
@@ -2999,6 +3026,7 @@ mod props {
             nodes: (0..n).map(member).collect(),
             dedup: None,
             earlier,
+            follows: None,
         };
         assert_eq!(said(5, 2).nodes_now(), Some(3));
         assert_eq!(said(2, 3).nodes_now(), Some(0));
@@ -3010,6 +3038,47 @@ mod props {
         let new = serde_json::to_vec(&said(3, 1)).unwrap();
         let new: ControlResp = serde_json::from_slice(&new).unwrap();
         assert_eq!(new.nodes_now(), Some(2));
+    }
+
+    /// Why: a client moves its appends by this field. A node with no leader must say exactly what
+    /// one of before the field said, or a client of before would be told something new; "follows
+    /// nobody" is not "says nothing", or a client would give up asking in the middle of an
+    /// election; and an answer cut short or of other types is refused, not read as another leader.
+    #[test]
+    fn the_leader_a_node_follows_round_trips_and_a_damaged_one_is_refused() {
+        proptest!(|(leader in any::<Option<u32>>(), term in any::<u64>(), says in any::<bool>(), cut in any::<prop::sample::Index>())| {
+            let follows = says.then_some(Follows { leader, term });
+            let said = ControlResp::Nodes { nodes: vec![], dedup: None, earlier: 0, follows };
+            let body = said.encode().unwrap();
+            let ControlResp::Nodes { follows: read, .. } = ControlResp::decode(&body).unwrap() else {
+                panic!("another answer")
+            };
+            prop_assert_eq!(read, follows);
+            let text = std::str::from_utf8(&body).unwrap();
+            let want = match (says, leader) {
+                (false, _) => r#"{"op":"nodes","nodes":[]}"#.to_string(),
+                (_, l) => format!(
+                    r#"{{"op":"nodes","nodes":[],"follows":{{"leader":{},"term":{term}}}}}"#,
+                    l.map_or("null".into(), |l| l.to_string())
+                ),
+            };
+            prop_assert_eq!(text, want);
+            prop_assert!(ControlResp::decode(&body[..cut.index(body.len())]).is_err());
+        });
+        for bad in [
+            r#"3"#,
+            r#"{"leader":1}"#,
+            r#"{"term":1}"#,
+            r#"{"leader":-1,"term":1}"#,
+            r#"{"leader":4294967296,"term":1}"#,
+            r#"{"leader":"1","term":1}"#,
+            r#"{"leader":1,"term":-1}"#,
+            r#"{"leader":1,"term":1.5}"#,
+            r#"{"leader":1,"term":18446744073709551616}"#,
+        ] {
+            let said = format!(r#"{{"op":"nodes","nodes":[],"follows":{bad}}}"#);
+            assert!(ControlResp::decode(said.as_bytes()).is_err(), "{bad} read");
+        }
     }
 
     /// Why: a reader takes a frame of at most `MAX_FRAME_BYTES` (`rpc::frame_len_ok`), and the
@@ -3997,7 +4066,7 @@ mod props {
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
         }
 
-        /// Why: a node of a peer protocol below this one's (an empty hello answer: none) closes
+        /// Why: a node of a peer protocol below the oldest taken (an empty hello answer: none) closes
         /// the connection on a frame it does not know, failing every request on it. A hello
         /// answer says its protocol, taken from the oldest one still spoken to on and refused below
         /// it, naming it.
@@ -4041,7 +4110,7 @@ mod props {
     }
 
     /// Why: a node of an earlier release reads no batch this one writes: a hello answer of a
-    /// protocol before this one's is refused naming it, never spoken to with frames it cannot
+    /// protocol before the oldest it reads is refused naming it, never spoken to with frames it cannot
     /// read (`OLDEST_PEER_PROTOCOL`).
     #[test]
     fn a_hello_answer_older_than_this_release_is_refused_naming_it() {
@@ -4049,7 +4118,7 @@ mod props {
             peer_protocol(&PEER_PROTOCOL.to_le_bytes()).unwrap(),
             PEER_PROTOCOL
         );
-        for v in [8, 9, PEER_PROTOCOL - 1] {
+        for v in [8, 9, OLDEST_PEER_PROTOCOL - 1] {
             let e = peer_protocol(&v.to_le_bytes()).unwrap_err().to_string();
             assert!(e.contains(&format!("peer protocol {v} ")), "{e}");
         }
