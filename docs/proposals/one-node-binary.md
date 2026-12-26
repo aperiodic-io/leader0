@@ -244,8 +244,7 @@ To `leader0-wire`, in two modules behind the feature `serve`, which is off by de
 
 ### A node for the tests: `apps/testkit`
 
-An unpublished crate, `leader0-testkit`, which depends on `leader0-client`, `leader0-wire` and no
-node crate. It starts a node process and gives its address and a client:
+An unpublished crate, `leader0-testkit`, which depends on `leader0-client` and no node crate. It starts a node process and gives its address and a client:
 
 ```rust
 let mut node = leader0_testkit::node().stream("acme/*", json!({ "extents": true })).start().await;
@@ -257,8 +256,9 @@ node.addr(); node.client(); node.kill(); node.restart().await;
   else the test fails and prints the `cargo build` to run. It never builds one, because two tests
   would then wait on one build lock.
 - **A stale binary** is the new risk: a developer changes the node and tests an adapter against the
-  old build. The testkit compares the binary's time with the newest file of the node's sources and
-  prints one line if the binary is older. CI always builds first.
+  old build. The testkit compares the binary's time with the sources that cargo lists beside it
+  (`<bin>.d`) and fails the test if one is newer: what a passing test prints is shown to no one. CI
+  always builds first.
 - **Small hosts.** The config it writes sets the disk and memory reserves to 0 and segments to 1
   MiB, as `test_util::single` and the gateway's `one_node` do, or a test's writes are refused on a
   host with little free.

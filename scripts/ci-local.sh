@@ -51,6 +51,7 @@ lint() {
 
 tests() {
   local formal disk packages=() p node nosync=$out/nosync.so rc=0
+  unset LEADER0_NODE_BIN # (an acceptance run's: the tests are of this commit's node)
   formal=$(of_ci FORMAL) disk=$(of_ci DISK)
   if [ -z "$formal" ] || [ -z "$disk" ]; then echo "error: ci.yml has no FORMAL or DISK filter"; return 1; fi
   if [ "$full" = 1 ]; then packages=(--workspace --exclude leader0-models)
@@ -164,6 +165,7 @@ main() {
 # shellcheck disable=SC2016 # (the stubs' own `$`, and backquotes that are text)
 test_() {
   local t rc out_
+  unset LEADER0_NODE_BIN
   t=$(mktemp -d)
   # shellcheck disable=SC2064 # (now: `t` is local)
   trap "rm -rf '$t'" EXIT
@@ -220,8 +222,8 @@ STUB
   has "$(cat "$t/ran")" "test-node.sh leader0-a"; hasnt "$(cat "$t/ran")" "node=/"
   echo /a/node > "$t/test-node.sh.leader0-a"; run 0; has "$(grep nextest "$t/ran")" "node=/a/node"; rm "$t/test-node.sh.leader0-a"
   # the whole of it
-  run 0 --full
-  hasnt "$(cat "$t/ran")" test-node.sh
+  LEADER0_NODE_BIN=/x/node run 0 --full
+  hasnt "$(cat "$t/ran")" test-node.sh; hasnt "$(grep nextest "$t/ran")" "node=/"
   has "$(cat "$t/ran")" "nextest --locked --workspace"; has "$(cat "$t/ran")" "coverage-gate.sh"; has "$(cat "$t/ran")" "leader0-models -- pr"
   # a failure is the summary's and the exit's, and the other jobs run
   echo "--no-report" > "$t/fail"; echo "        FAIL [   0.1s] (1/2) leader0-a a::t" > "$t/says"

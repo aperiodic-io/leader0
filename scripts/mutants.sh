@@ -417,7 +417,7 @@ for f in sys.argv[2:]:
 # tests left (the last mutant's, a build's) is no next one's
 emptied() { find "$run/tmp" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2> /dev/null || true; }
 mutate() {
-  local name=$1 features=$2 d=$run/$1 x=0 y k node pk=()
+  local name=$1 features=$2 d=$run/$1 x=0 y k node pk=() ps=()
   shift 2
   mkdir -p "$d/cov"
   cargo_ cargo mutants --list --json --in-diff "$run/pr.diff" "$@" > "$d/list.json" || x=$?
@@ -428,11 +428,16 @@ ms = json.loads(open(sys.argv[1]).read() or "[]")
 for p in sorted({m["package"] for m in ms}): print("-p\n" + p)' \
     "$d/list.json")
   [ "${#pk[@]}" -gt 0 ] || return 0
+  mapfile -t ps < <(printf '%s\n' "${pk[@]}" | grep -vx -- -p)
   # (the node process that some of their tests start, built before any mutant is: a copy, since a
   # mutant of the node's own crates would be built in its place)
   if [ -x "$run/tree/scripts/test-node.sh" ]; then
-    node=$(cargo_ env RUSTFLAGS="$caps" scripts/test-node.sh $(printf '%s\n' "${pk[@]}" | grep -v '^-p$')) || { c=4; return; }
-    if [ -n "$node" ]; then cp "$node" "$run/node" && export LEADER0_NODE_BIN=$run/node; else unset LEADER0_NODE_BIN; fi
+    node=$(cargo_ env RUSTFLAGS="$caps" scripts/test-node.sh "${ps[@]}" -- "${build[@]}") || { c=4; return; }
+    unset LEADER0_NODE_BIN
+    if [ -n "$node" ]; then
+      cp "$node" "$run/node" || { c=4; return; }
+      export LEADER0_NODE_BIN=$run/node
+    fi
   fi
   [ -z "$features" ] || pk+=(--features "$features")
   if ! cargo_ env RUSTFLAGS="$caps" RUSTC_WORKSPACE_WRAPPER="$run/wrap" "$runner=$run/runner" LEADER0_COV="$d/cov" \

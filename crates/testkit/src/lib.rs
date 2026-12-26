@@ -23,15 +23,6 @@ use std::time::{Duration, SystemTime};
 
 /// The one-node binary with every stream class a test asks for (the agents' build).
 const BIN: &str = "leader0-node-single-agents";
-/// The sources it is built from, under the workspace's root.
-const SOURCES: [&str; 6] = [
-    "crates/node/src",
-    "crates/node-agents/src",
-    "crates/object/src",
-    "crates/storage/src",
-    "crates/wire/src",
-    "crates/wire-agents/src",
-];
 /// How long a start, or a stop, may take before the test fails.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The node's token (`Node::client` presents it).
@@ -134,19 +125,20 @@ impl Node {
 
     /// Stops it as a supervisor does (SIGTERM): it answers what it took, syncs and exits 0.
     pub async fn stop(&mut self) {
-        let Some(mut c) = self.child.take() else {
+        // (it stays this handle's until it has ended: a caller may give up on this future)
+        let Some(c) = &mut self.child else {
             return;
         };
         signal(c.id(), libc::SIGTERM);
         for _ in 0..PATIENCE.as_millis() / 10 {
             if let Some(status) = c.try_wait().unwrap() {
+                self.child = None;
                 assert!(status.success(), "the node ended {status}:\n{}", self.log());
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let _ = c.kill();
-        let _ = c.wait();
+        self.kill();
         panic!("the node did not stop in {PATIENCE:?}:\n{}", self.log());
     }
 
@@ -240,24 +232,24 @@ fn ends_with_us(cmd: &mut Command) {
     }
 }
 
-/// The node's binary, once per process: found, and said to be old if it is.
+/// The node's binary, looked for once per process. One older than its sources fails the test: a
+/// passing test's output is shown to no one, so a warning would be read by none.
 fn bin() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
+    static BIN: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    let looked = BIN.get_or_init(|| {
         let named = std::env::var_os("LEADER0_NODE_BIN").map(PathBuf::from);
-        let bin = find(named, &std::env::current_exe().unwrap()).unwrap_or_else(|e| panic!("{e}"));
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        if let Some(newer) = newer_than(&bin, SOURCES.map(|s| root.join(s))) {
-            eprintln!(
-                "leader0-testkit: {} is older than {}: build it again ({})",
+        let bin = find(named, &std::env::current_exe().unwrap())?;
+        match newer_than(&bin) {
+            None => Ok(bin),
+            Some(newer) => Err(format!(
+                "{} is older than its source {}: run `{}`",
                 bin.display(),
                 newer.display(),
                 build()
-            );
+            )),
         }
-        bin
-    })
-    .clone()
+    });
+    looked.clone().unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn build() -> String {
@@ -274,27 +266,26 @@ fn find(named: Option<PathBuf>, test: &Path) -> Result<PathBuf, String> {
     match bin.is_file() {
         true => Ok(bin),
         false => Err(format!(
-            "no node binary at {}: run `{}`, or name one in LEADER0_NODE_BIN",
+            "no node binary at {}: run `{}`, and name what it built in LEADER0_NODE_BIN if this \
+             test is not of target/debug (a release's, a coverage run's)",
             bin.display(),
             build()
         )),
     }
 }
 
-/// A source file changed after `bin` was built, if there is one: a test would pass or fail on the
-/// node as it was.
-fn newer_than(bin: &Path, sources: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+/// A source file changed after `bin` was built from it, if there is one: a test would pass or fail
+/// on the node as it was. Cargo lists the sources beside the binary (`<bin>.d`, a line of make's).
+fn newer_than(bin: &Path) -> Option<PathBuf> {
     let time = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let list = std::fs::read_to_string(bin.with_extension("d")).ok()?;
+    let (_, sources) = list.lines().next()?.split_once(": ")?;
     let built: SystemTime = time(bin)?;
-    let mut todo: Vec<PathBuf> = sources.into_iter().collect();
-    while let Some(p) = todo.pop() {
-        if p.is_dir() {
-            todo.extend(std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()));
-        } else if p.extension().is_some_and(|x| x == "rs") && time(&p)? > built {
-            return Some(p);
-        }
-    }
-    None
+    // (a space in a path is escaped)
+    let sources = sources.replace("\\ ", "\0");
+    (sources.split(' '))
+        .map(|s| PathBuf::from(s.replace('\0', " ")))
+        .find(|s| time(s).is_some_and(|t| t > built))
 }
 
 #[cfg(test)]
@@ -325,30 +316,28 @@ mod props {
         assert_eq!(find(Some(named.clone()), &test), Ok(named));
     }
 
-    /// Why: a node built before a change to its sources tests the code as it was: the newer file
-    /// is named, however deep, and a file that is no source is none.
+    /// Why: a node built before a change to its sources tests the code as it was, and passes. The
+    /// newer file is named, whichever crate it is of (cargo's list beside the binary names them
+    /// all), with a space in its path too; a file the binary is not built from is none (a test's,
+    /// which no build would clear), and a binary with no list (a copy) is taken as it is.
     #[test]
     fn a_source_newer_than_the_binary_is_named() {
         let dir = tempfile::tempdir().unwrap();
-        let (bin, src) = (dir.path().join("bin"), dir.path().join("src"));
-        std::fs::create_dir_all(src.join("a/b")).unwrap();
+        let [bin, a, b, other] = ["bin", "a.rs", "b c.rs", "props.rs"].map(|n| dir.path().join(n));
         let at = |p: &Path, s: u64| {
             let f = std::fs::File::create(p).unwrap();
             f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(s))
                 .unwrap();
         };
-        at(&bin, 100);
-        at(&src.join("a/old.rs"), 99);
-        at(&src.join("a/b/notes.md"), 200);
-        assert_eq!(newer_than(&bin, [src.clone()]), None);
-        at(&src.join("a/b/new.rs"), 101);
-        assert_eq!(
-            newer_than(&bin, [src.clone()]),
-            Some(src.join("a/b/new.rs"))
-        );
-        for s in SOURCES {
-            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(s);
-            assert!(p.is_dir(), "{s} moved: SOURCES names it");
+        for (p, s) in [(&bin, 100), (&a, 99), (&b, 100), (&other, 200)] {
+            at(p, s);
         }
+        assert_eq!(newer_than(&bin), None, "no list");
+        let named = |p: &Path| p.to_str().unwrap().replace(' ', "\\ ");
+        let list = format!("{}: {} {}\n", named(&bin), named(&a), named(&b));
+        std::fs::write(bin.with_extension("d"), list).unwrap();
+        assert_eq!(newer_than(&bin), None);
+        at(&b, 101);
+        assert_eq!(newer_than(&bin), Some(b));
     }
 }
