@@ -59,9 +59,12 @@ fn a_node_ends_with_the_process_that_started_it_however_that_ends() {
         return;
     }
     let name = "a_node_ends_with_the_process_that_started_it_however_that_ends";
+    // (the node's directory, which its killed process does not remove, goes with this one)
+    let dir = tempfile::tempdir().unwrap();
     let mut test = Command::new(std::env::current_exe().unwrap())
         .args([name, "--exact", "--nocapture"])
         .env(HOLD, "1")
+        .env("TMPDIR", dir.path())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

@@ -2202,6 +2202,7 @@ async fn a_damaged_catalog_or_offset_log_is_refused_loudly() {
 #[tokio::test]
 async fn with_the_node_gone_requests_are_refused_not_acknowledged() {
     let mut n = node().await;
+    // (the claims before the stop wait for the node's fsyncs: 200 ms ran out on a busy disk)
     let (_d, at, _) = door(n.addr(), |c| c.rpc_timeout_ms = 2_000).await;
     let mut c = Plain::signed_in(at.kafka, "tenant").await;
     let b = create(0, "t", 4, 1, false, false, false);

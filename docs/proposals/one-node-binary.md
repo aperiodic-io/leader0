@@ -257,8 +257,10 @@ node.addr(); node.client(); node.kill(); node.restart().await;
   would then wait on one build lock.
 - **A stale binary** is the new risk: a developer changes the node and tests an adapter against the
   old build. The testkit compares the binary's time with the sources that cargo lists beside it
-  (`<bin>.d`) and fails the test if one is newer: what a passing test prints is shown to no one. CI
-  always builds first.
+  (`<bin>.d`), or, where a run of the whole workspace built it and cargo lists none, that the
+  compiler lists for the node's own libraries. It fails the test if one is newer: what a passing
+  test prints is shown to no one. A change to a manifest alone is not seen, nor is a copy named by
+  `LEADER0_NODE_BIN` with no list beside it. CI always builds first.
 - **Small hosts.** The config it writes sets the disk and memory reserves to 0 and segments to 1
   MiB, as `test_util::single` and the gateway's `one_node` do, or a test's writes are refused on a
   host with little free.

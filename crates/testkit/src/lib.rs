@@ -14,6 +14,7 @@
 //! own. It is never built here: two tests would wait on one build lock. The process ends with its
 //! handle, and with the test's process however that ends.
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,6 +24,8 @@ use std::time::{Duration, SystemTime};
 
 /// The one-node binary with every stream class a test asks for (the agents' build).
 const BIN: &str = "leader0-node-single-agents";
+/// This repository, as the test was built in it.
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 /// How long a start, or a stop, may take before the test fails.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The node's token (`Node::client` presents it).
@@ -123,7 +126,8 @@ impl Node {
         }
     }
 
-    /// Stops it as a supervisor does (SIGTERM): it answers what it took, syncs and exits 0.
+    /// Stops it as a supervisor does (SIGTERM): it exits 0 once it has
+    /// answered what it took and synced, or once its `drain_timeout_ms` is over.
     pub async fn stop(&mut self) {
         // (it stays this handle's until it has ended: a caller may give up on this future)
         let Some(c) = &mut self.child else {
@@ -177,7 +181,11 @@ impl Node {
         };
         match tokio::time::timeout(PATIENCE, listens).await {
             Ok(Ok(())) => {}
-            Ok(Err(status)) => panic!("the node ended at its start, {status}:\n{}", self.log()),
+            Ok(Err(status)) => {
+                // (waited for: its id may be another process's by now)
+                self.child = None;
+                panic!("the node ended at its start, {status}:\n{}", self.log())
+            }
             Err(_) => panic!("the node did not listen in {PATIENCE:?}:\n{}", self.log()),
         }
     }
@@ -287,18 +295,70 @@ fn find(named: Option<PathBuf>, test: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// The libraries of this repository that the package in `dir`, a path in it, is built from, its own
+/// among them: what each manifest's `[dependencies]` names by a path.
+fn crates_of(dir: &str) -> BTreeSet<String> {
+    let mut crates = BTreeSet::new();
+    let mut dirs = vec![Path::new(ROOT).join(dir)];
+    while let Some(dir) = dirs.pop() {
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+        let mut section = "";
+        let quoted = |line: &str, key: &str| {
+            let (_, value) = line.split_once(key)?;
+            Some(value.split_once('"')?.0.to_string())
+        };
+        for line in manifest.lines() {
+            if line.starts_with('[') {
+                section = line;
+            } else if section == "[package]" && line.starts_with("name = ") {
+                let name = quoted(line, "name = \"").unwrap_or_default();
+                if !crates.insert(name.replace('-', "_")) {
+                    break;
+                }
+            } else if section == "[dependencies]" {
+                dirs.extend(quoted(line, "path = \"").map(|p| dir.join(p)));
+            }
+        }
+    }
+    crates
+}
+
+/// The lists of the sources `bin` was built from, each a line of make's (`<built>: <source>...`).
+/// Cargo writes one of them all beside a binary it was asked for (`<bin>.d`). It writes none beside
+/// one that it built for another package's tests, as a run of the whole workspace does: then they
+/// are the compiler's, of the binary's own file and of each library in it. A copy has none.
+fn lists(bin: &Path) -> Vec<String> {
+    if let Ok(all) = std::fs::read_to_string(bin.with_extension("d")) {
+        return vec![all];
+    }
+    let deps = bin.with_file_name("deps");
+    let crates = crates_of("crates/node-agents");
+    let of_the_node = |list: &Path| {
+        let unit = list.file_stem()?.to_str()?;
+        let (name, _) = unit.rsplit_once('-')?;
+        // (a unit with no library is a test of the crate: its sources are not the node's)
+        let lib = || deps.join(format!("lib{unit}.rlib")).exists();
+        let ours = name == BIN.replace('-', "_") || crates.contains(name) && lib();
+        (list.extension()? == "d" && ours).then(|| std::fs::read_to_string(list).ok())?
+    };
+    (std::fs::read_dir(&deps).into_iter().flatten().flatten())
+        .filter_map(|f| of_the_node(&f.path()))
+        .collect()
+}
+
 /// A source file changed after `bin` was built from it, if there is one: a test would pass or fail
-/// on the node as it was. Cargo lists the sources beside the binary (`<bin>.d`, a line of make's).
+/// on the node as it was. (A change to a manifest alone, or a file removed, is not seen.)
 fn newer_than(bin: &Path) -> Option<PathBuf> {
     let time = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
-    let list = std::fs::read_to_string(bin.with_extension("d")).ok()?;
-    let (_, sources) = list.lines().next()?.split_once(": ")?;
     let built: SystemTime = time(bin)?;
-    // (a space in a path is escaped)
-    let sources = sources.replace("\\ ", "\0");
-    (sources.split(' '))
-        .map(|s| PathBuf::from(s.replace('\0', " ")))
-        .find(|s| time(s).is_some_and(|t| t > built))
+    lists(bin).iter().find_map(|list| {
+        let (_, sources) = list.lines().next()?.split_once(": ")?;
+        // (a space in a path is escaped; the compiler's paths are from the repository's root)
+        let sources = sources.replace("\\ ", "\0");
+        (sources.split(' '))
+            .map(|s| Path::new(ROOT).join(s.replace('\0', " ")))
+            .find(|s| time(s).is_some_and(|t| t > built))
+    })
 }
 
 #[cfg(test)]
@@ -367,5 +427,67 @@ mod props {
         assert_eq!(newer_than(&bin), None);
         at(&b, 101);
         assert_eq!(newer_than(&bin), Some(b));
+    }
+
+    /// Why: a run of the whole workspace builds the node for another package's tests, and cargo
+    /// lists nothing beside it then. A change to the node after such a run, and a run of one
+    /// adapter's tests, passed on the old node. The compiler's lists of the node's libraries say
+    /// it; a test's sources and another crate's are not the node's, and no build of it would clear
+    /// them.
+    #[test]
+    fn a_source_newer_than_a_binary_the_workspace_s_run_built_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        std::fs::create_dir(&deps).unwrap();
+        let bin = dir.path().join(BIN);
+        let at = |p: &Path, s: u64| {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(s))
+                .unwrap();
+        };
+        at(&bin, 100);
+        let unit = |name: &str, lib: bool| {
+            let src = dir.path().join(format!("{name}.rs"));
+            at(&src, 99);
+            std::fs::write(
+                deps.join(format!("{name}-0a1b.d")),
+                format!("{name}: {}\n", src.display()),
+            )
+            .unwrap();
+            if lib {
+                at(&deps.join(format!("lib{name}-0a1b.rlib")), 99);
+            }
+            src
+        };
+        let main = unit("leader0_node_single_agents", false);
+        let storage = unit("leader0_storage", true);
+        let others = [unit("leader0_node", false), unit("leader0_kafka", true)];
+        for o in &others {
+            at(o, 200);
+        }
+        assert_eq!(newer_than(&bin), None, "{others:?}");
+        for src in [storage, main] {
+            at(&src, 101);
+            assert_eq!(newer_than(&bin), Some(src.clone()));
+            at(&src, 99);
+        }
+    }
+
+    /// Why: a crate of the node's left out is one whose changes are missed again. The node's own
+    /// dependencies count, whatever name one is taken by, and not its tests' (the cluster).
+    #[test]
+    fn the_node_s_crates_are_those_its_manifests_name() {
+        let got = crates_of("crates/node-agents");
+        for of in [
+            "node_agents",
+            "node",
+            "storage",
+            "wire",
+            "wire_agents",
+            "object",
+        ] {
+            assert!(got.contains(&format!("leader0_{of}")), "{of}: {got:?}");
+        }
+        assert!(!got.contains("leader0_cluster"), "{got:?}");
     }
 }
