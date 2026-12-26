@@ -116,8 +116,7 @@ epoch the stream is deleted below as a Delta `txn` (`leader0-floor:<stream>`), a
 drops what is under it. `--once` makes one pass and exits, for a cron job. Killed at any moment it
 loses nothing; two of them, or one beside nodes that compact too, waste work and merge no file twice.
 
-- A table in an object store only: it refuses a `file://` table by name. A directory has one
-  writer, and the nodes write the table too.
+- It refuses a `file://` table by name.
 - One Delta table of events a process: no Iceberg, and not the agents' tables. In a cluster each
   table is under the configured `url` (`<url>/_`): give a config whose `url` names it.
 - It does not know a class's `remote_retention_ms`. It merges only files whose newest events were

@@ -21,7 +21,9 @@ recordings and other sessions under other prefixes.
 
 The class needs `extents: true` as well as `export: true`: the door stores spans encoded, and the
 node refuses to start with `export` and not `extents`. `url` is `s3://bucket/prefix` or
-`file:///dir`. The store's credentials come from the `AWS_*` variables, or from
+`file:///dir`: a directory has one writer process, so a cluster's nodes share one only in
+tests and single-host development (it is unsafe on ext4), and in production use an object
+store. The store's credentials come from the `AWS_*` variables, or from
 `export.options` (`object_store`'s names, such as `aws_endpoint_url` and `aws_allow_http`).
 The table's other settings are in [export formats](EXPORT-FORMATS.md). This kind is Delta only.
 

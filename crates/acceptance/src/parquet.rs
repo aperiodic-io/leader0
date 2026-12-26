@@ -7,6 +7,8 @@ use super::*;
 use leader0_node::export::{Row, escape, live_files_iceberg, scan, scan_iceberg};
 
 pub fn table(w: &Mesh) -> PathBuf {
+    // (a cluster's nodes share the directory: on one host with no disk failing, as
+    // object_store::archive_dir says)
     // (the S3 stand-in keeps an object as a file of its bucket's directory)
     let s3 = w.root().join("s3");
     match s3.exists() {
