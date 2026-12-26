@@ -283,7 +283,7 @@ impl Link {
 }
 
 /// A new connection to the node at `addr`, past its hello; refused if its answer says a peer
-/// protocol below this one's (`peer_protocol`).
+/// protocol below the oldest taken (`peer_protocol`).
 async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<Arc<RpcClient>> {
     let c = crate::transport::connect(addr, timeout).await?;
     let hello = Hello {
@@ -3164,7 +3164,7 @@ mod model_append_many {
         Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap()
     }
 
-    /// Why: a node whose hello says a peer protocol below this one's (none: a release before
+    /// Why: a node whose hello says a peer protocol below the oldest taken (none: a release before
     /// frames of appends, which no release kept since is) would close the connection on a frame
     /// of appends, failing every request on it. The client refuses it at the hello,
     /// naming the protocol it said and the one it speaks, and takes a node of this one.
@@ -3315,6 +3315,7 @@ mod model_nodes {
             nodes: vec![member(4, ""), member(5, other)],
             dedup: Some((60_000, 7)),
             earlier: 0,
+            follows: None,
         };
         let live = node(says).await;
         let wrong = node(ControlResp::Cursor {
@@ -3357,6 +3358,7 @@ mod model_nodes {
             nodes: vec![member(4, "")],
             dedup: None,
             earlier: 0,
+            follows: None,
         };
         let c = MeshClient::new(vec![frozen(), node(says).await], String::new());
         let mut c = c.unwrap();
