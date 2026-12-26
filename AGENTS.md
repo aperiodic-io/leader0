@@ -122,6 +122,8 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
   `target_copies` nodes, durability rests on the replicas until the deferred fsync (within the
   delay, before a segment is sealed), and a failed deferred fsync is just as fatal. The default
   (`0`) keeps the rule above.
+  A sync that returns proves this only if the drive then empties its write cache: a node looks
+  for that at its start (`disk_check`), which can show that it does not, never that it does.
 - **Records are self-validating.** Every record carries magic, length, CRC-32C, the segment
   generation and the start offset of its group. Recovery truncates only a torn final group and
   fails closed on damage that is followed by a later group.

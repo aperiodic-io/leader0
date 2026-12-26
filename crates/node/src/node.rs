@@ -514,6 +514,8 @@ pub struct LocalNode<A: Addon = NoAddon> {
     gaps: parking_lot::Mutex<HashMap<LogId, u64>>,
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
+    /// The data directories' flushes as the start found them (`disk_check`; empty: not looked).
+    pub disks: Vec<crate::disk_check::Checked>,
     /// Compacted streams: key -> its newest event (see `Compacted`), each behind a lock of its
     /// own. Which they are is the config's, fixed at the start: whether a stream is one is asked
     /// without a lock, so an append to any other waits for no walk of the readers' positions.
@@ -1736,6 +1738,9 @@ mod props_control_timing;
 /// other, some dm-crypt.
 #[cfg(test)]
 mod props_volume;
+
+#[cfg(test)]
+mod props_disk_check;
 
 #[cfg(test)]
 mod props_damage;
