@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod file;
+pub mod http;
 mod library;
 pub mod memory;
 #[cfg(test)]

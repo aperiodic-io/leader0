@@ -7,7 +7,13 @@ repository.workspace = true
 rust-version.workspace = true
 description = "The object store of a Leader0 node, by the names the node's code calls it"
 
+[features]
+# The parsers' fuzz entry points (`fuzz/`).
+fuzz = []
+
 [dependencies]
+ring = "0.17"
+rustls-native-certs = "0.8"
 bytes = "1"
 futures = "0.3"
 # (a file's close, checked, with no `unsafe` of ours)
@@ -16,13 +22,14 @@ nix = { version = "0.31", default-features = false }
 # client, TLS and signing on rustls and ring as the rest of the node.
 object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 proptest = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 
 [lints]
 workspace = true
