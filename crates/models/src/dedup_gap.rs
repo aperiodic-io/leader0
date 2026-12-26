@@ -274,7 +274,7 @@ impl Model for DedupGap {
             }
             out.push(ns);
         }
-        // a batch of P is stored, in the order it was queued, and acknowledged
+        // a batch of P is stored, in either order, and acknowledged
         for i in 0..2 {
             let Some(f) = s.flight[i].filter(|f| f.outcome == WRITING) else {
                 continue;
