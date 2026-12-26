@@ -1049,6 +1049,8 @@ impl MeshClient {
                 if moved == Some(i) {
                     let soon = crate::clock::tokio_now() + Duration::from_millis(50);
                     hedge = Some(hedge.map_or(soon, |t| soon.min(t)));
+                    // (the node after it, not this one again)
+                    next = order.iter().position(|&n| n == i).map_or(next, |at| at + 1);
                 }
                 continue;
             }

@@ -521,7 +521,9 @@ impl Link {
             heard: c.heard(),
             at: crate::clock::tokio_now(),
         };
-        *self.left.lock() = self.conn.lock().as_ref().map(left);
+        // (its own statement: `left_silent` takes `left`, then `conn`, so not both held here)
+        let left = self.conn.lock().as_ref().map(left);
+        *self.left.lock() = left;
         self.moved.store(to, Ordering::Release);
     }
 
@@ -1278,7 +1280,40 @@ mod model_follow {
             let (nodes, client) = run(w).await;
             let sent = client.append_started(&[0, 1, 2], &batch(0), 1, None).await;
             assert_eq!(sent.0.unwrap().node, 2);
-            assert!(nodes.now() < 250, "after {} ms", nodes.now());
+            assert!(nodes.now() < 150, "after {} ms", nodes.now());
+            assert_eq!(
+                nodes.sent(1).len(),
+                1,
+                "sent again to the node that failed it"
+            );
+        });
+    }
+
+    /// Why: a node may be left again while an append asks whether it is passed over: the two take
+    /// the same two locks, and in opposite orders they held each other, and every append, for good.
+    #[test]
+    fn a_node_is_left_again_while_it_is_asked_whether_it_is_silent() {
+        paused().block_on(async {
+            let (_nodes, client) = run(world(vec![FOLLOWS_0; 2])).await;
+            let link = client.links.read()[0].clone();
+            link.leave(1);
+            let (done, all) = std::sync::mpsc::channel();
+            for leaves in [true, false] {
+                let (link, done) = (link.clone(), done.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..200_000 {
+                        match leaves {
+                            true => link.leave(1),
+                            false => assert!(link.left_silent()),
+                        }
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            for _ in 0..2 {
+                all.recv_timeout(Duration::from_secs(20))
+                    .expect("held each other");
+            }
         });
     }
 
