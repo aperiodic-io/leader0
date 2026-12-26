@@ -33,7 +33,7 @@ use anyhow::{Context, Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use codec::*;
 use futures::stream::{FuturesOrdered, StreamExt};
-use leader0_node::node::TlsConfig;
+use leader0_wire::serve::TlsConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -410,7 +410,7 @@ impl<A: Admission> Door<A> {
                 let (s, peer) = accepted(&l).await;
                 let _ = s.set_nodelay(true);
                 // (a client that takes none of its answers is dropped: `write_timeout_ms`)
-                let s = leader0_node::stalled::Stalled::new(s, stall);
+                let s = leader0_wire::serve::Stalled::new(s, stall);
                 let (door, tls, adv) = (Arc::clone(&door), tls.clone(), Arc::clone(&adv));
                 tokio::spawn(async move {
                     let _place = place;

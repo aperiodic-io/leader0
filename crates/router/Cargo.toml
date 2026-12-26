@@ -11,7 +11,6 @@ version.workspace = true
 [dependencies]
 leader0-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
 leader0-client-agents = { path = "../../clients/rust-agents" }
-leader0-node = { path = "../node", default-features = false }
 leader0-otlp = { path = "../otlp" }
 leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 anyhow = "1"
@@ -19,7 +18,7 @@ base64 = "0.22"
 rand = "0.9"
 regex = "1"
 ring = "0.17"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

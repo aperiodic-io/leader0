@@ -943,7 +943,7 @@ impl Drop for Held<'_> {
 pub async fn serve_metrics(listener: tokio::net::TcpListener, metrics: Arc<Metrics>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     loop {
-        let (mut s, _) = leader0_node::node::retried(|| listener.accept()).await;
+        let (mut s, _) = leader0_wire::serve::retried(|| listener.accept()).await;
         let metrics = metrics.clone();
         tokio::spawn(async move {
             let mut head = vec![0; 1024];
@@ -1874,7 +1874,7 @@ mod model {
     /// (`Client::end`) took no lease, and delivered nothing, for as long as one of them was down.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lease_is_taken_from_nodes_that_have_not_settled() {
-        use leader0_node::proto::{Control, Frame, Kind, PEER_PROTOCOL};
+        use leader0_wire::proto::{Control, Frame, Kind, PEER_PROTOCOL};
         use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().unwrap();
         let (_node, client) = node(dir.path()).await;
@@ -1887,7 +1887,7 @@ mod model {
                 let mc = mc.clone();
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
-                    while let Ok(Some(f)) = leader0_node::rpc::read_frame(&mut c, &mut buf).await {
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut c, &mut buf).await {
                         let settled = matches!(
                             serde_json::from_slice(&f.body),
                             Ok(Control::CursorAt { settled: true, .. })

@@ -1,4 +1,4 @@
-//! The node's config (`NodeConfig`, `TokenConfig`, `StreamConfig`), its defaults and the memory plan, and the edition's rules.
+//! The node's config (`NodeConfig`, `StreamConfig`), its defaults and the memory plan, and the edition's rules.
 
 use super::*;
 
@@ -55,7 +55,7 @@ pub struct NodeConfig {
     pub drain_timeout_ms: u64,
     /// How long a client of the native port (`listen_tcp`) may take none of its answers'
     /// bytes, the socket's buffers full, before the node drops its connection
-    /// (`stalled::Stalled`): one that reads nothing gives back what its answers hold. A
+    /// (`leader0_wire::serve::Stalled`): one that reads nothing gives back what its answers hold. A
     /// connection with nothing to write (an idle feed) is kept, and so is a slow reader; a
     /// consumer that pauses its feed this long is dropped, and reopens it from its cursor
     /// (default 5 minutes).
@@ -816,103 +816,6 @@ fn packs_gone(v: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// A client token that reaches only the streams whose name starts with one of `prefixes`, to
-/// read them, write them or both. It never reaches the node's own `__` streams, a request that
-/// is not about one stream (status, repair, a feed of every stream), or replication.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TokenConfig {
-    pub token: String,
-    pub prefixes: Vec<String>,
-    #[serde(default = "yes")]
-    pub read: bool,
-    #[serde(default = "yes")]
-    pub write: bool,
-    /// At most this many bytes of appends a second through this node, after a burst of one
-    /// second's worth: an append over it waits, and is refused past `LIMIT_MAX_WAIT_NS`
-    /// (`Limiter`). None: no limit. Each node counts on its own: a client that appends
-    /// through all three gets three times this.
-    #[serde(default)]
-    pub append_bytes_per_s: Option<u64>,
-}
-
-fn yes() -> bool {
-    true
-}
-
-/// Whether a token's `prefix` reaches past its own name: it ends in neither `/` nor `.` (and
-/// is not empty, which reaches every stream), so `acme` reaches `acme-corp/...` as well
-/// (`TokenConfig::allows` matches by `starts_with`).
-pub fn open_prefix(prefix: &str) -> bool {
-    !prefix.is_empty() && !prefix.ends_with(['/', '.'])
-}
-
-/// Warns, at the start, of each of `tokens`' prefixes that is `open_prefix`.
-pub fn warn_unbounded(tokens: &[TokenConfig]) {
-    for p in tokens
-        .iter()
-        .flat_map(|t| &t.prefixes)
-        .filter(|p| open_prefix(p))
-    {
-        tracing::warn!(
-            "token prefix {p:?} ends in neither '/' nor '.': it reaches {p:?} and the streams \
-             under {p}/ and {p}. alone, no longer {p}-other/... (it did before this release); \
-             end it with '/'"
-        );
-    }
-}
-
-impl TokenConfig {
-    /// Whether the token reads `stream` (a list: `allows(Need::List(prefix))`).
-    pub fn reads(&self, stream: &str) -> bool {
-        self.allows(Need::Read(stream))
-    }
-
-    /// Whether the token writes `stream`.
-    pub fn writes(&self, stream: &str) -> bool {
-        self.allows(Need::Write(stream))
-    }
-
-    pub fn allows(&self, need: Need<'_>) -> bool {
-        allows_need(
-            self.read,
-            self.write,
-            need,
-            self.prefixes.iter().map(String::as_str),
-        )
-    }
-}
-
-pub(super) fn allows_need<'p>(
-    read: bool,
-    write: bool,
-    need: Need<'_>,
-    mut prefixes: impl Iterator<Item = &'p str>,
-) -> bool {
-    let (stream, may, list) = match need {
-        Need::Read(s) => (s, read, false),
-        Need::Write(s) => (s, write, false),
-        Need::Reach(s) => (s, read || write, false),
-        Need::List(s) => (s, read, true),
-        Need::All => return false,
-    };
-    may && prefixes.any(|p| reaches(p, stream, list))
-        && !stream.starts_with("__")
-        && !stream.starts_with(leader0_wire::keys::LEDGER)
-}
-
-/// Whether a token's or a key's `prefix` reaches `stream` (`list`: every stream whose name
-/// starts with `stream`), at a boundary: a prefix that ends in `/` or `.` (or is empty)
-/// reaches every name that starts with it; any other, `p`, reaches `p` and the names that go
-/// on from it with `/` or `.`, never `p-corp/...` (P1). A list of `p` itself would name
-/// `p-corp`: only a prefix at a boundary reaches it.
-pub fn reaches(prefix: &str, stream: &str, list: bool) -> bool {
-    let Some(rest) = stream.strip_prefix(prefix) else {
-        return false;
-    };
-    !open_prefix(prefix) || rest.starts_with(['/', '.']) || (rest.is_empty() && !list)
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StreamConfig {
     /// Keep at most this many bytes of the stream (its oldest batches go first).
@@ -1112,36 +1015,6 @@ pub fn edition(cfg: &NodeConfig, cluster: bool) -> Result<()> {
             p.display()
         );
     }
-    Ok(())
-}
-
-/// `init`'s directory, owner-only (0700) whatever the umask, and made so again on a rerun:
-/// the files in it hold the cluster's token.
-pub fn private_dir(dir: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-/// A file that holds a token, owner-only (0600) from its creation, whatever the umask: written
-/// beside its name and put in place, so a file or a link already there is replaced, never
-/// written through or left with its own mode.
-pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 

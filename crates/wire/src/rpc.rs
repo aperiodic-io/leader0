@@ -645,7 +645,7 @@ impl RpcClient {
     /// A request and its answer as the node sent it, `Kind::Error` included (a node that
     /// passes the answer on does not read it): an error here is the connection's.
     pub async fn raw(&self, kind: Kind, body: bytes::Bytes, timeout: Duration) -> Result<Frame> {
-        let start = crate::clock::now();
+        let start = crate::clock::tokio_now();
         let sent = tokio::time::timeout(timeout, self.enqueue(kind, body)).await;
         let (id, rx) = sent.map_err(|_| {
             // (cancelled before its frame was taken: sent nothing)
@@ -657,7 +657,7 @@ impl RpcClient {
             id,
             rx,
             // (not `start + timeout`: a `Duration::MAX` one, waited for good, overflows it)
-            timeout.saturating_sub(crate::clock::now() - start),
+            timeout.saturating_sub(crate::clock::tokio_now() - start),
             timeout,
         )
         .await
@@ -859,10 +859,10 @@ mod props {
             let _ = tx.write_all(&[3u8; 100]).await;
             std::future::pending::<()>().await;
         });
-        let started = crate::clock::now();
+        let started = crate::clock::tokio_now();
         let e = read_frame_admitted(&mut rx, &mut BytesMut::new(), &meter).await;
         assert!(e.unwrap_err().to_string().contains("too slowly"));
-        assert!(crate::clock::now() - started >= deadline(BODY_WAIT, len));
+        assert!(crate::clock::tokio_now() - started >= deadline(BODY_WAIT, len));
         assert_eq!(
             meter.room.available_permits(),
             len + 4,

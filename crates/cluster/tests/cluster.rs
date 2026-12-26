@@ -2438,7 +2438,7 @@ mod props_tokens {
         let mut c = cluster(3, &["a", "b", "c"]);
         for cfg in &mut c.cfgs {
             cfg.peer_token = Some("peers".into());
-            cfg.tokens = vec![leader0_cluster::node::TokenConfig {
+            cfg.tokens = vec![leader0_wire::serve::TokenConfig {
                 token: "acme".into(),
                 prefixes: vec!["acme/".into()],
                 read: true,
@@ -2571,7 +2571,7 @@ mod props_tokens {
         })
         .unwrap();
         let mut feeds = vec![];
-        for i in 0..=leader0_cluster::node::MAX_FEEDS_PER_CONN {
+        for i in 0..=leader0_wire::serve::MAX_FEEDS_PER_CONN {
             let mut rx = conn
                 .subscribe(Kind::Subscribe, sub.clone().into(), 8)
                 .await
@@ -2580,7 +2580,7 @@ mod props_tokens {
             let first = first
                 .unwrap_or_else(|_| panic!("feed {i} got no answer"))
                 .unwrap();
-            let want = if i < leader0_cluster::node::MAX_FEEDS_PER_CONN {
+            let want = if i < leader0_wire::serve::MAX_FEEDS_PER_CONN {
                 Kind::Push
             } else {
                 Kind::Error
@@ -2796,7 +2796,7 @@ mod props_delete {
 /// TLS on the client and peer transports (docs/ARCHITECTURE.md, "TLS").
 mod props_tls {
     use super::*;
-    use leader0_cluster::node::TlsConfig;
+    use leader0_wire::serve::TlsConfig;
     use tokio_rustls::rustls;
 
     /// A CA and a way to issue a node certificate for 127.0.0.1 and localhost under it: PEMs.
@@ -3028,8 +3028,9 @@ mod props_tls {
 mod props_placement {
     use super::*;
     use leader0_cluster::client::Tail;
-    use leader0_cluster::node::{StreamConfig, TokenConfig};
+    use leader0_cluster::node::StreamConfig;
     use leader0_cluster::placement::nodes_of;
+    use leader0_wire::serve::TokenConfig;
     use proptest::prelude::*;
 
     const DOMAINS: [&str; 5] = ["a", "b", "c", "d", "e"];
@@ -8629,7 +8630,7 @@ mod props_memory {
         let mut s = tokio::net::TcpStream::connect(at.trim_start_matches("tcp://"))
             .await
             .unwrap();
-        let claim = (leader0_cluster::node::MAX_HELLO_BYTES + 1) as u32;
+        let claim = (leader0_wire::serve::MAX_HELLO_BYTES + 1) as u32;
         s.write_all(&claim.to_le_bytes()).await.unwrap();
         // closed on the length alone: nothing of the frame was sent
         let mut b = [0u8; 1];
@@ -8824,7 +8825,8 @@ mod props_memory {
 /// them all.
 mod props_list {
     use super::*;
-    use leader0_cluster::node::{StreamConfig, TokenConfig};
+    use leader0_cluster::node::StreamConfig;
+    use leader0_wire::serve::TokenConfig;
 
     const DOMAINS: [&str; 5] = ["a", "b", "c", "d", "e"];
 
@@ -9496,7 +9498,7 @@ mod props_list {
 mod props_tail {
     use super::*;
     use leader0_cluster::client::Tail;
-    use leader0_cluster::node::TokenConfig;
+    use leader0_wire::serve::TokenConfig;
 
     fn batch(stream: &str, seq: u64) -> Bytes {
         let log = LogId {

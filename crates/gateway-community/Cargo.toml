@@ -16,6 +16,8 @@ path = "src/main.rs"
 leader0-gateway = { path = "../gateway" }
 leader0-node = { path = "../node", default-features = false }
 leader0-node-agents = { path = "../node-agents" }
+# (`serve`: the dev token, and the files that hold it)
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 leader0-otlp = { path = "../otlp" }
 leader0-proxy = { path = "../proxy" }
 leader0-durable = { path = "../durable" }

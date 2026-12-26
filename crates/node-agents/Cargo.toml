@@ -10,7 +10,8 @@ publish = false
 
 [dependencies]
 leader0-node = { path = "../node", default-features = false, features = ["export"] }
-leader0-wire = { path = "../wire", default-features = false }
+# (`serve`: the tests' tokens)
+leader0-wire = { path = "../wire", default-features = false, features = ["serve"] }
 leader0-wire-agents = { path = "../wire-agents" }
 anyhow = "1"
 bytes = "1"

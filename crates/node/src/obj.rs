@@ -50,7 +50,7 @@ pub async fn bounded<T>(
 /// (`lifted`, the pass's: s3stream's `burst()`), as a tier stream's disk then drains only by
 /// uploading.
 pub struct Uploads {
-    limit: crate::node::Limiter,
+    limit: leader0_wire::serve::Limiter,
     /// Where its clock counts from.
     since: std::time::Instant,
     pub lifted: std::sync::atomic::AtomicBool,
@@ -63,7 +63,7 @@ impl Uploads {
     /// None: no limit (`bytes_per_s` none).
     pub fn new(bytes_per_s: Option<u64>, burst: u64) -> Option<Arc<Uploads>> {
         Some(Arc::new(Uploads {
-            limit: crate::node::Limiter::with(bytes_per_s?, burst),
+            limit: leader0_wire::serve::Limiter::with(bytes_per_s?, burst),
             since: crate::clock::now(),
             lifted: Default::default(),
             waited_ns: Default::default(),

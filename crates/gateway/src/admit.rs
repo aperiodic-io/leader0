@@ -4,7 +4,7 @@
 //! the control plane's keys (`pk_<tenant>_<key>_<secret>`).
 
 use crate::Config;
-use leader0_node::node::TokenConfig;
+use leader0_wire::serve::TokenConfig;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -162,7 +162,7 @@ impl Admit for Operator {
 #[cfg(any(test, feature = "testkit"))]
 pub mod testing {
     use super::*;
-    use leader0_node::node::Limiter;
+    use leader0_wire::serve::Limiter;
     use std::collections::{BTreeSet, HashMap};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

@@ -1912,6 +1912,7 @@ dependencies = [
  "leader0-node-agents",
  "leader0-otlp",
  "leader0-proxy",
+ "leader0-wire",
  "leader0-wire-agents",
  "libc",
  "proptest",

@@ -1,5 +1,7 @@
 #[cfg(test)]
 use super::*;
+#[cfg(test)]
+use leader0_wire::serve::TokenConfig;
 // (what the cluster's tests use beside the cluster's own)
 use {crate::store::encode_floor, std::path::PathBuf, tokio::sync::mpsc};
 

@@ -958,7 +958,7 @@ mod model_copy {
             files.push(d.with_extension("json"));
             std::fs::write(&files[i], serde_json::to_vec(&file).unwrap()).unwrap();
             let ca = None;
-            c.tls = Some(crate::node::TlsConfig { cert, key, ca });
+            c.tls = Some(leader0_wire::serve::TlsConfig { cert, key, ca });
             nodes.push(LocalNode::start(c).await.unwrap());
             drop(held);
         }

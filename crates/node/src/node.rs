@@ -15,8 +15,6 @@ pub use start::*;
 mod append;
 mod delete;
 mod feed;
-mod feeds;
-pub use feeds::Feeds;
 mod import;
 mod listen;
 mod metrics;
@@ -32,6 +30,10 @@ mod suspend;
 use crate::addon::{Addon, NoAddon};
 use leader0_wire::control::Scope;
 use leader0_wire::keys::{Presented, constant_time_eq};
+use leader0_wire::serve::{
+    CONN_OUT_BYTES, Feeds, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TlsConfig, TokenConfig,
+    answer_bound, key_allows, names_its_writers, need, rate_key, retried, warn_unbounded,
+};
 
 use crate::dedup::{self, Streams};
 
@@ -448,84 +450,6 @@ pub mod ext {
 /// a peer is gone because it does not answer, not because the leader was slow to ask.
 pub const MISSES: u32 = 3;
 
-/// An idle token saves up this much of its rate, and an append waits at most this long for
-/// its turn: under a client's RPC timeout, so a waiting append is not also retried elsewhere.
-const LIMIT_BURST_NS: u64 = 1_000_000_000;
-
-const LIMIT_MAX_WAIT_NS: u64 = 500_000_000;
-
-/// A byte rate limit (the generic cell rate algorithm): one time, when the bytes admitted so
-/// far are paid for at the rate. An append goes ahead then, and adds its own bytes' time.
-pub struct Limiter {
-    /// The rate, and the time the bytes admitted so far are paid for at it.
-    paid: parking_lot::Mutex<(u64, u64)>,
-    /// What an idle limit saves up, and the longest a request waits (past it, refused).
-    burst_ns: u64,
-    max_wait_ns: u64,
-}
-
-impl Limiter {
-    /// A tenant's: a second's burst, half a second's wait at most.
-    pub fn new(bytes_per_s: u64) -> Limiter {
-        Limiter {
-            paid: parking_lot::Mutex::new((bytes_per_s, 0)),
-            burst_ns: LIMIT_BURST_NS,
-            max_wait_ns: LIMIT_MAX_WAIT_NS,
-        }
-    }
-
-    /// The uploads' (`ObjectStoreConfig::upload_bytes_per_sec`): `burst` bytes saved up while
-    /// idle, and no request refused, however long it waits.
-    pub fn with(bytes_per_s: u64, burst: u64) -> Limiter {
-        let rate = bytes_per_s.max(1) as u128;
-        Limiter {
-            paid: parking_lot::Mutex::new((bytes_per_s, 0)),
-            burst_ns: (burst as u128 * 1_000_000_000 / rate).min(u64::MAX as u128) as u64,
-            max_wait_ns: u64::MAX,
-        }
-    }
-
-    /// Admits an append of `bytes` at `now_ns`: how long it waits before it goes ahead. None:
-    /// longer than an append may wait, and nothing is charged.
-    pub fn admit(&self, bytes: u64, now_ns: u64) -> Option<u64> {
-        let rate = self.paid.lock().0;
-        self.admit_at(bytes, now_ns, rate)
-    }
-
-    /// `admit` at `rate` from now on: what was counted stays counted, so a rate that changes
-    /// (a class changed, two gateways' configs that differ) grants no fresh burst
-    /// (crates/models-private/src/rate.rs, `keep_on_rate`). What is owed, or saved up, is bytes: at
-    /// another rate it is owed for as long as those bytes take at it, so a rate raised is
-    /// not held back by a debt run up at the old one.
-    pub fn admit_at(&self, bytes: u64, now_ns: u64, rate: u64) -> Option<u64> {
-        let mut paid = self.paid.lock();
-        let rate = rate.max(1);
-        if paid.0 != rate {
-            let off = paid.1 as i128 - now_ns as i128;
-            let at = now_ns as i128 + off * paid.0 as i128 / rate as i128;
-            (paid.0, paid.1) = (rate, at.clamp(0, u64::MAX as i128) as u64);
-        }
-        let cost = bytes as u128 * 1_000_000_000 / paid.0 as u128;
-        // (time unused is credit, up to the burst)
-        let start = paid.1.max(now_ns.saturating_sub(self.burst_ns));
-        let wait = start.saturating_sub(now_ns);
-        if wait > self.max_wait_ns {
-            return None;
-        }
-        paid.1 = start.saturating_add(cost.min(u64::MAX as u128) as u64);
-        Some(wait)
-    }
-}
-
-/// The name a token's rate is counted under across the cluster (`Node::admit_rate`): its
-/// digest, so the token is not sent about. The nodes and the gateways that hold one token
-/// count it once.
-pub fn rate_key(token: &str) -> String {
-    let d = leader0_wire::keys::digest(token.as_bytes());
-    let hex: String = d[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("token/{hex}")
-}
-
 /// The local node: its log, its streams, their retention, its feeds and its answers, as one
 /// node serves them. A cluster (`Node`, `ext`) adds placement, replication, the control
 /// plane, tenants and the archive.
@@ -899,9 +823,6 @@ fn relief_due(budget: usize, floor: usize) -> usize {
     budget.max(floor) + budget / 8
 }
 
-/// Live feeds one connection carries at a time.
-pub const MAX_FEEDS_PER_CONN: usize = 1024;
-
 /// Passes in a row whose `Store::vacate` may fail before the cap drops its segments all the
 /// same (`Node::retain_segments`).
 const VACATE_TRIES: u64 = 3;
@@ -969,14 +890,6 @@ fn kept_below(k: &Kept, from: u64) -> bool {
     k.lsn < from
 }
 
-/// Most bytes of a connection's first frame, its hello: until it is read nothing says who
-/// sends it, so anyone could have the node hold a frame.
-pub const MAX_HELLO_BYTES: usize = 64 << 10;
-
-/// Most bytes of answers and pushes a connection has read, built or queued for its socket
-/// (`Out`): a reader that stops reading costs this, not what it asked for.
-pub const CONN_OUT_BYTES: usize = 4 * MAX_FRAME_BYTES;
-
 /// What a live feed reads ahead at most: `Store::tail`'s bytes and the batch that passes them.
 const FEED_READ: usize = (1 << 20) + MAX_BATCH_BYTES;
 
@@ -984,23 +897,6 @@ const FEED_READ: usize = (1 << 20) + MAX_BATCH_BYTES;
 const CURSOR_FEED_CHUNK: usize = 4 << 20;
 
 const CURSOR_FEED_READ: usize = CURSOR_FEED_CHUNK + MAX_BATCH_BYTES;
-
-/// The most bytes the answer to a control request takes of its connection's `CONN_OUT_BYTES`
-/// before it is read or built.
-pub fn answer_bound(c: &Control) -> usize {
-    match c {
-        Control::ReadCursor { max_bytes, .. } | Control::FetchLog { max_bytes, .. } => {
-            (*max_bytes as usize).min(MAX_FRAME_BYTES / 2) + MAX_BATCH_BYTES
-        }
-        // a line each
-        Control::Commit { .. }
-        | Control::Delete { .. }
-        | Control::DeleteOwned { .. }
-        | Control::Floor { .. }
-        | Control::Repair => 0,
-        _ => MAX_FRAME_BYTES,
-    }
-}
 
 /// Whether a request is answered with batches, or a stream's newest values: what a peer's takes
 /// `LocalNode::peer_answers` for. The rest are lines or a page, and the control plane's messages among them wait for no peer
@@ -1565,11 +1461,6 @@ pub enum Ident {
     Peer(u32, u64),
 }
 
-/// Whether a key of this scope may do what the request needs: as a token of its prefix may.
-pub fn key_allows(s: &Scope, need: Need<'_>) -> bool {
-    allows_need(s.read, s.write, need, std::iter::once(s.prefix.as_str()))
-}
-
 /// Returns when a live feed with nothing to push asks for its key again
 /// (`Node::feed_goes_on`): a quarter of a lease, so a feed of an idle stream ends within
 /// seconds of its key. Never for a token of the config: its feed has no timer.
@@ -1580,32 +1471,6 @@ pub async fn key_asked_again(ident: Ident) {
         }
         _ => std::future::pending().await,
     }
-}
-
-/// What a request needs of its connection's token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Need<'a> {
-    Read(&'a str),
-    Write(&'a str),
-    /// To read the stream or to write to it: where the stream is (`Control::Nodes`).
-    Reach(&'a str),
-    /// To read every stream whose name starts with this: a list of them (`Control::Streams`,
-    /// `Control::Stored`).
-    List(&'a str),
-    /// Not about one stream: no scoped token has it.
-    All,
-}
-
-/// A node's TLS: its certificate chain and key (PEM files, read again when they change:
-/// `transport::acceptor`), and the CAs its peers' certificates are checked against.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TlsConfig {
-    pub cert: PathBuf,
-    pub key: PathBuf,
-    /// CA certificates (PEM) for dialing peers. A node with peers needs it.
-    #[serde(default)]
-    pub ca: Option<PathBuf>,
 }
 
 /// Why a client's batch must not be acknowledged, with its identity, or `None`: a peer's was
@@ -1653,24 +1518,6 @@ fn decompressed_bytes(f: &Frame, ident: Ident) -> usize {
     }
 }
 
-/// How long a failed accept waits before the next.
-pub const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
-
-/// What `accept` gives once it succeeds, with `ACCEPT_PAUSE` after each failure: out of
-/// descriptors an accept fails at once each time, and a loop without a pause would take a
-/// core while nothing can be accepted; a loop that ended at a failure listened no more
-/// (the node's metrics port did).
-pub async fn retried<T, F: std::future::Future<Output = std::io::Result<T>>>(
-    mut accept: impl FnMut() -> F,
-) -> T {
-    loop {
-        if let Ok(got) = accept().await {
-            return got;
-        }
-        tokio::time::sleep(ACCEPT_PAUSE).await;
-    }
-}
-
 /// How long a metrics request may take to arrive and be answered, and how many may be served at
 /// once: the port takes no token, and a client that sends nothing held a task for good.
 const METRICS_WAIT: Duration = Duration::from_secs(5);
@@ -1678,68 +1525,6 @@ const METRICS_CONNS: usize = 64;
 
 /// Admin reads served at once (`LocalNode::admin`): a scrape and an operator's status.
 const ADMIN_READS: usize = 2;
-
-/// Whether a reader's position names only writer logs `stream` has (`has`: the writer logs
-/// its nodes hold): a commit is durable, replicated and kept in RAM on every node, and one a
-/// token that may only read makes holds no more than the stream's writers put there. A node
-/// checks a scoped token's and a key's commits by it, and the frames gateway its tenants'
-/// (the gateway sends them under the nodes' own token).
-pub fn names_its_writers(
-    stream: &str,
-    cursor: &[(String, u64, u64)],
-    has: &HashSet<(String, u64)>,
-) -> Result<()> {
-    let known = (cursor.iter()).all(|(w, e, _)| has.contains(&(w.clone(), *e)));
-    anyhow::ensure!(
-        known && !has.is_empty(),
-        "a position names only writer logs stream {stream:?} has on its nodes"
-    );
-    Ok(())
-}
-
-/// What a control request needs: its stream to read (a commit moves a reader's position, which
-/// is its to read), or everything.
-pub fn need(c: &Control) -> Need<'_> {
-    match c {
-        Control::Read { stream, .. }
-        | Control::ReadCursor { stream, .. }
-        | Control::CursorAt { stream, .. }
-        | Control::Ends { stream }
-        | Control::Commit { stream, .. }
-        | Control::Position { stream, .. }
-        | Control::Floor { stream }
-        | Control::Latest { stream } => Need::Read(stream),
-        // (an owner log by its sequence is an owner's read, and a peer's: past what readers read)
-        Control::FetchLog { log, .. } if log.writer == OWNER => Need::Write(&log.stream),
-        Control::FetchLog { log, .. } => Need::Read(&log.stream),
-        Control::ReadEvent { log, .. } => Need::Read(&log.stream),
-        Control::Delete { stream }
-        | Control::DeleteOwned { stream, .. }
-        | Control::Promise { stream, .. }
-        | Control::Own { stream, .. } => Need::Write(stream),
-        Control::Owned { stream } => Need::Read(stream),
-        Control::Nodes { stream } => Need::Reach(stream),
-        // a token that reads every stream the prefix can name reads the list
-        Control::Streams { prefix, .. } | Control::Stored { prefix } => Need::List(prefix),
-        Control::Status
-        | Control::Repair
-        | Control::Scrub
-        | Control::Fetch { .. }
-        | Control::Inventory { .. }
-        | Control::Placement { .. }
-        | Control::Place { .. }
-        | Control::Voters { .. }
-        | Control::Suspend { .. }
-        | Control::Suspension { .. }
-        | Control::Tenant { .. }
-        | Control::Tenants
-        | Control::Scope { .. }
-        | Control::ScopeOf { .. }
-        | Control::Admit { .. }
-        | Control::Fences { .. }
-        | Control::Lacks { .. } => Need::All,
-    }
-}
 
 /// The stream a control request is answered from, by one of its nodes: what the request reads
 /// or deletes is only there. None: any node answers (a reader's position is on every node, and
@@ -1970,11 +1755,6 @@ mod props_tokens;
 #[cfg(test)]
 mod props_alone;
 
-/// The rate limit alone (`Limiter`): the cluster's tests of rates on nodes are the cluster
-/// crate's `model_limiter`.
-#[cfg(test)]
-mod model_limiter;
-
 #[cfg(test)]
 mod props_edition;
 
@@ -1985,9 +1765,6 @@ mod props;
 /// node sent each append alone, as an `Append`, one after another.
 #[cfg(test)]
 mod model_append_many;
-
-#[cfg(test)]
-mod props_private;
 
 /// Two threads appending at once, under shuttle's schedules: the dedup window's lock, the store's
 /// and the log's.

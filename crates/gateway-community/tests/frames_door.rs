@@ -7,10 +7,11 @@ use bytes::Bytes;
 use leader0_client_agents::{ConsumerExt as _, ProducerExt as _};
 use leader0_gateway::Config;
 use leader0_node::client::MeshClient;
-use leader0_node::node::{NodeConfig, TokenConfig};
+use leader0_node::node::NodeConfig;
 use leader0_node::proto::*;
 use leader0_node::transport::Addr;
 use leader0_node_agents::Node;
+use leader0_wire::serve::TokenConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -896,7 +897,7 @@ mod props_gateway {
      {
         use tokio::io::AsyncReadExt;
         // (each feed is a connection of the gateway's to the node, both ends in this process)
-        open_files(4 * leader0_node::node::MAX_FEEDS_PER_CONN as u64);
+        open_files(4 * leader0_wire::serve::MAX_FEEDS_PER_CONN as u64);
         let c = alone();
         let _node = start(&c).await;
         let at = gateway_to(c.addrs.clone(), vec![tenant("acme", "acme/", true)]).await;
@@ -935,7 +936,7 @@ mod props_gateway {
         })
         .unwrap();
         let mut feeds = vec![];
-        for i in 0..=leader0_node::node::MAX_FEEDS_PER_CONN {
+        for i in 0..=leader0_wire::serve::MAX_FEEDS_PER_CONN {
             let mut rx = conn
                 .subscribe(Kind::Subscribe, sub.clone().into(), 8)
                 .await
@@ -944,7 +945,7 @@ mod props_gateway {
             let first = first
                 .unwrap_or_else(|_| panic!("feed {i} got no answer"))
                 .unwrap();
-            let want = match i < leader0_node::node::MAX_FEEDS_PER_CONN {
+            let want = match i < leader0_wire::serve::MAX_FEEDS_PER_CONN {
                 true => Kind::Push,
                 false => Kind::Error,
             };
@@ -1091,7 +1092,7 @@ mod props_gateway {
 
 mod props_tls {
     use super::*;
-    use leader0_node::node::TlsConfig;
+    use leader0_wire::serve::TlsConfig;
 
     /// A CA and a way to issue a node certificate for 127.0.0.1 and localhost under it: PEMs.
     struct Pki {

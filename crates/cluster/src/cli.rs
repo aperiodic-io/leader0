@@ -1097,7 +1097,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 base_port as u32 + nodes <= 1 << 16,
                 "{nodes} nodes from port {base_port} on: the last port is 65535"
             );
-            leader0_node::node::private_dir(&dir)?;
+            leader0_wire::serve::private_dir(&dir)?;
             let token = crate::proto::hex_encode(&rand::random::<[u8; 16]>());
             let addrs: Vec<String> = (0..nodes)
                 .map(|i| format!("tcp://127.0.0.1:{}", base_port + i as u16))
@@ -1125,7 +1125,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 cfg.rpc_timeout_ms = rpc_timeout_ms;
                 cfg.segment_size = segment_mb << 20;
                 cfg.retention_bytes = retention_mb.map(|m| m << 20);
-                leader0_node::node::private_file(
+                leader0_wire::serve::private_file(
                     &dir.join(format!("node-{i}.json")),
                     &serde_json::to_vec_pretty(&cfg.as_written())?,
                 )?;
@@ -1135,7 +1135,7 @@ async fn run<T: Tenancy>(cmd: Cmd, stop: Option<leader0_node::sigterm::Stop>) ->
                 nodes: addrs,
                 ca: None,
             };
-            leader0_node::node::private_file(
+            leader0_wire::serve::private_file(
                 &dir.join("cluster.json"),
                 &serde_json::to_vec_pretty(&cluster)?,
             )?;

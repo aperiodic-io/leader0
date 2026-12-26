@@ -866,7 +866,7 @@ pub struct NodeOf<T: Tenancy> {
     audit_dropped: AtomicU64,
     /// The rates this node counts for the cluster, by key (`admit_rate`). Limitation: one
     /// counter for each key ever asked, kept: bounded by the tenants and tokens, a key a node.
-    rates: parking_lot::Mutex<HashMap<String, Arc<Limiter>>>,
+    rates: parking_lot::Mutex<HashMap<String, Arc<leader0_wire::serve::Limiter>>>,
     /// The node's copy of the control plane's state, and the log that keeps it (`cfg.control`;
     /// opened with the listeners, since it speaks to the peers).
     pub plane: Arc<PlaneOf<T>>,
@@ -2831,7 +2831,7 @@ impl<T: Tenancy> NodeOf<T> {
                 }
             }
         }
-        let new = || Arc::new(Limiter::new(rate));
+        let new = || Arc::new(leader0_wire::serve::Limiter::new(rate));
         let l = self
             .rates
             .lock()

@@ -1,5 +1,5 @@
 //! The HTTP door's connections, around hyper's: one an answer's body can cut (`Cut`), on a
-//! socket whose writes are bounded in time (`leader0_node::stalled::Stalled`).
+//! socket whose writes are bounded in time (`leader0_wire::serve::Stalled`).
 use std::sync::Arc;
 use tokio::sync::Notify;
 

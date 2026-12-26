@@ -1,6 +1,11 @@
 //! A connection's live feeds: admission by one rule, for the node's listener and the gateway's.
-use super::*;
+use crate::proto::{Frame, Kind};
+use crate::rpc::Out;
+use bytes::Bytes;
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::{Semaphore, mpsc};
 
 /// A connection's live feeds. Each is a task that lives as long as its connection, so a
 /// connection carries a bounded number (`MAX_FEEDS_PER_CONN`); the feeds of several streams
@@ -85,6 +90,10 @@ impl Feeds {
 #[cfg(test)]
 mod props_feeds {
     use super::*;
+    use futures::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
 
     fn frame(kind: Kind, id: u64) -> Frame {
         Frame::new(kind, id, Bytes::new())

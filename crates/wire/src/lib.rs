@@ -4,6 +4,9 @@
 
 pub mod chunks;
 pub mod client;
+#[cfg(any(test, feature = "serve"))]
+pub mod clock;
+#[cfg(not(any(test, feature = "serve")))]
 mod clock;
 pub mod control;
 pub mod cursor;
@@ -15,4 +18,6 @@ pub mod owned;
 pub mod placement;
 pub mod proto;
 pub mod rpc;
+#[cfg(any(test, feature = "serve"))]
+pub mod serve;
 pub mod transport;

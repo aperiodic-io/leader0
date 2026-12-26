@@ -12,8 +12,8 @@ mod model {
     use leader0_client_agents::{ConsumerExt as _, ProducerExt as _};
     use leader0_gateway::http::{event_body, percent_encode};
     use leader0_gateway::{Config, Doors};
-    use leader0_node::node::TokenConfig;
     use leader0_node_agents::Node;
+    use leader0_wire::serve::TokenConfig;
     use proptest::prelude::*;
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -1426,7 +1426,7 @@ mod model {
             std::fs::write(dir.path().join(name), pem).unwrap();
             dir.path().join(name)
         };
-        let tls = leader0_node::node::TlsConfig {
+        let tls = leader0_wire::serve::TlsConfig {
             cert: file("gateway.pem", cert.pem()),
             key: file("gateway.key", key.serialize_pem()),
             ca: Some(file("ca.pem", ca.pem())),
@@ -2423,7 +2423,7 @@ mod model {
         .unwrap();
         assert!(doors.http.is_none() && doors.frames.is_some());
         // (nor does one whose CA file is not there: it would trust no node it dials)
-        let tls = |file: &str| leader0_node::node::TlsConfig {
+        let tls = |file: &str| leader0_wire::serve::TlsConfig {
             cert: "no-gateway.pem".into(),
             key: "no-gateway.key".into(),
             ca: Some(file.into()),

@@ -126,45 +126,6 @@ fn the_rules_are_the_target_copies_and_each_class_s_own() {
     assert!(!owned_by(&r, "acme/plain") && !owned_by(&r, "__acme/kafka/x"));
 }
 
-/// Why: a token with `read` alone reads its prefixes and writes nothing; one with both does
-/// both, and neither reaches past its prefixes. Its rate is counted under its digest (sent
-/// about the cluster in place of the token): the same for one token, another for another.
-#[test]
-fn a_token_reads_and_writes_as_it_says_and_is_counted_under_its_digest() {
-    let token = |read, write| TokenConfig {
-        token: "t".into(),
-        prefixes: vec!["acme/".into()],
-        read,
-        write,
-        append_bytes_per_s: None,
-    };
-    let (reader, writer) = (token(true, false), token(true, true));
-    assert!(reader.reads("acme/s") && !reader.writes("acme/s"));
-    assert!(writer.reads("acme/s") && writer.writes("acme/s"));
-    assert!(!writer.reads("beta/s") && !writer.writes("beta/s"));
-    let key = rate_key("secret");
-    assert_eq!(key, rate_key("secret"));
-    assert_ne!(key, rate_key("other"));
-    assert!(!key.contains("secret"), "{key}");
-    let hex = key.strip_prefix("token/").unwrap();
-    assert!(
-        hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-        "{key}"
-    );
-}
-
-/// Why: a position a scoped token or a key commits names writer logs; one that names a log
-/// the stream does not have on its nodes, or any log of a stream with none, is refused, not
-/// stored as a reader's place in another stream's logs.
-#[test]
-fn a_position_names_only_writer_logs_the_stream_has() {
-    let has = HashSet::from([("w".to_string(), 1)]);
-    let at = |w: &str, e| vec![(w.to_string(), e, 5)];
-    assert!(names_its_writers("s", &at("w", 1), &has).is_ok());
-    assert!(names_its_writers("s", &at("w", 2), &has).is_err());
-    assert!(names_its_writers("s", &[], &HashSet::new()).is_err());
-}
-
 /// Why: a timed read of a tier stream once it left the disk comes from the object
 /// store, whose batches carry no time a reader is given: each batch's is 0 (none known; a
 /// reader goes by the node's), beside the batches as a plain read gives them; and so from a

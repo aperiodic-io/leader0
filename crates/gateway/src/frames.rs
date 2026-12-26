@@ -33,10 +33,6 @@ use crate::Config;
 use crate::admit::{Admit, Held, Refused, Use};
 use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
-use leader0_node::node::{
-    CONN_OUT_BYTES, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TokenConfig, answer_bound,
-    names_its_writers, need,
-};
 use leader0_wire::client::MeshClient;
 use leader0_wire::cursor::cursor_to_wire;
 use leader0_wire::keys::{constant_time_eq, parse_key};
@@ -44,6 +40,10 @@ use leader0_wire::proto::*;
 use leader0_wire::rpc::{
     BoxRead, BoxWrite, Meter, Out, RpcClient, read_frame_admitted, read_frame_max,
     write_loop_metered,
+};
+use leader0_wire::serve::{
+    CONN_OUT_BYTES, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TokenConfig, answer_bound,
+    names_its_writers, need,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -213,7 +213,7 @@ impl Shared {
             );
         }
         let held = |t: &TokenConfig| {
-            let rate = (t.append_bytes_per_s).map(|r| (leader0_node::node::rate_key(&t.token), r));
+            let rate = (t.append_bytes_per_s).map(|r| (leader0_wire::serve::rate_key(&t.token), r));
             admit.held(&t.prefixes[0], rate)
         };
         Ok(Shared {
@@ -279,8 +279,8 @@ pub async fn accepted(l: &tokio::net::TcpListener) -> tokio::net::TcpStream {
 }
 
 #[cfg(test)]
-use leader0_node::node::ACCEPT_PAUSE;
-use leader0_node::node::retried;
+use leader0_wire::serve::ACCEPT_PAUSE;
+use leader0_wire::serve::retried;
 
 /// The stream a control request is about, if it is about one.
 fn stream_of(c: &Control) -> Option<&str> {
@@ -466,7 +466,7 @@ impl Gateway {
         let per_conn = Arc::new(Semaphore::new(4096));
         // a feed ends with its connection: its task is stopped when this returns, and the
         // feed's own connection to its node closes with it
-        let mut feeds = leader0_node::node::Feeds::new(MAX_FEEDS_PER_CONN);
+        let mut feeds = leader0_wire::serve::Feeds::new(MAX_FEEDS_PER_CONN);
         loop {
             // (room for a frame's bytes before they are read: its sender waits for it, and the
             // next frame is not read until then)
@@ -1159,7 +1159,7 @@ mod props {
         let gw = Gateway::open_with(config(vec![a, b]), share.unwrap());
         for t in &gw.tenants {
             let key = counted.rate_of(&t.held).expect("a rate");
-            assert_eq!(key, leader0_node::node::rate_key(&t.cfg.token));
+            assert_eq!(key, leader0_wire::serve::rate_key(&t.cfg.token));
         }
     }
 

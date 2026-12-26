@@ -51,7 +51,7 @@ fn each_tenant_of_the_door_takes_its_own_limiter_whatever_the_order_of_the_share
     let door = Http::open_with(&cfg, share, crate::NO_PRODUCTS).unwrap();
     for t in &door.tenants {
         let key = counted.rate_of(&t.held).expect("a rate");
-        assert_eq!(key, leader0_node::node::rate_key(&t.cfg.token));
+        assert_eq!(key, leader0_wire::serve::rate_key(&t.cfg.token));
     }
 }
 

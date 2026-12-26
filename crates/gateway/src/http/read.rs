@@ -19,7 +19,7 @@ impl Http {
             (None, _) => return refuse(StatusCode::BAD_REQUEST, "which prefix"),
         };
         scoped(
-            tenant.cfg.allows(leader0_node::node::Need::List(&prefix)),
+            tenant.cfg.allows(leader0_wire::serve::Need::List(&prefix)),
             &prefix,
         )?;
         match self.client.streams_page(&prefix, after, limit).await {

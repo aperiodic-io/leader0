@@ -60,7 +60,7 @@ impl Link {
     /// timeout per request before it.
     fn passed_over(&self) -> bool {
         let failed = *self.down_until.lock();
-        failed.is_some_and(|t| crate::clock::now() < t || self.connecting.try_lock().is_err())
+        failed.is_some_and(|t| crate::clock::tokio_now() < t || self.connecting.try_lock().is_err())
     }
 
     /// The connection to the node, dialled if there is none, by one request at a time; a
@@ -80,7 +80,7 @@ impl Link {
         }
         // (or one whose task first ran after such a dial: the node is down now)
         let down = *self.down_until.lock();
-        if once && (down != failed || down.is_some_and(|t| crate::clock::now() < t)) {
+        if once && (down != failed || down.is_some_and(|t| crate::clock::tokio_now() < t)) {
             bail!("{} failed to dial", self.addr);
         }
         let dialled = dial(&self.addr, token, timeout).await;
@@ -89,7 +89,7 @@ impl Link {
                 *self.conn.lock() = Some(c.clone());
                 *self.down_until.lock() = None;
             }
-            Err(_) => *self.down_until.lock() = Some(crate::clock::now() + DOWN),
+            Err(_) => *self.down_until.lock() = Some(crate::clock::tokio_now() + DOWN),
         }
         dialled
     }
@@ -120,7 +120,7 @@ impl Link {
             let t = crate::rpc::deadline(timeout, body.len());
             let (link, c) = (self.clone(), c.clone());
             return Box::pin(async move {
-                let sent = crate::clock::now();
+                let sent = crate::clock::tokio_now();
                 let a = ack_of(link.ask(&c, Kind::Append, body, t).await);
                 link.learn(sent, a.iter());
                 a
@@ -174,7 +174,7 @@ impl Link {
                 }
             };
             let t = crate::rpc::deadline(timeout, body.len());
-            let sent = crate::clock::now();
+            let sent = crate::clock::tokio_now();
             let answer = self.ask_in_order(&c, kind, body, t, order).await;
             // ack i is append i's, and an answer that is not one ack each fails them all (the
             // model's `ack_per_batch`): each is then retried on its own (`MeshClient::append`)
@@ -218,7 +218,7 @@ impl Link {
             let mut g = self.conn.lock();
             if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
                 *g = None;
-                *self.down_until.lock() = Some(crate::clock::now() + DOWN);
+                *self.down_until.lock() = Some(crate::clock::tokio_now() + DOWN);
             }
         }
     }
@@ -241,14 +241,14 @@ impl Link {
         t: Duration,
         order: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<Frame> {
-        let (sent, heard) = (crate::clock::now(), c.heard());
+        let (sent, heard) = (crate::clock::tokio_now(), c.heard());
         let queued = tokio::time::timeout(t, c.enqueue(kind, body)).await;
         drop(order);
         let r = async {
             let (id, rx) = queued.map_err(|_| {
                 anyhow::Error::new(NotSent(anyhow::anyhow!("rpc timeout after {t:?}")))
             })??;
-            let left = t.saturating_sub(crate::clock::now() - sent);
+            let left = t.saturating_sub(crate::clock::tokio_now() - sent);
             c.wait(id, rx, left, t).await
         };
         let r = r.await;
@@ -264,7 +264,7 @@ impl Link {
     fn learn<'a>(&self, sent: tokio::time::Instant, acks: impl Iterator<Item = &'a Ack>) {
         let mut acks = acks.peekable();
         if acks.peek().is_some() && acks.all(|a| a.status != AckStatus::Unknown) {
-            self.answered_in(crate::clock::now() - sent);
+            self.answered_in(crate::clock::tokio_now() - sent);
         }
     }
 
@@ -586,10 +586,10 @@ impl MeshClient {
             Ok(ControlResp::Event { gone: true }) => 2,
             _ => 1,
         };
-        let began = crate::clock::now();
+        let began = crate::clock::tokio_now();
         let most = parking_lot::Mutex::new((0, None));
         let asked = self.ask_in_turn(start, Kind::Control, body, true, |f| {
-            if f.kind == Kind::Batches || crate::clock::now() - began >= wait {
+            if f.kind == Kind::Batches || crate::clock::tokio_now() - began >= wait {
                 return Ok(f);
             }
             let mut m = most.lock();
@@ -860,7 +860,7 @@ impl MeshClient {
         let third = crate::rpc::deadline(self.rpc_timeout / 3, body.len());
         let most = if once_each { third } else { Duration::MAX };
         let hedge_of = |link: &Link| link.hedge(self.hedge_after, body.len()).min(most);
-        let start = crate::clock::now();
+        let start = crate::clock::tokio_now();
         let mut next = 0;
         let mut attempts = 0;
         let mut last_err = String::new();
@@ -878,13 +878,13 @@ impl MeshClient {
         // (sent already: in flight at its node, hedged as any first attempt)
         if let Some(Started { node, answer }) = first {
             let link = self.links.read()[node].clone();
-            hedge = Some(crate::clock::now() + hedge_of(&link));
+            hedge = Some(crate::clock::tokio_now() + hedge_of(&link));
             (attempts, next) = (1, 1);
             flying.push(fly(node, answer));
             busy.push(node);
         }
         loop {
-            let now = crate::clock::now();
+            let now = crate::clock::tokio_now();
             let stop = refused.is_some() || old.is_some();
             if stop {
                 hedge = None; // (the attempts in flight are waited for, up to the deadline)
@@ -920,7 +920,7 @@ impl MeshClient {
                 }
             }
             if flying.is_empty() {
-                if crate::clock::now() - start > deadline {
+                if crate::clock::tokio_now() - start > deadline {
                     bail!("append outcome unknown after {attempts} attempts: {last_err}");
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -934,7 +934,7 @@ impl MeshClient {
             let (i, r) = tokio::select! {
                 r = flying.next() => r,
                 _ = tokio::time::sleep(wait) => {
-                    if crate::clock::now() - start >= deadline {
+                    if crate::clock::tokio_now() - start >= deadline {
                         bail!("append outcome unknown after {attempts} attempts: {last_err}");
                     }
                     continue;
@@ -981,7 +981,7 @@ impl MeshClient {
                 return Err(Refused(ack).into());
             }
             let round_done = once_each && busy.len() == order.len();
-            if round_done || crate::clock::now() - start > deadline {
+            if round_done || crate::clock::tokio_now() - start > deadline {
                 bail!("append outcome unknown after {attempts} attempts: {last_err}");
             }
             // (a round over every node answered nothing it settles on: the next waits longer,
@@ -989,7 +989,7 @@ impl MeshClient {
             let nodes = order.len() as u32;
             if let Some((round, end)) = round_over(failed, round_end, nodes) {
                 round_end = end;
-                let left = deadline.saturating_sub(crate::clock::now() - start);
+                let left = deadline.saturating_sub(crate::clock::tokio_now() - start);
                 let salt = crate::proto::batch_ident(batch);
                 tokio::time::sleep(backoff(round, salt).min(left)).await;
             }
@@ -1285,6 +1285,68 @@ mod props {
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    /// Why: a node speaks only for its own copy. One that says an event is gone (its retention
+    /// ran ahead) does not hide it from a reader while another node still holds it.
+    #[tokio::test]
+    async fn an_event_one_node_says_is_gone_is_read_from_the_node_that_holds_it() {
+        use tokio::io::AsyncWriteExt;
+        async fn node(holds: bool) -> Addr {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("tcp://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = l.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = bytes::BytesMut::new();
+                        while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                            let gone = ControlResp::Event { gone: true };
+                            let (kind, body) = match f.kind {
+                                Kind::Hello => {
+                                    let v = PEER_PROTOCOL.to_le_bytes();
+                                    (Kind::Ack, Bytes::copy_from_slice(&v))
+                                }
+                                _ if holds => (Kind::Batches, Bytes::from_static(b"the event")),
+                                _ => (Kind::ControlResp, serde_json::to_vec(&gone).unwrap().into()),
+                            };
+                            let mut out = bytes::BytesMut::new();
+                            Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                            c.write_all(&out).await.unwrap();
+                        }
+                    });
+                }
+            });
+            addr.parse().unwrap()
+        }
+        let nodes = vec![node(false).await, node(true).await];
+        let client = MeshClient::new(nodes, "t".into()).unwrap();
+        let q = Bytes::from_static(b"q");
+        let got = client.read_event(0, q, Duration::from_secs(10)).await;
+        let got = got.unwrap();
+        assert_eq!(got.kind, Kind::Batches);
+        assert_eq!(&got.body[..], b"the event");
+    }
+
+    /// Why: a caller that gave an append a deadline has given up on it past that: a batch sent
+    /// again after it could land once the caller has gone on.
+    #[tokio::test]
+    async fn a_failed_answer_past_the_deadline_sends_nothing_more() {
+        let (_held, addr) = refusing();
+        let client = MeshClient::new(vec![addr], String::new()).unwrap();
+        let answer: tokio::task::JoinHandle<Attempt> =
+            tokio::spawn(async { Ok(Err(anyhow::anyhow!("lost"))) });
+        while !answer.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let first = Some(Started { node: 0, answer });
+        let b = batch(0, 0, 1).bytes;
+        let mut flying = Flying::new();
+        let e = client
+            .append_within(&[0], &b, 1, first, Duration::ZERO, false, &mut flying)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("after 1 attempts"), "{e}");
+    }
+
     /// Why: a frame of appends that times out before the connection's way out takes it was
     /// sent nothing (`NotSent`): its appends are a definite failure, retried as such, not an
     /// outcome unknown. One that timed out waiting for its answer was sent, and is not one.
@@ -1546,11 +1608,11 @@ mod props {
         let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
         Arc::get_mut(&mut client).unwrap().append_deadline = Duration::from_millis(300);
         let b = batch(0, 0, 1).bytes;
-        let start = crate::clock::now();
+        let start = crate::clock::tokio_now();
         let r = rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
         });
-        let took = crate::clock::now() - start;
+        let took = crate::clock::tokio_now() - start;
         let e = r
             .expect("given up within 10 s")
             .expect_err("no node took it");
@@ -1575,11 +1637,11 @@ mod props {
             let c = Arc::get_mut(&mut client).unwrap();
             (c.append_deadline, c.hedge_after) = (Duration::from_millis(300), hedge_after);
             let b = batch(0, 0, 1).bytes;
-            let start = crate::clock::now();
+            let start = crate::clock::tokio_now();
             let r = rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
             });
-            let took = crate::clock::now() - start;
+            let took = crate::clock::tokio_now() - start;
             let e = r.expect("given up within 10 s").expect_err("no answer");
             assert!(e.to_string().contains("outcome unknown"), "{e}");
             assert!(took < Duration::from_millis(450), "given up late: {took:?}");
@@ -1654,7 +1716,7 @@ mod props {
                             Kind::Hello if is == As::Silent && !log.lock().is_empty() => continue,
                             Kind::Hello => PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             _ => {
-                                log.lock().push(crate::clock::now());
+                                log.lock().push(crate::clock::tokio_now());
                                 if is == As::Silent {
                                     continue;
                                 }
@@ -1746,9 +1808,9 @@ mod props {
                 let order: Vec<usize> = (0..n).map(|i| turn(start, i, n)).collect();
                 let can = order.iter().position(|&i| kinds[i] == As::Answers);
                 let body = Bytes::from_static(b"q");
-                let from = crate::clock::now();
+                let from = crate::clock::tokio_now();
                 let r = mc.ask_in_turn(start, Kind::Control, body.clone(), repeat, Ok).await;
-                let took = crate::clock::now() - from;
+                let took = crate::clock::tokio_now() - from;
                 match can {
                     Some(at) => {
                         let (i, f) = r.unwrap();
@@ -1769,9 +1831,9 @@ mod props {
                     }
                 }
                 if can.is_some() {
-                    let from = crate::clock::now();
+                    let from = crate::clock::tokio_now();
                     let r = mc.ask_in_turn(start, Kind::Control, body, repeat, Ok).await;
-                    let took = crate::clock::now() - from;
+                    let took = crate::clock::tokio_now() - from;
                     prop_assert!(r.is_ok() && took < t, "{:?} again took {:?}", kinds, took);
                 }
                 Ok(())
@@ -1850,18 +1912,18 @@ mod props {
             }
             assert_eq!(accepts.load(Ordering::Relaxed), 1, "one connection");
             silent.store(true, Ordering::Relaxed);
-            let start = crate::clock::now();
+            let start = crate::clock::tokio_now();
             assert_eq!(client.append(0, &b, 1).await.unwrap().node, 1);
-            let took = crate::clock::now() - start;
+            let took = crate::clock::tokio_now() - start;
             assert!(
                 took < t / 2,
                 "the append waited for the silent node: {took:?}"
             );
             // once its attempt there timed out, the node is passed over
             tokio::time::sleep(t).await;
-            let start = crate::clock::now();
+            let start = crate::clock::tokio_now();
             assert_eq!(client.append(0, &b, 1).await.unwrap().node, 1);
-            let took = crate::clock::now() - start;
+            let took = crate::clock::tokio_now() - start;
             assert!(
                 took < client.hedge_after,
                 "the silent node was tried again: {took:?}"
@@ -1890,25 +1952,25 @@ mod props {
             tokio::time::sleep(t + Duration::from_millis(50)).await;
             assert!(client.links.read()[0].passed_over(), "not marked down");
             // the next ones, all at once: none waits for another's dial of the frozen node
-            let start = crate::clock::now();
+            let start = crate::clock::tokio_now();
             let all = (0..16).map(|_| client.append(0, &b, 1));
             for r in futures::future::join_all(all).await {
                 assert_eq!(r.unwrap().node, 1);
             }
-            let took = crate::clock::now() - start;
+            let took = crate::clock::tokio_now() - start;
             assert!(took < 3 * t, "16 appends took {took:?}");
             // and one after them does not try it again
-            let start = crate::clock::now();
+            let start = crate::clock::tokio_now();
             client.append(0, &b, 1).await.unwrap();
-            let took = crate::clock::now() - start;
+            let took = crate::clock::tokio_now() - start;
             assert!(took < t / 2, "the frozen node was tried again: {took:?}");
             // a request for that node itself still goes to it
-            let start = crate::clock::now();
+            let start = crate::clock::tokio_now();
             client
                 .call(0, Kind::Control, Bytes::new())
                 .await
                 .unwrap_err();
-            let took = crate::clock::now() - start;
+            let took = crate::clock::tokio_now() - start;
             assert!(took >= t, "not sent to the node it names: {took:?}");
         });
     }
@@ -2008,9 +2070,9 @@ mod props {
                 let mut client = MeshClient::new(nodes, String::new()).unwrap();
                 Arc::get_mut(&mut client).unwrap().append_window = window;
                 for i in 0..4 {
-                    let start = crate::clock::now();
+                    let start = crate::clock::tokio_now();
                     let r = client.append(0, &batch(0, i, 1).bytes, 1).await.unwrap();
-                    let took = crate::clock::now() - start;
+                    let took = crate::clock::tokio_now() - start;
                     assert_eq!(r.node, 1);
                     assert!(took < late / 2, "append {i}, window {window}: {took:?}");
                     // (until the first node's answer came)
@@ -2036,7 +2098,10 @@ mod props {
         let learnt = |of: &[AckStatus]| {
             link.srtt_us.store(0, Ordering::Relaxed);
             let acks: Vec<Ack> = of.iter().map(|s| ack(*s)).collect();
-            link.learn(crate::clock::now() - Duration::from_millis(10), acks.iter());
+            link.learn(
+                crate::clock::tokio_now() - Duration::from_millis(10),
+                acks.iter(),
+            );
             link.srtt_us.load(Ordering::Relaxed) > 0
         };
         assert!(!learnt(&[]));
@@ -2200,13 +2265,13 @@ mod props {
                 for i in 0..3 {
                     client.link(i).await.unwrap(); // (dialled: the append's time is its own)
                 }
-                let begun = crate::clock::now();
+                let begun = crate::clock::tokio_now();
                 let b = batch(0, 0, 1).bytes;
                 let r = match round {
                     true => client.append_round(start, &b, 1).await.0,
                     false => client.append(start, &b, 1).await,
                 };
-                let took = crate::clock::now() - begun;
+                let took = crate::clock::tokio_now() - begun;
                 let case = format!("{how:?} from {start}, {round}: {r:?} in {took:?}");
                 let wait = crate::rpc::deadline(t, b.len()) + Duration::from_millis(50);
                 assert!(!round || took <= wait, "{case}");
@@ -2257,9 +2322,9 @@ mod props {
                 let link = client.links.read()[0].clone();
                 link.answered_in(client.rpc_timeout / 2);
             }
-            let from = crate::clock::now();
+            let from = crate::clock::tokio_now();
             let r = client.append_round(0, &batch(0, 0, 1).bytes, 1).await.0;
-            let took = crate::clock::now() - from;
+            let took = crate::clock::tokio_now() - from;
             let case = format!("{how:?}: {r:?} in {took:?}");
             let waits = matches!(how[0], Silent) && !slow; // (it may store the batch yet)
             assert_eq!(took >= client.rpc_timeout, waits, "{case}");
@@ -2280,7 +2345,7 @@ mod props {
         for feed in [true, false] {
             // (a client that has not met the frozen node)
             let mc = MeshClient::new(nodes.clone(), "tok".into()).unwrap();
-            let from = crate::clock::now();
+            let from = crate::clock::tokio_now();
             if feed {
                 let open = mc.feed_in_turn(0, Kind::Subscribe, body.clone(), 4);
                 assert!(open.await.unwrap().2.recv().await.is_some());
@@ -2288,7 +2353,7 @@ mod props {
                 let (node, f) = mc.once(0, Kind::Control, body.clone()).await.unwrap();
                 assert_eq!((node, f.body), (1, body.clone()));
             }
-            let took = crate::clock::now() - from;
+            let took = crate::clock::tokio_now() - from;
             assert!(took < mc.rpc_timeout * 2 / 3, "feed {feed}: {took:?}");
         }
         assert_eq!(sent.lock().len(), 2, "each sent once");
@@ -2332,11 +2397,11 @@ mod props {
         for i in 0..2 {
             client.link(i).await.unwrap();
         }
-        let up = crate::clock::now() + DOWN;
+        let up = crate::clock::tokio_now() + DOWN;
         *client.links.read()[1].down_until.lock() = Some(up);
         let r = client.append_round(0, &batch(0, 0, 1).bytes, 1).await.0;
         assert_eq!(r.unwrap().node, 1);
-        assert!(crate::clock::now() >= up, "asked while it was down");
+        assert!(crate::clock::tokio_now() >= up, "asked while it was down");
     }
 
     /// Why: an append that was refused while a hedged attempt is still in flight waits for
@@ -2466,9 +2531,9 @@ mod props {
                 client.append(0, &b, 1).await.unwrap();
             }
             delay.store(10_000, Ordering::Relaxed);
-            let start = crate::clock::now();
+            let start = crate::clock::tokio_now();
             assert_eq!(client.append(0, &b, 1).await.unwrap().node, 1);
-            let took = crate::clock::now() - start;
+            let took = crate::clock::tokio_now() - start;
             assert!(took < 4 * floor, "hedged after {took:?}");
         });
     }
@@ -3020,7 +3085,7 @@ mod model_append_many {
             .expect("queued on the open connection");
         until("the second sent", || sent(&seen) == [a.clone(), b.clone()]).await;
         let link = client.links.read()[0].clone();
-        *link.down_until.lock() = Some(crate::clock::now() + Duration::from_secs(60));
+        *link.down_until.lock() = Some(crate::clock::tokio_now() + Duration::from_secs(60));
         assert!(
             client.try_start_append(&[0], &c, 1).is_none(),
             "a node passed over"
@@ -3053,7 +3118,7 @@ mod model_append_many {
             .start_append(&[0, 1], &b, 1)
             .await
             .expect("queued at node 0");
-        let t = crate::clock::now();
+        let t = crate::clock::tokio_now();
         let r = client
             .append_started(&[0, 1], &b, 1, Some(first))
             .await
@@ -3061,7 +3126,7 @@ mod model_append_many {
             .unwrap();
         assert_eq!(r.node, 1);
         assert!(
-            crate::clock::now() - t >= Duration::from_millis(250),
+            crate::clock::tokio_now() - t >= Duration::from_millis(250),
             "hedged at once"
         );
         assert_eq!(sent(&seen), [b]);
@@ -3135,10 +3200,10 @@ mod model_append_many {
                     })
                     .collect();
                 // (an append left waiting fails the test, not hangs it)
-                let deadline = crate::clock::now() + Duration::from_secs(5);
+                let deadline = crate::clock::tokio_now() + Duration::from_secs(5);
                 // (the appends meet in the coalescer while the node holds its first frames)
                 while seen.lock().is_empty() {
-                    prop_assert!(crate::clock::now() < deadline, "no frame was sent");
+                    prop_assert!(crate::clock::tokio_now() < deadline, "no frame was sent");
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
