@@ -1,4 +1,4 @@
-//! The frames door (`leader0_gateway::frames`) in front of an in-process node over real loopback
+//! The frames door (`leader0_gateway::frames`) in front of a node process over real loopback
 //! TCP sockets.
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
@@ -6,51 +6,31 @@
 use bytes::Bytes;
 use leader0_client_agents::{ConsumerExt as _, ProducerExt as _};
 use leader0_gateway::Config;
-use leader0_node::client::MeshClient;
-use leader0_node::node::NodeConfig;
-use leader0_node::proto::*;
-use leader0_node::transport::Addr;
-use leader0_node_agents::Node;
+use leader0_testkit::{Node, TOKEN};
+use leader0_wire::client::MeshClient;
+use leader0_wire::proto::*;
 use leader0_wire::serve::TokenConfig;
+use leader0_wire::transport::Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-/// A node alone, not started.
+/// A node alone, and where a gateway reaches it.
 struct Alone {
-    cfg: NodeConfig,
+    node: Node,
     addrs: Vec<Addr>,
-    /// The node's port, held until the node listens on it: bound, not listening, so a node not
-    /// started refuses connections.
-    _reserved: tokio::net::TcpSocket,
-    _dir: tempfile::TempDir,
 }
 
-fn alone() -> Alone {
-    let dir = tempfile::tempdir().unwrap();
-    let (reserved, at) = leader0_node::test_util::reserve();
-    let mut cfg =
-        leader0_node::test_util::single(0, "a", dir.path().join("n0"), "secret-token".into());
-    cfg.listen_tcp = Some(at);
-    cfg.segment_size = 1 << 20;
-    Alone {
-        cfg,
-        addrs: vec![format!("tcp://{at}").parse().unwrap()],
-        _reserved: reserved,
-        _dir: dir,
-    }
-}
-
-async fn start(c: &Alone) -> Arc<Node> {
-    let node = Node::open_as(c.cfg.clone()).await.unwrap();
-    node.spawn_listeners().await.unwrap();
-    node
+async fn alone() -> Alone {
+    let node = leader0_testkit::node().start().await;
+    let addrs = vec![node.url().parse().unwrap()];
+    Alone { node, addrs }
 }
 
 async fn client(c: &Alone) -> Arc<MeshClient> {
-    let mut mc = MeshClient::new(c.addrs.clone(), "secret-token".into()).unwrap();
+    let mut mc = MeshClient::new(c.addrs.clone(), TOKEN.into()).unwrap();
     // keep failing tests fast
     let m = Arc::get_mut(&mut mc).unwrap();
     m.rpc_timeout = Duration::from_millis(2000);
@@ -63,7 +43,7 @@ async fn client(c: &Alone) -> Arc<MeshClient> {
 fn config(nodes: &[Addr], tokens: Vec<TokenConfig>, rpc_timeout_ms: u64) -> Config {
     let nodes: Vec<String> = nodes.iter().map(|a| a.to_string()).collect();
     let cfg = serde_json::json!({"listen_tcp": any(), "nodes": nodes,
-        "node_token": "secret-token", "tokens": tokens, "inflight_bytes": 64 << 20,
+        "node_token": TOKEN, "tokens": tokens, "inflight_bytes": 64 << 20,
         "rpc_timeout_ms": rpc_timeout_ms});
     serde_json::from_value(cfg).unwrap()
 }
@@ -101,7 +81,7 @@ mod props_gateway {
 
     /// The address of a node that is down: a port held, and nothing listening on it.
     fn down() -> (tokio::net::TcpSocket, Addr) {
-        let (held, at) = leader0_node::test_util::reserve();
+        let (held, at) = leader0_testkit::reserve();
         (held, format!("tcp://{at}").parse().unwrap())
     }
 
@@ -127,8 +107,7 @@ mod props_gateway {
     /// for an answer before it asks a node, so the reads it has not room for wait unasked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tenant_that_does_not_read_its_socket_has_few_answers_fetched_for_it() {
-        let c = alone();
-        let node = start(&c).await;
+        let c = alone().await;
         let mc = client(&c).await;
         let log = LogId {
             stream: "acme/big".into(),
@@ -164,20 +143,17 @@ mod props_gateway {
         }
         s.write_all(&out).await.unwrap();
         // (never read) the reads the node has answered, once their number stands still
-        let answered = || {
-            let read = |n: &Arc<Node>| -> f64 {
-                let m = n.metrics();
-                let line = m
-                    .lines()
-                    .find(|l| l.starts_with("leader0_read_bytes_total{"));
-                line.map_or(0.0, |l| l.rsplit(' ').next().unwrap().parse().unwrap())
-            };
-            (read(&node) / (6 << 20) as f64) as u64
+        let answered = async || {
+            let m = c.node.metrics().await;
+            let mut lines = m.lines();
+            let line = lines.find(|l| l.starts_with("leader0_read_bytes_total{"));
+            let read: f64 = line.map_or(0.0, |l| l.rsplit(' ').next().unwrap().parse().unwrap());
+            (read / (6 << 20) as f64) as u64
         };
-        let mut seen = answered();
+        let mut seen = answered().await;
         loop {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            let now = answered();
+            let now = answered().await;
             if now == seen {
                 break;
             }
@@ -219,8 +195,7 @@ mod props_gateway {
     /// one stream and everything a node says to a node must stop at the gateway.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tenant_s_requests_reach_its_streams_through_the_gateway_and_nothing_else_does() {
-        let c = alone();
-        let node = start(&c).await;
+        let c = alone().await;
         let direct = client(&c).await;
         let tenants = vec![
             tenant("acme", "acme/", true),
@@ -479,12 +454,7 @@ mod props_gateway {
         );
         assert_eq!(read(&acme, 0, "acme/session-1").await.unwrap().len(), 6);
         // the nodes' token is not a tenant's, and a tenant's token is no node's
-        assert!(
-            through(&at, "secret-token")
-                .control(0, &position)
-                .await
-                .is_err()
-        );
+        assert!(through(&at, TOKEN).control(0, &position).await.is_err());
         let at_node = MeshClient::new(c.addrs.clone(), "acme".into()).unwrap();
         assert!(at_node.control(0, &position).await.is_err());
         // a delete through the gateway deletes on the nodes
@@ -497,7 +467,6 @@ mod props_gateway {
         .await
         .unwrap();
         assert!(read(&direct, 0, "acme/session-1").await.unwrap().is_empty());
-        drop(node);
     }
 
     /// Why: a tenant opens a feed of several streams through the gateway as it would
@@ -506,8 +475,7 @@ mod props_gateway {
     /// what the tenant's members push is metered as its reads, and changes go on as a node's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tenant_s_feed_of_several_streams_through_the_gateway_reads_only_its_prefix() {
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         let direct = client(&c).await;
         let tenants = vec![tenant("acme", "acme/", true), tenant("bolt", "bolt/", true)];
         // (its reads counted by the tests' tenancy)
@@ -582,8 +550,7 @@ mod props_gateway {
     /// and its tenant gone it ends and gives its place back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_edges_of_a_tenant_s_feed_of_several_streams_through_the_gateway() {
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         // (a second address, first in the list: a node that is down)
         let (_held, dead) = down();
         let mut cfg = config(
@@ -662,8 +629,7 @@ mod props_gateway {
     /// tenant reads back is metered as its events' length.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_key_is_asked_about_at_each_request_and_a_rate_and_a_read_are_counted() {
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         let (_held, dead) = down();
         let slow = TokenConfig {
             append_bytes_per_s: Some(1),
@@ -730,8 +696,7 @@ mod props_gateway {
     /// retries, not a hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn with_a_node_down_the_gateway_asks_the_next_and_with_none_up_it_says_so() {
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         // the stream's first node is the one that is down, which a request that asked it
         // whatever came of it would ask again and again
         let (_held, dead) = down();
@@ -785,7 +750,7 @@ mod props_gateway {
                 tokio::spawn(async move {
                     let (mut r, mut w) = s.into_split();
                     let mut buf = bytes::BytesMut::new();
-                    while let Ok(Some(f)) = leader0_node::rpc::read_frame(&mut r, &mut buf).await {
+                    while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut r, &mut buf).await {
                         let answer = match f.kind {
                             Kind::Hello => Kind::Ack,
                             Kind::Subscribe if feeds => Kind::Push,
@@ -795,7 +760,7 @@ mod props_gateway {
                         // (a hello is answered with the protocol: one below it is refused)
                         let body = match answer {
                             Kind::Ack => Bytes::copy_from_slice(
-                                &leader0_node::proto::PEER_PROTOCOL.to_le_bytes(),
+                                &leader0_wire::proto::PEER_PROTOCOL.to_le_bytes(),
                             ),
                             _ => Bytes::new(),
                         };
@@ -825,8 +790,7 @@ mod props_gateway {
     /// that it opens another: a feed that just went quiet would look like an idle session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_that_hangs_costs_less_than_a_timeout_and_a_feed_whose_node_dies_says_so() {
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         let tenants = || vec![tenant("acme", "acme/", true)];
         // the stream's first node hangs
         let mut nodes = vec![stand_in(false).await];
@@ -898,8 +862,7 @@ mod props_gateway {
         use tokio::io::AsyncReadExt;
         // (each feed is a connection of the gateway's to the node, both ends in this process)
         open_files(4 * leader0_wire::serve::MAX_FEEDS_PER_CONN as u64);
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         let at = gateway_to(c.addrs.clone(), vec![tenant("acme", "acme/", true)]).await;
         let status = serde_json::to_vec(&Control::Status).unwrap();
         let hello = |token: &str| {
@@ -928,7 +891,7 @@ mod props_gateway {
         }
         // a tenant's connection: as many feeds as a node gives a connection, and no more
         let t = Duration::from_secs(5);
-        let conn = leader0_node::transport::connect(&at, t).await.unwrap();
+        let conn = leader0_wire::transport::connect(&at, t).await.unwrap();
         conn.call(Kind::Hello, hello("acme").body, t).await.unwrap();
         let sub = serde_json::to_vec(&Subscribe {
             stream: "acme/session-1".into(),
@@ -962,8 +925,7 @@ mod props_gateway {
     /// refused); another tenant's are its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gateway_bounds_its_connections_and_a_tenant_s_feeds_over_all_of_them() {
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         let mc = client(&c).await;
         mc.append(0, &batch("acme/s", 0), 1).await.unwrap();
         mc.append(0, &batch("bolt/s", 0), 1).await.unwrap();
@@ -992,12 +954,12 @@ mod props_gateway {
             };
             Bytes::from(serde_json::to_vec(&sub).unwrap())
         };
-        let acme = leader0_node::transport::connect(&at, t).await.unwrap();
+        let acme = leader0_wire::transport::connect(&at, t).await.unwrap();
         acme.call(Kind::Hello, hello("acme"), t).await.unwrap();
-        let bolt = leader0_node::transport::connect(&at, t).await.unwrap();
+        let bolt = leader0_wire::transport::connect(&at, t).await.unwrap();
         bolt.call(Kind::Hello, hello("bolt"), t).await.unwrap();
         // a third connection waits for a place
-        let third = leader0_node::transport::connect(&at, t).await.unwrap();
+        let third = leader0_wire::transport::connect(&at, t).await.unwrap();
         let short = Duration::from_millis(500);
         let waits = third.call(Kind::Hello, hello("acme"), short).await;
         assert!(waits.is_err(), "a third connection of two was served");
@@ -1053,8 +1015,7 @@ mod props_gateway {
     /// in the SDK that knows a gateway from a node.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_sdk_writes_and_reads_a_session_through_the_gateway() {
-        let c = alone();
-        let _node = start(&c).await;
+        let c = alone().await;
         let (_gw, at) = gateway(&c, vec![tenant("acme", "acme/", true)]).await;
         let client = leader0_client::Client::connect(&[at.to_string()], "acme").unwrap();
         let mut p = client
@@ -1126,10 +1087,10 @@ mod props_tls {
     /// under `cargo test` the tests share a process.
     static PKI: std::sync::LazyLock<Pki> = std::sync::LazyLock::new(|| Pki::new("the node's"));
 
-    /// A node that serves and is dialed over TLS, its certificate in its directory.
-    fn tls_node(pki: &Pki) -> (Alone, TlsConfig) {
-        let mut c = alone();
-        let dir = c._dir.path().to_path_buf();
+    /// A node that serves and is dialed over TLS, its certificate in the directory.
+    async fn tls_node(pki: &Pki) -> (Alone, TlsConfig, tempfile::TempDir) {
+        let held = tempfile::tempdir().unwrap();
+        let dir = held.path();
         let (cert, key) = pki.issue();
         std::fs::write(dir.join("ca.pem"), pki.ca.pem()).unwrap();
         std::fs::write(dir.join("node.pem"), cert).unwrap();
@@ -1139,10 +1100,10 @@ mod props_tls {
             key: dir.join("node.key"),
             ca: Some(dir.join("ca.pem")),
         };
-        c.cfg.tls = Some(tls.clone());
-        let secure = c.addrs[0].to_string().replace("tcp://", "tls://");
-        c.addrs = vec![secure.parse().unwrap()];
-        (c, tls)
+        let pem = serde_json::json!({"cert": tls.cert, "key": tls.key, "ca": tls.ca});
+        let node = leader0_testkit::node().set("tls", pem).start().await;
+        let addrs = vec![node.url().replace("tcp://", "tls://").parse().unwrap()];
+        (Alone { node, addrs }, tls, held)
     }
 
     /// Why: a tenant's token and its events cross the internet to the gateway. With `tls`
@@ -1150,9 +1111,8 @@ mod props_tls {
     /// is served, and a client that does not speak TLS gets nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gateway_with_a_certificate_serves_tls_and_no_plain_client() {
-        let (c, tls) = tls_node(&PKI);
-        leader0_node::transport::trust(tls.ca.as_ref().unwrap()).unwrap();
-        let _node = start(&c).await;
+        let (c, tls, _dir) = tls_node(&PKI).await;
+        leader0_wire::transport::trust(tls.ca.as_ref().unwrap()).unwrap();
         let tokens = vec![TokenConfig {
             token: "acme".into(),
             prefixes: vec!["acme/".into()],

@@ -789,7 +789,7 @@ mod model {
     /// and by nobody else's token; a task this gateway did not give is not found.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_s_result_is_kept_in_its_stream() {
-        let (at, node, _dir) = door(|_| {}).await;
+        let (at, node) = door(|_| {}).await;
         let before = leader0_client::now_ms();
         let id = waits(at, "acme/t", 20_000).await;
         assert_eq!(get(at, "acme", &id).await["result"]["status"], "working");
@@ -821,7 +821,7 @@ mod model {
         );
         assert_eq!(t["result"]["isError"], false, "{t}");
         // another gateway, with nothing of the task in its memory
-        let (_other, at2) = door_to(node.cfg.listen_tcp.unwrap(), |_| {}).await;
+        let (_other, at2) = door_to(node.addr(), |_| {}).await;
         assert_eq!(get(at2, "acme", &id).await["result"], t);
         // not another tenant's, nor an id never given
         for (token, id) in [
@@ -862,7 +862,7 @@ mod model {
     /// first stays as it ended though a cancel comes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancel_racing_completion_ends_the_task_one_way() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let id = waits(at, "acme/c1", 20_000).await;
         let (status, said) = ask(at, "acme", "tasks/cancel", json!({"taskId": id})).await;
         assert_eq!(
@@ -889,7 +889,7 @@ mod model {
 
     /// The node's client, as a gateway's driver would be: to write a task's stream by hand.
     fn client(node: &leader0_gateway::testkit::Node) -> leader0_client::Client {
-        let at = format!("tcp://{}", node.cfg.listen_tcp.unwrap());
+        let at = node.url();
         leader0_client::Client::connect_with_timeout(&[at], "tok", Duration::from_secs(2)).unwrap()
     }
 
@@ -899,7 +899,7 @@ mod model {
     /// ended `failed`, and stays so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_whose_driver_went_is_driven_again_or_failed_past_its_ttl() {
-        let (at, node, _dir) = door(|_| {}).await;
+        let (at, node) = door(|_| {}).await;
         let c = client(&node);
         let now = leader0_client::now_ms();
         let left = |id: &str, at_ms: u64| {
@@ -983,7 +983,7 @@ mod model {
     /// is left as it was, and a writer's `tasks/get` then drives it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_only_token_claims_no_task() {
-        let (at, node, _dir) = door(|_| {}).await;
+        let (at, node) = door(|_| {}).await;
         let now = leader0_client::now_ms();
         let id = "0000000000000000000000000000000a";
         let rec = Record::Created {
@@ -1015,7 +1015,7 @@ mod model {
     /// leaving it working for ever; a request too large to keep is the tool's error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_or_a_request_too_large_to_keep_is_said() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         append(at, "acme/big", &vec![b'a'; 4 << 20]).await;
         let id = waits(at, "acme/big", 20_000).await;
         let t = ended(at, &id).await;
@@ -1083,7 +1083,7 @@ mod model {
     /// A driver's deadline is its tool's own bound and a margin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_task_is_given_that_cannot_be_kept() {
-        let (at, _node, _dir) = door(|_| {}).await;
+        let (at, _node) = door(|_| {}).await;
         let args = json!({"stream": "acme/s", "timeout_ms": 10});
         let (_, said) = ask(
             at,
@@ -1135,14 +1135,12 @@ mod model {
     /// is the tool's error (`most_owned`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_record_at_the_most_an_owner_keeps_is_kept_and_one_byte_more_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut cfg = leader0_gateway::testkit::one_node(dir.path());
-        cfg.listen_tcp = Some(node_at);
         // (segments that take the largest owner's event: a node takes no batch past its own)
-        cfg.segment_size = 16 << 20;
-        let node = leader0_gateway::testkit::Node::open_as(cfg).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = leader0_gateway::testkit::one_node()
+            .set("segment_size", 16 << 20)
+            .start()
+            .await;
+        let node_at = node.addr();
         let (_door, at) = door_to(node_at, |_| {}).await;
         let most = most_owned(&stream_of("acme/", &"0".repeat(32)).unwrap());
         // the record's length but for the padding (its times are 13 digits, as now's)
@@ -1183,12 +1181,8 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_holds_its_request_s_room_until_it_is_stored_and_no_longer() {
         use leader0_gateway::testkit::{holds, one_node, stalling};
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = leader0_gateway::testkit::Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         let (via, stall) = stalling(node_at).await;
         let meter = leader0_wire::rpc::Meter::new(1 << 20);
         let own = meter.clone();

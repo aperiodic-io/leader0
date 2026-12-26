@@ -27,7 +27,6 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 leader0-gateway = { path = "../gateway", features = ["testkit"] }
-leader0-node = { path = "../node", default-features = false, features = ["test-util"] }
 futures = "0.3"
 proptest = "1"
 tempfile = "3"
