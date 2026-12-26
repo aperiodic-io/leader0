@@ -5448,7 +5448,8 @@ revocation reaching a node between a batch and the one after it): it asserts som
 refused, and failed on the code before in the runs made. A writer's retired log (out of RAM) keeps
 its stranded batches' ids till the window ends (`Limitation:` in `stranded_by`). A batch confirmed past a gap once its writer's newer epoch
 has arrived claims nothing, though the gap may yet fill (the batch before it still being written,
-late, or repaired): a later copy of its events is stored again. An event told
+late, or repaired): a later copy of its events is stored again. A release may also come before a gap is filled (repair brings
+batches in any order): a later copy of its events is then stored again. An event told
 outcome unknown is unchanged: its copy may be read already, so sending it again may store it twice.
 
 ## Deterministic simulation: `private:tenant-suite/tests/sim.rs`

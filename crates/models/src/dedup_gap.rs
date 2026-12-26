@@ -10,7 +10,7 @@
 //!   check, takes out of the window the keys that batches of the writer's older epochs past their
 //!   contiguous end claimed (they can never be read).
 //!   The code: `LocalNode::release_stranded` over `Store::stranded_by`, from `begin_local`
-//!   (a client's batch) and `Node::replicate` (a peer's copy); a restart's rebuild of the
+//!   (a client's batch) and `LocalNode::release_for` (a peer's copy); a restart's rebuild of the
 //!   window and repair's record skip what `Store::stranded` says lies past such a gap.
 //! - `readable_only` (option A): a batch's keys are recorded only once it is readable (at or
 //!   below its log's contiguous end), and on reaching it then.
@@ -268,7 +268,7 @@ impl Model for DedupGap {
             }
             let mut ns = *s;
             if self.release && !(self.split && ns.released) {
-                if e == 0 || (self.every_path && self.before_store) {
+                if self.every_path && self.before_store {
                     release_below(&mut ns, e);
                 }
                 ns.released = self.split && e > 0 && !(self.defer && ns.writing & 0b111 != 0);
