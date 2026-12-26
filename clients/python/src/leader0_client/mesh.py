@@ -42,6 +42,8 @@ RPC_TIMEOUT = 1.5
 
 
 APPEND_DEADLINE = 30.0
+# how long appends that begin at a node go on at the one that took one in its place
+AWAY_FOR = 10.0
 
 
 def need_of(n: int) -> int:
@@ -91,6 +93,7 @@ class Mesh:
         self.append_deadline = append_deadline
         self._ca_file, self._server_name, self._ssl = ca_file, server_name, ssl_context
         self._links: list[Link | None] = [None] * len(self._addrs)
+        self._detours: dict[int, tuple[int, float]] = {}  # preferred node -> (node, until)
         self._locks = [asyncio.Lock() for _ in self._addrs]
         self._closed = False
 
@@ -260,11 +263,31 @@ class Mesh:
         t.last = OutcomeUnknown(f"leader0: append outcome unknown (status {s}, {ack[1]} copies)")
         return False, None
 
-    async def _append_from(self, node: int, body: bytes, t: Tries, deadline: float) -> Leader0Error | None:
+    def _from(self, preferred: int) -> int:
+        """The node an append that begins at ``preferred`` is sent to first: a node that did not
+        settle one lately is left for the one that did (a node cut off from its cluster answers
+        only after its timeout, if it does)."""
+        node, until = self._detours.get(preferred, (preferred, 0.0))
+        return node if asyncio.get_running_loop().time() < until else preferred
+
+    def _after(self, home: int, sent_to: int) -> int:
+        """Where the retries of a batch sent to ``sent_to`` begin: the node that has since taken
+        one in ``home``'s place, else the next one."""
+        node = self._from(home)
+        return node if node != sent_to else sent_to + 1
+
+    async def _append_from(
+        self, node: int, body: bytes, t: Tries, deadline: float, home: int | None = None
+    ) -> Leader0Error | None:
         """Sends an Append body (u8 copies | batch) from ``node`` on, round-robin, the same bytes,
         until it settles or the deadline (``appendQueued``)."""
         n = len(self._addrs)
         loop = asyncio.get_running_loop()
+        # (``home``: the preferred node, where ``node`` is already the one after it)
+        passed = home is not None  # (the preferred node was tried, and did not settle it)
+        if home is None:
+            home = node % n
+            node = self._from(home)
         while True:
             t.attempt += 1
             try:
@@ -273,6 +296,11 @@ class Mesh:
             except Leader0Error as e:
                 settled, out = self._settle(t, e)
             if settled:
+                if out is None and (passed or t.attempt > 1):
+                    if node % n == home:
+                        self._detours.pop(home, None)
+                    elif self._from(home) != node % n:  # (set once for its time, not renewed)
+                        self._detours[home] = (node % n, loop.time() + AWAY_FOR)
                 return out
             if loop.time() >= deadline:
                 t.expired = True

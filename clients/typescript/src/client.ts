@@ -160,6 +160,9 @@ export interface Quorum {
   short: string;
 }
 
+/** How long appends that begin at a node go on at the one that took one in its place. */
+const AWAY_FOR_MS = 10_000;
+
 export class Client {
   readonly rpcTimeoutMs: number;
   readonly appendDeadlineMs: number;
@@ -168,6 +171,8 @@ export class Client {
   readonly #dial: Omit<DialOptions, "token" | "timeoutMs">;
   readonly #links: (Conn | null)[];
   readonly #dialing: (Promise<Conn> | null)[];
+  /** preferred node -> the node that took an append in its place, and until when */
+  readonly #detours = new Map<number, { node: number; until: number }>();
   #closed = false;
 
   private constructor(addrs: Addr[], token: string, o: ClientOptions) {
@@ -206,6 +211,22 @@ export class Client {
   /** The node a stream's requests try first: xxh3(stream) % nodes, as every SDK picks it. */
   preferred(stream: string): number {
     return Number(xxh3_64(stream) % BigInt(this.#addrs.length));
+  }
+
+  /**
+   * The node an append that begins at `preferred` is sent to first: a node that did not settle
+   * one lately is left for the one that did (a node cut off from its cluster answers only after
+   * its timeout, if it does).
+   */
+  from(preferred: number): number {
+    const d = this.#detours.get(preferred);
+    return d && performance.now() < d.until ? d.node : preferred;
+  }
+
+  /** Where the retries of a batch sent to `sentTo` begin: the node that has since taken one in `home`'s place, else the next one. */
+  after(home: number, sentTo: number): number {
+    const node = this.from(home);
+    return node !== sentTo ? node : sentTo + 1;
   }
 
   get closed(): boolean {
@@ -323,10 +344,16 @@ export class Client {
 
   /**
    * Sends an Append body (u8 copies | batch) from node `node` on, round-robin, until it settles
-   * or the deadline (`appendQueued`): null if stored, else why not.
+   * or the deadline (`appendQueued`): null if stored, else why not. `home`: the preferred node,
+   * where `node` is already one after it.
    */
-  async appendFrom(node: number, body: Uint8Array, t: Tries, deadline: number): Promise<Leader0Error | null> {
+  async appendFrom(node: number, body: Uint8Array, t: Tries, deadline: number, home?: number): Promise<Leader0Error | null> {
     const n = this.#addrs.length;
+    const passed = home !== undefined;
+    if (home === undefined) {
+      home = node % n;
+      node = this.from(home);
+    }
     for (;;) {
       t.attempt++;
       let out: Settled;
@@ -335,7 +362,13 @@ export class Client {
       } catch (e) {
         out = settle(t, undefined, e);
       }
-      if (out !== undefined) return out;
+      if (out !== undefined) {
+        if (out === null && (passed || t.attempt > 1)) {
+          if (node % n === home) this.#detours.delete(home);
+          else if (this.from(home) !== node % n) this.#detours.set(home, { node: node % n, until: performance.now() + AWAY_FOR_MS });
+        }
+        return out;
+      }
       if (Date.now() >= deadline) {
         t.expired = true;
         const why = `after ${t.attempt} attempts: ${t.last?.message}`;
@@ -394,9 +427,11 @@ export class Client {
     // each preferred node's batches in frames of at most MAX_PARTS_PER_FRAME and of its bytes:
     // an ack each, in order (crates/models/src/append_many.rs)
     const frames: Promise<void>[] = [];
+    const sentTo: number[] = [];
     for (let node = 0; node < this.#addrs.length; node++) {
       const mine = batches.map((_, i) => i).filter((i) => !done[i] && this.preferred(batches[i].stream) === node);
       let at = 0;
+      const to = this.from(node);
       while (at < mine.length) {
         const parts: number[] = [];
         let size = 0;
@@ -406,14 +441,17 @@ export class Client {
           parts.push(mine[at++]);
           size += len;
         }
-        frames.push(this.#appendFrame(node, parts, bodies, tries, out, done));
+        for (const i of parts) sentTo[i] = to;
+        frames.push(this.#appendFrame(to, parts, bodies, tries, out, done));
       }
     }
     await Promise.all(frames);
     // what did not settle there, alone, from the next node
     await Promise.all(
       batches.map(async (b, i) => {
-        if (!done[i]) out[i] = await this.appendFrom(this.preferred(b.stream) + 1, bodies[i], tries[i], deadline);
+        if (done[i]) return;
+        const home = this.preferred(b.stream);
+        out[i] = await this.appendFrom(this.after(home, sentTo[i]), bodies[i], tries[i], deadline, home);
       }),
     );
     return out;

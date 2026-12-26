@@ -205,7 +205,8 @@ describe("append", () => {
     await c.append("s", "w", 1n, 0n, [ev("x")]);
     ns[p].handler = () => ({ kind: K.Error, body: "boom" });
     ns[1 - p].handler = () => ({ kind: K.Ack, body: ack(4) });
-    await assert.rejects(c.append("s", "w", 1n, 1n, [ev("x")]), OutcomeUnknownError);
+    // (a client that has not yet left the preferred node for the one that took the first)
+    await assert.rejects(client(ns).append("s", "w", 1n, 1n, [ev("x")]), OutcomeUnknownError);
   });
 
   test("a connection closed mid-append: retried on the next node", async () => {

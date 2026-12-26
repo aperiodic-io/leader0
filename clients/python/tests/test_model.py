@@ -78,13 +78,20 @@ MODES = ["ok", "down", "hang", "unknown", "reject"]
 
 
 def reference_append(
-    modes: list[str], stores: list[dict[Ident, bytes]], start: int, ident: Ident, batch: bytes
+    modes: list[str],
+    stores: list[dict[Ident, bytes]],
+    home: int,
+    detours: dict[int, int],
+    ident: Ident,
+    batch: bytes,
 ) -> tuple[str, list[dict[Ident, bytes]]]:
     """What an append does to the nodes, and its outcome (the C SDK's settle, append_from): the
-    nodes tried in turn from the preferred one, round after round till one settles it or the
+    nodes tried in turn from the preferred one (``home``), or from the one that took a batch in
+    its place (``detours``, which this keeps), round after round till one settles it or the
     deadline, the modes fixed throughout."""
     stores = [dict(s) for s in stores]
     unknown = False
+    start = detours.get(home, home)
     for k in range(N):
         i = (start + k) % N
         m = modes[i]
@@ -97,6 +104,10 @@ def reference_append(
         if m == "reject" or (ident in stores[i] and stores[i][ident] != batch):
             return ("OutcomeUnknown" if unknown else "Refused"), stores
         stores[i].setdefault(ident, batch)
+        if k and i == home:
+            detours.pop(home, None)
+        elif k:
+            detours[home] = i
         return "ok", stores
     return ("OutcomeUnknown" if unknown else "NotSent"), stores
 
@@ -111,6 +122,7 @@ class ModelMesh(RuleBasedStateMachine):
         self.nodes = [self.lp.run(FakeNode(self._handler(i)).start()) for i in range(N)]
         self.client = Client([n.addr for n in self.nodes], "t", rpc_timeout=0.05, append_deadline=0.3)
         self.sent: list[tuple[Ident, list[EventIn]]] = []
+        self.detours: dict[int, int] = {}  # (the reference's: preferred node -> the one that took)
 
     def _handler(self, i: int) -> Any:
         def on(n: FakeNode, k: int, body: bytes) -> Reply:
@@ -149,7 +161,8 @@ class ModelMesh(RuleBasedStateMachine):
     def _append(self, stream: str, epoch: int, first: int, events: list[EventIn]) -> None:
         batch = codec.encode_batch(stream, "w", epoch, first, events)
         ident = ident_of(batch)
-        want, after = reference_append(self.modes, self.stores, self.client.preferred(stream), ident, batch)
+        home = self.client.preferred(stream)
+        want, after = reference_append(self.modes, self.stores, home, self.detours, ident, batch)
         before = [len(n.of(codec.K_APPEND)) for n in self.nodes]
         try:
             self.lp.run(self.client.append(stream, "w", epoch, first, events))

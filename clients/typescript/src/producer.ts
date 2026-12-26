@@ -52,6 +52,8 @@ export class Producer {
   #flBytes = 0;
   #asked = false;
   #home = 0;
+  /** the node the first attempts go to, one while any waits for its answer */
+  #at = 0;
   #copies: number;
   #lock: Promise<unknown> = Promise.resolve();
 
@@ -154,6 +156,8 @@ export class Producer {
     const f: Flight = { body: appendBody(this.#copies, b), t: newTries(), deadline: Date.now() + this.#c.appendDeadlineMs, first: null };
     // (behind a batch waiting for a send, none goes ahead of it)
     const behind = this.#fl.some((x) => x.first === null);
+    // (with batches unanswered at #at, leaving would let this one overtake them: it moves once none is)
+    const waiting = this.#fl.some((x) => x.first !== null);
     this.#fl.push(f);
     this.#flBytes += f.body.length;
     // (only the events in this batch: one sent while it waited stays for the next flush)
@@ -161,7 +165,8 @@ export class Producer {
     this.#next += BigInt(n);
     for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
     if (!behind) {
-      f.first = this.#c.call(this.#home, K.Append, f.body).then(
+      if (!waiting) this.#at = this.#c.from(this.#home);
+      f.first = this.#c.call(this.#at, K.Append, f.body).then(
         (fr) => ({ f: fr }),
         (err: unknown) => ({ err }),
       );
@@ -207,7 +212,7 @@ export class Producer {
       f.deadline = Date.now() + this.#c.appendDeadlineMs;
       throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message}`, f.t.unknown, { cause: f.t.last });
     }
-    const out = await this.#c.appendFrom(this.#home + 1, f.body, f.t, f.deadline);
+    const out = await this.#c.appendFrom(this.#c.after(this.#home, this.#at), f.body, f.t, f.deadline, this.#home);
     if (f.t.expired) {
       f.t.expired = false;
       f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its next try's)

@@ -1358,8 +1358,108 @@ static void follows(void) {
     l0_close(c);
 }
 
+/* Why: a node cut off from its cluster, which its clients still reach, takes each append and
+ * answers nothing, or that it does not know, only after its timeout. Appends that begin at it
+ * must not each wait that out: the node that took one last takes the next. */
+static void appends_go_on_at_the_node_that_took_the_last_one(void) {
+    handler cut[2] = {hangs, acks_unknown};
+    for (size_t k = 0; k < 2; k++) {
+        fake *fs[2] = {fake_new(cut[k]), fake_new(acks_ok)};
+        l0_client *c = client_of(fs, 2, 100, 2000);
+        char s[32];
+        strcpy(s, stream_at(c, 0));
+        for (uint64_t i = 0; i < 3; i++) CHECK(l0_append(c, s, "w", 1, i, &EV, 1, L0_CODEC_NONE, 1) == L0_OK);
+        CHECK(fs[0]->appends == 1 && fs[1]->appends == 3);
+        l0_batch_in b = {s, "a", 1, 0, &EV, 1, L0_OK};
+        CHECK(l0_append_many(c, &b, 1, L0_CODEC_NONE, 1) == L0_OK && fs[0]->appends == 1);
+        l0_producer *p;
+        CHECK(l0_producer_new(c, s, "p", &p) == L0_OK && l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+        CHECK(l0_producer_sync(p) == L0_OK && fs[0]->appends == 1);
+        l0_producer_free(p);
+        l0_close(c);
+    }
+}
+
+/* acks, or Unknown once the test sets `state`, or nothing once it sets 2 */
+static action acks_until_cut(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    (void)kind, (void)b, (void)n;
+    if (f->state == 2) return HANG;
+    *rk = K_ACK;
+    ack(out, f->state ? 3 : 0);
+    return REPLY;
+}
+
+#define PUT() CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK && l0_producer_flush(p) == L0_OK)
+
+/* Why: a producer keeps one connection, which a node cut off from its cluster does not close: it
+ * must leave it for the node that took its batch, and send nothing back to it. */
+static void a_producer_leaves_the_node_that_stops_saying(void) {
+    fake *fs[2] = {fake_new(acks_until_cut), fake_new(acks_ok)};
+    l0_client *c = client_of(fs, 2, 500, 5000);
+    char s[32];
+    strcpy(s, stream_at(c, 0));
+    l0_producer *p;
+    CHECK(l0_producer_new(c, s, "p", &p) == L0_OK);
+    PUT();
+    CHECK(l0_producer_sync(p) == L0_OK);
+    fs[0]->state = 1;
+    PUT();
+    PUT();
+    CHECK(l0_producer_sync(p) == L0_OK && fs[0]->appends == 3 && fs[1]->appends == 2);
+    for (int i = 0; i < 2; i++) {
+        PUT();
+        CHECK(l0_producer_sync(p) == L0_OK);
+    }
+    CHECK(fs[0]->appends == 3 && fs[1]->appends == 4);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* Why: a writer's batches leave in sequence and without waiting for each other: one unanswered
+ * append of some other writer must neither move a producer past its own batches in flight nor
+ * make it wait for them. */
+static void a_healthy_producer_keeps_sending_when_another_append_leaves_its_node(void) {
+    fake *fs[2] = {fake_new(acks_until_cut), fake_new(acks_ok)};
+    fs[0]->state = 2;
+    l0_client *c = client_of(fs, 2, 500, 5000);
+    char s[32];
+    strcpy(s, stream_at(c, 0));
+    l0_producer *p;
+    CHECK(l0_producer_new(c, s, "p", &p) == L0_OK);
+    PUT();
+    CHECK(l0_append(c, s, "w", 1, 0, &EV, 1, L0_CODEC_NONE, 1) == L0_OK && fs[1]->appends == 1);
+    PUT();
+    nanosleep(&(struct timespec){0, 50000000}, NULL);
+    CHECK(fs[0]->appends == 3 && fs[1]->appends == 1);
+    CHECK(l0_producer_sync(p) == L0_OK);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* Why: a producer flushing without waiting keeps batches unanswered all along. One its node says
+ * it does not know of must not make each later one wait to be settled alone. */
+static void a_producer_that_never_waits_is_not_slowed_to_one_at_a_time(void) {
+    fake *fs[2] = {fake_new(acks_until_cut), fake_new(acks_ok)};
+    fs[0]->state = 1;
+    l0_client *c = client_of(fs, 2, 500, 5000);
+    char s[32];
+    strcpy(s, stream_at(c, 0));
+    l0_producer *p;
+    CHECK(l0_producer_new(c, s, "p", &p) == L0_OK);
+    for (int i = 0; i < 200; i++) PUT();
+    nanosleep(&(struct timespec){0, 200000000}, NULL);
+    CHECK(fs[0]->appends == 200);
+    CHECK(l0_producer_sync(p) == L0_OK);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
 int main(void) {
+    a_producer_that_never_waits_is_not_slowed_to_one_at_a_time();
+    a_producer_leaves_the_node_that_stops_saying();
+    a_healthy_producer_keeps_sending_when_another_append_leaves_its_node();
     connect_and_hello();
+    appends_go_on_at_the_node_that_took_the_last_one();
     follows();
     owners();
     own_past_a_fence();

@@ -46,6 +46,11 @@ struct l0_client {
     uint32_t rpc_ms, append_ms;
     char *ca_file, *server_name;
     conn **links;
+    /* for each node as a preferred one: the node that took an append in its place, till when */
+    struct detour {
+        size_t node;
+        uint64_t until;
+    } *detours;
     char err[512];
     /* the last refusal of an owner: its code and the number it names */
     char refusal[32];
@@ -119,6 +124,7 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
     c->n = n;
     c->addrs = calloc(n, sizeof *c->addrs);
     c->links = calloc(n, sizeof *c->links);
+    c->detours = calloc(n, sizeof *c->detours);
     c->token = dupstr(token);
     c->rpc_ms = opts && opts->rpc_timeout_ms ? opts->rpc_timeout_ms : RPC_TIMEOUT_MS;
     c->append_ms = opts && opts->append_deadline_ms ? opts->append_deadline_ms : APPEND_DEADLINE_MS;
@@ -126,7 +132,7 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
         c->ca_file = dupstr(opts->ca_file);
         c->server_name = dupstr(opts->server_name);
     }
-    bool ok = c->addrs && c->links && c->token && (!opts || !opts->ca_file || c->ca_file) &&
+    bool ok = c->addrs && c->links && c->detours && c->token && (!opts || !opts->ca_file || c->ca_file) &&
               (!opts || !opts->server_name || c->server_name);
     for (size_t i = 0; ok && i < n; i++) ok = (c->addrs[i] = strdup(nodes[i])) != NULL;
     if (!ok) {
@@ -155,6 +161,7 @@ void l0_close(l0_client *c) {
         if (c->addrs) free(c->addrs[i]);
     }
     free(c->links);
+    free(c->detours);
     free(c->addrs);
     free(c->token);
     free(c->ca_file);
@@ -523,17 +530,48 @@ static void backoff(unsigned round, uint64_t deadline) {
     }
 }
 
+/* how long appends that begin at a node go on at the one that took one in its place */
+#define AWAY_FOR_MS 10000u
+/* `append_from`'s home: the node it begins at is the preferred one */
+#define HOME SIZE_MAX
+
+/* The node an append that begins at `preferred` is sent to first: a node that did not settle one
+ * lately is left for the one that did (a node cut off from its cluster answers only after its
+ * timeout, if it does). */
+static size_t from_node(const l0_client *c, size_t preferred) {
+    const struct detour *d = &c->detours[preferred];
+    return now_ms() < d->until ? d->node : preferred;
+}
+
+/* Where the retries of a batch sent to `sent_to` begin: the node that has since taken one in
+ * `home`'s place, else the next one. */
+static size_t after_node(const l0_client *c, size_t home, size_t sent_to) {
+    size_t node = from_node(c, home);
+    return node != sent_to ? node : (sent_to + 1) % c->n;
+}
+
 /* Sends an Append body (u8 copies | batch) from node `node` on, round-robin, until it settles or
- * the deadline (`appendQueued`). */
-static l0_status append_from(l0_client *c, size_t node, const buf *body, tries *t, uint64_t deadline) {
+ * the deadline (`appendQueued`). `home`: the preferred node, where `node` is already one after it;
+ * HOME: `node` is the preferred one. */
+static l0_status append_from(l0_client *c, size_t node, const buf *body, tries *t, uint64_t deadline, size_t home) {
     buf resp = {0};
+    bool passed = home != HOME;
+    if (!passed) {
+        home = node % c->n;
+        node = from_node(c, home);
+    }
     l0_status out = L0_OUTCOME_UNKNOWN;
     for (;;) {
         t->attempt++;
         uint8_t kind = 0;
         bool sent;
         l0_status st = call(c, node % c->n, K_APPEND, body->p, body->len, &kind, &resp, &sent);
-        if (settle(c, t, st, sent, kind, resp.p, resp.len, &out)) break;
+        if (settle(c, t, st, sent, kind, resp.p, resp.len, &out)) {
+            /* (set once for its time: a batch the node in its place takes does not renew it) */
+            if (out == L0_OK && (passed || t->attempt > 1) && (node % c->n == home || from_node(c, home) != node % c->n))
+                c->detours[home] = (struct detour){node % c->n, node % c->n == home ? 0 : now_ms() + AWAY_FOR_MS};
+            break;
+        }
         if (now_ms() >= deadline) {
             char why[sizeof c->err];
             memcpy(why, c->err, sizeof why);
@@ -562,7 +600,7 @@ static l0_status append_bytes(l0_client *c, size_t node, const uint8_t *batch, s
     buf_put(&body, batch, len);
     if (body.oom) return L0_NOMEM;
     tries t = {0};
-    l0_status st = append_from(c, node, &body, &t, now_ms() + c->append_ms);
+    l0_status st = append_from(c, node, &body, &t, now_ms() + c->append_ms, HOME);
     if (expired) *expired = t.expired;
     buf_free(&body);
     return st;
@@ -616,6 +654,14 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
     /* each preferred node's batches in frames of at most MAX_PARTS_PER_FRAME and of its bytes:
      * an ack each, in order (crates/models/src/append_many.rs) */
     buf frame = {0}, resp = {0};
+    size_t *sent_to = calloc(n ? n : 1, sizeof *sent_to);
+    if (!sent_to) {
+        for (size_t i = 0; i < n; i++) buf_free(&bodies[i]);
+        free(bodies);
+        free(t);
+        free(done);
+        return L0_NOMEM;
+    }
     for (size_t node = 0; node < c->n; node++) {
         size_t i = 0;
         for (;;) {
@@ -638,7 +684,8 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
             bool sent;
             const uint8_t *body = k == 1 ? bodies[parts[0]].p : frame.p;
             size_t blen = k == 1 ? bodies[parts[0]].len : frame.len;
-            l0_status st = call(c, node, k == 1 ? K_APPEND : K_APPEND_MANY, body, blen, &kind, &resp, &sent);
+            size_t to = from_node(c, node);
+            l0_status st = call(c, to, k == 1 ? K_APPEND : K_APPEND_MANY, body, blen, &kind, &resp, &sent);
             if (!st && k > 1 && (kind != K_ACK || !acks_split(resp.p, resp.len, k))) {
                 seterr(c, "leader0: %zu bytes of acks for %zu appends", resp.len, k);
                 st = L0_PROTOCOL;
@@ -648,6 +695,7 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
             for (size_t j = 0; j < k; j++) {
                 size_t b = parts[j];
                 t[b].attempt = 1;
+                sent_to[b] = to;
                 if (!st) ack += alen, alen = k == 1 ? resp.len : ack_len(ack, resp.len - (size_t)(ack - resp.p));
                 done[b] = settle(c, &t[b], st, sent, kind, ack, alen, &batches[b].status);
             }
@@ -656,8 +704,10 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
     /* what did not settle there, alone, from the next node */
     l0_status first = L0_OK;
     for (size_t i = 0; i < n; i++) {
-        if (!done[i])
-            batches[i].status = append_from(c, l0_preferred(c, batches[i].stream) + 1, &bodies[i], &t[i], deadline);
+        if (!done[i]) {
+            size_t home = l0_preferred(c, batches[i].stream);
+            batches[i].status = append_from(c, after_node(c, home, sent_to[i]), &bodies[i], &t[i], deadline, home);
+        }
         if (batches[i].status && !first) first = batches[i].status;
         buf_free(&bodies[i]);
     }
@@ -666,6 +716,7 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
     free(bodies);
     free(t);
     free(done);
+    free(sent_to);
     return first;
 }
 
@@ -676,6 +727,7 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
 
 struct l0_producer {
     l0_client *c;
+    size_t at; /* the node `pk` is to */
     char *stream, *writer;
     uint64_t epoch, next;
     l0_codec codec;
@@ -922,7 +974,7 @@ static l0_status settle_oldest(l0_producer *p) {
         f->deadline = now_ms() + c->append_ms;
         return f->t.unknown ? L0_OUTCOME_UNKNOWN : L0_IO;
     }
-    out = append_from(c, (p->home + 1) % c->n, &f->body, &f->t, f->deadline);
+    out = append_from(c, after_node(c, p->home, p->at), &f->body, &f->t, f->deadline, p->home);
     if (f->t.expired) {
         f->t.expired = false;
         f->deadline = now_ms() + c->append_ms; /* (its next try's) */
@@ -937,7 +989,18 @@ settled:
 /* sends a batch's Append body on the producer's connection, or leaves it to settle's retries */
 static void launch(l0_producer *p, struct flight *f) {
     l0_client *c = p->c;
-    if (!p->pk && dial(c, p->home, now_ms() + c->rpc_ms, &p->pk)) p->pk = NULL;
+    size_t node = from_node(c, p->home);
+    if (p->pk && node != p->at) {
+        /* (with batches unanswered on it, leaving would let this one overtake them: it moves once
+         * none is) */
+        bool waiting = false;
+        for (size_t i = 0; i < p->nfl; i++) waiting = waiting || p->fl[(p->head + i) % MAX_IN_FLIGHT].on_pk;
+        if (!waiting) {
+            conn_free(p->pk);
+            p->pk = NULL;
+        }
+    }
+    if (!p->pk && dial(c, p->at = node, now_ms() + c->rpc_ms, &p->pk)) p->pk = NULL;
     if (!p->pk) return;
     f->id = p->pk->next_id++;
     if (send_frame(p->pk, K_APPEND, f->id, f->body.p, f->body.len, now_ms() + c->rpc_ms)) {

@@ -68,6 +68,7 @@ class Producer:
         self._link: Link | None = None
         self._asked = False
         self._home = c.preferred(stream)
+        self._at = self._home  # the node the connection is to
         self._copies = c._copies(0)
 
     @property
@@ -177,13 +178,21 @@ class Producer:
         """Sends a batch on the producer's connection, or leaves it to the retries of settle."""
         c = self._c
         loop = asyncio.get_running_loop()
+        node = c._from(self._home)
+        # (with batches unanswered on its connection, open or not, leaving would let this one
+        # overtake them: it moves once none is)
+        waiting = any(x.fut is not None for x in self._flights)
+        if self._link is not None and node != self._at and not waiting:
+            self._link.close()
+            self._link = None
         if self._link is None or self._link.dead is not None:
+            node = self._at = self._at if waiting else node
             try:
-                r, w = await c._dial(self._home, loop.time() + c.rpc_timeout)
+                r, w = await c._dial(node, loop.time() + c.rpc_timeout)
             except Leader0Error:
                 self._link = None
                 return
-            self._link = Link(r, w, c._addrs[self._home].text)
+            self._link = Link(r, w, c._addrs[node].text)
         try:
             f.fut = self._link.start(codec.K_APPEND, f.body)
             await asyncio.wait_for(self._link.w.drain(), c.rpc_timeout)
@@ -214,7 +223,7 @@ class Producer:
             # (never answered on the window: unknown at its deadline, sent again by the next sync)
             f.deadline = loop.time() + c.append_deadline
             raise StillInFlight(f"leader0: append outcome unknown so far, sent again: {f.tries.last}", f.tries.unknown)
-        out = await c._append_from(self._home + 1, f.body, f.tries, f.deadline)
+        out = await c._append_from(c._after(self._home, self._at), f.body, f.tries, f.deadline, self._home)
         if f.tries.expired:
             f.tries.expired = False
             f.deadline = loop.time() + c.append_deadline  # (its next try's)

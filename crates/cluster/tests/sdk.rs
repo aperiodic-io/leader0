@@ -830,3 +830,75 @@ async fn a_resumed_consumer_s_rebuild_reads_back_its_window() {
         r.dedup_overflowed()
     );
 }
+
+/// Why: an SDK may send one stream's appends to two of its nodes for a while (a failover, or a
+/// node left for another). A dedup id sent to both must still reach a reader once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dedup_id_sent_to_two_nodes_of_a_stream_is_read_once() {
+    use leader0_cluster::client::MeshClient;
+    use leader0_wire::proto::{Batch, LogId};
+
+    let c = cluster(&[0, 1, 2]).await;
+    let mut mc = Arc::into_inner(
+        MeshClient::new(
+            c.addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            "tok".into(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    mc.hedge_after = mc.rpc_timeout; // (the test names the node that takes each)
+    let batch = |writer: String, id: &str| {
+        let log = LogId {
+            stream: "s".into(),
+            writer,
+            epoch: 1,
+        };
+        Batch::encode_keyed(&log, 0, &[(1, id.as_bytes(), id.as_bytes())]).unwrap()
+    };
+    let (mut twice_one_after_the_other, mut twice_at_once) = (0, 0);
+    // (a node still dialling its peers, or slow, has the other take one: pairs that met at two
+    // nodes are counted, not each required)
+    let mut apart = 0;
+    for i in 0..50 {
+        // one after the other, the second at once on the first's ack
+        let id = format!("next-{i}");
+        let (a, b) = (batch(format!("a{i}"), &id), batch(format!("b{i}"), &id));
+        let first = mc.append_to(&[0], &a, 2).await.unwrap();
+        let second = mc.append_to(&[1], &b, 2).await.unwrap();
+        apart += usize::from(first.node != second.node);
+        // and both at the same time
+        let id = format!("once-{i}");
+        let (a, b) = (batch(format!("c{i}"), &id), batch(format!("d{i}"), &id));
+        let (x, y) = tokio::join!(mc.append_to(&[0], &a, 2), mc.append_to(&[1], &b, 2));
+        apart += usize::from(x.unwrap().node != y.unwrap().node);
+    }
+    assert!(apart >= 80, "{apart} of 100 pairs were taken by two nodes");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let client = Client::connect(&c.addrs, "tok").unwrap();
+    let mut r = client.consumer("s", "g", Start::Beginning).await.unwrap();
+    let mut got = std::collections::BTreeMap::<Vec<u8>, usize>::new();
+    loop {
+        let evs = r.poll(1 << 20).await.unwrap();
+        if evs.is_empty() {
+            break;
+        }
+        for e in evs {
+            *got.entry(e.payload.to_vec()).or_default() += 1;
+        }
+    }
+    for (k, n) in &got {
+        if *n > 1 {
+            match k.starts_with(b"next-") {
+                true => twice_one_after_the_other += 1,
+                false => twice_at_once += 1,
+            }
+        }
+    }
+    assert_eq!(got.len(), 100, "every id");
+    assert_eq!(
+        (twice_one_after_the_other, twice_at_once),
+        (0, 0),
+        "ids read twice, of 50 each"
+    );
+}
