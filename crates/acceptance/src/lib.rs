@@ -6587,6 +6587,37 @@ pub fn sdk_of(w: &Mesh, tenant: &str) -> leader0_client::Client {
     }
 }
 
+/// `w.took` is the longest that a batch waited for its acknowledgement.
+#[when(
+    regex = r"^(\d+) SDK producers start, each of a client and a stream of its own, and send (\d+) batches one after another$"
+)]
+pub async fn producers_start(w: &mut Mesh, producers: usize, batches: u64) {
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..producers {
+        let mut p = sdk(w).producer(&format!("starts/{i}"), "p");
+        all.spawn(async move {
+            let mut longest = Duration::ZERO;
+            for k in 0..batches {
+                let t = Instant::now();
+                p.send(k, b"", b"x");
+                p.sync().await.unwrap();
+                longest = longest.max(t.elapsed());
+            }
+            longest
+        });
+    }
+    w.took = all.join_all().await.into_iter().max().unwrap();
+}
+
+#[then(regex = r"^each of their batches was acknowledged within (\d+) milliseconds$")]
+pub async fn batches_took(w: &mut Mesh, ms: u64) {
+    assert!(
+        w.took <= Duration::from_millis(ms),
+        "the longest wait: {:?}",
+        w.took
+    );
+}
+
 #[when(regex = r#"^the SDK(?: of tenant "(\w+)")? puts key (\d+) = (\d+) to stream "([\w/-]+)"$"#)]
 pub async fn sdk_puts(w: &mut Mesh, tenant: String, k: u8, v: u8, stream: String) {
     let mut p = sdk_of(w, &tenant).producer(&stream, "sdk-putter");
