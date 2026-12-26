@@ -263,3 +263,27 @@ async fn a_new_epoch_stored_as_a_copy_releases_as_one_appended() {
     append(&node, keyed("p", 2, 1, b"y")).await;
     assert_eq!(read(&node), [b"x".to_vec(), b"y".to_vec()]);
 }
+
+/// Why: only a new epoch has ids to release: a copy of an epoch already held waits for no
+/// one who holds the dedup lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_a_held_epoch_does_not_wait_for_the_dedup_lock() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    append(&node, keyed("p", 1, 0, b"x")).await;
+    // (reopened: no release of this epoch is remembered, it is only held)
+    drop(node);
+    let node = Node::open(config(d.path())).await.unwrap();
+    let ids = node.dedup.as_ref().unwrap().lock();
+    let (done, stored) = std::sync::mpsc::channel();
+    let (n, on) = (node.clone(), tokio::runtime::Handle::current());
+    std::thread::spawn(move || {
+        let copy = Batch::parse(keyed("p", 1, 1, b"y")).unwrap();
+        done.send(on.block_on(n.store_local(&copy, false)).is_ok())
+    });
+    assert_eq!(
+        stored.recv_timeout(std::time::Duration::from_secs(10)),
+        Ok(true)
+    );
+    drop(ids);
+}
