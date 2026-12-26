@@ -103,7 +103,7 @@ above). Build it from source (no release ships it yet), and set
 `export.compact_files` to 0 on the nodes:
 
 It is a second writer of the table, so use it with a table in an object store: a `file://`
-directory has one writer process.
+directory has one writer process, and the compactor refuses a `file://` table by name.
 
 ```sh
 cargo build --release -p leader0-node --features export --bin leader0-export-compactor

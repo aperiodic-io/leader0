@@ -424,7 +424,9 @@ pub async fn uploads_waited(w: &mut Mesh, i: usize) {
     assert!(waited > 0.0, "{waited} s");
 }
 
-/// A cluster's archive directory, where a node's own store is beside it.
+/// A cluster's archive directory, where a node's own store is beside it. The nodes share it,
+/// which operators are told not to do (docs/ARCHITECTURE.md): the scenarios run on one host
+/// and fail no disk, which is what that is unsafe for.
 pub fn archive_dir(w: &Mesh) -> PathBuf {
     w.root().join("archive")
 }
