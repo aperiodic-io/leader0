@@ -5442,7 +5442,9 @@ after a second failover (dedup across nodes is best effort already: an earlier c
 SDK's consumers apply, drops it on read). The scenario's stranded copy depends on timing (the
 revocation reaching a node between a batch and the one after it): it asserts some events were
 refused, and failed on the code before in the runs made. A writer's retired log (out of RAM) keeps
-its stranded batches' ids till the window ends (`Limitation:` in `stranded_by`). An event told
+its stranded batches' ids till the window ends (`Limitation:` in `stranded_by`). A batch confirmed while the batch before it is still
+being written, once its writer's newer epoch has arrived, claims nothing though it may yet be
+read: a later copy of its events is stored again. An event told
 outcome unknown is unchanged: its copy may be read already, so sending it again may store it twice.
 
 ## Deterministic simulation: `private:tenant-suite/tests/sim.rs`
