@@ -1279,9 +1279,14 @@ mod model_follow {
             set(&k.nodes[0].frozen);
             k.elect(&[1, 2], 1, 2);
             *k.nodes[1].says.lock() = Some(AckStatus::Rejected);
-            let (took, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            let one = start(&c, &home, 0, 0).await;
+            ms(300).await;
+            k.elect(&[2], 2, 3);
+            let (took, r) = one.await.unwrap();
             let e = r.unwrap_err();
             assert!(!e.is::<Refused>(), "{e:#}");
+            assert_eq!(k.sent(1), [(0, 0)]);
+            assert_eq!(k.sent(2), [], "sent again once refused");
             assert!(
                 took >= Duration::from_millis(1500),
                 "not waited for: {took:?}"
@@ -1301,6 +1306,22 @@ mod model_follow {
             let (_, r) = start(&c, &home, 0, 0).await.await.unwrap();
             assert_eq!((r.unwrap().node, home.node()), (1, 0));
             assert_eq!(k.sent(0), [(0, 0)], "asked the same node again first");
+        });
+    }
+
+    /// Why (rule 5): a home that is heard while it takes longer than the timeout over a batch is
+    /// at work: that batch goes on to another node, and the producer's others stay.
+    #[test]
+    fn a_home_that_is_heard_is_not_left_for_a_batch_that_timed_out() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.new_home(0);
+            k.nodes[0].slow.store(1_000_000, Ordering::Relaxed);
+            let (took, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!((r.unwrap().node, home.node()), (1, 0));
+            assert!(took >= Duration::from_millis(1500), "{took:?}");
+            assert!(c.link(0).await.is_ok() && k.asked() > 20, "not asked");
         });
     }
 
