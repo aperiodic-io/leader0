@@ -15,7 +15,7 @@ pub struct PathPart<'a> {
 }
 
 /// `%XX` as the byte it names; a `%` that starts none stays.
-fn percent_decode(s: &[u8]) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &[u8]) -> Vec<u8> {
     let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let (mut out, mut i) = (Vec::with_capacity(s.len()), 0);
     while i < s.len() {
