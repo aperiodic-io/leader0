@@ -27,6 +27,13 @@
 //!   (a stranded batch was acknowledged by the node; its producer's gap, not the ack, is why no
 //!   one reads it). `MC_gap_release_for_good` is pinned under it, `..._claimed` without.
 //!
+//! - `split`: a batch claims its keys as it arrives and is stored (and acknowledged) in a later
+//!   step, as the node's group commit does.
+//! - `claim_left`, `defer` (with `split`): when a refused batch's follower keeps its ids until
+//!   it is settled; `claim_left` is the code's (`Store::stranded`), `defer` was tried.
+//!
+//! `own`: the refusal is of the first batch alone (too large, say), not of its epoch.
+//!
 //! Checks: `OneCopy` (no event read twice), `AckedAreRead` (once nothing moves, every event
 //! acked to `P`'s application or to `Q` is read).
 
@@ -38,6 +45,8 @@ const SEQS: usize = 3;
 const AIR: u8 = 0;
 const OK: u8 = 1;
 const REFUSED: u8 = 3;
+/// `split`: arrived, not yet stored.
+const WRITING: u8 = 4;
 /// A slot stored with its event dropped as a duplicate.
 const DROPPED: u8 = 9;
 
@@ -68,6 +77,10 @@ pub(crate) struct State {
     acked: u8,
     /// Gap: per epoch the sequence of its refused batch + 1.
     gap: [u8; 2],
+    /// `split`: `P`'s slots claimed and not yet stored, a bit each.
+    writing: u8,
+    /// `split`: the newer epoch arrived and released what was stored.
+    released: bool,
 }
 
 pub(crate) struct DedupGap {
@@ -78,6 +91,10 @@ pub(crate) struct DedupGap {
     for_good: bool,
     dead: u8,
     acked_only: bool,
+    split: bool,
+    claim_left: bool,
+    defer: bool,
+    own: bool,
 }
 
 /// `P`'s ids claimed past the gaps of its epochs below `epoch` leave the window.
@@ -86,7 +103,10 @@ fn release_below(s: &mut State, epoch: usize) {
         let w = s.window[k];
         if (1..Q).contains(&w) {
             let (we, wseq) = (((w - 1) as usize) / SEQS, ((w - 1) as usize) % SEQS);
-            if we < epoch && wseq >= contiguous(&s.slots[we]) {
+            // (not one still being written, nor past one: its gap may fill)
+            let end = durable(s, we);
+            let writing = |seq: usize| s.writing & bit(we, seq) != 0;
+            if we < epoch && wseq >= end && !writing(wseq) && (end == SEQS || !writing(end)) {
                 s.window[k] = 0;
             }
         }
@@ -94,6 +114,17 @@ fn release_below(s: &mut State, epoch: usize) {
 }
 
 const Q: u8 = 7;
+
+fn bit(epoch: usize, seq: usize) -> u8 {
+    1 << (epoch * SEQS + seq)
+}
+
+/// The stored slots of `epoch` from its start, without a gap.
+fn durable(s: &State, epoch: usize) -> usize {
+    (0..contiguous(&s.slots[epoch]))
+        .take_while(|&seq| s.writing & bit(epoch, seq) == 0)
+        .count()
+}
 
 fn contiguous(slots: &[u8; SEQS]) -> usize {
     slots.iter().take_while(|&&v| v != 0).count()
@@ -119,7 +150,7 @@ impl DedupGap {
     /// The batch that claimed a key as `who` is stored on the node (acknowledged by it).
     fn stored(&self, s: &State, who: u8) -> bool {
         let (e, seq) = (((who - 1) as usize) / SEQS, ((who - 1) as usize) % SEQS);
-        s.slots[e][seq] != 0
+        s.slots[e][seq] != 0 && s.writing & bit(e, seq) == 0
     }
 
     /// `readable_only`: the keys of `P`'s slots that became readable, recorded (a key another
@@ -141,7 +172,7 @@ impl DedupGap {
     fn read(s: &State) -> [u8; E as usize] {
         let mut n = [0u8; E as usize];
         for e in 0..2 {
-            for &v in s.slots[e].iter().take_while(|&&v| v != 0) {
+            for &v in &s.slots[e][..durable(s, e)] {
                 if v != DROPPED {
                     n[(v - 1) as usize] += 1;
                 }
@@ -165,12 +196,15 @@ impl Model for DedupGap {
             flight: [None; 2],
             slots: [[0; SEQS]; 2],
             q: 0,
-            q_sent: false,
+            // (two feeds' copies still being written are both kept, by design: no `Q` then)
+            q_sent: self.split,
             window: [0; E as usize],
             refusing: 0,
             refusals: 0,
             acked: 0,
             gap: [0; 2],
+            writing: 0,
+            released: false,
         }]
     }
 
@@ -206,25 +240,54 @@ impl Model for DedupGap {
                 out.push(ns);
                 continue;
             }
-            if s.refusals == 0 && e == 0 {
+            if s.refusals == 0 && e == 0 && (!self.own || f.seq == 0) {
                 let mut ns = *s;
                 ns.refusals = 1;
-                ns.refusing |= if self.for_good { 3 } else { 1 };
+                ns.refusing |= match () {
+                    _ if self.own => 0,
+                    _ if self.for_good => 3,
+                    _ => 1,
+                };
                 if self.dead == 1 && self.for_good {
                     release_below(&mut ns, 2);
                 }
                 refused(&mut ns);
                 out.push(ns);
             }
+            // (`own`: the first batch is only ever refused)
+            if self.own && e == 0 && f.seq == 0 {
+                continue;
+            }
             let mut ns = *s;
-            if self.release {
+            if self.release && !(self.split && ns.released) {
                 release_below(&mut ns, e);
+                ns.released = self.split && e > 0 && !(self.defer && ns.writing & 0b111 != 0);
             }
             let readable = (f.seq as usize) <= contiguous(&ns.slots[e]);
             let who = 1 + (e * SEQS) as u8 + f.seq;
             ns.slots[e][f.seq as usize] = self.take(&mut ns, f.ev, who, readable);
             self.settle(&mut ns);
             ns.flight[i].as_mut().unwrap().outcome = OK;
+            if self.split {
+                ns.writing |= bit(e, f.seq as usize);
+                ns.flight[i].as_mut().unwrap().outcome = WRITING;
+            }
+            out.push(ns);
+        }
+        // a batch of P is stored, in either order, and acknowledged
+        for i in 0..2 {
+            let Some(f) = s.flight[i].filter(|f| f.outcome == WRITING) else {
+                continue;
+            };
+            let (e, seq) = (f.epoch as usize, f.seq as usize);
+            let mut ns = *s;
+            ns.writing &= !bit(e, seq);
+            ns.flight[i].as_mut().unwrap().outcome = OK;
+            let left = ns.released && e == 0 && seq >= durable(&ns, e);
+            let k = f.ev as usize;
+            if self.claim_left && left && ns.window[k] == 1 + (e * SEQS + seq) as u8 {
+                ns.window[k] = 0;
+            }
             out.push(ns);
         }
         // the gap outlives the window
@@ -240,7 +303,7 @@ impl Model for DedupGap {
         let oldest = (0..2)
             .filter_map(|i| s.flight[i].map(|f| (i, f)))
             .min_by_key(|(_, f)| (f.epoch, f.seq));
-        if let Some((i, f)) = oldest.filter(|(_, f)| f.outcome != AIR) {
+        if let Some((i, f)) = oldest.filter(|(_, f)| f.outcome != AIR && f.outcome != WRITING) {
             let mut ns = *s;
             ns.flight[i] = None;
             let e = f.epoch as usize;
@@ -290,6 +353,25 @@ fn run_claimed(for_good: bool) -> crate::checker::CheckResult {
         for_good,
         dead: 0,
         acked_only: false,
+        split: false,
+        claim_left: false,
+        defer: false,
+        own: false,
+    })
+}
+
+/// `release` over writes of two steps.
+fn run_split(claim_left: bool, defer: bool, own: bool) -> crate::checker::CheckResult {
+    check_safety(&DedupGap {
+        release: true,
+        readable_only: false,
+        for_good: false,
+        dead: 0,
+        acked_only: true,
+        split: true,
+        claim_left,
+        defer,
+        own,
     })
 }
 
@@ -305,6 +387,10 @@ fn run_dead(
         for_good,
         dead,
         acked_only: true,
+        split: false,
+        claim_left: false,
+        defer: false,
+        own: false,
     })
 }
 
@@ -355,6 +441,18 @@ pub fn cases() -> Vec<Case> {
         // and neither breaks B where P comes back
         case("dedup/MC_gap_release_dead", None, || {
             run_dead(true, false, false, 2)
+        }),
+        case("dedup/MC_gap_split", Some("AckedAreRead"), || {
+            run_split(false, false, false)
+        }),
+        case("dedup/MC_gap_split_defer", Some("AckedAreRead"), || {
+            run_split(false, true, true)
+        }),
+        case("dedup/MC_gap_split_claim_left", None, || {
+            run_split(true, false, false)
+        }),
+        case("dedup/MC_gap_split_claim_left_own", None, || {
+            run_split(true, false, true)
         }),
     ]
 }

@@ -422,7 +422,7 @@ impl<T: Tenancy> NodeOf<T> {
         let acked = out.is_success();
         if acked {
             self.acked_here(&batch.id);
-            self.local.confirm(&batch.id.log.stream, &claims);
+            self.local.confirm(&batch.id, &claims);
         }
         // (acknowledged after a peer's Conflict hid it: served again on the spot, `ack_settles`)
         if fan.peer_conflict && acked {

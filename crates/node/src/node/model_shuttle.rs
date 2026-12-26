@@ -52,7 +52,7 @@ fn run(
                     let claims = q.as_ref().map_or(vec![], |q| q.claims.clone());
                     let done = block_on(node.finish_local(&b, q)).unwrap();
                     assert!(matches!(done, Local::Stored | Local::Duplicate));
-                    node.confirm(streams[t], &claims);
+                    node.confirm(&b.id, &claims);
                     if !claims.is_empty() {
                         acked[b.id.first_seq as usize].store(true, Ordering::SeqCst);
                     }

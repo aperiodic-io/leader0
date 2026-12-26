@@ -1,0 +1,1 @@
+- A refused batch's follower keeps its dedup ids until it is settled.
