@@ -39,7 +39,7 @@ if(LEADER0_COVERAGE)
   add_link_options(--coverage)
 endif()
 
-add_library(leader0 src/wire.c src/json.c src/xxh3.c src/client.c)
+add_library(leader0 src/wire.c src/json.c src/xxh3.c src/follow.c src/client.c)
 target_include_directories(leader0 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_definitions(leader0 PRIVATE _POSIX_C_SOURCE=200809L)

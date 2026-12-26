@@ -127,8 +127,10 @@ class ModelMesh(RuleBasedStateMachine):
     def _handler(self, i: int) -> Any:
         def on(n: FakeNode, k: int, body: bytes) -> Reply:
             m = self.modes[i]
-            if k != codec.K_APPEND or m == "down":
+            if m == "down":
                 return "close"
+            if k != codec.K_APPEND:  # (asked whom it follows: a node of no single leader says none)
+                return "hang" if m == "hang" else [ctl({"op": "nodes", "nodes": []})]
             batch = body[1:]
             ident = ident_of(batch)
             if m in ("hang", "unknown"):

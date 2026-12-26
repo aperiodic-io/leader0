@@ -23,7 +23,7 @@ from .errors import (
     RemoteError,
     TransportError,
 )
-from .mesh import Mesh, Tries
+from .mesh import Mesh, Tries, settle
 from .owner import Owner
 from .producer import Producer
 from .reader import Consumer, Follow, Start, Tail
@@ -114,29 +114,15 @@ class Client(Mesh):
                         break
                     size += 4 + len(bodies[mine[0]])
                     parts.append(mine.pop(0))
-                one = len(parts) == 1
-                acks: list[bytes] = []
-                err: Leader0Error | None = None
-                try:
-                    if one:
-                        kind, resp = await self._call(to, _codec.K_APPEND, bodies[parts[0]])
-                        acks = [resp]
-                    else:
-                        kind, resp = await self._call(
-                            to, _codec.K_APPEND_MANY, _codec.append_many_body(bodies[i] for i in parts)
-                        )
-                        if kind != _codec.K_ACK:
-                            raise ProtocolError(f"leader0: an answer of kind {kind} to appends")
-                        acks = _codec.split_acks(resp, len(parts))
-                except Leader0Error as e:
-                    err, kind = e, 0
-                for j, i in enumerate(parts):
-                    tries[i].attempt = 1
-                    sent_to[i] = to
-                    if err is not None:
-                        done[i], out[i] = self._settle(tries[i], err)
-                    else:
-                        done[i], out[i] = self._settle(tries[i], None, kind, acks[j])
+                if len(parts) == 1:
+                    answers = await self._send(to, _codec.K_APPEND, bodies[parts[0]])
+                else:
+                    many = _codec.append_many_body(bodies[i] for i in parts)
+                    answers = await self._send(to, _codec.K_APPEND_MANY, many, len(parts))
+                for i, a in zip(parts, answers, strict=True):
+                    tries[i].attempt, tries[i].unknown = 1, a.doubt
+                    sent_to[i] = a.node
+                    done[i], out[i] = settle(tries[i], a.err, a.kind, a.ack)
         # what did not settle there, alone, from the next node: the logs as the caller first
         # names them, each in sequence order, for one behind another of its log is acked only
         # once that one is stored

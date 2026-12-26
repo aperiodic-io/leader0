@@ -4,10 +4,9 @@
 // waits for every one, oldest first, each retried with its very bytes on the next node.
 
 import { u64 } from "./bytes.ts";
-import type { Client, Settled, Tries } from "./client.ts";
+import type { Answer, Client, Settled, Tries } from "./client.ts";
 import { appendBody, newTries, settle } from "./client.ts";
 import { epochNow, nextEpoch } from "./clock.ts";
-import type { Frame } from "./conn.ts";
 import { InvalidArgumentError, type Leader0Error, OutcomeUnknownError, RefusedError, StillInFlightError } from "./errors.ts";
 import { Codec, type EventIn, K, MAX_EVENTS, encodeBatch } from "./wire.ts";
 import { hasZstd } from "./zstd.ts";
@@ -36,7 +35,7 @@ interface Flight {
   body: Uint8Array;
   t: Tries;
   deadline: number;
-  first: Promise<{ f?: Frame; err?: unknown }> | null;
+  first: Promise<Answer[]> | null;
 }
 
 export class Producer {
@@ -165,11 +164,8 @@ export class Producer {
     this.#next += BigInt(n);
     for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
     if (!behind) {
-      if (!waiting) this.#at = this.#c.from(this.#home);
-      f.first = this.#c.call(this.#at, K.Append, f.body).then(
-        (fr) => ({ f: fr }),
-        (err: unknown) => ({ err }),
-      );
+      this.#at = waiting ? this.#c.homeOf(this.#at) : this.#c.from(this.#home); // (they moved, if it did: follow.ts)
+      f.first = this.#c.send(this.#at, K.Append, f.body);
     }
   }
 
@@ -200,10 +196,13 @@ export class Producer {
    */
   async #settleOldest(): Promise<void> {
     const f = this.#fl[0];
+    let sentTo = this.#at;
     if (f.first) {
-      const a = await f.first;
+      const [a] = await f.first;
+      sentTo = a.node;
       f.first = null;
       f.t.attempt++;
+      f.t.unknown ||= a.doubt;
       const out = settle(f.t, a.f, a.err);
       if (out !== undefined) return this.#settled(out);
     }
@@ -212,7 +211,7 @@ export class Producer {
       f.deadline = Date.now() + this.#c.appendDeadlineMs;
       throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message}`, f.t.unknown, { cause: f.t.last });
     }
-    const out = await this.#c.appendFrom(this.#c.after(this.#home, this.#at), f.body, f.t, f.deadline, this.#home);
+    const out = await this.#c.appendFrom(this.#c.after(this.#home, sentTo), f.body, f.t, f.deadline, this.#home);
     if (f.t.expired) {
       f.t.expired = false;
       f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its next try's)

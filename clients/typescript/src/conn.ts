@@ -102,6 +102,8 @@ export class Conn {
   readonly #pending = new Map<number, Pending>();
   readonly #feeds = new Map<number, Feed>();
   #nextId = 1;
+  /** the frames the node said on it */
+  heard = 0;
   #err: Error | null = null;
   #chunks: Uint8Array[] = [];
   #have = 0;
@@ -277,6 +279,7 @@ export class Conn {
   }
 
   #deliver(kind: number, id: number, body: Uint8Array): void {
+    this.heard++;
     const p = this.#pending.get(id);
     if (p) {
       this.#pending.delete(id);

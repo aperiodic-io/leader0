@@ -21,6 +21,7 @@ import {
 import { Follow, Tail } from "./feeds.ts";
 import { type JsonObject, type JsonValue, asU64, isObject, parseJson } from "./json.ts";
 import { epochNow, nextEpoch } from "./clock.ts";
+import { Asking, LATE, LEADERLESS, type Said, SELDOM, followsOf, lateAfter, streamOf } from "./follow.ts";
 import { Owner, fencedAbove } from "./owner.ts";
 import { Consumer, type Start } from "./consumer.ts";
 import { Producer, type ProducerOptions } from "./producer.ts";
@@ -123,6 +124,98 @@ export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
   return undefined;
 }
 
+/** What became of an append's attempts: the answer that counts (a frame, or an error), whose it is, and whether another attempt may have stored it. */
+export interface Answer {
+  node: number;
+  f?: Frame;
+  err?: unknown;
+  doubt: boolean;
+}
+
+/**
+ * A frame of appends on its way (`parts` batches), and its answers, one a batch. A move puts it on
+ * its way to a second node beside the first: the answer that settles a batch first counts, as with
+ * a hedge (client/MC_hedge).
+ */
+export class Outgoing {
+  readonly kind: number;
+  readonly body: Uint8Array;
+  readonly answer: Promise<Answer[]>;
+  home = -1;
+  since = 0;
+  done = false;
+  /** the nodes that have not answered it */
+  readonly #on = new Set<number>();
+  readonly #stored: (Answer | undefined)[];
+  /** (held while another attempt may yet say it is stored) */
+  readonly #refused: (Answer | undefined)[];
+  readonly #last: (Answer | undefined)[];
+  readonly #doubt: boolean[];
+  #tell!: (a: Answer[]) => void;
+
+  constructor(kind: number, body: Uint8Array, parts = 1) {
+    this.kind = kind;
+    this.body = body;
+    this.#stored = new Array(parts).fill(undefined);
+    this.#refused = new Array(parts).fill(undefined);
+    this.#last = new Array(parts).fill(undefined);
+    this.#doubt = new Array(parts).fill(false);
+    this.answer = new Promise((r) => {
+      this.#tell = r;
+    });
+  }
+
+  /** When it was late, or will be. */
+  get late(): number {
+    return this.since + lateAfter(this.body.length);
+  }
+
+  /** Node i is its home from now on: false if it is on its way there already. */
+  sent(i: number): boolean {
+    this.home = i;
+    this.since = performance.now();
+    if (this.#on.has(i)) return false;
+    this.#on.add(i);
+    return true;
+  }
+
+  /**
+   * Node i's answer to its attempt. Told at once if every batch is stored; a refusal only when no
+   * other attempt may still say it is stored; else when it is the home's, or the last: what did
+   * not settle is then tried again.
+   */
+  take(i: number, f: Frame | undefined, err?: unknown): void {
+    this.#on.delete(i);
+    if (this.done) return;
+    let acks: Frame[] = [];
+    const n = this.#stored.length;
+    try {
+      if (f && this.kind === K.AppendMany) {
+        if (f.kind !== K.Ack) throw new ProtocolError(`leader0: unexpected frame kind ${f.kind} to appends`);
+        acks = splitAcks(f.body, n).map((body) => ({ kind: K.Ack, body }));
+      } else if (f) acks = [f];
+    } catch (e) {
+      err = e;
+    }
+    for (let k = 0; k < n; k++) {
+      const t = newTries();
+      const a: Answer = { node: i, f: err === undefined ? acks[k] : undefined, err, doubt: false };
+      const s = settle(t, a.f, err);
+      if (s === undefined) {
+        this.#last[k] = a;
+        this.#doubt[k] ||= t.unknown;
+      } else if (s === null) this.#stored[k] = a;
+      else this.#refused[k] = a;
+    }
+    const out = this.#on.size > 0;
+    const waits = this.#refused.some((a, k) => a && !this.#stored[k]);
+    if (out && !this.#stored.every((a) => a) && (waits || i !== this.home)) return;
+    this.done = true;
+    // (doubt: tried again beside an attempt that may store it)
+    this.#tell(this.#stored.map((a, k) => ({ ...(a ?? this.#refused[k] ?? this.#last[k]!), doubt: this.#doubt[k] || out })));
+  }
+}
+
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -160,6 +253,18 @@ export interface Quorum {
   short: string;
 }
 
+/** Waits `ms`, or for `p` if that is sooner. It holds no process open: what is waited for does. */
+function idle(ms: number, p?: Promise<unknown>): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+    void p?.then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 /** How long appends that begin at a node go on at the one that took one in its place. */
 const AWAY_FOR_MS = 10_000;
 
@@ -173,6 +278,14 @@ export class Client {
   readonly #dialing: (Promise<Conn> | null)[];
   /** preferred node -> the node that took an append in its place, and until when */
   readonly #detours = new Map<number, { node: number; until: number }>();
+  /** the appends on their way, by home and in their order, and the homes watched for late ones (follow.ts) */
+  readonly #out: Set<Outgoing>[];
+  readonly #watched = new Set<number>();
+  /** the home that each one's appends moved to; the connection left there, and how much it had said */
+  readonly #moved = new Map<number, number>();
+  readonly #left = new Map<number, { c: Conn; heard: number }>();
+  /** until when no node is asked whom it follows */
+  #leaderless = 0;
   #closed = false;
 
   private constructor(addrs: Addr[], token: string, o: ClientOptions) {
@@ -183,6 +296,7 @@ export class Client {
     this.#dial = { ca: o.ca, serverName: o.serverName, tls: o.tls };
     this.#links = addrs.map(() => null);
     this.#dialing = addrs.map(() => null);
+    this.#out = addrs.map(() => new Set());
   }
 
   /**
@@ -220,7 +334,13 @@ export class Client {
    */
   from(preferred: number): number {
     const d = this.#detours.get(preferred);
-    return d && performance.now() < d.until ? d.node : preferred;
+    return this.homeOf(d && performance.now() < d.until ? d.node : preferred);
+  }
+
+  /** The node whose appends go first where node i was the first to try: i, or the leader they moved to. */
+  homeOf(i: number): number {
+    for (let to; (to = this.#moved.get(i)) !== undefined; ) i = to; // (a move makes its target its own home: the way ends)
+    return i;
   }
 
   /** Where the retries of a batch sent to `sentTo` begin: the node that has since taken one in `home`'s place, else the next one. */
@@ -336,6 +456,148 @@ export class Client {
     throw last;
   }
 
+  // ---- following the leader (follow.ts) ----
+
+  /** Sends a frame of appends to node i, and to the leader they move to if it stops answering: each batch's answer. */
+  async send(i: number, kind: number, body: Uint8Array, parts = 1): Promise<Answer[]> {
+    const o = new Outgoing(kind, body, parts);
+    this.#attempt(this.#leftSilent(i) ? this.homeOf(i) : i, o);
+    const a = await o.answer;
+    this.#out[o.home].delete(o);
+    return a;
+  }
+
+  /** Puts `o` on its way to node i, its home from now on, unless it is already. */
+  #attempt(i: number, o: Outgoing): void {
+    if (o.sent(i)) {
+      this.call(i, o.kind, o.body).then(
+        (f) => o.take(i, f),
+        (e: unknown) => o.take(i, undefined, e),
+      );
+    }
+    this.#out[i].add(o);
+    if (this.#addrs.length > 1 && !this.#watched.has(i)) {
+      this.#watched.add(i);
+      void this.#watch(i);
+    }
+  }
+
+  /**
+   * Whether the client moved off node i, which has said nothing since: it is no home until then
+   * (rule heard). One whose connection went is dialled first, and its hello heard.
+   */
+  #leftSilent(i: number): boolean {
+    const l = this.#left.get(i);
+    return l !== undefined && l.c === this.#links[i] && !l.c.closed && l.c.heard === l.heard;
+  }
+
+  /** The append of home i that is late first. */
+  #late(i: number): Outgoing | undefined {
+    let first: Outgoing | undefined;
+    for (const o of this.#out[i]) if (!o.done && (!first || o.late < first.late)) first = o;
+    return first;
+  }
+
+  /** Has home i's late appends looked for, while any is unanswered: a loop a home, not a timer an append. */
+  async #watch(i: number): Promise<void> {
+    for (let o; !this.#closed && (o = this.#late(i)); ) {
+      const wait = o.late - performance.now();
+      if (wait > 0) {
+        await idle(wait);
+        continue;
+      }
+      if (performance.now() >= this.#leaderless) await this.#follow(i, o);
+      await idle(LATE);
+    }
+    this.#watched.delete(i); // (in the step that found none: one queued after it is watched)
+  }
+
+  /**
+   * Asks node i and the others whom they follow, a round at a time (follow.Asking), once for all
+   * that waits on it, until it answers its appends or they moved to the leader another names. The
+   * nodes are asked of the stream of an append of theirs, which the token may write.
+   */
+  async #follow(i: number, o: Outgoing): Promise<void> {
+    const question = ctlStream("nodes", streamOf(o.kind, o.body));
+    const began = performance.now();
+    const ms = (t: number): number => Math.floor(t - began);
+    const a = new Asking(this.#addrs.length, i);
+    let out = 0;
+    let bell = (): void => {};
+    const ask = async (k: number): Promise<void> => {
+      out++;
+      let ok = true;
+      let s: Said | undefined;
+      try {
+        s = followsOf(k, this.nodes, parseJson((await this.call(k, K.Control, question)).body));
+      } catch (e) {
+        ok = e instanceof RemoteError || e instanceof ProtocolError; // (an answer that says nothing of a leader)
+      }
+      out--;
+      a.said(k, ok, s);
+      bell();
+    };
+    const heard = (wait: number): Promise<void> => {
+      const answer = new Promise<void>((r) => {
+        bell = r;
+      });
+      return idle(wait, answer);
+    };
+    while (!this.#closed) {
+      if (a.leaderless) {
+        this.#leaderless = performance.now() + LEADERLESS;
+        return;
+      }
+      const first = this.#late(i);
+      if (!first || first.late > performance.now()) {
+        // (it answers its appends, or others have. What was asked is heard all the same, or a
+        // cluster that names no leader, slower than LATE, would be asked with every append)
+        if (a.led || out === 0) return;
+        await heard(LATE);
+        continue;
+      }
+      for (const k of a.next(ms(performance.now()), ms(first.late))) void ask(k);
+      for (;;) {
+        const to = a.to(ms(performance.now()));
+        if (to !== undefined && (await this.#move(i, to))) return;
+        const now = ms(performance.now());
+        if (now >= a.round) break;
+        await heard(a.wake(now) - now);
+      }
+    }
+  }
+
+  /**
+   * Makes node `to` the home of every writer whose home node i was, and sends it what i has not
+   * answered, in its order, the same bytes, beside the attempts i still has. Not to a node that was
+   * left itself and has said nothing since, nor to one that cannot be reached soon (the home may
+   * answer meanwhile, or another be named): false.
+   */
+  async #move(i: number, to: number): Promise<boolean> {
+    if (this.#leftSilent(to)) return false;
+    let there = false;
+    const dial = this.#link(to).then(
+      () => {
+        there = true;
+      },
+      () => {},
+    );
+    await idle(SELDOM, dial);
+    if (!there || this.#leftSilent(to)) return false;
+    const moving = [...this.#out[i]].filter((o) => !o.done);
+    if (moving.length === 0) return true; // (settled meanwhile: nothing to move for)
+    const c = this.#links[i];
+    if (c) this.#left.set(i, { c, heard: c.heard });
+    this.#left.delete(to);
+    this.#moved.delete(to);
+    this.#moved.set(i, to);
+    for (const o of moving) {
+      this.#out[i].delete(o);
+      this.#attempt(to, o);
+    }
+    return true;
+  }
+
   // ---- appends ----
 
   copiesOf(copies?: number): number {
@@ -356,12 +618,10 @@ export class Client {
     }
     for (;;) {
       t.attempt++;
-      let out: Settled;
-      try {
-        out = settle(t, await this.call(node % n, K.Append, body), undefined);
-      } catch (e) {
-        out = settle(t, undefined, e);
-      }
+      const [a] = await this.send(node % n, K.Append, body);
+      node = a.node;
+      t.unknown ||= a.doubt;
+      const out = settle(t, a.f, a.err);
       if (out !== undefined) {
         if (out === null && (passed || t.attempt > 1)) {
           if (node % n === home) this.#detours.delete(home);
@@ -441,8 +701,7 @@ export class Client {
           parts.push(mine[at++]);
           size += len;
         }
-        for (const i of parts) sentTo[i] = to;
-        frames.push(this.#appendFrame(to, parts, bodies, tries, out, done));
+        frames.push(this.#appendFrame(to, parts, bodies, tries, out, done, sentTo));
       }
     }
     await Promise.all(frames);
@@ -464,23 +723,17 @@ export class Client {
     tries: Tries[],
     out: (Leader0Error | null)[],
     done: boolean[],
+    sentTo: number[],
   ): Promise<void> {
     const one = parts.length === 1;
-    let acks: Uint8Array[] | undefined;
-    let kind = 0;
-    let err: unknown;
-    try {
-      const f = await this.call(node, one ? K.Append : K.AppendMany, one ? bodies[parts[0]] : encodeAppendMany(parts.map((i) => bodies[i])));
-      kind = f.kind;
-      if (one) acks = [f.body];
-      else if (f.kind !== K.Ack) throw new ProtocolError(`leader0: unexpected frame kind ${f.kind} to appends`);
-      else acks = splitAcks(f.body, parts.length);
-    } catch (e) {
-      err = e;
-    }
+    const body = one ? bodies[parts[0]] : encodeAppendMany(parts.map((i) => bodies[i]));
+    const answers = await this.send(node, one ? K.Append : K.AppendMany, body, parts.length);
     parts.forEach((b, j) => {
+      const a = answers[j];
+      sentTo[b] = a.node;
       tries[b].attempt = 1;
-      const s = settle(tries[b], err === undefined ? { kind, body: acks![j] } : undefined, err);
+      tries[b].unknown = a.doubt;
+      const s = settle(tries[b], a.f, a.err);
       if (s !== undefined) {
         out[b] = s;
         done[b] = true;

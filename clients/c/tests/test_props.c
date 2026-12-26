@@ -472,6 +472,179 @@ static void epoch_after_refusal(int rounds) {
     CHECK(next_epoch(0, 0, UINT64_MAX) == UINT64_MAX);
 }
 
+static int64_t whole(const jval *v) {
+    REQUIRE(v && v->t == J_NUM);
+    return strtoll(v->s, NULL, 10); /* (a time may be before the clock's 0) */
+}
+
+/* Why: which moves are safe is the Follow model's to say (crates/models/src/follow.rs), and every
+ * SDK takes the same steps: whom it asks and when, and when it moves, on the shared runs. */
+static void asking_runs(void) {
+    size_t n;
+    char *text = slurp(L0_FIXTURES "/../conformance/follow.json", &n);
+    jdoc d;
+    REQUIRE(text && json_parse(text, n, &d) && d.root.n > 0);
+    for (size_t r = 0; r < d.root.n; r++) {
+        const jval *run = &d.root.kids[r], *steps = json_get(run, "steps");
+        asking a;
+        asking_init(&a, (size_t)whole(json_get(run, "nodes")), (size_t)whole(json_get(run, "home")));
+        for (size_t k = 0; k < steps->n; k++) {
+            const jval *s = &steps->kids[k], *late = json_get(s, "late"), *said = json_get(s, "said"),
+                       *to = json_get(s, "to"), *wake = json_get(s, "wake");
+            int64_t at = whole(json_get(s, "at"));
+            bool ok = true;
+            if (late) {
+                const jval *ask = json_get(s, "ask");
+                size_t who[2], m = asking_next(&a, at, whole(late), who);
+                ok = m == ask->n;
+                for (size_t i = 0; ok && i < m; i++) ok = (int64_t)who[i] == whole(&ask->kids[i]);
+            }
+            if (said) {
+                follow_said x = {SAYS_NOTHING, 0};
+                if (said->n == 3) {
+                    x.leader = said->kids[1].t == J_NULL ? NOBODY : whole(&said->kids[1]);
+                    x.term = (uint64_t)whole(&said->kids[2]);
+                }
+                asking_said(&a, (size_t)whole(&said->kids[0]), said->n > 1, x);
+            }
+            ok = ok && asking_to(&a, at) == (to ? whole(to) : -1);
+            ok = ok && (!wake || asking_wake(&a, at) == whole(wake));
+            ok = ok && asking_leaderless(&a) == (json_get(s, "leaderless") != NULL);
+            if (!ok) fprintf(stderr, "%s, step %zu\n", json_str(json_get(run, "name")), k);
+            CHECK(ok);
+        }
+    }
+    json_free(&d);
+    free(text);
+}
+
+/* Why: for any answers in any order, a home that answered in time that it follows a leader as new is
+ * never left (Once), a move is to a leader another named in this round, and the rounds come no
+ * faster than AGAIN and no slower than SELDOM. */
+static void asking_model(int rounds) {
+    for (int r = 0; r < rounds; r++) {
+        size_t n = 2 + below(4), home = below(n);
+        asking a;
+        asking_init(&a, n, home);
+        int64_t now = 0;
+        for (int k = 0; k < 20; k++) {
+            size_t who[2], m = asking_next(&a, now, 0, who);
+            CHECK(m <= 2 && who[m - 1] != home && who[m - 1] < n);
+            CHECK(a.round - now >= FOLLOW_AGAIN_MS && a.round - now <= FOLLOW_SELDOM_MS);
+            int64_t named[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+            while (now < a.round) {
+                size_t i = who[below(m)];
+                bool ok = below(4) > 0;
+                follow_said s = {(int64_t)below(n + 2) - 2, below(3)};
+                if (below(2) && (i != home || a.out)) {
+                    asking_said(&a, i, ok, s);
+                    if (i != home && ok && s.leader >= 0 && (int64_t)s.term > named[s.leader])
+                        named[s.leader] = (int64_t)s.term;
+                }
+                int64_t to = asking_to(&a, now), wake = asking_wake(&a, now);
+                if (to >= 0) {
+                    CHECK((size_t)to != home && named[to] >= 0);
+                    CHECK(a.asked >= 0 || a.at.leader < 0 || (int64_t)a.at.term < named[to]);
+                    CHECK(a.asked < 0 || now >= a.asked + FOLLOW_ANSWERS_MS);
+                }
+                CHECK(wake > now && wake <= a.round);
+                now += 1 + (int64_t)below(20);
+                if (now > wake) now = wake;
+            }
+        }
+    }
+}
+
+/* Why: a batch on its way to several nodes is stored if one says so, and refused only if no attempt
+ * may have stored it (client/MC_hedge); against the answers it took till it was done. */
+static void outcome_model(int rounds) {
+    for (int r = 0; r < rounds; r++) {
+        size_t lanes = 1 + below(4), order[4] = {0, 1, 2, 3};
+        outcome o = {0};
+        o.out = (uint8_t)((1u << lanes) - 1);
+        bool stored = false, refused = false, unknown = false, was_home = false;
+        for (size_t i = lanes; i-- > 1;) {
+            size_t j = below(i + 1), t = order[i];
+            order[i] = order[j], order[j] = t;
+        }
+        for (size_t i = 0; i < lanes; i++) {
+            static const uint8_t says[] = {0x80, 0x81, 0x82, 0x84, 0x83, 0};
+            size_t k = below(6);
+            uint8_t ack[2] = {says[k], 2};
+            bool was = o.done, home = order[i] == lanes - 1;
+            outcome_take(&o, order[i], home, k == 5 ? NULL : ack, true);
+            if (was) continue;
+            stored = stored || k < 2;
+            refused = refused || k == 2 || k == 3;
+            unknown = unknown || k > 3;
+            was_home = was_home || (home && k > 3);
+            CHECK(o.done == (stored || i + 1 == lanes || (was_home && !refused)) || (refused && was_home));
+            if (!o.done) continue;
+            uint8_t status = o.ack[0] & 0x7f;
+            CHECK(stored == (status <= 1));
+            CHECK(stored || refused == (status == 2 || status == 4));
+            CHECK(stored || o.doubt == (unknown || i + 1 < lanes));
+        }
+        CHECK(o.done && !o.out);
+    }
+}
+
+/* Why: whatever a node answers, it is read as a node the client has, nobody, or nothing. */
+static void whom_a_node_follows(void) {
+    char *addrs[] = {"tcp://a:1", "tcp://b:1"};
+    static const struct {
+        const char *follows;
+        int64_t leader;
+        uint64_t term;
+    } its[] = {{",\"follows\":{\"leader\":8,\"term\":3}", 1, 3},
+               {",\"follows\":{\"leader\":7,\"term\":4}", 0, 4},
+               {",\"follows\":{\"leader\":9,\"term\":3}", NOBODY, 3},
+               {",\"follows\":{\"leader\":6,\"term\":3}", NOBODY, 3},
+               {",\"follows\":{\"leader\":5,\"term\":3}", NOBODY, 3},
+               {",\"follows\":{\"leader\":null,\"term\":18446744073709551615}", NOBODY, UINT64_MAX},
+               {",\"follows\":{\"leader\":8,\"term\":-1}", SAYS_NOTHING, 0},
+               {",\"follows\":{\"leader\":8}", SAYS_NOTHING, 0},
+               {",\"follows\":null", SAYS_NOTHING, 0},
+               {"", SAYS_NOTHING, 0}};
+    for (size_t i = 0; i < sizeof its / sizeof *its; i++) {
+        char text[300];
+        jdoc d;
+        snprintf(text, sizeof text,
+                 "{\"op\":\"nodes\",\"nodes\":[{\"id\":7,\"addr\":\"\"},{\"id\":8,\"addr\":\"tcp://b:1\"},"
+                 "{\"id\":9,\"addr\":\"tcp://c:1\"},3,{\"id\":6}]%s}", its[i].follows);
+        REQUIRE(json_parse(text, strlen(text), &d));
+        follow_said s = follows_of(&d, 0, addrs, 2);
+        CHECK(s.leader == its[i].leader && (s.leader == SAYS_NOTHING || s.term == its[i].term));
+        json_free(&d);
+    }
+    jdoc d;
+    REQUIRE(json_parse("[]", 2, &d));
+    CHECK(follows_of(&d, 0, addrs, 2).leader == SAYS_NOTHING);
+    json_free(&d);
+    /* (the stream asked of: an Append's, an AppendMany's first, none where it is cut) */
+    uint8_t *b;
+    size_t n;
+    l0_event_in ev = {1, (const uint8_t *)"", 0, (const uint8_t *)"x", 1};
+    REQUIRE(l0_batch_encode("a/b", "w", 1, 0, &ev, 1, L0_CODEC_NONE, &b, &n) == L0_OK);
+    buf one = {0}, many = {0};
+    buf_u8(&one, 2);
+    buf_put(&one, b, n);
+    buf_u32(&many, (uint32_t)one.len);
+    buf_put(&many, one.p, one.len);
+    char s[MAX_NAME + 1];
+    stream_of(K_APPEND, one.p, one.len, s);
+    CHECK(!strcmp(s, "a/b"));
+    stream_of(K_APPEND_MANY, many.p, many.len, s);
+    CHECK(!strcmp(s, "a/b"));
+    for (size_t cut = 0; cut < 10; cut++) {
+        stream_of(K_APPEND, one.p, cut, s);
+        CHECK(!*s);
+    }
+    buf_free(&one);
+    buf_free(&many);
+    free(b);
+}
+
 int main(void) {
     const char *seed = getenv("L0_SEED");
     if (seed) rng = strtoull(seed, NULL, 0);
@@ -484,6 +657,10 @@ int main(void) {
     latest_model(5000);
     start_model(20000);
     epoch_after_refusal(20000);
+    asking_runs();
+    asking_model(2000);
+    outcome_model(20000);
+    whom_a_node_follows();
     if (check_failed) return 1;
     printf("test_props: ok\n");
     return 0;

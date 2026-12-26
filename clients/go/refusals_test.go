@@ -59,7 +59,7 @@ func TestAnUnknownOutcomeIsSentAgainInItsPlaceAndNoAckAfterItIsTold(t *testing.T
 func TestADuplicateIsAStoredBatch(t *testing.T) {
 	for _, before := range []bool{false, true} {
 		tr := &tries{attempt: 2, unknown: before}
-		done, err := tr.settle(frame{kind: kindAck, body: []byte{1, 2, 3, 0, 0, 0, 0, 0, 0, 0}}, nil)
+		done, err := tr.settle(answer{f: frame{kind: kindAck, body: []byte{1, 2, 3, 0, 0, 0, 0, 0, 0, 0}}})
 		if !done || err != nil {
 			t.Fatalf("settled %v, %v (an attempt before unknown: %v); want stored", done, err, before)
 		}

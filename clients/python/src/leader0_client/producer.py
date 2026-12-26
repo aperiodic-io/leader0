@@ -22,7 +22,7 @@ from .errors import (
     Timeout,
     TransportError,
 )
-from .mesh import Tries
+from .mesh import Outgoing, Tries, settle
 
 if TYPE_CHECKING:
     from .mesh import Mesh
@@ -46,7 +46,7 @@ class _Flight:
     body: bytes
     deadline: float
     tries: Tries = field(default_factory=Tries)
-    fut: asyncio.Future[tuple[int, bytes]] | None = None
+    out: Outgoing | None = None
 
 
 class Producer:
@@ -66,6 +66,7 @@ class Producer:
         self._flights: list[_Flight] = []
         self._fl_bytes = 0
         self._link: Link | None = None
+        self._old: list[Link] = []  # those left, whose batches moved (mesh.Mesh._move)
         self._asked = False
         self._home = c.preferred(stream)
         self._at = self._home  # the node the connection is to
@@ -124,7 +125,7 @@ class Producer:
         self._next += len(sent)
         self._bytes -= sum(len(e.key) + len(e.payload) for e in sent)
         # (behind a batch waiting for a send, none goes ahead of it on the window)
-        if all(x.fut is not None for x in self._flights[:-1]):
+        if all(x.out is not None for x in self._flights[:-1]):
             await self._launch(f)
 
     async def sync(self) -> None:
@@ -143,9 +144,14 @@ class Producer:
 
     async def close(self) -> None:
         """Closes the producer's connection (what is in flight stays unsettled)."""
-        if self._link is not None:
-            self._link.close()
-            self._link = None
+        for link in (self._link, *self._old):
+            if link is not None:
+                link.close()
+        self._link, self._old = None, []
+        for f in self._flights:
+            if f.out is not None:
+                self._forget(f)
+                f.tries.unknown = True
 
     async def _home_once(self) -> None:
         """Once: the stream's nodes, and as many copies as they say, two at most. Without a dedup
@@ -170,9 +176,16 @@ class Producer:
             self._link.close()
             self._link = None
         for f in self._flights:
-            if f.fut is not None and not (f.fut.done() and not f.fut.cancelled() and f.fut.exception() is None):
-                f.fut = None
+            if f.out is not None and not f.out.done.done() and f.out.on <= {self._at}:
+                self._forget(f)
                 f.tries.unknown = True
+
+    def _forget(self, f: _Flight) -> None:
+        """Waits no more for what is out of ``f``."""
+        if f.out is not None:
+            f.out.done.cancel()
+            self._c._out[f.out.home].pop(f.out, None)
+            f.out = None
 
     async def _launch(self, f: _Flight) -> None:
         """Sends a batch on the producer's connection, or leaves it to the retries of settle."""
@@ -181,9 +194,12 @@ class Producer:
         node = c._from(self._home)
         # (with batches unanswered on its connection, open or not, leaving would let this one
         # overtake them: it moves once none is)
-        waiting = any(x.fut is not None for x in self._flights)
+        waiting = any(x.out is not None and x.out.home == self._at for x in self._flights)
         if self._link is not None and node != self._at and not waiting:
-            self._link.close()
+            # (what moved off it may be answered there yet: whichever answer comes first counts)
+            for old in self._old:
+                old.close()
+            self._old = [self._link]
             self._link = None
         if self._link is None or self._link.dead is not None:
             node = self._at = self._at if waiting else node
@@ -193,12 +209,25 @@ class Producer:
                 self._link = None
                 return
             self._link = Link(r, w, c._addrs[node].text)
+        at = self._at
         try:
-            f.fut = self._link.start(codec.K_APPEND, f.body)
+            fut = self._link.start(codec.K_APPEND, f.body)
+            f.out = o = Outgoing(codec.K_APPEND, f.body)
+            o.sent(at)
+            c._watch(at, o)
+
+            def answered(x: asyncio.Future[tuple[int, bytes]]) -> None:
+                e = x.exception()
+                if isinstance(e, Leader0Error):
+                    o.take(at, e)
+                else:
+                    o.take(at, None, *x.result())
+
+            fut.add_done_callback(answered)
             await asyncio.wait_for(self._link.w.drain(), c.rpc_timeout)
         except (TransportError, OSError, asyncio.TimeoutError):
             f.tries.unknown = True  # (some of it may have gone)
-            f.fut = None
+            self._forget(f)
             self._lost()
 
     async def _settle_oldest(self) -> None:
@@ -207,23 +236,30 @@ class Producer:
         c = self._c
         loop = asyncio.get_running_loop()
         f = self._flights[0]
-        if f.fut is not None:
-            try:
-                kind, ack = await asyncio.wait_for(f.fut, c.rpc_timeout)
-            except (asyncio.TimeoutError, Leader0Error):
-                f.tries.last = Timeout(f"leader0: {c._addrs[self._home].text}: no ack in time")
+        sent_to = self._at
+        if f.out is not None:
+            await asyncio.wait({f.out.done}, timeout=c.rpc_timeout)
+            sent_to = f.out.home
+            if not f.out.done.done():
+                f.tries.last = Timeout(f"leader0: {c._addrs[sent_to].text}: no ack in time")
+                f.tries.unknown = True
+                self._forget(f)
                 self._lost()
             else:
-                f.fut = None
+                (a,) = f.out.done.result()
+                self._forget(f)
+                if a.err is not None and a.node == self._at:
+                    self._lost()
                 f.tries.attempt += 1
-                settled, out = c._settle(f.tries, None, kind, ack)
+                f.tries.unknown = f.tries.unknown or a.doubt
+                settled, out = settle(f.tries, a.err, a.kind, a.ack)
                 if settled:
                     return await self._done(out)
         if loop.time() >= f.deadline:
             # (never answered on the window: unknown at its deadline, sent again by the next sync)
             f.deadline = loop.time() + c.append_deadline
             raise StillInFlight(f"leader0: append outcome unknown so far, sent again: {f.tries.last}", f.tries.unknown)
-        out = await c._append_from(c._after(self._home, self._at), f.body, f.tries, f.deadline, self._home)
+        out = await c._append_from(c._after(self._home, sent_to), f.body, f.tries, f.deadline, self._home)
         if f.tries.expired:
             f.tries.expired = False
             f.deadline = loop.time() + c.append_deadline  # (its next try's)
@@ -237,6 +273,8 @@ class Producer:
             return
         # (every batch the window holds told so: past a refused batch of its epoch, stored or
         # not, none is read: Go's gate; the producer goes on in a new epoch, from 0)
+        for f in self._flights:
+            self._forget(f)
         self._flights.clear()
         self._fl_bytes = 0
         await self._next_epoch(out)

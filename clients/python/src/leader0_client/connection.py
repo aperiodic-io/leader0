@@ -63,12 +63,14 @@ class Link:
         self.next_id = 2  # (1: the hello's)
         self.pending: dict[int, asyncio.Future[tuple[int, bytes]]] = {}
         self.dead: Leader0Error | None = None
+        self.heard = 0  # the frames it said
         self.task = asyncio.get_running_loop().create_task(self._read())
 
     async def _read(self) -> None:
         try:
             while True:
                 kind, rid, body = await read_frame(self.r)
+                self.heard += 1
                 f = self.pending.pop(rid, None)  # (an answer to a request given up on: skipped)
                 if f is not None and not f.done():
                     f.set_result((kind, body))
