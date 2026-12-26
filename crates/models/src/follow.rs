@@ -1,7 +1,7 @@
 //! `Follow`: a client moves its unanswered appends off a node that stops answering, or that was
 //! cut off from the others, to the leader another node names
-//! (`leader0_wire::client::follow`: `Follower::run`, its rule `leaves`, and `Follower::moves`; the
-//! same in each SDK, clients/ARCHITECTURE.md R21).
+//! (`leader0_wire::client::follow`: `Asking`, its rule `leaves`, and `Follower::moves`; the same in
+//! each SDK, clients/ARCHITECTURE.md R21).
 //!
 //! The nodes elect a leader, one a term. Each follows the leader it last heard of, or nobody, and
 //! says so when asked (`ControlResp::Nodes::follows`). A batch is acknowledged by a node that
@@ -16,6 +16,9 @@
 //! A node that works answers within the time the client gives it, so `silent` is a frozen node: that
 //! a slow one is taken for it costs a second copy of the same bytes, never a wrong outcome
 //! (client/MC_hedge). The attempts left behind are that model's too.
+//! Two things the code is stricter in: a home that fell silent is not left for a leader of a term before the
+//! one it named last, and what is sent to a node not connected yet waits for the dial (`Ends` is
+//! of an append that was sent).
 //!
 //! Rules, each a switch, each with a config that turns it off and fails:
 //! - `told`: a node says whom it follows (`ControlResp::Nodes::follows`). Off: `Ends`.
@@ -227,7 +230,7 @@ impl Follow {
             ns.acked = true;
             to(ns, 1 << ACK);
         }
-        // Ask: the home and the next of the others in turn (`Follower::run`)
+        // Ask: the home and the next of the others in turn (`Asking::next`)
         if !s.asking {
             let mut ns = *s;
             ns.asking = true;
@@ -260,7 +263,7 @@ impl Follow {
             }
             to(ns, 1 << OTHER_SAYS);
         }
-        // Decide (`Follower::moves`): move, or ask again
+        // Decide (`Asking::to`, `Follower::moves`): move, or ask again
         if s.home_said != Said::No && s.other_said != Said::No {
             let mut ns = *s;
             if let Said::Says(named) = s.other_said

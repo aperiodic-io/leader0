@@ -1,0 +1,103 @@
+[
+ {"name": "a frozen home is left for the leader another names, once it had its time", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1], "wake": 25},
+  {"at": 2, "said": [1, 1, 2], "wake": 25},
+  {"at": 24, "wake": 25},
+  {"at": 25, "to": 1}
+ ]},
+ {"name": "a home that says it follows a leader as new keeps its appends", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [1, 1, 2], "wake": 25},
+  {"at": 2, "said": [0, 0, 2], "wake": 25},
+  {"at": 25, "late": 25, "ask": [0, 2], "wake": 50},
+  {"at": 26, "said": [2, 1, 2], "wake": 50},
+  {"at": 27, "said": [0, 1, 2], "wake": 50}
+ ]},
+ {"name": "a home of an older term is left at once", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [0, 0, 1]},
+  {"at": 2, "said": [1, 1, 2], "to": 1}
+ ]},
+ {"name": "a home that follows nobody is left at once", "nodes": 3, "home": 2, "steps": [
+  {"at": 0, "late": 0, "ask": [2, 0]},
+  {"at": 1, "said": [2, null, 9]},
+  {"at": 2, "said": [0, 0, 2], "to": 0}
+ ]},
+ {"name": "a home that leaves the field out is left for a leader another names", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [0, null], "leaderless": true},
+  {"at": 2, "said": [1, 2, 1], "to": 2}
+ ]},
+ {"name": "the home named by another is no move, and the next in turn is asked", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [1, 0, 1]},
+  {"at": 25, "late": 0, "ask": [2], "wake": 50},
+  {"at": 26, "said": [2, 1, 2], "to": 1}
+ ]},
+ {"name": "no node names a leader: the asking ends with the round", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [1, null], "wake": 25, "leaderless": true}
+ ]},
+ {"name": "one node leaves the field out, another follows nobody: the asking goes on", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [1, null], "leaderless": true},
+  {"at": 2, "said": [0, null, 1]},
+  {"at": 25, "late": 0, "ask": [0, 2], "wake": 50}
+ ]},
+ {"name": "what a node named in a round before counts no more", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [0, 0, 1]},
+  {"at": 2, "said": [1, 0, 2]},
+  {"at": 25, "late": 0, "ask": [0, 2]},
+  {"at": 50, "wake": 50},
+  {"at": 50, "late": 0, "ask": [1], "wake": 75},
+  {"at": 51, "said": [1, null, 2], "wake": 75}
+ ]},
+ {"name": "the newest of the leaders named in a round is the one", "nodes": 4, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 3, "said": [1, 1, 2]},
+  {"at": 4, "said": [2, 2, 3]},
+  {"at": 5, "said": [3, 1, 2]},
+  {"at": 25, "to": 2}
+ ]},
+ {"name": "a home asked before that answers late is heard, and asked again", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 25, "late": 0, "ask": [2], "wake": 50},
+  {"at": 30, "said": [2, 1, 2], "to": 1},
+  {"at": 31, "said": [0, 0, 2]},
+  {"at": 50, "late": 0, "ask": [0, 1], "wake": 75}
+ ]},
+ {"name": "a home that fell silent is not left for a leader of a term before the one it named", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [0, 0, 2]},
+  {"at": 25, "late": 0, "ask": [0, 2], "wake": 50},
+  {"at": 26, "said": [2, 1, 1]},
+  {"at": 50, "wake": 50},
+  {"at": 50, "late": 0, "ask": [1], "wake": 75},
+  {"at": 51, "said": [1, 2, 2], "to": 2}
+ ]},
+ {"name": "a home that leaves the field out, and no other answers: the asking ends", "nodes": 2, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 1, "said": [0, null], "wake": 25, "leaderless": true}
+ ]},
+ {"name": "a question that failed is asked again, the home silent since the first", "nodes": 3, "home": 0, "steps": [
+  {"at": 0, "late": 0, "ask": [0, 1]},
+  {"at": 5, "said": [0], "wake": 25},
+  {"at": 25, "late": 0, "ask": [0, 2], "wake": 50},
+  {"at": 26, "said": [2, 1, 2], "to": 1}
+ ]},
+ {"name": "the rounds come seldomer once the append is 200 ms late", "nodes": 2, "home": 1, "steps": [
+  {"at": 0, "late": -190, "ask": [1, 0], "wake": 25},
+  {"at": 1, "said": [1, 1, 1], "wake": 25},
+  {"at": 25, "late": -190, "ask": [1, 0], "wake": 50},
+  {"at": 26, "said": [1, 1, 1], "wake": 75},
+  {"at": 75, "late": -190, "ask": [1, 0], "wake": 100},
+  {"at": 76, "said": [1, 1, 1], "wake": 175},
+  {"at": 175, "late": -190, "ask": [1, 0]},
+  {"at": 176, "said": [1, 1, 1], "wake": 375},
+  {"at": 375, "late": -190, "ask": [1, 0]},
+  {"at": 376, "said": [1, 1, 1], "wake": 775},
+  {"at": 775, "late": -190, "ask": [1, 0]},
+  {"at": 776, "said": [1, 1, 1], "wake": 1175}
+ ]}
+]

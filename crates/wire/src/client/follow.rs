@@ -2,68 +2,179 @@
 //! names (`ControlResp::Nodes::follows`): the Follow model (crates/models/src/follow.rs), whose
 //! rules and steps the comments name. The other SDKs do the same (clients/ARCHITECTURE.md, R21).
 //!
-//! An append its home left unanswered for `LATE` sets off a round of asking (`MeshClient::late`,
+//! An append its home left unanswered for `LATE` sets off a round of asking (`Follower::watch`,
 //! the model's Ask), one for all that waits on that connection: the home, and one other node, are
 //! asked whom they follow; again every `AGAIN` of the next node in turn, until the home answers
 //! its appends or is left. A cluster whose nodes name no leader is left as it is: a round
 //! that finds a node so, with none that names one or would, is the last for `LEADERLESS`.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Weak, atomic::AtomicBool};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// How long an append is out unanswered before its node, and another, are asked whom they
 /// follow: this, and its bytes on top (`rpc::deadline`).
 const LATE: Duration = Duration::from_millis(50);
-/// How long the home is given to answer whom it follows, before it is taken for silent.
-const ANSWERS: Duration = Duration::from_millis(25);
-/// How long after one round of asking the next begins, while the oldest append is late by less
-/// than `OFTEN`; from then on twice as long each time, to `SELDOM`.
-const AGAIN: Duration = Duration::from_millis(25);
-const OFTEN: Duration = Duration::from_millis(200);
-const SELDOM: Duration = Duration::from_millis(400);
-/// How long a cluster whose node named no leader is not asked again.
+/// How long (ms) the home is given to answer whom it follows, before it is taken for silent.
+const ANSWERS: i64 = 25;
+/// How long (ms) after one round of asking the next begins, while the oldest append is late by
+/// less than `OFTEN`; from then on twice as long each time, to `SELDOM`.
+const AGAIN: i64 = 25;
+const OFTEN: i64 = 200;
+const SELDOM: i64 = 400;
+/// How long a cluster whose nodes named no leader is not asked again.
 const LEADERLESS: Duration = Duration::from_secs(10);
+/// How long the appends pass over a node the client moved off that says nothing. (It is no home
+/// until it speaks, however long; but one that has nothing to say is not lost to the appends that
+/// find no other.)
+const SHUNNED: Duration = Duration::from_millis(1500);
+
+/// Whom a node says it follows: the leader by its index here (None: nobody, or one it does not
+/// say where to find), and the term.
+type Said = (Option<usize>, u64);
 
 /// Whether a client leaves its home for the leader another node names, of `term`: the home is
-/// silent or says nothing (None; rule `silent`), follows nobody (rule `nobody`), or follows a leader of an
-/// older term (rule `newer`). One that follows a leader as new keeps its appends, however slow
-/// (rule `by_term`; invariant Once).
-fn leaves(home: Option<Follows>, term: u64) -> bool {
-    home.is_none_or(|h| h.leader.is_none() || h.term < term)
-}
-
-/// How long after a round the next begins, the one before it having waited `last`, once the
-/// oldest append is late by `late`.
-fn again(late: Duration, last: Duration) -> Duration {
-    match late < OFTEN {
-        true => AGAIN,
-        false => (last * 2).min(SELDOM),
-    }
+/// silent or says nothing (None; rule `silent`), follows nobody (rule `nobody`), or follows a
+/// leader of an older term (rule `newer`). One that follows a leader as new keeps its appends,
+/// however slow (rule `by_term`; invariant Once).
+fn leaves(home: Option<Said>, term: u64) -> bool {
+    home.is_none_or(|(leader, its)| leader.is_none() || its < term)
 }
 
 /// When an append of `bytes` sent at `since` is late.
-pub(super) fn late_at(since: tokio::time::Instant, bytes: usize) -> tokio::time::Instant {
+fn late_at(since: Instant, bytes: usize) -> Instant {
     since + crate::rpc::deadline(LATE, bytes)
 }
 
-/// A move of an append's home: the node that is its home now, and the attempt started there,
-/// unless one was under way.
-pub(super) type Moved = (usize, Option<JoinHandle<Attempt>>);
+/// The asking of one home, a round at a time, with no clock and no connection of its own: whom to
+/// ask, what they said, and where to move. Times are ms on any one clock. Every SDK has it, held
+/// to the runs of clients/conformance/follow.json.
+struct Asking {
+    home: usize,
+    other: usize,
+    /// When the next round begins, and how long after the last one that was.
+    round: i64,
+    pause: i64,
+    /// The home (the model's `home_said`): its oldest question unanswered, whether one is on its
+    /// way, and what it said last.
+    asked: Option<i64>,
+    out: bool,
+    said: Option<Said>,
+    /// The newest leader another named in this round, and its term (`other_said`).
+    named: Option<(usize, u64)>,
+    /// A node said that it follows a leader, or nobody; one left the field out.
+    led: bool,
+    none: bool,
+}
 
-/// Where an append hears of the moves of its home (`carry`).
+impl Asking {
+    fn new(home: usize) -> Asking {
+        Asking {
+            home,
+            other: home,
+            round: 0,
+            pause: AGAIN,
+            asked: None,
+            out: false,
+            said: None,
+            named: None,
+            led: false,
+            none: false,
+        }
+    }
+
+    /// The rounds so far found a cluster whose nodes name no leader.
+    fn leaderless(&self) -> bool {
+        self.none && !self.led
+    }
+
+    /// Ask: a round begins at `now`, the oldest append late since `late`. The nodes asked: the
+    /// home, unless a question to it is on its way, and one other of the `n`, the next in turn,
+    /// those that are not `up` last.
+    fn next(&mut self, now: i64, late: i64, n: usize, up: impl Fn(usize) -> bool) -> (bool, usize) {
+        let home = !self.out;
+        if home {
+            (self.asked, self.out) = (self.asked.or(Some(now)), true);
+        }
+        // (what one said in a round before is old by now)
+        self.named = None;
+        let others = || {
+            (1..=n)
+                .map(|k| turn(self.other, k, n))
+                .filter(|&i| i != self.home)
+        };
+        let next = others().find(|&i| up(i)).or_else(|| others().next());
+        self.other = next.expect("a node beside the home");
+        self.pause = match now - late < OFTEN {
+            true => AGAIN,
+            false => (2 * self.pause).min(SELDOM),
+        };
+        self.round = now + self.pause;
+        (home, self.other)
+    }
+
+    /// HomeSays, OtherSays: node `i` answered its question (None: it did not), with whom it
+    /// follows (None: it leaves the field out).
+    fn said(&mut self, i: usize, said: Option<Option<Said>>) {
+        self.led |= matches!(said, Some(Some(_)));
+        self.none |= matches!(said, Some(None));
+        match (i == self.home, said) {
+            // (asked again by the next round, silent since the first)
+            (true, None) => self.out = false,
+            (true, Some(s)) => (self.asked, self.out, self.said) = (None, false, s),
+            (false, Some(Some((Some(to), term)))) if self.named.is_none_or(|n| n.1 < term) => {
+                self.named = Some((to, term))
+            }
+            _ => {}
+        }
+    }
+
+    /// Decide: the node to move to at `now`.
+    fn to(&self, now: i64) -> Option<usize> {
+        let (to, term) = self.named?;
+        let home = match self.asked {
+            Some(t) if now < t + ANSWERS => return None, // (it has time yet)
+            // (it named a better one than that before it fell silent: the other is behind)
+            Some(_) if self.said.is_some_and(|s| s.1 > term) => return None,
+            Some(_) => None,
+            None => self.said,
+        };
+        (to != self.home && leaves(home, term)).then_some(to)
+    }
+
+    /// When there is something to do though no node says a thing: the home's time to answer is
+    /// over, or the round is.
+    fn wake(&self, now: i64) -> i64 {
+        let silent = self.asked.map(|t| t + ANSWERS).filter(|&t| t > now);
+        silent.map_or(self.round, |t| t.min(self.round))
+    }
+}
+
+/// A move of an append's home: the node that is its home now, and the attempt started there.
+pub(super) type Moved = (usize, JoinHandle<Attempt>);
+
+/// Where an append hears of the moves of its home (`Follower::moves`).
 #[derive(Default)]
 pub(super) struct Desk {
     moved: parking_lot::Mutex<Vec<Moved>>,
     pub(super) bell: tokio::sync::Notify,
-    /// The append has its outcome: what is still out of it needs no other home.
-    settled: std::sync::atomic::AtomicBool,
+    /// The append has its outcome, or waits for no more than what is out: nothing of it is sent.
+    closed: AtomicBool,
 }
 
 impl Desk {
     /// The moves since the last call.
     pub(super) fn take(&self) -> Vec<Moved> {
         std::mem::take(&mut self.moved.lock())
+    }
+
+    /// No move is made of the append after this: the moves since the last `take`.
+    pub(super) fn close(&self) -> Vec<Moved> {
+        let mut moved = self.moved.lock();
+        self.closed.store(true, Ordering::Relaxed);
+        std::mem::take(&mut moved)
     }
 }
 
@@ -72,7 +183,7 @@ pub(super) struct Waits(pub(super) Arc<Desk>);
 
 impl Drop for Waits {
     fn drop(&mut self) {
-        self.0.settled.store(true, Ordering::Relaxed);
+        self.0.closed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -80,7 +191,9 @@ impl Drop for Waits {
 struct Out {
     desk: Arc<Desk>,
     body: Bytes,
-    since: tokio::time::Instant,
+    since: Instant,
+    /// It moved to another home.
+    moved: bool,
 }
 
 /// The appends a node has not answered, in the order they were queued for it.
@@ -95,7 +208,16 @@ impl Unanswered {
         let id = self.next;
         self.next += 1;
         let (desk, body, since) = (desk.clone(), body.clone(), crate::clock::tokio_now());
-        self.out.insert(id, Out { desk, body, since });
+        let moved = false;
+        self.out.insert(
+            id,
+            Out {
+                desk,
+                body,
+                since,
+                moved,
+            },
+        );
         id
     }
 
@@ -103,233 +225,285 @@ impl Unanswered {
         self.out.remove(&id);
     }
 
+    /// Those whose home this is, and whose outcome is waited for.
     fn waited_for(&self) -> impl Iterator<Item = &Out> {
-        (self.out.values()).filter(|o| !o.desk.settled.load(Ordering::Relaxed))
+        (self.out.values()).filter(|o| !o.moved && !o.desk.closed.load(Ordering::Relaxed))
     }
 
-    /// Whether `desk`'s append is one of them: if so it has waited from now on alone.
-    fn anew(&mut self, desk: &Arc<Desk>) -> bool {
-        let its = |o: &&mut Out| Arc::ptr_eq(&o.desk, desk);
-        let out = self.out.values_mut().find(its);
-        out.map(|o| o.since = crate::clock::tokio_now()).is_some()
+    /// Their home is another from now on: the desk and the body of each.
+    fn leave(&mut self) -> Vec<(Arc<Desk>, Bytes)> {
+        let left = self.waited_for().map(|o| (o.desk.clone(), o.body.clone()));
+        let left = left.collect();
+        self.out.values_mut().for_each(|o| o.moved = true);
+        left
     }
 
-    /// When the oldest append that is waited for was late, or will be.
-    fn late(&self) -> Option<tokio::time::Instant> {
-        self.waited_for()
-            .map(|o| late_at(o.since, o.body.len()))
-            .min()
+    /// Those of `desks` that are among them, each given its time there anew.
+    fn anew(&mut self, desks: &HashSet<*const Desk>) -> HashSet<*const Desk> {
+        let now = crate::clock::tokio_now();
+        let its = |o: &mut Out| {
+            let at = Arc::as_ptr(&o.desk);
+            desks.contains(&at).then(|| {
+                (o.since, o.moved) = (now, false);
+                at
+            })
+        };
+        self.out.values_mut().filter_map(its).collect()
     }
-}
 
-/// Sends the node `to` (`link`, over `c`) every append `from` has not answered, in their order,
-/// the very bytes, beside the attempts `from` still has: the first answer settles each, as with a
-/// hedge (client/MC_hedge). One on its way to `to` already is not sent it twice, and is given
-/// time there anew.
-fn carry(
-    from: &Link,
-    to: usize,
-    link: &Arc<Link>,
-    c: &Arc<RpcClient>,
-    window: usize,
-    timeout: Duration,
-) {
-    let left: Vec<_> = (from.unanswered.lock().waited_for())
-        .map(|o| (o.desk.clone(), o.body.clone()))
-        .collect();
-    for (desk, body) in left {
-        let there = link.unanswered.lock().anew(&desk);
-        let attempt = (!there).then(|| {
-            let answer = link.queue(c, body, window, timeout, &desk);
-            tokio::spawn(async move { Attempt::Ok(answer.await) })
-        });
-        desk.moved.lock().push((to, attempt));
-        desk.bell.notify_one();
+    /// When the oldest append that is waited for was late, or will be; and a body of theirs.
+    fn late(&self) -> Option<(Instant, Bytes)> {
+        let late = |o: &&Out| late_at(o.since, o.body.len());
+        let first = self.waited_for().min_by_key(late)?;
+        Some((late(&first), first.body.clone()))
     }
 }
 
-/// What the client knows of its home in a round of asking (the model's `home_said`).
+/// What a client moved off (`Link::left`): the connection it had, how much that had said, and when.
+pub(super) struct Left {
+    c: Weak<RpcClient>,
+    heard: u64,
+    at: Instant,
+}
+
+/// Follows the leader for one home (`MeshClient::follower`): what it needs of its client.
+pub(super) struct Follower {
+    pub(super) links: Arc<parking_lot::RwLock<Vec<Arc<Link>>>>,
+    pub(super) follow: Arc<Following>,
+    pub(super) token: String,
+    pub(super) timeout: Duration,
+    pub(super) window: usize,
+    pub(super) home: usize,
+}
+
+/// What the followers of one client share.
 #[derive(Default)]
-struct Home {
-    /// The oldest question it has not answered; answered since: None.
-    asked: Option<tokio::time::Instant>,
-    /// A question is on its way.
-    asking: bool,
-    said: Option<Follows>,
+pub(super) struct Following {
+    /// Until when no node is asked whom it follows: none names a leader.
+    leaderless: parking_lot::Mutex<Option<Instant>>,
+    /// Held by the one move at a time: a move holds two links.
+    moving: parking_lot::Mutex<()>,
 }
 
-impl Home {
-    /// What it says, if it is known by `now`: a home not heard in time says nothing.
-    fn known(&self, now: tokio::time::Instant) -> Option<Option<Follows>> {
-        match self.asked {
-            None => Some(self.said),
-            Some(t) => (now >= t + ANSWERS).then_some(None),
-        }
-    }
-}
-
-/// Clears `Link::asking` when the asking ends, however it does.
-struct Asking(Arc<Link>);
-
-impl Drop for Asking {
-    fn drop(&mut self) {
-        self.0.asking.store(false, Ordering::Release);
-    }
-}
-
-/// The asking of one home (`MeshClient::late`): what it needs of its client.
-struct Follower {
-    links: Arc<parking_lot::RwLock<Vec<Arc<Link>>>>,
-    leaderless: Arc<parking_lot::Mutex<Option<tokio::time::Instant>>>,
-    token: String,
-    timeout: Duration,
-    window: usize,
-    home: usize,
-    question: Bytes,
-    _asking: Asking,
-}
+/// A leader the client was not given stands for itself as this and its place among those
+/// (`Follower::ask_around`), until it is moved to.
+const STRANGER: usize = usize::MAX / 2;
 
 impl Follower {
-    fn link(&self, i: usize) -> Arc<Link> {
-        self.links.read()[i].clone()
-    }
-
-    /// The next node to ask beside the home, after `last`: in turn, those found down last.
-    fn other(&self, last: usize) -> Option<usize> {
-        let links = self.links.read();
-        let n = links.len();
-        let others = || {
-            (1..=n)
-                .map(|k| turn(last, k, n))
-                .filter(|&i| i != self.home)
-        };
-        let up = others().find(|&i| !links[i].failed());
-        up.or_else(|| others().next())
+    /// Watches the home's appends from here on, if nothing does yet: one task a link, not one an
+    /// append, while any is unanswered.
+    pub(super) fn watch(self, home: &Arc<Link>) {
+        if self.links.read().len() < 2 || home.watched.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let home = home.clone();
+        tokio::spawn(async move {
+            loop {
+                let first = {
+                    let out = home.unanswered.lock();
+                    let first = out.late();
+                    if first.is_none() {
+                        // (one queued after this finds it unwatched)
+                        home.watched.store(false, Ordering::Release);
+                    }
+                    first
+                };
+                let now = crate::clock::tokio_now();
+                match first {
+                    None => return,
+                    Some((late, _)) if late > now => tokio::time::sleep_until(late).await,
+                    Some((_, body)) => {
+                        if (*self.follow.leaderless.lock()).is_none_or(|t| now >= t) {
+                            self.ask_around(&home, &body).await;
+                        }
+                        tokio::time::sleep(LATE).await;
+                    }
+                }
+            }
+        });
     }
 
     /// Asks node `i` whom it follows, from now on: its answer, or None if it gives none.
-    fn ask(&self, i: usize) -> JoinHandle<(usize, Option<ControlResp>)> {
-        let (link, token, t) = (self.link(i), self.token.clone(), self.timeout);
-        let question = self.question.clone();
+    fn ask(&self, i: usize, question: &Bytes) -> JoinHandle<(usize, Option<ControlResp>)> {
+        let link = self.links.read()[i].clone();
+        let (token, t, question) = (self.token.clone(), self.timeout, question.clone());
         tokio::spawn(async move {
             let said = async {
                 let c = link.conn(&token, t, true).await?;
-                control_answer(link.ask(&c, Kind::Control, question, t).await?)
+                link.ask(&c, Kind::Control, question, t).await
             };
-            (i, said.await.ok())
+            // (an answer that says nothing of a leader, a refusal too, leaves the field out)
+            let none = ControlResp::Nodes {
+                nodes: vec![],
+                dedup: None,
+                earlier: 0,
+                follows: None,
+            };
+            (
+                i,
+                said.await.ok().map(|f| control_answer(f).unwrap_or(none)),
+            )
         })
     }
 
-    /// The leader node `i` names, and its term: by its index here (one the client was not given
-    /// is learnt). None: it follows nobody.
-    fn named(&self, i: usize, nodes: &[Member], f: Follows) -> Option<(usize, u64)> {
-        let m = nodes.iter().find(|m| Some(m.id) == f.leader)?;
-        let at = match m.addr.is_empty() {
-            true => i, // (the node itself, under its config's list)
-            false => index_of(&self.links, m.addr.parse().ok()?),
+    /// Whom node `i` says it follows (`Asking::said`): the leader by its index here, or by its
+    /// place among the `strangers`, the client was not given.
+    fn whom(&self, i: usize, r: ControlResp, strangers: &mut Vec<Addr>) -> Option<Said> {
+        let ControlResp::Nodes { nodes, follows, .. } = r else {
+            return None;
         };
+        let f = follows?;
+        let at = nodes.iter().find(|m| Some(m.id) == f.leader).and_then(|m| {
+            if m.addr.is_empty() {
+                return Some(i); // (the node itself, under its config's list)
+            }
+            let addr: Addr = m.addr.parse().ok()?;
+            let known = self.links.read().iter().position(|l| l.addr == addr);
+            known.or_else(|| {
+                let at = strangers.iter().position(|a| *a == addr);
+                Some(
+                    STRANGER
+                        + at.unwrap_or_else(|| {
+                            strangers.push(addr);
+                            strangers.len() - 1
+                        }),
+                )
+            })
+        });
         Some((at, f.term))
     }
 
-    async fn run(self) {
-        let home = self.link(self.home);
-        let mut asked = futures::stream::FuturesUnordered::new();
-        let mut at_home = Home::default();
-        // a node said that it follows a leader, or nobody: the cluster elects one; one beside the
-        // home said nothing of any
-        let (mut led, mut none) = (false, false);
-        let (mut other, mut pause) = (self.home, AGAIN);
+    /// Asks the home and the others whom they follow, a round at a time, until the home answers
+    /// its appends, or they moved, or no node names a leader. The nodes are asked of the stream of
+    /// an append of theirs (`body`), which the token may write.
+    async fn ask_around(&self, home: &Arc<Link>, body: &Bytes) {
+        let stream = Batch::stream_of(&body[1..]).and_then(|s| std::str::from_utf8(s).ok());
+        let stream = stream.unwrap_or_default().into();
+        let Ok(question) = serde_json::to_vec(&Control::Nodes { stream }) else {
+            return;
+        };
+        let question = Bytes::from(question);
+        let began = crate::clock::tokio_now();
+        let ms = |t: Instant| match t.checked_duration_since(began) {
+            Some(d) => d.as_millis() as i64,
+            None => -((began - t).as_millis() as i64),
+        };
+        let mut out =
+            futures::stream::FuturesUnordered::<JoinHandle<(usize, Option<ControlResp>)>>::new();
+        let (mut a, mut strangers) = (Asking::new(self.home), vec![]);
         loop {
             // (a whole round, so that whose answer comes first is no matter)
-            let now = crate::clock::tokio_now();
-            if none && !led {
-                *self.leaderless.lock() = Some(now + LEADERLESS);
+            let t = crate::clock::tokio_now();
+            if a.leaderless() {
+                *self.follow.leaderless.lock() = Some(t + LEADERLESS);
                 return;
             }
-            // Ask
-            let Some(late) = home.unanswered.lock().late().filter(|t| *t <= now) else {
-                return; // (the home answers its appends, or others have)
+            let late = home.unanswered.lock().late().map(|l| l.0);
+            let Some(late) = late.filter(|&l| l <= t) else {
+                // (the home answers its appends, or others have. What was asked is heard all the
+                // same, or a cluster that names no leader, slower than `LATE`, would be asked
+                // with every append)
+                if a.led || out.is_empty() {
+                    return;
+                }
+                tokio::select! {
+                    Some(Ok((i, r))) = out.next() => {
+                        a.said(i, r.map(|r| self.whom(i, r, &mut strangers)));
+                    }
+                    _ = tokio::time::sleep(LATE) => {}
+                }
+                continue;
             };
-            if !at_home.asking {
-                (at_home.asked, at_home.asking) = (at_home.asked.or(Some(now)), true);
-                asked.push(self.ask(self.home));
+            let links = self.links.read().clone();
+            let (ask_home, other) = a.next(ms(t), ms(late), links.len(), |i| !links[i].failed());
+            if ask_home {
+                out.push(self.ask(self.home, &question));
             }
-            // (what another said in a round before is old by now: this round's answers count)
-            let mut named = None::<(usize, u64)>;
-            let Some(next) = self.other(other) else {
-                return;
-            };
-            other = next;
-            asked.push(self.ask(other));
-            pause = again(now - late, pause);
-            let round = now + pause;
+            out.push(self.ask(other, &question));
             loop {
-                // Decide
-                let now = crate::clock::tokio_now();
-                if let (Some(said), Some((to, term))) = (at_home.known(now), named)
-                    && to != self.home
-                    && leaves(said, term)
-                    && self.moves(&home, to).await
+                if let Some(to) = a.to(ms(crate::clock::tokio_now()))
+                    && self.moves(home, to, &strangers).await
                 {
                     return;
                 }
-                let now = crate::clock::tokio_now();
-                if now >= round {
+                let now = ms(crate::clock::tokio_now());
+                if now >= a.round {
                     break;
                 }
-                let silent = at_home.asked.map(|t| t + ANSWERS).filter(|t| *t > now);
-                let wake = silent.map_or(round, |t| t.min(round));
-                let answer = tokio::select! {
-                    Some(r) = asked.next() => r,
-                    _ = tokio::time::sleep_until(wake) => continue,
-                };
-                let (i, said) = answer.expect("an asking ends");
-                let said = said.and_then(|r| match r {
-                    ControlResp::Nodes { nodes, follows, .. } => Some((nodes, follows)),
-                    _ => None,
-                });
-                led |= matches!(said, Some((_, Some(_))));
-                // HomeSays, OtherSays
-                match (i == self.home, said) {
-                    (true, None) => at_home.asking = false,
-                    (true, Some((_, follows))) => {
-                        at_home = Home {
-                            said: follows,
-                            ..Home::default()
-                        }
+                let wake = began + Duration::from_millis(a.wake(now) as u64);
+                tokio::select! {
+                    Some(Ok((i, r))) = out.next() => {
+                        a.said(i, r.map(|r| self.whom(i, r, &mut strangers)));
                     }
-                    (false, None) => {}
-                    (false, Some((nodes, Some(f)))) => {
-                        // (of all the others said, the newest: one behind names the leader before)
-                        let it = self.named(i, &nodes, f);
-                        named = it.into_iter().chain(named).max_by_key(|n| n.1);
-                    }
-                    (false, Some((_, None))) => none = true,
+                    _ = tokio::time::sleep_until(wake) => {}
                 }
             }
         }
     }
 
     /// The move (the model's Decide): node `to` is the home from now on, of every writer whose
-    /// home this was, and is sent what this one has not answered. Not to a node that was left
-    /// itself and has said nothing since (rule `heard`), nor to one that cannot be reached. Whether
-    /// the asking is over.
-    async fn moves(&self, home: &Link, to: usize) -> bool {
-        if home.unanswered.lock().late().is_none() {
-            return true; // (settled meanwhile: nothing to move for)
-        }
-        let link = self.link(to);
+    /// home this was, and is sent what this one has not answered, in its order, the very bytes,
+    /// beside the attempts this one still has: the first answer settles each, as with a hedge
+    /// (client/MC_hedge). Not to a node that was left itself and has said nothing since (rule
+    /// `heard`), nor to one that cannot be reached. Whether the asking is over.
+    async fn moves(&self, home: &Arc<Link>, to: usize, strangers: &[Addr]) -> bool {
+        let link = match to >= STRANGER {
+            true => Link::new(strangers[to - STRANGER].clone()),
+            false => self.links.read()[to].clone(),
+        };
         if link.left_silent() {
             return false;
         }
         // (not a dial's whole timeout: the home may answer meanwhile, or another be named)
-        let reached = tokio::time::timeout(SELDOM, link.conn(&self.token, self.timeout, true));
+        let soon = Duration::from_millis(SELDOM as u64);
+        let reached = tokio::time::timeout(soon, link.conn(&self.token, self.timeout, true));
         let Ok(Ok(c)) = reached.await else {
             return false;
         };
+        let to = match to >= STRANGER {
+            true => {
+                let mut links = self.links.write();
+                if links.iter().any(|l| l.addr == link.addr) {
+                    return false; // (learnt meanwhile: named again, by its index)
+                }
+                links.push(link.clone());
+                links.len() - 1
+            }
+            false => to,
+        };
+        // (both held, so that nothing queued meanwhile goes ahead of what moves, or stays behind:
+        // a writer's batches keep their order)
+        let _one = self.follow.moving.lock();
+        let _from = home.waiting.lock();
+        let mut there = link.waiting.lock();
+        let out = home.unanswered.lock().leave();
+        if out.is_empty() {
+            return true; // (settled meanwhile: nothing to move for)
+        }
         home.leave(to);
         link.moved.store(STAYS, Ordering::Release);
-        carry(home, to, &link, &c, self.window, self.timeout);
+        *link.left.lock() = None;
+        // (one on its way there already is not sent twice)
+        let desks = out.iter().map(|(d, _)| Arc::as_ptr(d)).collect();
+        let has = link.unanswered.lock().anew(&desks);
+        for (desk, body) in out {
+            let mut moved = desk.moved.lock();
+            if has.contains(&Arc::as_ptr(&desk)) || desk.closed.load(Ordering::Relaxed) {
+                continue;
+            }
+            let answer = link.push(&mut there, &c, body, self.window, self.timeout, &desk);
+            moved.push((to, tokio::spawn(async move { Attempt::Ok(answer.await) })));
+            desk.bell.notify_one();
+        }
+        drop(there);
+        Follower {
+            links: self.links.clone(),
+            follow: self.follow.clone(),
+            token: self.token.clone(),
+            home: to,
+            ..*self
+        }
+        .watch(&link);
         true
     }
 }
@@ -340,19 +514,31 @@ pub(super) const STAYS: usize = usize::MAX;
 impl Link {
     /// Its appends go to node `to` from now on.
     fn leave(&self, to: usize) {
-        let left = self.conn.lock().clone().map(|c| (c.heard(), c));
-        *self.left.lock() = left;
+        let left = |c: &Arc<RpcClient>| Left {
+            c: Arc::downgrade(c),
+            heard: c.heard(),
+            at: crate::clock::tokio_now(),
+        };
+        *self.left.lock() = self.conn.lock().as_ref().map(left);
         self.moved.store(to, Ordering::Release);
     }
 
     /// The client moved off this node, and has heard nothing from it since: it is no home again
     /// until then (rule `heard`). One whose connection went is dialled first, and its hello heard.
-    pub(super) fn left_silent(&self) -> bool {
+    fn left_silent(&self) -> bool {
         let left = self.left.lock();
-        left.as_ref().is_some_and(|(heard, c)| {
-            let same = |x: &Arc<RpcClient>| Arc::ptr_eq(x, c);
-            !c.is_closed() && c.heard() == *heard && self.conn.lock().as_ref().is_some_and(same)
+        left.as_ref().is_some_and(|l| {
+            let same = |x: &Arc<RpcClient>| {
+                std::ptr::eq(l.c.as_ptr(), Arc::as_ptr(x)) && x.heard() == l.heard && !x.is_closed()
+            };
+            self.conn.lock().as_ref().is_some_and(same)
         })
+    }
+
+    /// The client moved off this node a moment ago, and it says nothing: no append goes to it.
+    pub(super) fn shunned(&self) -> bool {
+        let at = self.left.lock().as_ref().map(|l| l.at);
+        at.is_some_and(|at| crate::clock::tokio_now() < at + SHUNNED) && self.left_silent()
     }
 }
 
@@ -371,34 +557,16 @@ impl MeshClient {
         i
     }
 
-    /// An append of `batch` is out late at node `home`: whom it and the others follow is asked,
-    /// once for all that waits there, and everything moves if they name another leader (`Follower`).
-    pub(super) fn late(&self, home: usize, batch: &Bytes) {
-        let link = self.links.read()[home].clone();
-        let leaderless = (*self.leaderless.lock()).is_some_and(|t| crate::clock::tokio_now() < t);
-        if self.node_count() < 2 || leaderless || link.asking.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let asking = Asking(link);
-        // (the nodes are asked of a stream the token may write)
-        let Ok(b) = Batch::parse(batch.clone()) else {
-            return;
-        };
-        let stream = b.id.log.stream.clone();
-        let Ok(question) = serde_json::to_vec(&Control::Nodes { stream }) else {
-            return;
-        };
-        let follower = Follower {
+    /// What follows the leader for the appends of node `home`.
+    pub(super) fn follower(&self, home: usize) -> Follower {
+        Follower {
             links: self.links.clone(),
-            leaderless: self.leaderless.clone(),
+            follow: self.follow.clone(),
             token: self.token.clone(),
             timeout: self.rpc_timeout,
             window: self.append_window,
             home,
-            question: question.into(),
-            _asking: asking,
-        };
-        tokio::spawn(follower.run());
+        }
     }
 }
 
@@ -429,6 +597,8 @@ mod model_follow {
         turn: u64,
         acks: Option<u64>,
         others_ack: bool,
+        /// How long (ms) every answer is on its way.
+        delay: u64,
     }
 
     impl World {
@@ -475,10 +645,26 @@ mod model_follow {
                 .collect()
         }
 
+        /// Notes a frame as it is read, in its order.
+        fn saw(&self, node: usize, f: &Frame) {
+            let parts = match f.kind {
+                Kind::Append => vec![f.body.clone()],
+                Kind::AppendMany => decode_append_many(f.body.clone()).unwrap(),
+                Kind::Control => {
+                    self.seen.lock().push((self.now(), node, None));
+                    return;
+                }
+                _ => return,
+            };
+            for p in parts {
+                let batch = decode_append(p).unwrap().1;
+                self.seen.lock().push((self.now(), node, Some(batch)));
+            }
+        }
+
         async fn answer(&self, node: usize, f: Frame) -> Option<Frame> {
             let t = self.now();
             if f.kind == Kind::Control {
-                self.seen.lock().push((t, node, None));
                 while self.world.is(node, self.now()).frozen {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
@@ -509,10 +695,6 @@ mod model_follow {
                 Kind::Append => vec![f.body],
                 _ => decode_append_many(f.body).unwrap(),
             };
-            for p in &parts {
-                let batch = decode_append(p.clone()).unwrap().1;
-                self.seen.lock().push((t, node, Some(batch)));
-            }
             let at = self.world.acks(node, t)?;
             tokio::time::sleep(Duration::from_millis(at - t)).await;
             let ack = Ack {
@@ -548,6 +730,7 @@ mod model_follow {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut r, &mut buf).await {
                         let (nodes, w) = (nodes.clone(), w.clone());
+                        nodes.saw(i, &f);
                         let answered = async move {
                             let said = match f.kind {
                                 Kind::Hello => {
@@ -556,6 +739,7 @@ mod model_follow {
                                 }
                                 _ => nodes.answer(i, f).await,
                             };
+                            tokio::time::sleep(Duration::from_millis(nodes.world.delay)).await;
                             let mut out = bytes::BytesMut::new();
                             let Some(said) = said else { return };
                             said.encode_into(&mut out);
@@ -614,6 +798,7 @@ mod model_follow {
             turn: 0,
             acks: None,
             others_ack: true,
+            delay: 0,
         }
     }
 
@@ -671,16 +856,13 @@ mod model_follow {
                     heard = true;
                     let f = w.is(i, t).follows;
                     led |= f.is_some();
+                    none |= f.is_none();
                     if i == home {
                         (home_asked, home_says) = (None, f);
-                    } else if let Some((l, term)) = f {
-                        if let Some(l) = l
-                            && named.is_none_or(|n| n.1 < term)
-                        {
-                            named = Some((l, term));
-                        }
-                    } else {
-                        none = true;
+                    } else if let Some((Some(l), term)) = f
+                        && named.is_none_or(|n| n.1 < term)
+                    {
+                        named = Some((l, term));
                     }
                 }
                 // Decide
@@ -693,6 +875,7 @@ mod model_follow {
                     && due
                     && to != home
                     && !left[to]
+                    && !(silent && home_says.is_some_and(|h| h.1 > term))
                     && (silent
                         || match home_says {
                             None | Some((None, _)) => true,
@@ -770,6 +953,7 @@ mod model_follow {
                 turn,
                 acks,
                 others_ack: false,
+                delay: 0,
             })
         })
     }
@@ -852,7 +1036,12 @@ mod model_follow {
     #[test]
     fn a_slow_leader_that_answers_keeps_its_appends() {
         paused().block_on(async {
-            let mut w = world(vec![FOLLOWS_0; 3]);
+            // (the others are behind: they name the leader of the term before)
+            let behind = Is {
+                frozen: false,
+                follows: Some((Some(2), 0)),
+            };
+            let mut w = world(vec![FOLLOWS_0, behind, behind]);
             w.acks = Some(74);
             let (nodes, client) = run(w).await;
             let r = client.append(0, &batch(0), 1).await.unwrap();
@@ -873,19 +1062,193 @@ mod model_follow {
                 frozen,
                 follows: None,
             };
-            let mut w = world(vec![none(true), none(false), none(false)]);
-            w.acks = Some(9_000);
-            let (nodes, client) = run(w).await;
-            let r = client.append(0, &batch(0), 1).await.unwrap();
-            assert_eq!((r.node, r.attempts), (0, 1));
-            let _ =
-                tokio::time::timeout(Duration::from_millis(900), client.append(0, &batch(1), 1))
-                    .await;
-            assert_eq!(nodes.asked().len(), 2, "{:?}", nodes.asked());
-            // (and is asked again after it: its nodes may elect one by then)
-            tokio::time::sleep(LEADERLESS).await;
-            assert_eq!(nodes.asked().len(), 2);
+            let (nodes, client) = run(world(vec![none(true), none(false), none(false)])).await;
+            for (seq, asked) in [(0, 2), (1, 2), (2, 4)] {
+                let b = batch(seq);
+                let late = client.append(0, &b, 1);
+                let r = tokio::time::timeout(Duration::from_millis(900), late).await;
+                assert!(r.is_err(), "{r:?}");
+                assert_eq!(nodes.asked().len(), asked, "{:?}", nodes.asked());
+                if seq == 1 {
+                    // (asked again after it: its nodes may elect one by then)
+                    tokio::time::sleep(LEADERLESS).await;
+                }
+            }
+            assert_eq!([nodes.sent(1), nodes.sent(2)].concat(), [] as [Bytes; 0]);
         });
+    }
+
+    /// Why: a cluster with no leader that is slow to answer, by more than an append is given, was
+    /// asked anew with every append of a writer that sends one at a time: what it says is heard,
+    /// though the append it was asked for is acknowledged first.
+    #[test]
+    fn a_far_cluster_that_names_no_leader_is_asked_once_not_with_every_append() {
+        paused().block_on(async {
+            let none = Is {
+                frozen: false,
+                follows: None,
+            };
+            let mut w = world(vec![none; 3]);
+            (w.acks, w.delay) = (Some(0), 70);
+            let (nodes, client) = run(w).await;
+            for seq in 0..20 {
+                client.append(0, &batch(seq), 1).await.unwrap();
+            }
+            assert!(nodes.asked().len() <= 4, "{:?}", nodes.asked());
+        });
+    }
+
+    /// Why: a refusal says that nothing of the batch is stored, and a producer sends its events
+    /// again. One that comes from the home as the append moves must wait for the copy the move
+    /// sent: whichever says it is stored is believed, and none that began is left out.
+    #[test]
+    fn a_refusal_as_the_append_moves_waits_for_the_copy_the_move_sent() {
+        paused().block_on(async {
+            let (_, client) = run(world(vec![FOLLOWS_0; 2])).await;
+            let ack = |status| Ack {
+                status,
+                copies: 1,
+                nodes: vec![],
+                crc: 0,
+            };
+            for copy in [AckStatus::Ok, AckStatus::Rejected] {
+                let desk = Arc::<Desk>::default();
+                let at_home = desk.clone();
+                // (the move is made just before the home's answer is taken)
+                let answer = tokio::spawn(async move {
+                    let copy = async move {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(Ok(ack(copy)))
+                    };
+                    at_home.moved.lock().push((1, tokio::spawn(copy)));
+                    Ok(Ok(ack(AckStatus::Rejected)))
+                });
+                let first = Some(Started {
+                    node: 0,
+                    answer,
+                    desk: desk.clone(),
+                });
+                let b = batch(0);
+                let r = client.append_started(&[0, 1], &b, 1, first).await.0;
+                match copy {
+                    AckStatus::Ok => assert_eq!(r.unwrap().node, 1),
+                    _ => assert!(r.unwrap_err().is::<Refused>()),
+                }
+                // (and nothing moves once the append is told its outcome)
+                assert!(desk.closed.load(Ordering::Relaxed));
+            }
+        });
+    }
+
+    /// Why: a writer's batches reach the new home in their order, those it sends as they move too:
+    /// one that overtook the others would wait there for them, and one left behind for a second
+    /// round of asking.
+    #[test]
+    fn appends_sent_as_the_others_move_keep_their_order_and_none_stays_behind() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let new = Is {
+                frozen: false,
+                follows: Some((Some(1), 2)),
+            };
+            let frozen = Is {
+                frozen: true,
+                ..FOLLOWS_0
+            };
+            let (nodes, client) = run(world(vec![frozen, new, new])).await;
+            let (mut out, mut batches) = (vec![], vec![]);
+            let began = crate::clock::now();
+            while crate::clock::now() - began < Duration::from_millis(300) {
+                let b = batch(batches.len() as u64);
+                batches.push(b.clone());
+                let first = client.start_append(&[0, 1, 2], &b, 1).await;
+                assert!(first.is_some());
+                let client = client.clone();
+                out.push(tokio::spawn(async move {
+                    client.append_started(&[0, 1, 2], &b, 1, first).await.0
+                }));
+                if batches.len().is_multiple_of(8) {
+                    tokio::time::sleep(Duration::from_micros(300)).await;
+                }
+            }
+            for a in out {
+                assert_eq!(a.await.unwrap().unwrap().node, 1);
+            }
+            assert!(crate::clock::now() - began < Duration::from_millis(1200));
+            assert!(nodes.sent(1) == batches, "out of order, or not all");
+        });
+    }
+
+    /// Why: a node that names a leader at one unknown address after another must not grow the
+    /// client's list of nodes, which every append falls back on.
+    #[test]
+    fn a_leader_that_cannot_be_reached_is_not_learnt() {
+        paused().block_on(async {
+            let frozen = Is {
+                frozen: true,
+                ..FOLLOWS_0
+            };
+            let away = Is {
+                frozen: false,
+                follows: Some((Some(3), 2)),
+            };
+            let (nodes, _) = run(world(vec![frozen, away, away, away])).await;
+            // (a port that nothing listens on)
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let gone = format!("tcp://{}", l.local_addr().unwrap());
+            drop(l);
+            let three = nodes.addrs.lock()[..3].to_vec();
+            nodes.addrs.lock()[3] = gone.parse().unwrap();
+            let mut client = MeshClient::new(three, String::new()).unwrap();
+            Arc::get_mut(&mut client).unwrap().hedge_after = Duration::from_secs(60);
+            let b = batch(0);
+            let late = client.append(0, &b, 1);
+            let _ = tokio::time::timeout(Duration::from_millis(900), late).await;
+            assert!(nodes.asked().len() > 4);
+            assert_eq!(client.node_count(), 3);
+        });
+    }
+
+    /// Why: every SDK takes the same steps: whom it asks and when, and when it moves, on the
+    /// shared runs of clients/conformance/follow.json.
+    #[test]
+    fn asking_takes_the_steps_every_sdk_takes() {
+        let runs = include_str!("../../../../clients/conformance/follow.json");
+        let runs: Vec<serde_json::Value> = serde_json::from_str(runs).unwrap();
+        let int = |v: &serde_json::Value| v.as_i64().unwrap();
+        for r in &runs {
+            let mut a = Asking::new(int(&r["home"]) as usize);
+            for s in r["steps"].as_array().unwrap() {
+                let (at, name) = (int(&s["at"]), format!("{}, {s}", r["name"]));
+                if let Some(late) = s.get("late") {
+                    let (home, other) = a.next(at, int(late), int(&r["nodes"]) as usize, |_| true);
+                    let asks: Vec<_> = home.then_some(a.home).into_iter().chain([other]).collect();
+                    assert_eq!(serde_json::json!(asks), s["ask"], "{name}");
+                }
+                if let Some(said) = s.get("said").and_then(|s| s.as_array()) {
+                    let says = match &said[1..] {
+                        [] => None,
+                        [_] => Some(None),
+                        [l, term] => Some(Some((
+                            l.as_u64().map(|l| l as usize),
+                            term.as_u64().unwrap(),
+                        ))),
+                        _ => unreachable!(),
+                    };
+                    a.said(int(&said[0]) as usize, says);
+                }
+                let to = s.get("to").and_then(|t| t.as_u64()).map(|t| t as usize);
+                assert_eq!(a.to(at), to, "{name}");
+                if let Some(wake) = s.get("wake") {
+                    assert_eq!(a.wake(at), int(wake), "{name}");
+                }
+                assert_eq!(a.leaderless(), s.get("leaderless").is_some(), "{name}");
+            }
+        }
     }
 
     /// Why: a large append is on its way for longer: its bytes at 4 MB/s are its own time, not
@@ -934,7 +1297,7 @@ mod proofs {
     fn a_home_is_left_exactly_when_it_says_nothing_follows_nobody_or_an_older_term() {
         let (leader, its, term): (Option<u32>, u64, u64) = kani::any();
         assert!(leaves(None, term));
-        let left = leaves(Some(Follows { leader, term: its }), term);
+        let left = leaves(Some((leader.map(|l| l as usize), its)), term);
         assert_eq!(left, leader.is_none() || its < term);
     }
 }

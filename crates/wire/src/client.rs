@@ -35,13 +35,12 @@ struct Link {
     /// Held from taking a frame's appends off `waiting` until the frame is on the connection's
     /// way out: frames leave in the order their appends waited, whichever sender takes them.
     sending: tokio::sync::Mutex<()>,
-    /// The appends it has not answered, a round of asking whom it follows under way for them, the
-    /// node they and those after them went to if the client moved off this one, and how much it
-    /// had said by then (`follow`).
+    /// The appends it has not answered, whether they are watched, the node they and those after
+    /// them went to if the client moved off this one, and what it had said by then (`follow`).
     unanswered: parking_lot::Mutex<follow::Unanswered>,
-    asking: std::sync::atomic::AtomicBool,
+    watched: std::sync::atomic::AtomicBool,
     moved: std::sync::atomic::AtomicUsize,
-    left: parking_lot::Mutex<Option<(u64, Arc<RpcClient>)>>,
+    left: parking_lot::Mutex<Option<follow::Left>>,
 }
 
 /// An append waiting for its frame: its body (`encode_append`), and where its answer goes.
@@ -61,16 +60,16 @@ impl Link {
             waiting: Default::default(),
             sending: Default::default(),
             unanswered: Default::default(),
-            asking: Default::default(),
+            watched: Default::default(),
             moved: follow::STAYS.into(),
             left: Default::default(),
         })
     }
 
     /// Whether an append passes this node over: it failed (`failed`), or the client moved off it
-    /// and it has said nothing since.
+    /// a moment ago and it says nothing (`shunned`).
     fn passed_over(&self) -> bool {
-        self.failed() || self.left_silent()
+        self.failed() || self.shunned()
     }
 
     /// Whether a request that may go to any node passes this one over: it failed a moment
@@ -113,23 +112,11 @@ impl Link {
         dialled
     }
 
-    /// An append's answer from the node over `c`: in the next `Kind::AppendMany` frame to it,
-    /// with every append waiting when that frame goes, at most `window` frames unanswered
-    /// (crates/models/src/append_many.rs); alone, as an `Append`, with a window of 0.
-    async fn append(
-        self: &Arc<Self>,
-        c: &Arc<RpcClient>,
-        body: Bytes,
-        window: usize,
-        timeout: Duration,
-        desk: &Arc<follow::Desk>,
-    ) -> Result<Ack> {
-        self.queue(c, body, window, timeout, desk).await
-    }
-
-    /// `append`, its batch in the next frame to the node from now, behind what waits already
-    /// (not when the answer is first polled): appends queued in an order leave in it. It is one of
-    /// the node's unanswered until the answer comes; `desk` is where a move of them goes.
+    /// An append's answer from the node over `c`: its batch in the next `Kind::AppendMany` frame
+    /// to it from now, behind what waits already (not when the answer is first polled: appends
+    /// queued in an order leave in it), at most `window` frames unanswered
+    /// (crates/models/src/append_many.rs); alone, as an `Append`, with a window of 0. None: the
+    /// client moved off the node meanwhile (`shunned`).
     fn queue(
         self: &Arc<Self>,
         c: &Arc<RpcClient>,
@@ -137,11 +124,26 @@ impl Link {
         window: usize,
         timeout: Duration,
         desk: &Arc<follow::Desk>,
+    ) -> Option<futures::future::BoxFuture<'static, Result<Ack>>> {
+        let mut waiting = self.waiting.lock();
+        (!self.shunned()).then(|| self.push(&mut waiting, c, body, window, timeout, desk))
+    }
+
+    /// `queue`, `g` its `waiting` held. The append is one of the node's unanswered until the answer
+    /// comes; `desk` is where a move of them goes.
+    fn push(
+        self: &Arc<Self>,
+        g: &mut (Vec<Waiting>, usize),
+        c: &Arc<RpcClient>,
+        body: Bytes,
+        window: usize,
+        timeout: Duration,
+        desk: &Arc<follow::Desk>,
     ) -> futures::future::BoxFuture<'static, Result<Ack>> {
+        let id = self.unanswered.lock().sent(desk, &body);
         if window == 0 {
             let t = crate::rpc::deadline(timeout, body.len());
             let (link, c) = (self.clone(), c.clone());
-            let id = self.unanswered.lock().sent(desk, &body);
             return Box::pin(async move {
                 let sent = crate::clock::tokio_now();
                 let a = ack_of(link.ask(&c, Kind::Append, body, t).await);
@@ -151,15 +153,9 @@ impl Link {
             });
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (start, id) = {
-            let mut g = self.waiting.lock();
-            let id = self.unanswered.lock().sent(desk, &body);
-            g.0.push((body, tx));
-            let start = g.1 < window;
-            g.1 += start as usize;
-            (start, id)
-        };
-        if start {
+        g.0.push((body, tx));
+        if g.1 < window {
+            g.1 += 1;
             let (link, c) = (self.clone(), c.clone());
             tokio::spawn(async move { link.send_waiting(c, timeout).await });
         }
@@ -346,14 +342,15 @@ fn ack_of(answer: Result<Frame>) -> Result<Ack> {
 /// marked down by it (`Link::ask`), and a late ack that says what became of the batch tells the link its round trip.
 async fn attempt(
     link: Arc<Link>,
-    token: String,
-    timeout: Duration,
+    node: follow::Follower,
     body: Bytes,
-    window: usize,
     desk: Arc<follow::Desk>,
 ) -> std::result::Result<Result<Ack>, anyhow::Error> {
-    let c = link.conn(&token, timeout, true).await?;
-    Ok(link.append(&c, body, window, timeout, &desk).await)
+    let c = link.conn(&node.token, node.timeout, true).await?;
+    let answer = link.queue(&c, body, node.window, node.timeout, &desk);
+    let answer = answer.with_context(|| format!("{} was left", link.addr))?;
+    node.watch(&link);
+    Ok(answer.await)
 }
 
 /// An append's first attempt, sent (`MeshClient::start_append`): its node, and its answer.
@@ -395,22 +392,12 @@ fn settled(
     (r, stored)
 }
 
-/// `MeshClient::node_at` of the client's `links`.
-fn index_of(links: &parking_lot::RwLock<Vec<Arc<Link>>>, addr: Addr) -> usize {
-    let mut links = links.write();
-    let at = links.iter().position(|l| l.addr == addr);
-    at.unwrap_or_else(|| {
-        links.push(Link::new(addr));
-        links.len() - 1
-    })
-}
-
 pub struct MeshClient {
     /// The nodes the client was given, then those it learned of (`nodes_of`): a node keeps
     /// its index.
     links: Arc<parking_lot::RwLock<Vec<Arc<Link>>>>,
-    /// Until when no node is asked whom it follows: one said that it follows no leader (`follow`).
-    leaderless: Arc<parking_lot::Mutex<Option<tokio::time::Instant>>>,
+    /// What follows the leader the nodes name, where they do (`follow`).
+    follow: Arc<follow::Following>,
     token: String,
     /// A request is given this, and its bytes at 4 MB/s on top (`rpc::deadline`), as a node
     /// gives its peers.
@@ -440,7 +427,7 @@ impl MeshClient {
             links: Arc::new(parking_lot::RwLock::new(
                 nodes.into_iter().map(Link::new).collect(),
             )),
-            leaderless: Default::default(),
+            follow: Default::default(),
             token,
             rpc_timeout: Duration::from_millis(1500),
             append_deadline: Duration::from_secs(30),
@@ -455,7 +442,12 @@ impl MeshClient {
 
     /// The index of the node at `addr`: one the client has, or a new one.
     pub fn node_at(&self, addr: Addr) -> usize {
-        index_of(&self.links, addr)
+        let mut links = self.links.write();
+        let at = links.iter().position(|l| l.addr == addr);
+        at.unwrap_or_else(|| {
+            links.push(Link::new(addr));
+            links.len() - 1
+        })
     }
 
     /// The stream's nodes, in the order a request for it tries them, as the first node that
@@ -811,23 +803,37 @@ impl MeshClient {
         batch: &Bytes,
         copies: u8,
     ) -> Option<Started> {
-        let i = self.home(*nodes.first()?);
-        let link = self.links.read().get(i)?.clone();
-        if link.passed_over() {
-            return None;
+        loop {
+            let i = self.home(*nodes.first()?);
+            let link = self.links.read().get(i)?.clone();
+            if link.passed_over() {
+                return None;
+            }
+            let c = link.conn(&self.token, self.rpc_timeout, true).await.ok()?;
+            // (None: left as this began, and the home is another, or passed over)
+            let first = self.started(i, &link, &c, batch, copies);
+            if first.is_some() {
+                return first;
+            }
         }
-        let c = link.conn(&self.token, self.rpc_timeout, true).await.ok()?;
-        Some(self.started(i, &link, &c, batch, copies))
     }
 
     /// `start_append` on the connection its node has open, without waiting: None if there is
     /// none (`append_started` sends it then). A batch let go where nothing may wait (a held one,
     /// `Producer`'s `launch`) is queued so, in its place.
     pub fn try_start_append(&self, nodes: &[usize], batch: &Bytes, copies: u8) -> Option<Started> {
-        let i = self.home(*nodes.first()?);
-        let link = self.links.read().get(i)?.clone();
-        let c = (!link.passed_over()).then(|| link.conn.lock().clone())??;
-        (!c.is_closed()).then(|| self.started(i, &link, &c, batch, copies))
+        loop {
+            let i = self.home(*nodes.first()?);
+            let link = self.links.read().get(i)?.clone();
+            let c = (!link.passed_over()).then(|| link.conn.lock().clone())??;
+            if c.is_closed() {
+                return None;
+            }
+            let first = self.started(i, &link, &c, batch, copies);
+            if first.is_some() {
+                return first;
+            }
+        }
     }
 
     fn started(
@@ -837,16 +843,19 @@ impl MeshClient {
         c: &Arc<RpcClient>,
         batch: &Bytes,
         copies: u8,
-    ) -> Started {
+    ) -> Option<Started> {
         let body = encode_append(copies, batch);
         let desk = Arc::<follow::Desk>::default();
-        let answer = link.queue(c, body, self.append_window, self.rpc_timeout, &desk);
+        let answer = link.queue(c, body, self.append_window, self.rpc_timeout, &desk)?;
+        if !link.watched.load(Ordering::Acquire) {
+            self.follower(i).watch(link);
+        }
         let answer = tokio::spawn(async move { Attempt::Ok(answer.await) });
-        Started {
+        Some(Started {
             node: i,
             answer,
             desk,
-        }
+        })
     }
 
     /// `append_to`, its first attempt `first` (`start_append`) already sent. With it, whether a
@@ -906,11 +915,13 @@ impl MeshClient {
         let n = self.node_count();
         // the first is the home of `nodes`' first: the leader its appends moved to, if they did
         let first_at = |i: &usize| self.home(*i);
-        let mut home = (first.as_ref().map(|f| f.node)).or(nodes.first().map(first_at));
+        let home = (first.as_ref().map(|f| f.node)).or(nodes.first().map(first_at));
         let mut order: Vec<usize> = home.into_iter().collect();
         order.extend(nodes.iter().filter(|&&i| Some(i) != home));
         let among = order.len();
         order.extend((0..n).filter(|i| Some(*i) != home && !nodes.contains(i)));
+        // (each of them sent it, whatever others a move sent it to)
+        let all = |busy: &[usize]| order.iter().all(|i| busy.contains(i));
         let body = encode_append(copies, batch);
         // (in a round the next node is asked before the caller's wait ends, however slow this
         // one is known to be)
@@ -932,10 +943,10 @@ impl MeshClient {
         // the attempts in flight, each at its node (`busy`; with `once_each`, every node sent
         // the batch), and when the newest one is hedged
         let (mut busy, mut hedge) = (vec![], None);
-        // where a move of its home leaves the attempts it started, and when the home is late to
-        // answer and asked whom it follows (`follow`)
+        // where a move of its home leaves the attempt it started, and the home it last moved to
+        // (`follow`)
         let desk = follow::Waits(first.as_ref().map(|f| f.desk.clone()).unwrap_or_default());
-        let mut late = first.is_some().then(|| follow::late_at(start, body.len()));
+        let mut moved = None;
         // (sent already: in flight at its node, hedged as any first attempt)
         if let Some(Started { node, answer, .. }) = first {
             let link = self.links.read()[node].clone();
@@ -947,22 +958,12 @@ impl MeshClient {
         loop {
             let now = crate::clock::tokio_now();
             for (i, a) in desk.0.take() {
-                (home, late) = (Some(i), Some(follow::late_at(now, body.len())));
-                if let Some(a) = a {
-                    attempts += 1;
-                    flying.push(fly(i, a));
-                    busy.push(i);
-                }
+                attempts += 1;
+                flying.push(fly(i, a));
+                busy.push(i);
+                moved = Some(i);
             }
-            let stop = refused.is_some() || old.is_some();
-            if stop {
-                late = None;
-            }
-            if let (Some(i), true) = (home, late.is_some_and(|t| now >= t)) {
-                self.late(i, batch);
-                late = Some(follow::late_at(now, 0));
-            }
-            if stop {
+            if refused.is_some() || old.is_some() {
                 hedge = None; // (the attempts in flight are waited for, up to the deadline)
             } else if flying.is_empty() || hedge.is_some_and(|t| now >= t) {
                 hedge = None;
@@ -984,17 +985,13 @@ impl MeshClient {
                         continue;
                     }
                     hedge = Some(now + hedge_of(&link));
-                    if flying.is_empty() {
-                        (home, late) = (Some(i), Some(follow::late_at(now, body.len())));
-                    }
-                    let (token, t, w) = (self.token.clone(), self.rpc_timeout, self.append_window);
-                    let a = attempt(link, token, t, body.clone(), w, desk.0.clone());
+                    let a = attempt(link, self.follower(i), body.clone(), desk.0.clone());
                     flying.push(fly(i, tokio::spawn(a)));
                     busy.push(i);
                     break;
                 }
                 // (a round asks the nodes it passed over too, once they are up)
-                if once_each && hedge.is_none() && busy.len() < order.len() {
+                if once_each && hedge.is_none() && !all(&busy) {
                     hedge = Some(now + Duration::from_millis(50));
                 }
             }
@@ -1009,8 +1006,7 @@ impl MeshClient {
             // rpc_timeout past it: given up on there, the outcome unknown, model `Deadline`)
             // (the time left, not `start` plus the deadline, which a `Duration::MAX` overflows)
             let left = deadline.saturating_sub(now - start);
-            let next = hedge.into_iter().chain(late).min();
-            let wait = next.map_or(left, |t| left.min(t.saturating_duration_since(now)));
+            let wait = hedge.map_or(left, |t| left.min(t - now));
             let (i, r) = tokio::select! {
                 r = flying.next() => r,
                 _ = desk.0.bell.notified() => continue,
@@ -1030,6 +1026,7 @@ impl MeshClient {
                 // (a node that cannot be reached was not sent the batch)
                 Err(e) => (last_err, failed) = (e.to_string(), failed + 1),
                 Ok(Ok(ack)) if ack.is_success() => {
+                    flying.extend(desk.0.close().into_iter().map(|(i, a)| fly(i, a)));
                     return Ok(Receipt {
                         ack,
                         node: i,
@@ -1042,7 +1039,16 @@ impl MeshClient {
                 Ok(Ok(ack)) => (last_err, unknown, failed) = (format!("{ack:?}"), true, failed + 1),
                 Ok(Err(e)) => (last_err, unknown, failed) = (e.to_string(), true, failed + 1),
             }
+            if refused.is_some() || old.is_some() {
+                // (an attempt a move began may store it: it is one of those waited for, and no
+                // other begins)
+                flying.extend(desk.0.close().into_iter().map(|(i, a)| fly(i, a)));
+            }
             if !flying.is_empty() {
+                // (the home it moved to did not settle it, and the one it left may never answer)
+                if moved == Some(i) && hedge.is_none() {
+                    hedge = Some(crate::clock::tokio_now() + Duration::from_millis(50));
+                }
                 continue;
             }
             if let Some(e) = old {
@@ -1061,7 +1067,7 @@ impl MeshClient {
                 }
                 return Err(Refused(ack).into());
             }
-            let round_done = once_each && busy.len() >= order.len();
+            let round_done = once_each && all(&busy);
             if round_done || crate::clock::tokio_now() - start > deadline {
                 bail!("append outcome unknown after {attempts} attempts: {last_err}");
             }
