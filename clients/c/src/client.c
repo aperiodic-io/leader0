@@ -621,6 +621,32 @@ l0_status l0_append(l0_client *c, const char *stream, const char *writer, uint64
     return st;
 }
 
+/* a batch to retry: its index, and the index of the first batch of its log */
+typedef struct retry {
+    const l0_batch_in *b;
+    size_t i, log;
+} retry;
+
+static int by_log(const l0_batch_in *a, const l0_batch_in *b) {
+    int d = strcmp(a->stream, b->stream);
+    if (!d) d = strcmp(a->writer, b->writer);
+    return d ? d : (a->epoch > b->epoch) - (a->epoch < b->epoch);
+}
+
+/* by place in the log, then as listed */
+static int by_seq(const retry *x, const retry *y) {
+    int d = (x->b->first_seq > y->b->first_seq) - (x->b->first_seq < y->b->first_seq);
+    return d ? d : (x->i > y->i) - (x->i < y->i);
+}
+static int by_log_name(const void *x, const void *y) {
+    int d = by_log(((const retry *)x)->b, ((const retry *)y)->b);
+    return d ? d : by_seq(x, y);
+}
+static int by_listed(const void *x, const void *y) {
+    const retry *a = x, *b = y;
+    return a->log != b->log ? (a->log > b->log) - (a->log < b->log) : by_seq(a, b);
+}
+
 l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec codec, uint8_t copies) {
     c->err[0] = 0;
     if (!batches && n) return L0_INVALID;
@@ -655,7 +681,10 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
      * an ack each, in order (crates/models/src/append_many.rs) */
     buf frame = {0}, resp = {0};
     size_t *sent_to = calloc(n ? n : 1, sizeof *sent_to);
-    if (!sent_to) {
+    retry *left = calloc(n ? n : 1, sizeof *left); /* (now: after the sends it could say nothing) */
+    if (!sent_to || !left) {
+        free(sent_to);
+        free(left);
         for (size_t i = 0; i < n; i++) buf_free(&bodies[i]);
         free(bodies);
         free(t);
@@ -701,13 +730,26 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
             }
         }
     }
-    /* what did not settle there, alone, from the next node */
+    /* what did not settle there, alone, from the next node: the logs as the caller first names
+     * them, each in sequence order, for one behind another of its log is acked only once that
+     * one is stored */
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!done[i]) left[k++] = (retry){&batches[i], i, i};
+    if (k) qsort(left, k, sizeof *left, by_log_name);
+    for (size_t j = 1; j < k; j++)
+        if (!by_log(left[j].b, left[j - 1].b) && left[j - 1].log < left[j].log) left[j].log = left[j - 1].log;
+    /* (a log's lowest index, carried back over what was before it) */
+    for (size_t j = k; j-- > 1;)
+        if (!by_log(left[j].b, left[j - 1].b)) left[j - 1].log = left[j].log;
+    if (k) qsort(left, k, sizeof *left, by_listed);
+    for (size_t j = 0; j < k; j++) {
+        size_t i = left[j].i, home = l0_preferred(c, batches[i].stream);
+        batches[i].status = append_from(c, after_node(c, home, sent_to[i]), &bodies[i], &t[i], deadline, home);
+    }
+    free(left);
     l0_status first = L0_OK;
     for (size_t i = 0; i < n; i++) {
-        if (!done[i]) {
-            size_t home = l0_preferred(c, batches[i].stream);
-            batches[i].status = append_from(c, after_node(c, home, sent_to[i]), &bodies[i], &t[i], deadline, home);
-        }
         if (batches[i].status && !first) first = batches[i].status;
         buf_free(&bodies[i]);
     }

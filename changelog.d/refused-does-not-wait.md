@@ -1,0 +1,1 @@
+- A Rust or Go producer whose batch is refused no longer waits for the answers to the younger batches of that epoch, which are refused with it, before it goes on in the new one, unless those batches carry dedup ids. In Rust, one late ack raises the delay before an append is hedged to a second node by an eighth at most.

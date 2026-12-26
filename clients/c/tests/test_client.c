@@ -372,6 +372,41 @@ static action many_ok_then_unknown(fake *f, uint8_t kind, const uint8_t *b, size
     return REPLY;
 }
 
+/* a log's batches, one event each: one behind a gap is answered unknown till it is filled */
+static action gap_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    if (kind == K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
+    *rk = K_ACK;
+    if (kind == K_APPEND_MANY) {
+        ack(out, 3);
+        ack(out, 3);
+        return REPLY;
+    }
+    l0_batch batch;
+    CHECK(l0_batch_decode(b + 1, n - 1, &batch) == L0_OK);
+    bool next = batch.first_seq <= (uint64_t)f->state;
+    if (next && batch.first_seq == (uint64_t)f->state) f->state++;
+    l0_batch_free(&batch);
+    ack(out, next ? 0 : 3);
+    return REPLY;
+}
+
+/* writer "a" is stuck; any other is taken at its fourth try alone */
+static action stuck_a_node(fake *f, uint8_t kind, const uint8_t *b, size_t n, uint8_t *rk, buf *out) {
+    if (kind == K_CONTROL) return acks_ok(f, kind, b, n, rk, out);
+    *rk = K_ACK;
+    if (kind == K_APPEND_MANY) {
+        ack(out, 3);
+        ack(out, 3);
+        return REPLY;
+    }
+    l0_batch batch;
+    CHECK(l0_batch_decode(b + 1, n - 1, &batch) == L0_OK);
+    bool stuck = strcmp(batch.writer, "a") == 0;
+    l0_batch_free(&batch);
+    ack(out, !stuck && ++f->state > 3 ? 0 : 3);
+    return REPLY;
+}
+
 static void append_many(void) {
     fake *fs[2] = {fake_new(many_ok_then_unknown), fake_new(acks_ok)};
     l0_client *c = client_of(fs, 2, 500, 5000);
@@ -398,6 +433,23 @@ static void append_many(void) {
     /* (one ack for two appends: refused whole, each retried) */
     CHECK(l0_append_many(c, two, 2, L0_CODEC_NONE, 0) == L0_OK);
     CHECK(bad[1]->appends == 2);
+    l0_close(c);
+
+    /* what did not settle is retried in each log's sequence order, not the caller's: a later
+     * batch retried first would use the deadline up while the one before it is never sent */
+    fake *gap[2] = {fake_new(gap_node), fake_new(gap_node)};
+    c = client_of(gap, 1, 500, 2000);
+    l0_batch_in back[2] = {{s0, "g", 1, 1, &EV, 1, L0_OK}, {s0, "g", 1, 0, &EV, 1, L0_OK}};
+    CHECK(l0_append_many(c, back, 2, L0_CODEC_NONE, 0) == L0_OK);
+    l0_close(c);
+
+    /* logs are retried in the caller's order: one stuck, sorted ahead by its name, would use
+     * the shared deadline up before a log listed first is tried again */
+    fake *stuck[1] = {fake_new(stuck_a_node)};
+    c = client_of(stuck, 1, 500, 2000);
+    l0_batch_in zs[2] = {{s0, "z", 1, 0, &EV, 1, L0_OK}, {s0, "a", 1, 5, &EV, 1, L0_OK}};
+    CHECK(l0_append_many(c, zs, 2, L0_CODEC_NONE, 0) == L0_OUTCOME_UNKNOWN);
+    CHECK(zs[0].status == L0_OK && zs[1].status == L0_OUTCOME_UNKNOWN);
     l0_close(c);
 
     /* the acks of a node before peer protocol 12, and of one of it, in one frame and alone */

@@ -1667,8 +1667,10 @@ type Producer struct {
 // gate counts a producer's appends unanswered (CoalesceAt), shared with their goroutines, and
 // holds the batch Flush fills meanwhile, sent once fewer are unanswered (Producer.hold).
 type gate struct {
-	mu    sync.Mutex
-	busy  int
+	mu   sync.Mutex
+	busy int
+	// refusals so far: an answer to a send of before one counts for nothing (leaveEpoch)
+	epoch int
 	held  *held
 	acked bool // an append was, since the producer last asked where its stream is
 	// the node its batches go to first (`at`, for preferred node `home`), kept while any is
@@ -1703,37 +1705,39 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 	if home := node % len(cl.addrs); g.busy == 0 || g.home != home {
 		g.home, g.at = home, cl.from(home)
 	}
-	at := g.at
+	at, epoch := g.at, g.epoch
 	g.busy++
 	if g.appendFn != nil {
-		go func() { g.answered(cl, g.appendFn(b), ch) }()
+		go func() { g.answered(cl, epoch, g.appendFn(b), ch) }()
 		return
 	}
 	start := time.Now()
 	queued := cl.queueNow(at, encodeAppend(copies, b), func(a answer) {
 		t := tries{attempt: 1}
 		if done, err := t.settle(a.f, a.err); done {
-			g.answered(cl, err, ch)
+			g.answered(cl, epoch, err, ch)
 			return
 		}
-		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, &a), ch) }()
+		go func() { g.answered(cl, epoch, cl.appendQueued(cl.ctx, start, node, at, b, copies, &a), ch) }()
 	})
 	if !queued {
 		// (no open link: each goes by its own goroutine, in no order: to the node that has taken one
 		// in the preferred one's place, if one has, so a busy producer leaves a node it cannot reach)
 		g.at = cl.from(g.home)
 		at := g.at
-		go func() { g.answered(cl, cl.appendQueued(cl.ctx, start, node, at, b, copies, nil), ch) }()
+		go func() { g.answered(cl, epoch, cl.appendQueued(cl.ctx, start, node, at, b, copies, nil), ch) }()
 	}
 }
 
 // answered takes an append's outcome: one fewer unanswered, the batch held sent if that leaves
 // fewer than CoalesceAt, and the outcome told.
-func (g *gate) answered(cl *Client, err error, ch chan error) {
+func (g *gate) answered(cl *Client, epoch int, err error, ch chan error) {
 	g.mu.Lock()
 	g.acked = g.acked || err == nil
-	if g.busy--; g.busy < CoalesceAt {
-		g.launch(cl)
+	if epoch == g.epoch {
+		if g.busy--; g.busy < CoalesceAt {
+			g.launch(cl)
+		}
 	}
 	g.mu.Unlock()
 	ch <- err
@@ -2077,7 +2081,25 @@ func (p *Producer) finish(err error) (bool, error) {
 	p.log.Epoch = nextEpoch(epochNow(), p.log.Epoch, 0)
 	p.nextSeq = 0
 	p.unsure = errors.Is(err, ErrOutcomeUnknown)
+	p.leaveEpoch()
 	return true, err
+}
+
+// leaveEpoch, after a refusal: the younger batches of its epoch are told refused without their
+// answers (a node answers a batch behind a gap only once the gap is filled), the one held is
+// never sent, and what is unanswered holds no batch of the next epoch back. Not while one
+// carries dedup ids: the producer waits for their answers, as before.
+func (p *Producer) leaveEpoch() {
+	if slices.ContainsFunc(p.inFlight, func(f flight) bool { return len(f.ids) > 0 }) {
+		return
+	}
+	p.gate.mu.Lock()
+	p.gate.epoch++
+	p.gate.busy, p.gate.held = 0, nil
+	p.gate.mu.Unlock()
+	for i := range p.inFlight {
+		p.inFlight[i].ack, p.inFlight[i].held = given, nil
+	}
 }
 
 // pastFence moves an epoch begun at a refusal by a node's fence (p.fenced) past the newest
