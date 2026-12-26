@@ -155,10 +155,9 @@ repository.** There is no second repository, and none is planned here.
 
 **What crosses the line today**, besides the adapters' own dependencies:
 
-- `crates/acceptance` depends on `leader0-kafka`, and its suite has `kafka.feature`.
-  The steps and the feature go to `apps/acceptance` (PR 7, while it is still
-  `crates/acceptance-agents`), as `kafka-listener`: that crate has a `kafka.feature` already, for
-  the gateway's door.
+- `crates/acceptance` depended on `leader0-kafka` for the listener's steps and scenarios. PR 7
+  moved them to `crates/acceptance-agents` (`features/cluster/kafka-listener.feature`; that
+  crate's `kafka.feature` is the gateway's door), from where they go to `apps/acceptance`.
 - `fuzz/` has a target for the Kafka listener. The target and its seeds go to `apps/fuzz`, a
   workspace of its own as `fuzz/` is, which `apps.yml` runs. Else each change of the node would
   build the listener.
@@ -616,7 +615,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 4 | `test(testkit): start a node process for a test`, used by `kafka` and `router`: built, in `crates/testkit` until PR 9 | M | | 6-10 | |
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products): built | L | | 12-20 | 4 |
 | 6 | `feat(gateway-community): start the dev node as a process` | M | | 6-10 | 4 |
-| 7 | `test(acceptance): take the Kafka steps out of Core's World` | S | 800 | 3-5 | |
+| 7 | `test(acceptance): take the Kafka steps out of Core's World`: built | S | 800 | 3-5 | |
 | 8 | `ci: teach the gates a second workspace` | M | | 6-10 | |
 | 9 | `build: give the adapters a workspace of their own`, with its check and its two workflows | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |
 | | **Move 1** | | | | |

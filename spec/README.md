@@ -5854,7 +5854,7 @@ headers and longer strings are the props' and the fuzz target's. The fuzz target
 bytes as all of these, and checks that a record set or an envelope that reads encodes again to
 the same records.
 
-**Real processes.** `features/kafka.feature` (`@kafka @core`): 20 scenarios against
+**Real processes.** `features/cluster/kafka-listener.feature` (`@cluster @kafka`, the agents' suite): 20 scenarios against
 `leader0-node` and `leader0-kafka`, with rskafka and raw frames: records byte for byte across the
 listener's restart and a node down, each codec and a damaged batch of each, committed offsets
 across a node's stop and the listener's restart, sign-in refusals, two listeners' prefixes
