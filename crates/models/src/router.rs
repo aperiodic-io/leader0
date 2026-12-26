@@ -63,8 +63,9 @@
 //!   generation is refused. Off: a worker mid-send across a rewind commits past what the rewind
 //!   owes (`RewindResends`).
 //! - `ask_again`: a commit whose answer is lost is asked for again, till it is answered, the
-//!   lease is another's or it was refused too often (`REFUSALS`). Off: the worker starts again from the group's position, which may be
-//!   past a span that it delivered and never counted (`DeliveredIsCounted`).
+//!   lease is another's or it was refused too often (`REFUSALS`). Off: the worker starts again
+//!   from the group's position, which may be past a span that it delivered and never counted
+//!   (`DeliveredIsCounted`).
 //! - `count_expired`: spans retention cut under a cursor are counted expired for the
 //!   destination. Off: skipped silently (`CommitNeverPassesUndelivered`).
 

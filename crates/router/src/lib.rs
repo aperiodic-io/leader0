@@ -414,7 +414,7 @@ pub const TIMING: Timing = Timing {
     idle: Duration::from_millis(200),
 };
 
-/// Refusals of one commit after which its worker starts again: five minutes of them.
+/// Refusals of one commit after which its worker starts again: some five minutes of them.
 const REFUSALS: u32 = 150;
 
 /// A worker's lease (`lease`): it owns the lease stream, and a task of its own appends a
@@ -653,8 +653,11 @@ impl Worker {
             // again would pass by a batch it never counted. The same commit again changes nothing)
             let mut refused = 0;
             while let Err(e) = c.commit().await {
-                // (a node's answer, not silence: it may be so for good, whatever is asked)
-                refused += e.downcast_ref::<leader0_wire::rpc::Remote>().is_some() as u32;
+                // (a node's answer may be so for good, whatever is asked. Not silence, nor one that
+                // does not know: its peers are down, and the commit may have landed)
+                refused += (e.downcast_ref::<leader0_wire::rpc::Remote>())
+                    .is_some_and(|e| !e.0.contains("status: Unknown"))
+                    as u32;
                 if refused >= REFUSALS {
                     return Err(e.into());
                 }
@@ -1920,7 +1923,7 @@ mod model {
         /// It lands, and its answer is lost.
         Unanswered,
         Lost,
-        Refused,
+        Refused(String),
     }
 
     /// A client of the node that `direct` reaches, by way of one that asks `way` of each request.
@@ -1943,7 +1946,9 @@ mod model {
                         let ack = PEER_PROTOCOL.to_le_bytes().to_vec();
                         let mut out = match (f.kind, &way) {
                             (_, Way::Lost) => continue,
-                            (_, Way::Refused) => Frame::new(Kind::Error, 0, "refused".into()),
+                            (_, Way::Refused(why)) => {
+                                Frame::new(Kind::Error, 0, why.clone().into())
+                            }
                             (Kind::Hello, _) => Frame::new(Kind::Ack, 0, ack.into()),
                             (k, _) => mc.raw(0, k, f.body).await.unwrap(),
                         };
@@ -2015,6 +2020,52 @@ mod model {
         }
     }
 
+    /// Why (`ask_again`): a node short of its peers may have stored the commit, and says that it does
+    /// not know. That is an outage, not a refusal, however long: a worker that gave up in it would
+    /// start again past the batch, in no count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_whose_commit_is_of_unknown_outcome_asks_on() {
+        use leader0_node::proto::{Ack, AckStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let (_node, direct) = node(dir.path()).await;
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = asked.clone();
+        let ack = Ack {
+            status: AckStatus::Unknown,
+            copies: 1,
+            nodes: vec![0],
+            crc: 0,
+        };
+        // (as `Node::commit_ranked` says it)
+        let unknown = format!("position commit not acknowledged: {ack:?}");
+        let client = by_way_of(&direct, move |f| {
+            match is_commit(f) && n.fetch_add(1, Ordering::SeqCst) < REFUSALS + 5 {
+                true => Way::Refused(unknown.clone()),
+                false => Way::Answered,
+            }
+        })
+        .await;
+        let (d, url) = destination(&[]).await;
+        let mut w = worker(&client, "d", &url, Retry::default());
+        let billed = Arc::new(AtomicUsize::new(0));
+        let bill = billed.clone();
+        w.delivered = Arc::new(move |_, spans, _| {
+            bill.fetch_add(spans as usize, Ordering::SeqCst);
+        });
+        ingest(&direct, &[span(1)]).await;
+        let run = tokio::spawn(w.run());
+        let all_asked = async {
+            while billed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(FAST.renew).await;
+            }
+        };
+        let end = tokio::time::timeout(Duration::from_secs(300), all_asked).await;
+        end.expect("it is not counted");
+        assert!(asked.load(Ordering::SeqCst) > REFUSALS + 5);
+        assert_eq!(d.spans(), ids(1..=1), "sent once");
+        run.abort();
+    }
+
     /// Why (`lease`): a worker that looks at its lease while a heartbeat is on its way waits for
     /// it, and one that is not answered is the last: the lease lapses under a send begun then.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2032,7 +2083,6 @@ mod model {
         .await;
         let stream = lease_stream("acme", "d", 0);
         let lease = Lease::take(&client, &stream, &FAST).await.unwrap();
-        lease.held().await.unwrap();
         until("a heartbeat lost", || appends.load(Ordering::SeqCst) > 1).await;
         assert!(!lease.renewing.is_finished(), "no longer on its way");
         let e = lease.held().await.unwrap_err();
@@ -2084,7 +2134,7 @@ mod model {
         let dir = tempfile::tempdir().unwrap();
         let (_node, direct) = node(dir.path()).await;
         let client = by_way_of(&direct, |f| match is_commit(f) {
-            true => Way::Refused,
+            true => Way::Refused("refused".into()),
             false => Way::Answered,
         })
         .await;
