@@ -406,7 +406,8 @@ impl Router {
                 for landed in [false, true] {
                     let mut ns = *s;
                     ns.faults += 1;
-                    ns.excuse = true;
+                    // (asked again, it is sent no second time)
+                    ns.excuse |= !self.ask_again;
                     if landed {
                         self.commit(&mut ns, w, d, to);
                     }
@@ -718,7 +719,7 @@ mod tests {
             let r = (c.run)();
             assert_eq!(r.violated, c.expect, "{}", c.name);
             if c.name == "router/MC_router" {
-                assert_eq!(r.distinct, 4351590, "{}: the states it reaches", c.name);
+                assert_eq!(r.distinct, 4334470, "{}: the states it reaches", c.name);
             }
         }
     }
