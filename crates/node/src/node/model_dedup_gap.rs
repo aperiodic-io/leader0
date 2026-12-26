@@ -244,8 +244,9 @@ async fn a_follower_arriving_after_a_new_epoch() {
     let node = Node::open(config(d.path())).await.unwrap();
     let x = queue(&node, keyed("p", 2, 0, b"x"));
     let y = queue(&node, keyed("p", 1, 1, b"y"));
-    acknowledge(&node, x).await;
+    // (y before x: the new epoch has arrived and is not stored yet)
     acknowledge(&node, y).await;
+    acknowledge(&node, x).await;
     append(&node, keyed("p", 2, 1, b"y")).await;
     assert_eq!(read(&node), [b"x".to_vec(), b"y".to_vec()]);
 }

@@ -5410,8 +5410,8 @@ and `readable_only` (option A: a batch's ids recorded only once it is readable).
 Option A breaks dedup between two feeds whenever a pipelined batch is stored before the one ahead
 of it, so the code takes B. A node writes a batch in two steps, and a refused batch's
 follower keeps its dedup ids until it is settled (`claim_left`, `LocalNode::confirm`;
-`model_dedup_gap`'s two follower tests). `OneCopy` is not checked under `split`: two feeds'
-copies both still being written are both kept. **At the code:** `Store::stranded_by` (the writer's older logs in RAM
+`model_dedup_gap`'s two follower tests). There is no `Q` under `split`: two feeds' copies both
+still being written are both kept. **At the code:** `Store::stranded_by` (the writer's older logs in RAM
 with a gap, when a batch's epoch is newer than any its writer has a durable batch of here) and
 `LocalNode::release_stranded` (their batches past the gap leave the window, `Streams::release`),
 from `begin_local` and `Node::replicate`, before the batch is stored, once per writer epoch (the
@@ -5442,9 +5442,9 @@ after a second failover (dedup across nodes is best effort already: an earlier c
 SDK's consumers apply, drops it on read). The scenario's stranded copy depends on timing (the
 revocation reaching a node between a batch and the one after it): it asserts some events were
 refused, and failed on the code before in the runs made. A writer's retired log (out of RAM) keeps
-its stranded batches' ids till the window ends (`Limitation:` in `stranded_by`). A batch confirmed while the batch before it is still
-being written, once its writer's newer epoch has arrived, claims nothing though it may yet be
-read: a later copy of its events is stored again. An event told
+its stranded batches' ids till the window ends (`Limitation:` in `stranded_by`). A batch confirmed past a gap once its writer's newer epoch
+has arrived claims nothing, though the gap may yet fill (the batch before it still being written,
+late, or repaired): a later copy of its events is stored again. An event told
 outcome unknown is unchanged: its copy may be read already, so sending it again may store it twice.
 
 ## Deterministic simulation: `private:tenant-suite/tests/sim.rs`
