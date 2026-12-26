@@ -252,6 +252,7 @@ impl<T: AsyncRead + Unpin> Reader<T> {
     }
 
     /// The body, whole and no more than `max` bytes, or an error.
+    #[cfg(any(test, feature = "fuzz"))]
     pub(crate) async fn body(&mut self, framing: Framing, max: u64) -> Result<Bytes, String> {
         let mut out = BytesMut::new();
         self.body_into(framing, max, &mut out).await?;
