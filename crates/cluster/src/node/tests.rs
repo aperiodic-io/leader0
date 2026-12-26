@@ -9984,6 +9984,47 @@ mod model_dedup_gap {
         Batch::encode_keyed(&log, seq, &[(seq, key, &b"v"[..])]).unwrap()
     }
 
+    /// Why: as below, by the time the copy is stored: the ids are released before it is, or
+    /// the writer's resend, taken meanwhile, meets them still held.
+    #[tokio::test] // (one thread: the copy's store cannot run ahead of the poll)
+    async fn a_resend_taken_while_a_new_epoch_s_copy_is_being_stored_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = leader0_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.dedup_window_ms = Some(300_000);
+        let node = Node::open(c).await.unwrap();
+        assert!(node.append(1, keyed(1, 1, b"y")).await.is_success());
+        // the newer epoch's copy, stopped where it first waits
+        let mut copy = std::pin::pin!(node.replicate(keyed(2, 0, b"x"), true, (1, 0), None));
+        assert!(futures::poll!(copy.as_mut()).is_pending());
+        assert!(node.append(1, keyed(2, 1, b"y")).await.is_success());
+        assert_eq!(copy.await.status, AckStatus::Ok);
+        let (bs, _) = (node.local.store.read_cursor("s", &Cursor::new(), 1 << 20)).unwrap();
+        let read: Vec<Vec<u8>> = (bs.into_iter().map(|b| Batch::parse(b).unwrap()))
+            .flat_map(|b| b.keys().flatten().map(<[u8]>::to_vec).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(read, [b"x".to_vec(), b"y".to_vec()]);
+    }
+
+    /// Why: as below, where the writer's newer epoch reaches the node by repair alone.
+    #[cfg(feature = "enterprise")] // (a cluster: the Community build runs one node)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_epoch_that_came_by_repair_releases_as_one_appended() {
+        let (_dir, nodes, _) =
+            super::props_relay::two_with(|c| c.dedup_window_ms = Some(300_000)).await;
+        let (node, peer) = (&nodes[0], &nodes[1]);
+        assert!(node.append(1, keyed(1, 1, b"y")).await.is_success());
+        // x reaches the peer alone, and this node by repair
+        let x = Batch::parse(keyed(2, 0, b"x")).unwrap();
+        peer.local.store_local(&x, false).await.unwrap();
+        assert_eq!(node.repair_pass().await, (1, vec![]));
+        assert!(node.append(1, keyed(2, 1, b"y")).await.is_success());
+        let (bs, _) = (node.local.store.read_cursor("s", &Cursor::new(), 1 << 20)).unwrap();
+        let read: Vec<Vec<u8>> = (bs.into_iter().map(|b| Batch::parse(b).unwrap()))
+            .flat_map(|b| b.keys().flatten().map(<[u8]>::to_vec).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(read, [b"x".to_vec(), b"y".to_vec()]);
+    }
+
     /// Why: an event acked and never read is lost. The replica recorded the stranded `y`'s id;
     /// the writer's epoch 2 reached it as a copy, then the writer's resend of `y` in epoch 2
     /// came to it as their origin: dropped as a duplicate of the copy no reader reads.
@@ -10120,7 +10161,7 @@ mod props_relay {
         two_with(|_| {}).await
     }
 
-    async fn two_with(
+    pub(super) async fn two_with(
         with: impl Fn(&mut NodeConfig),
     ) -> (tempfile::TempDir, Vec<Arc<Node>>, Vec<std::net::SocketAddr>) {
         let dir = tempfile::tempdir().unwrap();

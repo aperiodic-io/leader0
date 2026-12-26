@@ -95,6 +95,16 @@ impl<A: Addon> LocalNode<A> {
         }
     }
 
+    /// Before a batch of `log` is stored that no `begin_local` queued (a replica's copy,
+    /// repair's): if its epoch is newer here, what its writer's older epochs left past their
+    /// gaps is released, in one step under the dedup lock (the DedupGap model's `release`).
+    fn release_for(&self, log: &LogId) {
+        if let Some(d) = self.dedup.as_ref().filter(|_| !self.compacts(&log.stream)) {
+            let mut d = d.lock();
+            self.release_stranded(&mut d, &log.stream, self.store.stranded_by(log));
+        }
+    }
+
     /// The ids of the batches past these gaps (`Store::stranded_by`) leave the window: a resend
     /// of their events under the same ids is no duplicate of a copy no reader reads (the
     /// DedupGap model's `release`).
@@ -267,6 +277,7 @@ impl<A: Addon> LocalNode<A> {
             };
             match reserved {
                 Reserve::New => {
+                    self.release_for(&batch.id.log);
                     return match self.wal.append(batch.clone()).await {
                         Ok(lsn) => {
                             self.durable(batch, lsn);

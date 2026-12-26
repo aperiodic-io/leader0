@@ -32,6 +32,12 @@
 //! - `claim_left`, `defer` (with `split`): when a refused batch's follower keeps its ids until
 //!   it is settled; `claim_left` is the code's (`Store::stranded`), `defer` was tried.
 //!
+//! - `every_path`, `before_store` (with `split`): the release is made by every path that stores a
+//!   batch of a newer epoch, repair's too, and in one step before the batch is stored. The code:
+//!   `LocalNode::release_for` in `store_unexpired`, and `begin_local`. Off: an epoch counts as
+//!   arrived with nothing released (`every_path`), or with the release still to come
+//!   (`before_store`).
+//!
 //! `own`: the refusal is of the first batch alone (too large, say), not of its epoch.
 //!
 //! Checks: `OneCopy` (no event read twice), `AckedAreRead` (once nothing moves, every event
@@ -95,6 +101,8 @@ pub(crate) struct DedupGap {
     claim_left: bool,
     defer: bool,
     own: bool,
+    every_path: bool,
+    before_store: bool,
 }
 
 /// `P`'s ids claimed past the gaps of its epochs below `epoch` leave the window.
@@ -260,7 +268,9 @@ impl Model for DedupGap {
             }
             let mut ns = *s;
             if self.release && !(self.split && ns.released) {
-                release_below(&mut ns, e);
+                if e == 0 || (self.every_path && self.before_store) {
+                    release_below(&mut ns, e);
+                }
                 ns.released = self.split && e > 0 && !(self.defer && ns.writing & 0b111 != 0);
             }
             let readable = (f.seq as usize) <= contiguous(&ns.slots[e]);
@@ -283,6 +293,9 @@ impl Model for DedupGap {
             let mut ns = *s;
             ns.writing &= !bit(e, seq);
             ns.flight[i].as_mut().unwrap().outcome = OK;
+            if !self.before_store && self.every_path {
+                release_below(&mut ns, e);
+            }
             let left = ns.released && e == 0 && seq >= durable(&ns, e);
             let k = f.ev as usize;
             if self.claim_left && left && ns.window[k] == 1 + (e * SEQS + seq) as u8 {
@@ -357,6 +370,8 @@ fn run_claimed(for_good: bool) -> crate::checker::CheckResult {
         claim_left: false,
         defer: false,
         own: false,
+        every_path: true,
+        before_store: true,
     })
 }
 
@@ -372,6 +387,25 @@ fn run_split(claim_left: bool, defer: bool, own: bool) -> crate::checker::CheckR
         claim_left,
         defer,
         own,
+        every_path: true,
+        before_store: true,
+    })
+}
+
+/// `claim_left`, a rule of the release turned off.
+fn run_release(every_path: bool, before_store: bool) -> crate::checker::CheckResult {
+    check_safety(&DedupGap {
+        release: true,
+        readable_only: false,
+        for_good: false,
+        dead: 0,
+        acked_only: true,
+        split: true,
+        claim_left: true,
+        defer: false,
+        own: false,
+        every_path,
+        before_store,
     })
 }
 
@@ -391,6 +425,8 @@ fn run_dead(
         claim_left: false,
         defer: false,
         own: false,
+        every_path: true,
+        before_store: true,
     })
 }
 
@@ -447,6 +483,12 @@ pub fn cases() -> Vec<Case> {
         }),
         case("dedup/MC_gap_split_defer", Some("AckedAreRead"), || {
             run_split(false, true, true)
+        }),
+        case("dedup/MC_gap_split_one_path", Some("AckedAreRead"), || {
+            run_release(false, true)
+        }),
+        case("dedup/MC_gap_split_late", Some("AckedAreRead"), || {
+            run_release(true, false)
         }),
         case("dedup/MC_gap_split_claim_left", None, || {
             run_split(true, false, false)
