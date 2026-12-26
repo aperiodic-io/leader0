@@ -2032,7 +2032,8 @@ impl<T: Transform> Producer<T> {
                 };
                 // (the first attempt is the home: `append_to` tries in this order)
                 self.tries = tries(&its_nodes, to.0, mc.node_count());
-                if self.home != Some(to) {
+                // (or the nodes name no leader any more, and its appends had moved)
+                if self.home != Some(to) || (!mc.leads() && self.route.node() != to.0) {
                     self.route = mc.new_home(to.0);
                 }
                 to

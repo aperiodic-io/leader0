@@ -211,6 +211,11 @@ impl Waits {
         self.desk.bell.notified().await
     }
 
+    /// Waits for `t`, or for an attempt that its home starts before that.
+    pub(super) async fn sent_or(&self, t: Duration) {
+        let _ = tokio::time::timeout(t, self.sent()).await;
+    }
+
     /// An attempt its home began.
     #[cfg(test)]
     pub(super) fn give(&self, node: usize, attempt: tokio::task::JoinHandle<Attempt>) {
@@ -255,6 +260,14 @@ impl Following {
         match follows {
             true => g.0 = now,
             false => g.1 = now,
+        }
+    }
+
+    /// A node refused to say: it has nothing to say of a leader, unless some node ever had.
+    fn refused(&self) {
+        let mut g = self.said.lock();
+        if g.0.is_none() {
+            g.1 = Some(crate::clock::tokio_now());
         }
     }
 
@@ -340,18 +353,23 @@ impl Follower {
 
     /// Dials the home, `count` as it is counted, for what is due there.
     async fn dial(self, home: Arc<Home>, count: u64) {
-        let (link, rest) = {
-            let mut g = home.0.lock();
-            (g.link.clone(), g.rest.take())
+        let its = |home: &Arc<Home>| {
+            let g = home.0.lock();
+            (g.count == count).then(|| (g.link.clone(), g.rest)) // (None: left meanwhile)
+        };
+        let Some((link, rest)) = its(&home) else {
+            return;
         };
         if let Some(t) = rest {
             tokio::time::sleep(t).await;
         }
-        let c = link.conn(&self.token, self.timeout, false).await;
+        // (one that waits for another's dial goes by that one's end)
+        let c = (link.conn_unless(&self.token, self.timeout, |before, now| before != now)).await;
         let mut g = home.0.lock();
         if g.count != count {
-            return; // (left meanwhile)
+            return;
         }
+        g.rest = None;
         g.dials = false;
         match c {
             Ok(_) => {}
@@ -526,8 +544,10 @@ impl Follower {
             let silent = a.silent_at().filter(|&t| t > ms(now));
             let silent = silent.map(|t| began + Duration::from_millis(t.max(0) as u64));
             tokio::select! {
-                Some(Ok((i, asked, Some(said)))) = out.next() => {
-                    a.said(i, asked, ms(crate::clock::tokio_now()), said);
+                Some(r) = out.next() => {
+                    if let Ok((i, asked, Some(said))) = r {
+                        a.said(i, asked, ms(crate::clock::tokio_now()), said);
+                    }
                 }
                 _ = more.notified() => {}
                 _ = tokio::time::sleep_until(silent.map_or(round, |t| t.min(round))) => {}
@@ -543,7 +563,10 @@ impl Follower {
         let answer = link.ask(&c, Kind::Control, question, self.timeout).await;
         match control_answer(answer.ok()?) {
             Ok(ControlResp::Nodes { nodes, follows, .. }) => Some(self.whom(i, &nodes, follows)),
-            _ => Some(Some((None, 0))),
+            _ => {
+                self.follow.refused();
+                Some(Some((None, 0)))
+            }
         }
     }
 
@@ -551,30 +574,42 @@ impl Follower {
     pub(super) fn whom(&self, i: usize, nodes: &[Member], f: Option<Follows>) -> Option<Said> {
         self.follow.heard(f.is_some());
         let f = f?;
-        // (by its id: a node may be known here by another address than the others have)
+        let at: Vec<_> = nodes.iter().map(|m| self.member(i, m)).collect();
+        let leader = nodes.iter().position(|m| Some(m.id) == f.leader);
+        let leader = leader.and_then(|k| at[k]);
+        Some((leader, f.term))
+    }
+
+    /// Where node `m` is here, as node `i` has it, learnt if it is new; None: its address does not
+    /// read. By its id: a node may be known here by another address than the others have. One that
+    /// is not connected there may have moved, and is looked for at the address it has now.
+    pub(super) fn member(&self, i: usize, m: &Member) -> Option<usize> {
         let mut links = self.links.write();
-        for m in nodes {
-            let known = match m.addr.is_empty() {
-                true => Some(i), // (the node itself)
-                false => {
-                    (m.addr.parse().ok()).and_then(|a: Addr| links.iter().position(|l| l.addr == a))
-                }
-            };
-            if let Some(at) = known {
-                let _ = links[at].id.set(m.id);
+        let addr = m.addr.parse::<Addr>().ok();
+        let known = links.iter().position(|l| *l.id.lock() == Some(m.id));
+        let known =
+            known.filter(|&k| links[k].live().is_some() || Some(&links[k].addr) == addr.as_ref());
+        let at = match (m.addr.is_empty(), known) {
+            (true, _) => i, // (the node itself)
+            (_, Some(k)) => k,
+            _ => {
+                let addr = addr?;
+                let at = links.iter().position(|l| l.addr == addr);
+                at.unwrap_or_else(|| {
+                    links.push(Link::new(addr));
+                    links.len() - 1
+                })
+            }
+        };
+        for (k, l) in links.iter().enumerate() {
+            let mut id = l.id.lock();
+            match k == at {
+                true => *id = Some(m.id),
+                false if *id == Some(m.id) => *id = None,
+                false => {}
             }
         }
-        let leader = f.leader.and_then(|id| {
-            let known = links.iter().position(|l| l.id.get() == Some(&id));
-            known.or_else(|| {
-                let m = nodes.iter().find(|m| m.id == id)?;
-                let link = Link::new(m.addr.parse().ok()?);
-                let _ = link.id.set(id);
-                links.push(link);
-                Some(links.len() - 1)
-            })
-        });
-        Some((leader, f.term))
+        Some(at)
     }
 }
 
@@ -717,6 +752,8 @@ mod model_follow {
         slow: AtomicU64,
         /// What it answers an append it does not store with: cut off, or refusing.
         says: parking_lot::Mutex<Option<AckStatus>>,
+        /// Refuses to say whom it follows.
+        refuses: AtomicBool,
         sent: parking_lot::Mutex<Vec<(u64, u64)>>,
         asked: AtomicU64,
     }
@@ -769,6 +806,7 @@ mod model_follow {
 
         async fn serve(self: Arc<Cluster>, i: usize, s: tokio::net::TcpStream) {
             let node = self.nodes[i].clone();
+            s.set_nodelay(true).unwrap();
             let (mut r, w) = s.into_split();
             let w = Arc::new(tokio::sync::Mutex::new(w));
             let mut buf = bytes::BytesMut::new();
@@ -789,7 +827,10 @@ mod model_follow {
                     }
                     Kind::Control => {
                         node.asked.fetch_add(1, Ordering::Relaxed);
-                        (Kind::ControlResp, self.names(i), 0)
+                        match node.refuses.load(Ordering::Relaxed) {
+                            true => (Kind::Error, Bytes::from_static(b"no"), 0),
+                            false => (Kind::ControlResp, self.names(i), 0),
+                        }
                     }
                     _ => {
                         let parts = match f.kind {
@@ -873,6 +914,10 @@ mod model_follow {
             let asked = self.nodes.iter().map(|n| n.asked.load(Ordering::Relaxed));
             asked.sum()
         }
+    }
+
+    fn frozen_addr() -> Addr {
+        "tcp://127.0.0.1:1".parse().unwrap()
     }
 
     fn batch(writer: u64, seq: u64) -> Bytes {
@@ -1028,6 +1073,94 @@ mod model_follow {
         });
     }
 
+    /// Why (Once): another node that is down answers nothing at once, and that must not keep the
+    /// home's own answer from being heard: a home that works would be left.
+    #[test]
+    fn a_node_that_is_down_does_not_have_a_slow_home_left() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.new_home(1); // (node 1 follows node 0; node 2 is down)
+            set(&k.nodes[2].dead);
+            ms(5).await;
+            k.nodes[1].slow.store(600, Ordering::Relaxed);
+            let (_, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!((r.unwrap().node, home.node()), (1, 1));
+            assert_eq!(k.sent(0), []);
+        });
+    }
+
+    /// Why: a node that takes a dial and says nothing holds each home that is to go there: dialled
+    /// by one after another, the last waited a timeout for each before it.
+    #[test]
+    fn homes_that_wait_for_one_dial_are_told_together_that_it_failed() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let mut c = MeshClient::new(k.addrs.clone(), String::new()).unwrap();
+            Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_secs(3600);
+            c.nodes_of("s", 1).await.unwrap();
+            c.link(1).await.unwrap();
+            set(&k.nodes[0].frozen); // (and the others go on naming it)
+            let homes: Vec<_> = (0..4).map(|_| c.new_home(0)).collect();
+            for (w, home) in homes.iter().enumerate() {
+                let waits = c
+                    .follower()
+                    .begin(home, encode_append(1, &batch(w as u64, 0)), true);
+                tokio::spawn(async move {
+                    ms(10_000).await;
+                    drop(waits);
+                });
+            }
+            ms(1700).await;
+            for home in &homes {
+                assert_ne!(home.node(), 0, "waits for another dial");
+            }
+        });
+    }
+
+    /// Why: in an election every node may say `Unknown`, and an append waits between two rounds:
+    /// the new home may answer meanwhile.
+    #[test]
+    fn an_append_that_waits_between_rounds_hears_its_new_home() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.new_home(0);
+            for n in &k.nodes {
+                *n.says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &home, 0, 0).await;
+            ms(2000).await; // (the waits are half a second and more by now)
+            for _ in 0..4 {
+                *k.nodes[1].says.lock() = None;
+                k.elect(&[1, 2], 1, 2);
+                let t = crate::clock::tokio_now();
+                while k.sent(1).is_empty() || home.node() != 1 {
+                    ms(1).await;
+                }
+                assert!(crate::clock::tokio_now() - t < Duration::from_millis(120));
+            }
+            ms(20).await;
+            assert!(one.is_finished(), "stored, and not told");
+        });
+    }
+
+    /// Why: a node that refuses the question names nobody, and one that never does otherwise has
+    /// no leader to name: it is not asked for as long as an append is late.
+    #[test]
+    fn nodes_that_refuse_to_say_whom_they_follow_are_not_asked_on_and_on() {
+        paused().block_on(async {
+            let k = Cluster::start(2).await;
+            k.nodes.iter().for_each(|n| set(&n.refuses));
+            let mut c = MeshClient::new(k.addrs.clone(), String::new()).unwrap();
+            Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_secs(3600);
+            k.nodes[0].slow.store(1000, Ordering::Relaxed);
+            let home = c.new_home(0);
+            start(&c, &home, 0, 0).await.await.unwrap().1.unwrap();
+            assert!(k.asked() <= 4, "asked {} times", k.asked());
+        });
+    }
+
     /// Why: nodes with no one leader say nothing of one: clients do as they did, and do not ask
     /// again and again.
     #[test]
@@ -1164,11 +1297,14 @@ mod model_follow {
                     assert!(longest <= most, "waited {longest:?} of {most:?}");
                 }
                 for i in 0..nodes {
-                    let mut last = HashMap::new();
+                    let mut seen = HashMap::<u64, Vec<u64>>::new();
                     for (w, seq) in k.sent(i) {
-                        // (a home come back to is sent all that waits again, in its order)
-                        let before = last.insert(w, seq);
-                        assert!(before.is_none_or(|b| b + 1 >= seq || i != fails), "out of order");
+                        seen.entry(w).or_default().push(seq);
+                    }
+                    // (a home come to is sent all that waits, then what follows, with no gap)
+                    for (w, seqs) in seen {
+                        let one_by_one = seqs.windows(2).all(|s| s[1] == s[0] + 1);
+                        assert!(one_by_one, "node {i}, producer {w}: {seqs:?}");
                     }
                 }
             });
@@ -1208,11 +1344,27 @@ mod model_follow {
                 group: None,
             };
             let says = |leader, term| Some(Follows { leader, term });
+            // (a node at a new address: its old one is let go)
+            let g =
+                MeshClient::new(vec![k.addrs[0].clone(), frozen_addr()], String::new()).unwrap();
+            let f2 = g.follower();
+            f2.whom(
+                0,
+                &[m(10, ""), m(11, &frozen_addr().to_string())],
+                says(Some(11), 1),
+            );
+            let named = f2.whom(
+                0,
+                &[m(10, ""), m(11, &k.addrs[1].to_string())],
+                says(Some(11), 1),
+            );
+            assert_eq!(named, Some((Some(2), 1)));
             // node 1 says that it is node 11, and later node 0 names 11 by another address
             assert_eq!(
                 f.whom(1, &[m(11, "")], says(Some(11), 1)),
                 Some((Some(1), 1))
             );
+            c.link(1).await.unwrap();
             let named = f.whom(
                 0,
                 &[m(10, ""), m(11, "tcp://10.0.0.1:1")],

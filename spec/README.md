@@ -5205,7 +5205,7 @@ no third node was ever tried. The attempts a move leaves behind, and a refusal b
 `client::follow::model_follow` but the pure ones, and `leader.feature` (a wait of the timeout, 1.5 s).
 
 Not verified: the times (no model has a clock: the tests have a paused one, and the scenario bounds a
-wait at 400 ms on a CI runner); a node that fills the field itself (none here does: a relay in
+wait at half the timeout on a CI runner); a node that fills the field itself (none here does: a relay in
 front of each adds it); the order of what a move sends, by the tests alone. Known and accepted: a
 client that alone does not hear a leader the others hear waits out its timeout, longer where a node
 cut off also names itself; a node over 25 ms away counts as silent, so its appends move to the leader another

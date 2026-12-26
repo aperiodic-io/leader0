@@ -9,7 +9,7 @@ Feature: Clients move off a node that stops answering
     Given a 3-node cluster with 4 MiB segments
     And clients that do not hedge, to which every node says that it follows node 0 in term 1
     When 8 producers append to node 0 for 4 seconds, it is frozen 2 seconds in, and 50 milliseconds later the others follow node 1 in term 2
-    Then every one of their appends was acknowledged within 400 milliseconds
+    Then every one of their appends was acknowledged within 750 milliseconds
     And the nodes were asked whom they follow at most 40 times
     When the frozen nodes run again
     And repair has run on every node

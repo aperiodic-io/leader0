@@ -27,7 +27,7 @@ fn turn(start: usize, i: usize, n: usize) -> usize {
 struct Link {
     addr: Addr,
     /// Its node id, once a node said it (`follow::Follower::whom`).
-    id: std::sync::OnceLock<u32>,
+    id: parking_lot::Mutex<Option<u32>>,
     conn: parking_lot::Mutex<Option<Arc<RpcClient>>>,
     connecting: tokio::sync::Mutex<()>,
     down_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
@@ -100,6 +100,22 @@ impl Link {
     /// an append left behind at a frozen node (`attempt`) would dial it one after another. A
     /// request that names the node dials it (a node just restarted answers it).
     async fn conn(&self, token: &str, timeout: Duration, once: bool) -> Result<Arc<RpcClient>> {
+        // (or one whose task first ran after such a dial: the node is down now)
+        let is_down = |t: Option<_>| t.is_some_and(|t| crate::clock::tokio_now() < t);
+        self.conn_unless(token, timeout, |failed, down| {
+            once && (down != failed || is_down(down))
+        })
+        .await
+    }
+
+    /// `conn`, but told that the dial failed if `stop` says so of when the node was last marked
+    /// down until, before this waited for another's dial and after.
+    async fn conn_unless(
+        &self,
+        token: &str,
+        timeout: Duration,
+        stop: impl Fn(Option<tokio::time::Instant>, Option<tokio::time::Instant>) -> bool,
+    ) -> Result<Arc<RpcClient>> {
         if let Some(c) = self.live() {
             return Ok(c);
         }
@@ -108,9 +124,8 @@ impl Link {
         if let Some(c) = self.live() {
             return Ok(c);
         }
-        // (or one whose task first ran after such a dial: the node is down now)
         let down = *self.down_until.lock();
-        if once && (down != failed || down.is_some_and(|t| crate::clock::tokio_now() < t)) {
+        if stop(failed, down) {
             bail!("{} failed to dial", self.addr);
         }
         self.slow.store(false, Ordering::Release);
@@ -494,8 +509,12 @@ impl MeshClient {
             .await;
         let (asked, (nodes, dedup, follows)) =
             asked.with_context(|| format!("no node says where stream {stream:?} is"))?;
-        self.follower().whom(asked, &nodes, follows);
+        let me = self.follower();
+        let leads = me.whom(asked, &nodes, follows).is_some();
         let at = |m: &Member| match m.addr.is_empty() {
+            _ if leads => me
+                .member(asked, m)
+                .context("a node's address does not read"),
             true => Ok(asked), // (the node itself, under its config's list)
             false => m.addr.parse().map(|a| self.node_at(a)),
         };
@@ -1030,7 +1049,7 @@ impl MeshClient {
                 if crate::clock::tokio_now() - start > deadline {
                     bail!("append outcome unknown after {attempts} attempts: {last_err}");
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                waits.sent_or(Duration::from_millis(50)).await;
                 continue;
             }
             // (an attempt in flight is waited for until the hedge or the deadline, not its own
@@ -1103,7 +1122,7 @@ impl MeshClient {
                 round_end = end;
                 let left = deadline.saturating_sub(crate::clock::tokio_now() - start);
                 let salt = crate::proto::batch_ident(batch);
-                tokio::time::sleep(backoff(round, salt).min(left)).await;
+                waits.sent_or(backoff(round, salt).min(left)).await;
             }
         }
     }
@@ -3648,6 +3667,8 @@ mod model_nodes {
     /// A node that acknowledges every append, its hellos answered once `open` is set.
     async fn acks(l: TcpListener, open: Arc<AtomicBool>) {
         while let Ok((c, _)) = l.accept().await {
+            // (or an answer waits 40 ms of the wall clock for the one before it to be acknowledged)
+            c.set_nodelay(true).unwrap();
             let open = open.clone();
             tokio::spawn(async move {
                 let (mut r, mut w) = c.into_split();
