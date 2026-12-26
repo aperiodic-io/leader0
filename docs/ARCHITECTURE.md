@@ -1558,7 +1558,8 @@ Limits.
 - **A client asks where a stream is** (`Control::Nodes`, to any token that reads or writes
   the stream; `MeshClient::nodes_of`), and sends to its nodes itself. The SDK's producer
   sends to the stream's first node, so the append is taken there and a stream's producers
-  still meet one dedup index; it asks again when another node took an append. Its consumer
+  still meet one dedup index; it asks again when that node passes an append on, and, when
+  another node takes one in its place, at most every 10 seconds. Its consumer
   reads from the stream's nodes only, and asks again every 10 seconds, after an error, and
   before it is caught up.
   `Client::end`, and a reader that starts at a time, ask the stream's nodes and count their

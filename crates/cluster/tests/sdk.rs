@@ -637,6 +637,23 @@ mod props_nodes {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_producer_whose_stream_s_first_node_is_down_does_not_ask_with_every_batch() {
+        // Why: another node takes each of its batches, and asking where the stream is names
+        // the node that is down again: asked with every batch, it pays a request each time.
+        let c = cluster_of(5, &[1, 2, 3, 4]).await;
+        let client = Client::connect(&c.addrs, "tok").unwrap();
+        let before = asked(&c);
+        let mut p = client.producer(&stream_on([0, 1, 2]), "w");
+        for i in 0..10u64 {
+            p.send(i, format!("id{i}").as_bytes(), b"x");
+            p.sync().await.unwrap();
+        }
+        let asks = asked(&c) - before;
+        // one asking, which reaches each node at most once
+        assert!(asks <= 5, "a producer of 10 batches asked {asks} times");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_client_asks_where_its_stream_is_once_and_not_with_every_request() {
         // Why: a client asks where its stream is to save the hop of a request passed on. One
         // that asked with every batch it sends or reads would pay a request to save a hop:
@@ -652,8 +669,9 @@ mod props_nodes {
             p.sync().await.unwrap();
         }
         let asks = asked(&c) - before;
+        // one asking, hedged on to the next node while it is slow: each node at most once
         assert!(
-            (1..=2).contains(&asks),
+            (1..=5).contains(&asks),
             "a producer of 10 batches asked {asks} times"
         );
         // a reader's requests are its reads and the one that asks (a node that is behind by
@@ -668,7 +686,7 @@ mod props_nodes {
         let requests = asked(&c) - before;
         assert_eq!(polls, 10, "a batch a poll");
         assert!(
-            (polls + 1..polls + 5).contains(&requests),
+            (polls + 1..=polls + 6).contains(&requests),
             "{requests} requests for {polls} reads"
         );
     }

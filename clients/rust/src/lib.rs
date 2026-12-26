@@ -237,6 +237,10 @@ const _: () = assert!(
 /// meanwhile moved the stream, and its old nodes pass requests on by then.
 const NODES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Why a producer asks again where its stream is (`Producer::moved`).
+const TAKEN_ELSEWHERE: u8 = 1;
+const HOME_PASSED_ON: u8 = 2;
+
 /// Where a producer sends: one of the stream's nodes as the cluster has it (index, id), so an
 /// append is taken there and not passed on: its first, so that a stream's producers meet one
 /// dedup index; or, with no dedup window (`spread`: the stream and writer), the one a hash of
@@ -512,6 +516,7 @@ impl Client {
             home: None,
             tries: Arc::new([]),
             moved: Default::default(),
+            asked: crate::clock::now(),
             in_flight: Default::default(),
             flying_bytes: 0,
             unsure: false,
@@ -1385,10 +1390,12 @@ pub struct Producer<T: Transform = Plain> {
     bytes: usize,
     copies: u8,
     /// The node it sends to (`home`), once asked for, and the nodes it tries in turn
-    /// (`tries`); `moved`: ask again.
+    /// (`tries`); `moved`: ask again (`TAKEN_ELSEWHERE`, `HOME_PASSED_ON`).
     home: Option<(usize, u32)>,
     tries: Arc<[usize]>,
-    moved: Arc<std::sync::atomic::AtomicBool>,
+    moved: Arc<std::sync::atomic::AtomicU8>,
+    /// When it last asked where its stream is.
+    asked: std::time::Instant,
     /// Each batch in flight answers with the dedup ids it carried: `flying`, the ids of all of
     /// them, and `dedups`, whether this producer has sent any (`send` with an id).
     in_flight: std::collections::VecDeque<Flight>,
@@ -1485,6 +1492,7 @@ impl<T: Transform> Producer<T> {
             home: None,
             tries: Arc::new([]),
             moved: Default::default(),
+            asked: crate::clock::now(),
             in_flight: Default::default(),
             flying_bytes: 0,
             unsure: false,
@@ -1877,7 +1885,7 @@ impl<T: Transform> Producer<T> {
         // which the producer asks again where its stream is, no node having said, however
         // steadily it flushes)
         let events = &self.events[..n];
-        if (to.1 == u32::MAX && self.moved.load(std::sync::atomic::Ordering::Acquire))
+        if (to.1 == u32::MAX && self.moved.load(std::sync::atomic::Ordering::Acquire) != 0)
             || n > MAX_BATCH_EVENTS
             || raw > MAX_BATCH_BYTES
             || events.iter().any(|e| e.1.len() > proto::MAX_KEY)
@@ -1959,12 +1967,23 @@ impl<T: Transform> Producer<T> {
     /// settles it or its deadline passes with its outcome unknown.
     async fn spawn_append(&mut self, b: Bytes) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let mc = self.client.mc.clone();
-        let again = self.moved.swap(false, std::sync::atomic::Ordering::AcqRel);
-        let to = match self.home.filter(|_| !again) {
+        // (again at once when the home itself passed a batch on, or no node has said where the
+        // stream is. When another node took one in its place, at most every `NODES_AGE`: a
+        // home that is down is still the stream's, and asking would name it again with every
+        // batch)
+        let moved = self.moved.load(std::sync::atomic::Ordering::Acquire);
+        let due = |to: &(usize, u32)| {
+            moved == HOME_PASSED_ON
+                || to.1 == u32::MAX
+                || crate::clock::now().duration_since(self.asked) >= NODES_AGE
+        };
+        let to = match self.home.filter(|to| !(moved != 0 && due(to))) {
             Some(to) => to,
             None => {
                 let hashed = self.client.preferred(&self.log.stream);
+                self.moved.store(0, std::sync::atomic::Ordering::Release);
                 let asked = mc.nodes_and_dedup(&self.log.stream, hashed).await;
+                self.asked = crate::clock::now(); // (one dropped unanswered does not count)
                 let spread = matches!(asked, Ok((_, None)));
                 let its = asked.map(|(its, _)| its);
                 let its_nodes = its.as_deref().unwrap_or_default().to_vec();
@@ -2030,7 +2049,11 @@ impl<T: Transform> Producer<T> {
                 }
                 r.map(|r| {
                     if moved(to, r.node, &r.ack.nodes) {
-                        gone.store(true, std::sync::atomic::Ordering::Release);
+                        let why = match r.node == to.0 {
+                            true => HOME_PASSED_ON,
+                            false => TAKEN_ELSEWHERE,
+                        };
+                        gone.fetch_max(why, std::sync::atomic::Ordering::AcqRel);
                     }
                 })
             }
@@ -3931,6 +3954,19 @@ mod props {
             2,
             "asked again once one did not"
         );
+        // another node took a batch in its place: asked again only once `NODES_AGE` has passed
+        holders.store(40, Ordering::SeqCst);
+        for (i, ago, asks) in [(5, false, 3), (6, false, 3), (7, true, 4)] {
+            if i > 5 {
+                p.moved.store(TAKEN_ELSEWHERE, Ordering::SeqCst);
+            }
+            if ago {
+                p.asked = p.asked.checked_sub(NODES_AGE).expect("a clock that old");
+            }
+            p.send(i, b"", b"x");
+            p.sync().await.unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), asks, "batch {i}");
+        }
     }
 
     /// Why: an acked batch is on two of its stream's nodes (`Client::end` reads n - 2 + 1 of
@@ -6769,7 +6805,8 @@ mod model_cancel {
             false,
             Err(anyhow::anyhow!("outcome unknown")),
         );
-        p.moved.store(true, std::sync::atomic::Ordering::Release);
+        p.moved
+            .store(TAKEN_ELSEWHERE, std::sync::atomic::Ordering::Release);
         let short = std::time::Duration::from_millis(20);
         assert!(
             tokio::time::timeout(short, p.take_oldest()).await.is_err(),
