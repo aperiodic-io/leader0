@@ -24,6 +24,8 @@
 //!   it in between. Off: a read answers, then another change makes the PUT's fsync fail, and it
 //!   unlinks a name that was answered for.
 //!
+//! - `process`: what failed, and each directory's lock, are the process's: a second store opened
+//!   on the directory goes by them. Off: it syncs the directory again, successfully, and answers.
 //! - `keep`: a name whose directory could not be opened stays (`is_not_synced`). Off: it is
 //!   unlinked, though a read that had opened it may sync the directory and answer for it.
 //!
@@ -58,6 +60,8 @@ struct State {
     read_failed: bool,
     /// Another change in the directory: none yet, unsynced, or gone by.
     other: Other,
+    /// A read by a second store opened on the same directory.
+    second: Step,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -74,12 +78,14 @@ struct FileStore {
     take_back: bool,
     hold: bool,
     keep: bool,
+    process: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Who {
     Put,
     Read,
+    Second,
 }
 
 impl FileStore {
@@ -87,12 +93,18 @@ impl FileStore {
         match who {
             Who::Put => &mut s.put,
             Who::Read => &mut s.read,
+            Who::Second => &mut s.second,
         }
+    }
+
+    /// Whether `who` goes by the failed syncs and the locks of the PUT's store.
+    fn shares(&self, who: Who) -> bool {
+        who != Who::Second || self.process
     }
 
     /// The failure is noted, and the PUT takes its name back.
     fn note(&self, s: &mut State, who: Who) {
-        s.refused |= self.refuse;
+        s.refused |= self.refuse && self.shares(who);
         if who == Who::Put && self.take_back {
             s.there = false;
         }
@@ -100,19 +112,22 @@ impl FileStore {
     }
 
     fn fsync(&self, s: &State, who: Who, out: &mut Vec<State>) {
-        let other = match who {
-            Who::Put => s.read,
-            Who::Read => s.put,
-        };
         // (the lock is held until the failure is noted)
-        if self.locked && other == Step::Failed {
+        let failing = [
+            (Who::Put, s.put),
+            (Who::Read, s.read),
+            (Who::Second, s.second),
+        ]
+        .into_iter()
+        .any(|(w, at)| w != who && self.shares(w) && at == Step::Failed);
+        if self.locked && self.shares(who) && failing {
             return;
         }
         // (and by the PUT from before its name is there)
-        if self.hold && who == Who::Read && s.put == Step::Sees {
+        if self.hold && who != Who::Put && self.shares(who) && s.put == Step::Sees {
             return;
         }
-        if s.refused {
+        if s.refused && self.shares(who) {
             let mut ns = *s;
             self.note(&mut ns, who);
             out.push(ns);
@@ -136,7 +151,7 @@ impl FileStore {
                 ns.other = Other::Past;
             }
             *Self::at(&mut ns, who) = Step::Failed;
-            ns.read_failed |= who == Who::Read;
+            ns.read_failed |= who != Who::Put;
             out.push(ns);
         }
         // the directory cannot be opened: nothing was tried
@@ -164,6 +179,7 @@ impl Model for FileStore {
             answered: false,
             read_failed: false,
             other: Other::Not,
+            second: Step::Start,
         }]
     }
 
@@ -182,25 +198,27 @@ impl Model for FileStore {
             }
             Step::Done => {}
         }
-        match s.read {
-            Step::Start if s.there => {
-                let mut ns = *s;
-                if s.refused {
-                    ns.read = Step::Done;
-                } else if self.settle {
-                    ns.read = Step::Sees;
-                } else {
-                    (ns.read, ns.answered) = (Step::Done, true);
+        for (who, at) in [(Who::Read, s.read), (Who::Second, s.second)] {
+            match at {
+                Step::Start if s.there => {
+                    let mut ns = *s;
+                    if s.refused && self.shares(who) {
+                        *Self::at(&mut ns, who) = Step::Done;
+                    } else if self.settle {
+                        *Self::at(&mut ns, who) = Step::Sees;
+                    } else {
+                        (*Self::at(&mut ns, who), ns.answered) = (Step::Done, true);
+                    }
+                    out.push(ns);
                 }
-                out.push(ns);
+                Step::Sees => self.fsync(s, who, out),
+                Step::Failed => {
+                    let mut ns = *s;
+                    self.note(&mut ns, who);
+                    out.push(ns);
+                }
+                _ => {}
             }
-            Step::Sees => self.fsync(s, Who::Read, out),
-            Step::Failed => {
-                let mut ns = *s;
-                self.note(&mut ns, Who::Read);
-                out.push(ns);
-            }
-            _ => {}
         }
         if s.other == Other::Not {
             let mut ns = *s;
@@ -210,7 +228,8 @@ impl Model for FileStore {
         // the process dies: a new one reads what the filesystem still shows
         if !s.restarted && !s.read_failed && s.put != Step::Failed {
             let mut ns = *s;
-            (ns.restarted, ns.refused, ns.put, ns.read) = (true, false, Step::Done, Step::Start);
+            (ns.restarted, ns.refused, ns.put) = (true, false, Step::Done);
+            (ns.read, ns.second) = (Step::Start, Step::Start);
             out.push(ns);
         }
     }
@@ -223,8 +242,8 @@ impl Model for FileStore {
     }
 }
 
-fn run(rules: [bool; 6]) -> CheckResult {
-    let [settle, refuse, locked, take_back, hold, keep] = rules;
+fn run(rules: [bool; 7]) -> CheckResult {
+    let [settle, refuse, locked, take_back, hold, keep, process] = rules;
     check_safety(&FileStore {
         settle,
         refuse,
@@ -232,6 +251,7 @@ fn run(rules: [bool; 6]) -> CheckResult {
         take_back,
         hold,
         keep,
+        process,
     })
 }
 
@@ -246,24 +266,27 @@ pub fn cases() -> Vec<Case> {
     };
     let lost = Some("AnsweredIsStored");
     vec![
-        case("file_store/MC_file_store", None, || run([true; 6])),
+        case("file_store/MC_file_store", None, || run([true; 7])),
         case("file_store/MC_file_store_unsettled_read", lost, || {
-            run([false, true, true, true, true, true])
+            run([false, true, true, true, true, true, true])
         }),
         case("file_store/MC_file_store_synced_again", lost, || {
-            run([true, false, true, true, true, true])
+            run([true, false, true, true, true, true, true])
         }),
         case("file_store/MC_file_store_unlocked", lost, || {
-            run([true, true, false, true, true, true])
+            run([true, true, false, true, true, true, true])
         }),
         case("file_store/MC_file_store_left", lost, || {
-            run([true, true, true, false, true, true])
+            run([true, true, true, false, true, true, true])
         }),
         case("file_store/MC_file_store_read_between", lost, || {
-            run([true, true, true, true, false, true])
+            run([true, true, true, true, false, true, true])
         }),
         case("file_store/MC_file_store_unopened_taken", lost, || {
-            run([true, true, true, true, true, false])
+            run([true, true, true, true, true, false, true])
+        }),
+        case("file_store/MC_file_store_store_of_its_own", lost, || {
+            run([true, true, true, true, true, true, false])
         }),
     ]
 }
@@ -283,6 +306,7 @@ mod tests {
             take_back: true,
             hold: true,
             keep: false,
+            process: true,
         };
         let mut s = m.init()[0];
         (s.there, s.dirty) = (true, true);
@@ -301,7 +325,7 @@ mod tests {
             assert_eq!(r.violated, c.expect, "{}", c.name);
             // the design's state graph, pinned: a model's step changed changes it
             if c.name == "file_store/MC_file_store" {
-                assert_eq!(r.distinct, 70, "{}", c.name);
+                assert_eq!(r.distinct, 230, "{}", c.name);
             }
         }
     }

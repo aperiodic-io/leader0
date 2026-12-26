@@ -5,7 +5,7 @@
 //! PUT, or a process that died, left there is not yet on disk. A ranged GET reads what one of
 //! those has answered for, and syncs nothing. The rules, and what each is for: the model
 //! `FileStore` (`crates/models/src/file_store.rs`): `settle`, `refuse`, `locked`, `take_back`,
-//! `hold`, `keep`. What failed is held by the process, for every store that syncs.
+//! `hold`, `keep`, `process` (what failed is held by the process, for every store that syncs).
 
 use crate::path::Path;
 use crate::time::Time;
@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 const STORE: &str = "file";
@@ -29,6 +30,17 @@ struct Synced {
     /// A directory's lock, held while it is synced and what came of it noted: the kernel
     /// reports a failed sync once, so a second one beside it would succeed.
     syncing: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// Whether any sync has failed: until then nothing is refused, and no name is looked up.
+    failed: AtomicBool,
+}
+
+impl Synced {
+    fn fail(&self, dir: &std::path::Path) {
+        let at = canonical(dir);
+        let mut held = locked(&self.dirs);
+        held.insert(at, false);
+        self.failed.store(true, SeqCst);
+    }
 }
 
 fn process() -> Arc<Synced> {
@@ -131,6 +143,9 @@ impl Disk for Fsync {
 
 /// An error if a sync of `dir`, or of a directory above it, failed.
 fn refused(dir: &std::path::Path, synced: &Synced) -> std::io::Result<()> {
+    if !synced.failed.load(SeqCst) {
+        return Ok(());
+    }
     // (as written and as the machine has it: a link's entry is in one, its target in the other)
     let real = canonical(dir);
     let held = locked(&synced.dirs);
@@ -190,7 +205,7 @@ fn sync_held(
         Err(e) => {
             // (one that could not be opened was not synced: nothing is lost by trying again)
             if !is_not_synced(&e) {
-                locked(&synced.dirs).insert(canonical(dir), false);
+                synced.fail(dir);
             }
             Err(e)
         }
@@ -334,6 +349,7 @@ fn put_file(
         // answers for a name that may yet go)
         let one = lock_of(dir, synced);
         let _one = locked(&one);
+        refused(dir, synced)?;
         match mode {
             PutMode::Create => {
                 if let Err(e) = std::fs::hard_link(&aside, at) {
@@ -663,7 +679,7 @@ impl ObjectStore for LocalFileSystem {
 #[cfg(test)]
 mod model_durable {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::sync::atomic::AtomicU32;
 
     /// Why: a store that cannot be reached is not an empty one. A node that lists nothing
     /// takes a stream for one the store holds nothing of, and lets its delete through. A name
@@ -1446,5 +1462,38 @@ mod model_durable {
         // (no name to go by: as written)
         let up = std::path::Path::new("/nothing/here/..");
         assert_eq!(canonical(up), up);
+    }
+
+    /// Runs a failed sync of `dir` as the bytes are synced: after the staging file is made,
+    /// before the PUT holds the directory.
+    #[derive(Debug)]
+    struct FailsAside(PathBuf, Arc<Synced>);
+
+    impl Disk for FailsAside {
+        fn file(&self, _: &File) -> std::io::Result<()> {
+            let failed = |_: &std::path::Path| Err(std::io::Error::other("disk"));
+            assert!(sync_dir(&self.0, &self.1, &failed, false).is_err());
+            Ok(())
+        }
+
+        fn dir(&self, _: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Why: what is in a refused directory is left as it is: a PUT that renamed over an object
+    /// there would lose the one on disk for one that may never be.
+    #[test]
+    fn a_put_replaces_nothing_in_a_directory_refused_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("store")).unwrap();
+        let at = d.path().join("store/x");
+        std::fs::write(&at, b"durable").unwrap();
+        let synced = Arc::new(Synced::default());
+        let disk = FailsAside(d.path().join("store"), synced.clone());
+        for mode in [PutMode::Overwrite, PutMode::Create] {
+            assert!(put_file(&at, b"new", mode, &synced, &disk).is_err());
+            assert_eq!(std::fs::read(&at).unwrap(), b"durable");
+        }
     }
 }
