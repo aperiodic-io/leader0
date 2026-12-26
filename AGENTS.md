@@ -96,7 +96,7 @@ in the pull request.
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community && integrations/config-suite/run.py` (name tools to run some) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
-| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
+| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-codec`, `-p leader0-object --lib`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |

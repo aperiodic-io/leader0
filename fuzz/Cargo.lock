@@ -1159,6 +1159,7 @@ dependencies = [
  "leader0-client",
  "leader0-kafka",
  "leader0-node",
+ "leader0-object",
  "leader0-wire",
  "leader0-wire-agents",
  "libfuzzer-sys",
@@ -1232,6 +1233,8 @@ dependencies = [
  "nix",
  "object_store",
  "reqwest",
+ "ring",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
 ]
