@@ -41,6 +41,10 @@ type Waiting = (Bytes, tokio::sync::oneshot::Sender<Result<Ack>>);
 /// How long a node that failed is not asked (`Link::down_until`).
 const DOWN: Duration = Duration::from_millis(250);
 
+/// How long at most an append waits for its node to answer a dial before it goes to the next one,
+/// however late its client hedges: the node was sent nothing of it.
+const DIALLED: Duration = Duration::from_millis(50);
+
 impl Link {
     fn new(addr: Addr) -> Arc<Link> {
         Arc::new(Link {
@@ -63,19 +67,31 @@ impl Link {
         failed.is_some_and(|t| crate::clock::tokio_now() < t || self.connecting.try_lock().is_err())
     }
 
+    /// The connection the node has open.
+    fn live(&self) -> Option<Arc<RpcClient>> {
+        self.conn.lock().clone().filter(|c| !c.is_closed())
+    }
+
+    /// A dial under way takes long: appends pass the node over until it is answered (`failed`).
+    fn slow_to_dial(&self) {
+        let mut down = self.down_until.lock();
+        if down.is_none() {
+            *down = Some(crate::clock::tokio_now());
+        }
+    }
+
     /// The connection to the node, dialled if there is none, by one request at a time; a
     /// dial that fails marks the node down (`passed_over`). With `once`, a request that
     /// waited for another's dial that failed is told so, not left to dial again: the attempts
     /// an append left behind at a frozen node (`attempt`) would dial it one after another. A
     /// request that names the node dials it (a node just restarted answers it).
     async fn conn(&self, token: &str, timeout: Duration, once: bool) -> Result<Arc<RpcClient>> {
-        let live = || self.conn.lock().clone().filter(|c| !c.is_closed());
-        if let Some(c) = live() {
+        if let Some(c) = self.live() {
             return Ok(c);
         }
         let failed = *self.down_until.lock();
         let _g = self.connecting.lock().await;
-        if let Some(c) = live() {
+        if let Some(c) = self.live() {
             return Ok(c);
         }
         // (or one whose task first ran after such a dial: the node is down now)
@@ -441,10 +457,10 @@ impl MeshClient {
             r => bail!("unexpected {r:?}"),
         };
         // (a producer's first append waits for this: the next node is asked as soon as an
-        // append would be hedged, `Link::hedge`)
+        // append would be hedged, `Link::hedge`, `DIALLED` at the latest: to ask twice is harmless)
         let n = self.node_count();
         let first = self.links.read()[turn(start, 0, n)].clone();
-        let hedge = first.hedge(self.hedge_after, body.len());
+        let hedge = first.hedge(self.hedge_after.min(DIALLED), body.len());
         let asked = self
             .ask_hedged(start, Kind::Control, body, true, Some(hedge), said)
             .await;
@@ -760,9 +776,9 @@ impl MeshClient {
     /// `append_to`'s first attempt, at `nodes[0]`, queued in that node's next frame before this
     /// returns (`Link::queue`): a writer that starts its batches in sequence sends them in it,
     /// whatever runs the tasks that wait for them. `append_started` goes on from it. None: the
-    /// node is marked down. A node with no connection open within a hedge delay (`Link::hedge`)
-    /// is not sent the batch: the attempt says `NotSent` at once, so `append_started` goes to the
-    /// next, and the dial goes on, to mark a node that does not take it down.
+    /// node is marked down, or it said no hello within a hedge delay (`DIALLED` at most; a node
+    /// that was killed and is not ready again takes the connection): it is not sent the batch,
+    /// `append_started` goes to the next, as do the appends after it while the dial goes on.
     pub async fn start_append(
         &self,
         nodes: &[usize],
@@ -774,8 +790,17 @@ impl MeshClient {
         if link.passed_over() {
             return None;
         }
-        let c = link.conn(&self.token, self.rpc_timeout, true).await.ok()?;
-        Some(self.started(i, &link, &c, batch, copies))
+        // (the dial goes on, in a task: it marks a node that does not take it down)
+        let dial = {
+            let (link, token, t) = (link.clone(), self.token.clone(), self.rpc_timeout);
+            tokio::spawn(async move { link.conn(&token, t, true).await })
+        };
+        let wait = link.hedge(self.hedge_after.min(DIALLED), batch.len());
+        let Ok(c) = tokio::time::timeout(wait, dial).await else {
+            link.slow_to_dial();
+            return None;
+        };
+        Some(self.started(i, &link, &c.ok()?.ok()?, batch, copies))
     }
 
     /// `start_append` on the connection its node has open, without waiting: None if there is
@@ -864,7 +889,15 @@ impl MeshClient {
         // one is known to be)
         let third = crate::rpc::deadline(self.rpc_timeout / 3, body.len());
         let most = if once_each { third } else { Duration::MAX };
-        let hedge_of = |link: &Link| link.hedge(self.hedge_after, body.len()).min(most);
+        // (a node with no connection yet is sent nothing till its dial is answered: the next is
+        // asked soon, however late this client hedges)
+        let hedge_of = |link: &Link| {
+            let floor = match link.live() {
+                Some(_) => self.hedge_after,
+                None => self.hedge_after.min(DIALLED),
+            };
+            link.hedge(floor, body.len()).min(most)
+        };
         let start = crate::clock::tokio_now();
         let mut next = 0;
         let mut attempts = 0;
@@ -3260,7 +3293,9 @@ mod model_append_many {
 #[cfg(test)]
 mod model_nodes {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
 
     /// A node that answers every control request with `answer`.
     async fn node(answer: ControlResp) -> Addr {
@@ -3360,12 +3395,134 @@ mod model_nodes {
         };
         let c = MeshClient::new(vec![frozen(), node(says).await], String::new());
         let mut c = c.unwrap();
-        Arc::get_mut(&mut c).unwrap().rpc_timeout = Duration::from_secs(9);
+        // (whatever the client's hedge: a question asked twice costs nothing)
+        let m = Arc::get_mut(&mut c).unwrap();
+        (m.rpc_timeout, m.hedge_after) = (Duration::from_secs(9), Duration::from_secs(9));
         let asked = tokio::time::timeout(Duration::from_secs(1), c.nodes_of("s", 0)).await;
         assert_eq!(
             asked.expect("waited for the frozen node").unwrap(),
             [(1, 4)]
         );
+    }
+
+    /// Why: a node killed and started again takes a connection and says no hello until it is
+    /// ready. The one producer whose append dialled it waited for that, a whole timeout, with
+    /// each batch behind it, though nothing was sent: the append goes to the next node within
+    /// `DIALLED`, and those after it at once, however long the client waits to hedge; and once
+    /// the dial is answered, the node takes appends again.
+    #[test]
+    fn an_append_whose_node_says_no_hello_goes_to_the_next_node_and_is_not_held() {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        for hedge in [Duration::from_millis(25), Duration::from_secs(60)] {
+            super::props::paused().block_on(async {
+                let (open, l) = (
+                    Arc::new(AtomicBool::new(false)),
+                    TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                );
+                let slow: Addr = format!("tcp://{}", l.local_addr().unwrap())
+                    .parse()
+                    .unwrap();
+                tokio::spawn(acks(l, open.clone()));
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let up: Addr = format!("tcp://{}", l.local_addr().unwrap())
+                    .parse()
+                    .unwrap();
+                tokio::spawn(acks(l, Arc::new(AtomicBool::new(true))));
+                let mut client = MeshClient::new(vec![slow, up], String::new()).unwrap();
+                Arc::get_mut(&mut client).unwrap().hedge_after = hedge;
+                // `append`, and as a producer does, its first attempt started in its place
+                for (seq, started) in [(0, true), (1, true), (2, false)] {
+                    let b = Batch::encode(&log, seq, &[(1, &b"x"[..])]).unwrap();
+                    let t = crate::clock::tokio_now();
+                    let first = match started {
+                        true => client.start_append(&[0, 1], &b, 1).await,
+                        false => None,
+                    };
+                    let r = client
+                        .append_started(&[0, 1], &b, 1, first)
+                        .await
+                        .0
+                        .unwrap();
+                    let took = crate::clock::tokio_now() - t;
+                    assert_eq!(r.node, 1);
+                    let most = Duration::from_millis(if seq == 0 { 100 } else { 20 });
+                    assert!(
+                        took < most,
+                        "append {seq} took {took:?}, hedged in {hedge:?}"
+                    );
+                }
+                open.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let b = Batch::encode(&log, 3, &[(1, &b"x"[..])]).unwrap();
+                let first = client.start_append(&[0, 1], &b, 1).await;
+                let r = client.append_started(&[0, 1], &b, 1, first).await.0;
+                assert_eq!(
+                    r.unwrap().node,
+                    0,
+                    "the node that answered its dial is not used"
+                );
+            });
+        }
+    }
+
+    /// Why: an append that itself dials its node (none started it) was sent nothing either: it
+    /// goes on in `DIALLED`, though its client hedges later.
+    #[test]
+    fn an_append_that_dials_its_node_goes_on_though_its_client_does_not_hedge() {
+        super::props::paused().block_on(async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up: Addr = format!("tcp://{}", l.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            tokio::spawn(acks(l, Arc::new(AtomicBool::new(true))));
+            let mut client = MeshClient::new(vec![frozen(), up], String::new()).unwrap();
+            Arc::get_mut(&mut client).unwrap().hedge_after = Duration::from_secs(60);
+            let log = LogId {
+                stream: "s".into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+            let t = crate::clock::tokio_now();
+            assert_eq!(client.append(0, &b, 1).await.unwrap().node, 1);
+            let took = crate::clock::tokio_now() - t;
+            assert!(took < Duration::from_millis(100), "took {took:?}");
+        });
+    }
+
+    /// A node that acknowledges every append, its hellos answered once `open` is set.
+    async fn acks(l: TcpListener, open: Arc<AtomicBool>) {
+        while let Ok((c, _)) = l.accept().await {
+            let open = open.clone();
+            tokio::spawn(async move {
+                let (mut r, mut w) = c.into_split();
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut r, &mut buf).await {
+                    while !open.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    let ack = Ack {
+                        status: AckStatus::Ok,
+                        copies: 1,
+                        nodes: vec![],
+                        crc: 0,
+                    };
+                    let body = match f.kind {
+                        Kind::Hello => Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes()),
+                        _ => ack.encode(),
+                    };
+                    let mut out = bytes::BytesMut::new();
+                    Frame::new(Kind::Ack, f.req_id, body).encode_into(&mut out);
+                    if w.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
     }
 
     /// Why: a request to a node that could not be dialled was sent nothing (`NotSent`, which
