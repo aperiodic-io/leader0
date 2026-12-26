@@ -1046,8 +1046,9 @@ impl MeshClient {
             }
             if !flying.is_empty() {
                 // (the home it moved to did not settle it, and the one it left may never answer)
-                if moved == Some(i) && hedge.is_none() {
-                    hedge = Some(crate::clock::tokio_now() + Duration::from_millis(50));
+                if moved == Some(i) {
+                    let soon = crate::clock::tokio_now() + Duration::from_millis(50);
+                    hedge = Some(hedge.map_or(soon, |t| soon.min(t)));
                 }
                 continue;
             }

@@ -349,10 +349,14 @@ impl Follower {
     /// Whom node `i` says it follows (`Asking::said`): the leader by its index here, or by its
     /// place among the `strangers`, the client was not given.
     fn whom(&self, i: usize, r: ControlResp, strangers: &mut Vec<Addr>) -> Option<Said> {
-        let ControlResp::Nodes { nodes, follows, .. } = r else {
-            return None;
+        let (nodes, f) = match r {
+            ControlResp::Nodes {
+                nodes,
+                follows: Some(f),
+                ..
+            } => (nodes, f),
+            _ => return None,
         };
-        let f = follows?;
         let at = nodes.iter().find(|m| Some(m.id) == f.leader).and_then(|m| {
             if m.addr.is_empty() {
                 return Some(i); // (the node itself, under its config's list)
@@ -379,9 +383,7 @@ impl Follower {
     async fn ask_around(&self, home: &Arc<Link>, body: &Bytes) {
         let stream = Batch::stream_of(&body[1..]).and_then(|s| std::str::from_utf8(s).ok());
         let stream = stream.unwrap_or_default().into();
-        let Ok(question) = serde_json::to_vec(&Control::Nodes { stream }) else {
-            return;
-        };
+        let question = serde_json::to_vec(&Control::Nodes { stream }).expect("a question encodes");
         let question = Bytes::from(question);
         let began = crate::clock::tokio_now();
         let ms = |t: Instant| match t.checked_duration_since(began) {
@@ -597,6 +599,8 @@ mod model_follow {
         turn: u64,
         acks: Option<u64>,
         others_ack: bool,
+        /// Node 1 does not know what became of an append.
+        unsure: bool,
         /// How long (ms) every answer is on its way.
         delay: u64,
     }
@@ -698,7 +702,10 @@ mod model_follow {
             let at = self.world.acks(node, t)?;
             tokio::time::sleep(Duration::from_millis(at - t)).await;
             let ack = Ack {
-                status: AckStatus::Ok,
+                status: match self.world.unsure && node == 1 {
+                    true => AckStatus::Unknown,
+                    false => AckStatus::Ok,
+                },
                 copies: 1,
                 nodes: vec![],
                 crc: 0,
@@ -798,6 +805,7 @@ mod model_follow {
             turn: 0,
             acks: None,
             others_ack: true,
+            unsure: false,
             delay: 0,
         }
     }
@@ -953,6 +961,7 @@ mod model_follow {
                 turn,
                 acks,
                 others_ack: false,
+                unsure: false,
                 delay: 0,
             })
         })
@@ -1249,6 +1258,46 @@ mod model_follow {
                 assert_eq!(a.leaderless(), s.get("leaderless").is_some(), "{name}");
             }
         }
+    }
+
+    /// Why: the leader an append moved to may fail it, and the node it left may never answer: the
+    /// append must not wait out that one's timeout, but goes on to the next node.
+    #[test]
+    fn an_append_the_new_home_does_not_settle_goes_on_to_the_next_node() {
+        paused().block_on(async {
+            let frozen = Is {
+                frozen: true,
+                ..FOLLOWS_0
+            };
+            let new = Is {
+                frozen: false,
+                follows: Some((Some(1), 2)),
+            };
+            let mut w = world(vec![frozen, new, new]);
+            w.unsure = true;
+            let (nodes, client) = run(w).await;
+            let sent = client.append_started(&[0, 1, 2], &batch(0), 1, None).await;
+            assert_eq!(sent.0.unwrap().node, 2);
+            assert!(nodes.now() < 250, "after {} ms", nodes.now());
+        });
+    }
+
+    /// Why: what a move was for may change as the leader is dialled: the appends may be settled,
+    /// and the leader learnt by another. Nothing is sent, and no node is listed twice.
+    #[test]
+    fn a_move_with_nothing_to_move_or_to_a_leader_learnt_meanwhile_sends_nothing() {
+        paused().block_on(async {
+            let mut w = world(vec![FOLLOWS_0; 2]);
+            w.acks = Some(0);
+            let (nodes, client) = run(w).await;
+            let (follower, home) = (client.follower(0), client.links.read()[0].clone());
+            assert!(follower.moves(&home, 1, &[]).await);
+            let known = [nodes.addrs.lock()[1].clone()];
+            assert!(!follower.moves(&home, STRANGER, &known).await);
+            assert_eq!(client.node_count(), 2);
+            assert_eq!(client.append(0, &batch(0), 1).await.unwrap().node, 0);
+            assert_eq!(nodes.sent(1), [] as [Bytes; 0]);
+        });
     }
 
     /// Why: a large append is on its way for longer: its bytes at 4 MB/s are its own time, not
