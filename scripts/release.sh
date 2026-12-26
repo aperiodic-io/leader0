@@ -63,11 +63,13 @@ EOF
 }
 
 versions() {
-  local want=$1 bad=0
+  local want=$1 bad=0 lines
   [[ $want =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a version: $want"
+  # (first whole: a manifest that cannot be read stops the list, and must fail the check)
+  lines=$(manifests) || die "a version source cannot be read"
   while IFS= read -r l; do
     if [ "${l##*: }" = "$want" ]; then echo "ok   $l"; else echo "BAD  $l (want $want)"; bad=1; fi
-  done < <(manifests)
+  done <<< "$lines"
   grep -q "^## \[$want\]" "$root/CHANGELOG.md" || { echo "BAD  CHANGELOG.md has no '## [$want]' section"; bad=1; }
   [ -f "$root/docs/releases/$want.md" ] || { echo "BAD  no docs/releases/$want.md (the release's notes)"; bad=1; }
   [ $bad = 0 ] || die "versions differ from $want"
@@ -391,6 +393,10 @@ self_test() {
   printf '[workspace.package]\nversion = "%s"\n' "$old" > "$t/apps/Cargo.toml"
   printf 'version = 4\n\n[[package]]\nname = "leader0-gateway"\nversion = "0.0.1"\n' > "$t/apps/Cargo.lock"
   ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: a stale apps/Cargo.lock passed"
+  # (a manifest that cannot be read fails the check, not only the sources listed after it)
+  mv "$t/apps/Cargo.lock" "$t/apps/lock.away"
+  ! "$t/scripts/release.sh" versions "$old" > /dev/null 2>&1 || die "self-test: no apps/Cargo.lock passed"
+  mv "$t/apps/lock.away" "$t/apps/Cargo.lock"
   sed -i "s/0\.0\.1/$old/" "$t/apps/Cargo.lock"
   "$t/scripts/release.sh" versions "$old" > /dev/null || die "self-test: the copy is not at $old"
   # (the pull requests' entries, one file each, over the copy's Unreleased section as it is)

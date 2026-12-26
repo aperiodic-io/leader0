@@ -288,6 +288,8 @@ EOF
   printf 'fn a() { one() }\n' > "$w/crates/x/src/a.rs"
   printf 'fn b() { two() }\n' > "$w/apps/y/src/b.rs"
   g commit -q -am head
+  # (a developer's own diff settings, which the split must not read)
+  g config diff.noprefix true && g config color.ui always
   rm -rf "${t:?}/out" "$t/target" && mkdir -p "$t/out"
   c=0
   (cd "$t/out" && PATH="$t/bin:$PATH" STUB_SAW="$t/saw" STUB_ARGS="$t/args.two" STUB_DIFF="$t/diff" \
@@ -320,7 +322,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 git -C "$repo" worktree add -q --detach "$run/tree" HEAD
 # (-M -C: a file moved or copied is not new code, and its lines are not mutated as if they were)
-git -C "$repo" diff -M -C "$base"... -- '*.rs' > "$run/pr.diff"
+# (none of the developer's diff settings: the split below, and cargo-mutants, read these headers)
+git -C "$repo" -c core.quotePath=false diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ \
+  -M -C "$base"... -- '*.rs' > "$run/pr.diff"
 # The one diff, split by workspace (the root's, and apps/ once it is there): a file's part goes
 # where its new path is, the apps' with paths relative to apps/. (One diff of the whole
 # repository, so that a file moved between them is still a move.)
@@ -330,6 +334,8 @@ parts = {root: [], apps: []}
 for part in re.split(r"(?m)^(?=diff --git )", open(whole).read()):
     m = re.match(r"diff --git a/\S+ b/(\S+)", part)
     if not m:
+        if part:
+            sys.exit("mutants.sh: a part of the diff with no path to read: " + part.splitlines()[0])
         continue
     if not m[1].startswith("apps/"):
         parts[root].append(part)

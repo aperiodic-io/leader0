@@ -49,7 +49,7 @@ jobs:
           # (what ci.yml ran as one before its models and its names check were workflows of their own)
           # (apps and apps-acceptance are the adapters' workspace's, once it is there)
           for w in ci models pr apps apps-acceptance; do
-            [ -f ".github/workflows/$w.yml" ] || continue
+            case $w in apps*) [ -f ".github/workflows/$w.yml" ] || continue ;; esac
             green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$w.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)
             [ "$green" -gt 0 ] || { echo "::error::main's head $GITHUB_SHA has no green $w run: wait for it, or fix main"; exit 1; }
             echo "main's head $GITHUB_SHA has a green $w run"

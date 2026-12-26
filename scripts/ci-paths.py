@@ -57,8 +57,10 @@ def by_pr(file):
 
 
 def unchecked(ci, models, files, more=()):
-    """The files that no workflow runs for: not ci.yml, models.yml or one of `more`."""
-    return [f for f in files if not is_docs(f) and not any(runs(w, f) for w in (ci, models, *more)) and not by_pr(f)]
+    """The files that no workflow runs for: not ci.yml or models.yml, nor, for what is the
+    adapters' alone, one of `more`."""
+    apart = ("apps/", "integrations/", "docs/integrations/")
+    return [f for f in files if not is_docs(f) and not any(runs(w, f) for w in (ci, models, *(more if f.startswith(apart) else ()))) and not by_pr(f)]
 
 
 # The adapters' workspace (apps/, docs/proposals/one-node-binary.md) and its workflows: apps.yml
@@ -304,6 +306,8 @@ def main():
         # (a change of apps/ alone, or of what no other workflow runs, is checked by theirs)
         assert unchecked([], [], ["apps/gateway/src/lib.rs"]) == ["apps/gateway/src/lib.rs"]
         assert unchecked([], [], ["apps/gateway/src/lib.rs"], [["apps/**"]]) == []
+        # (but no file of Core's: the adapters' workflows run none of its tests)
+        assert unchecked([], [], ["crates/node/src/lib.rs"], [["**"]]) == ["crates/node/src/lib.rs"]
         # a proof's inputs hold the crates that only a feature builds in, and its own
         assert "crates/testkit/" in closure(["leader0-kafka"], dev=["leader0-kafka"], optional=True)
         assert {"crates/node-agents/", "crates/cluster/"} <= set(closure(["leader0-cluster"], optional=True)) > set(closure(["leader0-cluster"]))
