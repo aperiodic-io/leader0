@@ -99,7 +99,9 @@ impl<A: Addon> LocalNode<A> {
     /// repair's): if its epoch is newer here, what its writer's older epochs left past their
     /// gaps is released, in one step under the dedup lock (the DedupGap model's `release`).
     fn release_for(&self, log: &LogId) {
-        if let Some(d) = self.dedup.as_ref().filter(|_| !self.compacts(&log.stream)) {
+        if let Some(d) = self.dedup.as_ref().filter(|_| !self.compacts(&log.stream))
+            && self.store.newer_epoch(log)
+        {
             let mut d = d.lock();
             self.release_stranded(&mut d, &log.stream, self.store.stranded_by(log));
         }
