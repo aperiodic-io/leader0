@@ -1572,6 +1572,9 @@ Limits.
   counts in how many must answer); its producer asks where the stream is too.
   Until a node says, a producer asks for as many copies as its client has addresses, two at
   most: give it two addresses or more, or a batch sent then may be on one node alone.
+- **A node may say which leader it follows** (`follows` in the same answer: the leader's id, or
+  null for none, and the node's term), where the nodes of a cluster elect one. No node here follows
+  a leader, any node takes an append: they leave the field out.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer
   holders per stream than `copies`, as it had fewer copies per ack.
 

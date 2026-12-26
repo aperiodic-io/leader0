@@ -3315,6 +3315,7 @@ mod model_nodes {
             nodes: vec![member(4, ""), member(5, other)],
             dedup: Some((60_000, 7)),
             earlier: 0,
+            follows: None,
         };
         let live = node(says).await;
         let wrong = node(ControlResp::Cursor {
@@ -3357,6 +3358,7 @@ mod model_nodes {
             nodes: vec![member(4, "")],
             dedup: None,
             earlier: 0,
+            follows: None,
         };
         let c = MeshClient::new(vec![frozen(), node(says).await], String::new());
         let mut c = c.unwrap();

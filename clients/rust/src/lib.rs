@@ -3167,6 +3167,7 @@ mod props {
                                         }],
                                         dedup: None,
                                         earlier: 0,
+                                        follows: None,
                                     },
                                     Control::Commit {
                                         cursor,
@@ -3289,6 +3290,7 @@ mod props {
                         }],
                         dedup: None,
                         earlier: 0,
+                        follows: None,
                     };
                     let (kind, r) = match f.kind {
                         Kind::Hello => (
@@ -3343,6 +3345,7 @@ mod props {
                                 }],
                                 dedup: None,
                                 earlier: 0,
+                                follows: None,
                             },
                             Control::CursorAt { .. } => ControlResp::Cursor {
                                 taken: vec![],
@@ -3791,6 +3794,7 @@ mod props {
                                     }],
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 }),
                                 Control::Ends { .. } => json(ControlResp::Ends {
                                     ends: vec![],
@@ -4015,6 +4019,7 @@ mod props {
                                     nodes: vec![m],
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 };
                                 let body = serde_json::to_vec(&r).unwrap();
                                 Frame::new(Kind::ControlResp, f.req_id, body.into())
@@ -4130,6 +4135,7 @@ mod props {
                                     nodes,
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 });
                                 Frame::new(Kind::ControlResp, f.req_id, body.unwrap().into())
                             }
@@ -4479,6 +4485,7 @@ mod props {
                                         nodes: vec![m],
                                         dedup: None,
                                         earlier: 0,
+                                        follows: None,
                                     })
                                 }
                                 Control::Ends { .. } => {
@@ -5051,6 +5058,7 @@ mod model_rebuild {
                                         nodes: std::iter::once(m(0, "")).chain(others).collect(),
                                         dedup: Some((60_000, cap)),
                                         earlier: 0,
+                                        follows: None,
                                     })
                                 }
                                 Control::CursorAt { time_ms, .. } => {
@@ -7058,6 +7066,7 @@ mod model_send_order {
                                     nodes: vec![m],
                                     dedup: None,
                                     earlier: 0,
+                                    follows: None,
                                 };
                                 let body = serde_json::to_vec(&r).unwrap();
                                 Frame::new(Kind::ControlResp, f.req_id, body.into())

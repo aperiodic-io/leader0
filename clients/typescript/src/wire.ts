@@ -43,7 +43,7 @@ export const K = {
 } as const;
 
 /** The peer protocol this client speaks, and the oldest it takes (the Go SDK's, wire.go). */
-export const PEER_PROTOCOL = 18;
+export const PEER_PROTOCOL = 19;
 export const OLDEST_PEER_PROTOCOL = 18;
 export const MAX_FRAME_BYTES = 16 << 20;
 export const MAX_BATCH_BYTES = 8 << 20;
