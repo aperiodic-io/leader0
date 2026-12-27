@@ -690,7 +690,8 @@ def test_r18_a_lookup_cut_short_leaves_the_producer_in_a_new_epoch() -> None:
     """Why: the refused batch and every one after it are gone from the window before the nodes
     are asked for the writer's newest. Cancelled there (or failing), the producer kept its fenced
     epoch and numbered on past the gap. It takes the clock's epoch and 0 first; the lookup only
-    raises it, and never raises."""
+    raises it, and never raises. And the refusal is still told: a sync that returned after it would
+    say that the batch is stored."""
 
     async def go() -> None:
         hang = ["ends"]  # (the request of the lookup that hangs)
@@ -718,6 +719,14 @@ def test_r18_a_lookup_cut_short_leaves_the_producer_in_a_new_epoch() -> None:
             with pytest.raises(asyncio.CancelledError):
                 await t
             assert p.in_flight == 0 and p.epoch > old and p.next_seq == 0
+            # (nobody was told yet that the batch is refused: the next call says so, once)
+            p.send(2, b"", b"y")
+            n.handler = acks_ok
+            with pytest.raises(errors.Refused):
+                await p.sync()
+            await p.sync()
+            assert codec.decode_batch(n.of(codec.K_APPEND)[-1][1:]).first_seq == 0
+        n.handler = on
         # (the client closed under the lookup: the refusal, and a new epoch all the same)
         n.state, hang[0] = 0, "nodes"
         c = client([n], rpc_timeout=30)

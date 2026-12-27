@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from . import codec
 from .codec import Codec, EventIn
@@ -76,6 +76,7 @@ class Producer:
         self._at = self._home  # the node the connection is to
         self._moves = Home(c, stream, self._home)
         self._copies = c._copies(0)
+        self._untold: Leader0Error | None = None  # what ended the last epoch, until a call raised it
 
     @property
     def epoch(self) -> int:
@@ -112,6 +113,8 @@ class Producer:
         """Sends the buffered events as one batch and numbers on past them, without waiting for
         its ack; past the window's room it waits for the oldest. Raises what a batch it waited
         for raised (as :meth:`sync`)."""
+        if self._untold is not None:
+            self._raise(self._untold)
         if not self._pending:
             return
         n = len(self._pending)
@@ -290,7 +293,12 @@ class Producer:
         self._moves.end(None)
         self._flights.clear()
         self._fl_bytes = 0
+        self._untold = out  # (the next call raises it, if this one is given up on meanwhile)
         await self._next_epoch(out)
+        self._raise(out)
+
+    def _raise(self, out: Leader0Error) -> NoReturn:
+        self._untold = None
         raise out
 
     async def _next_epoch(self, out: Leader0Error) -> None:
