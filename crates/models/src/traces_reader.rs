@@ -453,6 +453,9 @@ mod tests {
             one.tables[t] = table([0b01, 0], 2);
             assert_eq!(m.check_inv(&one, false), Err("DeletesPropagate"), "{t}");
         }
+        let mut both = s;
+        both.tables = [table([0b01, 0], 2); 2];
+        assert_eq!(m.check_inv(&both, false), Err("DeletesPropagate"));
         let mut s = m.init()[0];
         s.end = 2;
         s.tables = [table([0b01, 0], 1); 2];
