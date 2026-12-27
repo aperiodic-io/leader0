@@ -49,7 +49,10 @@ var ackUnknown = []byte{3, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 func TestBatchesInFlightAreNotSentBackToTheCutNode(t *testing.T) {
 	var cut atomic.Bool
 	var atCut, atWell atomic.Int32
-	a, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+	a, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
+		if kind == kindControl { // (whom it follows: no answer)
+			return 0, nil, false
+		}
 		if !cut.Load() {
 			return kindAck, ackOK, true
 		}
@@ -57,7 +60,10 @@ func TestBatchesInFlightAreNotSentBackToTheCutNode(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		return kindAck, ackUnknown, true
 	})
-	b, _ := frameServer(t, func(byte, []byte) (byte, []byte, bool) {
+	b, _ := frameServer(t, func(kind byte, _ []byte) (byte, []byte, bool) {
+		if kind == kindControl {
+			return 0, nil, false
+		}
 		atWell.Add(1)
 		return kindAck, ackOK, true
 	})

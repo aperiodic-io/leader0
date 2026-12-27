@@ -86,7 +86,11 @@ func (cl *Client) Delete(ctx context.Context, stream string) (uint64, error) {
 		return 0, fmt.Errorf("%w: the delete of %s: %v; the stream was deleted below %d before: once DeletedBelow is above that, the delete took effect",
 			ErrOutcomeUnknown, stream, err, before)
 	}
-	return deletedEpoch(f)
+	below, err := deletedEpoch(f)
+	if err != nil {
+		return 0, fmt.Errorf("%w: the delete of %s: %w", ErrOutcomeUnknown, stream, err)
+	}
+	return below, nil
 }
 
 // floorAt is DeletedBelow asked of node `start` first.

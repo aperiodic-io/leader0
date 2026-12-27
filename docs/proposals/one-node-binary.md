@@ -180,7 +180,9 @@ request.
 
 **Every gate of AGENTS.md stays whole for `apps/`**, which is the owner's rule. What the tools need
 is below. PR 8 brings the mechanisms and their own tests, before anything moves; the new paths and
-what reads the new workflows come with PR 9, since the tools fail on a path that is not there.
+what reads the new workflows come with PR 9, since the tools fail on a path that is not there. So
+do the apps' coverage gates and exempt mains, `ci.yml`'s own exclusion of `apps/**`, and what
+`scripts/ci-local.sh` and the workflows run of `deny`, `fmt`, `clippy` and Kani there.
 
 | Tool | Change |
 |---|---|
@@ -618,7 +620,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 5 | `test(gateway): run the doors' tests against a node process` (the gateway and its products): built | L | | 12-20 | 4 |
 | 6 | `feat(gateway-community): start the dev node as a process`: built | M | | 6-10 | 4 |
 | 7 | `test(acceptance): take the Kafka steps out of Core's World`: built | S | 800 | 3-5 | |
-| 8 | `ci: teach the gates a second workspace` | M | | 6-10 | |
+| 8 | `ci: teach the gates a second workspace`: built (`--workspace apps` for the two coverage gates) | M | | 6-10 | |
 | 9 | `build: give the adapters a workspace of their own`, with its check and its two workflows | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |
 | | **Move 1** | | | | |
 | 10 | `refactor(wire): take the trace codec into leader0-wire` | S | | 3-5 | the cleanup |
