@@ -1297,6 +1297,43 @@ mod model_follow {
         });
     }
 
+    /// Why (rule 5): the leader an append moved to may not have its copies yet, and answers
+    /// without an outcome: the batch goes on at once, not once the silent node's timeout is over.
+    #[test]
+    fn an_append_goes_on_from_a_new_home_that_has_no_outcome_for_it() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.new_home(0);
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            *k.nodes[1].says.lock() = Some(AckStatus::Unknown);
+            let (took, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!((r.unwrap().node, home.node()), (2, 1));
+            assert!(took < Duration::from_millis(200), "{took:?}");
+        });
+    }
+
+    /// Why: every node but a silent one may have no outcome for a while: the batch goes round
+    /// them at the pace of any round, not as fast as they answer.
+    #[test]
+    fn nodes_with_no_outcome_are_not_sent_an_append_as_fast_as_they_answer() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(1_000).await;
+            let sent = k.sent(1).len() + k.sent(2).len();
+            assert!((6..=20).contains(&sent), "sent {sent} times");
+            one.abort();
+        });
+    }
+
     /// Why (rules 5 and 6): what a home answers without an outcome is that batch's to take
     /// elsewhere, and the node that then takes it is not the home.
     #[test]

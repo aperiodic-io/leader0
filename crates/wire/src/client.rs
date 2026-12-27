@@ -1004,7 +1004,7 @@ impl MeshClient {
         let mut old: Option<anyhow::Error> = None;
         // the attempts in flight, each at its node (`busy`; with `once_each`, every node sent
         // the batch), and when the newest one is hedged
-        let (mut busy, mut hedge) = (vec![], None);
+        let (mut busy, mut hedge, mut newest) = (vec![], None, None);
         // the newest attempt's node, if it had no connection then, and when it is hedged once it
         // has: a node is sent nothing till its dial is answered, so the next is asked after
         // `DIALLED`, however late this client hedges
@@ -1028,6 +1028,7 @@ impl MeshClient {
                 next = order.iter().position(|&n| n == i).map_or(next, |at| at + 1);
                 flying.push(fly(i, a));
                 busy.push(i);
+                newest = Some(i);
             }
             let none = flying.is_empty() && !owed;
             if hedge.is_some_and(|t| now >= t)
@@ -1069,6 +1070,7 @@ impl MeshClient {
                         .attempt(i, waits.id(), home.clone(), body.clone());
                     flying.push(fly(i, tokio::spawn(a)));
                     busy.push(i);
+                    newest = Some(i);
                     break;
                 }
                 // (a round asks the nodes it passed over too, once they are up)
@@ -1123,7 +1125,18 @@ impl MeshClient {
                 // (an attempt its home began may store it: it is waited for, and none begins)
                 flying.extend(waits.close().into_iter().map(|(i, a)| fly(i, a)));
             }
+            let nodes = order.len() as u32;
             if !flying.is_empty() || waits.owed() {
+                // (the newest attempt ended without an outcome: the batch goes on, though a silent
+                // node was sent it too (R21, rule 5); a round of such ends waits as below)
+                let ended = newest == Some(i) && !waits.owed();
+                if self.leads() && ended && refused.is_none() && old.is_none() {
+                    let rest = round_over(failed, round_end, nodes).map(|(round, end)| {
+                        round_end = end;
+                        backoff(round, crate::proto::batch_ident(batch))
+                    });
+                    hedge = Some(crate::clock::tokio_now() + rest.unwrap_or_default());
+                }
                 continue;
             }
             if let Some(e) = old {
@@ -1148,7 +1161,6 @@ impl MeshClient {
             }
             // (a round over every node answered nothing it settles on: the next waits longer,
             // so a node that answers `Unknown` at once, a full one, is not sent it as fast)
-            let nodes = order.len() as u32;
             if let Some((round, end)) = round_over(failed, round_end, nodes) {
                 round_end = end;
                 let left = deadline.saturating_sub(crate::clock::tokio_now() - start);
