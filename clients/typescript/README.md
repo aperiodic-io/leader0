@@ -67,9 +67,15 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   to one of them, and a read asks them, the one read last first. A failed append goes to the
   next node, the same bytes (a retry the node takes as a duplicate), with backoff after each
   round, until `appendDeadlineMs` (30 s).
-- **Connections.** One multiplexed connection a node, opened on first use, many requests in
-  flight on it, each to its `rpcTimeoutMs` (1.5 s); any failure drops it, and the next request
-  dials again. A tail and a follow have connections of their own: close each. A connection holds
+- **Following a leader.** Where the nodes say which leader they follow (R21), a producer starts at
+  the node that a node lists first. Its unanswered batches move, in their order and with the same
+  bytes, to the leader another node names once their own has been silent for about 75 ms, follows
+  nobody or is behind; and to the next node at once when the connection closes. This runs in the
+  event loop, also between `flush` and `sync`: a loop that is kept busy moves nothing.
+- **Connections.** One multiplexed connection a node, opened on first use, many requests in flight
+  on it, each to its `rpcTimeoutMs` (1.5 s); any failure drops it, and the next request dials
+  again. Where the nodes name a leader, one that a node is still heard on is kept when a request on
+  it times out. A tail and a follow have connections of their own: close each. A connection holds
   the process open only while something waits on it.
 - **Errors.** Every error is a `Leader0Error`, its `code` the C client's status, its class one of
   the taxonomy every client shares ([`clients/ARCHITECTURE.md`](../ARCHITECTURE.md)):

@@ -59,6 +59,8 @@ export class NotSentError extends TransportError {}
 
 /** No answer in time (`rpcTimeoutMs`): the request may have been applied. A kind of Transport. */
 export class TimeoutError extends TransportError {
+  /** Whether its node was heard on the connection meanwhile. */
+  heard = false;
   constructor(message: string) {
     super(message, undefined, "L0_TIMEOUT");
   }
@@ -163,8 +165,9 @@ export class UnsupportedError extends Leader0Error {
 
 /** A request after close, or of a tail or a feed after its end. */
 export class ClosedError extends Leader0Error {
-  constructor(message = "leader0: client closed") {
-    super("L0_CLOSED", message);
+  /** `cause`: how a request that was sent ended with the client. */
+  constructor(message = "leader0: client closed", options?: { cause?: unknown }) {
+    super("L0_CLOSED", message, options);
   }
 }
 

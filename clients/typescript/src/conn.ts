@@ -6,7 +6,7 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 
 import { concat } from "./bytes.ts";
-import { TransportError, InvalidArgumentError, OldProtocolError, RemoteError, TimeoutError } from "./errors.ts";
+import { TransportError, InvalidArgumentError, NotSentError, OldProtocolError, RemoteError, TimeoutError } from "./errors.ts";
 import { K, OLDEST_PEER_PROTOCOL, PEER_PROTOCOL, ctlHello, frameHeader } from "./wire.ts";
 
 export interface Frame {
@@ -106,6 +106,8 @@ export class Conn {
   #chunks: Uint8Array[] = [];
   #have = 0;
   #holds = 0;
+  /** how often bytes of the node's came in */
+  #reads = 0;
 
   constructor(sock: net.Socket, addr: string) {
     this.#sock = sock;
@@ -155,15 +157,18 @@ export class Conn {
 
   /** Sends a request and waits for its answer, up to timeoutMs (<= 0: for ever). */
   request(kind: number, body: Uint8Array, timeoutMs: number): Promise<Frame> {
-    if (this.#err) return Promise.reject(this.#closedError());
+    if (this.#err) return Promise.reject(new NotSentError(this.#closedError().message, { cause: this.#err }));
     const id = this.#nextId++;
+    const reads = this.#reads;
     return new Promise<Frame>((resolve, reject) => {
       const p: Pending = { resolve, reject, timer: undefined };
       if (timeoutMs > 0) {
         p.timer = setTimeout(() => {
           this.#pending.delete(id);
           this.#ref();
-          reject(new TimeoutError(`leader0: ${this.addr}: no answer in time`));
+          const e = new TimeoutError(`leader0: ${this.addr}: no answer in time`);
+          e.heard = this.#reads !== reads;
+          reject(e);
         }, timeoutMs);
       }
       this.#pending.set(id, p);
@@ -233,6 +238,7 @@ export class Conn {
   }
 
   #data(chunk: Uint8Array): void {
+    this.#reads++;
     this.#chunks.push(chunk);
     this.#have += chunk.length;
     while (this.#have >= 13) {
