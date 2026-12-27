@@ -16,8 +16,10 @@ import {
   ProtocolError,
   RefusedError,
   RemoteError,
+  TimeoutError,
   notSent,
 } from "./errors.ts";
+import { Following, followsOf } from "./follow.ts";
 import { Follow, Tail } from "./feeds.ts";
 import { type JsonObject, type JsonValue, asU64, isObject, parseJson } from "./json.ts";
 import { epochNow, nextEpoch } from "./clock.ts";
@@ -78,8 +80,11 @@ export interface AppendOptions {
 /** An append's attempts so far (Go's `tries`): whether one may have stored it, and why the last did not settle it. */
 export interface Tries {
   attempt: number;
+  /** one ended without an outcome after it may have been sent: only ever set, and the batch is never told refused after it */
   unknown: boolean;
   last: Error | undefined;
+  /** the node `appendFrom` tried last */
+  node?: number;
   /** not settled by its deadline: its bytes may be sent again */
   expired: boolean;
 }
@@ -96,7 +101,12 @@ export type Settled = Leader0Error | null | undefined;
  */
 export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
   if (err instanceof OldProtocolError || err instanceof ClosedError) {
-    // a deployment to fix, or the client's end: it was sent nothing more
+    // a deployment to fix, or the client's end (its cause: under a request that was sent): it was
+    // sent nothing more
+    if (!notSent(err)) {
+      t.unknown = true;
+      t.last ??= err.cause as Error;
+    }
     return t.unknown ? new OutcomeUnknownError(`leader0: append outcome unknown after ${t.attempt} attempts: ${t.last?.message}, then ${err.message}`, { cause: err }) : err;
   }
   if (err !== undefined) {
@@ -105,6 +115,7 @@ export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
     return undefined;
   }
   if (!f || f.kind !== K.Ack || ackLen(f.body) !== f.body.length) {
+    t.unknown = true;
     t.last = new ProtocolError(`leader0: bad ack (kind ${f?.kind}, ${f?.body.length} bytes)`);
     return undefined;
   }
@@ -167,16 +178,23 @@ export class Client {
   readonly rpcTimeoutMs: number;
   readonly appendDeadlineMs: number;
   readonly #addrs: Addr[];
+  /** the nodes it was given, then those learnt from their answers (R21), by index as below */
+  readonly #all: Addr[];
   readonly #token: string;
   readonly #dial: Omit<DialOptions, "token" | "timeoutMs">;
   readonly #links: (Conn | null)[];
   readonly #dialing: (Promise<Conn> | null)[];
+  /** connections let go of that requests wait on yet (`call`) */
+  readonly #left = new Set<Conn>();
   /** preferred node -> the node that took an append in its place, and until when */
   readonly #detours = new Map<number, { node: number; until: number }>();
   #closed = false;
+  /** @internal whom the nodes follow (R21) */
+  readonly following = new Following(this);
 
   private constructor(addrs: Addr[], token: string, o: ClientOptions) {
     this.#addrs = addrs;
+    this.#all = [...addrs];
     this.#token = token;
     this.rpcTimeoutMs = o.rpcTimeoutMs && o.rpcTimeoutMs > 0 ? o.rpcTimeoutMs : 1500;
     this.appendDeadlineMs = o.appendDeadlineMs && o.appendDeadlineMs > 0 ? o.appendDeadlineMs : 30000;
@@ -205,7 +223,30 @@ export class Client {
   }
 
   addr(i: number): string {
-    return this.#addrs[i].text;
+    return this.#all[i].text;
+  }
+
+  /** @internal How many nodes it knows: those it was given, and those learnt since. */
+  get count(): number {
+    return this.#all.length;
+  }
+
+  /** @internal The node at address `text`, learnt if it is new (undefined: it does not read). */
+  learn(text: string): number | undefined {
+    const at = this.#all.findIndex((a) => a.text === text);
+    if (at >= 0) return at;
+    try {
+      this.#dialing.push(null);
+      return this.#all.push(parseAddr(text)) - 1;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** @internal Node i's connection, if it has one open. */
+  open(i: number): Conn | undefined {
+    const c = this.#links[i];
+    return c && !c.closed ? c : undefined;
   }
 
   /** The node a stream's requests try first: xxh3(stream) % nodes, as every SDK picks it. */
@@ -244,6 +285,7 @@ export class Client {
       this.#links[i]?.close(new Error("client closed"));
       this.#links[i] = null;
     }
+    for (const c of this.#left) c.close(new Error("client closed"));
   }
 
   // ---- connections ----
@@ -252,7 +294,7 @@ export class Client {
   async dial(i: number): Promise<Conn> {
     if (this.#closed) throw new ClosedError();
     try {
-      return await Conn.dial(this.#addrs[i], { ...this.#dial, token: this.#token, timeoutMs: this.rpcTimeoutMs });
+      return await Conn.dial(this.#all[i], { ...this.#dial, token: this.#token, timeoutMs: this.rpcTimeoutMs });
     } catch (e) {
       throw this.#notSent(e);
     }
@@ -265,37 +307,50 @@ export class Client {
   }
 
   #link(i: number): Promise<Conn> {
-    const c = this.#links[i];
-    if (c && !c.closed) return Promise.resolve(c);
+    const c = this.open(i);
+    if (c) return Promise.resolve(c);
     let d = this.#dialing[i];
     if (!d) {
-      d = Conn.dial(this.#addrs[i], { ...this.#dial, token: this.#token, timeoutMs: this.rpcTimeoutMs })
-        .then((c) => {
+      // (those that wait for it are told as it is opened: a request made after goes behind theirs)
+      d = Conn.dial(this.#all[i], { ...this.#dial, token: this.#token, timeoutMs: this.rpcTimeoutMs }).then(
+        (c) => {
+          this.#dialing[i] = null;
           if (this.#closed) {
             c.close(new Error("client closed"));
             throw new ClosedError();
           }
           this.#links[i] = c;
           return c;
-        })
-        .finally(() => {
+        },
+        (e: unknown) => {
           this.#dialing[i] = null;
-        });
+          throw e;
+        },
+      );
       this.#dialing[i] = d;
     }
     return d;
   }
 
-  #drop(i: number, c: Conn, err: Error): void {
+  /** Request `e` ended on node i's connection: whether it is closed, let go of for the requests to come, or kept (`call`). */
+  #drop(i: number, c: Conn, e: Error): void {
+    const leads = e instanceof TimeoutError && this.following.leads();
+    if (leads && e.heard) return;
     if (this.#links[i] === c) this.#links[i] = null;
-    c.close(err);
+    if (!leads) return c.close(e);
+    for (const x of this.#left) if (x.closed) this.#left.delete(x);
+    this.#left.add(c);
+    c.leave();
   }
 
   /**
    * One request to node i and its answer (`Client.call`); on any failure its connection is
-   * dropped, so a hung one is not reused. NotSentError: it reached no node.
+   * dropped, so a hung one is not reused; but where nodes name their leader, producers' homes may
+   * be on it: after a timeout one that was heard meanwhile is kept, and one that was not is closed
+   * once no other request waits on it. NotSentError: it reached no node. `sends`,
+   * once it is connected: whether it is to be sent still.
    */
-  async call(i: number, kind: number, body: Uint8Array): Promise<Frame> {
+  async call(i: number, kind: number, body: Uint8Array, sends?: (c: Conn) => boolean): Promise<Frame> {
     if (this.#closed) throw new ClosedError();
     let c: Conn;
     try {
@@ -303,17 +358,28 @@ export class Client {
     } catch (e) {
       throw this.#notSent(e);
     }
+    if (sends && !sends(c)) throw new NotSentError("leader0: not sent: no longer wanted");
     let f: Frame;
     try {
       f = await c.request(kind, body, this.rpcTimeoutMs);
     } catch (e) {
       this.#drop(i, c, e as Error);
-      throw this.#closed ? new ClosedError() : e;
+      throw this.#closed ? new ClosedError(undefined, notSent(e) ? undefined : { cause: e }) : e;
     }
     if (f.kind === K.Error) {
-      throw new RemoteError(`leader0: remote error from ${this.#addrs[i].text}: ${new TextDecoder().decode(f.body)}`);
+      throw new RemoteError(`leader0: remote error from ${this.addr(i)}: ${new TextDecoder().decode(f.body)}`);
     }
     return f;
+  }
+
+  /** A control request to node i, and its answer. */
+  async ask(i: number, body: Uint8Array): Promise<JsonObject> {
+    const f = await this.call(i, K.Control, body);
+    if (f.kind !== K.ControlResp) throw new ProtocolError(`leader0: ${this.addr(i)}: unexpected frame kind ${f.kind}`);
+    const doc = parseJson(f.body);
+    if (!isObject(doc)) throw new ProtocolError(`leader0: ${this.addr(i)}: an answer that is no object`);
+    if (doc.op === "nodes") this.following.heard(followsOf(doc) !== undefined);
+    return doc;
   }
 
   /** A control request to the first node that answers, from `start` round-robin (`Client.control`). */
@@ -323,11 +389,7 @@ export class Client {
     for (let k = 0; k < n; k++) {
       const i = (start + k) % n;
       try {
-        const f = await this.call(i, K.Control, body);
-        if (f.kind !== K.ControlResp) throw new ProtocolError(`leader0: ${this.addr(i)}: unexpected frame kind ${f.kind}`);
-        const doc = parseJson(f.body);
-        if (!isObject(doc)) throw new ProtocolError(`leader0: ${this.addr(i)}: an answer that is no object`);
-        return { node: i, doc };
+        return { node: i, doc: await this.ask(i, body) };
       } catch (e) {
         if (e instanceof ClosedError) throw e;
         last = e;
@@ -356,6 +418,7 @@ export class Client {
     }
     for (;;) {
       t.attempt++;
+      t.node = node % n;
       let out: Settled;
       try {
         out = settle(t, await this.call(node % n, K.Append, body), undefined);
@@ -514,12 +577,17 @@ export class Client {
    * asked first, first. If none names one this client has, every node of the client's from start.
    */
   async readers(stream: string, start: number): Promise<Readers> {
+    return this.readersOf(start, this.control(start, ctlStream("nodes", stream)));
+  }
+
+  /** @internal `readers`, by what a node answers where the stream is. */
+  async readersOf(start: number, answer: Promise<{ node: number; doc: JsonObject }>): Promise<Readers> {
     const n = this.#addrs.length;
     const its: number[] = [];
     let total = 0;
     let dedup = false;
     try {
-      const { node: asked, doc } = await this.control(start, ctlStream("nodes", stream));
+      const { node: asked, doc } = await answer;
       if (doc.op === "nodes" && Array.isArray(doc.nodes)) {
         total = doc.nodes.length;
         dedup = Array.isArray(doc.dedup);
@@ -745,13 +813,13 @@ export class Client {
         if (!notSent(e)) break;
       }
     }
-    if (err instanceof RemoteError || err instanceof ProtocolError || err instanceof ClosedError || notSent(err)) throw err;
+    if (err instanceof RemoteError || err instanceof ProtocolError || notSent(err)) throw err;
     if (before !== undefined) {
       try {
         const now = await this.#floorAt(node + 1, stream);
         if (now > before) return now;
-      } catch (e) {
-        if (e instanceof ClosedError) throw e;
+      } catch {
+        // (unknown it stays)
       }
     }
     throw new OutcomeUnknownError(

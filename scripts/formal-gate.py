@@ -4,7 +4,7 @@ executed by a formal check (a `proptest!` property or deterministic invariant/mo
 module named `props` or `model`, or `props_*` / `model_*`). Kani proofs and the Rust protocol
 models (`crates/models`) do not report lines; the property and model tests beside them do.
 
-usage: scripts/formal-gate.py <lcov of the formal checks> <base ref> [--without <feature>]
+usage: scripts/formal-gate.py <lcov of the formal checks> <base ref> [--workspace apps] [--without <feature>]
        scripts/formal-gate.py test   # its own check (the gates job runs it first)
 
 Top-level items gated by `test`, `all(test, ...)`, or `kani` are test code, and so is a module's
@@ -18,6 +18,10 @@ paths that do not match, would otherwise pass every line), unless it holds only 
 (`#![cfg(feature = "...")]`: Leader0's build, the design notes §6.2).
 Lines llvm-cov does not instrument (declarations, comments, generic code never instantiated),
 and lines of closing brackets only (llvm counts an untaken `else` there), are not gated either.
+The repository holds two workspaces (docs/proposals/one-node-binary.md), the root's and the
+adapters' (`apps/`), each with its own run and lcov. The diff is of the whole repository, so a
+file moved between them is found, and each run judges its own workspace's part of it (without
+`--workspace`, the root's). A gated file of neither workspace fails the gate.
 """
 import os
 import re
@@ -28,8 +32,10 @@ import tempfile
 # Every crate's src/ in crates/ and clients/ (whatever an export holds of them), but the protocol
 # models' (crates/models, crates/models-private: their tests are the formal checks), the benches'
 # the acceptance suite's and the testkit's (test support, never in a build that ships), and the harness's
-GATED = ("crates/*/src/", "clients/*/src/")
-NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(exclude)crates/bench/", ":(exclude)crates/acceptance/", ":(exclude)crates/testkit/", ":(exclude)crates/harness/")
+GATED = ("crates/*/src/", "clients/*/src/", "apps/*/src/")
+NOT_GATED = (":(exclude)crates/models/", ":(exclude)crates/models-private/", ":(exclude)crates/bench/", ":(exclude)crates/acceptance/", ":(exclude)crates/testkit/", ":(exclude)crates/harness/",
+             ":(exclude)apps/testkit/", ":(exclude)apps/acceptance/")
+WORKSPACES = {"": ("crates/", "clients/"), "apps": ("apps/",)}
 # Process setup, transport setup, and test-only sources are outside the gate, and so is every
 # crate's binaries' `src/bin/` (a main: argument parsing and process setup).
 EXEMPT = {
@@ -158,11 +164,18 @@ def test_lines(path):
 
 
 def main():
-    lcov, base = sys.argv[1], sys.argv[2]
-    without = sys.argv[4] if sys.argv[3:4] == ["--without"] else None
+    lcov, base, *rest = sys.argv[1:]
+    flags = dict(zip(rest[::2], rest[1::2]))
+    workspace, without = flags.pop("--workspace", ""), flags.pop("--without", None)
+    if flags or len(rest) % 2 or workspace not in WORKSPACES:
+        sys.exit(f"scripts/formal-gate.py: unknown arguments: {rest}")
     cov = hits(lcov)
     missed, unrecorded, gated = [], [], 0
     for path, lines in sorted(added(base).items()):
+        if not any(path.startswith(w) for w in WORKSPACES.values()):
+            sys.exit(f"formal coverage: {path} is gated and in no workspace: WORKSPACES must hold it")
+        if not path.startswith(WORKSPACES[workspace]):
+            continue
         if (any(path.startswith(e) for e in EXEMPT) or "/src/bin/" in path) or (without and not path.startswith(WITHOUT)) or test_module(path):
             continue
         da = next((v for k, v in cov.items() if k.endswith("/" + path) or k == path), None)
@@ -302,6 +315,26 @@ def test():
          {"crates/cluster/src/a.rs": code},
          lcov_a.replace("{n}", "0") + "SF:{root}/crates/cluster/src/b.rs\nDA:1,1\nend_of_record"
          + lcov_a.replace("{n}", "1").rstrip("\n"), True),
+        # the adapters' workspace (apps/, docs/proposals/one-node-binary.md): one diff of the
+        # whole repository, each part judged by its own workspace's run
+        ("an apps line not run, in the root's run", {"apps/gateway/src/x.rs": code}, "", True),
+        ("an apps line not run, in the apps' run",
+         {"apps/gateway/src/x.rs": code}, "", False, ["--workspace", "apps"]),
+        ("a crate's line not run, in the apps' run",
+         {"crates/node/src/x.rs": code}, "", True, ["--workspace", "apps"]),
+        ("every changed apps line run, in the apps' run",
+         {"apps/gateway/src/a.rs": code}, lcov_a.replace("crates/cluster", "apps/gateway").replace("{n}", "1"), True,
+         ["--workspace", "apps"]),
+        ("the apps' testkit and acceptance, not gated",
+         {"apps/testkit/src/x.rs": code, "apps/acceptance/src/x.rs": code}, "", True, ["--workspace", "apps"]),
+        ("a file moved unchanged from crates/ to apps/, not run",
+         {"crates/gateway/src/a.rs": (code + moved, code), "apps/gateway/src/b.rs": moved},
+         "SF:{root}/apps/gateway/src/b.rs\nDA:1,0\nDA:2,0\nDA:3,0\nDA:4,0\nend_of_record\n", True,
+         ["--workspace", "apps"]),
+        ("a file moved from crates/ to apps/ and changed, not run",
+         {"crates/gateway/src/a.rs": (code + moved, code), "apps/gateway/src/b.rs": moved.replace("fn g", "pub fn g")},
+         "SF:{root}/apps/gateway/src/b.rs\nDA:1,0\nDA:2,0\nDA:3,0\nDA:4,0\nend_of_record\n", False,
+         ["--workspace", "apps"]),
     ]
     failed = 0
     for what, files, lcov, passes, *args in cases:
