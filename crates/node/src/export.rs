@@ -38,6 +38,7 @@ mod bounds;
 pub mod compactor;
 pub use bounds::split_by;
 mod delta;
+mod host;
 mod iceberg;
 pub mod ids;
 #[cfg(feature = "fuzz")]
@@ -56,6 +57,7 @@ use crate::obj::Bucket;
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+pub use host::Host;
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode};
 use serde::{Deserialize, Serialize};
@@ -230,9 +232,9 @@ pub trait Ext: Default + Send + Sync + 'static {
     /// The kind's step before a scope's table is read (a pass's first, or after a failed one).
     fn open(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
     /// The kind's step before the files of `parts` are put, the export's removes `removes`.
-    fn commit<A: Addon>(
+    fn commit<H: Host>(
         x: &Exporter<Self>,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<Self>,
         parts: &[(Part, Vec<Row>)],
         removes: &[String],
@@ -241,11 +243,11 @@ pub trait Ext: Default + Send + Sync + 'static {
     /// The kind's step once those files are put, before their commit.
     fn put(x: &Exporter<Self>, st: &mut State<Self>) -> impl Future<Output = Result<()>> + Send;
     /// Whether the kind's own tables have files to remove: a commit then is due.
-    fn due<A: Addon>(x: &Exporter<Self>, node: &LocalNode<A>, st: &State<Self>, now: u64) -> bool;
+    fn due<H: Host>(x: &Exporter<Self>, node: &H, st: &State<Self>, now: u64) -> bool;
     /// The kind's step at a pass's end (its own tables compacted and purged).
-    fn tidy<A: Addon>(
+    fn tidy<H: Host>(
         x: &Exporter<Self>,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<Self>,
         now: u64,
     ) -> impl Future<Output = Result<()>> + Send;
@@ -291,9 +293,9 @@ impl Ext for NoExt {
     async fn open(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
         Ok(())
     }
-    async fn commit<A: Addon>(
+    async fn commit<H: Host>(
         _: &Exporter<Self>,
-        _: &LocalNode<A>,
+        _: &H,
         _: &mut State<Self>,
         _: &[(Part, Vec<Row>)],
         _: &[String],
@@ -304,15 +306,10 @@ impl Ext for NoExt {
     async fn put(_: &Exporter<Self>, _: &mut State<Self>) -> Result<()> {
         Ok(())
     }
-    fn due<A: Addon>(_: &Exporter<Self>, _: &LocalNode<A>, _: &State<Self>, _: u64) -> bool {
+    fn due<H: Host>(_: &Exporter<Self>, _: &H, _: &State<Self>, _: u64) -> bool {
         false
     }
-    async fn tidy<A: Addon>(
-        _: &Exporter<Self>,
-        _: &LocalNode<A>,
-        _: &mut State<Self>,
-        _: u64,
-    ) -> Result<()> {
+    async fn tidy<H: Host>(_: &Exporter<Self>, _: &H, _: &mut State<Self>, _: u64) -> Result<()> {
         Ok(())
     }
 }
@@ -2055,12 +2052,12 @@ impl<X: Ext> Exporter<X> {
     /// The epoch `stream` is deleted below: the node's delete floor, or every epoch where its
     /// tenant is deleted (`Route`'s answer), so its table is emptied and nothing more of it is
     /// written (the model's `deletes`: a tenant delete is its every stream's floor).
-    pub fn floor<A: Addon>(&self, node: &LocalNode<A>, stream: &str) -> u64 {
+    pub fn floor<H: Host>(&self, node: &H, stream: &str) -> u64 {
         let gone = (self.route.get()).is_some_and(|r| r(stream).is_some_and(|r| r.1));
         if gone {
             u64::MAX
         } else {
-            node.store.floor(stream)
+            node.deleted_below(stream)
         }
     }
 
@@ -2550,11 +2547,11 @@ impl<X: Ext> Exporter<X> {
     /// The model's `deletes`, `expire` and `file_level`: the live files whose rows are all of
     /// logs their stream is deleted below, or whose newest row is past its class's
     /// `remote_retention_ms`.
-    pub fn follow<A: Addon>(&self, node: &LocalNode<A>, table: &Table, now: u64) -> Vec<String> {
+    pub fn follow<H: Host>(&self, node: &H, table: &Table, now: u64) -> Vec<String> {
         let mut out = vec![];
         for (path, f) in &table.files {
             let deleted = self.floor(node, &f.topic) > f.max_epoch;
-            let keep = node.class(&f.topic).and_then(|c| c.1.remote_retention_ms);
+            let keep = node.keeps_ms(&f.topic);
             let expired = keep.is_some_and(|k| f.max_accept_ms.saturating_add(k) < now);
             if deleted || expired {
                 out.push(path.clone());
@@ -2567,7 +2564,7 @@ impl<X: Ext> Exporter<X> {
     /// of: a compactor beside the nodes learns of a delete from the table alone (the
     /// ExportCompactor model's `publish`). A Delta long at most: of a floor past it, which no
     /// clock's epoch reaches, the compactor drops what is below that alone.
-    fn unsaid<A: Addon>(&self, node: &LocalNode<A>, table: &Table) -> Vec<(String, u64)> {
+    fn unsaid<H: Host>(&self, node: &H, table: &Table) -> Vec<(String, u64)> {
         let topics: BTreeSet<&String> = table.files.values().map(|f| &f.topic).collect();
         (topics.into_iter())
             .map(|t| (t.clone(), self.floor(node, t).min(i64::MAX as u64)))
@@ -2590,9 +2587,7 @@ impl<X: Ext> Exporter<X> {
         let v = st.table.as_ref().context("no table")?.next;
         let mut parts = vec![];
         for (part, rows) in std::mem::take(&mut st.rows) {
-            let keep = node
-                .class(&part.topic)
-                .and_then(|c| c.1.remote_retention_ms);
+            let keep = node.keeps_ms(&part.topic);
             let floor = self.floor(node, &part.topic);
             let rows: Vec<Row> = (rows.into_iter())
                 .filter(|r| r.epoch >= floor)
@@ -2600,7 +2595,7 @@ impl<X: Ext> Exporter<X> {
                 .collect();
             parts.push((part, rows));
         }
-        self.record(node, st, parts.iter().flat_map(|p| &p.1))
+        node.record(self, st, parts.iter().flat_map(|p| &p.1).collect())
             .await?;
         // (what a build's tables take of these rows is committed before them: the
         // ExportCompact model's `msg_first`)
@@ -2836,7 +2831,7 @@ impl<X: Ext> Exporter<X> {
     /// The floor of `stream` where this node exports it, else 0 (nothing below it): the node that
     /// writes a stream's rows is the one that writes its files again (`mixed`). Another would
     /// not see what that one is about to commit.
-    pub fn own_floor<A: Addon>(&self, node: &LocalNode<A>, stream: &str) -> u64 {
+    pub fn own_floor<H: Host>(&self, node: &H, stream: &str) -> u64 {
         match self.route.get().is_none_or(|r| r(stream).is_some()) {
             true => self.floor(node, stream),
             false => 0,
@@ -2856,12 +2851,7 @@ impl<X: Ext> Exporter<X> {
     /// and is dropped if a delete came while it was written (`drop_deleted`); refused, it
     /// commits on the versions missed only while every file it merges is live in them
     /// (`live_check`).
-    pub async fn compact<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        st: &mut State<X>,
-        now: u64,
-    ) -> Result<()> {
+    pub async fn compact<H: Host>(&self, node: &H, st: &mut State<X>, now: u64) -> Result<()> {
         let floor = |topic: &str| self.own_floor(node, topic);
         let table = st.table.as_ref().context("no table")?;
         if !self.mixed(table, floor).is_empty() {
@@ -3004,9 +2994,9 @@ impl<X: Ext> Exporter<X> {
     }
 
     /// One compaction of `compact`: `picked`, files of the partition at `dir`, merged.
-    pub async fn merge<A: Addon>(
+    pub async fn merge<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         dir: &str,
         picked: Vec<(String, File)>,
@@ -3014,8 +3004,8 @@ impl<X: Ext> Exporter<X> {
     ) -> Result<()> {
         let topic = picked[0].1.topic.clone();
         let by = By {
-            id: node.cfg.id.to_string(),
-            keep: node.class(&topic).and_then(|c| c.1.remote_retention_ms),
+            id: node.id().to_string(),
+            keep: node.keeps_ms(&topic),
             floor: &|_| self.floor(node, &topic),
         };
         self.merge_by(&by, st, dir, picked, now).await
@@ -7663,6 +7653,7 @@ mod model_export {
 /// its steps counted), against what Core alone does (`NoExt`).
 #[cfg(test)]
 mod props_ext {
+    use super::Host;
     use super::*;
     use crate::node::{NodeConfig, StreamConfig};
 
@@ -7744,9 +7735,9 @@ mod props_ext {
             st.side.add("open");
             Ok(())
         }
-        async fn commit<A: crate::addon::Addon>(
+        async fn commit<H: Host>(
             _: &Exporter<Self>,
-            _: &LocalNode<A>,
+            _: &H,
             st: &mut State<Self>,
             parts: &[(Part, Vec<Row>)],
             _: &[String],
@@ -7760,17 +7751,12 @@ mod props_ext {
             st.side.add("put");
             Ok(())
         }
-        fn due<A: crate::addon::Addon>(
-            _: &Exporter<Self>,
-            _: &LocalNode<A>,
-            _: &State<Self>,
-            _: u64,
-        ) -> bool {
+        fn due<H: Host>(_: &Exporter<Self>, _: &H, _: &State<Self>, _: u64) -> bool {
             false
         }
-        async fn tidy<A: crate::addon::Addon>(
+        async fn tidy<H: Host>(
             _: &Exporter<Self>,
-            _: &LocalNode<A>,
+            _: &H,
             st: &mut State<Self>,
             _: u64,
         ) -> Result<()> {

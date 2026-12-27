@@ -627,7 +627,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 11 | `refactor(wire,client): move extents, forks and the agent features into the published crates` | M | 1,900 | 6-10 | 9, 10 |
 | 12 | `feat(node): serve extents, event reads and forks in every build` | L | 3,500 | 12-20 | 11 |
 | 13 | `test(acceptance): run a node's features in Core's suite` | M | 2,000 | 6-10 | 12 |
-| 14 | `refactor(export): take the table's writer out of the node`, in two: the trait it asks the node through, then the move | L | 8,000 | 12-20 | |
+| 14 | `refactor(export): take the table's writer out of the node`, in two: the trait it asks the node through (built, `export::Host`), then the move | L | 8,000 | 12-20 | |
 | 15 | `test(models): the traces table's writer as a client` | M | | 6-10 | |
 | 16 | `feat(traces): write the traces table beside the gateway`, and take the kind out of the node | L | 1,700 | 12-20 | 12, 14, 15 |
 | 17 | `feat(cluster): serve --single`, and one binary in a release | M | | 6-10 | 12, 16 |
