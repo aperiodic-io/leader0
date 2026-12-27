@@ -101,7 +101,7 @@ if(LEADER0_TESTS)
   target_link_options(test_follow PRIVATE -Wl,--wrap=clock_gettime -Wl,--wrap=malloc -Wl,--wrap=calloc
                                           -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=poll -Wl,--wrap=recv)
   add_test(NAME follow COMMAND test_follow)
-  target_link_options(test_lane PRIVATE -Wl,--wrap=realloc -Wl,--wrap=strdup)
+  target_link_options(test_lane PRIVATE -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=poll)
   add_test(NAME lane COMMAND test_lane)
   # (against real leader0-node processes: $LEADER0_NODE, or skipped without it)
   add_test(NAME acceptance COMMAND test_acceptance)

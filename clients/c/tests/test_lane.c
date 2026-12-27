@@ -11,6 +11,16 @@ char *__real_strdup(const char *s);
 void *__wrap_realloc(void *p, size_t n);
 char *__wrap_strdup(const char *s);
 void *__wrap_realloc(void *p, size_t n) { return fails_in && !--fails_in ? NULL : __real_realloc(p, n); }
+static int talks_on = -1; /* where a node has sent two more frames, `said`, whenever the client looks (-1: none does) */
+static uint64_t talks_till;
+static buf said;
+int __real_poll(struct pollfd *p, nfds_t n, int ms);
+int __wrap_poll(struct pollfd *p, nfds_t n, int ms);
+int __wrap_poll(struct pollfd *p, nfds_t n, int ms) {
+    for (int i = 0; i < 2 && talks_on >= 0 && now_ms() < talks_till; i++)
+        send(talks_on, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    return __real_poll(p, n, ms);
+}
 char *__wrap_strdup(const char *s) { return fails_in && !--fails_in ? NULL : __real_strdup(s); }
 
 static uint64_t rng = 0x9E3779B97F4A7C15ull;
@@ -180,6 +190,128 @@ static void model_a_turn_reads_what_had_come(void) {
     l0_close(c);
 }
 
+/* a tail of "s" past "w"'s first event, or a feed of it, on a connection whose node writes to *fd */
+typedef struct reads_ {
+    l0_client *c;
+    conn *k;
+    l0_tail *t;
+    l0_follow *f;
+    l0_events out;
+    l0_changed ch;
+    int fd, got;
+} reads_;
+static reads_ reads_new(bool feed) {
+    int fd[2];
+    reads_ r = {.c = lane_client(), .k = lane_conn()};
+    REQUIRE(r.c && !socketpair(AF_UNIX, SOCK_STREAM, 0, fd) && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
+    r.k->fd = fd[0];
+    r.fd = fd[1];
+    if (feed) {
+        r.f = calloc(1, sizeof *r.f);
+        REQUIRE(r.f && (r.f->parts = calloc(1, sizeof *r.f->parts)));
+        r.f->c = r.c;
+        r.f->parts[0] = (fpart){.k = r.k, .id = 7};
+        r.f->n_parts = 1;
+    } else {
+        r.t = calloc(1, sizeof *r.t);
+        REQUIRE(r.t && (r.t->stream = strdup("s")) && l0_cursor_set(&r.t->cursor, "w", 1, 1) == L0_OK);
+        r.t->c = r.c;
+        r.t->k = r.k;
+        r.t->id = 7;
+    }
+    return r;
+}
+static l0_status reads_next(reads_ *r, int wait) {
+    return r->f ? l0_follow_next(r->f, wait, &r->out, &r->ch, &r->got) : l0_tail_next(r->t, wait, &r->out);
+}
+static void reads_free(reads_ *r) {
+    l0_events_free(&r->out);
+    l0_changed_free(&r->ch);
+    close(r->fd);
+    l0_tail_close(r->t);
+    l0_follow_close(r->f);
+    l0_close(r->c);
+}
+
+/* a push to the reader of `n` events of "w" from `seq` */
+static buf pushed(uint64_t seq, size_t n) {
+    buf b = {0}, f = {0};
+    l0_event_in ev = {.payload = (const uint8_t *)"x", .payload_len = 1};
+    REQUIRE(l0_batch_encode("s", "w", 1, seq, &ev, n, L0_CODEC_NONE, &b.p, &b.len) == L0_OK);
+    frame_encode(&f, K_PUSH, 7, b.p, b.len);
+    free(b.p);
+    REQUIRE(!f.oom);
+    return f;
+}
+
+/* Why: a caller that waits for events for so long has other work after: frames that hold none for it
+ * (of another request; of events it has) must not keep it, however many come. But one that looks at
+ * what is there gets an event that is, whatever came before it: a frame a look would fall behind. */
+static void model_a_read_of_a_feed_ends_in_its_time(void) {
+    buf other = {0}, had = pushed(0, 1), push = pushed(1, 1);
+    frame_encode(&other, K_PUSH, 8, NULL, 0);
+    REQUIRE(!other.oom);
+    for (int i = 0; i < 6; i++) {
+        bool feed = i >= 4; /* (a feed of many streams has no cursor: it gives every event) */
+        int wait = i % 2 ? 50 : 0;
+        said = i / 2 == 1 ? had : other;
+        reads_ r = reads_new(feed);
+        talks_till = now_ms() + 2000; /* (so that a read that goes on with it ends too) */
+        talks_on = r.fd;
+        uint64_t from = now_ms();
+        l0_status st = reads_next(&r, wait);
+        uint64_t took = now_ms() - from;
+        talks_on = -1;
+        CHECK(st == L0_TIMEOUT && r.out.n == 0);
+        CHECK(took >= (uint64_t)wait && took < 1000);
+        CHECK(reads_next(&r, 0) == L0_TIMEOUT && !readable(r.k)); /* (all that is there is read) */
+        for (int k = 0; k < 100; k++) CHECK(send(r.fd, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)said.len);
+        CHECK(send(r.fd, push.p, push.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)push.len);
+        CHECK(reads_next(&r, 0) == L0_OK && r.out.n == 1 && r.out.ev[0].seq == 1);
+        CHECK(reads_next(&r, 0) == L0_TIMEOUT);
+        reads_free(&r);
+    }
+    buf_free(&other);
+    buf_free(&had);
+    buf_free(&push);
+}
+
+/* Why: a feed's events come from several nodes: one that sends without end must not keep back what the
+ * others have sent, however long the caller waits, and whichever of them it is. */
+static void model_a_node_that_sends_without_end_keeps_no_other_s_events_back(void) {
+    buf push = pushed(1, 1);
+    said = (buf){0};
+    frame_encode(&said, K_PUSH, 8, NULL, 0);
+    REQUIRE(!said.oom);
+    const int waits[] = {0, 50, 5000, -1};
+    for (int i = 0; i < 8; i++) {
+        reads_ r = reads_new(true);
+        int fd[2];
+        fpart *two = realloc(r.f->parts, 2 * sizeof *two);
+        REQUIRE(two && !socketpair(AF_UNIX, SOCK_STREAM, 0, fd) && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
+        r.f->parts = two;
+        two[1] = (fpart){.node = 1, .k = lane_conn(), .id = 7};
+        two[1].k->fd = fd[0];
+        r.f->n_parts = 2;
+        int talker = i < 4 ? r.fd : fd[1], quiet = i < 4 ? fd[1] : r.fd;
+        for (int k = 0; k < 2; k++) {
+            for (int j = 0; j < 100 * k; j++) /* (behind ones that hold nothing, too) */
+                CHECK(send(quiet, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)said.len);
+            CHECK(send(quiet, push.p, push.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)push.len);
+            talks_till = now_ms() + 2000;
+            talks_on = talker;
+            uint64_t from = now_ms();
+            CHECK(reads_next(&r, waits[i % 4]) == L0_OK && r.out.n == 1);
+            CHECK(now_ms() - from < 1000);
+            talks_on = -1;
+        }
+        close(fd[1]);
+        reads_free(&r);
+    }
+    buf_free(&said);
+    buf_free(&push);
+}
+
 /* Why: a leader that there is no room to learn is one all the same: a home that names it follows
  * somebody, and is not left as one that names nobody is. */
 static void model_a_leader_there_is_no_room_for_is_not_nobody(void) {
@@ -309,6 +441,8 @@ int main(void) {
     model_nodes_that_move_are_followed_for_good();
     model_a_node_that_was_let_go_of_and_moved_is_found();
     model_a_turn_reads_what_had_come();
+    model_a_read_of_a_feed_ends_in_its_time();
+    model_a_node_that_sends_without_end_keeps_no_other_s_events_back();
     model_a_leader_there_is_no_room_for_is_not_nobody();
     model_a_late_answer_is_of_the_attempt_it_names();
     model_a_connection_that_owes_an_answer();
