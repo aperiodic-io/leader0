@@ -1,9 +1,11 @@
 //! Shared wire protocol, RPC framing, TLS transport, placement, chunking, cursor, control-plane
 //! wire commands, and low-level mesh client.
-#![forbid(unsafe_code)]
+// (`codec` alone has unsafe code, one block it gives its reason for)
+#![deny(unsafe_code)]
 
 pub mod chunks;
 pub mod client;
+pub mod codec;
 #[cfg(any(test, feature = "serve"))]
 pub mod clock;
 #[cfg(not(any(test, feature = "serve")))]

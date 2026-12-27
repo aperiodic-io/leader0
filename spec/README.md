@@ -200,7 +200,7 @@ cargo run --release --locked -p leader0-models -- pr       # all 610 PR model co
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
-# also: -p leader0-codec, leader0-wire, "leader0-kafka -Z stubbing", "leader0-cluster --lib",
+# also: -p leader0-wire, "leader0-kafka -Z stubbing", "leader0-cluster --lib",
 # "leader0-node --lib --features export", "leader0-object --lib", and the products' (ci.yml's `kani` matrix)
 ```
 
@@ -6259,8 +6259,8 @@ other than two; partitions (`MC_move_end_cut`, above).
   5, is a design choice not made here. Likewise every row that table calls unbounded (a
   stream's writer logs, a compacted stream's keys, reader groups, a feed's held batches,
   `Status`): there is no rule to check until there is a bound.
-- **Kani for the mesh's decoders.** CI's `kani` job runs on `leader0-storage`, `leader0-codec`,
-  `leader0-wire`, `leader0-cluster`, the tenant suite, `leader0-node` and the products', at the
+- **Kani for the mesh's decoders.** CI's `kani` job runs on `leader0-storage`,
+  `leader0-wire` (the trace codec's among its proofs), `leader0-cluster`, the tenant suite, `leader0-node` and the products', at the
   functions over plain slices; the codecs over `Bytes` and anyhow errors (above) stay out, which
   Kani does not finish. The frame's length check is a pure function
   (`rpc::frame_len_ok`) whose property test covers both limits' edges and any 32-bit length;
@@ -6299,7 +6299,7 @@ refuses what needs them by name (`crates/acceptance-agents/features/no-agents.fe
 
 | Part | Tool | What it checks | Where |
 |---|---|---|---|
-| The trace codec (zstd with the previous event as its prefix), its decoder of a writer's bytes | proptest, Kani, libFuzzer | below | `props`, `proofs` in `clients/codec/src/lib.rs`; `decode`, `round_trip` in `fuzz` |
+| The trace codec (zstd with the previous event as its prefix), its decoder of a writer's bytes | proptest, Kani, libFuzzer | below | `props`, `proofs` in `crates/wire/src/codec.rs`; `decode`, `round_trip` in `fuzz` |
 | The codec's C ABI, for SDKs in other languages | proptest, a fixture | its bytes are the encoder's for any session; what C allows (a NULL handle, NULL bytes with a length, a length over the bound) is refused or a no-op; `clients/fixtures/codec.json` decodes back | `props` in `clients/codec/src/abi.rs` |
 | The reader that starts anywhere | proptest model-based, libFuzzer | below | `extents::model` in `crates/wire-agents`; `reader` in `fuzz` |
 | One event of an extents stream rebuilt by a node, against retention at any time and a node that holds part of the log | `leader0-models` (`ExtentsRead`), proptest | a read is several reads of the store, and a trim runs between any two; what one rebuild decodes is bounded before it is decoded | `crates/models/src/extents.rs`; `props_event`, `props_damage` in `crates/node-agents/src/extents.rs` |
@@ -6363,7 +6363,7 @@ A read answered from the nodes, with what proves that no acknowledged write is p
 needed where several gateways must serve one stream's readers while it is written. It is a new
 step of the owners' protocol: modelled first, beside `FreshTail`.
 
-### The codec and the decoder: `props` and `proofs` in `clients/codec` (`leader0-codec`, re-exported as `leader0_wire_agents::extents`)
+### The codec and the decoder: `props` and `proofs` in `crates/wire/src/codec.rs` (`leader0_wire::codec`, re-exported as `leader0_wire_agents::extents`)
 
 Format version 2: one zstd frame (level 3) with the writer log's previous event as its prefix,
 behind a version byte and the distance back to the chain's root. A version-1

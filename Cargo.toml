@@ -11,7 +11,7 @@ exclude = ["fuzz"]
 # at the root of a crate that has none; an unsafe block allows it where it is, with its reason.
 [workspace.lints.rust]
 unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(shuttle)", "cfg(tokio_unstable)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(codec_standalone)", "cfg(kani)", "cfg(shuttle)", "cfg(tokio_unstable)"] }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"

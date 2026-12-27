@@ -44,8 +44,8 @@ gate 'crates/storage/src/' leader0-storage 95 "$@"
 gate 'crates/cluster/src/' leader0-cluster 83 "$@"
 # the local node, out of the mesh (crates/node): at the mesh's level, which it was part of
 gate 'crates/node/src/' leader0-node 83 "$@"
-# the trace codec and the SDKs' C ABI over it (clients/codec)
-gate 'clients/codec/src/' leader0-codec 83 "$@"
+# the trace codec (crates/wire/src/codec.rs) and the SDKs' C ABI over it (clients/codec)
+gate '(crates/wire/src/codec\.rs|clients/codec/src/)' leader0-codec 83 "$@"
 # the agents' wire, their addon to the node and the Rust SDK's agent features
 gate '(crates/(wire|node)-agents|clients/rust-agents)/src/' leader0-node-agents 98 "$@"
 # the gateway (crates/gateway), its products and the trace router

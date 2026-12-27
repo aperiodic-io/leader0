@@ -1828,7 +1828,6 @@ dependencies = [
  "anyhow",
  "proptest",
  "serde_json",
- "xxhash-rust",
  "zstd 0.14.4",
 ]
 
@@ -2008,7 +2007,6 @@ dependencies = [
  "leader0-client",
  "leader0-client-agents",
  "leader0-cluster",
- "leader0-codec",
  "leader0-node",
  "leader0-object",
  "leader0-storage",
@@ -2177,7 +2175,6 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
- "leader0-codec",
  "leader0-wire",
  "proptest",
  "serde_json",
