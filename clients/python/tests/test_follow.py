@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import itertools
 import json
 import math
 import random
@@ -1152,6 +1153,91 @@ async def test_props_what_a_batch_is_told_is_what_the_nodes_did_with_it(k: Nodes
             pass
         await c.close()
     assert min(told[x] for x in ("stored", "refused", "unknown", "sent", "given up")) > 5, told
+
+
+@test(3)
+async def test_model_a_move_after_a_reconnect_sends_all_in_order_and_stays(k: Nodes) -> None:
+    """Why: with batches out on two connections, one closed, to the same node as a leader is named, a home
+    left before it had them all was sent 1 and 3, and was left itself once 2's connection closed."""
+    for x in k:
+        x.follows = None
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    at = p._at
+    k[at].slow = 60
+    await k.put(p)
+    await asyncio.sleep(0.01)
+    k[at].kill()
+    await k[at].listen()
+    await asyncio.sleep(0.01)
+    await k.put(p)
+    await asyncio.sleep(0.01)
+    assert [f.fut is not None for f in p._flights] == [True, True]
+    for x in k:
+        x.follows = Said(at, 2)
+    await c._control(at, codec.ctl_stream("nodes", "s0"))
+    await k.put(p)
+    await asyncio.sleep(0.02)
+    new = home(p)
+    assert new != at and k[new].sent == seqs(0, 1, 2, 3)
+    k[at].kill()
+    await asyncio.sleep(0.02)
+    assert home(p) == new
+
+
+@test(3)
+async def test_props_a_move_sends_a_home_all_that_waits_whatever_it_was_out_on(k: Nodes) -> None:
+    """Why: batches answered, not yet settled, lost with their connection, out on the next one to the
+    same node, or not sent yet, as a leader is named: a node sent one without those before it, or out of
+    order, refuses it."""
+    r = random.Random(7)
+    for w in range(80):
+        for x in k:
+            x.follows, x.slow, x.says = None, 0, 0
+            x.sent.clear()
+        c = await k.client()
+        p = c.producer("s0", f"w{w}")
+        await k.put(p)
+        await p.sync()
+        at, first, unknown = p._at, 1, r.random() < 0.3
+        k[at].says = 3 if unknown else 0
+        for _ in range(r.randrange(3)):  # (answered, and so not sent again, unless with no outcome)
+            await k.put(p)
+            first += not unknown
+        await asyncio.sleep(0.01)
+        for _ in range(r.randint(1, 3)):
+            for _ in range(r.randint(1, 3)):
+                k[at].slow = r.choice([0, 60]) if unknown else 60  # (one may be answered before those ahead)
+                await k.put(p)
+                await asyncio.sleep(0.005)
+            k[at].kill()
+            await k[at].listen()
+            await asyncio.sleep(0.01)
+        k[at].slow = 60
+        for _ in range(r.randrange(3)):
+            await k.put(p)
+        await asyncio.sleep(r.choice([0, 0.01]))
+        for x in k:
+            x.follows = Said(r.randrange(3), 2)
+        await c._control(at, codec.ctl_stream("nodes", "s0"))
+        for _ in range(r.randint(1, 2)):
+            await k.put(p)
+        await p.sync()
+        new = home(p)
+        assert new != at, w
+        want = seqs(w, *range(first, p.next_seq))  # (after those that went on by themselves, if any did)
+        assert k[new].sent[-len(want) :] == want, f"{w}: sent {[x.sent for x in k]}"
+        assert not k[3 - at - new].sent, w
+        for x in (k[at], k[new]):
+            got = [s for _, s in x.sent]
+            assert all(b <= a + 1 for a, b in itertools.pairwise(got)), f"{w}: a gap in {got}"
+        k[at].kill()
+        await k[at].listen()
+        await asyncio.sleep(0.01)
+        assert home(p) == new, f"{w}: left for the old one's connection"
+        await c.close()
 
 
 @test(3)

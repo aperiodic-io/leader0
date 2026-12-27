@@ -342,9 +342,10 @@ class Home:
         self._turn = _turn(self._turn, self.at, n)
         self.go(self._turn, 0 if self._failed % n else self._failed // n)
 
-    def give(self, body: bytes, tries: mesh.Tries, answer: Request | None = None) -> Out:
+    def give(self, body: bytes, tries: mesh.Tries, answer: Request | None = None, more: bool = False) -> Out:
         """An append to wait for, sent to the home behind those before it; or that is out there
-        already, on the link the home began with, for ``answer``."""
+        already, on the link the home began with, for ``answer``. ``more`` follow at once: nothing is
+        sent, and no home left, till the last is given."""
         o = Out(body, tries)
         self.out[o] = None
         self._c._follow.homes.add(self)
@@ -352,6 +353,7 @@ class Home:
             self._expect(o, answer)
         else:
             self._due[o] = None
+        if self._due and not more:
             link = self._link  # (one that this client left did not fail)
             if link is not None and link.dead is not None and not link.left and self._c._follow.leads():
                 self._next()
@@ -442,7 +444,9 @@ class Home:
             else:
                 self._ended(o, k, at, count, False, None, *f.result())
 
-        if answer.done():  # (what it says counts before anything is sent again)
+        # (what was read counts before anything is sent again; a connection's end, which may have the home
+        # left, once all that waits has been given)
+        if answer.done() and not answer.cancelled() and answer.exception() is None:
             ended(answer)
         else:
             answer.add_done_callback(ended)

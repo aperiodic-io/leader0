@@ -214,7 +214,7 @@ class Producer:
                 self._lost()
             self._moves.begin(self._at, link)
         for f in mine:
-            f.out = self._moves.give(f.body, f.tries, f.fut)
+            f.out = self._moves.give(f.body, f.tries, f.fut, more=f is not mine[-1])
             f.fut = None
 
     async def _launch(self, f: _Flight) -> None:
