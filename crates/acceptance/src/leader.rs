@@ -169,3 +169,184 @@ pub async fn asked_at_most(w: &mut Mesh, n: usize) {
     let asked = w.relays.asked.load(Ordering::Relaxed);
     assert!(asked <= n, "asked {asked} times");
 }
+
+struct Says {
+    follows: Vec<Mutex<Follows>>,
+    stalls: Vec<AtomicBool>,
+}
+
+fn measured_relay(
+    says: Arc<Says>,
+    i: usize,
+    l: tokio::net::TcpListener,
+    node: Addr,
+    names: Arc<Names>,
+) {
+    let to = node.to_string().replace("tcp://", "");
+    tokio::spawn(async move {
+        while let Ok((c, _)) = l.accept().await {
+            let Ok(n) = tokio::net::TcpStream::connect(&to).await else {
+                continue;
+            };
+            c.set_nodelay(true).unwrap();
+            n.set_nodelay(true).unwrap();
+            let ((from_client, to_client), (from_node, to_node)) = (c.into_split(), n.into_split());
+            let (a, b, names) = (says.clone(), says.clone(), names.clone());
+            tokio::spawn(async move {
+                let (mut from, mut to) = (from_client, to_node);
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = leader0_wire::rpc::read_frame(&mut from, &mut buf).await {
+                    if a.stalls[i].load(Ordering::Relaxed)
+                        && matches!(f.kind, Kind::Append | Kind::AppendMany)
+                    {
+                        continue;
+                    }
+                    let mut out = bytes::BytesMut::new();
+                    f.encode_into(&mut out);
+                    if to.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::spawn(pump(from_node, to_client, move |f| {
+                if f.kind == Kind::ControlResp
+                    && let Ok(mut r) = ControlResp::decode(&f.body)
+                    && let ControlResp::Nodes { nodes, follows, .. } = &mut r
+                {
+                    let its = *b.follows[i].lock().unwrap();
+                    *follows = Some(its);
+                    for m in nodes.iter_mut() {
+                        let named = names.iter().find(|(node, _)| *node == m.addr);
+                        m.addr = named.map_or(m.addr.clone(), |(_, relay)| relay.clone());
+                    }
+                    nodes.sort_by_key(|m| Some(m.id) != its.leader);
+                    f.body = r.encode().unwrap().into();
+                }
+            }));
+        }
+    });
+}
+
+#[when("the silences of its producers are measured")]
+pub async fn measured(w: &mut Mesh) {
+    let runs: usize = std::env::var("MEASURE_RUNS").map_or(1, |v| v.parse().unwrap());
+    let f = |leader, term| Follows {
+        leader: Some(leader),
+        term,
+    };
+    let ms = Duration::from_millis;
+    let n = w.addrs.len();
+    let mut lost = 0;
+    println!("CSV,fault,elect_ms,run,producer,before_max_ms,fault_max_ms,back_max_ms,acked");
+    for run in 0..runs {
+        for fault in ["none", "freeze", "kill", "cut"] {
+            for elect in [50u64, 150] {
+                if fault == "none" && elect != 50 {
+                    continue;
+                }
+                let says = Arc::new(Says {
+                    follows: (0..n).map(|_| Mutex::new(f(0, 1))).collect(),
+                    stalls: (0..n).map(|_| AtomicBool::new(false)).collect(),
+                });
+                let set = |i: usize, v| *says.follows[i].lock().unwrap() = v;
+                let (mut doors, mut names) = (vec![], vec![]);
+                for node in &w.addrs {
+                    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    names.push((
+                        node.to_string(),
+                        format!("tcp://{}", l.local_addr().unwrap()),
+                    ));
+                    doors.push((l, node.clone()));
+                }
+                let addrs: Vec<String> = names.iter().map(|n| n.1.clone()).collect();
+                let names = Arc::new(names);
+                for (i, (l, node)) in doors.into_iter().enumerate() {
+                    measured_relay(says.clone(), i, l, node, names.clone());
+                }
+                let client = leader0_client::Client::connect(&addrs, &w.token).unwrap();
+                let begin = Instant::now();
+                let end = begin + ms(18_000 + 37 * run as u64);
+                let tag = format!("m-{fault}-{elect}-{run}");
+                let writers: Vec<_> = (0..64)
+                    .map(|p| {
+                        let (client, stream) = (client.clone(), format!("{tag}-{p}"));
+                        tokio::spawn(async move {
+                            let mut pr = client.producer(&stream, "w");
+                            let (mut waits, mut k) = (vec![], 0u64);
+                            while Instant::now() < end {
+                                let t = Instant::now();
+                                pr.send(k, b"", &k.to_le_bytes());
+                                pr.sync().await.expect("an append failed");
+                                waits.push((t, t.elapsed()));
+                                k += 1;
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            (stream, waits)
+                        })
+                    })
+                    .collect();
+                tokio::time::sleep(ms(3000 + 37 * run as u64)).await;
+                let at = Instant::now();
+                match fault {
+                    "freeze" => signal(w, 0, "STOP"),
+                    "kill" => w.kill(0),
+                    "cut" => says.stalls[0].store(true, Ordering::Relaxed),
+                    _ => {}
+                }
+                tokio::time::sleep(ms(elect)).await;
+                if fault != "none" {
+                    set(1, f(1, 2));
+                    set(2, f(1, 2));
+                }
+                tokio::time::sleep(ms(10_000 - elect)).await;
+                let back = Instant::now();
+                match fault {
+                    "freeze" => signal(w, 0, "CONT"),
+                    "kill" => {
+                        w.start(0);
+                        w.wait_ready(0).await;
+                    }
+                    "cut" => says.stalls[0].store(false, Ordering::Relaxed),
+                    _ => {}
+                }
+                tokio::time::sleep(ms(300)).await;
+                if fault != "none" {
+                    set(0, f(1, 2));
+                    tokio::time::sleep(ms(1500)).await;
+                    (0..n).for_each(|i| set(i, f(0, 3)));
+                }
+                let direct = leader0_client::Client::connect(
+                    &w.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                    &w.token,
+                )
+                .unwrap();
+                for (p, t) in writers.into_iter().enumerate() {
+                    let (stream, waits) = t.await.unwrap();
+                    let max = |from: Instant, to: Instant| {
+                        let of = waits.iter().filter(|(t, d)| *t + *d >= from && *t < to);
+                        of.map(|w| w.1.as_micros() as f64 / 1000.0)
+                            .fold(0.0, f64::max)
+                    };
+                    println!(
+                        "CSV,{fault},{elect},{run},{p},{:.1},{:.1},{:.1},{}",
+                        max(begin + ms(1000), at),
+                        max(at, back),
+                        max(back, end + ms(60_000)),
+                        waits.len()
+                    );
+                    let mut c = direct.consumer_at(&stream, Default::default());
+                    let mut got = vec![0u8; waits.len()];
+                    let until = Instant::now() + ms(20_000);
+                    while got.contains(&0) && Instant::now() < until {
+                        for e in c.poll(1 << 20).await.unwrap_or_default() {
+                            got[e.event_time_us as usize] += 1;
+                        }
+                    }
+                    lost += got.iter().filter(|&&g| g != 1).count();
+                }
+                println!("DONE {tag} lost_or_twice={lost}");
+            }
+        }
+    }
+    assert_eq!(lost, 0);
+}

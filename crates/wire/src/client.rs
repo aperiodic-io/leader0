@@ -482,7 +482,11 @@ impl MeshClient {
             token,
             rpc_timeout: Duration::from_millis(1500),
             append_deadline: Duration::from_secs(30),
-            hedge_after: Duration::from_millis(25),
+            hedge_after: if std::env::var_os("MEASURE_UNHEDGED").is_some() {
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_millis(25)
+            },
             append_window: 8,
         }))
     }
