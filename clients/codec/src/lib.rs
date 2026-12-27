@@ -3,8 +3,10 @@
 //! crate's networking does not build for wasm. Never published.
 #![deny(unsafe_code)]
 
-#[path = "../../../crates/wire/src/codec.rs"]
-mod codec;
+// (`include!`, not `#[path]`: so that cargo-mutants mutates the file once, as leader0-wire's)
+mod codec {
+    include!("../../../crates/wire/src/codec.rs");
+}
 pub use codec::*;
 
 #[cfg(any(test, feature = "abi"))]

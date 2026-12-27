@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - run: rustup toolchain install nightly --profile minimal --no-self-update --component miri,rust-src
-      # (--lib: tests/alloc.rs counts through a `malloc` of its own, which neither tool runs under;
+      # (--lib: crates/wire/tests/codec_alloc.rs counts through a `malloc` of its own, which neither tool runs under;
       # ci.yml's `test` runs it)
       # (the C ABI's in leader0-codec; the codec's own, one block, in leader0-wire)
       - env: { MIRIFLAGS: -Zmiri-disable-isolation, PROPTEST_CASES: "16" }

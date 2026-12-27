@@ -1,4 +1,4 @@
-//! Context extents: the codec is `leader0-codec`, zstd
+//! Context extents: the codec is `leader0_wire::codec`, zstd
 //! with the previous event as its prefix (re-exported here); what a node and a reader do with a
 //! log of its events is here: one event rebuilt (`rebuild`), and a stream read from anywhere
 //! (`Readers`).
