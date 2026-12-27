@@ -1,0 +1,189 @@
+/* What a node's frames do to the client that asked it whom it follows, or sent it appends, with no
+ * node: the client's own functions, over what the frames may hold (fuzz/fuzz_lane.c). */
+#include "../fuzz/fuzz_lane.c"
+#include "check.h"
+
+#include <inttypes.h>
+
+static long fails_in; /* which allocation fails (0: none; the linker's --wrap, CMakeLists.txt) */
+void *__real_realloc(void *p, size_t n);
+char *__real_strdup(const char *s);
+void *__wrap_realloc(void *p, size_t n);
+char *__wrap_strdup(const char *s);
+void *__wrap_realloc(void *p, size_t n) { return fails_in && !--fails_in ? NULL : __real_realloc(p, n); }
+char *__wrap_strdup(const char *s) { return fails_in && !--fails_in ? NULL : __real_strdup(s); }
+
+static uint64_t rng = 0x9E3779B97F4A7C15ull;
+static uint64_t draw(void) { /* splitmix64 */
+    uint64_t z = (rng += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+#define NAMES(id) \
+    "{\"op\":\"nodes\",\"nodes\":[{\"id\":1,\"addr\":\"\"},{\"id\":9,\"addr\":\"tcp://127.0.0.1:9\"}]," \
+    "\"follows\":{\"leader\":" #id ",\"term\":2}}"
+
+/* Why: an id in a node's frame says which home was asked and which attempt was answered: whatever it
+ * says, no memory but theirs is touched, and no batch is left that waits for nothing. */
+static void props_a_frame_of_any_id_and_body(int rounds) {
+    static const char *const bodies[] = {NAMES(9), NAMES(1), NAMES(null), "{\"op\":\"nodes\",\"nodes\":[]}", "", "{"};
+    for (int r = 0; r < rounds; r++) {
+        uint8_t in[600];
+        size_t n = 9 + (size_t)(draw() % 300);
+        for (size_t i = 0; i < n; i++) in[i] = (uint8_t)draw();
+        if (r % 2) {
+            const char *b = bodies[draw() % 6];
+            memcpy(in + 9, b, strlen(b));
+            n = 9 + strlen(b);
+        }
+        LLVMFuzzerTestOneInput(in, n);
+    }
+}
+
+/* Why: a node may list any number of nodes, and each is one more to ask, to dial and to poll. */
+static void model_a_node_that_lists_nodes_without_end(void) {
+    l0_client *c = lane_client();
+    REQUIRE(c);
+    buf b = {0};
+    buf_str(&b, "{\"op\":\"nodes\",\"nodes\":[");
+    for (int i = 0; i < 3000; i++) {
+        char one[80];
+        snprintf(one, sizeof one, "%s{\"id\":%d,\"addr\":\"tcp://127.0.0.1:%d\"}", i ? "," : "", i, 1000 + i);
+        buf_str(&b, one);
+    }
+    buf_str(&b, "],\"follows\":{\"leader\":7,\"term\":2}}");
+    jdoc d;
+    follow_said s;
+    int64_t first;
+    REQUIRE(!b.oom && json_parse((const char *)b.p, b.len, &d));
+    CHECK(whom(c, 0, &d, &s, &first) && s.leader == 10 && c->all == c->n + LEARNT_MAX);
+    json_free(&d);
+    buf_free(&b);
+    l0_close(c);
+}
+
+/* Why: with no memory to learn the leader that a home names, its answer is none: read as one that
+ * names nobody, a home that works would be left. */
+static void model_no_memory_to_learn_a_leader_is_not_nobody(void) {
+    for (int nth = 1; nth < 6; nth++) {
+        l0_client *c = lane_client();
+        REQUIRE(c);
+        c->nodes[0].lane = lane_conn();
+        buf_str(&c->nodes[0].lane->in, NAMES(9));
+        jdoc d;
+        follow_said s;
+        int64_t first;
+        REQUIRE(json_parse(NAMES(9), strlen(NAMES(9)), &d));
+        fails_in = nth;
+        bool told = whom(c, 0, &d, &s, &first);
+        fails_in = 0;
+        json_free(&d);
+        CHECK(told == (nth > 4)); /* (four allocations a node learnt) */
+        CHECK(c->all == (told ? 4u : 3u) && (!told || s.leader == 3));
+        /* (and the lane takes no answer from it) */
+        for (long in = 1; in < 40; in++) {
+            asking_init(&c->nodes[0].ask, 0);
+            fails_in = in;
+            lane_takes(c, 0, K_CONTROL_RESP, ASK_ID | 5, now_ms());
+            fails_in = 0;
+            CHECK(c->nodes[0].ask.its.leader != NOBODY);
+        }
+        l0_close(c);
+    }
+}
+
+/* node `node` answers attempt `no` of batch s */
+static void answers(l0_producer *p, size_t node, uint64_t s, uint64_t no, uint8_t status, uint64_t now) {
+    way *w = way_to(p, node);
+    const uint8_t ack[10] = {status, 2};
+    w->k->in.len = 0;
+    buf_put(&w->k->in, ack, sizeof ack);
+    w->k->heard++;
+    takes(p, w, K_ACK, s << TRY_BITS | no, now);
+}
+
+/* Why: a node may refuse late what it was sent first, and store what it was sent since: the first's
+ * answer is not the second's. And the batch that has the slot next begins to count again. */
+static void model_a_late_answer_is_of_the_attempt_it_names(void) {
+    l0_client *c = lane_client();
+    uint64_t now = now_ms();
+    l0_producer *p = lane_producer(c, 1, now);
+    way *w = way_to(p, 0);
+    const struct flight *f = nth(p, 0);
+    w->k->heard++;
+    now += c->rpc_ms;
+    CHECK(way_late(p, w, now, true) && f->state == OUT && f->node == 1);
+    home_to(p, 0, now);
+    send_due(p, now);
+    CHECK(f->newest == 3 && f->out == 2);
+    answers(p, 0, 0, 1, 4, now);
+    CHECK(f->state == OUT && f->out == 2);
+    answers(p, 0, 0, 3, 0, now);
+    CHECK(f->state == DONE && f->outcome == L0_OK);
+    pop(p);
+    p->head = p->first = p->due = MAX_IN_FLIGHT;
+    p->tail = MAX_IN_FLIGHT + 1;
+    memset(nth(p, p->head), 0, sizeof *f);
+    buf_u8(&nth(p, p->head)->body, 2);
+    p->fl_bytes = 1;
+    send_due(p, now);
+    CHECK(f->state == OUT && f->node == 0 && f->newest == 1);
+    answers(p, 0, MAX_IN_FLIGHT, 1, 3, now);
+    CHECK(f->state == OUT && f->node == 1 && f->newest == 2);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+/* Why: a connection is let go once it was silent for as long as an answer may take, though what was
+ * sent there is settled; not one that was heard since, nor one that was only slow to be written. */
+static void model_a_connection_that_owes_an_answer(void) {
+    for (int its = 0; its < 3; its++) {
+        l0_client *c = lane_client();
+        uint64_t now = now_ms();
+        l0_producer *p = lane_producer(c, 1, now);
+        way *w = way_to(p, 0);
+        finish(p, nth(p, 0), L0_OK, now);
+        pop(p);
+        if (its == 1) w->k->heard++;
+        if (its == 2) restamp(p, w, now + 10);
+        now += c->rpc_ms;
+        CHECK(way_late(p, w, now, true) == (its == 0) && (way_to(p, 0) == NULL) == (its == 0));
+        l0_producer_free(p);
+        l0_close(c);
+    }
+}
+
+/* Why: where no node leads, a producer that only flushes goes on sending to the node it is at; one
+ * that waits must not wait out each batch in turn at a silent one. */
+static void model_a_silent_node_where_none_leads_is_left_once_waited_for(void) {
+    l0_client *c = lane_client();
+    uint64_t now = now_ms();
+    l0_producer *p = lane_producer(c, 1, now);
+    p->led = false;
+    buf_u8(&nth(p, p->tail++)->body, 2);
+    p->fl_bytes++;
+    now += c->rpc_ms;
+    send_due(p, now - 1);
+    way_late(p, way_to(p, 0), now, false);
+    CHECK(way_to(p, 0) && nth(p, 0)->state == IDLE && nth(p, 1)->state == OUT);
+    CHECK(way_late(p, way_to(p, 0), now, true) && !way_to(p, 0) && nth(p, 1)->state == LOST);
+    l0_producer_free(p);
+    l0_close(c);
+}
+
+int main(void) {
+    const char *seed = getenv("L0_SEED");
+    if (seed) rng = strtoull(seed, NULL, 0);
+    printf("test_lane: seed 0x%" PRIx64 "\n", rng);
+    model_no_memory_to_learn_a_leader_is_not_nobody();
+    model_a_node_that_lists_nodes_without_end();
+    model_a_late_answer_is_of_the_attempt_it_names();
+    model_a_connection_that_owes_an_answer();
+    model_a_silent_node_where_none_leads_is_left_once_waited_for();
+    props_a_frame_of_any_id_and_body(20000);
+    if (check_failed) return 1;
+    printf("test_lane: ok\n");
+    return 0;
+}

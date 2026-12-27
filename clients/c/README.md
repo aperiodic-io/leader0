@@ -123,6 +123,8 @@ clients/c/fuzz/run.sh 60 # the fuzz targets, a minute each
 - `test_follow`: producers against nodes in the process that freeze, die, are cut off, come back and
   name a leader (rule R21), each fault alone and drawn at random, with the library's clock set on and
   its allocations failing. `test_follow <part of a name>` runs some.
+- `test_lane`: what a node's frames may hold, whatever their ids and bodies, over the client's own
+  functions with no node (`fuzz/fuzz_lane.c`, seeded, `L0_SEED`).
 - `test_acceptance`: real `leader0-node` processes (`$LEADER0_NODE`): a round trip with a
   committed position resumed through another client, large events, a token refused, replicas'
   duplicates dropped, an owned stream taken over and the old owner fenced, a producer behind a

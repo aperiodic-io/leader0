@@ -40,7 +40,7 @@ done_
 step vg
 cmake -S "$here" -B "$b/vg" -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Debug > /dev/null
 cmake --build "$b/vg" -j"$(nproc)"
-for t in test_wire test_props test_client test_follow; do
+for t in test_wire test_props test_client test_follow test_lane; do
   L0_SLOW=1 valgrind --error-exitcode=9 --leak-check=full --errors-for-leak-kinds=definite,indirect -q "$b/vg/$t"
 done
 done_

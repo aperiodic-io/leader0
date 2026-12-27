@@ -126,7 +126,8 @@ struct node {
     /* what is wrong with it: it reads nothing; its hello's protocol is old; how late it answers an
      * append (or that of sequence `slow_seq` alone), a question, another request; what it answers */
     bool frozen, refuses, old, alias;
-    uint32_t slow, slow_says, slow_other;
+    uint32_t slow, slow_says, slow_other, slow_hello;
+    uint64_t wild; /* the id it gives its answers to questions (0: theirs) */
     int64_t slow_seq;
     int says;
     int64_t leader;
@@ -198,6 +199,7 @@ static bool answers(link_ *l, uint8_t kind, uint64_t id, const uint8_t *body, si
     if (kind == K_HELLO) {
         rkind = K_ACK;
         buf_u32(&out, f->old ? 1 : PEER_PROTOCOL);
+        due += f->slow_hello;
     } else if (kind == K_CONTROL) {
         jdoc d;
         REQUIRE(json_parse((const char *)body, n, &d));
@@ -212,6 +214,7 @@ static bool answers(link_ *l, uint8_t kind, uint64_t id, const uint8_t *body, si
             buf_str(&out, "no");
         }
         json_free(&d);
+        if (f->wild) id = f->wild;
     } else {
         l0_batch b;
         REQUIRE(kind == K_APPEND && l0_batch_decode(body + 1, n - 1, &b) == L0_OK);
@@ -1321,6 +1324,123 @@ static void props_a_batch_that_may_be_stored_is_never_told_refused(void) {
     CHECK(stored >= 5 && unknown >= 5 && refused >= 5);
 }
 
+/* Why: an answer that comes once its attempt was given up on is not that of the batch's next attempt
+ * there. Taken for it, the batch waits for an answer that was had, and is never sent again. */
+static void model_a_late_answer_is_not_taken_for_a_later_attempt(void) {
+    OPEN(2, 2, 300, 1500);
+    puts_one(p);
+    SET(k, 1, says = 3);
+    SET(k, 0, says = 3);
+    SET(k, 0, slow_seq = 1);
+    SET(k, 0, slow = 420);
+    CHECK(put(p) == L0_OK); /* (given up on at 300 ms, sent there again, and answered at 420) */
+    sleep_ms(20);
+    SET(k, 0, says = 0);
+    SET(k, 0, slow = 150);
+    uint64_t from = ms_now();
+    while (ms_now() - from < 600) { /* (node 0 is heard all the while) */
+        if (ms_now() - from > 250) SET(k, 0, says = 3);
+        CHECK(put(p) == L0_OK);
+        sleep_ms(20);
+    }
+    for (size_t i = 0; i < 2; i++) SET(k, i, says = 0);
+    SET(k, 0, slow = 0);
+    CHECK(l0_producer_sync(p) == L0_OK && l0_producer_in_flight(p) == 0);
+    WITHIN(ms_now() - from, 1600);
+    SHUT();
+}
+
+/* Why: a node's answer names, in its id, the home that was asked: any number may be there. */
+static void model_an_answer_of_a_home_there_is_not_harms_nothing(void) {
+    static const uint64_t homes[] = {3, 5, 0x7ffff};
+    for (int i = 0; i < 3; i++) {
+        OPEN(3, 3, 300, 30000);
+        puts_one(p);
+        for (size_t j = 0; j < 3; j++) SET(k, j, wild = UINT64_C(1) << 63 | homes[i] << 44);
+        SET(k, 0, slow = 200);
+        puts_one(p);
+        SHUT();
+    }
+}
+
+/* Why: what is queued on a connection that is still dialled goes out once it is up: a batch told
+ * refused meanwhile would be stored after all, and twice if its caller sends it again. */
+static void model_a_batch_that_is_still_queued_is_not_told_refused(void) {
+    OPEN(3, 3, 1500, 300);
+    puts_one(p);
+    SET(k, 0, says = 4);
+    SET(k, 0, slow = 150);
+    SET(k, 0, leader = NONE);
+    SET(k, 1, slow_hello = 600);
+    elects(k, 1, 2, 6);
+    CHECK(put(p) == L0_OK && l0_producer_sync(p) == L0_OUTCOME_UNKNOWN && got(k, 1) == 0);
+    SET(k, 0, says = 0);
+    uint64_t from = ms_now();
+    while (ms_now() - from < 700) {
+        CHECK(put(p) == L0_OK);
+        sleep_ms(20);
+    }
+    l0_producer_sync(p);
+    CHECK(got(k, 1) > 0 && k->f[1].got[0].epoch == 1 && k->f[1].got[0].seq == 1); /* (it was stored) */
+    SHUT();
+}
+
+static void none_leads(cluster *k) {
+    elects(k, NOTHING, 0, 7);
+    skew_ms += 11000;
+}
+
+/* Why: the same where the nodes name no leader any more, and the batch goes round them by itself. */
+static void model_a_batch_that_goes_round_alone_is_not_told_refused_while_it_is_queued(void) {
+    OPEN(3, 3, 60000, 40000);
+    SET(k, 0, slow_hello = 1500);
+    SET(k, 1, says = 4); /* (the preferred one: a batch alone goes there first) */
+    SET(k, 2, old = true); /* (its dial fails, which leaves no doubt of its own) */
+    SET(k, 2, slow_hello = 500);
+    elects(k, 2, 2, 6);
+    later l;
+    does_later(&l, k, 250, none_leads);
+    CHECK(l0_producer_send(p, 1, NULL, 0, "x", 1) == L0_OK);
+    l0_status st = l0_producer_sync(p);
+    since(&l);
+    CHECK(k->f[2].taken >= 1 && got(k, 1) == 1 && got(k, 0) == 0); /* (it went that way) */
+    CHECK(st == L0_OUTCOME_UNKNOWN);
+    SHUT();
+}
+
+/* Why: a connection that went silent is as dead when others stored what was sent there: kept, it
+ * costs the appends a whole timeout once the leader is that node again. */
+static void model_a_silent_connection_is_let_go_though_others_stored_its_batches(void) {
+    OPEN(3, 3, 500, 30000);
+    puts_one(p);
+    hangs(k, 0); /* (it takes new ones) */
+    elects(k, 1, 2, 7);
+    WITHIN(puts_one(p), 250);
+    uint64_t from = ms_now();
+    while (ms_now() - from < 800) {
+        puts_one(p);
+        sleep_ms(20);
+    }
+    elects(k, 0, 3, 5);
+    SET(k, 1, frozen = true);
+    WITHIN(puts_one(p), 250);
+    CHECK(got(k, 0) == 2);
+    SHUT();
+}
+
+/* Why: a node that greets and then answers no append works no more than one that does not greet:
+ * it is left at the first timeout, not once every batch had its own. */
+static void model_a_home_that_greets_and_then_answers_nothing_is_left(void) {
+    for (int warm = 0; warm < 2; warm++) {
+        OPEN(3, 3, 400, 30000);
+        if (warm) puts_one(p);
+        SET(k, 0, says = HANGS);
+        puts_one(p);
+        for (int i = 0; i < 2; i++) WITHIN(puts_one(p), 100);
+        SHUT();
+    }
+}
+
 /* a producer on its own thread, with its own client */
 typedef struct run {
     pthread_t t;
@@ -1428,7 +1548,7 @@ static void model_appends_are_stored_while_the_leader_moves(void) {
     cluster *k = cluster_new(3);
     run r[6];
     for (int w = 0; w < 6; w++) {
-        r[w] = (run){.k = k, .writer = w, .batches = 300, .every = 5, .rpc = 300};
+        r[w] = (run){.k = k, .writer = w, .batches = 300, .every = 5, .rpc = 300 * slow};
         REQUIRE(!pthread_create(&r[w].t, NULL, runs, &r[w]));
     }
     for (uint64_t term = 2; term < 14; term++) {
@@ -1487,6 +1607,12 @@ int main(int argc, char **argv) {
         T(model_a_node_that_is_back_is_asked_again),
         T(model_no_allocation_that_fails_loses_a_batch),
         T(model_an_append_costs_the_same_however_many_wait),
+        T(model_a_late_answer_is_not_taken_for_a_later_attempt),
+        T(model_an_answer_of_a_home_there_is_not_harms_nothing),
+        T(model_a_batch_that_is_still_queued_is_not_told_refused),
+        T(model_a_batch_that_goes_round_alone_is_not_told_refused_while_it_is_queued),
+        T(model_a_silent_connection_is_let_go_though_others_stored_its_batches),
+        T(model_a_home_that_greets_and_then_answers_nothing_is_left),
         T(props_a_batch_that_may_be_stored_is_never_told_refused),
         T(props_no_append_waits_long_for_a_failed_node),
         T(model_appends_are_stored_while_the_leader_moves),

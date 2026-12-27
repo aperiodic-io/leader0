@@ -509,6 +509,7 @@ static l0_status conn_step(l0_client *c, size_t i, conn *k) {
         }
         k->state = UP;
         c->nodes[i].up = true;
+        k->heard = 0; /* (a hello answers no append) */
         conn_write(k);
     }
     if (k->dead) seterr(c, "leader0: %s: connection closed", c->addrs[i]);
@@ -629,6 +630,9 @@ static bool whom_in(const jdoc *d, uint64_t *term) {
     return json_u64(json_get(json_get(&d->root, "follows"), "term"), term);
 }
 
+/* how many nodes are learnt at most: an answer may list any number, and each is one more to poll */
+#define LEARNT_MAX 256u
+
 /* One more node, learnt: false if there is no memory for it. */
 static bool learn(l0_client *c, const char *addr) {
     size_t n = c->all + 1;
@@ -667,6 +671,7 @@ static bool member_at(l0_client *c, size_t i, const jval *m, int64_t *at) {
 #ifndef LEADER0_TLS
         if (tls) return true;
 #endif
+        if (c->all >= c->n + LEARNT_MAX) return true;
         if (!learn(c, a)) return false;
         *at = (int64_t)c->all - 1;
     }
@@ -712,7 +717,7 @@ static void lane_takes(l0_client *c, size_t i, uint8_t kind, uint64_t id, uint64
         int64_t asked = (int64_t)(id & ((UINT64_C(1) << ASKED_BITS) - 1)), first;
         follow_said s = {NOBODY, 0}; /* (a refusal names nobody; and it has nothing to say of a leader, */
         if (kind == K_ERROR && !c->names) heard(c, false); /* unless some node ever had) */
-        if (kind == K_ERROR || (named && whom(c, i, &d, &s, &first))) {
+        if ((kind == K_ERROR || (named && whom(c, i, &d, &s, &first))) && home < c->all) { /* (a node says which) */
             /* (it came once the lanes were read before this: in time, if the caller was away since) */
             uint64_t came = i == home ? max64(c->listened, c->born + (uint64_t)asked) : now;
             asking_said(&c->nodes[home].ask, i, asked, (int64_t)(came - c->born), s);
@@ -1146,7 +1151,11 @@ typedef struct way {
     size_t nout;
     uint64_t due;    /* no attempt has waited its time before this */
     uint64_t drained; /* when a write that had blocked was last over */
-    uint32_t out[MAX_IN_FLIGHT], last[MAX_IN_FLIGHT];
+    /* since when an attempt has waited whose batch was settled elsewhere, and the frames heard by
+     * then (owes: 0, none has) */
+    uint64_t owes, owes_mark;
+    /* gone: the last one that was given up on: an answer to it, or one before, is none to a later */
+    uint32_t out[MAX_IN_FLIGHT], last[MAX_IN_FLIGHT], gone[MAX_IN_FLIGHT];
     uint64_t at[MAX_IN_FLIGHT], mark[MAX_IN_FLIGHT];
 } way;
 
@@ -1298,11 +1307,16 @@ static void pop(l0_producer *p) {
     struct flight *f = nth(p, p->head);
     size_t slot = p->head % MAX_IN_FLIGHT;
     turns_to(p, f, DONE);
-    for (way *w = p->ways; w; w = w->next) /* (what is out of it still says nothing of the slot's next) */
-        if (w->out[slot]) {
-            w->out[slot] = 0;
-            w->nout--;
+    for (way *w = p->ways; w; w = w->next) { /* (what is out of it still says nothing of the slot's next) */
+        w->gone[slot] = 0;
+        if (!w->out[slot]) continue;
+        w->out[slot] = 0;
+        w->nout--;
+        if (!w->owes || w->owes_mark != w->k->heard) {
+            w->owes = w->at[slot];
+            w->owes_mark = w->mark[slot];
         }
+    }
     p->fl_bytes -= f->body.len;
     buf_free(&f->body);
     p->head++;
@@ -1479,6 +1493,7 @@ static void go_on(l0_producer *p, struct flight *f, uint64_t now, bool slept) {
 /* n attempts of f ended without an outcome, its newest too or not; `may`: they may have stored it. */
 static void ended(l0_producer *p, struct flight *f, uint32_t n, bool newest, bool may, int then, uint64_t now) {
     f->out -= n;
+    newest = newest || !f->out; /* (whatever its answers' ids said: none is left to wait for) */
     f->t.unknown = f->t.unknown || may;
     if (f->state == HELD) held(p, f, now);
     else if (f->state == OUT && newest && p->led && !f->all_old) go_on(p, f, now, false);
@@ -1557,7 +1572,7 @@ static void takes(l0_producer *p, way *w, uint8_t kind, uint64_t id, uint64_t no
     if (s < p->head || s >= p->tail) return; /* (of a batch whose outcome was told) */
     struct flight *f = nth(p, s);
     size_t slot = s % MAX_IN_FLIGHT;
-    bool out = w->out[slot] > 0, newest = (id & TRY_MASK) == f->newest;
+    bool out = w->out[slot] && (((uint32_t)id - w->gone[slot]) & TRY_MASK) - 1 < TRY_MASK / 2, newest = (id & TRY_MASK) == f->newest;
     if (out && !--w->out[slot]) w->nout--;
     if (out) f->out--;
     if (kind == K_ACK) p->failed = 0;
@@ -1582,6 +1597,7 @@ static void takes(l0_producer *p, way *w, uint8_t kind, uint64_t id, uint64_t no
 static void restamp(l0_producer *p, way *w, uint64_t now) {
     for (size_t i = 0; i < MAX_IN_FLIGHT; i++)
         if (w->out[i] && w->at[i] >= w->drained) w->at[i] = now;
+    if (w->owes >= w->drained && w->owes) w->owes = now;
     w->due = now + p->c->rpc_ms;
 }
 
@@ -1606,11 +1622,13 @@ static void way_read(l0_producer *p, way *w, uint64_t now) {
 }
 
 /* Ends what is out of time at w: its dial, or attempts. An attempt that nothing was heard since is
- * the connection's end; else that batch alone goes on. Whether something ended. */
-static bool way_late(l0_producer *p, way *w, uint64_t now) {
+ * the connection's end; else that batch alone goes on. Whether something ended. (settles: the caller
+ * waits for the batches. Where no node leads, a flush alone goes on sending to a silent node.) */
+static bool way_late(l0_producer *p, way *w, uint64_t now, bool settles) {
     l0_client *c = p->c;
     bool up = w->k->state == UP, silent = !up && now >= w->k->by, any = false;
     if (!up && silent) dial_late(c, w->node, w->k);
+    if (up && w->owes && w->owes_mark == w->k->heard && now >= w->owes + c->rpc_ms) silent = true;
     if (up && w->nout && now >= w->due) {
         w->due = UINT64_MAX;
         for (size_t i = 0; i < MAX_IN_FLIGHT; i++) {
@@ -1622,6 +1640,11 @@ static bool way_late(l0_producer *p, way *w, uint64_t now) {
         }
         if (any) seterr(c, "leader0: %s: no answer in time", c->addrs[w->node]);
     }
+    if (silent && up && !p->led && !settles) {
+        w->owes = now - c->rpc_ms; /* (it ends once they are waited for) */
+        w->owes_mark = w->k->heard;
+        silent = false;
+    }
     if (silent) {
         way_lost(p, w, L0_TIMEOUT, now);
         return true;
@@ -1631,6 +1654,7 @@ static bool way_late(l0_producer *p, way *w, uint64_t now) {
         uint32_t n = w->out[slot];
         if (!n || now - w->at[slot] < c->rpc_ms) continue;
         w->out[slot] = 0;
+        w->gone[slot] = w->last[slot];
         w->nout--;
         nth(p, s)->old = 0;
         ended(p, nth(p, s), n, w->last[slot] == nth(p, s)->newest, true, IDLE, now);
@@ -1696,7 +1720,7 @@ static size_t watch(l0_producer *p) {
 
 /* Takes what came, or, once nothing is there, does what is due by now: false if nothing was. (What
  * came is read before any time counts as over: the caller may have been away.) */
-static bool pass(l0_producer *p) {
+static bool pass(l0_producer *p, bool settles) {
     l0_client *c = p->c;
     uint64_t now = now_ms();
     size_t lanes = c->all, i = lanes;
@@ -1710,7 +1734,7 @@ static bool pass(l0_producer *p) {
     if (did) return true;
     leads_now(p);
     for (way *w = p->ways; w; w = w->next)
-        if (way_late(p, w, now)) return true;
+        if (way_late(p, w, now, settles)) return true;
     if (p->rest <= now && oldest_due(p)) {
         send_due(p, now);
         return true;
@@ -1769,14 +1793,14 @@ static l0_status settle_oldest(l0_producer *p) {
     l0_client *c = p->c;
     struct flight *f = nth(p, p->head);
     for (;;) {
-        while (f->state != DONE && pass(p)) {
+        while (f->state != DONE && pass(p, true)) {
         }
         uint64_t now = now_ms();
         if (f->state == DONE) break;
         if (now >= f->deadline) {
             bool may = f->t.unknown || out_somewhere(p, f);
-            if (f->state == HELD) { /* (its other attempts are given up on) */
-                finish(p, f, may ? L0_OUTCOME_UNKNOWN : L0_REFUSED, now);
+            if (f->state == HELD) { /* (others are out, or queued to go out once their node is up) */
+                finish(p, f, L0_OUTCOME_UNKNOWN, now);
                 break;
             }
             char why[sizeof c->err];
@@ -1792,7 +1816,7 @@ static l0_status settle_oldest(l0_producer *p) {
         }
         size_t node = f->t.expired ? f->node + 1 : after_node(c, p->home, p->at); /* (on round the nodes) */
         f->t.expired = false;
-        f->t.unknown = f->t.unknown || out_somewhere(p, f); /* (given up on) */
+        f->t.unknown = f->t.unknown || f->out; /* (given up on, those that are queued still too) */
         l0_status st = append_from(c, node, &f->body, &f->t, f->deadline, p->home, &f->node);
         if (f->t.expired) {
             f->deadline = now_ms() + c->append_ms; /* (its next try's) */
@@ -1921,7 +1945,7 @@ l0_status l0_producer_flush(l0_producer *p) {
             seterr(c, "leader0: a batch that cannot be sent: %s", l0_status_name(st));
             return st;
         }
-        while (pass(p)) { /* (what came since the last call) */
+        while (pass(p, false)) { /* (what came since the last call) */
         }
         home(p);
         /* (room in the window: the oldest settled first, as many as it takes) */
@@ -1957,7 +1981,7 @@ l0_status l0_producer_flush(l0_producer *p) {
     launch(p, f, now);
     /* (written before this returns: the caller may be long to call again) */
     for (; unsent(p, f, now) && now < till; now = now_ms())
-        if (!pass(p)) rest_till(p, till);
+        if (!pass(p, false)) rest_till(p, till);
     return told;
 }
 
