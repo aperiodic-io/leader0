@@ -4,11 +4,13 @@
 // waits for every one, oldest first, each retried with its very bytes on the next node.
 
 import { u64 } from "./bytes.ts";
+import { Home, type Out } from "./follow.ts";
 import type { Client, Settled, Tries } from "./client.ts";
 import { appendBody, newTries, settle } from "./client.ts";
 import { epochNow, nextEpoch } from "./clock.ts";
 import type { Frame } from "./conn.ts";
 import { InvalidArgumentError, type Leader0Error, OutcomeUnknownError, RefusedError, StillInFlightError } from "./errors.ts";
+import type { JsonValue } from "./json.ts";
 import { Codec, type EventIn, K, MAX_EVENTS, encodeBatch } from "./wire.ts";
 import { hasZstd } from "./zstd.ts";
 import { MAX_KEY, dedupKey, xxh3_64 } from "./xxh3.ts";
@@ -35,8 +37,12 @@ export interface ProducerOptions {
 interface Flight {
   body: Uint8Array;
   t: Tries;
+  /** when it was flushed */
+  since: number;
   deadline: number;
   first: Promise<{ f?: Frame; err?: unknown }> | null;
+  /** its home sends it, where nodes name their leader (R21) */
+  out?: Out;
 }
 
 export class Producer {
@@ -55,6 +61,8 @@ export class Producer {
   /** the node the first attempts go to, one while any waits for its answer */
   #at = 0;
   #copies: number;
+  /** @internal where its appends go, where nodes name their leader (R21) */
+  readonly home: Home;
   #lock: Promise<unknown> = Promise.resolve();
 
   /** @internal use Client.producer */
@@ -69,6 +77,7 @@ export class Producer {
     this.#c = c;
     this.#copies = Math.min(c.size, 2);
     this.stream = stream;
+    this.home = new Home(c, stream);
     this.writer = writer;
     this.#epoch = o.epoch === undefined ? epochNow() : u64(o.epoch, "epoch");
     this.#next = o.nextSeq === undefined ? 0n : u64(o.nextSeq, "nextSeq");
@@ -153,45 +162,73 @@ export class Producer {
     while (this.#fl.length && (this.#fl.length === MAX_IN_FLIGHT || this.#flBytes + b.length + 1 > MAX_IN_FLIGHT_BYTES)) {
       await this.#settleOldest();
     }
-    const f: Flight = { body: appendBody(this.#copies, b), t: newTries(), deadline: Date.now() + this.#c.appendDeadlineMs, first: null };
+    const f: Flight = { body: appendBody(this.#copies, b), t: newTries(), since: performance.now(), deadline: Date.now() + this.#c.appendDeadlineMs, first: null };
+    const homed = this.#c.following.leads() || this.home.out.size > 0;
     // (behind a batch waiting for a send, none goes ahead of it)
-    const behind = this.#fl.some((x) => x.first === null);
+    const behind = homed || this.#fl.some((x) => x.first === null);
     // (with batches unanswered at #at, leaving would let this one overtake them: it moves once none is)
-    const waiting = this.#fl.some((x) => x.first !== null);
+    const waiting = homed || this.#fl.some((x) => x.first !== null);
     this.#fl.push(f);
     this.#flBytes += f.body.length;
     // (only the events in this batch: one sent while it waited stays for the next flush)
     const sent = this.#events.splice(0, n);
     this.#next += BigInt(n);
     for (const e of sent) this.#bytes -= e.key.length + e.payload.length;
-    if (!behind) {
+    if (homed) this.#toHome();
+    else if (!behind) {
       if (!waiting) this.#at = this.#c.from(this.#home);
       f.first = this.#c.call(this.#at, K.Append, f.body).then(
         (fr) => ({ f: fr }),
         (err: unknown) => ({ err }),
       );
+      // (nobody may be waiting for it: late, it has the nodes asked all the same)
+      const { following } = this.#c;
+      void following.learn(this.stream, this.#at, f.since, f.first).then(() => {
+        if (f.first && following.leads()) void this.#serial(async () => this.#toHome());
+      });
     }
   }
 
   /**
    * Once: the stream's nodes, and as many copies as they say, two at most. Without a dedup window
    * a writer's log goes to a node of its own among them (xxh3 of stream NUL writer); with one,
-   * every writer's to the first, whose index meets each copy of an event (`Producer.Flush`).
+   * every writer's to the first, whose index meets each copy of an event (`Producer.Flush`). Where
+   * nodes name their leader, its home is the first they list, whatever the writer (R21, rule 1).
    */
   async #homeOf(): Promise<void> {
     if (this.#asked) return;
     const c = this.#c;
     this.#home = c.preferred(this.stream);
-    const r = await c.readers(this.stream, this.#home);
+    const answer = c.following.where(this.stream, this.#home);
+    const r = await c.readersOf(this.#home, answer);
     if (r.total > 0) this.#copies = Math.min(r.total, 2); // (by whatever names; what a node said stands while none says)
-    if (!r.answered) return; // (asked again by the next flush)
+    let first: number | undefined;
+    if (r.total > 0 && c.following.leads()) {
+      const { node, doc } = await answer;
+      first = c.following.member(node, (doc.nodes as JsonValue[])[0]);
+    }
+    if (!r.answered && first === undefined) return; // (asked again by the next flush)
     const s = utf8(this.stream);
     const w = utf8(this.writer);
     const key = new Uint8Array(s.length + 1 + w.length);
     key.set(s);
     key.set(w, s.length + 1);
     this.#home = r.dedup || r.its.length < 2 ? r.its[0] : r.its[Number(xxh3_64(key) % BigInt(r.its.length))];
+    if (!this.home.count) this.home.begin(first ?? this.#home); // (else its appends had one already)
     this.#asked = true;
+  }
+
+  /** Has its home send the batches it does not yet, in their order, those out already waited for there too. */
+  #toHome(): void {
+    let i = this.#fl.length;
+    while (i > 0 && !this.#fl[i - 1].out) i--;
+    const mine = this.#fl.slice(i);
+    const out = mine.some((f) => f.first);
+    if (out || !this.home.count) this.home.begin(out ? this.#at : this.#home);
+    for (const f of mine) {
+      f.out = this.home.give(f.body, f.t, f.since, f.first);
+      f.first = null;
+    }
   }
 
   /**
@@ -200,6 +237,18 @@ export class Producer {
    */
   async #settleOldest(): Promise<void> {
     const f = this.#fl[0];
+    const { following } = this.#c;
+    if (f.first && !following.leads()) await following.learn(this.stream, this.#at, f.since, f.first);
+    if (!f.out && following.leads()) this.#toHome();
+    if (f.out) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), Math.min(Math.max(f.deadline - Date.now(), 0), 2 ** 31 - 1))));
+      const out = await Promise.race([f.out.told, late]);
+      clearTimeout(timer);
+      if (out !== undefined) return this.#settled(out);
+      f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its home goes on sending it)
+      throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message ?? "no answer"}`, f.t.unknown || f.out.flying > 0, { cause: f.t.last });
+    }
     if (f.first) {
       const a = await f.first;
       f.first = null;
@@ -212,7 +261,9 @@ export class Producer {
       f.deadline = Date.now() + this.#c.appendDeadlineMs;
       throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message}`, f.t.unknown, { cause: f.t.last });
     }
-    const out = await this.#c.appendFrom(this.#c.after(this.#home, this.#at), f.body, f.t, f.deadline, this.#home);
+    // (tried before: on from where that ended, or a few nodes would take all of the short waits)
+    const from = f.t.node === undefined ? this.#c.after(this.#home, this.#at) : f.t.node + 1;
+    const out = await this.#c.appendFrom(from, f.body, f.t, f.deadline, this.#home);
     if (f.t.expired) {
       f.t.expired = false;
       f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its next try's)
@@ -232,6 +283,7 @@ export class Producer {
     // Refused by a node's fence (Rejected), past the newest epoch of the writer its nodes name,
     // which a producer whose clock is ahead of this one's may hold (R18; the CursorBound model,
     // NewestPlusOne): else past its own and the clock
+    this.home.end();
     this.#fl.length = 0;
     this.#flBytes = 0;
     // (refused after an attempt of an outcome unknown too: the outcome unknown, the fence there)

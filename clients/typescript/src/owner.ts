@@ -6,7 +6,6 @@
 import { utf8 } from "./bytes.ts";
 import type { Client } from "./client.ts";
 import {
-  ClosedError,
   InvalidArgumentError,
   OutcomeUnknownError,
   OwnerAnswerError,
@@ -143,7 +142,7 @@ export class Owner {
       r = await ownerCall(this.#c, this.#node, head, b);
     } catch (e) {
       // refused: nothing stored, and the claim is over; sent nothing: nothing stored
-      if (e instanceof RefusedError || e instanceof OwnerAnswerError || e instanceof ClosedError || notSent(e)) {
+      if (e instanceof RefusedError || e instanceof OwnerAnswerError || notSent(e)) {
         this.#poisoned = false;
         throw e;
       }
