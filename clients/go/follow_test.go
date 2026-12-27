@@ -1912,3 +1912,123 @@ func TestModelAProducersOldestBatchSentAgainMovesFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// bare is a connection that goes nowhere: what is sent on it stays in its queue.
+func bare() *conn {
+	return &conn{pending: map[uint64]request{}, done: make(chan struct{}), wake: make(chan struct{}, 1), nextID: 1}
+}
+
+// Why: a gate looks at the appends from the first that may be due only. After every step, what it sent
+// each node is what a plain list says is due there, in order and once, and the same appends wait.
+func TestPropsAGateSendsWhatAPlainListWould(t *testing.T) {
+	for seed := range uint64(3000) {
+		r := rand.New(rand.NewPCG(seed, 9))
+		cl := &Client{links: make([]link, 2), addrs: []string{"a", "b"}}
+		cl.ctx, cl.stop = context.WithCancel(context.Background())
+		cl.follow.heard(true)
+		cs := []*conn{bare(), bare()}
+		for i := range cs {
+			cl.links[i].c.Store(cs[i])
+		}
+		g := &gate{}
+		g.timer = time.AfterFunc(time.Hour, func() {})
+		type ref struct {
+			o   *outgoing
+			due bool
+		}
+		var live []*ref
+		var want [2][]uint32
+		id := uint32(0)
+		held := false
+		flush := func() {
+			if held {
+				return
+			}
+			for _, x := range live {
+				if x.due {
+					x.due = false
+					want[g.at] = append(want[g.at], binary.LittleEndian.Uint32(x.o.body))
+				}
+			}
+		}
+		for step := range 60 {
+			g.mu.Lock()
+			op := r.IntN(12)
+			switch {
+			case op < 5: // send, or send again as the oldest
+				o := &outgoing{cl: cl, g: g, epoch: g.epoch, body: binary.LittleEndian.AppendUint32(nil, id), ch: make(chan error, 1), start: time.Now()}
+				id++
+				x := &ref{o, true}
+				g.give(o)
+				live = append(live, x)
+				flush()
+				if op == 0 {
+					g.oldest()
+					live = append([]*ref{x}, live[:len(live)-1]...)
+				}
+			case op < 9 && len(live) > 0:
+				k := r.IntN(len(live))
+				if r.IntN(2) == 0 {
+					k = 0
+				}
+				g.finish(live[k].o, nil)
+				live = slices.Delete(live, k, k+1)
+			case op == 9:
+				held = r.IntN(2) == 0
+				g.move(1 - g.at)
+				if g.count == 1 {
+					g.turn = g.at
+				}
+				if held { // (dialled: nothing leaves yet)
+					g.rest, g.dials = time.Hour, true
+				}
+				for _, x := range live {
+					x.due = x.o.refused == nil
+				}
+				g.flush(cl)
+				flush()
+			case op == 10 && held:
+				held, g.rest, g.dials = false, 0, false
+				g.flush(cl)
+				flush()
+			case op == 11 && len(live) > 0:
+				if r.IntN(4) == 0 {
+					g.forget()
+					live = nil
+				} else {
+					x := live[r.IntN(len(live))]
+					x.o.flying = []attempt{{home: 1 << 40}}
+					x.o.refuse(errors.New("no"))
+					x.due = false
+				}
+			}
+			if g.head < 0 || g.head > g.sent || g.sent > len(g.out) || len(g.out) > 0 && (g.head == len(g.out) || g.out[g.head].done) {
+				t.Fatalf("seed %d step %d: head %d sent %d of %d", seed, step, g.head, g.sent, len(g.out))
+			}
+			var its []*outgoing
+			for i, o := range g.out[g.head:] {
+				if o.due && g.head+i < g.sent {
+					t.Fatalf("seed %d step %d: a due append before sent", seed, step)
+				}
+				if !o.done {
+					its = append(its, o)
+				}
+			}
+			if !slices.EqualFunc(its, live, func(o *outgoing, x *ref) bool { return o == x.o && o.due == x.due }) {
+				t.Fatalf("seed %d step %d: waits for other appends", seed, step)
+			}
+			for i, c := range cs {
+				var got []uint32
+				for _, f := range c.wq {
+					got = append(got, binary.LittleEndian.Uint32(f.body))
+				}
+				if !slices.Equal(got, want[i]) {
+					t.Fatalf("seed %d step %d: node %d sent %v, want %v", seed, step, i, got, want[i])
+				}
+			}
+			g.mu.Unlock()
+		}
+		g.timer.Stop()
+		cl.stop()
+	}
+}
