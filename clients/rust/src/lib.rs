@@ -515,6 +515,7 @@ impl Client {
             copies: self.mc.node_count().min(2) as u8,
             home: None,
             tries: Arc::new([]),
+            route: self.mc.new_home(0),
             moved: Default::default(),
             asked: crate::clock::now(),
             in_flight: Default::default(),
@@ -1253,8 +1254,8 @@ struct Held {
     go: tokio::sync::oneshot::Sender<(Bytes, Option<mesh::Started>)>,
     sealed: Arc<std::sync::OnceLock<Bytes>>,
     /// Where `launch` queues it, on its node's open connection, in its place among the batches
-    /// sent straight (`MeshClient::try_start_append`): the client, the nodes in turn, the copies.
-    start: Option<(Arc<MeshClient>, Arc<[usize]>, u8)>,
+    /// sent straight (`MeshClient::try_start_append`): the client, the home, the copies.
+    start: Option<(Arc<MeshClient>, Arc<mesh::Home>, u8)>,
 }
 
 impl Gate {
@@ -1393,6 +1394,8 @@ pub struct Producer<T: Transform = Plain> {
     /// (`tries`); `moved`: ask again (`TAKEN_ELSEWHERE`, `HOME_PASSED_ON`).
     home: Option<(usize, u32)>,
     tries: Arc<[usize]>,
+    /// Where its appends go: that node, or the leader they moved to (`mesh::Home`).
+    route: Arc<mesh::Home>,
     moved: Arc<std::sync::atomic::AtomicU8>,
     /// When it last asked where its stream is.
     asked: std::time::Instant,
@@ -1491,6 +1494,7 @@ impl<T: Transform> Producer<T> {
             copies: self.copies,
             home: None,
             tries: Arc::new([]),
+            route: self.client.mc.new_home(0),
             moved: Default::default(),
             asked: crate::clock::now(),
             in_flight: Default::default(),
@@ -1951,7 +1955,7 @@ impl<T: Transform> Producer<T> {
                 codec: self.compress,
                 go,
                 sealed: sealed.clone(),
-                start: Some((self.client.mc.clone(), self.tries.clone(), self.copies)),
+                start: Some((self.client.mc.clone(), self.route.clone(), self.copies)),
             });
             drop(g);
             // (not sent: a task that panicked, its outcome unknown; not reached, `launch` encodes
@@ -2019,9 +2023,19 @@ impl<T: Transform> Producer<T> {
                     self.copies = its_nodes.len().min(2) as u8;
                 }
                 let log = &self.log;
-                let to = home(its, hashed, spread.then_some((&log.stream, &log.writer)));
+                let to = match (mc.leads(), self.home) {
+                    // (a home that a node's answer gave is the appends' to move: R21, rule 6)
+                    (true, Some(known)) if known.1 != u32::MAX => known,
+                    // (the first the node lists: rule 1)
+                    (true, _) if !its_nodes.is_empty() => its_nodes[0],
+                    _ => home(its, hashed, spread.then_some((&log.stream, &log.writer))),
+                };
                 // (the first attempt is the home: `append_to` tries in this order)
                 self.tries = tries(&its_nodes, to.0, mc.node_count());
+                // (or the nodes name no leader any more, and its appends had moved)
+                if self.home != Some(to) || (!mc.leads() && self.route.node() != to.0) {
+                    self.route = mc.new_home(to.0);
+                }
                 to
             }
         };
@@ -2035,7 +2049,7 @@ impl<T: Transform> Producer<T> {
             self.gate.lock().expect("the gate").busy += 1;
             return self.attempt(to, async move { Ok((b, None)) });
         }
-        let first = mc.start_append(&self.tries, &b, self.copies).await;
+        let first = mc.start_append(&self.route, &b, self.copies).await;
         self.gate.lock().expect("the gate").busy += 1;
         self.attempt(to, async move { Ok((b, first)) })
     }
@@ -2050,6 +2064,7 @@ impl<T: Transform> Producer<T> {
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
         let (gone, order, stored) = (self.moved.clone(), self.tries.clone(), self.stored.clone());
+        let route = self.route.clone();
         #[cfg(test)]
         let answer = gate.lock().expect("the gate").answer.clone();
         tokio::spawn(async move {
@@ -2059,7 +2074,7 @@ impl<T: Transform> Producer<T> {
                 if let Some(a) = answer {
                     return a(b).await;
                 }
-                let (r, any) = mc.append_started(&order, &b, copies, first).await;
+                let (r, any) = mc.append_started(&route, &order, &b, copies, first).await;
                 match &r {
                     Ok(r) if r.ack.status == proto::AckStatus::Ok => {
                         stored.send_modify(|s| s.0 += 1)
@@ -2074,7 +2089,9 @@ impl<T: Transform> Producer<T> {
                     }
                 }
                 r.map(|r| {
-                    if moved(to, r.node, &r.ack.nodes) {
+                    // (where the nodes name their leader, only its appends' own ends move a home:
+                    // R21, rule 6)
+                    if !mc.leads() && moved(to, r.node, &r.ack.nodes) {
                         let why = match r.node == to.0 {
                             true => HOME_PASSED_ON,
                             false => TAKEN_ELSEWHERE,
@@ -6994,20 +7011,43 @@ mod model_send_order {
     /// frame by frame.
     async fn recording(delay: std::time::Duration) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
         let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        (one_of(delay, got.clone(), true).await, got)
+        (
+            one_of(delay, got.clone(), says(&[(0, "")], None)).await,
+            got,
+        )
     }
 
-    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is, or not.
+    /// A node's answer to where a stream is: the nodes (id, address), and whom it follows.
+    type Says = Arc<parking_lot::Mutex<Bytes>>;
+
+    fn says(nodes: &[(u32, &str)], follows: Option<proto::Follows>) -> Says {
+        let nodes = nodes.iter().map(|&(id, addr)| Member {
+            id,
+            domain: String::new(),
+            addr: addr.into(),
+            group: None,
+        });
+        let r = ControlResp::Nodes {
+            nodes: nodes.collect(),
+            dedup: None,
+            earlier: 0,
+            follows,
+        };
+        let body = serde_json::to_vec(&r).unwrap();
+        Arc::new(parking_lot::Mutex::new(body.into()))
+    }
+
+    /// `recording`'s node, which has what `g` holds of any node; `says` where a stream is.
     async fn one_of(
         delay: std::time::Duration,
         g: Arc<parking_lot::Mutex<Vec<u64>>>,
-        says: bool,
+        says: Says,
     ) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("tcp://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((c, _)) = l.accept().await {
-                let g = g.clone();
+                let (g, says) = (g.clone(), says.clone());
                 tokio::spawn(async move {
                     let (mut r, w) = c.into_split();
                     let w = Arc::new(tokio::sync::Mutex::new(w));
@@ -7054,23 +7094,7 @@ mod model_send_order {
                                 });
                                 continue;
                             }
-                            _ if !says => Frame::new(Kind::ControlResp, f.req_id, "null".into()),
-                            _ => {
-                                let m = Member {
-                                    id: 0,
-                                    domain: String::new(),
-                                    addr: String::new(),
-                                    group: None,
-                                };
-                                let r = ControlResp::Nodes {
-                                    nodes: vec![m],
-                                    dedup: None,
-                                    earlier: 0,
-                                    follows: None,
-                                };
-                                let body = serde_json::to_vec(&r).unwrap();
-                                Frame::new(Kind::ControlResp, f.req_id, body.into())
-                            }
+                            _ => Frame::new(Kind::ControlResp, f.req_id, says.lock().clone()),
                         };
                         let mut b = bytes::BytesMut::new();
                         out.encode_into(&mut b);
@@ -7141,14 +7165,115 @@ mod model_send_order {
         tokio::time::timeout(wait, p.stored()).await.expect("told")
     }
 
+    /// Why (R21, rules 1 and 6): where nodes name their leader, a producer starts at the node they
+    /// list first, whatever its writer, and asked again for another reason they do not move it.
+    #[tokio::test]
+    async fn a_producers_home_is_the_node_listed_first_and_no_later_list_moves_it() {
+        let new = || Arc::new(parking_lot::Mutex::new(vec![]));
+        let (at_a, at_b) = (new(), new());
+        let (say_a, say_b) = (says(&[], None), says(&[], None));
+        let zero = std::time::Duration::ZERO;
+        let a = one_of(zero, at_a.clone(), say_a.clone()).await;
+        let b = one_of(zero, at_b.clone(), say_b.clone()).await;
+        let leader = |leader| {
+            Some(proto::Follows {
+                leader: Some(leader),
+                term: 1,
+            })
+        };
+        let lists = |first: u32| {
+            for (say, me) in [(&say_a, 1), (&say_b, 2)] {
+                let mut nodes = [(1, a.as_str()), (2, b.as_str())];
+                nodes[me - 1].1 = "";
+                nodes.sort_by_key(|n| n.0 != first);
+                *say.lock() = says(&nodes, leader(first)).lock().clone();
+            }
+        };
+        lists(2);
+        let client = Client::connect(&[a.as_str(), b.as_str()], "tok").unwrap();
+        for w in 0..16u64 {
+            lists(2);
+            let mut p = client.producer_at("s", &format!("w{w}"), 1, 0);
+            p.send(7, b"", b"x");
+            p.sync().await.unwrap();
+            lists(1);
+            p.moved
+                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
+            p.send(8, b"", b"y");
+            p.sync().await.unwrap();
+            assert_eq!(
+                (at_a.lock().len(), at_b.lock().len()),
+                (0, 2 * (w as usize + 1))
+            );
+        }
+    }
+
+    /// Why (R21): a producer opened while no node can say where its stream is begins at a node all
+    /// the same, and at the one listed first once they can. Its appends may have moved since:
+    /// asked again, it leaves them there while the nodes name a leader, and once they name none
+    /// goes back to its own node, which nothing else would then.
+    #[tokio::test]
+    async fn a_producer_asks_again_and_keeps_its_appends_where_they_moved() {
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        let (say_a, say_b) = (says(&[], None), says(&[], None));
+        let zero = std::time::Duration::ZERO;
+        let a = one_of(zero, got.clone(), say_a.clone()).await;
+        let b = one_of(zero, got.clone(), say_b.clone()).await;
+        let lists = |follows: Option<proto::Follows>| {
+            *say_a.lock() = says(&[(2, &b), (1, "")], follows).lock().clone();
+            *say_b.lock() = says(&[(2, ""), (1, &a)], follows).lock().clone();
+        };
+        let leader = Some(2);
+        let named = Some(proto::Follows { leader, term: 1 });
+        lists(named);
+        let client = Client::connect(&[a.as_str(), b.as_str()], "tok").unwrap();
+        let mc = client.mc.clone();
+        mc.nodes_of("s", 0).await.unwrap();
+        async fn send(p: &mut Producer) {
+            p.moved
+                .store(HOME_PASSED_ON, std::sync::atomic::Ordering::Release);
+            p.send(7, b"", b"x");
+            p.sync().await.unwrap();
+        }
+        let mut all = vec![];
+        for s in 0..8 {
+            for say in [&say_a, &say_b] {
+                *say.lock() = "null".into();
+            }
+            let mut p = client.producer_at(&format!("s{s}"), "w", 1, 0);
+            send(&mut p).await;
+            assert_eq!(p.home.unwrap().1, u32::MAX);
+            lists(named);
+            send(&mut p).await;
+            assert_eq!((p.home, p.route.node()), (Some((1, 2)), 1));
+            p.route = mc.new_home(0); // (its appends moved)
+            send(&mut p).await;
+            assert_eq!((p.home, p.route.node()), (Some((1, 2)), 0));
+            all.push(p);
+        }
+        lists(None);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        tokio::time::resume();
+        for p in &mut all {
+            send(p).await;
+            assert!(!mc.leads());
+            let home = p.home.unwrap().0;
+            p.route = mc.new_home(1 - home);
+            send(p).await;
+            assert_eq!((p.home.unwrap().0, p.route.node()), (home, home));
+        }
+    }
+
     /// Why: a batch's second node may say it held the batch before the first, slow, says it
     /// stored it. Its producer goes on at once, and `stored` waits for the first's answer.
     #[tokio::test]
     async fn a_batch_a_slow_node_stored_counts_once_that_node_says_so() {
         let late = std::time::Duration::from_millis(500);
         let got = Arc::new(parking_lot::Mutex::new(vec![]));
-        let slow = one_of(late, got.clone(), false).await;
-        let quick = one_of(std::time::Duration::ZERO, got.clone(), false).await;
+        let none = || Arc::new(parking_lot::Mutex::new("null".into()));
+        let slow = one_of(late, got.clone(), none()).await;
+        let quick = one_of(std::time::Duration::ZERO, got.clone(), none()).await;
         let client = Client::connect(&[slow.as_str(), quick.as_str()], "tok").unwrap();
         let mut streams = (0..).map(|i| i.to_string());
         let s = streams.find(|s| client.preferred(s) == 0).unwrap();
