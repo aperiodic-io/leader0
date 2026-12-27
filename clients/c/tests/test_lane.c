@@ -11,6 +11,15 @@ char *__real_strdup(const char *s);
 void *__wrap_realloc(void *p, size_t n);
 char *__wrap_strdup(const char *s);
 void *__wrap_realloc(void *p, size_t n) { return fails_in && !--fails_in ? NULL : __real_realloc(p, n); }
+static int talks_on = -1; /* where a node has sent one more frame, `said`, whenever the client looks (-1: none does) */
+static uint64_t talks_till;
+static buf said;
+int __real_poll(struct pollfd *p, nfds_t n, int ms);
+int __wrap_poll(struct pollfd *p, nfds_t n, int ms);
+int __wrap_poll(struct pollfd *p, nfds_t n, int ms) {
+    if (talks_on >= 0 && now_ms() < talks_till) send(talks_on, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    return __real_poll(p, n, ms);
+}
 char *__wrap_strdup(const char *s) { return fails_in && !--fails_in ? NULL : __real_strdup(s); }
 
 static uint64_t rng = 0x9E3779B97F4A7C15ull;
@@ -180,6 +189,65 @@ static void model_a_turn_reads_what_had_come(void) {
     l0_close(c);
 }
 
+/* Why: a caller that waits for events for so long has other work after: frames that hold none for it
+ * (of another request; of events it has) must not keep it, however many come. And what comes after
+ * them is given still. */
+static void model_a_read_of_a_feed_ends_in_its_time(void) {
+    buf other = {0}, had = {0}, push = {0}, b = {0};
+    l0_event_in ev = {.payload = (const uint8_t *)"x", .payload_len = 1};
+    frame_encode(&other, K_PUSH, 8, NULL, 0);
+    REQUIRE(l0_batch_encode("s", "w", 1, 0, &ev, 1, L0_CODEC_NONE, &b.p, &b.len) == L0_OK);
+    frame_encode(&had, K_PUSH, 7, b.p, b.len);
+    free(b.p);
+    REQUIRE(l0_batch_encode("s", "w", 1, 1, &ev, 1, L0_CODEC_NONE, &b.p, &b.len) == L0_OK);
+    frame_encode(&push, K_PUSH, 7, b.p, b.len);
+    free(b.p);
+    REQUIRE(!other.oom && !had.oom && !push.oom);
+    for (int i = 0; i < 6; i++) {
+        bool feed = i >= 4; /* (a feed of many streams has no cursor: it gives every push) */
+        int wait = i % 2 ? 50 : 0, fd[2], got;
+        l0_client *c = lane_client();
+        REQUIRE(c && !socketpair(AF_UNIX, SOCK_STREAM, 0, fd) && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
+        conn *k = lane_conn();
+        k->fd = fd[0];
+        l0_tail *t = calloc(1, sizeof *t);
+        l0_follow *f = calloc(1, sizeof *f);
+        REQUIRE(t && f && (t->stream = strdup("s")) && (f->parts = calloc(1, sizeof *f->parts)));
+        t->c = f->c = c;
+        REQUIRE(l0_cursor_set(&t->cursor, "w", 1, 1) == L0_OK);
+        if (feed) {
+            f->parts[0] = (fpart){0, k, 7};
+            f->n_parts = 1;
+        } else {
+            t->k = k;
+            t->id = 7;
+        }
+        l0_events out = {0};
+        l0_changed ch = {0};
+        said = i / 2 == 1 ? had : other;
+        talks_till = now_ms() + 2000; /* (so that a read that goes on with it ends too) */
+        talks_on = fd[1];
+        uint64_t from = now_ms();
+        l0_status st = feed ? l0_follow_next(f, wait, &out, &ch, &got) : l0_tail_next(t, wait, &out);
+        uint64_t took = now_ms() - from;
+        talks_on = -1;
+        CHECK(st == L0_TIMEOUT && out.n == 0);
+        CHECK(took >= (uint64_t)wait && took < 1000);
+        CHECK(write(fd[1], push.p, push.len) == (ssize_t)push.len);
+        st = feed ? l0_follow_next(f, 2000, &out, &ch, &got) : l0_tail_next(t, 2000, &out);
+        CHECK(st == L0_OK && out.n == 1 && out.ev[0].seq == 1);
+        l0_events_free(&out);
+        l0_changed_free(&ch);
+        close(fd[1]);
+        l0_tail_close(t);
+        l0_follow_close(f);
+        l0_close(c);
+    }
+    buf_free(&other);
+    buf_free(&had);
+    buf_free(&push);
+}
+
 /* Why: a leader that there is no room to learn is one all the same: a home that names it follows
  * somebody, and is not left as one that names nobody is. */
 static void model_a_leader_there_is_no_room_for_is_not_nobody(void) {
@@ -309,6 +377,7 @@ int main(void) {
     model_nodes_that_move_are_followed_for_good();
     model_a_node_that_was_let_go_of_and_moved_is_found();
     model_a_turn_reads_what_had_come();
+    model_a_read_of_a_feed_ends_in_its_time();
     model_a_leader_there_is_no_room_for_is_not_nobody();
     model_a_late_answer_is_of_the_attempt_it_names();
     model_a_connection_that_owes_an_answer();

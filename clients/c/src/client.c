@@ -2566,7 +2566,7 @@ l0_status l0_tail_next(l0_tail *t, int timeout_ms, l0_events *out) {
     c->err[0] = 0;
     if (!t->k) return L0_CLOSED;
     uint64_t until = timeout_ms < 0 ? UINT64_MAX : now_ms() + (uint64_t)timeout_ms;
-    for (;;) {
+    do {
         if (!readable(t->k)) {
             l0_status st = wait_fd(t->k->fd, POLLIN, until);
             if (st == L0_TIMEOUT) return L0_TIMEOUT;
@@ -2598,7 +2598,8 @@ l0_status l0_tail_next(l0_tail *t, int timeout_ms, l0_events *out) {
             return st;
         }
         if (out->n) return L0_OK;
-    }
+    } while (now_ms() < until); /* (looked at after every frame: a node may send without end) */
+    return L0_TIMEOUT;
 }
 
 const l0_cursor *l0_tail_cursor(const l0_tail *t) { return &t->cursor; }
@@ -3554,7 +3555,7 @@ l0_status l0_follow_next(l0_follow *f, int timeout_ms, l0_events *out, l0_change
     *changed_got = 0;
     if (f->ended) return L0_CLOSED;
     uint64_t until = timeout_ms < 0 ? UINT64_MAX : now_ms() + (uint64_t)timeout_ms;
-    for (;;) {
+    do {
         /* a part with bytes now, else wait on them all */
         size_t ready = f->n_parts;
         for (size_t p = 0; p < f->n_parts && ready == f->n_parts; p++)
@@ -3637,7 +3638,8 @@ l0_status l0_follow_next(l0_follow *f, int timeout_ms, l0_events *out, l0_change
         *changed = ch;
         *changed_got = 1;
         return L0_OK;
-    }
+    } while (now_ms() < until); /* (looked at after every frame: a node may send without end) */
+    return L0_TIMEOUT;
 }
 
 l0_status l0_follow_members(const l0_follow *f, char ***names, size_t *n) {
