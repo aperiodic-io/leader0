@@ -241,7 +241,12 @@ export class Following {
       const to = waits ? w.asking.to(now, h.since) : undefined;
       if (waits && to === undefined) continue;
       w.homes.delete(h);
-      if (to !== undefined) h.go(to);
+      if (to !== undefined) {
+        // (nodes that name each other: not to and fro as fast as they answer; the answer to what is
+        // asked after such a wait comes a little later than LATE after the move before)
+        if (now < Math.max(h.since, h.calm) + LATE) h.calm = now + LATE;
+        h.go(to);
+      }
       h.look(); // (at once: the new home may be silent too)
     }
     const [first] = w.homes;
@@ -305,6 +310,8 @@ export class Home {
   /** which home this is, counted, and since when */
   count = 0;
   since = -Infinity;
+  /** the nodes are not asked for it before this: it has just moved twice */
+  calm = -Infinity;
   readonly out = new Set<Out>();
   /** when one was last stored */
   #stored = -Infinity;
@@ -439,10 +446,10 @@ export class Home {
     o.tell(out);
   }
 
-  /** When its appends have waited LATE, none stored in that time (undefined: none waits). */
+  /** When its appends have waited LATE, none stored in that time, and it may be asked for (undefined: none waits). */
   late(): number | undefined {
     const [first] = this.out;
-    return first && Math.max(first.since, this.#stored) + LATE;
+    return first && Math.max(first.since + LATE, this.#stored + LATE, this.calm);
   }
 
   /** Has the nodes asked whom they follow once its appends are late. */

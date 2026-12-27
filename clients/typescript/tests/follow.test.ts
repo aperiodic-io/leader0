@@ -517,6 +517,25 @@ for (const follows of [true, false]) {
 
 // ---- one outcome ----
 
+// Why: in an election the nodes may name each other for a while: a new leader that does not know it
+// yet, an old one that still names itself. All that waits is not sent to and fro as fast as they answer.
+on(3, "model: nodes that name each other are not moved between as fast as they answer", async (k, ns) => {
+  const p = await started(k, await k.client());
+  ns[0].follows = [null, 2];
+  ns[1].follows = [1, 1];
+  ns[2].follows = [0, 2];
+  const sent = () => ns.reduce((n, x) => n + x.sent.length, 0) - 1;
+  for (const x of ns) {
+    x.slow = 60_000;
+    x.last = () => {
+      if (sent() > 200) for (const y of ns) y.frozen = true; // (no time passes in a loop: it is ended here)
+    };
+  }
+  await k.put(p);
+  await sleep(1000);
+  assert.ok(sent() > 2 && sent() <= 22, `sent ${sent()} times`);
+});
+
 // Why: a refusal says that nothing of the batch is stored, which an attempt left behind at a silent
 // home may belie: told so, a caller would store its events twice.
 on(3, "model: a refusal where the home went silent is an outcome unknown", async (k, ns) => {
