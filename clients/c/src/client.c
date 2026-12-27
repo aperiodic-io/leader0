@@ -299,6 +299,16 @@ static bool pending(const conn *k) {
 #endif
 }
 
+/* how many bytes a connection holds that no read has had (over TLS, no fewer) */
+static int64_t waiting(const conn *k) {
+    int came = 0;
+    if (ioctl(k->fd, FIONREAD, &came)) came = 0;
+#ifdef LEADER0_TLS
+    if (k->ssl) return (int64_t)came + SSL_pending(k->ssl);
+#endif
+    return came;
+}
+
 /* whether a read would find bytes now (or the connection's end) */
 static bool readable(conn *k) {
     if (pending(k)) return true;
@@ -2566,6 +2576,7 @@ l0_status l0_tail_next(l0_tail *t, int timeout_ms, l0_events *out) {
     c->err[0] = 0;
     if (!t->k) return L0_CLOSED;
     uint64_t until = timeout_ms < 0 ? UINT64_MAX : now_ms() + (uint64_t)timeout_ms;
+    int64_t had = -1, read;
     do {
         if (!readable(t->k)) {
             l0_status st = wait_fd(t->k->fd, POLLIN, until);
@@ -2575,6 +2586,7 @@ l0_status l0_tail_next(l0_tail *t, int timeout_ms, l0_events *out) {
         uint64_t id;
         /* (a frame begun is read whole: a node sends it at once) */
         l0_status st = read_frame(t->k, &kind, &id, &t->body, now_ms() + c->rpc_ms + 30000);
+        read = 13 + (int64_t)t->body.len;
         if (!st && id != t->id) continue;
         if (!st && kind != K_PUSH) {
             seterr(c, "leader0: the tail of %s ended: %.*s", t->stream, (int)t->body.len, (const char *)t->body.p);
@@ -2598,7 +2610,8 @@ l0_status l0_tail_next(l0_tail *t, int timeout_ms, l0_events *out) {
             return st;
         }
         if (out->n) return L0_OK;
-    } while (now_ms() < until); /* (looked at after every frame: a node may send without end) */
+        /* (its time over, what had come by then is read still, no more: a node may send without end) */
+    } while (now_ms() < until || (had = had < 0 ? waiting(t->k) : had - read) > 0);
     return L0_TIMEOUT;
 }
 
@@ -3549,13 +3562,21 @@ static l0_status members_apply(l0_follow *f, const l0_changed *ch) {
     return L0_OK;
 }
 
+static int64_t parts_waiting(const l0_follow *f) {
+    int64_t n = 0;
+    for (size_t p = 0; p < f->n_parts; p++) n += waiting(f->parts[p].k);
+    return n;
+}
+
 l0_status l0_follow_next(l0_follow *f, int timeout_ms, l0_events *out, l0_changed *changed, int *changed_got) {
     l0_client *c = f->c;
     c->err[0] = 0;
     *changed_got = 0;
     if (f->ended) return L0_CLOSED;
     uint64_t until = timeout_ms < 0 ? UINT64_MAX : now_ms() + (uint64_t)timeout_ms;
+    int64_t had = -1, read;
     do {
+        read = 0;
         /* a part with bytes now, else wait on them all */
         size_t ready = f->n_parts;
         for (size_t p = 0; p < f->n_parts && ready == f->n_parts; p++)
@@ -3582,6 +3603,7 @@ l0_status l0_follow_next(l0_follow *f, int timeout_ms, l0_events *out, l0_change
             follow_end(f);
             return st;
         }
+        read = 13 + (int64_t)f->body.len;
         if (id != pt->id) continue;
         if (kind == K_PUSH) {
             l0_batch b;
@@ -3638,7 +3660,8 @@ l0_status l0_follow_next(l0_follow *f, int timeout_ms, l0_events *out, l0_change
         *changed = ch;
         *changed_got = 1;
         return L0_OK;
-    } while (now_ms() < until); /* (looked at after every frame: a node may send without end) */
+        /* (its time over, what had come by then is read still, no more: a node may send without end) */
+    } while (now_ms() < until || (had = had < 0 ? parts_waiting(f) : had - read) > 0);
     return L0_TIMEOUT;
 }
 

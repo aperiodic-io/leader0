@@ -94,6 +94,7 @@ void Consumer::commit() { check(l0_consumer_commit(r_.get()), c_); }
 std::vector<Event> Tail::next(std::chrono::milliseconds wait) {
     l0_events ev{};
     l0_status st = l0_tail_next(t_.get(), static_cast<int>(wait.count()), &ev);
+    if (st) l0_events_free(&ev); // (a push that held none for the caller left its memory)
     if (st == L0_TIMEOUT) return {};
     check(st, c_);
     return take(ev);
@@ -112,6 +113,7 @@ std::pair<std::vector<Event>, std::optional<Changed>> Follow::next(std::chrono::
     l0_changed ch{};
     int got = 0;
     l0_status st = l0_follow_next(f_.get(), static_cast<int>(wait.count()), &ev, &ch, &got);
+    if (st) l0_events_free(&ev); // (a push that held none for the caller left its memory)
     if (st == L0_TIMEOUT) return {};
     check(st, c_);
     if (!got) return {take(ev), std::nullopt};

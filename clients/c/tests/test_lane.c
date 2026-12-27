@@ -11,13 +11,14 @@ char *__real_strdup(const char *s);
 void *__wrap_realloc(void *p, size_t n);
 char *__wrap_strdup(const char *s);
 void *__wrap_realloc(void *p, size_t n) { return fails_in && !--fails_in ? NULL : __real_realloc(p, n); }
-static int talks_on = -1; /* where a node has sent one more frame, `said`, whenever the client looks (-1: none does) */
+static int talks_on = -1; /* where a node has sent two more frames, `said`, whenever the client looks (-1: none does) */
 static uint64_t talks_till;
 static buf said;
 int __real_poll(struct pollfd *p, nfds_t n, int ms);
 int __wrap_poll(struct pollfd *p, nfds_t n, int ms);
 int __wrap_poll(struct pollfd *p, nfds_t n, int ms) {
-    if (talks_on >= 0 && now_ms() < talks_till) send(talks_on, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    for (int i = 0; i < 2 && talks_on >= 0 && now_ms() < talks_till; i++)
+        send(talks_on, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT);
     return __real_poll(p, n, ms);
 }
 char *__wrap_strdup(const char *s) { return fails_in && !--fails_in ? NULL : __real_strdup(s); }
@@ -189,59 +190,86 @@ static void model_a_turn_reads_what_had_come(void) {
     l0_close(c);
 }
 
-/* Why: a caller that waits for events for so long has other work after: frames that hold none for it
- * (of another request; of events it has) must not keep it, however many come. And what comes after
- * them is given still. */
-static void model_a_read_of_a_feed_ends_in_its_time(void) {
-    buf other = {0}, had = {0}, push = {0}, b = {0};
+/* a tail of "s" past "w"'s first event, or a feed of it, on a connection whose node writes to *fd */
+typedef struct reads_ {
+    l0_client *c;
+    conn *k;
+    l0_tail *t;
+    l0_follow *f;
+    l0_events out;
+    l0_changed ch;
+    int fd, got;
+} reads_;
+static reads_ reads_new(bool feed) {
+    int fd[2];
+    reads_ r = {.c = lane_client(), .k = lane_conn()};
+    REQUIRE(r.c && !socketpair(AF_UNIX, SOCK_STREAM, 0, fd) && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
+    r.k->fd = fd[0];
+    r.fd = fd[1];
+    if (feed) {
+        r.f = calloc(1, sizeof *r.f);
+        REQUIRE(r.f && (r.f->parts = calloc(1, sizeof *r.f->parts)));
+        r.f->c = r.c;
+        r.f->parts[0] = (fpart){0, r.k, 7};
+        r.f->n_parts = 1;
+    } else {
+        r.t = calloc(1, sizeof *r.t);
+        REQUIRE(r.t && (r.t->stream = strdup("s")) && l0_cursor_set(&r.t->cursor, "w", 1, 1) == L0_OK);
+        r.t->c = r.c;
+        r.t->k = r.k;
+        r.t->id = 7;
+    }
+    return r;
+}
+static l0_status reads_next(reads_ *r, int wait) {
+    return r->f ? l0_follow_next(r->f, wait, &r->out, &r->ch, &r->got) : l0_tail_next(r->t, wait, &r->out);
+}
+static void reads_free(reads_ *r) {
+    l0_events_free(&r->out);
+    l0_changed_free(&r->ch);
+    close(r->fd);
+    l0_tail_close(r->t);
+    l0_follow_close(r->f);
+    l0_close(r->c);
+}
+
+/* a push to the reader of `n` events of "w" from `seq` */
+static buf pushed(uint64_t seq, size_t n) {
+    buf b = {0}, f = {0};
     l0_event_in ev = {.payload = (const uint8_t *)"x", .payload_len = 1};
+    REQUIRE(l0_batch_encode("s", "w", 1, seq, &ev, n, L0_CODEC_NONE, &b.p, &b.len) == L0_OK);
+    frame_encode(&f, K_PUSH, 7, b.p, b.len);
+    free(b.p);
+    REQUIRE(!f.oom);
+    return f;
+}
+
+/* Why: a caller that waits for events for so long has other work after: frames that hold none for it
+ * (of another request; of events it has) must not keep it, however many come. But one that looks at
+ * what is there gets an event that is, whatever came before it: a frame a look would fall behind. */
+static void model_a_read_of_a_feed_ends_in_its_time(void) {
+    buf other = {0}, had = pushed(0, 1), push = pushed(1, 1);
     frame_encode(&other, K_PUSH, 8, NULL, 0);
-    REQUIRE(l0_batch_encode("s", "w", 1, 0, &ev, 1, L0_CODEC_NONE, &b.p, &b.len) == L0_OK);
-    frame_encode(&had, K_PUSH, 7, b.p, b.len);
-    free(b.p);
-    REQUIRE(l0_batch_encode("s", "w", 1, 1, &ev, 1, L0_CODEC_NONE, &b.p, &b.len) == L0_OK);
-    frame_encode(&push, K_PUSH, 7, b.p, b.len);
-    free(b.p);
-    REQUIRE(!other.oom && !had.oom && !push.oom);
+    REQUIRE(!other.oom);
     for (int i = 0; i < 6; i++) {
-        bool feed = i >= 4; /* (a feed of many streams has no cursor: it gives every push) */
-        int wait = i % 2 ? 50 : 0, fd[2], got;
-        l0_client *c = lane_client();
-        REQUIRE(c && !socketpair(AF_UNIX, SOCK_STREAM, 0, fd) && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
-        conn *k = lane_conn();
-        k->fd = fd[0];
-        l0_tail *t = calloc(1, sizeof *t);
-        l0_follow *f = calloc(1, sizeof *f);
-        REQUIRE(t && f && (t->stream = strdup("s")) && (f->parts = calloc(1, sizeof *f->parts)));
-        t->c = f->c = c;
-        REQUIRE(l0_cursor_set(&t->cursor, "w", 1, 1) == L0_OK);
-        if (feed) {
-            f->parts[0] = (fpart){0, k, 7};
-            f->n_parts = 1;
-        } else {
-            t->k = k;
-            t->id = 7;
-        }
-        l0_events out = {0};
-        l0_changed ch = {0};
+        bool feed = i >= 4; /* (a feed of many streams has no cursor: it gives every event) */
+        int wait = i % 2 ? 50 : 0;
         said = i / 2 == 1 ? had : other;
+        reads_ r = reads_new(feed);
         talks_till = now_ms() + 2000; /* (so that a read that goes on with it ends too) */
-        talks_on = fd[1];
+        talks_on = r.fd;
         uint64_t from = now_ms();
-        l0_status st = feed ? l0_follow_next(f, wait, &out, &ch, &got) : l0_tail_next(t, wait, &out);
+        l0_status st = reads_next(&r, wait);
         uint64_t took = now_ms() - from;
         talks_on = -1;
-        CHECK(st == L0_TIMEOUT && out.n == 0);
+        CHECK(st == L0_TIMEOUT && r.out.n == 0);
         CHECK(took >= (uint64_t)wait && took < 1000);
-        CHECK(write(fd[1], push.p, push.len) == (ssize_t)push.len);
-        st = feed ? l0_follow_next(f, 2000, &out, &ch, &got) : l0_tail_next(t, 2000, &out);
-        CHECK(st == L0_OK && out.n == 1 && out.ev[0].seq == 1);
-        l0_events_free(&out);
-        l0_changed_free(&ch);
-        close(fd[1]);
-        l0_tail_close(t);
-        l0_follow_close(f);
-        l0_close(c);
+        CHECK(reads_next(&r, 0) == L0_TIMEOUT && !readable(r.k)); /* (all that is there is read) */
+        for (int k = 0; k < 100; k++) CHECK(send(r.fd, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)said.len);
+        CHECK(send(r.fd, push.p, push.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)push.len);
+        CHECK(reads_next(&r, 0) == L0_OK && r.out.n == 1 && r.out.ev[0].seq == 1);
+        CHECK(reads_next(&r, 0) == L0_TIMEOUT);
+        reads_free(&r);
     }
     buf_free(&other);
     buf_free(&had);
