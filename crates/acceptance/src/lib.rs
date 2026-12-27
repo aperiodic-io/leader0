@@ -5200,7 +5200,10 @@ pub async fn no_cell_peer(w: &mut Mesh, node: usize) {
             .await;
         match r {
             Ok(_) => assert!(taken, "{hello} was taken"),
-            Err(e) => assert!(!taken && format!("{e:#}").contains("cell-1"), "{hello}: {e:#}"),
+            Err(e) => assert!(
+                !taken && format!("{e:#}").contains("cell-1"),
+                "{hello}: {e:#}"
+            ),
         }
     }
 }
