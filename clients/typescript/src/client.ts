@@ -83,6 +83,8 @@ export interface Tries {
   /** one ended without an outcome after it may have been sent: only ever set, and the batch is never told refused after it */
   unknown: boolean;
   last: Error | undefined;
+  /** the node `appendFrom` tried last */
+  node?: number;
   /** not settled by its deadline: its bytes may be sent again */
   expired: boolean;
 }
@@ -101,7 +103,7 @@ export function settle(t: Tries, f: Frame | undefined, err: unknown): Settled {
   if (err instanceof OldProtocolError || err instanceof ClosedError) {
     // a deployment to fix, or the client's end (its cause: under a request that was sent): it was
     // sent nothing more
-    if (err instanceof ClosedError && err.cause !== undefined) {
+    if (!notSent(err)) {
       t.unknown = true;
       t.last ??= err.cause as Error;
     }
@@ -182,6 +184,8 @@ export class Client {
   readonly #dial: Omit<DialOptions, "token" | "timeoutMs">;
   readonly #links: (Conn | null)[];
   readonly #dialing: (Promise<Conn> | null)[];
+  /** connections let go of that requests wait on yet (`call`) */
+  readonly #left = new Set<Conn>();
   /** preferred node -> the node that took an append in its place, and until when */
   readonly #detours = new Map<number, { node: number; until: number }>();
   #closed = false;
@@ -281,6 +285,7 @@ export class Client {
       this.#links[i]?.close(new Error("client closed"));
       this.#links[i] = null;
     }
+    for (const c of this.#left) c.close(new Error("client closed"));
   }
 
   // ---- connections ----
@@ -327,15 +332,22 @@ export class Client {
     return d;
   }
 
-  #drop(i: number, c: Conn, err: Error): void {
+  /** Request `e` ended on node i's connection: whether it is closed, let go of for the requests to come, or kept (`call`). */
+  #drop(i: number, c: Conn, e: Error): void {
+    const leads = e instanceof TimeoutError && this.following.leads();
+    if (leads && e.heard) return;
     if (this.#links[i] === c) this.#links[i] = null;
-    c.close(err);
+    if (!leads) return c.close(e);
+    for (const x of this.#left) if (x.closed) this.#left.delete(x);
+    this.#left.add(c);
+    c.leave();
   }
 
   /**
    * One request to node i and its answer (`Client.call`); on any failure its connection is
    * dropped, so a hung one is not reused; but where nodes name their leader, producers' homes may
-   * be on it, and one that was heard meanwhile is kept. NotSentError: it reached no node. `sends`,
+   * be on it: after a timeout one that was heard meanwhile is kept, and one that was not is closed
+   * once no other request waits on it. NotSentError: it reached no node. `sends`,
    * once it is connected: whether it is to be sent still.
    */
   async call(i: number, kind: number, body: Uint8Array, sends?: (c: Conn) => boolean): Promise<Frame> {
@@ -351,7 +363,7 @@ export class Client {
     try {
       f = await c.request(kind, body, this.rpcTimeoutMs);
     } catch (e) {
-      if (!(e instanceof TimeoutError && e.heard && this.following.leads())) this.#drop(i, c, e as Error);
+      this.#drop(i, c, e as Error);
       throw this.#closed ? new ClosedError(undefined, notSent(e) ? undefined : { cause: e }) : e;
     }
     if (f.kind === K.Error) {
@@ -406,6 +418,7 @@ export class Client {
     }
     for (;;) {
       t.attempt++;
+      t.node = node % n;
       let out: Settled;
       try {
         out = settle(t, await this.call(node % n, K.Append, body), undefined);
@@ -800,13 +813,13 @@ export class Client {
         if (!notSent(e)) break;
       }
     }
-    if (err instanceof RemoteError || err instanceof ProtocolError || err instanceof ClosedError || notSent(err)) throw err;
+    if (err instanceof RemoteError || err instanceof ProtocolError || notSent(err)) throw err;
     if (before !== undefined) {
       try {
         const now = await this.#floorAt(node + 1, stream);
         if (now > before) return now;
-      } catch (e) {
-        if (e instanceof ClosedError) throw e;
+      } catch {
+        // (unknown it stays)
       }
     }
     throw new OutcomeUnknownError(

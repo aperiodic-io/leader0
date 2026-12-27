@@ -4,7 +4,7 @@ import * as net from "node:net";
 import { test } from "node:test";
 
 import { Client, type ClientOptions, decodeBatch, type Producer } from "../src/index.ts";
-import { K, PEER_PROTOCOL, frameHeader } from "../src/wire.ts";
+import { K, PEER_PROTOCOL, frameHeader, ownerRequest } from "../src/wire.ts";
 import { ack, reply } from "./fake.ts";
 
 interface Timer {
@@ -25,7 +25,7 @@ class Clock {
     const now = () => (this.now += 1e-6);
     Object.assign(globalThis, {
       setTimeout: (f: (...a: unknown[]) => void, ms = 0, ...a: unknown[]) => {
-        if (!(ms >= 0)) throw new Error(`a timer of ${ms} ms`); // (the runtime warns of it)
+        if (!(ms >= 0 && ms < 2 ** 31)) throw new Error(`a timer of ${ms} ms`); // (the runtime warns of it)
         const t = { at: this.now + ms, run: () => f(...a), unref: () => t, ref: () => t };
         this.timers.add(t);
         return t;
@@ -102,6 +102,11 @@ export class Node {
   /** it answers an append, or a hello, this much later (ms), an append with this status (or "error", "close", "short": an ack that does not read) */
   slow = 0;
   hello = 0;
+  /** and a question of another kind than whom it follows; and the protocol its hello says it speaks */
+  control = 0;
+  protocol = PEER_PROTOCOL;
+  /** it does not answer an owner */
+  silent = false;
   says: number | "error" | "close" | "short" = 0;
   /** the batches it was sent, `writer first-sequence` */
   sent: string[] = [];
@@ -169,14 +174,17 @@ export class Node {
       if (late) this.#timers.add(setTimeout(write, late));
       else write();
     };
-    if (kind === K.Hello) return answer(this.hello, K.Ack, Uint8Array.of(PEER_PROTOCOL, 0, 0, 0));
+    if (kind === K.Hello) return answer(this.hello, K.Ack, Uint8Array.of(this.protocol, 0, 0, 0));
     if (kind === K.Control) {
       const q = JSON.parse(new TextDecoder().decode(body)) as { op: string; stream: string };
-      if (q.op !== "nodes") return answer(0, K.ControlResp, '{"op":"ends","newest":[]}');
+      if (q.op === "delete") return; // (it takes it, and does not say)
+      if (q.op !== "nodes") return answer(this.control, K.ControlResp, '{"op":"ends","newest":[]}');
       this.asked++;
       if (this.refuses || !q.stream.startsWith("s")) return answer(0, K.Error, "no");
       return answer(0, K.ControlResp, JSON.stringify(this.names(q.stream)));
     }
+    if (kind === K.Owner && this.silent) return;
+    if (kind === K.Owner) return answer(0, K.Owner, ownerRequest('{"is":"claimed","len":0,"ckpt":null}'));
     const b = decodeBatch(body.subarray(1));
     const batch = `${b.writer} ${b.firstSeq}`;
     this.sent.push(batch);

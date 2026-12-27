@@ -3,11 +3,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 
 import { appendBody, newTries } from "../src/client.ts";
 import { ANSWERS, Asking, Following, LATE, LEADERLESS, type Said } from "../src/follow.ts";
 import { Client, ClosedError, Codec, OutcomeUnknownError, type Producer, RefusedError, RemoteError, StillInFlightError, TimeoutError, encodeBatch } from "../src/index.ts";
 import { parseJson } from "../src/json.ts";
+import { Owner } from "../src/owner.ts";
 import { K, ctlStream, encodeFrame } from "../src/wire.ts";
 import { ack } from "./fake.ts";
 import { clientsDir } from "./helpers.ts";
@@ -402,6 +404,117 @@ on(3, "model: a producer goes back as it was once no node names a leader", async
   assert.equal(ns.reduce((n, x) => n + x.sent.length, 0), 9);
 });
 
+// Why: a question that a node takes long over says nothing of its producers' appends: one that is not
+// answered in its time has the client dial anew, and neither fails what others wait for on the
+// connection, nor has an idle home that works left.
+on(3, "model: a slow request that is no append has no home left, and fails no append", async (k, ns) => {
+  const c = await k.client();
+  const p = await started(k, c);
+  const slow = () => assert.rejects(c.call(0, K.Control, ctlStream("ends", "s0")), TimeoutError);
+  ns[0].control = 1600;
+  await slow();
+  within(await k.told(p, await k.put(p)), 0, 1);
+  ns[0].slow = 20;
+  const conn = c.open(0)!;
+  const asked = slow();
+  await sleep(1495);
+  within(await k.told(p, await k.put(p)), 20, 21);
+  await asked;
+  assert.deepEqual([p.home.at, ns.map((x) => x.sent.length)], [0, [3, 0, 0]]);
+  assert.ok(conn.closed && !c.open(0), "kept though it said nothing and nothing waits on it");
+  // (the client's end is told at once to what waits on a connection let go)
+  const late = slow();
+  await sleep(1000);
+  ns[0].slow = 60_000;
+  const one = await k.put(p);
+  await late;
+  const told = toldAt(k, p, one);
+  c.close();
+  await assert.rejects(p.sync(), OutcomeUnknownError);
+  within(await told, 500, 501);
+});
+
+// Why: a program busy for longer than the timeout finds the answers in the socket as it comes back:
+// not read yet is not silence. (The nodes are in a thread of their own.)
+test("model: a client whose own thread stalls leaves no home that answered", async () => {
+  const w = new Worker(
+    `import("node:worker_threads").then(async ({ parentPort }) => {
+      const { Nodes } = await import(${JSON.stringify(new URL("./nodes.ts", import.meta.url).href)});
+      parentPort.postMessage((await Nodes.start(3)).all.map((x) => x.addr));
+    })`,
+    { eval: true },
+  );
+  const c = Client.connect(await new Promise<string[]>((r) => w.once("message", r)), "tok", { rpcTimeoutMs: 500 });
+  const p = c.producer("s0", "w0", { codec: Codec.None });
+  try {
+    for (let i = 0; i < 2; i++) {
+      p.send(1n, "", "x");
+      await (i ? p.flush() : p.sync());
+    }
+    await new Promise((r) => process.nextTick(r));
+    for (const t = performance.now(); performance.now() - t < 1500; );
+    await p.sync();
+    assert.equal(p.home.at, 0);
+  } finally {
+    c.close();
+    await w.terminate();
+  }
+});
+
+// Why: a producer that only flushes has nobody waiting for its batches: late, they have the nodes
+// asked all the same.
+on(3, "model: a batch that is only flushed moves once a leader is named", async (k, ns) => {
+  for (const x of ns) x.follows = undefined;
+  const p = await started(k, await k.client());
+  const at = ns.findIndex((x) => x.sent.length);
+  await sleep(LEADERLESS);
+  const others = range(3).filter((i) => i !== at);
+  k.elect(others[1], 2, ...others);
+  ns[at].frozen = true;
+  const one = await k.put(p);
+  await k.put(p);
+  await sleep(200);
+  within(k.took(one), 50, 130);
+  assert.deepEqual(ns[others[1]].sent, seqs("w0", 1, 2));
+});
+
+// Why: a node of an older protocol was sent nothing: it is one that refuses the dial, also for a
+// batch sent there before any node named a leader.
+on(3, "model: a batch out at an older node before a leader is named goes on", async (k, ns) => {
+  const c = await k.client({ to: [] });
+  const at = c.preferred("s0");
+  ns[at].protocol = 1;
+  const others = ns.filter((x) => x.i !== at);
+  await Promise.all(others.map((x) => x.kill()));
+  const p = c.producer("s0", "w0");
+  await k.put(p);
+  await Promise.all(others.map((x) => x.listen()));
+  await k.put(p);
+  await p.sync();
+  assert.equal(p.inFlight, 0);
+});
+
+// Why: a caller that waits in short steps has each of them try a node: begun again after the first
+// each time, two frozen nodes keep the third from ever being tried.
+on(3, "model: short waits go on to the node after the last one tried", async (k, ns) => {
+  for (const x of ns) x.follows = undefined;
+  const p = await started(k, await k.client({ rpcTimeoutMs: 300, appendDeadlineMs: 200 }));
+  const at = ns.findIndex((x) => x.sent.length);
+  ns[at].frozen = ns[(at + 1) % 3].frozen = true;
+  await k.put(p);
+  for (let i = 0; i < 2; i++) await assert.rejects(p.sync(), StillInFlightError);
+  await p.sync();
+  assert.deepEqual(ns[(at + 2) % 3].sent, seqs("w0", 1));
+});
+
+// Why: no deadline is a deadline: a timer of more ms than it takes fires at once.
+for (const follows of [true, false]) {
+  on(3, `model: a deadline further than a timer goes is waited for (${follows ? "a leader" : "none"} named)`, async (k, ns) => {
+    for (const x of ns) [x.slow, x.follows] = [40, follows ? [0, 1] : undefined];
+    for (const appendDeadlineMs of [Infinity, 2 ** 31]) await started(k, await k.client({ appendDeadlineMs }));
+  });
+}
+
 // ---- one outcome ----
 
 // Why: a refusal says that nothing of the batch is stored, which an attempt left behind at a silent
@@ -684,7 +797,7 @@ on(3, "model: a batch's time runs from its flush", async (k, ns) => {
   ns[at].frozen = true;
   let one = await k.put(p);
   await sleep(100);
-  within(await k.told(p, one), 125, 135);
+  within(await k.told(p, one), 75, 100);
   for (const x of ns) x.frozen = true;
   one = await k.put(p);
   await sleep(400);
@@ -734,6 +847,26 @@ for (const follows of [true, false]) {
     await assert.rejects(q.sync(), ClosedError);
   });
 }
+
+// Why: an owner's append, or a delete, that is out as the client closes may take effect: told closed,
+// its caller would take it for not done.
+on(2, "model: an owner's append and a delete out as the client closes are outcomes unknown", async (k, ns) => {
+  let c = await k.client();
+  const o = await Owner.takeover(c, "s0", 1n);
+  for (const x of ns) x.silent = true;
+  const append = () => o.append([{ timeUs: 1n, payload: "x" }]);
+  const waits = [append(), c.delete("s0")].map((p) => assert.rejects(p, OutcomeUnknownError));
+  await sleep(10);
+  c.close();
+  await Promise.all(waits);
+  await assert.rejects(append(), OutcomeUnknownError); // (none after it)
+  for (const x of ns) x.silent = false;
+  c = await k.client();
+  const other = await Owner.takeover(c, "s0", 2n);
+  c.close();
+  await assert.rejects(other.append([{ timeUs: 1n, payload: "x" }]), ClosedError); // (sent nothing)
+  await assert.rejects(c.delete("s0"), ClosedError);
+});
 
 // ---- what it costs ----
 

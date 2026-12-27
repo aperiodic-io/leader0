@@ -74,9 +74,10 @@ const client = Client.connect(["tls://10.0.0.1:7000"], token, { ca: readFileSync
   event loop, also between `flush` and `sync`: a loop that is kept busy moves nothing.
 - **Connections.** One multiplexed connection a node, opened on first use, many requests in flight
   on it, each to its `rpcTimeoutMs` (1.5 s); any failure drops it, and the next request dials
-  again. Where the nodes name a leader, one that a node is still heard on is kept when a request on
-  it times out. A tail and a follow have connections of their own: close each. A connection holds
-  the process open only while something waits on it.
+  again. Where the nodes name a leader, a request that times out leaves one that its node is still
+  heard on as it is, and has another closed once no other request waits on it. A tail and a follow
+  have connections of their own: close each. A connection holds the process open only while
+  something waits on it.
 - **Errors.** Every error is a `Leader0Error`, its `code` the C client's status, its class one of
   the taxonomy every client shares ([`clients/ARCHITECTURE.md`](../ARCHITECTURE.md)):
 

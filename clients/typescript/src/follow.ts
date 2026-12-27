@@ -200,7 +200,7 @@ export class Following {
     const n = this.#c.count;
     if (n < 2 || this.unasked()) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<boolean>((r) => (timer = setTimeout(r, Math.max(since + LATE - performance.now(), 0), true)));
+    const late = new Promise<boolean>((r) => (timer = setTimeout(r, Math.max(since + LATE - performance.now(), 0), true).unref()));
     const waits = await Promise.race([answer.then(() => false), late]);
     clearTimeout(timer);
     if (!waits || this.unasked()) return;
@@ -365,7 +365,7 @@ export class Home {
       const k = ++t.attempt;
       o.flying++;
       void first.then(({ f, err }) => this.#ended(o, k, at, count, f, err));
-    } else if (this.#conn?.closed && this.#c.following.leads()) this.#next();
+    } else if (this.#conn?.lost && this.#c.following.leads()) this.#next();
     else if (!this.#owes) this.#attempt(o, this.at, this.count);
     if (!this.#watched) {
       this.#watched = true;
@@ -399,15 +399,14 @@ export class Home {
       if (!sent) o.flying++; // (`#ended` counts it out)
       this.#ended(o, k, node, count, f, err);
     };
-    this.#c.call(node, K.Append, o.body, sends).then(ended, (e: unknown) =>
-      // (an older node was sent nothing: it is one that refuses the dial)
-      ended(undefined, e instanceof OldProtocolError ? new NotSentError(e.message, { cause: e }) : e),
-    );
+    this.#c.call(node, K.Append, o.body, sends).then(ended, (e: unknown) => ended(undefined, e));
   }
 
   /** Attempt `k` of `o` ended: the home is left if it closed the connection, refused the dial, or said nothing in all that time; else an append whose newest attempt ends without an outcome goes on at once, whatever older ones wait for. */
   #ended(o: Out, k: number, node: number, count: number, f: Frame | undefined, err: unknown): void {
     o.flying--;
+    // (an older node was sent nothing: it is one that refuses the dial)
+    if (err instanceof OldProtocolError) err = new NotSentError(err.message, { cause: err });
     if (f?.kind === K.Ack) this.#failed = 0;
     const gone = err instanceof TransportError && !(err instanceof TimeoutError && err.heard);
     const left = gone && count === this.count && this.#c.following.leads();

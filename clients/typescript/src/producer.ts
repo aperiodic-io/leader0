@@ -181,6 +181,11 @@ export class Producer {
         (fr) => ({ f: fr }),
         (err: unknown) => ({ err }),
       );
+      // (nobody may be waiting for it: late, it has the nodes asked all the same)
+      const { following } = this.#c;
+      void following.learn(this.stream, this.#at, f.since, f.first).then(() => {
+        if (f.first && following.leads()) void this.#serial(async () => this.#toHome());
+      });
     }
   }
 
@@ -237,7 +242,7 @@ export class Producer {
     if (!f.out && following.leads()) this.#toHome();
     if (f.out) {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const late = new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), Math.max(f.deadline - Date.now(), 0))));
+      const late = new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), Math.min(Math.max(f.deadline - Date.now(), 0), 2 ** 31 - 1))));
       const out = await Promise.race([f.out.told, late]);
       clearTimeout(timer);
       if (out !== undefined) return this.#settled(out);
@@ -256,7 +261,9 @@ export class Producer {
       f.deadline = Date.now() + this.#c.appendDeadlineMs;
       throw new StillInFlightError(`leader0: append outcome unknown so far, sent again: ${f.t.last?.message}`, f.t.unknown, { cause: f.t.last });
     }
-    const out = await this.#c.appendFrom(this.#c.after(this.#home, this.#at), f.body, f.t, f.deadline, this.#home);
+    // (tried before: on from where that ended, or a few nodes would take all of the short waits)
+    const from = f.t.node === undefined ? this.#c.after(this.#home, this.#at) : f.t.node + 1;
+    const out = await this.#c.appendFrom(from, f.body, f.t, f.deadline, this.#home);
     if (f.t.expired) {
       f.t.expired = false;
       f.deadline = Date.now() + this.#c.appendDeadlineMs; // (its next try's)

@@ -108,6 +108,8 @@ export class Conn {
   #holds = 0;
   /** how often bytes of the node's came in */
   #reads = 0;
+  /** let go of (`leave`) */
+  #left = false;
 
   constructor(sock: net.Socket, addr: string) {
     this.#sock = sock;
@@ -163,13 +165,16 @@ export class Conn {
     return new Promise<Frame>((resolve, reject) => {
       const p: Pending = { resolve, reject, timer: undefined };
       if (timeoutMs > 0) {
-        p.timer = setTimeout(() => {
-          this.#pending.delete(id);
-          this.#ref();
+        const over = (): void => {
+          if (!this.#pending.delete(id)) return;
           const e = new TimeoutError(`leader0: ${this.addr}: no answer in time`);
           e.heard = this.#reads !== reads;
           reject(e);
-        }, timeoutMs);
+          this.#ref();
+        };
+        // (what is in the socket already is read first: this thread may have been busy; twice, as
+        // Bun runs an immediate that a timer set before it reads)
+        p.timer = setTimeout(() => setImmediate(() => setImmediate(over)), timeoutMs);
       }
       this.#pending.set(id, p);
       this.#ref();
@@ -198,6 +203,17 @@ export class Conn {
     this.#ref();
   }
 
+  /** Takes no request more, and closes once none waits on it. */
+  leave(): void {
+    this.#left = true;
+    this.#ref();
+  }
+
+  /** Whether it ended otherwise than by being let go of. */
+  get lost(): boolean {
+    return this.closed && !this.#left;
+  }
+
   /** Closes the connection, once: every request unanswered fails, every feed ends. */
   close(err: Error = new Error("closed")): void {
     if (this.#err) return;
@@ -221,7 +237,8 @@ export class Conn {
 
   #ref(): void {
     if (this.#err) return;
-    if (this.#pending.size > 0 || this.#holds > 0) this.#sock.ref();
+    if (this.#left && this.#pending.size === 0) this.close(new Error("let go of"));
+    else if (this.#pending.size > 0 || this.#holds > 0) this.#sock.ref();
     else this.#sock.unref();
   }
 

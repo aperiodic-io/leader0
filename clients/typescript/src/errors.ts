@@ -173,5 +173,5 @@ export class ClosedError extends Leader0Error {
 
 /** Whether a request's failure says it reached no node (sent nothing). */
 export function notSent(e: unknown): boolean {
-  return e instanceof NotSentError || e instanceof OldProtocolError;
+  return e instanceof NotSentError || e instanceof OldProtocolError || (e instanceof ClosedError && e.cause === undefined);
 }
