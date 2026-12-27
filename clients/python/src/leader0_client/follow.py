@@ -295,6 +295,7 @@ class Out:
         self.refused: Leader0Error | None = None  # told once no attempt is out that may store it
         self.alone: set[asyncio.Task[None]] = set()
         self.steps = 0  # how often it went on by itself
+        self.ended = False  # its producer closed (``Home.end``)
 
     def attempt(self) -> int:
         """An attempt begins: its number. The newest decides when the append goes on."""
@@ -366,8 +367,11 @@ class Home:
 
     def end(self, err: Leader0Error | None) -> None:
         """Waits for none of its appends any more, each told ``err`` (None: nothing), and lets go of
-        the connection, which its producer may close."""
+        the connection, which its producer may close. What is out yet, an attempt or a dial, acts on
+        nothing: other producers may be on that connection."""
+        self.count += 1
         for o in list(self.out):
+            o.ended = True
             o.tries.unknown |= o.flying > 0
             self._tell(o, err or Closed("leader0: producer closed"))
         self._link, self._dials = None, False  # (a client closed has ended the dial)
@@ -422,12 +426,13 @@ class Home:
 
     def _expect(self, o: Out, answer: Request) -> None:
         """An attempt of ``o`` is out at the home: its end is the answer, its connection's, or its
-        time's. A connection that said nothing in all that time is closed, with all that is on it."""
+        time's. A connection that said nothing in all that time is closed, with all that is on it, by an
+        append that is waited for yet."""
         c, at, count, link, heard = self._c, self.at, self.count, answer.link, answer.link.heard
         k = o.attempt()
 
         def over() -> None:
-            if link.heard == heard:
+            if link.heard == heard and not o.ended:
                 c._drop(at, link)
             else:
                 link.forget(answer)

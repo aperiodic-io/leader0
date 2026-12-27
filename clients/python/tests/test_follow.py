@@ -1448,6 +1448,55 @@ async def test_model_a_producer_closed_and_used_again_keeps_its_home(k: Nodes) -
 
 
 @test(3)
+async def test_model_a_producer_closed_leaves_the_others_their_connection_and_home(k: Nodes) -> None:
+    """Why: producers share a node's connection. Nobody waits for what a closed one left there, so
+    its time running out must not take the connection, or the home, from one still open; what an
+    open one waits for in vain does."""
+    c = await k.client(rpc_timeout=0.3)
+    p, q = c.producer("s0", "w0"), c.producer("s0", "w1")
+    for x in (p, q):
+        await k.put(x)
+        await x.sync()
+    link = q._moves._link
+    assert link is not None and link is p._moves._link
+    k[0].runs.clear()  # (the others go on naming it)
+    await k.put(p)
+    await asyncio.sleep(0.01)
+    await p.close()
+    await asyncio.sleep(1)
+    assert (link.dead, q._moves._link is link, home(q)) == (None, True, 0)
+    one = await k.put(q)
+    assert 0.25 <= await k.told(q, one) <= 0.45
+    assert link.dead is not None and home(q) != 0
+
+
+@test(3)
+async def test_model_a_dial_that_fails_after_its_producer_closed_moves_nothing(k: Nodes) -> None:
+    """Why: closed and used again, a producer goes on at the home it had."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+
+    async def fails(i: int, deadline: float) -> connection.Link:
+        await asyncio.sleep(0.05)
+        raise errors.NotSent("leader0: no dial")
+
+    real, c._link = c._link, fails  # type: ignore[method-assign]
+    p._moves._link = None
+    c._links[0], link = None, c._links[0]
+    await k.put(p)
+    await asyncio.sleep(0.01)
+    await p.close()
+    await asyncio.sleep(0.02)  # (and its dial is out yet)
+    c._link, c._links[0] = real, link  # type: ignore[method-assign]
+    await asyncio.sleep(0.2)
+    assert home(p) == 0
+    assert await k.told(p, await k.put(p)) <= 0.05
+    assert home(p) == 0
+
+
+@test(3)
 async def test_model_a_producer_dropped_is_sent_for_until_its_deadline(k: Nodes) -> None:
     """Why: nobody closes a producer that was dropped, nor hears of its batches: a cluster that takes
     none of them would be sent them until the client is closed."""
