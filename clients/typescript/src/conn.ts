@@ -6,7 +6,7 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 
 import { concat } from "./bytes.ts";
-import { TransportError, InvalidArgumentError, OldProtocolError, RemoteError, TimeoutError } from "./errors.ts";
+import { TransportError, InvalidArgumentError, NotSentError, OldProtocolError, RemoteError, TimeoutError } from "./errors.ts";
 import { K, OLDEST_PEER_PROTOCOL, PEER_PROTOCOL, ctlHello, frameHeader } from "./wire.ts";
 
 export interface Frame {
@@ -106,6 +106,10 @@ export class Conn {
   #chunks: Uint8Array[] = [];
   #have = 0;
   #holds = 0;
+  /** how often bytes of the node's came in */
+  #reads = 0;
+  /** let go of (`leave`) */
+  #left = false;
 
   constructor(sock: net.Socket, addr: string) {
     this.#sock = sock;
@@ -155,16 +159,22 @@ export class Conn {
 
   /** Sends a request and waits for its answer, up to timeoutMs (<= 0: for ever). */
   request(kind: number, body: Uint8Array, timeoutMs: number): Promise<Frame> {
-    if (this.#err) return Promise.reject(this.#closedError());
+    if (this.#err) return Promise.reject(new NotSentError(this.#closedError().message, { cause: this.#err }));
     const id = this.#nextId++;
+    const reads = this.#reads;
     return new Promise<Frame>((resolve, reject) => {
       const p: Pending = { resolve, reject, timer: undefined };
       if (timeoutMs > 0) {
-        p.timer = setTimeout(() => {
-          this.#pending.delete(id);
+        const over = (): void => {
+          if (!this.#pending.delete(id)) return;
+          const e = new TimeoutError(`leader0: ${this.addr}: no answer in time`);
+          e.heard = this.#reads !== reads;
+          reject(e);
           this.#ref();
-          reject(new TimeoutError(`leader0: ${this.addr}: no answer in time`));
-        }, timeoutMs);
+        };
+        // (what is in the socket already is read first: this thread may have been busy; twice, as
+        // Bun runs an immediate that a timer set before it reads)
+        p.timer = setTimeout(() => setImmediate(() => setImmediate(over)), timeoutMs);
       }
       this.#pending.set(id, p);
       this.#ref();
@@ -193,6 +203,17 @@ export class Conn {
     this.#ref();
   }
 
+  /** Takes no request more, and closes once none waits on it. */
+  leave(): void {
+    this.#left = true;
+    this.#ref();
+  }
+
+  /** Whether it ended otherwise than by being let go of. */
+  get lost(): boolean {
+    return this.closed && !this.#left;
+  }
+
   /** Closes the connection, once: every request unanswered fails, every feed ends. */
   close(err: Error = new Error("closed")): void {
     if (this.#err) return;
@@ -216,7 +237,8 @@ export class Conn {
 
   #ref(): void {
     if (this.#err) return;
-    if (this.#pending.size > 0 || this.#holds > 0) this.#sock.ref();
+    if (this.#left && this.#pending.size === 0) this.close(new Error("let go of"));
+    else if (this.#pending.size > 0 || this.#holds > 0) this.#sock.ref();
     else this.#sock.unref();
   }
 
@@ -233,6 +255,7 @@ export class Conn {
   }
 
   #data(chunk: Uint8Array): void {
+    this.#reads++;
     this.#chunks.push(chunk);
     this.#have += chunk.length;
     while (this.#have >= 13) {
