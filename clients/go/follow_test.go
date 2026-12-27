@@ -1,0 +1,1306 @@
+package leader0
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// Why: which moves are safe is the Follow model's to say (crates/models/src/follow.rs), and every
+// SDK takes the same steps: whom it asks and where its appends go, on the shared runs.
+func TestModelAskingTakesTheStepsEverySDKTakes(t *testing.T) {
+	b, err := os.ReadFile("../conformance/follow.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Runs []struct {
+			Name        string
+			Nodes, Home int
+			Since       int64
+			Steps       []struct {
+				At   int64
+				Ask  *int
+				Said []*int64
+				To   json.RawMessage
+			}
+		}
+	}
+	if err := json.Unmarshal(b, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Runs) == 0 {
+		t.Fatal("no runs")
+	}
+	for _, run := range file.Runs {
+		a := newAsking(run.Home)
+		for _, s := range run.Steps {
+			if s.Ask != nil {
+				if other := a.ask(s.At, run.Nodes); other != *s.Ask {
+					t.Fatalf("%s, at %d: asks %d, want %d", run.Name, s.At, other, *s.Ask)
+				}
+			}
+			if s.Said != nil {
+				var its *said
+				if len(s.Said) == 4 {
+					its = &said{nobody, uint64(*s.Said[3])}
+					if l := s.Said[2]; l != nil {
+						its.leader = int(*l)
+					}
+				}
+				a.said(int(*s.Said[0]), *s.Said[1], s.At, its)
+			}
+			// (absent: not looked at; null: they stay)
+			if s.To == nil {
+				continue
+			}
+			want := nobody
+			if string(s.To) != "null" {
+				if err := json.Unmarshal(s.To, &want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if to := a.to(s.At, run.Since); to != want {
+				t.Fatalf("%s, at %d: goes to %d, want %d", run.Name, s.At, to, want)
+			}
+		}
+	}
+}
+
+// Why: any answers in any order: asking decides as the rules read, over all that was said.
+func TestPropsAskingDecidesAsTheRulesRead(t *testing.T) {
+	type heard struct {
+		i         int
+		asked, at int64
+		s         *said
+	}
+	r := rand.New(rand.NewPCG(3, 21))
+	moves := 0
+	for range 20_000 {
+		n := 2 + r.IntN(3)
+		home, since := r.IntN(n), r.Int64N(150)
+		a := newAsking(home)
+		now := int64(0)
+		var asks []int64
+		var all []heard
+		for range 1 + r.IntN(40) {
+			now += r.Int64N(30)
+			if r.IntN(2) == 0 {
+				var turn []int // (the others in turn, the home left out)
+				for k := 1; k < n; k++ {
+					turn = append(turn, (home+k)%n)
+				}
+				if other := a.ask(now, n); other != turn[len(asks)%(n-1)] {
+					t.Fatalf("asks %d of %v, ask %d", other, turn, len(asks))
+				}
+				asks = append(asks, now)
+			} else if back := r.IntN(3); len(asks) > back {
+				h := heard{r.IntN(n), asks[len(asks)-1-back], now, nil}
+				if r.IntN(3) > 0 {
+					h.s = &said{r.IntN(n+1) - 1, r.Uint64N(4)}
+				}
+				a.said(h.i, h.asked, now, h.s)
+				all = append(all, h)
+			}
+			var named, its *said
+			inTime := false
+			for _, h := range all {
+				switch {
+				case h.i == home:
+					its = nil
+					if h.at >= since {
+						its = h.s
+					}
+					inTime = inTime || h.asked == asks[len(asks)-1] && h.at <= h.asked+25
+				case h.at >= since && h.s != nil && h.s.leader != nobody:
+					named = h.s
+				}
+			}
+			silent := len(asks) > 0 && asks[len(asks)-1] >= since && now >= asks[len(asks)-1]+25 && !inTime
+			want := nobody
+			if named != nil && named.leader != home &&
+				(silent || its != nil && (its.leader == nobody || its.term < named.term)) {
+				want, moves = named.leader, moves+1
+			}
+			if to := a.to(now, since); to != want {
+				t.Fatalf("goes to %d, want %d: home %d since %d at %d, asks %v, heard %v", to, want, home, since, now, asks, all)
+			}
+		}
+	}
+	if moves < 1000 {
+		t.Fatalf("%d moves", moves)
+	}
+}
+
+// follower is a node over TCP: what is wrong with it, and what it was sent.
+type follower struct {
+	k     *followers
+	i     int
+	addr  string
+	mu    sync.Mutex
+	l     net.Listener
+	conns []net.Conn
+	// it reads and answers nothing
+	frozen bool
+	// whom it follows (nil: it says nothing of a leader), or it refuses to say
+	follows *said
+	refuses bool
+	// it knows the others by a second address of theirs
+	alias bool
+	// it answers an append this much later, and with this
+	slow time.Duration
+	says byte
+	// the (writer, first sequence) of each batch it was sent, and how often it was asked
+	sent  [][2]uint64
+	asked int
+}
+
+type followers struct {
+	t     *testing.T
+	nodes []*follower
+}
+
+// newFollowers is n nodes that all follow node 0 in term 1.
+func newFollowers(t *testing.T, n int) *followers {
+	k := &followers{t: t}
+	for i := range n {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		k.nodes = append(k.nodes, &follower{k: k, i: i, l: l, addr: l.Addr().String(), follows: &said{0, 1}})
+	}
+	for _, f := range k.nodes { // (each names the others)
+		go f.accept(f.l)
+		t.Cleanup(f.kill)
+	}
+	return k
+}
+
+// listen has a node that was killed take connections again.
+func (f *follower) listen() {
+	l, err := net.Listen("tcp", f.addr)
+	if err != nil {
+		f.k.t.Fatal(err)
+	}
+	f.set(func(f *follower) { f.l = l })
+	go f.accept(l)
+}
+
+func (f *follower) accept(l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		f.set(func(f *follower) { f.conns = append(f.conns, c) })
+		go f.serve(c)
+	}
+}
+
+// kill closes its connections, and it refuses new ones until it listens again.
+func (f *follower) kill() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.l.Close()
+	for _, c := range f.conns {
+		c.Close()
+	}
+	f.conns = nil
+}
+
+func (f *follower) set(do func(*follower)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	do(f)
+}
+
+func (f *follower) got() [][2]uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sent)
+}
+
+func (f *follower) serve(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	var w sync.Mutex
+	for {
+		var hdr [13]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return
+		}
+		body := make([]byte, binary.LittleEndian.Uint32(hdr[:])-9)
+		if _, err := io.ReadFull(r, body); err != nil {
+			return
+		}
+		f.mu.Lock()
+		for f.frozen {
+			f.mu.Unlock()
+			time.Sleep(time.Millisecond)
+			f.mu.Lock()
+		}
+		kind, out, slow := f.answer(hdr[4], body)
+		f.mu.Unlock()
+		b := encodeFrame(kind, 0, out)
+		copy(b[5:13], hdr[5:13])
+		answer := func() {
+			w.Lock()
+			defer w.Unlock()
+			c.Write(b)
+		}
+		if slow > 0 {
+			time.AfterFunc(slow, answer)
+		} else {
+			answer()
+		}
+	}
+}
+
+// answer is its answer to a frame, and how much later (f.mu held).
+func (f *follower) answer(kind byte, body []byte) (byte, []byte, time.Duration) {
+	switch kind {
+	case kindHello:
+		return kindAck, binary.LittleEndian.AppendUint32(nil, peerProtocol), 0
+	case kindControl:
+		f.asked++
+		var q control
+		if f.refuses || json.Unmarshal(body, &q) != nil || q.Stream != "s" {
+			return kindError, []byte("no"), 0
+		}
+		return kindControlResp, f.names(), 0
+	}
+	parts := [][]byte{body}
+	if kind == kindAppendMany {
+		parts = nil
+		for len(body) > 0 {
+			n := binary.LittleEndian.Uint32(body)
+			parts, body = append(parts, body[4:4+n]), body[4+n:]
+		}
+	}
+	var acks []byte
+	for _, p := range parts {
+		b, err := parseBatch(p[1:])
+		if err != nil {
+			f.k.t.Error(err)
+			return kindError, nil, 0
+		}
+		var w uint64
+		fmt.Sscanf(b.log.Writer, "w%d", &w)
+		f.sent = append(f.sent, [2]uint64{w, b.first})
+		acks = append(acks, f.says, 2, 0, 0, 0, 0, 0, 0, 0, 0)
+	}
+	return kindAck, acks, f.slow
+}
+
+// names is its answer to where a stream is: every node, node k of id 10+k.
+func (f *follower) names() []byte {
+	r := map[string]any{"op": "nodes"}
+	var nodes []member
+	for k, n := range f.k.nodes {
+		a := "tcp://" + n.addr
+		switch {
+		case k == f.i:
+			a = ""
+		case f.alias:
+			a = strings.Replace(a, "127.0.0.1", "localhost", 1)
+		}
+		nodes = append(nodes, member{ID: uint32(10 + k), Addr: a})
+	}
+	r["nodes"] = nodes
+	if s := f.follows; s != nil {
+		r["follows"] = map[string]any{"leader": nil, "term": s.term}
+		if s.leader != nobody {
+			r["follows"] = map[string]any{"leader": 10 + s.leader, "term": s.term}
+		}
+	}
+	b, _ := json.Marshal(r)
+	return b
+}
+
+func (k *followers) freeze(i int)      { k.nodes[i].set(func(f *follower) { f.frozen = true }) }
+func (k *followers) unfreeze(i int)    { k.nodes[i].set(func(f *follower) { f.frozen = false }) }
+func (k *followers) say(i int, b byte) { k.nodes[i].set(func(f *follower) { f.says = b }) }
+func (k *followers) slow(i int, d time.Duration) {
+	k.nodes[i].set(func(f *follower) { f.slow = d })
+}
+
+// elect has the nodes `up` follow node `leader` in `term`.
+func (k *followers) elect(leader int, term uint64, up ...int) {
+	for _, i := range up {
+		k.nodes[i].set(func(f *follower) { f.follows = &said{leader, term} })
+	}
+}
+
+func (k *followers) asked() int {
+	n := 0
+	for _, f := range k.nodes {
+		f.set(func(f *follower) { n += f.asked })
+	}
+	return n
+}
+
+// connect is a client of the nodes that has asked where the stream is, and is connected to each of
+// `to` (nil: to all).
+func (k *followers) connect(to ...int) *Client {
+	k.t.Helper()
+	var addrs []string
+	for _, f := range k.nodes {
+		addrs = append(addrs, "tcp://"+f.addr)
+	}
+	cl, err := Connect(addrs, "tok")
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	k.t.Cleanup(func() { cl.Close() })
+	if to == nil {
+		for i := range k.nodes {
+			to = append(to, i)
+		}
+	}
+	for _, i := range to {
+		if _, err := cl.link(context.Background(), i, time.Now().Add(time.Second)); err != nil {
+			k.t.Fatal(err)
+		}
+	}
+	if s, ok := cl.ask(to[0], []byte(`{"op":"nodes","stream":"s"}`)); !ok || s == nil {
+		if cl.unasked() == 0 {
+			k.t.Fatal("not asked")
+		}
+	}
+	return cl
+}
+
+// told is an append's outcome, and how long it took.
+type told struct {
+	err  error
+	took time.Duration
+}
+
+// sends sends batch `seq` of `writer` at g now, whose home is `home` if it has none yet.
+func sends(t *testing.T, cl *Client, g *gate, home int, writer, seq uint64, payload ...byte) chan told {
+	t.Helper()
+	b, err := encodeBatch(logID{"s", fmt.Sprintf("w%d", writer), 1}, seq, []pending{{payload: append([]byte("x"), payload...)}}, Uncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, out := make(chan error, 1), make(chan told, 1)
+	from := time.Now()
+	g.mu.Lock()
+	g.send(cl, home, 1, b, ch)
+	g.mu.Unlock()
+	go func() { err := <-ch; out <- told{err, time.Since(from)} }()
+	return out
+}
+
+func (g *gate) homeNow() (int, uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.at, g.count
+}
+
+// stalls is how late this process's timers ran at worst since: what a bound on a wait allows for.
+type stalls struct {
+	worst atomic.Int64
+	stop  chan struct{}
+}
+
+func watchStalls(t *testing.T) *stalls {
+	s := &stalls{stop: make(chan struct{})}
+	t.Cleanup(func() { close(s.stop) })
+	go func() {
+		for {
+			from := time.Now()
+			select {
+			case <-time.After(2 * time.Millisecond):
+			case <-s.stop:
+				return
+			}
+			s.worst.Store(max(s.worst.Load(), int64(time.Since(from)-2*time.Millisecond)))
+		}
+	}()
+	return s
+}
+
+// within fails unless an append was stored in `most`, and what this process stalled (a few
+// timers and hops in turn).
+func (s *stalls) within(t *testing.T, r told, most time.Duration) {
+	t.Helper()
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if allowed := most + 6*time.Duration(s.worst.Load()); r.took > allowed {
+		t.Fatalf("took %v, want at most %v", r.took, allowed)
+	}
+}
+
+func seqs(writer uint64, n int) (want [][2]uint64) {
+	for i := range n {
+		want = append(want, [2]uint64{writer, uint64(i)})
+	}
+	return want
+}
+
+func eventually(t *testing.T, what string, is func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); !is(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal(what)
+		}
+	}
+}
+
+// Why: a frozen home must cost a fraction of the timeout, and a move that sent a producer's batches
+// out of order, or let a later one pass them, has the nodes refuse or buffer them.
+func TestModelEverythingAFrozenHomeLeftMovesInItsOrderAndLaterAppendsFollow(t *testing.T) {
+	for _, window := range []int{0, 1, 8} {
+		k, st := newFollowers(t, 3), watchStalls(t)
+		cl := k.connect()
+		cl.AppendWindow = window
+		g := &gate{}
+		k.freeze(0)
+		k.elect(2, 2, 1, 2)
+		var out []chan told
+		for seq := range uint64(20) {
+			out = append(out, sends(t, cl, g, 0, 0, seq))
+			time.Sleep(time.Millisecond)
+		}
+		first := <-out[0]
+		st.within(t, first, 200*time.Millisecond)
+		if first.took < 70*time.Millisecond {
+			t.Fatalf("left after %v", first.took)
+		}
+		for _, o := range out[1:] {
+			st.within(t, <-o, 200*time.Millisecond)
+		}
+		st.within(t, <-sends(t, cl, g, 0, 0, 20), 40*time.Millisecond)
+		if got := k.nodes[2].got(); !slices.Equal(got, seqs(0, 21)) {
+			t.Fatalf("window %d: the leader got %v", window, got)
+		}
+		if at, _ := g.homeNow(); at != 2 || len(k.nodes[1].got()) > 0 {
+			t.Fatalf("home %d, node 1 got %v", at, k.nodes[1].got())
+		}
+	}
+}
+
+// Why: a killed node closes its connections, and the next in turn takes the appends at once,
+// whoever leads; with every node down the client does not dial in a loop, and finds one that is
+// back soon.
+func TestModelAHomeThatClosesOrRefusesIsLeftAtOnceForTheNextInTurn(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl, g := k.connect(), &gate{}
+	k.slow(0, time.Minute)
+	one := sends(t, cl, g, 0, 0, 0)
+	time.Sleep(10 * time.Millisecond)
+	k.nodes[0].kill()
+	st.within(t, <-one, 40*time.Millisecond)
+	if at, _ := g.homeNow(); at != 1 {
+		t.Fatalf("home %d", at)
+	}
+	// (one that closes while nothing waits there is left too, though it is back by the next append)
+	k.nodes[1].kill()
+	k.nodes[1].listen()
+	k.nodes[0].listen()
+	time.Sleep(5 * time.Millisecond)
+	st.within(t, <-sends(t, cl, g, 0, 0, 1), 40*time.Millisecond)
+	if at, _ := g.homeNow(); at != 2 {
+		t.Fatalf("home %d", at)
+	}
+	for _, f := range k.nodes {
+		f.kill()
+	}
+	time.Sleep(5 * time.Millisecond)
+	_, before := g.homeNow()
+	one = sends(t, cl, g, 0, 0, 2)
+	time.Sleep(time.Second)
+	if _, n := g.homeNow(); n-before < 4 || n-before > 40 {
+		t.Fatalf("%d homes in a second", n-before)
+	}
+	k.nodes[2].listen()
+	if r := <-one; r.err != nil || !slices.Contains(k.nodes[2].got(), [2]uint64{0, 2}) {
+		t.Fatalf("%v, node 2 got %v", r.err, k.nodes[2].got())
+	}
+}
+
+// Why: this client alone does not reach the leader, and the node after it is frozen: each timeout
+// must go on in turn, or the third node is never tried.
+func TestModelATimeoutGoesOnInTurnToANodeNotTriedYet(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	cl.RPCTimeout = 300 * time.Millisecond
+	k.freeze(0) // (the others go on naming it)
+	k.freeze(1)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || r.took < 550*time.Millisecond {
+		t.Fatalf("%v in %v", r.err, r.took)
+	}
+	if at, _ := g.homeNow(); at != 2 {
+		t.Fatalf("home %d", at)
+	}
+}
+
+// Why: after a move the turn may come to the node that has just failed: it is not its own next, or
+// the appends would wait there once more.
+func TestModelAHomeThatFailsIsNotTheNextInItsOwnTurn(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl, g := k.connect(), &gate{}
+	k.freeze(0)
+	k.elect(1, 2, 1, 2)
+	st.within(t, <-sends(t, cl, g, 0, 0, 0), 200*time.Millisecond)
+	if at, _ := g.homeNow(); at != 1 {
+		t.Fatalf("home %d", at)
+	}
+	k.slow(1, time.Minute)
+	one := sends(t, cl, g, 0, 0, 1)
+	time.Sleep(5 * time.Millisecond)
+	k.nodes[1].kill()
+	st.within(t, <-one, 40*time.Millisecond)
+	if at, n := g.homeNow(); at != 2 || n != 3 {
+		t.Fatalf("home %d, the %dth", at, n)
+	}
+}
+
+// Why: a leader named that is down must not be tried first by every later append: once it refused
+// the dial, the home is another. And one it left that is back is a home again once it leads.
+func TestModelADeadNewHomeIsLeftAndARecoveredNodeIsAHomeAgain(t *testing.T) {
+	k, st := newFollowers(t, 4), watchStalls(t)
+	cl, g := k.connect(), &gate{}
+	k.freeze(0)
+	k.elect(3, 2, 1, 2, 3)
+	k.nodes[3].kill()
+	st.within(t, <-sends(t, cl, g, 0, 0, 0), 250*time.Millisecond)
+	at, _ := g.homeNow()
+	if at == 3 || at == 0 {
+		t.Fatalf("home %d", at)
+	}
+	for seq := uint64(1); seq < 5; seq++ {
+		st.within(t, <-sends(t, cl, g, 0, 0, seq), 40*time.Millisecond)
+	}
+	if now, _ := g.homeNow(); now != at {
+		t.Fatalf("home %d, then %d", at, now)
+	}
+	k.unfreeze(0)
+	k.elect(0, 3, 0, 1, 2)
+	k.freeze(at)
+	st.within(t, <-sends(t, cl, g, 0, 0, 5), 250*time.Millisecond)
+	if now, _ := g.homeNow(); now != 0 {
+		t.Fatalf("home %d, want the node that is back and leads", now)
+	}
+}
+
+// Why: a home may be left while its dial is out: that dial's end is no word on the home the appends
+// have now, which stays, and is sent them once.
+func TestModelADialOfAHomeLeftMeanwhileMovesNothing(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl, g := k.connect(1, 2), &gate{}
+	cl.RPCTimeout = 300 * time.Millisecond
+	k.freeze(0)
+	k.elect(1, 2, 1, 2)
+	st.within(t, <-sends(t, cl, g, 0, 0, 0), 200*time.Millisecond)
+	time.Sleep(600 * time.Millisecond) // (well past the end of node 0's dial)
+	if at, n := g.homeNow(); at != 1 || n != 2 {
+		t.Fatalf("home %d, the %dth", at, n)
+	}
+	if a, b := k.nodes[1].got(), k.nodes[2].got(); len(a) != 1 || len(b) != 0 {
+		t.Fatalf("sent %v and %v", a, b)
+	}
+}
+
+// Why: a node cut off from the others answers clients: what says that it no longer serves is whom
+// it follows; a refusal to say follows nobody.
+func TestModelAHomeCutOffIsLeftByWhatItNames(t *testing.T) {
+	for _, its := range []*said{{0, 1}, {nobody, 7}, nil} {
+		k, st := newFollowers(t, 3), watchStalls(t)
+		cl, g := k.connect(), &gate{}
+		k.slow(0, time.Minute)
+		k.nodes[0].set(func(f *follower) { f.follows, f.refuses = its, its == nil })
+		k.elect(1, 2, 1, 2)
+		st.within(t, <-sends(t, cl, g, 0, 0, 0), 150*time.Millisecond)
+		if at, _ := g.homeNow(); at != 1 {
+			t.Fatalf("%v: home %d", its, at)
+		}
+		if cl.at(0).open() == nil {
+			t.Fatal("a refusal closed the connection of those that wait there")
+		}
+	}
+}
+
+// Why: a leader that is slow is not failed: leaving it would double the load that slows it. And its
+// producers ask together, not each.
+func TestModelASlowLeaderKeepsItsAppendsAndItsProducersShareTheAsks(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl := k.connect()
+	before := k.asked()
+	k.slow(0, 400*time.Millisecond)
+	var out []chan told
+	for w := range uint64(8) {
+		out = append(out, sends(t, cl, &gate{}, 0, w, 0))
+	}
+	for _, o := range out {
+		if r := <-o; r.err != nil {
+			t.Fatal(r.err)
+		}
+	}
+	if len(k.nodes[0].got()) != 8 || len(k.nodes[1].got())+len(k.nodes[2].got()) != 0 {
+		t.Fatalf("sent %v, %v, %v", k.nodes[0].got(), k.nodes[1].got(), k.nodes[2].got())
+	}
+	// (a round each 50 ms from 50 to 350, or 400: the home and another; fewer on a slow machine)
+	if n := k.asked() - before; n < 4 || n > 18 {
+		t.Fatalf("asked %d times", n)
+	}
+}
+
+// Why: another node that is down answers nothing at once, and that must not keep the home's own
+// answer from being heard: a home that works would be left.
+func TestModelANodeThatIsDownDoesNotHaveASlowHomeLeft(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{} // (node 1 follows node 0; node 2 is down)
+	k.nodes[2].kill()
+	k.slow(1, 600*time.Millisecond)
+	if r := <-sends(t, cl, g, 1, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if at, _ := g.homeNow(); at != 1 || len(k.nodes[0].got()) != 0 {
+		t.Fatalf("home %d, node 0 got %v", at, k.nodes[0].got())
+	}
+}
+
+// Why: a node that takes a dial and says nothing holds each home that is to go there: dialled by
+// one after another, the last waited a timeout for each before it.
+func TestModelHomesThatWaitForOneDialAreToldTogetherThatItFailed(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl := k.connect(1)
+	cl.RPCTimeout = 300 * time.Millisecond
+	k.freeze(0) // (and the others go on naming it)
+	gates := make([]*gate, 6)
+	var out []chan told
+	for w := range gates {
+		gates[w] = &gate{}
+		out = append(out, sends(t, cl, gates[w], 0, uint64(w), 0))
+	}
+	for w, o := range out {
+		if r := <-o; r.err != nil || r.took > 450*time.Millisecond {
+			t.Fatalf("producer %d: %v in %v", w, r.err, r.took)
+		}
+	}
+	// (and so do batches that go on by themselves to such a node)
+	k = newFollowers(t, 3)
+	cl = k.connect(0, 2)
+	cl.RPCTimeout = 300 * time.Millisecond
+	k.say(0, 3)
+	k.freeze(1)
+	out = nil
+	for w := range uint64(6) {
+		out = append(out, sends(t, cl, &gate{}, 0, w, 0))
+	}
+	for w, o := range out {
+		if r := <-o; r.err != nil || r.took > 450*time.Millisecond {
+			t.Fatalf("batch %d: %v in %v", w, r.err, r.took)
+		}
+	}
+}
+
+// Why: a socket that a frozen node no longer reads fills up. A write into it must hold up neither
+// the move of what waits there, nor another producer's appends.
+func TestModelAFullSocketOfAFrozenHomeHoldsNothingUp(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl := k.connect()
+	full, other := &gate{}, &gate{}
+	k.freeze(0)
+	k.elect(1, 2, 1, 2)
+	big := make([]byte, 1<<20)
+	var out []chan told
+	from := time.Now()
+	for seq := range uint64(12) {
+		out = append(out, sends(t, cl, full, 0, 0, seq, big...))
+	}
+	beside := sends(t, cl, other, 2, 1, 0)
+	if took := time.Since(from); took > time.Second { // (a write that blocks does until its timeout)
+		t.Fatalf("sending took %v", took)
+	}
+	st.within(t, <-beside, 100*time.Millisecond)
+	for _, o := range out {
+		st.within(t, <-o, time.Second) // (12 MB of them, made and sent)
+	}
+	if got := k.nodes[1].got(); !slices.Equal(got, seqs(0, 12)) {
+		t.Fatalf("the leader got %v", got)
+	}
+}
+
+// Why: in an election every node may say Unknown, and an append waits between two rounds: the new
+// home may answer meanwhile.
+func TestModelAnAppendThatWaitsBetweenRoundsHearsItsNewHome(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl, g := k.connect(), &gate{}
+	for i := range 3 {
+		k.say(i, 3)
+	}
+	one := sends(t, cl, g, 0, 0, 0)
+	time.Sleep(1500 * time.Millisecond) // (the waits are half a second and more by now)
+	from := time.Now()
+	k.say(1, 0)
+	k.elect(1, 2, 1, 2)
+	r := <-one
+	r.took = time.Since(from)
+	st.within(t, r, 200*time.Millisecond)
+	if at, _ := g.homeNow(); at != 1 {
+		t.Fatalf("home %d", at)
+	}
+}
+
+// Why: a node that refuses the question names nobody, and one that never does otherwise has no
+// leader to name: it is not asked for as long as an append is late.
+func TestModelNodesThatRefuseToSayWhomTheyFollowAreNotAskedOnAndOn(t *testing.T) {
+	k := newFollowers(t, 2)
+	for _, f := range k.nodes {
+		f.set(func(f *follower) { f.refuses, f.slow = true, 600*time.Millisecond })
+	}
+	cl, err := Connect([]string{"tcp://" + k.nodes[0].addr, "tcp://" + k.nodes[1].addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if r := <-sends(t, cl, &gate{}, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if n := k.asked(); n == 0 || n > 4 {
+		t.Fatalf("asked %d times", n)
+	}
+	if len(k.nodes[0].got()) != 1 || len(k.nodes[1].got()) != 0 {
+		t.Fatalf("sent %v and %v", k.nodes[0].got(), k.nodes[1].got())
+	}
+}
+
+// Why: nodes with no one leader say nothing of one: clients do as they did, and do not ask again
+// and again. Once the nodes do name one (an upgrade), what waits there moves.
+func TestModelNodesThatSayNothingOfALeaderAreNotAskedAndKeepTheirAppends(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	for _, f := range k.nodes {
+		f.set(func(f *follower) { f.follows = nil })
+	}
+	cl, g := k.connect(), &gate{}
+	asked := k.asked()
+	k.slow(0, 600*time.Millisecond)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if at, n := g.homeNow(); at != 0 || n != 0 || k.asked() != asked {
+		t.Fatalf("home %d, the %dth, asked %d times", at, n, k.asked()-asked)
+	}
+	if len(k.nodes[1].got())+len(k.nodes[2].got()) != 0 {
+		t.Fatal("sent elsewhere")
+	}
+	cl.follow.nothing.Store(clock() - int64(leaderless)) // (10 s later)
+	k.elect(1, 2, 1, 2)
+	k.freeze(0)
+	g = &gate{} // (the one before is looked after when its 10 s are over)
+	st.within(t, <-sends(t, cl, g, 0, 1, 0), 200*time.Millisecond)
+	if at, _ := g.homeNow(); at != 1 {
+		t.Fatalf("home %d", at)
+	}
+}
+
+// Why: a refusal says that nothing of the batch is stored, which an attempt left behind at a silent
+// home may belie: told so, a producer would store its events twice.
+func TestModelARefusalWhereTheHomeWentSilentIsAnOutcomeUnknown(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	cl.RPCTimeout = 500 * time.Millisecond
+	k.freeze(0)
+	k.elect(1, 2, 1, 2)
+	k.say(1, 4)
+	one := sends(t, cl, g, 0, 0, 0)
+	time.Sleep(200 * time.Millisecond)
+	k.elect(2, 3, 2) // (a home come to later is not sent what was refused)
+	r := <-one
+	if !errors.Is(r.err, ErrOutcomeUnknown) || errors.Is(r.err, ErrRefused) || !fenced(r.err) {
+		t.Fatal(r.err)
+	}
+	if r.took < 480*time.Millisecond {
+		t.Fatalf("not waited for: %v", r.took)
+	}
+	if len(k.nodes[2].got()) != 0 {
+		t.Fatal("sent again once refused")
+	}
+	// (and with no other attempt out it is a refusal)
+	if at, _ := g.homeNow(); at != 2 {
+		t.Fatalf("home %d", at)
+	}
+	k.say(2, 4)
+	if r := <-sends(t, cl, g, 0, 0, 1); !errors.Is(r.err, ErrRefused) {
+		t.Fatal(r.err)
+	}
+}
+
+// Why: a home that refused the dial was sent nothing: a refusal after it is one, not an outcome
+// unknown, or the producer would lose events it may send again.
+func TestModelARefusalAfterADialRefusedIsARefusal(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(1), &gate{}
+	k.nodes[0].kill()
+	k.say(1, 2)
+	if r := <-sends(t, cl, g, 0, 0, 0); !errors.Is(r.err, ErrRefused) {
+		t.Fatal(r.err)
+	}
+}
+
+// Why: an earlier attempt still counts: the home left answers late that it stored the batch, and
+// the new one does not answer.
+func TestModelAnAnswerThatComesLateFromTheHomeLeftCounts(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl, g := k.connect(), &gate{}
+	k.freeze(0)
+	k.slow(1, time.Minute)
+	k.elect(1, 2, 1, 2)
+	one := sends(t, cl, g, 0, 0, 0)
+	eventually(t, "not moved", func() bool { return len(k.nodes[1].got()) == 1 })
+	from := time.Now()
+	k.unfreeze(0)
+	r := <-one
+	r.took = time.Since(from)
+	st.within(t, r, 40*time.Millisecond)
+}
+
+// Why: what a home answers without an outcome is that batch's to take elsewhere, and the node that
+// then takes it is not the home.
+func TestModelAnAnswerWithoutAnOutcomeTakesThatBatchOnAndLeavesTheHome(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.say(0, 3)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if at, _ := g.homeNow(); at != 0 || len(k.nodes[0].got()) != 1 || len(k.nodes[1].got()) != 1 {
+		t.Fatalf("home %d, sent %v and %v", at, k.nodes[0].got(), k.nodes[1].got())
+	}
+	k.say(0, 0)
+	if r := <-sends(t, cl, g, 0, 0, 1); r.err != nil || len(k.nodes[0].got()) != 2 {
+		t.Fatalf("%v: the next went elsewhere", r.err)
+	}
+}
+
+// Why: a home that is heard while it takes longer than the timeout over a batch is at work: that
+// batch goes on to another node, and the producer's others stay; its connection too, which a read
+// given up on, or refused, must not close either.
+func TestModelAHomeThatIsHeardIsNotLeftForABatchThatTimedOut(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	cl.RPCTimeout = 300 * time.Millisecond
+	c := cl.at(0).open()
+	k.slow(0, time.Minute)
+	one := sends(t, cl, g, 0, 0, 0)
+	if _, err := cl.call(context.Background(), 0, kindControl, []byte(`{"op":"nodes","stream":"other"}`)); err == nil {
+		t.Fatal("not refused")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := cl.call(ctx, 0, kindAppend, encodeAppend(1, mustBatch(t))); err == nil {
+		t.Fatal("answered")
+	}
+	if r := <-one; r.err != nil || r.took < 290*time.Millisecond {
+		t.Fatalf("%v in %v", r.err, r.took)
+	}
+	if at, _ := g.homeNow(); at != 0 || cl.at(0).open() != c {
+		t.Fatalf("home %d, or its connection closed", at)
+	}
+}
+
+func mustBatch(t *testing.T) []byte {
+	b, err := encodeBatch(logID{"s", "w9", 1}, 0, []pending{{payload: []byte("x")}}, Uncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// Why: a client of one node has nobody else to ask, and its appends nowhere to go: they are sent
+// again there once it is back, and told unknown at their deadline.
+func TestModelAClientOfOneNodeAsksNobody(t *testing.T) {
+	k := newFollowers(t, 1)
+	cl, g := k.connect(), &gate{}
+	cl.AppendDeadline = 500 * time.Millisecond
+	asked := k.asked()
+	k.slow(0, 200*time.Millisecond)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || k.asked() != asked {
+		t.Fatalf("%v, asked %d times", r.err, k.asked()-asked)
+	}
+	k.nodes[0].kill()
+	one := sends(t, cl, g, 0, 0, 1)
+	time.Sleep(100 * time.Millisecond)
+	k.nodes[0].listen()
+	if r := <-one; r.err != nil {
+		t.Fatal(r.err)
+	}
+	k.nodes[0].kill()
+	if r := <-sends(t, cl, g, 0, 0, 2); r.err == nil || r.took < 450*time.Millisecond || r.took > 1200*time.Millisecond {
+		t.Fatalf("%v after %v", r.err, r.took)
+	}
+}
+
+// Why: a client that is closed tells every append, wherever it waits, and starts no more.
+func TestModelAClientClosedTellsItsAppends(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		k := newFollowers(t, 2)
+		cl, g := k.connect(), &gate{}
+		for i, f := range k.nodes {
+			k.freeze(i)
+			if dead {
+				f.kill()
+			}
+		}
+		var out []chan told
+		for seq := range uint64(4) {
+			out = append(out, sends(t, cl, g, 0, 0, seq))
+		}
+		time.Sleep(120 * time.Millisecond)
+		cl.Close()
+		for _, o := range out {
+			select {
+			case r := <-o:
+				if r.err == nil || errors.Is(r.err, ErrRefused) {
+					t.Fatal(r.err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("dead %v: not told", dead)
+			}
+		}
+	}
+}
+
+// Why: where nodes name their leader a producer starts at the node they list first, whatever its
+// writer; asked by one node after 25 ms if another does not answer; and its batches go where its
+// appends moved, a batch held meanwhile too.
+func TestModelAProducerStartsAtTheNodeListedFirstAndGoesOnWhereItsAppendsMoved(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl := k.connect()
+	ctx := context.Background()
+	for w := range 8 {
+		p := cl.Producer("s", fmt.Sprintf("w%d", w))
+		p.Send(0, nil, []byte("x"))
+		if err := p.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(k.nodes[0].got()) != 8 {
+		t.Fatalf("node 0 got %v", k.nodes[0].got())
+	}
+	p := cl.Producer("s", "w8")
+	k.freeze(cl.preferred("s"))
+	from := time.Now()
+	node, _, err := cl.whereIs(ctx, "s", cl.preferred("s"))
+	st.within(t, told{err, time.Since(from)}, 60*time.Millisecond)
+	if node == cl.preferred("s") || time.Since(from) < 25*time.Millisecond {
+		t.Fatalf("node %d after %v", node, time.Since(from))
+	}
+	k.unfreeze(cl.preferred("s"))
+	for i := range 3 {
+		if i == 1 {
+			k.freeze(0)
+			k.elect(1, 2, 1, 2)
+		}
+		for range 5 {
+			p.Send(0, nil, []byte("x"))
+			if err := p.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		from := time.Now()
+		err := p.Sync(ctx)
+		st.within(t, told{err, time.Since(from)}, 200*time.Millisecond)
+	}
+	var its []uint64
+	for _, b := range k.nodes[1].got() {
+		if b[0] == 8 {
+			its = append(its, b[1])
+		}
+	}
+	if len(its) == 0 || its[0] != 5 || !slices.IsSorted(its) {
+		t.Fatalf("the leader got batches from %v", its)
+	}
+}
+
+// Why: a producer goes on in a new epoch after a refusal, and the batches of the old one are told
+// refused already: a home that moves must not send them again.
+func TestModelBatchesPastARefusedOneDoNotMove(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.slow(0, time.Minute)
+	for seq := range uint64(3) {
+		sends(t, cl, g, 0, 0, seq)
+	}
+	g.mu.Lock()
+	g.epoch++
+	g.busy = 0
+	g.forget()
+	g.next(cl)
+	g.flush(cl)
+	g.mu.Unlock()
+	if r := <-sends(t, cl, g, 0, 1, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	if got := k.nodes[1].got(); !slices.Equal(got, seqs(1, 1)) {
+		t.Fatalf("sent %v", got)
+	}
+}
+
+// Why: a batch sent again at its deadline is the oldest still: a move sends it first.
+func TestModelTheOldestBatchSentAgainMovesFirst(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.slow(0, time.Minute)
+	for _, seq := range []uint64{1, 2, 0} { // (0 was sent, told unknown, and is sent again)
+		sends(t, cl, g, 0, 0, seq)
+	}
+	g.mu.Lock()
+	g.oldest()
+	g.next(cl)
+	g.flush(cl)
+	g.mu.Unlock()
+	eventually(t, "not sent", func() bool { return len(k.nodes[1].got()) == 3 })
+	if got := k.nodes[1].got(); !slices.Equal(got, seqs(0, 3)) {
+		t.Fatalf("sent %v", got)
+	}
+}
+
+// Why: a client is given some of the nodes, or knows one by another address than the others do:
+// nodes are told apart by their ids, and a leader it was not given is learnt and followed.
+func TestModelALeaderIsKnownByItsIdAndOneNeverHeardOfIsLearnt(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl, err := Connect([]string{"tcp://" + k.nodes[0].addr, "tcp://" + k.nodes[1].addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	for i := range 2 { // (each says its own id)
+		if _, ok := cl.ask(i, []byte(`{"op":"nodes","stream":"s"}`)); !ok {
+			t.Fatal("no answer")
+		}
+	}
+	if cl.count() != 3 {
+		t.Fatalf("%d nodes", cl.count())
+	}
+	if _, err := cl.link(context.Background(), 2, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range k.nodes {
+		f.set(func(f *follower) { f.alias = true })
+	}
+	if s, _ := cl.ask(1, []byte(`{"op":"nodes","stream":"s"}`)); s == nil || s.leader != 0 {
+		t.Fatalf("follows %v: a second address of node 0 is node 0", s)
+	}
+	g := &gate{}
+	k.freeze(0)
+	k.elect(2, 2, 1, 2)
+	st.within(t, <-sends(t, cl, g, 0, 0, 0), 200*time.Millisecond)
+	if at, _ := g.homeNow(); at != 2 || len(k.nodes[2].got()) != 1 {
+		t.Fatalf("home %d", at)
+	}
+	if len(cl.addrs) != 2 || cl.preferred("s") > 1 {
+		t.Fatal("the nodes that reads go to changed")
+	}
+	id, gone := uint32(10), uint32(99)
+	for _, c := range []struct {
+		r    controlResp
+		want *said
+	}{
+		{controlResp{Nodes: []member{{ID: 10}}}, nil},
+		{controlResp{Nodes: []member{{ID: 10}}, Follows: &follows{&id, 4}}, &said{0, 4}},
+		{controlResp{Nodes: []member{{ID: 10}}, Follows: &follows{nil, 5}}, &said{nobody, 5}},
+		{controlResp{Nodes: []member{{ID: 10}}, Follows: &follows{&gone, 6}}, &said{nobody, 6}},
+		{controlResp{Nodes: []member{{ID: 10}, {ID: 99, Addr: "no address"}}, Follows: &follows{&gone, 7}}, &said{nobody, 7}},
+	} {
+		if got := cl.whom(0, c.r); (got == nil) != (c.want == nil) || got != nil && *got != *c.want {
+			t.Fatalf("%+v: %v, want %v", c.r, got, c.want)
+		}
+	}
+}
+
+// Why: in a rolling upgrade some nodes name a leader and some do not: as long as one does, homes
+// move. With none, clients do as they did.
+func TestModelNodesHaveNoLeaderOnlyWhileNoneOfThemNamesOne(t *testing.T) {
+	cl := &Client{}
+	is := func(leads, unasked bool) {
+		t.Helper()
+		if cl.leads() != leads || cl.unasked() > 0 != unasked {
+			t.Fatalf("leads %v, not asked %v", cl.leads(), cl.unasked())
+		}
+	}
+	ago := func(at *atomic.Int64, s int64) { at.Store(clock() - s*int64(time.Second)) }
+	is(false, false) // (not asked yet)
+	cl.follow.heard(false)
+	is(false, true)
+	cl.follow.heard(true)
+	is(true, false)
+	cl.follow.heard(false)
+	is(true, false)
+	ago(&cl.follow.names, 11)
+	is(false, true)
+	ago(&cl.follow.names, 40)
+	ago(&cl.follow.nothing, 11)
+	is(false, false)
+	ago(&cl.follow.nothing, 41)
+	is(true, false) // (it was the last to answer)
+}
+
+// Why: the question goes with the client's token, which may ask of the append's own stream alone.
+func TestPropsTheStreamOfAnAppendIsItsBatchs(t *testing.T) {
+	whole := encodeAppend(2, mustBatch(t))
+	if s := streamOf(whole); s != "s" {
+		t.Fatalf("stream %q", s)
+	}
+	for n := range len(whole) {
+		if s := streamOf(whole[:n]); s != "" && s != "s" {
+			t.Fatalf("cut at %d: %q", n, s)
+		}
+	}
+}
+
+// Why: one node fails while producers send, and the others elect a leader a while later. No batch
+// waits long past that; every node was sent each producer's batches in their order; and a home that
+// works is never left (the Follow model's Ends and Once, at the code).
+func TestPropsNoAppendWaitsLongForAFailedNodeAndNoneLeavesOneThatWorks(t *testing.T) {
+	seeds := uint64(12)
+	if testing.Short() {
+		seeds = 3
+	}
+	for seed := range seeds {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			r := rand.New(rand.NewPCG(seed, 5))
+			n := 3 + r.IntN(3)
+			k, st := newFollowers(t, n), watchStalls(t)
+			cl := k.connect()
+			fault, fails := seed%3, r.IntN(n)
+			if seed%2 == 0 {
+				fails = 0
+			}
+			slow := time.Duration(r.IntN(30)) * time.Millisecond
+			elected := time.Duration(r.IntN(150)) * time.Millisecond
+			at := time.Duration(5+r.IntN(200)) * time.Millisecond
+			for i := range n {
+				k.slow(i, slow)
+			}
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				time.Sleep(at)
+				switch fault {
+				case 0:
+					k.freeze(fails)
+				case 1:
+					k.nodes[fails].kill()
+				case 2: // (cut off)
+					k.slow(fails, time.Minute)
+					if fails != 0 {
+						k.elect(nobody, 1, fails)
+					}
+				}
+				if fails == 0 {
+					time.Sleep(elected)
+					var up []int
+					for i := 1; i < n; i++ {
+						up = append(up, i)
+					}
+					k.elect(1, 2, up...)
+				}
+			})
+			for w := range uint64(1 + r.IntN(5)) {
+				first := r.IntN(n)
+				wg.Go(func() {
+					g := &gate{}
+					var out []chan told
+					for seq := range uint64(40) {
+						out = append(out, sends(t, cl, g, first, w, seq))
+						time.Sleep(10 * time.Millisecond)
+					}
+					for _, o := range out {
+						// (50 to be late, 25 to be silent, a round more, and the election)
+						got, most := <-o, 200*time.Millisecond+slow+elected
+						if most += 6 * time.Duration(st.worst.Load()); got.err != nil || got.took > most {
+							t.Errorf("%v in %v, want at most %v", got.err, got.took, most)
+						}
+					}
+					if home, _ := g.homeNow(); first != fails && home != first {
+						t.Errorf("left node %d, which works, for %d", first, home)
+					}
+				})
+			}
+			wg.Wait()
+			for i, f := range k.nodes {
+				last := map[uint64]uint64{}
+				for _, b := range f.got() {
+					// (a home come to is sent all that waits, then what follows, with no gap)
+					if was, ok := last[b[0]]; ok && b[1] != was+1 {
+						t.Errorf("node %d, producer %d: %d after %d", i, b[0], b[1], was)
+					}
+					last[b[0]] = b[1]
+				}
+			}
+		})
+	}
+}
+
+// Why: moves back and forth, many of them: every append is told once, stored, and nothing
+// deadlocks or races (go test -race); no number of moves is the last.
+func TestModelAppendsAreToldOnceWhileTheLeaderMoves(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl := k.connect()
+	cl.RPCTimeout = 300 * time.Millisecond
+	stop := make(chan struct{})
+	var mover, wg sync.WaitGroup
+	mover.Go(func() {
+		for term := uint64(2); ; term++ {
+			select {
+			case <-stop:
+				for i := range 3 {
+					k.unfreeze(i)
+				}
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+			leader := int(term % 3)
+			k.unfreeze(leader)
+			k.elect(leader, term, 0, 1, 2)
+			k.freeze((leader + 2) % 3) // (the leader before)
+		}
+	})
+	var stored atomic.Int32
+	for w := range uint64(6) {
+		wg.Go(func() {
+			g := &gate{}
+			var out []chan told
+			for seq := range uint64(300) {
+				out = append(out, sends(t, cl, g, int(w%3), w, seq))
+				time.Sleep(5 * time.Millisecond)
+			}
+			for _, o := range out {
+				if r := <-o; r.err != nil {
+					t.Error(r.err)
+				}
+				stored.Add(1)
+			}
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if g.busy != 0 || len(g.out) != 0 {
+				t.Errorf("%d unanswered, %d waited for", g.busy, len(g.out))
+			}
+		})
+	}
+	wg.Wait()
+	close(stop)
+	mover.Wait()
+	if stored.Load() != 6*300 {
+		t.Fatalf("%d told", stored.Load())
+	}
+}
