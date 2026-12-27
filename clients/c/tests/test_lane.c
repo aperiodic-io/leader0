@@ -64,6 +64,48 @@ static void model_a_node_that_lists_nodes_without_end(void) {
     l0_close(c);
 }
 
+/* whom node 0 follows by an answer that lists node `id` alone, at 10.0.x.y, as the leader */
+static follow_said named_at(l0_client *c, int id, int moves) {
+    char t[200];
+    jdoc d;
+    follow_said s;
+    int64_t first;
+    snprintf(t, sizeof t,
+             "{\"op\":\"nodes\",\"nodes\":[{\"id\":%d,\"addr\":\"tcp://10.0.%d.%d:7000\"}],"
+             "\"follows\":{\"leader\":%d,\"term\":%d}}",
+             id, moves / 200, moves % 200 + 1, id, moves + 1);
+    REQUIRE(json_parse(t, strlen(t), &d));
+    CHECK(whom(c, 0, &d, &s, &first));
+    json_free(&d);
+    snprintf(t, sizeof t, "tcp://10.0.%d.%d:7000", moves / 200, moves % 200 + 1);
+    CHECK(s.leader < 0 || !strcmp(c->addrs[s.leader], t));
+    return s;
+}
+
+/* Why: nodes that come back at new addresses, as those of a cluster that is redeployed do, must not
+ * use up what a client may learn in its life: it would follow no leader ever after. */
+static void model_nodes_that_move_are_followed_for_good(void) {
+    l0_client *c = lane_client();
+    REQUIRE(c);
+    c->nodes[1].has_id = true; /* (node 8 is one that the client was given, until it moves) */
+    c->nodes[1].id = 8;
+    for (int i = 0; i < 1000; i++) CHECK(named_at(c, 8 + i % 2, i).leader >= (int64_t)c->n);
+    CHECK(c->all == c->n + LEARNT_MAX);
+    for (size_t i = 0; i < c->n; i++) CHECK(!strcmp(c->addrs[i], lane_nodes[i]));
+    l0_close(c);
+}
+
+/* Why: a leader that there is no room to learn is one all the same: a home that names it follows
+ * somebody, and is not left as one that names nobody is. */
+static void model_a_leader_there_is_no_room_for_is_not_nobody(void) {
+    l0_client *c = lane_client();
+    REQUIRE(c);
+    for (int i = 0; i < (int)LEARNT_MAX; i++) CHECK(named_at(c, 100 + i, i).leader == (int64_t)c->n + i);
+    CHECK(named_at(c, 9, 500).leader == SAYS_NOTHING && c->all == c->n + LEARNT_MAX);
+    CHECK(named_at(c, 100, 501).leader == (int64_t)c->n);
+    l0_close(c);
+}
+
 /* Why: with no memory to learn the leader that a home names, its answer is none: read as one that
  * names nobody, a home that works would be left. */
 static void model_no_memory_to_learn_a_leader_is_not_nobody(void) {
@@ -179,6 +221,8 @@ int main(void) {
     printf("test_lane: seed 0x%" PRIx64 "\n", rng);
     model_no_memory_to_learn_a_leader_is_not_nobody();
     model_a_node_that_lists_nodes_without_end();
+    model_nodes_that_move_are_followed_for_good();
+    model_a_leader_there_is_no_room_for_is_not_nobody();
     model_a_late_answer_is_of_the_attempt_it_names();
     model_a_connection_that_owes_an_answer();
     model_a_silent_node_where_none_leads_is_left_once_waited_for();

@@ -649,9 +649,28 @@ static bool learn(l0_client *c, const char *addr) {
     return true;
 }
 
-/* Where the node m of node i's answer is here (*at; -1: it names no address that reads), learnt if
- * it is new. By its id: a node may be known here by another address than the others have. One that is
- * not connected there may have moved, and is looked for at the address it has now. False: no memory. */
+/* A node that moved, with no room to learn one more: at its new address in a place that it was learnt
+ * at before (-1: it has none). Whoever sends to that place means this node. False: no memory. */
+static bool moves(l0_client *c, uint64_t id, const char *addr, int64_t *at) {
+    for (size_t k = c->n; k < c->all && *at < 0; k++)
+        if (c->nodes[k].id == id && !c->nodes[k].up) *at = (int64_t)k;
+    if (*at < 0) return true;
+    struct node *x = &c->nodes[*at];
+    char *a = strdup(addr);
+    if (!a) return false;
+    free(c->addrs[*at]);
+    c->addrs[*at] = a;
+    if (x->lane && x->lane->state != UP) { /* (a dial of where it was) */
+        conn_free(x->lane);
+        x->lane = NULL;
+    }
+    return true;
+}
+
+/* Where the node m of node i's answer is here (*at; -1: it names no address that reads, or there is no
+ * room for it), learnt if it is new. By its id: a node may be known here by another address than the
+ * others have. One that is not connected there may have moved, and is looked for at the address it has
+ * now. False: no memory. */
 static bool member_at(l0_client *c, size_t i, const jval *m, int64_t *at) {
     const char *a = json_str(json_get(m, "addr"));
     char h[256], port[16];
@@ -671,9 +690,10 @@ static bool member_at(l0_client *c, size_t i, const jval *m, int64_t *at) {
 #ifndef LEADER0_TLS
         if (tls) return true;
 #endif
-        if (c->all >= c->n + LEARNT_MAX) return true;
-        if (!learn(c, a)) return false;
-        *at = (int64_t)c->all - 1;
+        bool room = c->all < c->n + LEARNT_MAX;
+        if (room ? !learn(c, a) : !moves(c, id, a, at)) return false;
+        if (room) *at = (int64_t)c->all - 1;
+        if (*at < 0) return true;
     }
     for (size_t k = 0; k < c->all; k++)
         if (c->nodes[k].id == id) c->nodes[k].has_id = false;
@@ -696,7 +716,8 @@ static bool whom(l0_client *c, size_t i, const jdoc *d, follow_said *s, int64_t 
         int64_t at;
         if (!member_at(c, i, &ns->kids[k], &at)) return false;
         if (k == 0) *first = at;
-        if (led && json_u64(json_get(&ns->kids[k], "id"), &id) && id == leader) s->leader = at;
+        if (led && json_u64(json_get(&ns->kids[k], "id"), &id) && id == leader)
+            s->leader = at < 0 ? SAYS_NOTHING : at; /* (it follows one, whom this client cannot reach) */
     }
     return true;
 }
