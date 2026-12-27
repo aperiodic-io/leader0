@@ -204,6 +204,10 @@ type conn struct {
 	out     int
 	// the frames read of it so far
 	heard atomic.Uint64
+	// since when a request has waited on it, none before (zero: none waits), and how long some did
+	// before that: since the last frame read (mu held)
+	waits  time.Time
+	waited time.Duration
 }
 
 // request is a request unanswered: what takes its answer (the node's frame, or the error of its
@@ -376,6 +380,7 @@ func (c *conn) expire(timer *time.Timer) {
 			c.armed = r.deadline
 		}
 	}
+	c.rests()
 	if !c.armed.IsZero() {
 		timer.Reset(c.armed.Sub(now))
 	}
@@ -412,6 +417,10 @@ func (c *conn) readLoop() {
 		c.mu.Lock()
 		r, call := c.pending[id]
 		delete(c.pending, id)
+		c.waits, c.waited = time.Time{}, 0
+		if len(c.pending) > 0 {
+			c.waits = time.Now()
+		}
 		var feed chan frame
 		if !call {
 			feed = c.feeds[id]
@@ -480,6 +489,9 @@ func (c *conn) begin(kind byte, body []byte, d time.Time, answer func(frame, err
 	}
 	id := c.nextID
 	c.nextID++
+	if c.waits.IsZero() {
+		c.waits = time.Now()
+	}
 	c.pending[id] = request{answer, d}
 	if !d.IsZero() && (c.armed.IsZero() || d.Before(c.armed)) {
 		c.armed, c.rearm = d, true
@@ -500,7 +512,27 @@ func (c *conn) queue(kind byte, id uint64, body []byte, d time.Time) {
 func (c *conn) forget(id uint64) {
 	c.mu.Lock()
 	delete(c.pending, id)
+	c.rests()
 	c.mu.Unlock()
+}
+
+// rests counts how long requests waited in vain, once none does (c.mu held).
+func (c *conn) rests() {
+	if len(c.pending) == 0 && !c.waits.IsZero() {
+		c.waited += time.Since(c.waits)
+		c.waits = time.Time{}
+	}
+}
+
+// mute is whether c said nothing for `d` in which requests waited on it, however short each did.
+func (c *conn) mute(d time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	waited := c.waited
+	if !c.waits.IsZero() {
+		waited += time.Since(c.waits)
+	}
+	return waited >= d
 }
 
 // send queues one frame on id, as a feed's change.
@@ -695,9 +727,9 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	}
 	heard := c.heard.Load()
 	f, err := c.call(ctx, d, kind, body)
-	// (where nodes name their leader, producers' home may be here: one that is heard, or had not its
-	// whole time, keeps its connection)
-	if err != nil && (!cl.leads() || c.silent(heard, full)) {
+	// (where nodes name their leader, producers' home may be here: one that is heard, or was not
+	// waited on for a whole time, keeps its connection)
+	if err != nil && (!cl.leads() || c.silent(heard, full) || c.mute(cl.rpcTimeout())) {
 		cl.drop(i, c, err)
 	}
 	return f, err
@@ -975,7 +1007,7 @@ var ErrStillInFlight = errors.New("leader0: append outcome unknown so far, sent 
 // Refused after an attempt whose outcome was unknown, its error is ErrOutcomeUnknown: that
 // attempt may have stored it (the Pipeline model's `unsure`).
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
-	return cl.appendQueued(ctx, time.Now(), preferred, cl.from(preferred%len(cl.addrs)), batch, copies, nil)
+	return cl.appendQueued(ctx, time.Now(), preferred, cl.from(preferred%len(cl.addrs)), batch, copies, nil, nil)
 }
 
 // tries is an append's attempts so far: how many, whether one may have stored it (answered
@@ -1030,8 +1062,9 @@ func (cl *Client) after(preferred, sentTo int) int {
 
 // appendQueued is append, begun at `start`, its first attempt at node `at` (the preferred one, or
 // the one in its place), answered already (queueNow) unless first is nil. Where nodes name their
-// leader it goes on to the next node, among those learnt too, and takes no other append there.
-func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, at int, batch []byte, copies byte, first *answer) error {
+// leader it goes on to the next node, among those learnt too, and takes no other append there: one
+// that is `free` (nil: any), until that errs; and an old node is passed over, unless all are.
+func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, at int, batch []byte, copies byte, first *answer, free func(node int) (bool, error)) error {
 	ctx, cancel := context.WithDeadline(ctx, start.Add(cl.appendDeadline()))
 	defer cancel()
 	body := encodeAppend(copies, batch)
@@ -1042,6 +1075,7 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 	if leads {
 		n = cl.count()
 	}
+	old, turn := 0, 0 // (old nodes in a row; nodes gone to or passed over)
 	for t.attempt = 1; ; t.attempt++ {
 		var f frame
 		var err error
@@ -1050,7 +1084,12 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 		} else {
 			f, err = cl.appendOnce(ctx, node, body)
 		}
-		if done, err := t.settle(f, err); done {
+		if old++; !errors.Is(err, ErrOldProtocol) {
+			old = 0
+		}
+		if leads && old > 0 && old < n {
+			t.last = err // (it was sent nothing)
+		} else if done, err := t.settle(f, err); done {
 			if err == nil && t.attempt > 1 && !leads {
 				if node == preferred%n {
 					cl.detours.Delete(preferred % n)
@@ -1062,19 +1101,26 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 			}
 			return err
 		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", t.attempt, t.last)
-		}
-		attempt := t.attempt
-		if attempt == 1 && !leads {
-			node = cl.after(preferred%n, node)
-		} else {
-			node = (node + 1) % n
-		}
-		if attempt%n == 0 {
-			select {
-			case <-time.After(backoff(attempt / n)):
-			case <-ctx.Done():
+		for next := false; !next; {
+			if ctx.Err() != nil {
+				return fmt.Errorf("leader0: append outcome unknown after %d attempts: %w", t.attempt, t.last)
+			}
+			if turn++; turn == 1 && !leads {
+				node = cl.after(preferred%n, node)
+			} else {
+				node = (node + 1) % n
+			}
+			if turn%n == 0 {
+				select {
+				case <-time.After(backoff(turn / n)):
+				case <-ctx.Done():
+				}
+			}
+			if next = !leads || free == nil; !next {
+				var err error
+				if next, err = free(node); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1793,8 +1839,10 @@ func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) 
 		g.home, g.at, g.since, g.conn = home, cl.from(home), o.start, nil
 	}
 	g.wait(o)
-	o.at, o.flying, o.attempt = g.at, 1, 1
-	if !cl.queueNow(o.at, waiter{body: o.body, to: o}) {
+	o.at, o.attempt = g.at, 1
+	if cl.queueNow(o.at, waiter{body: o.body, to: o}) {
+		o.flies(attempt{node: o.at})
+	} else {
 		// (no open link: each goes by its own goroutine, in no order: to the node that has taken one
 		// in the preferred one's place, if one has, so a busy producer leaves a node it cannot reach)
 		g.at = cl.from(g.home)

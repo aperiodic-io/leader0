@@ -338,13 +338,36 @@ type outgoing struct {
 	ch       chan error
 	start    time.Time
 	tries
-	// how many attempts are out; due: it is to be sent to the home, once that is reached
-	flying    int
+	// its attempts that are out (room: the first's); due: it is to be sent to the home, once that is
+	// reached
+	flying    []attempt
+	room      [1]attempt
 	due, done bool
 	// a refusal, told once no attempt is out that may have stored it
 	refused error
-	// ends its attempt that goes on by itself
-	stop context.CancelFunc
+	// of its attempts that go on by themselves (alone): how many began, and what ends them
+	alones uint64
+	ctx    context.Context
+	stop   context.CancelFunc
+}
+
+// attempt is one out at `node`: sent to the home counted `home`, or the home-th that goes on alone.
+type attempt struct {
+	home  uint64
+	alone bool
+	node  int
+}
+
+// flies notes an attempt out; ends, that it is no more.
+func (o *outgoing) flies(a attempt) {
+	if o.flying == nil {
+		o.flying = o.room[:0]
+	}
+	o.flying = append(o.flying, a)
+}
+
+func (o *outgoing) ends(home uint64, alone bool) {
+	o.flying = slices.DeleteFunc(o.flying, func(a attempt) bool { return a.home == home && a.alone == alone })
 }
 
 // moves is where a gate's appends go where nodes name their leader (gate.at), and those whose
@@ -360,8 +383,8 @@ type moves struct {
 	dials bool
 	rest  time.Duration
 	// how many homes in a row failed them (next), none answering an append, and the last of those
-	// they then went to
-	failed, turn int
+	// they then went to; how many in a row, up to this one, turned out to be of an old protocol
+	failed, turn, old int
 	// when one was last stored
 	stored time.Time
 	// what looks after them (watch), and when it does so next (zero: not while none waits)
@@ -403,7 +426,7 @@ func (g *gate) give(o *outgoing) {
 	g.wait(o)
 	switch {
 	case g.count == 0:
-		if first {
+		if first && g.stored.IsZero() {
 			g.at = o.node
 		}
 		g.count, g.turn, g.since = 1, g.at, o.start
@@ -413,9 +436,10 @@ func (g *gate) give(o *outgoing) {
 	g.flush(o.cl)
 }
 
-// start makes `home` the first home: the node that a node's answer lists first.
+// start makes `home` the first home: the node that a node's answer lists first. One that stored an
+// append stays (R21, rule 6).
 func (g *gate) start(cl *Client, home int) {
-	if g.count == 0 || g.at != home {
+	if g.stored.IsZero() && (g.count == 0 || g.at != home) {
 		g.move(home)
 		g.turn = home
 		g.flush(cl)
@@ -424,7 +448,7 @@ func (g *gate) start(cl *Client, home int) {
 
 // move makes node `to` the home, to be sent all that is waited for.
 func (g *gate) move(to int) {
-	g.at, g.conn, g.dials, g.rest = to, nil, false, 0
+	g.at, g.conn, g.dials, g.rest, g.old = to, nil, false, 0, 0
 	g.count++
 	g.since = time.Now()
 	for _, o := range g.out {
@@ -462,7 +486,7 @@ func (g *gate) flush(cl *Client) {
 	for _, o := range g.out {
 		if o.due {
 			o.due, o.at = false, g.at
-			o.flying++
+			o.flies(attempt{home: g.count, node: g.at})
 			o.attempt++
 			cl.enqueue(g.at, g.conn, waiter{o.body, o, g.count})
 		}
@@ -484,25 +508,31 @@ func (g *gate) dial(cl *Client, at int, count uint64, rest time.Duration) {
 		return
 	}
 	g.dials, g.rest = false, 0
+	old := 0
+	if errors.Is(err, ErrOldProtocol) {
+		old = g.old + 1
+	}
 	var back []*outgoing
 	switch {
 	case err == nil:
 		g.flush(cl)
-	case cl.leads() && cl.ctx.Err() == nil && !errors.Is(err, ErrOldProtocol):
+	case cl.leads() && cl.ctx.Err() == nil && old < cl.count():
 		g.next(cl)
+		g.old = old
 		g.flush(cl)
-	default: // (each goes on by itself, or is told)
+	default: // (each goes on by itself, or is told: every node is of an old protocol)
+		g.old = 0
 		for _, o := range g.out {
 			if o.due {
 				o.due = false
-				o.flying++
+				o.flies(attempt{home: count, node: at})
 				back = append(back, o)
 			}
 		}
 	}
 	g.mu.Unlock()
 	for _, o := range back {
-		o.take(answer{err: err}, 0)
+		o.take(answer{err: err}, count)
 	}
 }
 
@@ -511,13 +541,14 @@ func (o *outgoing) take(a answer, home uint64) {
 	g := o.g
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	o.flying--
+	o.ends(home, false)
 	if a.err == nil && a.f.kind == kindAck {
 		g.failed = 0
 	}
 	settled, err := o.settle(a.f, a.err)
 	// (the home closed its connection, or said nothing to the end of the append's time)
-	if a.gone && home == g.count && home != 0 && o.cl.leads() {
+	newest := home == g.count
+	if a.gone && newest && home != 0 && o.cl.leads() {
 		g.next(o.cl)
 		defer g.flush(o.cl)
 	}
@@ -527,9 +558,9 @@ func (o *outgoing) take(a answer, home uint64) {
 		g.finish(o, nil)
 	case settled:
 		o.refuse(err)
-	case o.flying == 0 && !o.due && o.refused == nil:
+	// (whatever older one is still out, at a silent home; an older one's end sends nothing)
+	case (newest || len(o.flying) == 0) && !o.due && o.refused == nil:
 		first := a // (its own: `a` stays off the heap)
-		o.flying++
 		o.alone(&first)
 	default:
 		o.refuse(o.refused)
@@ -543,7 +574,7 @@ func (o *outgoing) refuse(err error) {
 		return
 	}
 	o.due = false // (no attempt begins)
-	if o.flying > 0 {
+	if len(o.flying) > 0 {
 		return
 	}
 	if o.unknown && !errors.Is(err, ErrOutcomeUnknown) {
@@ -557,26 +588,55 @@ func (o *outgoing) refuse(err error) {
 	o.g.finish(o, err)
 }
 
+// errGoneOn is the end of an attempt that went on alone, and is to go no further: a later one does,
+// or the append is settled.
+var errGoneOn = errors.New("leader0: the append went on")
+
 // alone has the append go on by itself, the nodes in turn, `first` its answer at o.at (nil: none
-// yet): one attempt of it, counted in o.flying already.
+// yet): one attempt of it, in place of an earlier one such, which ends where it is out.
 func (o *outgoing) alone(first *answer) {
-	ctx, stop := context.WithCancel(o.cl.ctx)
-	o.stop = stop
-	at := o.at
+	if o.stop == nil {
+		o.ctx, o.stop = context.WithCancel(o.cl.ctx)
+	}
+	o.alones++
+	me, at := o.alones, o.at
+	o.flies(attempt{me, true, at})
 	go func() {
-		err := o.cl.appendQueued(ctx, o.start, o.node, at, o.body[1:], o.body[0], first)
-		stop()
+		err := o.cl.appendQueued(o.ctx, o.start, o.node, at, o.body[1:], o.body[0], first, func(node int) (bool, error) {
+			return o.free(me, node)
+		})
 		o.g.mu.Lock()
 		defer o.g.mu.Unlock()
-		o.flying--
+		o.ends(me, true)
 		switch {
 		case o.done:
+		case err == errGoneOn:
+			o.refuse(o.refused)
 		case errors.Is(err, ErrRefused), errors.Is(err, ErrOutcomeUnknown), errors.Is(err, ErrOldProtocol):
 			o.refuse(err)
 		default: // (stored; or its deadline, or the client's end)
 			o.g.finish(o, err)
 		}
 	}()
+}
+
+// free has the me-th attempt alone go to `node`, unless another is out there: false.
+func (o *outgoing) free(me uint64, node int) (bool, error) {
+	o.g.mu.Lock()
+	defer o.g.mu.Unlock()
+	if o.done || o.refused != nil || o.alones != me {
+		return false, errGoneOn
+	}
+	mine := 0
+	for i, a := range o.flying {
+		if a.alone && a.home == me {
+			mine = i
+		} else if a.node == node {
+			return false, nil
+		}
+	}
+	o.flying[mine].node = node
+	return true, nil
 }
 
 // finish tells o's outcome, and lets go of it.

@@ -158,6 +158,8 @@ type follower struct {
 	// whom it follows (nil: it says nothing of a leader), or it refuses to say
 	follows *said
 	refuses bool
+	// its hello says a protocol no client speaks any more
+	old bool
 	// it knows the others by a second address of theirs
 	alias bool
 	// it answers an append this much later, and with this
@@ -274,6 +276,9 @@ func (f *follower) serve(c net.Conn) {
 func (f *follower) answer(kind byte, body []byte) (byte, []byte, time.Duration) {
 	switch kind {
 	case kindHello:
+		if f.old {
+			return kindAck, nil, 0
+		}
 		return kindAck, binary.LittleEndian.AppendUint32(nil, peerProtocol), 0
 	case kindControl:
 		f.asked++
@@ -1031,49 +1036,6 @@ func TestModelAProducerStartsAtTheNodeListedFirstAndGoesOnWhereItsAppendsMoved(t
 	}
 }
 
-// Why: a producer goes on in a new epoch after a refusal, and the batches of the old one are told
-// refused already: a home that moves must not send them again.
-func TestModelBatchesPastARefusedOneDoNotMove(t *testing.T) {
-	k := newFollowers(t, 3)
-	cl, g := k.connect(), &gate{}
-	k.slow(0, time.Minute)
-	for seq := range uint64(3) {
-		sends(t, cl, g, 0, 0, seq)
-	}
-	g.mu.Lock()
-	g.epoch++
-	g.busy = 0
-	g.forget()
-	g.next(cl)
-	g.flush(cl)
-	g.mu.Unlock()
-	if r := <-sends(t, cl, g, 0, 1, 0); r.err != nil {
-		t.Fatal(r.err)
-	}
-	if got := k.nodes[1].got(); !slices.Equal(got, seqs(1, 1)) {
-		t.Fatalf("sent %v", got)
-	}
-}
-
-// Why: a batch sent again at its deadline is the oldest still: a move sends it first.
-func TestModelTheOldestBatchSentAgainMovesFirst(t *testing.T) {
-	k := newFollowers(t, 3)
-	cl, g := k.connect(), &gate{}
-	k.slow(0, time.Minute)
-	for _, seq := range []uint64{1, 2, 0} { // (0 was sent, told unknown, and is sent again)
-		sends(t, cl, g, 0, 0, seq)
-	}
-	g.mu.Lock()
-	g.oldest()
-	g.next(cl)
-	g.flush(cl)
-	g.mu.Unlock()
-	eventually(t, "not sent", func() bool { return len(k.nodes[1].got()) == 3 })
-	if got := k.nodes[1].got(); !slices.Equal(got, seqs(0, 3)) {
-		t.Fatalf("sent %v", got)
-	}
-}
-
 // Why: a client is given some of the nodes, or knows one by another address than the others do:
 // nodes are told apart by their ids, and a leader it was not given is learnt and followed.
 func TestModelALeaderIsKnownByItsIdAndOneNeverHeardOfIsLearnt(t *testing.T) {
@@ -1302,5 +1264,310 @@ func TestModelAppendsAreToldOnceWhileTheLeaderMoves(t *testing.T) {
 	mover.Wait()
 	if stored.Load() != 6*300 {
 		t.Fatalf("%d told", stored.Load())
+	}
+}
+
+// Why: an attempt that ends without an outcome while an older one is out at a silent home must not
+// wait that one out: the batch goes on at once, to a node it is not out at.
+func TestModelABatchGoesOnWhileAnOlderAttemptIsOutAtASilentHome(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	cl, g := k.connect(), &gate{}
+	k.freeze(0)
+	k.elect(1, 2, 1, 2)
+	k.say(1, 3)
+	st.within(t, <-sends(t, cl, g, 0, 0, 0), 200*time.Millisecond)
+	if a, b := k.nodes[1].got(), k.nodes[2].got(); len(a) != 1 || len(b) != 1 {
+		t.Fatalf("sent %v and %v", a, b)
+	}
+	// (going on by itself it is out at a silent node, 1, as its next home, 3, does not know either: it
+	// goes on from there, past node 1)
+	k = newFollowers(t, 4)
+	cl, g = k.connect(), &gate{}
+	k.say(0, 3)
+	k.freeze(1)
+	k.elect(3, 2, 2, 3)
+	k.say(3, 3)
+	st.within(t, <-sends(t, cl, g, 0, 0, 0), 300*time.Millisecond)
+	if len(k.nodes[2].got()) != 1 {
+		t.Fatal("not sent to the node left")
+	}
+	// (and that at node 1, once it ends, sends nothing beside the later one)
+	k = newFollowers(t, 4)
+	cl, g = k.connect(), &gate{}
+	k.say(0, 3)
+	k.freeze(1)
+	k.elect(2, 2, 2, 3)
+	k.say(2, 3)
+	k.slow(3, 400*time.Millisecond)
+	one := sends(t, cl, g, 0, 0, 0)
+	eventually(t, "not gone on", func() bool { return len(k.nodes[3].got()) == 1 })
+	k.nodes[1].kill()
+	if r := <-one; r.err != nil || len(k.nodes[0].got()) != 1 || len(k.nodes[2].got()) != 1 {
+		t.Fatalf("%v; sent %v and %v", r.err, k.nodes[0].got(), k.nodes[2].got())
+	}
+}
+
+// Why: an older attempt that ends while a younger one is out sends nothing: the home left closing
+// its connection would have every batch sent to one node more.
+func TestModelAnOlderAttemptThatEndsSendsNothingBesideAYoungerOne(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	k.freeze(0)
+	k.elect(1, 2, 1, 2)
+	k.slow(1, 400*time.Millisecond)
+	one := sends(t, cl, g, 0, 0, 0)
+	eventually(t, "not moved", func() bool { return len(k.nodes[1].got()) == 1 })
+	k.nodes[0].kill()
+	if r := <-one; r.err != nil || len(k.nodes[1].got()) != 1 || len(k.nodes[2].got()) != 0 {
+		t.Fatalf("%v; sent %v and %v", r.err, k.nodes[1].got(), k.nodes[2].got())
+	}
+}
+
+// Why: a node of an old protocol is one that fails, as a dead one is, while others work (a rolling
+// upgrade): its error is told once every node is one, and nothing else may have stored the batch.
+func TestModelAnOldNodeIsPassedOverUnlessAllAreOld(t *testing.T) {
+	k, st := newFollowers(t, 3), watchStalls(t)
+	old := func(i int) { k.nodes[i].set(func(f *follower) { f.old = true }) }
+	cl, g := k.connect(2), &gate{}
+	old(0)
+	old(1)
+	st.within(t, <-sends(t, cl, g, 0, 0, 0), 100*time.Millisecond)
+	if at, _ := g.homeNow(); at != 2 {
+		t.Fatalf("home %d", at)
+	}
+	old(2)
+	k.nodes[2].kill()
+	k.nodes[2].listen()
+	time.Sleep(5 * time.Millisecond)
+	r := <-sends(t, cl, g, 0, 0, 1)
+	if !errors.Is(r.err, ErrOldProtocol) || errors.Is(r.err, ErrOutcomeUnknown) || r.took > time.Second {
+		t.Fatalf("%v in %v", r.err, r.took)
+	}
+	k.nodes[1].set(func(f *follower) { f.old = false }) // (upgraded)
+	if r := <-sends(t, cl, g, 0, 0, 2); r.err != nil {
+		t.Fatal(r.err)
+	}
+	// (the home closed with the batch sent to it: it may be stored)
+	k = newFollowers(t, 2)
+	cl, g = k.connect(0), &gate{}
+	k.slow(0, time.Minute)
+	one := sends(t, cl, g, 0, 0, 0)
+	eventually(t, "not sent", func() bool { return len(k.nodes[0].got()) == 1 })
+	old(0)
+	old(1)
+	k.nodes[0].kill()
+	k.nodes[0].listen()
+	if r := <-one; !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatal(r.err)
+	}
+}
+
+// Why: a batch that goes on by itself passes over a node of an old protocol too.
+func TestModelABatchThatGoesOnPassesOverAnOldNode(t *testing.T) {
+	k := newFollowers(t, 3)
+	k.say(0, 3)
+	k.nodes[1].set(func(f *follower) { f.old = true })
+	cl, g := k.connect(0, 2), &gate{}
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || len(k.nodes[2].got()) != 1 {
+		t.Fatalf("%v; sent %v", r.err, k.nodes[2].got())
+	}
+}
+
+// Why (rule 4): once a node refused a batch, no attempt of it begins, that which goes on by itself
+// included: its outcome is told as soon as those out ended.
+func TestModelARefusedBatchGoesOnNowhere(t *testing.T) {
+	k := newFollowers(t, 4)
+	cl, g := k.connect(), &gate{}
+	k.say(0, 3)
+	k.say(1, 3)
+	k.slow(1, 300*time.Millisecond)
+	k.elect(3, 2, 2, 3)
+	k.say(3, 2)
+	r := <-sends(t, cl, g, 0, 0, 0)
+	if !errors.Is(r.err, ErrOutcomeUnknown) || len(k.nodes[3].got()) != 1 || len(k.nodes[2].got()) != 0 {
+		t.Fatalf("%v; sent %v and %v", r.err, k.nodes[3].got(), k.nodes[2].got())
+	}
+}
+
+// Why (rule 6): so does a home that stored before any node named a leader.
+func TestModelAHomeFromBeforeAnyLeaderStays(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	cl.follow.names.Store(0)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	cl.follow.heard(true)
+	g.mu.Lock()
+	g.start(cl, 1)
+	g.mu.Unlock()
+	r := <-sends(t, cl, g, 1, 0, 1)
+	if at, n := g.homeNow(); r.err != nil || at != 0 || n != 1 {
+		t.Fatalf("%v; home %d, the %d-th", r.err, at, n)
+	}
+}
+
+// Why (rule 6): a producer that no node told where its stream is asks again once an append was
+// stored. Its home, which works, stays, whatever the list says then.
+func TestModelALaterNodeListDoesNotMoveAHomeThatStored(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl := k.connect()
+	k.elect(1, 2, 1, 2)
+	k.freeze(0)
+	given, stop := context.WithCancel(context.Background())
+	stop()
+	p, ctx := cl.Producer("s", "w0"), context.Background()
+	p.Send(0, nil, []byte("x"))
+	if err := p.Flush(given); err != nil { // (it did not wait for an answer)
+		t.Fatal(err)
+	}
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	was, homes := p.gate.homeNow()
+	p.gate.mu.Lock()
+	if was == 0 || !p.unsaid {
+		t.Fatalf("home %d, told %v", was, !p.unsaid)
+	}
+	p.gate.mu.Unlock()
+	p.Send(0, nil, []byte("y"))
+	if err := p.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// (nor there and back)
+	if at, n := p.gate.homeNow(); at != was || n != homes || p.unsaid {
+		t.Fatalf("home %d, then %d, %d later (told %v)", was, at, n-homes, !p.unsaid)
+	}
+}
+
+// Why: a connection that is dead alone, its node at work, is found so by requests that each wait
+// less than the timeout too, or every read of a caller in a hurry fails there for good. Heard, it
+// stays, however many of them it fails.
+func TestModelADeadConnectionIsLetGoHoweverShortTheRequestsOnIt(t *testing.T) {
+	for _, mute := range []bool{true, false} {
+		k := newFollowers(t, 3)
+		cl := k.connect()
+		cl.RPCTimeout = 400 * time.Millisecond
+		c := cl.at(0).open()
+		if mute {
+			l, err := net.Listen("tcp", "127.0.0.1:0") // (accepted by the kernel, never answered)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			nc, err := net.Dial("tcp", l.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c = newConn(nc)
+			defer c.fail(net.ErrClosed)
+			cl.at(0).c.Store(c)
+		} else {
+			k.slow(0, time.Minute)
+		}
+		from := time.Now()
+		for time.Since(from) < 700*time.Millisecond {
+			ctx, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			cl.call(ctx, 0, kindAppend, encodeAppend(1, mustBatch(t)))
+			stop()
+			if !mute {
+				if _, err := cl.call(context.Background(), 0, kindControl, []byte(`{"op":"nodes","stream":"s"}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if gone := cl.at(0).c.Load() != c; gone && (!mute || time.Since(from) < 390*time.Millisecond) {
+				t.Fatalf("mute %v: let go after %v", mute, time.Since(from))
+			}
+		}
+		if mute == (cl.at(0).c.Load() == c) {
+			t.Fatalf("mute %v: let go %v", mute, !mute)
+		}
+	}
+	// (idle time is not time it was waited on)
+	k := newFollowers(t, 1)
+	cl := k.connect()
+	cl.RPCTimeout = 200 * time.Millisecond
+	k.slow(0, time.Minute)
+	c := cl.at(0).open()
+	for range 2 {
+		ctx, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		cl.call(ctx, 0, kindAppend, encodeAppend(1, mustBatch(t)))
+		stop()
+		time.Sleep(250 * time.Millisecond)
+	}
+	if cl.at(0).open() != c {
+		t.Fatal("let go though hardly waited on")
+	}
+}
+
+// flushes has p send `n` batches of one event, each on its way beside those before it: one of
+// another codec does not join the batch held.
+func flushes(t *testing.T, p *Producer, n int) {
+	t.Helper()
+	for range n {
+		p.SetCompression(p.codec == Uncompressed)
+		p.Send(0, nil, []byte("x"))
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Why: a producer goes on in a new epoch after a refusal, and the batches of the old one are told
+// refused already: a home that moves must not send them again.
+func TestModelAProducersRefusedEpochDoesNotMove(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl := k.connect()
+	p := cl.Producer("s", "w0")
+	k.say(0, 2)
+	k.slow(0, 200*time.Millisecond)
+	flushes(t, p, 1)
+	eventually(t, "not sent", func() bool { return len(k.nodes[0].got()) == 1 })
+	k.slow(0, time.Minute)
+	flushes(t, p, 4)
+	eventually(t, "the younger not sent", func() bool { return len(k.nodes[0].got()) >= 3 })
+	if err := p.Reaped(<-p.Oldest()); !errors.Is(err, ErrRefused) {
+		t.Fatal(err)
+	}
+	k.nodes[0].kill()
+	eventually(t, "not moved", func() bool { at, _ := p.gate.homeNow(); return at == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if got := k.nodes[1].got(); len(got) != 0 {
+		t.Fatalf("sent %v again", got)
+	}
+	k.say(0, 0)
+	flushes(t, p, 1)
+	for len(p.inFlight) > 1 {
+		p.Reaped(<-p.Oldest())
+	}
+	if err := p.Reaped(<-p.Oldest()); err != nil || !slices.Equal(k.nodes[1].got(), seqs(0, 1)) {
+		t.Fatalf("%v; sent %v", err, k.nodes[1].got())
+	}
+}
+
+// Why: a batch sent again at its deadline is its producer's oldest still: a move that sent it after
+// the younger ones would have the node take them out of order.
+func TestModelAProducersOldestBatchSentAgainMovesFirst(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl := k.connect()
+	cl.AppendDeadline = 500 * time.Millisecond
+	p := cl.Producer("s", "w0")
+	k.slow(0, time.Minute)
+	flushes(t, p, 1)
+	time.Sleep(300 * time.Millisecond)
+	flushes(t, p, 4)
+	if err := p.Reaped(<-p.Oldest()); !errors.Is(err, ErrStillInFlight) {
+		t.Fatal(err)
+	}
+	k.nodes[0].kill()
+	eventually(t, "not sent", func() bool { return len(k.nodes[1].got()) >= 4 })
+	if got := k.nodes[1].got()[:4]; !slices.Equal(got, seqs(0, 4)) {
+		t.Fatalf("sent %v", got)
+	}
+	if err := p.Sync(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
