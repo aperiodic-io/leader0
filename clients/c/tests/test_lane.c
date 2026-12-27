@@ -210,7 +210,7 @@ static reads_ reads_new(bool feed) {
         r.f = calloc(1, sizeof *r.f);
         REQUIRE(r.f && (r.f->parts = calloc(1, sizeof *r.f->parts)));
         r.f->c = r.c;
-        r.f->parts[0] = (fpart){0, r.k, 7};
+        r.f->parts[0] = (fpart){.k = r.k, .id = 7};
         r.f->n_parts = 1;
     } else {
         r.t = calloc(1, sizeof *r.t);
@@ -273,6 +273,42 @@ static void model_a_read_of_a_feed_ends_in_its_time(void) {
     }
     buf_free(&other);
     buf_free(&had);
+    buf_free(&push);
+}
+
+/* Why: a feed's events come from several nodes: one that sends without end must not keep back what the
+ * others have sent, however long the caller waits, and whichever of them it is. */
+static void model_a_node_that_sends_without_end_keeps_no_other_s_events_back(void) {
+    buf push = pushed(1, 1);
+    said = (buf){0};
+    frame_encode(&said, K_PUSH, 8, NULL, 0);
+    REQUIRE(!said.oom);
+    const int waits[] = {0, 50, 5000, -1};
+    for (int i = 0; i < 8; i++) {
+        reads_ r = reads_new(true);
+        int fd[2];
+        fpart *two = realloc(r.f->parts, 2 * sizeof *two);
+        REQUIRE(two && !socketpair(AF_UNIX, SOCK_STREAM, 0, fd) && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
+        r.f->parts = two;
+        two[1] = (fpart){.node = 1, .k = lane_conn(), .id = 7};
+        two[1].k->fd = fd[0];
+        r.f->n_parts = 2;
+        int talker = i < 4 ? r.fd : fd[1], quiet = i < 4 ? fd[1] : r.fd;
+        for (int k = 0; k < 2; k++) {
+            for (int j = 0; j < 100 * k; j++) /* (behind ones that hold nothing, too) */
+                CHECK(send(quiet, said.p, said.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)said.len);
+            CHECK(send(quiet, push.p, push.len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)push.len);
+            talks_till = now_ms() + 2000;
+            talks_on = talker;
+            uint64_t from = now_ms();
+            CHECK(reads_next(&r, waits[i % 4]) == L0_OK && r.out.n == 1);
+            CHECK(now_ms() - from < 1000);
+            talks_on = -1;
+        }
+        close(fd[1]);
+        reads_free(&r);
+    }
+    buf_free(&said);
     buf_free(&push);
 }
 
@@ -406,6 +442,7 @@ int main(void) {
     model_a_node_that_was_let_go_of_and_moved_is_found();
     model_a_turn_reads_what_had_come();
     model_a_read_of_a_feed_ends_in_its_time();
+    model_a_node_that_sends_without_end_keeps_no_other_s_events_back();
     model_a_leader_there_is_no_room_for_is_not_nobody();
     model_a_late_answer_is_of_the_attempt_it_names();
     model_a_connection_that_owes_an_answer();
