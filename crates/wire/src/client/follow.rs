@@ -109,6 +109,8 @@ struct Now {
     /// Which home this is, counted, and since when.
     count: u64,
     since: Instant,
+    /// The nodes are not asked for it before this: it has just moved twice.
+    calm: Instant,
     /// How many homes in a row failed it (`next`), none answering an append, and the last of
     /// those it then went to.
     failed: u32,
@@ -133,10 +135,10 @@ impl Now {
         self.due = 0;
     }
 
-    /// When its appends have waited `LATE`, none stored in that time.
+    /// When its appends have waited `LATE`, none stored in that time, and it may be asked for.
     fn late(&self) -> Option<Instant> {
         let first = self.out.values().next()?.since;
-        Some(first.max(self.stored) + LATE)
+        Some((first.max(self.stored) + LATE).max(self.calm))
     }
 }
 
@@ -151,6 +153,7 @@ impl Home {
             rest: None,
             count: 0,
             since: now,
+            calm: now,
             failed: 0,
             turn: at,
             next: 0,
@@ -524,6 +527,10 @@ impl Follower {
                     }
                     if let Some(to) = a.to(ms(now), ms(g.since)) {
                         let link = self.links.read()[to].clone();
+                        // (nodes that name each other: not to and fro as fast as they answer)
+                        if now < g.since.max(g.calm) + LATE {
+                            g.calm = now + LATE;
+                        }
                         g.go(to, link);
                         self.send(home, &mut g);
                         return false;
@@ -912,8 +919,12 @@ mod model_follow {
 
         /// A client that does not hedge, and has asked where a stream is.
         async fn client(&self) -> Arc<MeshClient> {
+            self.client_hedging(Duration::from_secs(3600)).await
+        }
+
+        async fn client_hedging(&self, after: Duration) -> Arc<MeshClient> {
             let mut c = MeshClient::new(self.addrs.clone(), String::new()).unwrap();
-            Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_secs(3600);
+            Arc::get_mut(&mut c).unwrap().hedge_after = after;
             c.nodes_of("s", 0).await.unwrap();
             for i in 0..self.nodes.len() {
                 let _ = c.link(i).await;
@@ -1299,6 +1310,201 @@ mod model_follow {
                 took >= Duration::from_millis(1500),
                 "not waited for: {took:?}"
             );
+        });
+    }
+
+    /// Why (rule 5): the leader an append moved to may not have its copies yet, and answers
+    /// without an outcome: the batch goes on at once, not once the silent node's timeout is over.
+    #[test]
+    fn an_append_goes_on_from_a_new_home_that_has_no_outcome_for_it() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            let home = c.new_home(0);
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            *k.nodes[1].says.lock() = Some(AckStatus::Unknown);
+            let (took, r) = start(&c, &home, 0, 0).await.await.unwrap();
+            assert_eq!((r.unwrap().node, home.node()), (2, 1));
+            assert!(took < Duration::from_millis(200), "{took:?}");
+        });
+    }
+
+    /// Why (rule 5): so it does from a node that had to be dialled first, whose own hedge, which
+    /// a client that does not hedge has far off, is not to come back.
+    #[test]
+    fn an_append_goes_on_from_a_node_just_dialled_that_has_no_outcome_for_it() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            c.links.read()[2].conn.lock().take();
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(150).await;
+            assert!(!k.sent(2).is_empty(), "went on to the node it dialled");
+            *k.nodes[1].says.lock() = None;
+            let (took, r) = one.await.unwrap();
+            assert_eq!(r.unwrap().node, 1);
+            assert!(took < Duration::from_millis(400), "{took:?}");
+        });
+    }
+
+    /// Why: a client that hedges goes on after `hedge_after` whatever a node answered: a round
+    /// without an outcome is no reason to wait longer than that while a node is silent.
+    #[test]
+    fn a_client_that_hedges_waits_no_longer_than_a_hedge_between_rounds() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client_hedging(Duration::from_millis(25)).await;
+            set(&k.nodes[0].frozen);
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(800).await;
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = None;
+            }
+            let (took, r) = one.await.unwrap();
+            r.unwrap();
+            assert!(took < Duration::from_millis(850), "{took:?}");
+        });
+    }
+
+    /// Why: the nodes a batch may go on to may all be passed over just then: they are tried
+    /// again once they are back, not once the silent node's timeout is over.
+    #[test]
+    fn an_append_with_every_other_node_down_goes_on_once_one_is_back() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client_hedging(Duration::from_millis(25)).await;
+            set(&k.nodes[0].frozen);
+            for i in [1, 2] {
+                set(&k.nodes[i].dead);
+            }
+            ms(5).await;
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(200).await;
+            for i in [1, 2] {
+                k.nodes[i].dead.store(false, Ordering::Relaxed);
+            }
+            let (took, r) = one.await.unwrap();
+            r.unwrap();
+            assert!(took < Duration::from_millis(800), "{took:?}");
+        });
+    }
+
+    /// Why: only the newest attempt's end sends a batch on: an older one's leaves it where it is
+    /// waited for, or each late answer would add to what a slow leader is sent.
+    #[test]
+    fn an_older_attempt_that_ends_without_an_outcome_sends_nothing_on() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&[0, 1, 2], 1, 2);
+            *k.nodes[0].says.lock() = Some(AckStatus::Unknown);
+            k.nodes[1].slow.store(600, Ordering::Relaxed);
+            let home = c.new_home(0);
+            let one = start(&c, &home, 0, 0).await;
+            ms(200).await;
+            assert_eq!((home.node(), k.sent(1).len()), (1, 1));
+            k.nodes[0].frozen.store(false, Ordering::Relaxed);
+            ms(200).await;
+            assert_eq!(k.sent(0).len(), 1, "answered late");
+            let (_, r) = one.await.unwrap();
+            assert_eq!((r.unwrap().node, k.sent(2).len()), (1, 0));
+        });
+    }
+
+    /// Why: a round goes over the nodes at once, however many: a wait after each would leave the
+    /// one that could store the batch unasked for seconds.
+    #[test]
+    fn a_round_beside_a_silent_node_goes_over_the_others_at_once() {
+        paused().block_on(async {
+            let k = Cluster::start(9).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&(1..9).collect::<Vec<_>>(), 1, 2);
+            for i in 1..9 {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(1_000).await;
+            let sent: Vec<_> = (1..9).map(|i| k.sent(i).len()).collect();
+            assert!(sent.iter().all(|n| (2..=10).contains(n)), "sent {sent:?}");
+            one.abort();
+        });
+    }
+
+    /// Why: a batch goes on to its stream's nodes while one of them holds it, few of many: a
+    /// round is over once those answered, not once as many answers came as the client has nodes.
+    #[test]
+    fn a_round_beside_a_silent_node_is_of_the_streams_nodes() {
+        paused().block_on(async {
+            let k = Cluster::start(12).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&(1..12).collect::<Vec<_>>(), 1, 2);
+            for i in 1..12 {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let (home, b) = (c.new_home(0), batch(0, 0));
+            let (mut flying, most) = (Flying::new(), Duration::from_secs(9));
+            let one = c.append_within(&home, &[0, 1, 2], &b, 1, None, most, false, &mut flying);
+            let _ = tokio::time::timeout(Duration::from_millis(1_000), one).await;
+            let sent = k.sent(1).len() + k.sent(2).len();
+            assert!((6..=20).contains(&sent), "sent {sent} times");
+        });
+    }
+
+    /// Why: every node but a silent one may have no outcome for a while: the batch goes round
+    /// them at the pace of any round, not as fast as they answer.
+    #[test]
+    fn nodes_with_no_outcome_are_not_sent_an_append_as_fast_as_they_answer() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(1_000).await;
+            let sent = k.sent(1).len() + k.sent(2).len();
+            assert!((6..=20).contains(&sent), "sent {sent} times");
+            one.abort();
+        });
+    }
+
+    /// Why: in an election the nodes may name each other for a while: a new leader that does not
+    /// know it yet, an old one that still names itself. All that waits is not sent to and fro as
+    /// fast as they answer.
+    #[test]
+    fn nodes_that_name_each_other_are_not_moved_between_as_fast_as_they_answer() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            *k.nodes[0].follows.lock() = (None, 2);
+            *k.nodes[1].follows.lock() = (Some(1), 1);
+            *k.nodes[2].follows.lock() = (Some(0), 2);
+            for n in &k.nodes {
+                n.slow.store(60_000, Ordering::Relaxed);
+            }
+            let home = c.new_home(0);
+            let one = start(&c, &home, 0, 0).await;
+            ms(1_000).await;
+            let sent = [0, 1, 2].map(|i| k.sent(i).len());
+            assert!(sent.iter().sum::<usize>() <= 22, "sent {sent:?}");
+            // (what it was sent may wait on a connection: its moves are counted too)
+            let moves = home.0.lock().count;
+            assert!((5..=22).contains(&moves), "{moves} moves");
+            one.abort();
         });
     }
 
