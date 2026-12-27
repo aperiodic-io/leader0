@@ -168,16 +168,51 @@ def test_r2_silence_and_closes_then_the_deadline() -> None:
         async with client(ns, append_deadline=0.5) as c:
             with pytest.raises(errors.OutcomeUnknown):
                 await c.append("s", "w", 1, 0, EV)
-        # bad acks: retried till the deadline, never sent anywhere else stored
+        # bad acks: retried till the deadline; the node may have stored it (as the Rust SDK)
         ns = await nodes(1, lambda n, k, b: [(codec.K_ACK, b"short")])
         async with client(ns, append_deadline=0.3) as c:
-            with pytest.raises(errors.NotSent):
+            with pytest.raises(errors.OutcomeUnknown):
                 await c.append("s", "w", 1, 0, EV)
         # an error answer: the node may have taken it (as the C SDK: L0_REMOTE, sent)
         ns = await nodes(1, lambda n, k, b: [(codec.K_ERROR, b"busy")])
         async with client(ns, append_deadline=0.3) as c:
             with pytest.raises(errors.OutcomeUnknown, match="busy"):
                 await c.append("s", "w", 1, 0, EV)
+
+    run(go)
+
+
+def test_what_is_out_as_the_client_closes_has_an_unknown_outcome() -> None:
+    """Why: a node took it, and may do it: "closed" has the caller do it again."""
+
+    def on(n: FakeNode, k: int, body: bytes) -> Reply:
+        if k == codec.K_CONTROL and json.loads(body)["op"] == "floor":
+            return [ctl({"op": "deleted", "epoch": 5})]
+        if k == codec.K_OWNER and b'"claim"' in body:
+            return [owner({"is": "claimed", "len": 0, "ckpt": None})]
+        return HANG
+
+    async def go() -> None:
+        for what in ("append", "append_many", "delete", "owner"):
+            ns = await nodes(2, on)
+            async with client(ns, rpc_timeout=30) as c:
+                o = await c.takeover("s", 5)
+                calls: dict[str, Callable[[], Awaitable[Any]]] = {
+                    "append": lambda c=c: c.append("s", "w", 1, 0, EV),  # type: ignore[misc]
+                    "append_many": lambda c=c: c.append_many([BatchIn("s", "w", 1, i, EV) for i in (0, 1)]),  # type: ignore[misc]
+                    "delete": lambda c=c: c.delete("s"),  # type: ignore[misc]
+                    "owner": lambda o=o: o.append([OwnedEvent(1, b"x")]),  # type: ignore[misc]
+                }
+                before = sum(len(n.frames) for n in ns) + (what == "delete")  # (it asks for the floor first)
+                t = asyncio.ensure_future(calls[what]())
+                while sum(len(n.frames) for n in ns) <= before:
+                    await asyncio.sleep(0.005)
+                await c.close()
+                [out] = await asyncio.gather(t, return_exceptions=True)
+                for e in out if isinstance(out, list) else [out]:
+                    assert isinstance(e, errors.OutcomeUnknown), (what, e)
+                [out] = await asyncio.gather(calls["append"](), return_exceptions=True)
+                assert isinstance(out, errors.Closed), "sent nothing"
 
     run(go)
 
@@ -690,7 +725,8 @@ def test_r18_a_lookup_cut_short_leaves_the_producer_in_a_new_epoch() -> None:
     """Why: the refused batch and every one after it are gone from the window before the nodes
     are asked for the writer's newest. Cancelled there (or failing), the producer kept its fenced
     epoch and numbered on past the gap. It takes the clock's epoch and 0 first; the lookup only
-    raises it, and never raises."""
+    raises it, and never raises. And the refusal is still told: a sync that returned after it would
+    say that the batch is stored."""
 
     async def go() -> None:
         hang = ["ends"]  # (the request of the lookup that hangs)
@@ -718,6 +754,14 @@ def test_r18_a_lookup_cut_short_leaves_the_producer_in_a_new_epoch() -> None:
             with pytest.raises(asyncio.CancelledError):
                 await t
             assert p.in_flight == 0 and p.epoch > old and p.next_seq == 0
+            # (nobody was told yet that the batch is refused: the next call says so, once)
+            p.send(2, b"", b"y")
+            n.handler = acks_ok
+            with pytest.raises(errors.Refused):
+                await p.sync()
+            await p.sync()
+            assert codec.decode_batch(n.of(codec.K_APPEND)[-1][1:]).first_seq == 0
+        n.handler = on
         # (the client closed under the lookup: the refusal, and a new epoch all the same)
         n.state, hang[0] = 0, "nodes"
         c = client([n], rpc_timeout=30)

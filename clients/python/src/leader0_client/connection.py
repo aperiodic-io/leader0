@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 from . import codec
 from .errors import (
@@ -16,6 +16,8 @@ from .errors import (
     ProtocolError,
     TransportError,
 )
+
+T = TypeVar("T")
 
 
 def text(b: bytes) -> str:
@@ -55,23 +57,47 @@ def close_writer(w: asyncio.StreamWriter) -> None:
         w.close()
 
 
+class Request(asyncio.Future[tuple[int, bytes]]):
+    """A request's answer, once it is read, and the connection it was sent on."""
+
+    rid: int
+    link: Link
+
+
+async def within(f: asyncio.Future[T], timeout: float) -> T:
+    """``f``'s result; a timeout only once what had come for it by then is read: a process that did
+    no work for a while finds its timers over and the answers in the socket."""
+    try:
+        await asyncio.wait({f}, timeout=timeout)
+        if not f.done():
+            raise asyncio.TimeoutError
+        return f.result()
+    finally:
+        f.cancel()
+
+
 class Link:
     """A connection after its hello, its answers matched to its requests by id by a reader task."""
 
     def __init__(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, name: str) -> None:
         self.r, self.w, self.name = r, w, name
         self.next_id = 2  # (1: the hello's)
-        self.pending: dict[int, asyncio.Future[tuple[int, bytes]]] = {}
+        self.pending: dict[int, Request] = {}
         self.dead: Leader0Error | None = None
+        self.heard = 0  # the frames read of it
+        self.left = False  # no new request is sent on it: it closes once none waits
         self.task = asyncio.get_running_loop().create_task(self._read())
 
     async def _read(self) -> None:
         try:
             while True:
                 kind, rid, body = await read_frame(self.r)
+                self.heard += 1
                 f = self.pending.pop(rid, None)  # (an answer to a request given up on: skipped)
                 if f is not None and not f.done():
                     f.set_result((kind, body))
+                if self.left:
+                    self.leave()
         except (asyncio.IncompleteReadError, OSError, ProtocolError):
             self.fail(TransportError(f"leader0: {self.name}: connection closed"))
         except asyncio.CancelledError:
@@ -92,15 +118,29 @@ class Link:
         self.task.cancel()
         self.fail(TransportError(f"leader0: {self.name}: connection closed"))
 
-    def start(self, kind: int, body: bytes) -> asyncio.Future[tuple[int, bytes]]:
+    def forget(self, f: Request) -> None:
+        """Waits no more for a request's answer; the connection stays."""
+        self.pending.pop(f.rid, None)
+        f.cancel()
+        if self.left:
+            self.leave()
+
+    def leave(self) -> None:
+        """Has it closed once no request waits on it."""
+        self.left = True
+        if not self.pending and self.dead is None:
+            self.w.transport.abort()  # (a frozen node never reads what waits to be written)
+            self.close()
+
+    def start(self, kind: int, body: bytes) -> Request:
         """Writes a request: its answer's future."""
         if self.dead is not None:
             raise self.dead
-        rid = self.next_id
+        f = Request(loop=asyncio.get_running_loop())
+        f.rid, f.link = self.next_id, self
         self.next_id += 1
-        f: asyncio.Future[tuple[int, bytes]] = asyncio.get_running_loop().create_future()
-        self.pending[rid] = f
-        self.w.write(codec.encode_frame(kind, rid, body))
+        self.pending[f.rid] = f
+        self.w.write(codec.encode_frame(kind, f.rid, body))
         return f
 
 

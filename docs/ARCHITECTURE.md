@@ -1578,8 +1578,8 @@ Limits.
   leader the other names if their own node is silent, follows none or is behind
   (crates/wire/src/client/follow.rs; `Follow` in crates/models; clients/ARCHITECTURE.md, R21). No
   node here follows a leader, any node takes an append: they leave the field out, and their clients
-  do as they did, but that the Rust, Go and TypeScript clients ask a second node where a stream is
-  after 25 ms.
+  do as they did, but that the Rust, Go, TypeScript and Python clients ask a second node where a
+  stream is after 25 ms.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer
   holders per stream than `copies`, as it had fewer copies per ack.
 
