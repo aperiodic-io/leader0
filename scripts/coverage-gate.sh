@@ -2,6 +2,7 @@
 # Line-coverage gates over lcov reports of the unit, property and integration tests
 # (the acceptance scenarios run separately and are not counted).
 #   scripts/coverage-gate.sh <lcov>...   # several: the test job's shards, read as one run
+#   scripts/coverage-gate.sh --workspace apps <lcov>...   # the adapters' workspace's gates
 #   scripts/coverage-gate.sh test        # its own check (the coverage job runs it first)
 # A line is counted once, covered if any report ran it (its `DA:` records, as `lcov -a` merges):
 # the shards each report every file, so their LF/LH summaries do not add up.
@@ -33,9 +34,26 @@ if [ "${1:-}" = test ]; then
   # (`if`, not `!`: errexit ignores a negated command)
   if gate 'crates/storage/src/' t 100 "$d/1" > /dev/null; then echo "FAIL half passed"; exit 1; fi
   if gate 'crates/none/src/' t 0 "$d/1" > /dev/null; then echo "FAIL no lines passed"; exit 1; fi
+  # a workspace is judged by its own gates alone: the root's are of no apps line, and the apps'
+  # are not written until its crates move there
+  if "$0" --workspace apps "$d/1" > "$d/out" 2>&1; then echo "FAIL apps passed with no gates"; exit 1; fi
+  grep -q "no gates for the apps workspace" "$d/out" || { echo "FAIL $(cat "$d/out")"; exit 1; }
+  if "$0" --workspace nowhere "$d/1" > /dev/null 2>&1; then echo "FAIL unknown workspace passed"; exit 1; fi
   echo "coverage-gate: ok"
   exit 0
 fi
+
+workspace=
+if [ "${1:-}" = --workspace ]; then
+  workspace=${2:?--workspace apps}
+  shift 2
+fi
+case $workspace in
+  "") ;;
+  # (its gates come with its crates, docs/proposals/one-node-binary.md PR 9)
+  apps) echo "coverage-gate: there are no gates for the apps workspace yet"; exit 1 ;;
+  *) echo "coverage-gate: no such workspace: $workspace"; exit 1 ;;
+esac
 
 [ "$#" -gt 0 ] || set -- lcov.info
 # measured at 96.5% when the gate was set; raise it as tests grow

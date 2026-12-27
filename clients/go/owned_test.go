@@ -338,6 +338,55 @@ func TestAnAppendItsNodeDidNotAnswerIsAnOutcomeUnknown(t *testing.T) {
 	}
 }
 
+// Why: an owner's append, or a delete, that is out as the client closes may be done by its node; so
+// may one whose answer does not read. Told anything else, the caller would do it again.
+func TestAnAppendOrADeleteOutAtCloseOrAnsweredByNoiseIsAnOutcomeUnknown(t *testing.T) {
+	for _, noise := range []bool{false, true} {
+		out := make(chan struct{}, 1)
+		addr, _ := frameServer(t, func(kind byte, body []byte) (byte, []byte, bool) {
+			switch {
+			case bytes.Contains(body, []byte(`"claim"`)):
+				return kindOwner, encodeOwner(map[string]any{"is": "claimed", "epoch": 1, "len": 0}, nil), true
+			case bytes.Contains(body, []byte(`"floor"`)):
+				return kindControlResp, []byte(`{"op":"deleted","epoch":0}`), true
+			}
+			out <- struct{}{}
+			if kind == kindOwner {
+				return kind, encodeOwner(map[string]any{"is": "what"}, nil), noise
+			}
+			return kindControlResp, []byte(`{}`), noise
+		})
+		ctx := context.Background()
+		for _, what := range []string{"append", "delete"} {
+			cl, err := Connect([]string{addr}, "tok")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cl.Close()
+			o, err := cl.Takeover(ctx, "s", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if what == "append" {
+					_, err = o.Append(ctx, []OwnedEvent{{0, []byte("x")}})
+				} else {
+					_, err = cl.Delete(ctx, "s")
+				}
+				done <- err
+			}()
+			if <-out; !noise {
+				cl.Close()
+			}
+			if err := <-done; !errors.Is(err, ErrOutcomeUnknown) {
+				t.Errorf("%s, noise %v: %v", what, noise, err)
+			}
+		}
+	}
+}
+
 // fencingNode is a node over TCP that refuses (Fenced at ahead) every claim below ahead, or
 // every claim when always, and takes the others; the epochs claimed, in order.
 func fencingNode(t *testing.T, ahead uint64, always bool) (string, func() []uint64) {

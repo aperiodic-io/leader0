@@ -22,8 +22,8 @@ on an empty directory, and the listener in front of it on loopback.
 - **The three-consumer group smoke** (`groups.py`): three partitions written with
   idempotence, then a group of one member (`[[0, 1, 2]]`), three (`[[0], [2], [1]]`) and two
   (`[[0, 1], [2]]`), committing as it reads and replaying nothing it committed.
-- **The idempotent retry** is an acceptance scenario now, against three Core nodes
-  (`features/kafka.feature`: the retry after the listener's restart keeps its offset, a
+- **The idempotent retry** is an acceptance scenario now, against three nodes
+  (`features/cluster/kafka-listener.feature`, on the agents' clustered build: the retry after the listener's restart keeps its offset, a
   conflicting retry and a gap are refused with 45). All 20 Kafka scenarios passed, 133 steps.
 
 ## Producer throughput

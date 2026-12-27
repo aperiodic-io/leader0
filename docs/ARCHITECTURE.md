@@ -1573,8 +1573,12 @@ Limits.
   Until a node says, a producer asks for as many copies as its client has addresses, two at
   most: give it two addresses or more, or a batch sent then may be on one node alone.
 - **A node may say which leader it follows** (`follows` in the same answer: the leader's id, or
-  null for none, and the node's term), where the nodes of a cluster elect one. No node here follows
-  a leader, any node takes an append: they leave the field out.
+  null for none, and the node's term), where the nodes of a cluster elect one. A producer's appends
+  that wait 50 ms, none of them stored, have the client ask their node and one other, and go to the
+  leader the other names if their own node is silent, follows none or is behind
+  (crates/wire/src/client/follow.rs; `Follow` in crates/models; clients/ARCHITECTURE.md, R21). No
+  node here follows a leader, any node takes an append: they leave the field out, and their clients
+  do as they did, but that the Rust and Go clients ask a second node where a stream is after 25 ms.
 - One node of a failure domain holds a stream. A cluster whose nodes share domains has fewer
   holders per stream than `copies`, as it had fewer copies per ack.
 
