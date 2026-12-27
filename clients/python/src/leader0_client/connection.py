@@ -55,20 +55,28 @@ def close_writer(w: asyncio.StreamWriter) -> None:
         w.close()
 
 
+class Request(asyncio.Future[tuple[int, bytes]]):
+    """A request's answer, once it is read."""
+
+    rid = 0
+
+
 class Link:
     """A connection after its hello, its answers matched to its requests by id by a reader task."""
 
     def __init__(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, name: str) -> None:
         self.r, self.w, self.name = r, w, name
         self.next_id = 2  # (1: the hello's)
-        self.pending: dict[int, asyncio.Future[tuple[int, bytes]]] = {}
+        self.pending: dict[int, Request] = {}
         self.dead: Leader0Error | None = None
+        self.heard = 0  # the frames read of it
         self.task = asyncio.get_running_loop().create_task(self._read())
 
     async def _read(self) -> None:
         try:
             while True:
                 kind, rid, body = await read_frame(self.r)
+                self.heard += 1
                 f = self.pending.pop(rid, None)  # (an answer to a request given up on: skipped)
                 if f is not None and not f.done():
                     f.set_result((kind, body))
@@ -92,15 +100,20 @@ class Link:
         self.task.cancel()
         self.fail(TransportError(f"leader0: {self.name}: connection closed"))
 
-    def start(self, kind: int, body: bytes) -> asyncio.Future[tuple[int, bytes]]:
+    def forget(self, f: Request) -> None:
+        """Waits no more for a request's answer; the connection stays."""
+        self.pending.pop(f.rid, None)
+        f.cancel()
+
+    def start(self, kind: int, body: bytes) -> Request:
         """Writes a request: its answer's future."""
         if self.dead is not None:
             raise self.dead
-        rid = self.next_id
+        f = Request(loop=asyncio.get_running_loop())
+        f.rid = self.next_id
         self.next_id += 1
-        f: asyncio.Future[tuple[int, bytes]] = asyncio.get_running_loop().create_future()
-        self.pending[rid] = f
-        self.w.write(codec.encode_frame(kind, rid, body))
+        self.pending[f.rid] = f
+        self.w.write(codec.encode_frame(kind, f.rid, body))
         return f
 
 
