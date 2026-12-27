@@ -1644,7 +1644,6 @@ dependencies = [
  "cucumber",
  "futures",
  "leader0-client",
- "leader0-kafka",
  "leader0-node",
  "leader0-storage",
  "leader0-wire",
@@ -1654,7 +1653,6 @@ dependencies = [
  "rcgen",
  "redb",
  "ring",
- "rskafka",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1670,6 +1668,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
+ "crc32c",
  "cucumber",
  "futures",
  "leader0-acceptance",
@@ -1686,6 +1685,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "xxhash-rust",
 ]
 
 [[package]]
