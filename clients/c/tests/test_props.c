@@ -472,6 +472,99 @@ static void epoch_after_refusal(int rounds) {
     CHECK(next_epoch(0, 0, UINT64_MAX) == UINT64_MAX);
 }
 
+static int64_t whole(const jval *v) {
+    uint64_t x;
+    return json_u64(v, &x) ? (int64_t)x : NOBODY;
+}
+
+/* Why: every SDK must decide alike when a home is left: the runs they all take
+ * (clients/conformance/follow.json, R21). */
+static void asking_runs(void) {
+    static char text[1 << 16];
+    FILE *file = fopen(L0_FIXTURES "/../conformance/follow.json", "rb");
+    REQUIRE(file);
+    size_t n = fread(text, 1, sizeof text, file);
+    fclose(file);
+    jdoc d;
+    REQUIRE(n < sizeof text && json_parse(text, n, &d));
+    const jval *runs = json_get(&d.root, "runs");
+    REQUIRE(runs && runs->n > 0);
+    for (size_t r = 0; r < runs->n; r++) {
+        const jval *run = &runs->kids[r], *steps = json_get(run, "steps");
+        asking a;
+        asking_init(&a, (size_t)whole(json_get(run, "home")));
+        REQUIRE(steps && steps->n > 0);
+        for (size_t k = 0; k < steps->n; k++) {
+            const jval *s = &steps->kids[k], *ask = json_get(s, "ask"), *said = json_get(s, "said"), *to = json_get(s, "to");
+            int64_t at = whole(json_get(s, "at"));
+            bool ok = !ask || asking_ask(&a, at, (size_t)whole(json_get(run, "nodes"))) == (size_t)whole(ask);
+            if (said) {
+                follow_said x = {SAYS_NOTHING, 0};
+                if (said->n > 2) x = (follow_said){whole(&said->kids[2]), (uint64_t)whole(&said->kids[3])};
+                asking_said(&a, (size_t)whole(&said->kids[0]), whole(&said->kids[1]), at, x);
+            }
+            ok = ok && (!to || asking_to(&a, at, whole(json_get(run, "since"))) == whole(to));
+            if (!ok) fprintf(stderr, "%s, step %zu\n", json_str(json_get(run, "name")), k);
+            CHECK(ok);
+        }
+    }
+    json_free(&d);
+}
+
+/* Why: whatever is asked and answered, in any order, an asking decides as the rules read when they
+ * are applied to all that happened: a home that works is never left, one that does not is. */
+static void asking_model(int rounds) {
+    size_t moved = 0;
+    for (int r = 0; r < rounds; r++) {
+        size_t n = 2 + below(4), home = below(n), last = home, na = 0, ns = 0;
+        int64_t asks[24], now = 0;
+        struct {
+            size_t node;
+            int64_t asked, at;
+            follow_said s;
+        } said[24];
+        asking a;
+        asking_init(&a, home);
+        for (int k = 0; k < 24; k++) {
+            now += (int64_t)below(20);
+            if (below(3) == 0) {
+                last = next_of(last, home, n);
+                CHECK(last != home && last < n);
+                CHECK(asking_ask(&a, now, n) == last);
+                asks[na++] = now;
+            } else if (na) {
+                said[ns].node = below(2) ? home : below(n);
+                said[ns].asked = asks[na - 1 - (below(4) == 0 && na > 1)];
+                said[ns].at = now;
+                said[ns].s = (follow_said){(int64_t)below(n + 2) - 2, below(3)};
+                asking_said(&a, said[ns].node, said[ns].asked, now, said[ns].s);
+                ns++;
+            }
+            int64_t since = now - (int64_t)below(100), to = NOBODY;
+            const follow_said *its = NULL, *named = NULL;
+            int64_t its_at = 0, named_at = 0;
+            bool answered = false;
+            for (size_t i = 0; i < ns; i++) {
+                if (said[i].node == home) {
+                    its = &said[i].s, its_at = said[i].at;
+                    answered = answered || (said[i].asked == asks[na - 1] && said[i].at - said[i].asked <= ANSWERS_MS);
+                } else if (said[i].s.leader >= 0) {
+                    named = &said[i].s, named_at = said[i].at;
+                }
+            }
+            if (named && named_at >= since && named->leader != (int64_t)home) {
+                bool silent = asks[na - 1] >= since && now - asks[na - 1] >= ANSWERS_MS && !answered;
+                bool nobody = its && its_at >= since && its->leader == NOBODY;
+                bool older = its && its_at >= since && its->leader >= 0 && its->term < named->term;
+                if (silent || nobody || older) to = named->leader;
+            }
+            CHECK(asking_to(&a, now, since) == to);
+            moved += to >= 0;
+        }
+    }
+    CHECK(moved > (size_t)rounds);
+}
+
 int main(void) {
     const char *seed = getenv("L0_SEED");
     if (seed) rng = strtoull(seed, NULL, 0);
@@ -484,6 +577,8 @@ int main(void) {
     latest_model(5000);
     start_model(20000);
     epoch_after_refusal(20000);
+    asking_runs();
+    asking_model(20000);
     if (check_failed) return 1;
     printf("test_props: ok\n");
     return 0;
