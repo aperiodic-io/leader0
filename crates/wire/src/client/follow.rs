@@ -109,6 +109,8 @@ struct Now {
     /// Which home this is, counted, and since when.
     count: u64,
     since: Instant,
+    /// The nodes are not asked for it before this: it has just moved twice.
+    calm: Instant,
     /// How many homes in a row failed it (`next`), none answering an append, and the last of
     /// those it then went to.
     failed: u32,
@@ -133,10 +135,10 @@ impl Now {
         self.due = 0;
     }
 
-    /// When its appends have waited `LATE`, none stored in that time.
+    /// When its appends have waited `LATE`, none stored in that time, and it may be asked for.
     fn late(&self) -> Option<Instant> {
         let first = self.out.values().next()?.since;
-        Some(first.max(self.stored) + LATE)
+        Some((first.max(self.stored) + LATE).max(self.calm))
     }
 }
 
@@ -151,6 +153,7 @@ impl Home {
             rest: None,
             count: 0,
             since: now,
+            calm: now,
             failed: 0,
             turn: at,
             next: 0,
@@ -524,6 +527,10 @@ impl Follower {
                     }
                     if let Some(to) = a.to(ms(now), ms(g.since)) {
                         let link = self.links.read()[to].clone();
+                        // (nodes that name each other: not to and fro as fast as they answer)
+                        if now < g.since + LATE {
+                            g.calm = now + LATE;
+                        }
                         g.go(to, link);
                         self.send(home, &mut g);
                         return false;
@@ -1428,6 +1435,28 @@ mod model_follow {
             ms(1_000).await;
             let sent = k.sent(1).len() + k.sent(2).len();
             assert!((6..=20).contains(&sent), "sent {sent} times");
+            one.abort();
+        });
+    }
+
+    /// Why: in an election the nodes may name each other for a while: a new leader that does not
+    /// know it yet, an old one that still names itself. All that waits is not sent to and fro as
+    /// fast as they answer.
+    #[test]
+    fn nodes_that_name_each_other_are_not_moved_between_as_fast_as_they_answer() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            *k.nodes[0].follows.lock() = (None, 2);
+            *k.nodes[1].follows.lock() = (Some(1), 1);
+            *k.nodes[2].follows.lock() = (Some(0), 2);
+            for n in &k.nodes {
+                n.slow.store(60_000, Ordering::Relaxed);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(1_000).await;
+            let sent = [0, 1, 2].map(|i| k.sent(i).len());
+            assert!(sent.iter().sum::<usize>() <= 22, "sent {sent:?}");
             one.abort();
         });
     }
