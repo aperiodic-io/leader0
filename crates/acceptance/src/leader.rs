@@ -11,7 +11,8 @@ use tokio::io::AsyncWriteExt;
 #[derive(Default)]
 pub struct Relays {
     follows: Mutex<Option<Follows>>,
-    asked: std::sync::atomic::AtomicUsize,
+    /// When they were asked whom they follow.
+    asked: Mutex<Vec<Instant>>,
 }
 
 impl Relays {
@@ -32,7 +33,9 @@ impl Relays {
                 tokio::spawn(pump(from_client, to_node, move |f| {
                     let asked = f.kind == Kind::Control
                         && matches!(serde_json::from_slice(&f.body), Ok(Control::Nodes { .. }));
-                    asks.asked.fetch_add(asked as usize, Ordering::Relaxed);
+                    if asked {
+                        asks.asked.lock().unwrap().push(Instant::now());
+                    }
                 }));
                 tokio::spawn(pump(from_node, to_client, move |f| {
                     if f.kind == Kind::ControlResp
@@ -130,7 +133,7 @@ pub async fn frozen_and_followed(
             term,
         });
     });
-    w.relays.asked.store(0, Ordering::Relaxed);
+    w.relays.asked.lock().unwrap().clear();
     produce(w, producers, 1000, 2, secs, node, Some(at)).await;
     elected.await.unwrap();
 }
@@ -140,7 +143,7 @@ pub async fn frozen_and_followed(
     regex = r"^(\d+) producers append to node (\d+) for (\d+) seconds, and it is frozen (\d+) seconds in$"
 )]
 pub async fn frozen_alone(w: &mut Mesh, producers: usize, node: usize, secs: u64, at: u64) {
-    w.relays.asked.store(0, Ordering::Relaxed);
+    w.relays.asked.lock().unwrap().clear();
     produce(w, producers, 1000, 2, secs, node, Some(at)).await;
 }
 
@@ -164,8 +167,19 @@ pub async fn waited_timeout(w: &mut Mesh) {
     );
 }
 
-#[then(regex = r"^the nodes were asked whom they follow at most (\d+) times$")]
-pub async fn asked_at_most(w: &mut Mesh, n: usize) {
-    let asked = w.relays.asked.load(Ordering::Relaxed);
-    assert!(asked <= n, "asked {asked} times");
+/// The producers that wait at one node share its asks: two each 50 ms, for as long as they wait.
+/// (How many in all says how slow the machine is.)
+#[then(
+    regex = r"^the nodes were asked whom they follow at most (\d+) times in any (\d+) milliseconds$"
+)]
+pub async fn asked_at_most(w: &mut Mesh, n: usize, ms: u64) {
+    let mut asked = w.relays.asked.lock().unwrap().clone();
+    asked.sort_unstable();
+    let within = |i: usize| {
+        let end = asked[i] + Duration::from_millis(ms);
+        asked[i..].iter().take_while(|&&t| t < end).count()
+    };
+    let most = (0..asked.len()).map(within).max().unwrap_or(0);
+    println!("asked {} times, {most} at once", asked.len());
+    assert!((2..=n).contains(&most), "asked {most} times in {ms} ms");
 }
