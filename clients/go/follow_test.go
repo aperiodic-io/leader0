@@ -168,6 +168,9 @@ type follower struct {
 	// the (writer, first sequence) of each batch it was sent, and how often it was asked
 	sent  [][2]uint64
 	asked int
+	// when it got each of `sent`, and answered it that it is stored (first)
+	at   []time.Time
+	told map[[2]uint64]time.Time
 }
 
 type followers struct {
@@ -255,13 +258,28 @@ func (f *follower) serve(c net.Conn) {
 			time.Sleep(time.Millisecond)
 			f.mu.Lock()
 		}
+		had := len(f.sent)
 		kind, out, slow := f.answer(hdr[4], body)
+		its, stored := slices.Clone(f.sent[had:]), f.says == 0
+		for range its {
+			f.at = append(f.at, time.Now())
+		}
 		f.mu.Unlock()
 		b := encodeFrame(kind, 0, out)
 		copy(b[5:13], hdr[5:13])
 		answer := func() {
 			w.Lock()
 			defer w.Unlock()
+			f.set(func(f *follower) {
+				for _, b := range its {
+					if _, ok := f.told[b]; !ok && stored {
+						if f.told == nil {
+							f.told = map[[2]uint64]time.Time{}
+						}
+						f.told[b] = time.Now()
+					}
+				}
+			})
 			c.Write(b)
 		}
 		if slow > 0 {
@@ -548,7 +566,8 @@ func TestModelATimeoutGoesOnInTurnToANodeNotTriedYet(t *testing.T) {
 	cl.RPCTimeout = 300 * time.Millisecond
 	k.freeze(0) // (the others go on naming it)
 	k.freeze(1)
-	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || r.took < 550*time.Millisecond {
+	// (node 1 fails no sooner than the ask it was sent after 50 ms does)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || r.took < 345*time.Millisecond {
 		t.Fatalf("%v in %v", r.err, r.took)
 	}
 	if at, _ := g.homeNow(); at != 2 {
@@ -1154,6 +1173,7 @@ func TestPropsNoAppendWaitsLongForAFailedNodeAndNoneLeavesOneThatWorks(t *testin
 			for i := range n {
 				k.slow(i, slow)
 			}
+			held := func() bool { return 6*st.worst.Load() > int64(40*time.Millisecond) }
 			var wg sync.WaitGroup
 			wg.Go(func() {
 				time.Sleep(at)
@@ -1193,7 +1213,8 @@ func TestPropsNoAppendWaitsLongForAFailedNodeAndNoneLeavesOneThatWorks(t *testin
 							t.Errorf("%v in %v, want at most %v", got.err, got.took, most)
 						}
 					}
-					if home, _ := g.homeNow(); first != fails && home != first {
+					// (one that this process held up is as one that does not answer)
+					if home, _ := g.homeNow(); first != fails && home != first && !held() {
 						t.Errorf("left node %d, which works, for %d", first, home)
 					}
 				})
@@ -1201,10 +1222,25 @@ func TestPropsNoAppendWaitsLongForAFailedNodeAndNoneLeavesOneThatWorks(t *testin
 			wg.Wait()
 			for i, f := range k.nodes {
 				last := map[uint64]uint64{}
-				for _, b := range f.got() {
-					// (a home come to is sent all that waits, then what follows, with no gap)
-					if was, ok := last[b[0]]; ok && b[1] != was+1 {
+				for j, b := range f.got() {
+					// (a home come to is sent all that waits, then what follows, with no gap but of what
+					// was stored by then)
+					was, ok := last[b[0]]
+					if ok && b[1] <= was && !held() {
 						t.Errorf("node %d, producer %d: %d after %d", i, b[0], b[1], was)
+					}
+					for m := was + 1; ok && m < b[1]; m++ {
+						if !slices.ContainsFunc(k.nodes, func(o *follower) (told bool) {
+							var at time.Time
+							f.set(func(f *follower) { at = f.at[j] })
+							o.set(func(o *follower) {
+								when, ok := o.told[[2]uint64{b[0], m}]
+								told = ok && when.Before(at)
+							})
+							return told
+						}) {
+							t.Errorf("node %d, producer %d: %d after %d, and %d not stored", i, b[0], b[1], was, m)
+						}
 					}
 					last[b[0]] = b[1]
 				}
@@ -1389,6 +1425,286 @@ func TestModelARefusedBatchGoesOnNowhere(t *testing.T) {
 	}
 }
 
+// Why: a batch told refused is sent again by its caller. It is not refused once an attempt that a
+// node took ended without an outcome, though that attempt went on alone, and is given up as another
+// is refused.
+func TestModelARefusalDoesNotHideAnAttemptGivenUp(t *testing.T) {
+	k := newFollowers(t, 4)
+	cl, g := k.connect(), &gate{}
+	k.say(0, ackByID) // (its id is not there)
+	k.slow(1, time.Minute)
+	k.elect(2, 2, 2, 3)
+	k.say(2, 4)
+	k.say(3, 4)
+	one := sends(t, cl, g, 0, 0, 0)
+	eventually(t, "not refused", func() bool { return len(k.nodes[2].got()) == 1 })
+	time.Sleep(20 * time.Millisecond)
+	k.nodes[1].kill()
+	if r := <-one; !errors.Is(r.err, ErrOutcomeUnknown) || errors.Is(r.err, ErrRefused) {
+		t.Fatal(r.err)
+	}
+}
+
+// Why: nor is it by a refusal that comes after its outcome was found unknown; nor where the ack
+// that did not tell was damaged.
+func TestModelARefusalDoesNotReplaceAnOutcomeUnknown(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(1, 2), &gate{}
+	cl.follow.names.Store(0)
+	k.slow(0, time.Minute)
+	k.elect(2, 2, 1, 2)
+	k.nodes[0].set(func(f *follower) { f.follows = &said{nobody, 1} })
+	k.say(1, 4)
+	k.say(2, 4)
+	k.slow(2, 300*time.Millisecond)
+	one := sends(t, cl, g, 0, 0, 0)
+	eventually(t, "not moved", func() bool { return len(k.nodes[2].got()) == 1 })
+	k.nodes[0].kill()
+	if r := <-one; !errors.Is(r.err, ErrOutcomeUnknown) || errors.Is(r.err, ErrRefused) {
+		t.Fatal(r.err)
+	}
+	k = newFollowers(t, 2)
+	k.say(0, ackByID) // (its id is not there)
+	k.say(1, 4)
+	if r := <-sends(t, k.connect(), &gate{}, 0, 0, 0); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatal(r.err)
+	}
+}
+
+// Why: an append past its deadline as it had passed over an old node is of an outcome unknown so
+// far, not of the old node's error: that would settle it, though another node took it.
+func TestModelADeadlineAfterAnOldNodeIsNotTheOldNodesError(t *testing.T) {
+	k := newFollowers(t, 2)
+	k.say(0, 3)
+	k.nodes[1].set(func(f *follower) { f.old = true })
+	cl := k.connect(0)
+	cl.AppendDeadline = 300 * time.Millisecond
+	// (it is out at node 0, which leaves it no other)
+	free := func(node int) (bool, error) { return node == 1, nil }
+	err := cl.appendQueued(context.Background(), time.Now(), 0, 0, mustBatch(t), 1, nil, free, &tries{})
+	if err == nil || errors.Is(err, ErrOldProtocol) {
+		t.Fatal(err)
+	}
+}
+
+// Why: whatever the order in which a batch's attempts end, and however each does, once one that may
+// have been sent ended without an outcome, or is out still, the batch is stored or its outcome is
+// unknown: told refused, its caller would store it twice. The test is the nodes, on connections it
+// answers by hand, and moves the home at any time.
+func TestPropsABatchThatMayBeStoredIsNeverToldRefused(t *testing.T) {
+	old := newFollowers(t, 1).nodes[0]
+	old.set(func(f *follower) { f.old = true })
+	const seeds = 400
+	var refused, unknown, stored atomic.Int64
+	t.Run("runs", func(t *testing.T) {
+		for seed := range uint64(seeds) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				rnd := rand.New(rand.NewPCG(seed, 36))
+				const nodes = 4
+				var addrs []string
+				for range nodes { // (dialled again, it refuses, or is of an old protocol)
+					addrs = append(addrs, []string{"tcp://127.0.0.1:1", "tcp://" + old.addr}[rnd.IntN(2)])
+				}
+				cl, err := Connect(addrs, "tok")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cl.Close()
+				cl.RPCTimeout = time.Minute
+				if rnd.IntN(4) == 0 {
+					cl.AppendDeadline = 40 * time.Millisecond
+				}
+				var conns [nodes]*conn
+				open := func(i int) {
+					nc, far := net.Pipe()
+					t.Cleanup(func() { nc.Close(); far.Close() })
+					conns[i] = &conn{nc: nc, pending: map[uint64]request{}, nextID: 1,
+						done: make(chan struct{}), wake: make(chan struct{}, 1)}
+					cl.at(i).c.Store(conns[i])
+				}
+				for i := range nodes {
+					if rnd.IntN(4) > 0 {
+						open(i)
+					}
+				}
+				if rnd.IntN(4) > 0 {
+					cl.follow.heard(true)
+				}
+				// the appends sent to node i and not answered
+				out := func(i int) (ids []uint64) {
+					if c := conns[i]; c != nil {
+						c.mu.Lock()
+						defer c.mu.Unlock()
+						for _, f := range c.wq {
+							if _, ok := c.pending[f.id]; ok && f.kind == kindAppend {
+								ids = append(ids, f.id)
+							}
+						}
+					}
+					return ids
+				}
+				p := cl.Producer("s", "w")
+				p.asked = true
+				p.home = rnd.IntN(nodes)
+				p.Send(0, nil, []byte("x"))
+				if err := p.Flush(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				may := false // an attempt that was sent ended otherwise than refused
+				var did []string
+				for step := 0; ; step++ {
+					select {
+					case err := <-p.Oldest():
+						for i := range nodes {
+							if err != nil && len(out(i)) > 0 {
+								may, did = true, append(did, fmt.Sprintf("%d is out", i))
+							}
+						}
+						if err = p.Reaped(err); errors.Is(err, ErrStillInFlight) {
+							did = append(did, "sent again")
+							continue
+						}
+						not := errors.Is(err, ErrRefused) || errors.Is(err, ErrOldProtocol)
+						if not && may && !errors.Is(err, ErrOutcomeUnknown) {
+							t.Fatalf("told %v after %v", err, did)
+						}
+						switch {
+						case err == nil:
+							stored.Add(1)
+						case errors.Is(err, ErrOutcomeUnknown):
+							unknown.Add(1)
+						default:
+							refused.Add(1)
+						}
+						return
+					case <-time.After(time.Duration(rnd.IntN(3)) * time.Millisecond):
+					}
+					i, what := rnd.IntN(nodes), rnd.IntN(12)
+					if step > 60 && what > 1 { // (to an end)
+						what = 2
+						if step > 300 {
+							did = append(did, "closed")
+							cl.Close()
+						}
+					}
+					ids := out(i)
+					switch {
+					case what == 0: // the home moves
+						p.gate.mu.Lock()
+						if cl.leads() && p.gate.count > 0 {
+							p.gate.move(i)
+							p.gate.flush(cl)
+							did = append(did, fmt.Sprintf("home %d", i))
+						}
+						p.gate.mu.Unlock()
+					case what == 1 && conns[i] != nil: // its connection closes
+						c := conns[i]
+						if conns[i] = nil; len(ids) > 0 {
+							may = true
+						}
+						did = append(did, fmt.Sprintf("%d lost", i))
+						c.fail(io.EOF)
+					case len(ids) > 0:
+						id := ids[rnd.IntN(len(ids))]
+						body := []byte{4, 1}
+						switch {
+						case what < 7:
+						case what < 9:
+							body, may = []byte{3, 1}, true
+						case what == 9:
+							body, may = nil, true // (damaged)
+						case what == 10:
+							body, may = []byte{0, 1}, true
+						default:
+							continue
+						}
+						body = append(body, make([]byte, max(0, 10-len(body)))[:min(8, 4*len(body))]...)
+						did = append(did, fmt.Sprintf("%d answers %v", i, body))
+						c := conns[i]
+						c.heard.Add(1)
+						c.mu.Lock()
+						r := c.pending[id]
+						delete(c.pending, id)
+						c.mu.Unlock()
+						if r.answer != nil {
+							r.answer(frame{kindAck, body}, nil)
+						}
+					}
+				}
+			})
+		}
+	})
+	t.Logf("%d refused, %d unknown, %d stored", refused.Load(), unknown.Load(), stored.Load())
+	if min(refused.Load(), unknown.Load(), stored.Load()) < seeds/50 {
+		t.Fatal("the runs reach too little")
+	}
+}
+
+// Why: a producer far behind stays so if each append it begins, or has answered, costs a walk of all
+// that wait: it costs as much behind 50,000 as behind few, and so does the timer's look at them.
+func TestModelAnAppendCostsTheSameHoweverManyWait(t *testing.T) {
+	const ops = 100
+	rounds := func(leads bool, waiting int) (least [4]time.Duration) {
+		cl, err := Connect([]string{"tcp://127.0.0.1:1", "tcp://127.0.0.1:2"}, "tok")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		cl.AppendDeadline = time.Hour
+		nc, far := net.Pipe()
+		defer far.Close()
+		cl.at(0).c.Store(&conn{nc: nc, pending: map[uint64]request{}, nextID: 1,
+			done: make(chan struct{}), wake: make(chan struct{}, 1)})
+		if leads {
+			cl.follow.heard(true)
+		}
+		g, body := &gate{}, mustBatch(t)
+		send := func() *outgoing {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.send(cl, 0, 1, body, make(chan error, 1))
+			return g.out[len(g.out)-1]
+		}
+		stored := func(o *outgoing) {
+			o.take(answer{f: frame{kindAck, make([]byte, 10)}}, g.count)
+		}
+		var out []*outgoing
+		for range waiting {
+			out = append(out, send())
+		}
+		for round := range 20 {
+			for k, op := range []func(){
+				func() { out = append(out, send()) },
+				func() { stored(out[0]); out = out[1:] }, // the oldest stored
+				func() { g.watch(cl) },
+				func() { stored(send()) }, // the youngest stored
+			} {
+				from := time.Now()
+				for range ops {
+					op()
+				}
+				if d := time.Since(from); round == 0 || d < least[k] {
+					least[k] = d
+				}
+			}
+		}
+		g.mu.Lock()
+		g.forget() // (or each would go on by itself at the client's end)
+		g.mu.Unlock()
+		return least
+	}
+	for _, leads := range []bool{true, false} {
+		few, many := rounds(leads, 2*ops), rounds(leads, 50_000)
+		t.Logf("leads %v: %v behind few, %v behind 50,000 (begun, stored, looked at, begun and stored)", leads, few, many)
+		for k := range few {
+			if many[k] > 5*few[k] {
+				t.Errorf("leads %v, step %d: %v behind few, %v behind 50,000", leads, k, few[k], many[k])
+			}
+		}
+	}
+}
+
 // Why (rule 6): so does a home that stored before any node named a leader.
 func TestModelAHomeFromBeforeAnyLeaderStays(t *testing.T) {
 	k := newFollowers(t, 3)
@@ -1416,10 +1732,13 @@ func TestModelALaterNodeListDoesNotMoveAHomeThatStored(t *testing.T) {
 	k.freeze(0)
 	given, stop := context.WithCancel(context.Background())
 	stop()
-	p, ctx := cl.Producer("s", "w0"), context.Background()
-	p.Send(0, nil, []byte("x"))
-	if err := p.Flush(given); err != nil { // (it did not wait for an answer)
-		t.Fatal(err)
+	p, ctx := (*Producer)(nil), context.Background()
+	for i := 0; p == nil || !p.unsaid; i++ {
+		p = cl.Producer("s", fmt.Sprint("w", i))
+		p.Send(0, nil, []byte("x"))
+		if err := p.Flush(given); err != nil { // (it waits for no answer: one may be there at once)
+			t.Fatal(err)
+		}
 	}
 	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -1440,6 +1759,25 @@ func TestModelALaterNodeListDoesNotMoveAHomeThatStored(t *testing.T) {
 	// (nor there and back)
 	if at, n := p.gate.homeNow(); at != was || n != homes || p.unsaid {
 		t.Fatalf("home %d, then %d, %d later (told %v)", was, at, n-homes, !p.unsaid)
+	}
+}
+
+// Why: a request whose caller has no time left by when its frame is written ends alone: the producers'
+// appends on that connection, which works, go on.
+func TestModelARequestOutOfTimeClosesNoConnection(t *testing.T) {
+	k := newFollowers(t, 1)
+	cl := k.connect()
+	c := cl.at(0).open()
+	ctx, stop := context.WithDeadline(context.Background(), time.Now())
+	defer stop()
+	for range 20 {
+		if _, err := cl.call(ctx, 0, kindControl, []byte(`{"op":"nodes","stream":"s"}`)); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if cl.at(0).open() != c {
+		t.Fatal(c.err)
 	}
 }
 
@@ -1492,13 +1830,16 @@ func TestModelADeadConnectionIsLetGoHoweverShortTheRequestsOnIt(t *testing.T) {
 	cl.RPCTimeout = 200 * time.Millisecond
 	k.slow(0, time.Minute)
 	c := cl.at(0).open()
+	waited := time.Duration(0) // (this process may stall)
 	for range 2 {
+		from := time.Now()
 		ctx, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		cl.call(ctx, 0, kindAppend, encodeAppend(1, mustBatch(t)))
 		stop()
+		waited += time.Since(from)
 		time.Sleep(250 * time.Millisecond)
 	}
-	if cl.at(0).open() != c {
+	if cl.at(0).open() != c && waited < cl.RPCTimeout {
 		t.Fatal("let go though hardly waited on")
 	}
 }

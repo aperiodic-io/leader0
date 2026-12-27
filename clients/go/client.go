@@ -726,7 +726,8 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 		return frame{}, notSent{err}
 	}
 	heard := c.heard.Load()
-	f, err := c.call(ctx, d, kind, body)
+	// (ctx ends its own wait; the frame's write is not bound by it: one cut short closes c)
+	f, err := c.call(ctx, full, kind, body)
 	// (where nodes name their leader, producers' home may be here: one that is heard, or was not
 	// waited on for a whole time, keeps its connection)
 	if err != nil && (!cl.leads() || c.silent(heard, full) || c.mute(cl.rpcTimeout())) {
@@ -1007,18 +1008,42 @@ var ErrStillInFlight = errors.New("leader0: append outcome unknown so far, sent 
 // Refused after an attempt whose outcome was unknown, its error is ErrOutcomeUnknown: that
 // attempt may have stored it (the Pipeline model's `unsure`).
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
-	return cl.appendQueued(ctx, time.Now(), preferred, cl.from(preferred%len(cl.addrs)), batch, copies, nil, nil)
+	var t tries
+	return t.told(cl.appendQueued(ctx, time.Now(), preferred, cl.from(preferred%len(cl.addrs)), batch, copies, nil, nil, &t))
 }
 
 // tries is an append's attempts so far: how many, whether one may have stored it (answered
-// Unknown, or failed once it may have been sent), and why the last did not settle it.
+// Unknown or in no ack that reads, or failed once it may have been sent), and why the last did not
+// settle it. Once `unknown` it stays so, and what is told of the append goes by it (told).
 type tries struct {
 	attempt int
 	unknown bool
 	last    error
 }
 
-// settle takes attempt t.attempt's answer: whether it settles the append, and its outcome.
+// told is what is told of an append that `err` settles: a refusal, or an old node's answer, says
+// that nothing is stored of the attempt it answers; where another may have stored the batch, the
+// outcome is unknown (the Pipeline model's `unsure`).
+func (t *tries) told(err error) error {
+	var s ackStatus
+	switch {
+	case !t.unknown || !errors.Is(err, ErrRefused) && !errors.Is(err, ErrOldProtocol):
+		return err
+	case errors.As(err, &s):
+		return fmt.Errorf("%w after %d attempts: %v, then refused (%w)", ErrOutcomeUnknown, t.attempt, t.last, s)
+	}
+	return fmt.Errorf("%w after %d attempts: %v, then %v", ErrOutcomeUnknown, t.attempt, t.last, err)
+}
+
+// also counts what the attempts `u`, of the same append, left unknown.
+func (t *tries) also(u *tries) {
+	if u.unknown {
+		t.unknown, t.last = true, u.last
+	}
+}
+
+// settle takes attempt t.attempt's answer: whether it settles the append, and how it ended itself
+// (told: what that is for the append).
 func (t *tries) settle(f frame, err error) (bool, error) {
 	var status byte
 	if len(f.body) > 0 {
@@ -1026,23 +1051,16 @@ func (t *tries) settle(f frame, err error) (bool, error) {
 	}
 	switch {
 	case errors.Is(err, ErrOldProtocol):
-		// a deployment to fix, not a node to fail over from (it was sent nothing); the
-		// answer only if no attempt before may have stored it
-		if t.unknown {
-			return true, fmt.Errorf("%w after %d attempts: %v, then %v", ErrOutcomeUnknown, t.attempt, t.last, err)
-		}
+		// a deployment to fix, not a node to fail over from (it was sent nothing)
 		return true, err
 	case err != nil:
 		t.last, t.unknown = err, true
 	case f.kind != kindAck || ackLen(f.body) != len(f.body):
+		t.unknown = true
 		t.last = fmt.Errorf("leader0: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
 	case status <= 1: // Ok, Duplicate
 		return true, nil
-	// Conflict, Rejected: none of it stored, unless an attempt before whose outcome was unknown
-	// stored it (the Pipeline model's `unsure`)
-	case (status == 2 || status == 4) && t.unknown:
-		return true, fmt.Errorf("%w after %d attempts: %v, then refused (%w)", ErrOutcomeUnknown, t.attempt, t.last, ackStatus(status))
-	case status == 2 || status == 4:
+	case status == 2 || status == 4: // Conflict, Rejected: this attempt stored none of it
 		return true, fmt.Errorf("%w (%w)", ErrRefused, ackStatus(status))
 	default: // Unknown: fewer copies than asked; retry
 		t.unknown = true
@@ -1064,13 +1082,13 @@ func (cl *Client) after(preferred, sentTo int) int {
 // the one in its place), answered already (queueNow) unless first is nil. Where nodes name their
 // leader it goes on to the next node, among those learnt too, and takes no other append there: one
 // that is `free` (nil: any), until that errs; and an old node is passed over, unless all are.
-func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, at int, batch []byte, copies byte, first *answer, free func(node int) (bool, error)) error {
+// Its attempts are counted in t, which its error is to be told by.
+func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, at int, batch []byte, copies byte, first *answer, free func(node int) (bool, error), t *tries) error {
 	ctx, cancel := context.WithDeadline(ctx, start.Add(cl.appendDeadline()))
 	defer cancel()
 	body := encodeAppend(copies, batch)
 	n := len(cl.addrs)
 	node := at
-	var t tries
 	leads := cl.leads()
 	if leads {
 		n = cl.count()
@@ -1088,7 +1106,7 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 			old = 0
 		}
 		if leads && old > 0 && old < n {
-			t.last = err // (it was sent nothing)
+			t.last = errors.New(err.Error()) // (it was sent nothing; its text alone: it settles nothing)
 		} else if done, err := t.settle(f, err); done {
 			if err == nil && t.attempt > 1 && !leads {
 				if node == preferred%n {
@@ -1120,6 +1138,8 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred, 
 				var err error
 				if next, err = free(node); err != nil {
 					return err
+				} else if !next {
+					old = 0 // (one passed over may be of this protocol)
 				}
 			}
 		}

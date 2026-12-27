@@ -373,7 +373,10 @@ func (o *outgoing) ends(home uint64, alone bool) {
 // moves is where a gate's appends go where nodes name their leader (gate.at), and those whose
 // outcome is waited for, in their order. Its gate's mu guards it.
 type moves struct {
+	// (one that is told stays till those before it are: only a move goes through them all)
 	out []*outgoing
+	// how many at the front of `out` are told (one after them is not), and none of how many is due
+	head, sent int
 	// which home this is, counted (0: none yet), and since when
 	count uint64
 	since time.Time
@@ -407,7 +410,7 @@ func (g *gate) wait(o *outgoing) {
 // all there is to look for then).
 func (g *gate) look(cl *Client, now time.Time, wait time.Duration) {
 	if cl.count() < 2 {
-		wait = max(wait, g.out[0].start.Add(cl.appendDeadline()).Sub(now))
+		wait = max(wait, g.out[g.head].start.Add(cl.appendDeadline()).Sub(now))
 	} else {
 		wait = max(wait, cl.unasked())
 	}
@@ -451,8 +454,9 @@ func (g *gate) move(to int) {
 	g.at, g.conn, g.dials, g.rest, g.old = to, nil, false, 0, 0
 	g.count++
 	g.since = time.Now()
-	for _, o := range g.out {
-		o.due = o.refused == nil
+	g.sent = g.head
+	for _, o := range g.out[g.head:] {
+		o.due = o.refused == nil && !o.done
 	}
 }
 
@@ -469,7 +473,10 @@ func (g *gate) next(cl *Client) {
 
 // flush sends the home what is due, in its order; dials it first if it is not connected.
 func (g *gate) flush(cl *Client) {
-	if !slices.ContainsFunc(g.out, func(o *outgoing) bool { return o.due }) {
+	for g.sent < len(g.out) && !g.out[g.sent].due {
+		g.sent++
+	}
+	if g.sent == len(g.out) {
 		return
 	}
 	g.conn = nil
@@ -483,7 +490,7 @@ func (g *gate) flush(cl *Client) {
 		}
 		return
 	}
-	for _, o := range g.out {
+	for _, o := range g.out[g.sent:] {
 		if o.due {
 			o.due, o.at = false, g.at
 			o.flies(attempt{home: g.count, node: g.at})
@@ -491,6 +498,7 @@ func (g *gate) flush(cl *Client) {
 			cl.enqueue(g.at, g.conn, waiter{o.body, o, g.count})
 		}
 	}
+	g.sent = len(g.out)
 }
 
 // dial reaches node `at`, the home while it is the count-th, after `rest`, for what is due there.
@@ -522,7 +530,7 @@ func (g *gate) dial(cl *Client, at int, count uint64, rest time.Duration) {
 		g.flush(cl)
 	default: // (each goes on by itself, or is told: every node is of an old protocol)
 		g.old = 0
-		for _, o := range g.out {
+		for _, o := range g.out[g.sent:] {
 			if o.due {
 				o.due = false
 				o.flies(attempt{home: count, node: at})
@@ -577,15 +585,7 @@ func (o *outgoing) refuse(err error) {
 	if len(o.flying) > 0 {
 		return
 	}
-	if o.unknown && !errors.Is(err, ErrOutcomeUnknown) {
-		var s ackStatus
-		if errors.As(err, &s) {
-			err = fmt.Errorf("%w after %d attempts: %v, then refused (%w)", ErrOutcomeUnknown, o.attempt, o.last, s)
-		} else {
-			err = fmt.Errorf("%w after %d attempts: %v, then %v", ErrOutcomeUnknown, o.attempt, o.last, err)
-		}
-	}
-	o.g.finish(o, err)
+	o.g.finish(o, o.told(err))
 }
 
 // errGoneOn is the end of an attempt that went on alone, and is to go no further: a later one does,
@@ -602,17 +602,19 @@ func (o *outgoing) alone(first *answer) {
 	me, at := o.alones, o.at
 	o.flies(attempt{me, true, at})
 	go func() {
+		var t tries
 		err := o.cl.appendQueued(o.ctx, o.start, o.node, at, o.body[1:], o.body[0], first, func(node int) (bool, error) {
 			return o.free(me, node)
-		})
+		}, &t)
 		o.g.mu.Lock()
 		defer o.g.mu.Unlock()
 		o.ends(me, true)
+		o.also(&t) // (however it ends: it may be given up)
 		switch {
 		case o.done:
 		case err == errGoneOn:
 			o.refuse(o.refused)
-		case errors.Is(err, ErrRefused), errors.Is(err, ErrOutcomeUnknown), errors.Is(err, ErrOldProtocol):
+		case errors.Is(err, ErrRefused), errors.Is(err, ErrOldProtocol):
 			o.refuse(err)
 		default: // (stored; or its deadline, or the client's end)
 			o.g.finish(o, err)
@@ -641,12 +643,18 @@ func (o *outgoing) free(me uint64, node int) (bool, error) {
 
 // finish tells o's outcome, and lets go of it.
 func (g *gate) finish(o *outgoing, err error) {
-	o.done = true
+	o.done, o.due = true, false
 	if o.stop != nil {
 		o.stop()
 	}
-	if k := slices.Index(g.out, o); k >= 0 {
-		g.out = slices.Delete(g.out, k, k+1)
+	for g.head < len(g.out) && g.out[g.head].done {
+		g.out[g.head] = nil
+		g.head++
+	}
+	g.sent = max(g.sent, g.head)
+	if g.head*2 >= len(g.out) { // (no more are moved up than were let go since the last time)
+		g.out = slices.Delete(g.out, 0, g.head)
+		g.head, g.sent = 0, g.sent-g.head
 	}
 	if err == nil {
 		g.stored = time.Now()
@@ -657,29 +665,32 @@ func (g *gate) finish(o *outgoing, err error) {
 
 // oldest puts the append sent last before the others: it is the oldest batch, sent again.
 func (g *gate) oldest() {
-	if n := len(g.out); n > 1 {
-		o := g.out[n-1]
-		copy(g.out[1:], g.out[:n-1])
-		g.out[0] = o
+	if out := g.out[g.head:]; len(out) > 1 {
+		o := out[len(out)-1]
+		copy(out[1:], out)
+		out[0] = o
+		if o.due {
+			g.sent = g.head
+		}
 	}
 }
 
 // forget lets go of every append: their outcomes are told already (Producer.leaveEpoch).
 func (g *gate) forget() {
-	for _, o := range g.out {
+	for _, o := range g.out[g.head:] {
 		o.done = true
 		if o.stop != nil {
 			o.stop()
 		}
 	}
-	g.out = nil
+	g.out, g.head, g.sent = nil, 0, 0
 }
 
 // late is when the appends have waited lateAfter, none stored in that time (zero: none waits); one
 // past its deadline is told so.
 func (g *gate) late(cl *Client, now time.Time) time.Time {
-	for len(g.out) > 0 && !now.Before(g.out[0].start.Add(cl.appendDeadline())) {
-		o := g.out[0]
+	for len(g.out) > 0 && !now.Before(g.out[g.head].start.Add(cl.appendDeadline())) {
+		o := g.out[g.head]
 		if o.last == nil {
 			o.last = errNoAnswer
 		}
@@ -688,7 +699,7 @@ func (g *gate) late(cl *Client, now time.Time) time.Time {
 	if len(g.out) == 0 {
 		return time.Time{}
 	}
-	from := g.out[0].start
+	from := g.out[g.head].start
 	if g.stored.After(from) {
 		from = g.stored
 	}
@@ -747,7 +758,7 @@ func (g *gate) asks(cl *Client, node int, a *asking, ms func(time.Time) int64) [
 		g.flush(cl)
 		return nil
 	}
-	return g.out[0].body
+	return g.out[g.head].body
 }
 
 // askAround asks node `node` and another whom they follow, every lateAfter, and moves the gates
