@@ -99,7 +99,7 @@ if(LEADER0_TESTS)
   add_test(NAME client COMMAND test_client)
   # (it sets the library's clock on, and has its allocations fail)
   target_link_options(test_follow PRIVATE -Wl,--wrap=clock_gettime -Wl,--wrap=malloc -Wl,--wrap=calloc
-                                          -Wl,--wrap=realloc -Wl,--wrap=strdup)
+                                          -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=poll -Wl,--wrap=recv)
   add_test(NAME follow COMMAND test_follow)
   target_link_options(test_lane PRIVATE -Wl,--wrap=realloc -Wl,--wrap=strdup)
   add_test(NAME lane COMMAND test_lane)

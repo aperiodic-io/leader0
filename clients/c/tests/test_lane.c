@@ -95,6 +95,91 @@ static void model_nodes_that_move_are_followed_for_good(void) {
     l0_close(c);
 }
 
+/* a connection to node i that its hello was just answered on */
+static conn *greeted(l0_client *c, size_t i) {
+    conn *k = lane_conn();
+    k->state = GREETS;
+    greets(c, i, k);
+    return k;
+}
+
+/* Why: a node is where it was while a connection to it is open. One that the client itself let go of
+ * says nothing of where the node is now: its new address must be learnt, at the limit too. */
+static void model_a_node_that_was_let_go_of_and_moved_is_found(void) {
+    for (int full = 0; full < 2; full++) {
+        l0_client *c = lane_client();
+        REQUIRE(c);
+        const size_t at = (size_t)named_at(c, 100, 0).leader;
+        for (int i = 1; full && i < (int)LEARNT_MAX; i++) named_at(c, 100 + i, i);
+        l0_producer *p = lane_producer(c, 0, now_ms());
+        way *w = p->ways;
+        conn_free(w->k);
+        w->node = at;
+        w->k = greeted(c, at); /* (a producer's) */
+        c->nodes[at].lane = greeted(c, at);
+        CHECK(connected(c, at));
+        conn_free(c->nodes[at].lane);
+        c->nodes[at].lane = NULL;
+        CHECK(connected(c, at)); /* (the producer's is open still) */
+        l0_producer_free(p);
+        CHECK(!connected(c, at));
+        CHECK((size_t)named_at(c, 100, 400).leader == (full ? at : at + 1));
+
+        c->nodes[1].has_id = true; /* (a node given: its link) */
+        c->nodes[1].id = 8;
+        c->links[1] = greeted(c, 1);
+        CHECK(connected(c, 1));
+        drop(c, 1);
+        CHECK(!connected(c, 1));
+        if (!full) CHECK((size_t)named_at(c, 8, 401).leader == at + 2);
+        l0_close(c);
+    }
+    l0_client *c = lane_client();
+    l0_producer *p = lane_producer(c, 0, now_ms());
+    c->links[0] = greeted(c, 0); /* (of one that failed, the others say no more: no end was heard yet) */
+    way_lost(p, way_to(p, 0), L0_IO, now_ms());
+    CHECK(!connected(c, 0));
+    l0_producer_free(p);
+    l0_close(c);
+    c = lane_client(); /* (a client may be closed before its producers are freed) */
+    p = lane_producer(c, 0, now_ms());
+    conn_free(p->ways->k);
+    p->ways->k = greeted(c, p->ways->node);
+    l0_close(c);
+    l0_producer_free(p);
+}
+
+/* Why: all that had come when a turn began is read in it, and the connection's end: an answer that is
+ * here must not count as missing. What comes meanwhile is the next turn's: there may be no end of it. */
+static void model_a_turn_reads_what_had_come(void) {
+    l0_client *c = lane_client();
+    REQUIRE(c);
+    int fd[2], frames = 0;
+    REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd) && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
+    conn *k = lane_conn();
+    k->fd = fd[0];
+    buf b = {0};
+    frame_encode(&b, K_ACK, 7, (const uint8_t *)"0123456789", 10);
+    uint8_t kind;
+    uint64_t id;
+    bool got = true;
+    for (int i = 0; i < 100; i++) CHECK(write(fd[1], b.p, b.len) == (ssize_t)b.len);
+    CHECK(conn_step(c, 0, k) == L0_OK);
+    while (conn_frame(k, &kind, &id, &got) == L0_OK && got && frames < 1000) {
+        frames++;
+        CHECK(write(fd[1], b.p, b.len) == (ssize_t)b.len);
+    }
+    CHECK(frames >= 100 && frames < 110);
+    close(fd[1]);
+    CHECK(conn_step(c, 0, k) == L0_OK);
+    l0_status st;
+    while ((st = conn_frame(k, &kind, &id, &got)) == L0_OK && got) frames--;
+    CHECK(st == L0_IO && frames == 0);
+    buf_free(&b);
+    conn_free(k);
+    l0_close(c);
+}
+
 /* Why: a leader that there is no room to learn is one all the same: a home that names it follows
  * somebody, and is not left as one that names nobody is. */
 static void model_a_leader_there_is_no_room_for_is_not_nobody(void) {
@@ -222,6 +307,8 @@ int main(void) {
     model_no_memory_to_learn_a_leader_is_not_nobody();
     model_a_node_that_lists_nodes_without_end();
     model_nodes_that_move_are_followed_for_good();
+    model_a_node_that_was_let_go_of_and_moved_is_found();
+    model_a_turn_reads_what_had_come();
     model_a_leader_there_is_no_room_for_is_not_nobody();
     model_a_late_answer_is_of_the_attempt_it_names();
     model_a_connection_that_owes_an_answer();

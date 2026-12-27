@@ -101,6 +101,7 @@ typedef struct sent {
 
 typedef struct cluster cluster;
 typedef struct node node;
+enum { APPENDS = 1, QUESTIONS = 2 };
 typedef struct link { /* one connection */
     node *f;
     int fd;
@@ -112,6 +113,8 @@ typedef struct link { /* one connection */
         struct answer *next;
     } *answers;
     bool over, hung; /* hung: it reads nothing more, as one whose other end is gone */
+    int is;          /* what it was sent: APPENDS, QUESTIONS */
+    size_t babbled;
     struct link *next;
 } link_;
 struct node {
@@ -127,6 +130,7 @@ struct node {
      * append (or that of sequence `slow_seq` alone), a question, another request; what it answers */
     bool frozen, refuses, old, alias;
     uint32_t slow, slow_says, slow_other, slow_hello;
+    int babbles; /* the connections (APPENDS, QUESTIONS) on which it sends bytes without end (babble) */
     uint64_t wild; /* the id it gives its answers to questions (0: theirs) */
     int64_t slow_seq;
     int says;
@@ -258,6 +262,7 @@ static void *link_reads(void *arg) {
         if (!rd_all(l->fd, body.p, n)) break;
         pthread_mutex_lock(&f->k->mu);
         while ((f->frozen || l->hung) && !l->over) pthread_cond_wait(&f->k->bell, &f->k->mu);
+        l->is |= kind == K_APPEND ? APPENDS : kind == K_CONTROL ? QUESTIONS : 0;
         open = !l->over && answers(l, kind, id, body.p, n);
         pthread_mutex_unlock(&f->k->mu);
     }
@@ -299,6 +304,50 @@ static void *link_writes(void *arg) {
     }
     pthread_mutex_unlock(&f->k->mu);
     return NULL;
+}
+
+static cluster *babbling;
+static buf babbled; /* the frame that is said over and over, so many bytes at a time */
+static size_t babbled_step;
+static void babble(void) {
+    pthread_mutex_lock(&babbling->mu);
+    for (size_t i = 0; i < babbling->n; i++)
+        for (link_ *l = babbling->f[i].links; l; l = l->next) {
+            if (l->over || !(l->is & l->f->babbles)) continue;
+            size_t at = l->babbled % babbled.len, n = babbled.len - at;
+            ssize_t r = send(l->fd, babbled.p + at, n < babbled_step ? n : babbled_step, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (r > 0) l->babbled += (size_t)r;
+        }
+    pthread_mutex_unlock(&babbling->mu);
+}
+
+/* A node that babbles has sent more whenever the client looks: a byte of a frame that never ends
+ * each time it polls, or, where it pours, a frame of nothing each time a read finds no more. */
+int __real_poll(struct pollfd *p, nfds_t n, int ms);
+int __wrap_poll(struct pollfd *p, nfds_t n, int ms);
+int __wrap_poll(struct pollfd *p, nfds_t n, int ms) {
+    if (babbling) babble();
+    return __real_poll(p, n, ms);
+}
+ssize_t __real_recv(int fd, void *p, size_t n, int flags);
+ssize_t __wrap_recv(int fd, void *p, size_t n, int flags);
+ssize_t __wrap_recv(int fd, void *p, size_t n, int flags) {
+    ssize_t r = __real_recv(fd, p, n, flags);
+    if (r >= 0 || errno != EAGAIN || !babbling || babbled_step == 1) return r;
+    babble();
+    return __real_recv(fd, p, n, flags);
+}
+static void babbles(cluster *k, bool pours) {
+    static const uint8_t none[1 << 20];
+    babbled.len = 0;
+    frame_encode(&babbled, 77, UINT64_MAX >> 1, none, pours ? 499 : sizeof none);
+    REQUIRE(!babbled.oom);
+    babbled_step = pours ? babbled.len : 1;
+    babbling = k;
+}
+static void babbles_no_more(void) {
+    babbling = NULL;
+    buf_free(&babbled);
 }
 
 static void *node_accepts(void *arg) {
@@ -1385,6 +1434,73 @@ static void model_a_batch_that_is_still_queued_is_not_told_refused(void) {
     SHUT();
 }
 
+/* Why: bytes that come without end must not keep a caller from looking at the time: neither its
+ * deadline, nor the timeout after which the node is left. */
+static void model_a_node_that_babbles_holds_no_append(void) {
+    for (int pours = 0; pours < 2; pours++) {
+        OPEN(1, 1, 300, 800);
+        puts_one(p);
+        babbles(k, pours);
+        SET(k, 0, babbles = APPENDS);
+        SET(k, 0, says = HANGS);
+        uint64_t from = ms_now();
+        CHECK(put(p) == L0_OK && put(p) == L0_OK);
+        WITHIN(ms_now() - from, 400);
+        CHECK(l0_producer_sync(p) != L0_OK && l0_producer_in_flight(p) == 2);
+        WITHIN(ms_now() - from, 1300);
+        babbles_no_more();
+        SHUT();
+    }
+    OPEN(3, 3, 300, 30000);
+    puts_one(p);
+    babbles(k, false);
+    SET(k, 0, babbles = APPENDS);
+    SET(k, 0, says = HANGS);
+    WITHIN(puts_one(p), 450);
+    CHECK(in_order(k, 1, 1, 2));
+    babbles_no_more();
+    SHUT();
+}
+
+/* Why: nor a call that blocks on its answer. */
+static void model_a_node_that_babbles_holds_no_call(void) {
+    OPEN(1, 1, 300, 800);
+    const l0_event_in ev = {1, NULL, 0, (const uint8_t *)"x", 1};
+    CHECK(l0_append(c, "s", "w9", 1, 0, &ev, 1, L0_CODEC_NONE, 1) == L0_OK);
+    babbles(k, true);
+    SET(k, 0, babbles = APPENDS);
+    SET(k, 0, says = HANGS);
+    uint64_t from = ms_now();
+    CHECK(l0_append(c, "s", "w9", 1, 1, &ev, 1, L0_CODEC_NONE, 1) == L0_OUTCOME_UNKNOWN);
+    WITHIN(ms_now() - from, 1300);
+    babbles_no_more();
+    SHUT();
+}
+
+/* Why: nor may a node that is asked, and babbles, hold up the move that the others' answers call for,
+ * or the deadline. */
+static void model_a_node_that_babbles_when_asked_holds_no_move(void) {
+    for (int pours = 0; pours < 2; pours++) {
+        OPEN(3, 3, 1500, 1000);
+        puts_one(p);
+        SET(k, 0, slow = 250); /* (each is asked, and has its connection) */
+        puts_one(p);
+        SET(k, 0, slow = 0);
+        babbles(k, pours);
+        SET(k, 2, babbles = QUESTIONS);
+        SET(k, 0, frozen = true);
+        elects(k, 1, 2, 2);
+        WITHIN(puts_one(p), pours ? 500 : 200);
+        CHECK(in_order(k, 1, 2, 3));
+        SET(k, 1, frozen = true);
+        uint64_t from = ms_now();
+        CHECK(put(p) == L0_OK && l0_producer_sync(p) != L0_OK && l0_producer_in_flight(p) == 1);
+        WITHIN(ms_now() - from, 1400);
+        babbles_no_more();
+        SHUT();
+    }
+}
+
 static void none_leads(cluster *k) {
     elects(k, NOTHING, 0, 7);
     skew_ms += 11000;
@@ -1613,6 +1729,9 @@ int main(int argc, char **argv) {
         T(model_a_batch_that_goes_round_alone_is_not_told_refused_while_it_is_queued),
         T(model_a_silent_connection_is_let_go_though_others_stored_its_batches),
         T(model_a_home_that_greets_and_then_answers_nothing_is_left),
+        T(model_a_node_that_babbles_holds_no_append),
+        T(model_a_node_that_babbles_holds_no_call),
+        T(model_a_node_that_babbles_when_asked_holds_no_move),
         T(props_a_batch_that_may_be_stored_is_never_told_refused),
         T(props_no_append_waits_long_for_a_failed_node),
         T(model_appends_are_stored_while_the_leader_moves),

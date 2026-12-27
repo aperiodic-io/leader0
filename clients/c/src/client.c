@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -51,12 +52,17 @@ typedef struct conn {
     short rd_ev, wr_ev;
     bool dead;
     uint64_t asked; /* a lane's: since when a question has no answer (0: none is out) */
+    int64_t left; /* what a turn reads of it still: a node may send without end */
+    unsigned *open; /* its node's, that it counts in since it is UP */
 } conn;
 
 /* a node, the learnt ones too: its id once a node said it; the connection it is asked on whom it
  * follows, and where a stream is; what the asks of the appends whose home it is gave */
 struct node {
     bool has_id, up; /* up: a connection to it was opened, and none failed since */
+    /* 1, and how many connections to it are open: the lane, the link, producers', readers'. The last
+     * of them all frees it: a producer may be freed after its client */
+    unsigned *open;
     uint64_t id;
     conn *lane;
     asking ask;
@@ -143,6 +149,14 @@ size_t l0_preferred(const l0_client *c, const char *stream) {
     return (size_t)(l0_xxh3_64(stream, strlen(stream)) % c->n);
 }
 
+static bool node_init(struct node *x, size_t i) {
+    memset(x, 0, sizeof *x);
+    asking_init(&x->ask, i);
+    x->open = malloc(sizeof *x->open);
+    if (x->open) *x->open = 1;
+    return x->open;
+}
+
 l0_status l0_connect(const char *const *nodes, size_t n, const char *token, const l0_options *opts,
                      l0_client **out) {
     *out = NULL;
@@ -162,7 +176,8 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
     c->addrs = calloc(n, sizeof *c->addrs);
     c->nodes = calloc(n, sizeof *c->nodes);
     c->fds = calloc(2 * n, sizeof *c->fds);
-    for (size_t i = 0; c->nodes && i < n; i++) asking_init(&c->nodes[i].ask, i);
+    bool ok = c->nodes != NULL;
+    for (size_t i = 0; ok && i < n; i++) ok = node_init(&c->nodes[i], i);
     c->links = calloc(n, sizeof *c->links);
     c->detours = calloc(n, sizeof *c->detours);
     c->token = dupstr(token);
@@ -172,7 +187,7 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
         c->ca_file = dupstr(opts->ca_file);
         c->server_name = dupstr(opts->server_name);
     }
-    bool ok = c->addrs && c->nodes && c->fds && c->links && c->detours && c->token && (!opts || !opts->ca_file || c->ca_file) &&
+    ok = ok && c->addrs && c->fds && c->links && c->detours && c->token && (!opts || !opts->ca_file || c->ca_file) &&
               (!opts || !opts->server_name || c->server_name);
     for (size_t i = 0; ok && i < n; i++) ok = (c->addrs[i] = strdup(nodes[i])) != NULL;
     if (!ok) {
@@ -185,8 +200,13 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
 
 /* ---- connections ---- */
 
+static void open_less(unsigned *open) {
+    if (open && !--*open) free(open);
+}
+
 static void conn_free(conn *k) {
     if (!k) return;
+    open_less(k->open);
 #ifdef LEADER0_TLS
     if (k->ssl) SSL_free(k->ssl);
 #endif
@@ -202,7 +222,7 @@ void l0_close(l0_client *c) {
     for (size_t i = 0; i < c->n; i++)
         if (c->links) conn_free(c->links[i]);
     for (size_t i = 0; i < c->all; i++) {
-        if (c->nodes) conn_free(c->nodes[i].lane);
+        if (c->nodes) conn_free(c->nodes[i].lane), open_less(c->nodes[i].open);
         if (c->addrs) free(c->addrs[i]);
     }
     free(c->nodes);
@@ -269,11 +289,19 @@ static l0_status io_all(conn *k, uint8_t *p, size_t n, bool wr, uint64_t deadlin
     return L0_OK;
 }
 
+/* whether bytes were taken off its socket that no read has had: a poll does not tell of them */
+static bool pending(const conn *k) {
+#ifdef LEADER0_TLS
+    return k->ssl && SSL_pending(k->ssl) > 0;
+#else
+    (void)k;
+    return false;
+#endif
+}
+
 /* whether a read would find bytes now (or the connection's end) */
 static bool readable(conn *k) {
-#ifdef LEADER0_TLS
-    if (k->ssl && SSL_pending(k->ssl) > 0) return true;
-#endif
+    if (pending(k)) return true;
     struct pollfd p = {k->fd, POLLIN, 0};
     return poll(&p, 1, 0) > 0;
 }
@@ -330,15 +358,17 @@ static void conn_write(conn *k) {
     }
 }
 
-/* Reads a frame into k->in: *got false if none is whole yet. */
+/* Reads a frame into k->in: *got false if none is whole yet, or all that had come was read. */
 static l0_status conn_frame(conn *k, uint8_t *kind, uint64_t *id, bool *got) {
     *got = false;
     for (;;) {
         bool head = k->have < 13;
         size_t want = head ? 13 : 13 + k->need;
         if (!head && k->have == want) break;
+        if (k->left <= 0 && !pending(k)) return L0_OK;
         ssize_t r = io_some(k, head ? k->h + k->have : k->in.p + (k->have - 13), want - k->have, false);
         if (r <= 0) return r ? L0_IO : L0_OK;
+        k->left -= r;
         k->have += (size_t)r;
         if (!head || k->have < 13) continue;
         uint32_t n;
@@ -460,10 +490,24 @@ static l0_status conn_shakes(l0_client *c, size_t i, conn *k, bool *done) {
 }
 #endif
 
+/* Node i took the hello of its connection k. */
+static void greets(l0_client *c, size_t i, conn *k) {
+    k->state = UP;
+    k->heard = 0; /* (a hello answers no append) */
+    c->nodes[i].up = true;
+    k->open = c->nodes[i].open;
+    ++*k->open;
+}
+
+/* whether a connection to node i is open, and none failed since the last was opened */
+static bool connected(const l0_client *c, size_t i) { return c->nodes[i].up && *c->nodes[i].open > 1; }
+
 /* Goes on with node i's connection k as far as it can now: its dial, its hello (the node answers an
  * accepted one with an Ack of its peer protocol, and closes the connection otherwise), and what is
  * to be written. An error is its end. */
 static l0_status conn_step(l0_client *c, size_t i, conn *k) {
+    int came = 0;
+    k->left = ioctl(k->fd, FIONREAD, &came) ? 1 : (int64_t)came + 1; /* (its end too) */
     if (k->state == DIALS) {
         struct pollfd w = {k->fd, POLLOUT, 0};
         if (poll(&w, 1, 0) <= 0) return L0_OK;
@@ -507,9 +551,7 @@ static l0_status conn_step(l0_client *c, size_t i, conn *k) {
                    c->addrs[i], proto, PEER_PROTOCOL);
             return L0_OLD_PROTOCOL;
         }
-        k->state = UP;
-        c->nodes[i].up = true;
-        k->heard = 0; /* (a hello answers no append) */
+        greets(c, i, k);
         conn_write(k);
     }
     if (k->dead) seterr(c, "leader0: %s: connection closed", c->addrs[i]);
@@ -560,7 +602,8 @@ static l0_status call(l0_client *c, size_t i, uint8_t kind, const uint8_t *body,
     *sent = true;
     if ((st = send_frame(k, kind, id, body, n, deadline))) goto fail;
     do {
-        if ((st = read_frame(k, rkind, &got, resp, deadline))) goto fail;
+        if (!(st = read_frame(k, rkind, &got, resp, deadline)) && got != id && now_ms() >= deadline) st = L0_TIMEOUT;
+        if (st) goto fail;
     } while (got != id); /* (an answer to a request given up on before) */
     if (*rkind == K_ERROR) {
         seterr(c, "leader0: remote error from %s: %.*s", c->addrs[i], (int)resp->len, (const char *)resp->p);
@@ -642,9 +685,11 @@ static bool learn(l0_client *c, const char *addr) {
     if (v) c->nodes = v;
     struct pollfd *f = realloc(c->fds, 2 * n * sizeof *f);
     if (f) c->fds = f;
-    if (!a || !v || !f || !(a[n - 1] = strdup(addr))) return false;
-    memset(&v[n - 1], 0, sizeof *v);
-    asking_init(&v[n - 1].ask, n - 1);
+    if (!a || !v || !f || !node_init(&v[n - 1], n - 1)) return false;
+    if (!(a[n - 1] = strdup(addr))) {
+        free(v[n - 1].open);
+        return false;
+    }
     c->all = n;
     return true;
 }
@@ -653,7 +698,7 @@ static bool learn(l0_client *c, const char *addr) {
  * at before (-1: it has none). Whoever sends to that place means this node. False: no memory. */
 static bool moves(l0_client *c, uint64_t id, const char *addr, int64_t *at) {
     for (size_t k = c->n; k < c->all && *at < 0; k++)
-        if (c->nodes[k].id == id && !c->nodes[k].up) *at = (int64_t)k;
+        if (c->nodes[k].id == id && !connected(c, k)) *at = (int64_t)k;
     if (*at < 0) return true;
     struct node *x = &c->nodes[*at];
     char *a = strdup(addr);
@@ -680,7 +725,7 @@ static bool member_at(l0_client *c, size_t i, const jval *m, int64_t *at) {
     if (!a || !json_u64(json_get(m, "id"), &id)) return true;
     for (size_t k = 0; k < c->all && *at < 0; k++) {
         const struct node *x = &c->nodes[k];
-        if (x->has_id && x->id == id && (x->up || !strcmp(c->addrs[k], a))) *at = (int64_t)k;
+        if (x->has_id && x->id == id && (connected(c, k) || !strcmp(c->addrs[k], a))) *at = (int64_t)k;
     }
     if (*at < 0 && !*a) *at = (int64_t)i; /* (the node itself) */
     for (size_t k = 0; k < c->all && *at < 0; k++)
@@ -799,14 +844,14 @@ static bool lane_ask(l0_client *c, size_t i, const buf *q, uint64_t id, uint64_t
     return true;
 }
 
-/* The lanes into c->fds, node i's at i; and those ready read: whether any was. */
+/* The lanes into c->fds, node i's at i; and those ready read. */
 static void lanes_watch(l0_client *c) {
     for (size_t i = 0; i < c->all; i++) {
         const conn *k = c->nodes[i].lane;
         c->fds[i] = (struct pollfd){k ? k->fd : -1, k ? conn_events(k) : 0, 0};
     }
 }
-static bool lanes_read(l0_client *c, size_t n, uint64_t now) {
+static void lanes_read(l0_client *c, size_t n, uint64_t now) {
     char why[sizeof c->err];
     bool did = false;
     for (size_t i = 0; i < n; i++) {
@@ -817,7 +862,6 @@ static bool lanes_read(l0_client *c, size_t n, uint64_t now) {
     }
     if (did) memcpy(c->err, why, sizeof why); /* (what an ask met is no call's error) */
     c->listened = now;
-    return did;
 }
 
 /* Asks where `stream` is, the nodes given in turn from `start`, the next once those asked failed or
@@ -1169,6 +1213,7 @@ typedef struct way {
     struct way *next;
     size_t node;
     conn *k;
+    bool ready; /* it is to be read (pass) */
     size_t nout;
     uint64_t due;    /* no attempt has waited its time before this */
     uint64_t drained; /* when a write that had blocked was last over */
@@ -1739,20 +1784,21 @@ static size_t watch(l0_producer *p) {
     return n;
 }
 
-/* Takes what came, or, once nothing is there, does what is due by now: false if nothing was. (What
- * came is read before any time counts as over: the caller may have been away.) */
+/* Takes what came, then does what is due by now, whatever may come meanwhile: false if nothing was.
+ * (What came is read before any time counts as over: the caller may have been away.) */
 static bool pass(l0_producer *p, bool settles) {
     l0_client *c = p->c;
     uint64_t now = now_ms();
     size_t lanes = c->all, i = lanes;
     poll(c->fds, (nfds_t)watch(p), 0);
-    bool did = lanes_read(c, lanes, now);
-    for (way *w = p->ways; w; w = w->next, i++)
-        if (c->fds[i].revents || w->k->dead) {
-            way_read(p, w, now); /* (the ways may be others now) */
-            return true;
-        }
-    if (did) return true;
+    for (way *w = p->ways; w; w = w->next) w->ready = c->fds[i++].revents || w->k->dead;
+    lanes_read(c, lanes, now);
+    for (way *w = p->ways; w;) {
+        bool ready = w->ready;
+        w->ready = false;
+        if (ready) way_read(p, w, now);
+        w = ready ? p->ways : w->next; /* (the ways may be others now) */
+    }
     leads_now(p);
     for (way *w = p->ways; w; w = w->next)
         if (way_late(p, w, now, settles)) return true;
@@ -1814,9 +1860,8 @@ static l0_status settle_oldest(l0_producer *p) {
     l0_client *c = p->c;
     struct flight *f = nth(p, p->head);
     for (;;) {
-        while (f->state != DONE && pass(p, true)) {
-        }
-        uint64_t now = now_ms();
+        uint64_t now = now_ms(); /* (what came by the deadline is read before it counts as over) */
+        bool did = f->state != DONE && pass(p, true);
         if (f->state == DONE) break;
         if (now >= f->deadline) {
             bool may = f->t.unknown || out_somewhere(p, f);
@@ -1831,6 +1876,7 @@ static l0_status settle_oldest(l0_producer *p) {
             f->deadline = now + c->append_ms;
             return may ? L0_OUTCOME_UNKNOWN : L0_IO;
         }
+        if (did) continue;
         if (f->state != IDLE && f->state != LOST) {
             rest_till(p, f->deadline);
             continue;
@@ -2002,7 +2048,7 @@ l0_status l0_producer_flush(l0_producer *p) {
     launch(p, f, now);
     /* (written before this returns: the caller may be long to call again) */
     for (; unsent(p, f, now) && now < till; now = now_ms())
-        if (!pass(p, false)) rest_till(p, till);
+        if (!pass(p, false) && unsent(p, f, now_ms())) rest_till(p, till);
     return told;
 }
 

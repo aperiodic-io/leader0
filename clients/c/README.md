@@ -120,7 +120,7 @@ clients/c/fuzz/run.sh 60 # the fuzz targets, a minute each
   error, silence, a closed connection; AppendMany's acks; quorum reads; tails; deletes; owners;
   a producer refused going on in a new epoch (`producers`, `producer_refused_in_a_flush`), past
   its writer's newest epoch when a node's fence refused it (`producer_fenced`).
-- `test_follow`: producers against nodes in the process that freeze, die, are cut off, come back and
+- `test_follow`: producers against nodes in the process that freeze, babble, die, are cut off, come back and
   name a leader (rule R21), each fault alone and drawn at random, with the library's clock set on and
   its allocations failing. `test_follow <part of a name>` runs some.
 - `test_lane`: what a node's frames may hold, whatever their ids and bodies, over the client's own
