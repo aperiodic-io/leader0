@@ -1,7 +1,7 @@
 //! The extents class's rules (`StreamConfig::extents`): retention that keeps whole arenas, a
 //! writer log closed before its age limit, the appends refused, and one event rebuilt from its
 //! arena. A child of `node`, so its rules reach the node's fields as they did there; the codec is
-//! `leader0-codec` (an arena is now a chain: its root and the events after it), which
+//! `leader0_wire::codec` (an arena is now a chain: its root and the events after it), which
 //! `crate::extents` re-exports from `leader0_wire`.
 
 use crate::Node;

@@ -170,6 +170,9 @@ def starts_a_node(names):
     return [n for n in names if TESTKIT in closure([n], dev=[n])]
 
 
+# The files a crate compiles from outside its directory (`include!`), which its manifest does not say.
+INCLUDED = {"leader0-codec": ["crates/wire/src/codec.rs"]}
+
 def packages(files):
     """The packages to test for a change: those whose build, their tests' too, compiles a changed
     crate's directory; every one for what decides them all. (Not the models: models.yml's.)"""
@@ -182,7 +185,7 @@ def packages(files):
     if any(f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or f.startswith(".config/") for f in files):
         return sorted(names)
     node = closure([ITS_NODE])
-    built = {n: [*closure([n], dev=[n]), *(node if starts_a_node([n]) else [])] for n in names}
+    built = {n: [*closure([n], dev=[n]), *(node if starts_a_node([n]) else []), *INCLUDED.get(n, [])] for n in names}
     return sorted(n for n in names if any(f.startswith(d) for d in built[n] for f in files))
 
 
@@ -290,6 +293,8 @@ def main():
         doors = ["leader0-agents", "leader0-durable", "leader0-gateway", "leader0-kafka", "leader0-otlp", "leader0-proxy", "leader0-router"]
         assert starts_a_node(doors) == doors and set(doors) <= set(packages(["crates/storage/src/log.rs"]))
         assert starts_a_node(["leader0-kafka", "leader0-client", "leader0-storage"]) == ["leader0-kafka"]
+        # (a file another crate includes is that crate's too)
+        assert {"leader0-codec", "leader0-wire"} <= set(packages(["crates/wire/src/codec.rs"]))
         assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")
         assert unmeasured(perf + ["!crates/wire/**"]) == ["crates/wire/"]

@@ -623,7 +623,7 @@ hours and a feature 5 to 14, and one pass of `ci.yml` 1 to 3.
 | 8 | `ci: teach the gates a second workspace`: built (`--workspace apps` for the two coverage gates) | M | | 6-10 | |
 | 9 | `build: give the adapters a workspace of their own`, with its check and its two workflows | M | 60,000 | 8-12 | 1, 3, 5, 6, 7, 8 |
 | | **Move 1** | | | | |
-| 10 | `refactor(wire): take the trace codec into leader0-wire` | S | | 3-5 | the cleanup |
+| 10 | `refactor(wire): take the trace codec into leader0-wire`: built; `leader0-codec` stays, unpublished, as the C ABI over that file | S | | 3-5 | the cleanup |
 | 11 | `refactor(wire,client): move extents, forks and the agent features into the published crates` | M | 1,900 | 6-10 | 9, 10 |
 | 12 | `feat(node): serve extents, event reads and forks in every build` | L | 3,500 | 12-20 | 11 |
 | 13 | `test(acceptance): run a node's features in Core's suite` | M | 2,000 | 6-10 | 12 |

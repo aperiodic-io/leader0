@@ -145,7 +145,7 @@ pub fn take(a: &str, doc: &serde_json::Value) -> Option<serde_json::Value> {
 
 /// Whether a stored event is a trace-codec event's first chunk, as the gateway writes each
 /// event of a stream not raw: a whole or first chunk's tag, the codec's version, its `back` (a
-/// varint), then a zstd frame's magic (`leader0_codec`'s layout).
+/// varint), then a zstd frame's magic (`leader0_wire::codec`'s layout).
 pub fn encoded(p: &[u8]) -> bool {
     use leader0_node::chunks::{FIRST, WHOLE};
     let head = matches!(p, [WHOLE | FIRST, v, ..] if *v == leader0_wire_agents::extents::VERSION);

@@ -57,7 +57,7 @@ EXEMPT = {
 # What a build `--without` a feature holds (ci.yml's test-leader0, the design notes §6.5): the
 # formal-coverage job judges every other crate's lines
 WITHOUT = ("crates/wire/src/", "crates/node/src/", "crates/cluster/src/", "clients/rust/src/")
-DECLARATIONS = {"crates/cluster/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/import.rs", "crates/wire/src/lib.rs"}
+DECLARATIONS = {"clients/codec/src/lib.rs", "crates/cluster/src/lib.rs", "crates/node/src/lib.rs", "crates/storage/src/lib.rs", "crates/wire/src/import.rs", "crates/wire/src/lib.rs"}
 
 
 def hits(lcov):
@@ -231,6 +231,8 @@ def test():
         ("a declarations-only file, exempt", {"crates/cluster/src/lib.rs": "pub mod a;\npub mod b;\n"}, "", True),
         ("any crate's file of declarations only (modules, uses, docs), exempt",
          {"crates/newcrate/src/lib.rs": "//! x\n\n#[cfg(test)]\nmod t;\npub mod a;\npub use a::B;\n"}, "", True),
+        ("the codec's standalone crate, which only includes leader0-wire's file",
+         {"clients/codec/src/lib.rs": 'mod codec {\n    include!("x.rs");\n}\npub use codec::*;\n'}, "", True),
         ("every changed line run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "1"), True),
         ("a changed line not run", {"crates/cluster/src/a.rs": code}, lcov_a.replace("{n}", "0"), False),
         # a test-only item above the code: the code after it is still gated (it was not, and

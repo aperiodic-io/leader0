@@ -8,7 +8,7 @@
     reason = "the binary's malloc and calloc count bytes, then call glibc's"
 )]
 
-use leader0_codec::{Decoder, Encoder, Extents, header};
+use leader0_wire::codec::{Decoder, Encoder, Extents, header};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
