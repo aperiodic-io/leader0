@@ -115,6 +115,8 @@ struct Now {
     turn: usize,
     next: u64,
     out: BTreeMap<u64, Out>,
+    /// No append before this one is due: thousands may wait, and each new one is sent.
+    due: u64,
     /// When one of its appends was last stored.
     stored: Instant,
     watched: bool,
@@ -128,6 +130,7 @@ impl Now {
         self.count += 1;
         self.since = crate::clock::tokio_now();
         self.out.values_mut().for_each(|o| o.due = true);
+        self.due = 0;
     }
 
     /// When its appends have waited `LATE`, none stored in that time.
@@ -152,6 +155,7 @@ impl Home {
             turn: at,
             next: 0,
             out: BTreeMap::new(),
+            due: 0,
             stored: now,
             watched: false,
         })))
@@ -340,7 +344,8 @@ impl Follower {
         };
         let (at, count, link) = (g.at, g.count, g.link.clone());
         let mut waiting = link.waiting.lock();
-        for (&id, o) in g.out.iter_mut().filter(|(_, o)| o.due) {
+        let from = std::mem::replace(&mut g.due, g.next);
+        for (&id, o) in g.out.range_mut(from..).filter(|(_, o)| o.due) {
             o.due = false;
             let answer = link.push(&mut waiting, &c, o.body.clone(), self.window, self.timeout);
             let (me, home) = (self.clone(), home.clone());
@@ -1424,6 +1429,36 @@ mod model_follow {
             let sent = k.sent(1).len() + k.sent(2).len();
             assert!((6..=20).contains(&sent), "sent {sent} times");
             one.abort();
+        });
+    }
+
+    /// Why: a producer that is behind has thousands of appends waiting. An append that looked at
+    /// each of them to be sent kept it behind: the client's CPU went there, not to the nodes.
+    #[test]
+    fn an_append_costs_the_same_however_many_wait() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            let (f, home) = (c.follower(), c.new_home(0));
+            let body = encode_append(1, &batch(0, 0));
+            let mut waits = vec![];
+            // (the least of 20 rounds: what else runs on the machine only adds)
+            let hundred = |waits: &mut Vec<Waits>| {
+                let round = |_| {
+                    let t = crate::clock::now();
+                    waits.extend((0..100).map(|_| f.begin(&home, body.clone(), true)));
+                    crate::clock::now() - t
+                };
+                (0..20).map(round).min().unwrap()
+            };
+            let few = hundred(&mut waits);
+            waits.extend((0..50_000).map(|_| f.begin(&home, body.clone(), false)));
+            let many = hundred(&mut waits);
+            assert!(
+                many < 5 * few,
+                "{many:?} a hundred, {few:?} with few waiting"
+            );
         });
     }
 
