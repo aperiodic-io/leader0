@@ -1926,6 +1926,30 @@ func TestModelABatchSentAgainAtItsDeadlineGoesRoundTheNodes(t *testing.T) {
 	}
 }
 
+// Why: nodes that name each other have a home go to and fro as fast as they answer, all that waits
+// sent again each time: a home that has just moved waits before they are asked for it again. The
+// first move does not wait.
+func TestModelNodesThatNameEachOtherAreNotSentAnAppendWithoutEnd(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g := k.connect(), &gate{}
+	cl.AppendWindow = 0 // (or all but eight sends a node wait here, unseen, for as long as they do)
+	k.elect(nobody, 2, 0)
+	k.elect(1, 1, 1)
+	k.elect(0, 2, 2)
+	for i := range 3 {
+		k.slow(i, time.Minute)
+	}
+	sends(t, cl, g, 0, 0, 0)
+	time.Sleep(time.Second)
+	n := 0
+	for _, f := range k.nodes {
+		n += len(f.got())
+	}
+	if _, homes := g.homeNow(); n > 22 || homes > 22 || homes < 3 {
+		t.Fatalf("sent %d times in a second, to %d homes", n, homes)
+	}
+}
+
 // Why: a connection that is dead alone, its node at work, is found so by requests that each wait
 // less than the timeout too, or every read of a caller in a hurry fails there for good. Heard, it
 // stays, however many of them it fails.

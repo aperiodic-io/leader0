@@ -380,6 +380,8 @@ type moves struct {
 	// which home this is, counted (0: none yet), and since when
 	count uint64
 	since time.Time
+	// until when it was not asked for, moved to a leader too soon after the move before (asks)
+	calm time.Time
 	// the connection they go out on (nil: not reached yet), whether it is dialled, and the wait
 	// before that: every node has failed them in turn
 	conn  *conn
@@ -748,21 +750,26 @@ func (g *gate) watch(cl *Client) {
 }
 
 // asks moves the gate, which waits at `node`, by what the asks gave so far, `now` on their clock:
-// an append that still waits there, or nil if none does.
-func (g *gate) asks(cl *Client, node int, a *asking, ms func(time.Time) int64) []byte {
+// an append that still waits there, or nil if none does, and how long until the gate is looked after
+// again: nodes that name each other would have a home that has just moved go to and fro without end.
+func (g *gate) asks(cl *Client, node int, a *asking, ms func(time.Time) int64) ([]byte, time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
 	late := g.late(cl, now)
 	if g.at != node || late.IsZero() || late.After(now) || cl.unasked() > 0 {
-		return nil
+		return nil, 0
 	}
 	if to := a.to(ms(now), ms(g.since)); to != nobody {
+		var again time.Duration
+		if now.Sub(g.since) < lateAfter || now.Sub(g.calm) < lateAfter {
+			again, g.calm = lateAfter, now.Add(lateAfter)
+		}
 		g.move(to)
 		g.flush(cl)
-		return nil
+		return nil, again
 	}
-	return g.out[g.head].body
+	return g.out[g.head].body, 0
 }
 
 // askAround asks node `node` and another whom they follow, every lateAfter, and moves the gates
@@ -787,11 +794,12 @@ func (cl *Client) askAround(node int, w *waiting) {
 		cl.follow.mu.Unlock()
 		var body []byte
 		var left []*gate
+		var again []time.Duration
 		for _, g := range gates {
-			if b := g.asks(cl, node, a, ms); b != nil {
+			if b, wait := g.asks(cl, node, a, ms); b != nil {
 				body = b
 			} else {
-				left = append(left, g)
+				left, again = append(left, g), append(again, wait)
 			}
 		}
 		cl.follow.mu.Lock()
@@ -801,8 +809,8 @@ func (cl *Client) askAround(node int, w *waiting) {
 			delete(cl.follow.asks, node)
 		}
 		cl.follow.mu.Unlock()
-		for _, g := range left { // (it looks again at once: the new home may be silent too)
-			g.timer.Reset(0)
+		for i, g := range left { // (it looks again at once: the new home may be silent too)
+			g.timer.Reset(again[i])
 		}
 		if none {
 			return
