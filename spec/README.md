@@ -3028,6 +3028,30 @@ A node makes a log durable out of order whenever a producer has several batches 
 gap is pushed in sequence. Test: `a_live_feed_that_joins_behind_a_gap_delivers_everything_after_it`
 (failed first: the feed stalled after batch 2).
 
+## The traces table's writer as a client: `TracesReader` (`crates/models/src/traces_reader.rs`)
+
+Modelled before `apps/traces` is built (docs/proposals/one-node-binary.md, "The traces table"):
+the node's exporter becomes a process that reads the node as any client does, and the model holds
+what changes then. Two writers (two crashes in all), one log of 2 spans with a message each, a
+messages and a spans table, a delete of every span appended, and a node that may not have applied
+it when asked for its floor. `Once`, `NoLoss`, `Referenced`, `NoResurrect` and
+`DeletesPropagate` hold over 1,298,542 states, and the design reaches a table whose watermark
+covers every span. Each rule has a config without it that fails:
+
+| Rule off | Fails |
+|---|---|
+| a commit is the exclusive create of the next version | `Referenced` |
+| a refused writer reads the table again and, if the watermark moved, drops its batch | `Once` |
+| a batch's messages are committed before its spans | `Referenced` |
+| `Floor` is asked before a batch's files are written | `NoResurrect` |
+| `Floor` is asked in turn for the streams with live files | `DeletesPropagate` |
+
+Not covered: a writer's memory of the messages it has written (each span names a message of its
+own here, so neither a shared message nor one another writer removed since), that a later round
+comes at all (no liveness), more than one stream (so not the bound on streams a round asks for), a read of the
+log in parts, Parquet and compaction, and retention by age, which `Export` holds for the node's
+exporter. The code (`apps/traces`) comes with its model test against this.
+
 ## The gateway: `frames::props`, `props_gateway`
 
 | Property | Check | Bound |
