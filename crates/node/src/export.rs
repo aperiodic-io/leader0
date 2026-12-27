@@ -2577,9 +2577,9 @@ impl<X: Ext> Exporter<X> {
     /// writer took the version, and this one reads the versions it missed and commits at the
     /// next (`catch_up`, the ExportShared model's `rebase`). Rows of a log deleted since they
     /// were read, or past retention, are not written (`drop_deleted`, `expire`).
-    async fn commit<A: Addon>(
+    async fn commit<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         removes: Vec<String>,
         now: u64,
@@ -2626,7 +2626,7 @@ impl<X: Ext> Exporter<X> {
             let name = format!(
                 "{}/{min}-{max}-{}-{v}_{n}-{r:016x}.parquet",
                 part.dir(),
-                node.cfg.id
+                node.id()
             );
             let size = bytes.len() as u64;
             self.put_object(&Self::at(&st.prefix, &name)?, bytes.into(), PutMode::Create)
