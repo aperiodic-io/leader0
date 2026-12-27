@@ -425,6 +425,44 @@ mod tests {
         for c in cases() {
             let got = (c.run)();
             assert_eq!(got.violated, c.expect, "{}", c.name);
+            // (a guard that lets more or fewer states through moves the count)
+            if c.expect.is_none() {
+                assert_eq!(got.distinct, 1_298_542, "{}", c.name);
+            }
         }
+    }
+
+    /// Why: the invariants the design keeps say nothing unless they refuse the state that
+    /// breaks them, in either table.
+    #[test]
+    fn each_invariant_refuses_the_state_that_breaks_it() {
+        let m = TracesReader::ALL;
+        let table = |files: [u8; 2], wm: u8| {
+            let mut t = Table {
+                nv: 2,
+                files: [0; V],
+                wms: [0; V],
+            };
+            (t.files[0], t.files[1], t.wms[1]) = (files[0], files[1], wm);
+            t
+        };
+        let mut s = m.init()[0];
+        (s.end, s.del, s.deleted, s.rounded) = (2, 2, true, true);
+        for t in [MESSAGES, SPANS] {
+            let mut one = s;
+            one.tables[t] = table([0b01, 0], 2);
+            assert_eq!(m.check_inv(&one, false), Err("DeletesPropagate"), "{t}");
+        }
+        let mut s = m.init()[0];
+        s.end = 2;
+        s.tables = [table([0b01, 0], 1); 2];
+        assert_eq!(m.check_inv(&s, false), Ok(()));
+        let goal = TracesReader {
+            goal: true,
+            ..TracesReader::ALL
+        };
+        assert_eq!(goal.check_inv(&s, false), Ok(()));
+        s.tables = [table([0b01, 0b10], 2); 2];
+        assert_eq!(goal.check_inv(&s, false), Err("Reached"));
     }
 }
