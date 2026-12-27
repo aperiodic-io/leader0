@@ -388,7 +388,7 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 		// (taken and not answered, or answered unknown: Rust's Error::outcome_unknown)
 		return 0, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
 	case r.Is != "stored":
-		return 0, fmt.Errorf("leader0: unexpected %s answer", r.Is)
+		return 0, fmt.Errorf("%w: unexpected %s answer", ErrOutcomeUnknown, r.Is)
 	}
 	o.len, o.poisoned = r.Seq+uint64(len(events)), false
 	if ckpt {
