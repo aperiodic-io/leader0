@@ -103,3 +103,25 @@ async fn a_dropped_node_is_gone() {
     drop(node);
     assert!(!proc.exists());
 }
+
+/// Why: a test asks a node what it counted (the feeds opened on it) and cannot look into it: it
+/// reads what an operator does, also once the node was started again.
+#[tokio::test]
+async fn a_node_says_its_metrics() {
+    let mut node = leader0_testkit::node().start().await;
+    for _ in 0..2 {
+        let said = node.metrics().await;
+        assert!(said.starts_with("# "), "the body alone: {said}");
+        assert!(said.contains("leader0_requests_total"), "{said}");
+        node.restart().await;
+    }
+}
+
+/// Why: a test of a node that is not there needs an address that refuses every call.
+#[tokio::test]
+async fn a_reserved_port_refuses_calls_while_it_is_held() {
+    let (held, at) = leader0_testkit::reserve();
+    let said = tokio::net::TcpStream::connect(at).await.unwrap_err();
+    assert_eq!(said.kind(), std::io::ErrorKind::ConnectionRefused);
+    drop(held);
+}

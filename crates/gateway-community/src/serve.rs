@@ -20,7 +20,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// A node and its HTTP door in this process, with no config: the data under ./.leader0,
+    /// A node and its HTTP door, with no config: the data under ./.leader0,
     /// and a token for the streams under dev/ (docs/QUICKSTART.md).
     Dev {
         /// Where the HTTP door listens: a loopback address unless --listen is given.
@@ -30,6 +30,9 @@ enum Cmd {
         /// and writes the streams).
         #[arg(long)]
         listen: bool,
+        /// The node binary: by default, leader0-node-single-agents beside this one or on PATH.
+        #[arg(long)]
+        node_bin: Option<PathBuf>,
     },
 }
 
@@ -43,11 +46,18 @@ pub async fn main(name: &str, make: MakeAdmit, routes: bool) -> Result<()> {
         .init();
     match Cli::parse() {
         Cli {
-            cmd: Some(Cmd::Dev { http, listen }),
+            cmd:
+                Some(Cmd::Dev {
+                    http,
+                    listen,
+                    node_bin,
+                }),
             ..
         } => {
-            let dev = crate::dev::start(crate::dev::DIR.as_ref(), http, listen).await?;
+            let dev = crate::dev::start(crate::dev::DIR.as_ref(), http, listen, node_bin).await?;
+            let stop = stops()?;
             print!("{}", dev.banner());
+            std::process::exit(dev.serve(stop).await?);
         }
         Cli {
             config: Some(config),
@@ -64,20 +74,30 @@ pub async fn main(name: &str, make: MakeAdmit, routes: bool) -> Result<()> {
         }
         _ => anyhow::bail!("give --config <file>, or run `{name} dev`"),
     }
-    stopped().await;
+    // (everything acknowledged is on disk already, and under write caching rests on the other
+    // copies, as after a kill: the gateway just ends, and is not killed only after the
+    // supervisor's grace period)
+    stops()?.recv().await;
     Ok(())
 }
 
 /// The supervisor's stop, SIGTERM, or an interrupt (`dev` in a terminal, or a container's first
-/// process, which sees no signal it does not handle). Everything acknowledged is on disk already
-/// (and under write caching rests on the other copies, as after a kill), so the process just
-/// ends, and is not killed only after the supervisor's grace period.
-async fn stopped() {
+/// process, which sees no signal it does not handle): a message for each.
+fn stops() -> Result<tokio::sync::mpsc::Receiver<()>> {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).expect("a handler for SIGTERM");
-    let mut int = signal(SignalKind::interrupt()).expect("a handler for SIGINT");
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-    }
+    let mut term = signal(SignalKind::terminate()).context("a handler for SIGTERM")?;
+    let mut int = signal(SignalKind::interrupt()).context("a handler for SIGINT")?;
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            if tx.send(()).await.is_err() {
+                return;
+            }
+        }
+    });
+    Ok(rx)
 }

@@ -61,11 +61,12 @@ def unchecked(ci, models, files):
 
 def closure(roots, dev=(), optional=False):
     """The directories of the crates that a default-feature build of `roots` compiles (of `dev`'s
-    too: their dev-dependencies; `optional`: with whatever features)."""
+    too: their dev-dependencies; `optional`: with whatever features). A dependency has the features
+    that those that name it ask for, too."""
 
-    def on(features):
-        """The optional dependencies that the default feature turns on."""
-        todo, seen = ["default"], set()
+    def on(features, asked):
+        """The optional dependencies that the default feature and the ones `asked` for turn on."""
+        todo, seen = ["default", *asked], set()
         while todo:
             f = todo.pop()
             if f not in seen:
@@ -83,17 +84,17 @@ def closure(roots, dev=(), optional=False):
                 for n, d in table.items():
                     d = d if isinstance(d, dict) else {}
                     if optional or not d.get("optional") or n in enabled:
-                        yield d.get("package", n)
+                        yield d.get("package", n), d.get("features", [])
 
     files = subprocess.run(["git", "ls-files", "crates/*/Cargo.toml", "clients/*/Cargo.toml"], check=True, capture_output=True, text=True).stdout.split()
     crates = {(m := tomllib.load(open(f, "rb")))["package"]["name"]: (f, m) for f in files}
-    todo, seen = list(roots), set()
+    todo, seen = [(r, []) for r in roots], {}
     while todo:
-        name = todo.pop()
-        if name in crates and name not in seen:
-            seen.add(name)
+        name, asked = todo.pop()
+        if name in crates and (name not in seen or not seen[name] >= set(asked)):
+            seen[name] = seen.get(name, set()) | set(asked)
             m = crates[name][1]
-            todo += deps(m, name in dev, on(m.get("features", {})))
+            todo += deps(m, name in dev, on(m.get("features", {}), seen[name]))
     return sorted(crates[name][0].removesuffix("Cargo.toml") for name in seen)
 
 
@@ -235,7 +236,9 @@ def main():
         assert {"leader0-storage", "leader0-node", "leader0-cluster"} <= set(packages(["crates/storage/src/log.rs"]))
         assert "leader0-otlp" in packages(["crates/otlp/src/lib.rs"]) and "leader0-storage" not in packages(["crates/otlp/src/lib.rs"])
         # (and what its tests start as a process, though they link none of it)
-        assert {"leader0-kafka", "leader0-router"} <= set(packages(["crates/storage/src/log.rs"])) and "leader0-otlp" not in starts_a_node(["leader0-otlp"])
+        # (a product's through the feature it asks its gateway for)
+        doors = ["leader0-agents", "leader0-durable", "leader0-gateway", "leader0-kafka", "leader0-otlp", "leader0-proxy", "leader0-router"]
+        assert starts_a_node(doors) == doors and set(doors) <= set(packages(["crates/storage/src/log.rs"]))
         assert starts_a_node(["leader0-kafka", "leader0-client", "leader0-storage"]) == ["leader0-kafka"]
         assert "leader0-storage" in packages(["Cargo.lock"]) and "packs-s3-server" not in packages(["Cargo.lock"]) and packages(["docs/x.md", "crates/models/src/wal.rs"]) == []
         assert runs(ci, "Cargo.toml") and not runs(ci, "README.md") and not runs(ci, "docs/x/y.png")

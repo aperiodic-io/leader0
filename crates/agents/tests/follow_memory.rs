@@ -29,7 +29,7 @@ static A: Counting = Counting;
 mod model {
     use super::*;
     use leader0_gateway::http::Products;
-    use leader0_gateway::testkit::{Node, ask_with, door_to, one_node};
+    use leader0_gateway::testkit::{ask_with, door_to, one_node};
     use serde_json::{Value, json};
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -62,12 +62,8 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn requests_that_wait_hold_no_more_than_their_room() {
         const WAITS: usize = 8;
-        let dir = tempfile::tempdir().unwrap();
-        let (_held, node_at) = leader0_node::test_util::reserve();
-        let mut node = one_node(dir.path());
-        node.listen_tcp = Some(node_at);
-        let node = Node::open_as(node).await.unwrap();
-        node.spawn_listeners().await.unwrap();
+        let node = one_node().start().await;
+        let node_at = node.addr();
         // (room for every send to parse at once)
         let meter = leader0_wire::rpc::Meter::new(1 << 30);
         let own = meter.clone();
@@ -110,25 +106,25 @@ mod model {
                 })
             })
             .collect();
-        let feeds = || {
+        let feeds = async || {
             let ok = "leader0_requests_total{kind=\"subscribe\",outcome=\"ok\"} ";
-            let said = node.metrics();
+            let said = node.metrics().await;
             let n = said.lines().find_map(|l| l.strip_prefix(ok));
             n.map_or(0, |n| n.parse::<usize>().unwrap())
         };
-        // (beside them: the node's and its client's copies of the events, as text. Asked until
+        // (beside them: the client's copies of the events, as text. Asked until
         // it holds, as a read's bytes may be let go a moment after, or until a send is answered:
         // with no update to its task, that is after `MAX_WAIT`)
         let beside = 16 << 20;
         loop {
             let (held, live) = (meter.held(), LIVE.load(Relaxed).saturating_sub(before));
-            if feeds() == WAITS && held == bodies && live <= held + beside {
+            if feeds().await == WAITS && held == bodies && live <= held + beside {
                 break;
             }
             assert!(
                 waits.iter().all(|w| !w.is_finished()),
                 "one ended: {live} bytes live, {held} of room, {bodies} of bodies, {} feeds",
-                feeds()
+                feeds().await
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

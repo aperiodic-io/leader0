@@ -35,11 +35,7 @@ pub(crate) const PRODUCTS: leader0_gateway::http::Products = |cfg| {
 #[cfg(test)]
 pub(crate) async fn door(
     change: impl FnOnce(&mut Http),
-) -> (
-    std::net::SocketAddr,
-    Arc<leader0_gateway::testkit::Node>,
-    tempfile::TempDir,
-) {
+) -> (std::net::SocketAddr, leader0_gateway::testkit::Node) {
     leader0_gateway::testkit::door(PRODUCTS, change).await
 }
 

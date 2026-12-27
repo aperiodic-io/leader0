@@ -1,4 +1,4 @@
-@kafka @core
+@cluster @kafka
 Feature: Kafka clients read and write through the experimental Kafka listener
   The listener (`leader0-kafka`, docs/KAFKA-COMPATIBILITY.md) is a process of its own beside the
   nodes, off unless an operator runs it. Its clients sign in over SASL/PLAIN with the token its
