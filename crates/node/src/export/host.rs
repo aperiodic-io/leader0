@@ -15,11 +15,11 @@ pub trait Host: Send + Sync {
     /// How long the class of `stream` keeps its rows (`remote_retention_ms`; None: for ever).
     fn keeps_ms(&self, stream: &str) -> Option<u64>;
     /// Keeps the dedup ids of the rows a commit of `st` writes, durable before it is sent.
-    fn record<'r, X: Ext>(
+    fn record<X: Ext>(
         &self,
         x: &Exporter<X>,
         st: &mut State<X>,
-        rows: Vec<&'r Row>,
+        rows: Vec<&Row>,
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -36,11 +36,11 @@ impl<A: Addon> Host for LocalNode<A> {
         self.class(stream).and_then(|c| c.1.remote_retention_ms)
     }
 
-    async fn record<'r, X: Ext>(
+    async fn record<X: Ext>(
         &self,
         x: &Exporter<X>,
         st: &mut State<X>,
-        rows: Vec<&'r Row>,
+        rows: Vec<&Row>,
     ) -> Result<()> {
         x.record(self, st, rows.into_iter()).await
     }
@@ -59,11 +59,11 @@ impl<H: Host> Host for std::sync::Arc<H> {
         (**self).keeps_ms(stream)
     }
 
-    fn record<'r, X: Ext>(
+    fn record<X: Ext>(
         &self,
         x: &Exporter<X>,
         st: &mut State<X>,
-        rows: Vec<&'r Row>,
+        rows: Vec<&Row>,
     ) -> impl Future<Output = Result<()>> + Send {
         (**self).record(x, st, rows)
     }
