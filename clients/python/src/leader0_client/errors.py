@@ -126,3 +126,5 @@ class Unsupported(Leader0Error):
 
 class Closed(Leader0Error):
     """A request after ``close``, or of a feed after its end."""
+
+    sent = False  # (whether a node was sent the request before the close)

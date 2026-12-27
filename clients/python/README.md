@@ -81,6 +81,7 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
 | `codec` (and `_xxh3`) | frames, batches, control JSON, owner frames, cursors, xxh3, dedup keys (R14, R16) |
 | `connection` | one socket to one node, requests matched to answers by id, a feed's frames queued |
 | `mesh` | routing (R17), a stream's nodes, the dial and its hello (R10), failover with backoff and the same bytes (R1 to R5), quorums (R11), an owner's request to the next node (R8) |
+| `follow` | a producer's home, and its moves to the leader a node names (R21) |
 | `producer` | a writer log's numbering and window, outcomes oldest first (R9) |
 | `reader` | consumers, cursors (R11, R12), tails (R13), follows |
 | `owner` | owned streams (R7, R8) |
@@ -95,10 +96,17 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   (30 s). Reads ask the stream's nodes in the order a node lists them (`nodes`), starting with
   the one read last. A producer sends to a home node among the stream's nodes and fails over
   the same way.
+- **Following a leader.** Where the nodes say which leader they follow (R21), a producer starts at
+  the node that a node lists first. Its unanswered batches move, in their order and with the same
+  bytes, to the leader another node names once their own has been silent for about 75 ms, follows
+  nobody or is behind; and to the next node at once when the connection closes. This runs in the
+  client's event loop, also between `flush` and `sync`: a loop that is kept busy moves nothing.
 - **Connections.** There is one connection per node, opened on first use. Its requests are
   multiplexed by request id. It is dropped on any failure, so a hung connection is not reused.
   A producer, a tail and a feed each have connections of their own (close them with their own
-  `close`). `rpc_timeout` (1.5 s) bounds a request and a dial.
+  `close`). Where the nodes name a leader, producers share the client's, and one that a node is
+  still heard on is kept when a request on it fails; a silent one closes once nothing waits on it.
+  `rpc_timeout` (1.5 s) bounds a request and a dial.
 - **Errors.** Every error is a `Leader0Error` and follows the other SDKs' classification:
 
   | Python | Go | C | Means |
