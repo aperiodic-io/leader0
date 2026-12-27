@@ -173,6 +173,8 @@ pub async fn asked_at_most(w: &mut Mesh, n: usize) {
 struct Says {
     follows: Vec<Mutex<Follows>>,
     stalls: Vec<AtomicBool>,
+    /// When each append reached the relay of node 1, the leader named next.
+    came: Mutex<Vec<Instant>>,
 }
 
 fn measured_relay(
@@ -200,6 +202,9 @@ fn measured_relay(
                         && matches!(f.kind, Kind::Append | Kind::AppendMany)
                     {
                         continue;
+                    }
+                    if i == 1 && matches!(f.kind, Kind::Append | Kind::AppendMany) {
+                        a.came.lock().unwrap().push(Instant::now());
                     }
                     let mut out = bytes::BytesMut::new();
                     f.encode_into(&mut out);
@@ -247,6 +252,7 @@ pub async fn measured(w: &mut Mesh) {
                 let says = Arc::new(Says {
                     follows: (0..n).map(|_| Mutex::new(f(0, 1))).collect(),
                     stalls: (0..n).map(|_| AtomicBool::new(false)).collect(),
+                    came: Mutex::default(),
                 });
                 let set = |i: usize, v| *says.follows[i].lock().unwrap() = v;
                 let (mut doors, mut names) = (vec![], vec![]);
@@ -323,7 +329,9 @@ pub async fn measured(w: &mut Mesh) {
                 for (p, t) in writers.into_iter().enumerate() {
                     let (stream, waits) = t.await.unwrap();
                     let max = |from: Instant, to: Instant| {
-                        let of = waits.iter().filter(|(t, d)| *t + *d >= from && *t < to);
+                        let of = waits
+                            .iter()
+                            .filter(|(t, d)| *t + *d >= from && *t + *d < to);
                         of.map(|w| w.1.as_micros() as f64 / 1000.0)
                             .fold(0.0, f64::max)
                     };
@@ -344,6 +352,11 @@ pub async fn measured(w: &mut Mesh) {
                     }
                     lost += got.iter().filter(|&&g| g != 1).count();
                 }
+                let came = says.came.lock().unwrap().clone();
+                let came: Vec<_> = (came.iter().filter(|c| **c > at).take(8))
+                    .map(|c| c.duration_since(at).as_millis())
+                    .collect();
+                println!("CAME {tag}: the first appends at node 1, ms after the fault: {came:?}");
                 println!("DONE {tag} lost_or_twice={lost}");
             }
         }
