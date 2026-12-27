@@ -252,6 +252,10 @@ struct Waiting {
     more: Arc<tokio::sync::Notify>,
 }
 
+fn lately(t: Option<Instant>) -> bool {
+    t.is_some_and(|t| crate::clock::tokio_now().duration_since(t) < LEADERLESS)
+}
+
 impl Following {
     /// A node answered where a stream is, with whom it follows or without.
     pub(super) fn heard(&self, follows: bool) {
@@ -271,18 +275,17 @@ impl Following {
         }
     }
 
-    /// The nodes were asked, and none says whom it follows.
+    /// The nodes were asked lately, and none says whom it follows: they are not asked again yet.
     fn leaderless(&self) -> bool {
-        let (follows, nothing) = *self.said.lock();
-        let lately = |t: Option<Instant>| {
-            t.is_some_and(|t| crate::clock::tokio_now().duration_since(t) < LEADERLESS)
-        };
-        lately(nothing) && !lately(follows)
+        lately(self.said.lock().1) && !self.leads()
     }
 
-    /// The nodes say whom they follow: a home that fails is left (`Follower::next`).
+    /// The nodes say whom they follow: a home that fails is left (`Follower::next`). Some may say
+    /// nothing of it (an upgrade under way): one that did lately, or was the last to answer, is
+    /// enough.
     pub(super) fn leads(&self) -> bool {
-        self.said.lock().0.is_some() && !self.leaderless()
+        let (follows, nothing) = *self.said.lock();
+        follows.is_some() && (lately(follows) || follows >= nothing)
     }
 }
 
@@ -1458,6 +1461,17 @@ mod model_follow {
             f.heard(true);
             assert_eq!((f.leaderless(), f.leads()), (false, true));
             f.heard(false);
+            assert_eq!((f.leaderless(), f.leads()), (false, true));
+            // (a while later, none having named one since: asked again, but none leads)
+            ms(9_000).await;
+            f.heard(false);
+            ms(1_500).await;
+            assert_eq!((f.leaderless(), f.leads()), (true, false));
+            ms(10_000).await;
+            assert_eq!((f.leaderless(), f.leads()), (false, false));
+            f.heard(true);
+            assert_eq!((f.leaderless(), f.leads()), (false, true));
+            ms(20_000).await; // (and nothing else was said)
             assert_eq!((f.leaderless(), f.leads()), (false, true));
         });
     }
