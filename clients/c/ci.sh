@@ -6,7 +6,8 @@
 #   san    clang, ASan and UBSan, warnings as errors: every C test (the corpus, props and models,
 #          the client against fake nodes, the acceptance scenarios against real nodes)
 #   min    gcc without TLS and zstd (libc alone): what does not need them
-#   vg     valgrind's memcheck over the unit, property and client tests
+#   vg     valgrind's memcheck over the unit, property and client tests (test_follow for its memory
+#          alone: its bounds on waits do not hold there)
 #   cov    gcc --coverage over every C test: lines and branches of src/ at their floors
 #   cpp    the C++ types, ASan and UBSan, their unit and acceptance tests
 #   pkg    installed, a program built against it by pkg-config alone
@@ -39,8 +40,8 @@ done_
 step vg
 cmake -S "$here" -B "$b/vg" -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Debug > /dev/null
 cmake --build "$b/vg" -j"$(nproc)"
-for t in test_wire test_props test_client; do
-  valgrind --error-exitcode=9 --leak-check=full --errors-for-leak-kinds=definite,indirect -q "$b/vg/$t"
+for t in test_wire test_props test_client test_follow test_lane; do
+  L0_SLOW=1 valgrind --error-exitcode=9 --leak-check=full --errors-for-leak-kinds=definite,indirect -q "$b/vg/$t"
 done
 done_
 

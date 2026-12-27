@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,11 +38,52 @@ typedef struct conn {
     SSL *ssl;
 #endif
     uint64_t next_id;
+    /* its dial (conn_begin, conn_step), not after `by`: the addresses left to try */
+    enum { DIALS, SHAKES, GREETS, UP } state;
+    struct addrinfo *res, *at;
+    uint64_t by;
+    /* one that no call blocks on: what is to be written of `out` (its hello, `hail` bytes, until it
+     * is UP), the frame that is being read, and how many were; what a read and a write that do
+     * nothing wait for */
+    buf out, in;
+    size_t out_at, hail, have, need;
+    uint8_t h[13];
+    uint64_t heard;
+    short rd_ev, wr_ev;
+    bool dead;
+    uint64_t asked; /* a lane's: since when a question has no answer (0: none is out) */
+    int64_t left; /* what a turn reads of it still: a node may send without end */
+    unsigned *open; /* its node's, that it counts in since it is UP */
 } conn;
 
+/* a node, the learnt ones too: its id once a node said it; the connection it is asked on whom it
+ * follows, and where a stream is; what the asks of the appends whose home it is gave */
+struct node {
+    bool has_id, up; /* up: a connection to it was opened, and none failed since */
+    /* 1, and how many connections to it are open: the lane, the link, producers', readers'. The last
+     * of them all frees it: a producer may be freed after its client */
+    unsigned *open;
+    uint64_t id;
+    conn *lane;
+    asking ask;
+    bool waits; /* where_is waits for its answer */
+};
+
 struct l0_client {
+    /* the nodes: the n given, then those learnt from others' answers (`all`), which producers'
+     * appends alone go to */
     char **addrs;
-    size_t n;
+    size_t n, all;
+    struct node *nodes;
+    struct pollfd *fds; /* (room for a lane and a producer's connection a node) */
+    /* when a node last said whom it follows, and when one last said nothing of it (0: never); when
+     * the lanes were last read to their end; the client's first ms */
+    uint64_t names, nothing, listened, born;
+    /* the question of where a stream is that waits for its first answer, and that */
+    uint64_t start;
+    bool started;
+    size_t start_by;
+    jdoc start_doc;
     char *token;
     uint32_t rpc_ms, append_ms;
     char *ca_file, *server_name;
@@ -107,6 +149,14 @@ size_t l0_preferred(const l0_client *c, const char *stream) {
     return (size_t)(l0_xxh3_64(stream, strlen(stream)) % c->n);
 }
 
+static bool node_init(struct node *x, size_t i) {
+    memset(x, 0, sizeof *x);
+    asking_init(&x->ask, i);
+    x->open = malloc(sizeof *x->open);
+    if (x->open) *x->open = 1;
+    return x->open;
+}
+
 l0_status l0_connect(const char *const *nodes, size_t n, const char *token, const l0_options *opts,
                      l0_client **out) {
     *out = NULL;
@@ -121,8 +171,13 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
     }
     l0_client *c = calloc(1, sizeof *c);
     if (!c) return L0_NOMEM;
-    c->n = n;
+    c->n = c->all = n;
+    c->born = now_ms();
     c->addrs = calloc(n, sizeof *c->addrs);
+    c->nodes = calloc(n, sizeof *c->nodes);
+    c->fds = calloc(2 * n, sizeof *c->fds);
+    bool ok = c->nodes != NULL;
+    for (size_t i = 0; ok && i < n; i++) ok = node_init(&c->nodes[i], i);
     c->links = calloc(n, sizeof *c->links);
     c->detours = calloc(n, sizeof *c->detours);
     c->token = dupstr(token);
@@ -132,7 +187,7 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
         c->ca_file = dupstr(opts->ca_file);
         c->server_name = dupstr(opts->server_name);
     }
-    bool ok = c->addrs && c->links && c->detours && c->token && (!opts || !opts->ca_file || c->ca_file) &&
+    ok = ok && c->addrs && c->fds && c->links && c->detours && c->token && (!opts || !opts->ca_file || c->ca_file) &&
               (!opts || !opts->server_name || c->server_name);
     for (size_t i = 0; ok && i < n; i++) ok = (c->addrs[i] = strdup(nodes[i])) != NULL;
     if (!ok) {
@@ -145,21 +200,33 @@ l0_status l0_connect(const char *const *nodes, size_t n, const char *token, cons
 
 /* ---- connections ---- */
 
+static void open_less(unsigned *open) {
+    if (open && !--*open) free(open);
+}
+
 static void conn_free(conn *k) {
     if (!k) return;
+    open_less(k->open);
 #ifdef LEADER0_TLS
     if (k->ssl) SSL_free(k->ssl);
 #endif
     if (k->fd >= 0) close(k->fd);
+    if (k->res) freeaddrinfo(k->res);
+    buf_free(&k->out);
+    buf_free(&k->in);
     free(k);
 }
 
 void l0_close(l0_client *c) {
     if (!c) return;
-    for (size_t i = 0; i < c->n; i++) {
+    for (size_t i = 0; i < c->n; i++)
         if (c->links) conn_free(c->links[i]);
+    for (size_t i = 0; i < c->all; i++) {
+        if (c->nodes) conn_free(c->nodes[i].lane), open_less(c->nodes[i].open);
         if (c->addrs) free(c->addrs[i]);
     }
+    free(c->nodes);
+    free(c->fds);
     free(c->links);
     free(c->detours);
     free(c->addrs);
@@ -185,82 +252,56 @@ static l0_status wait_fd(int fd, short ev, uint64_t deadline) {
     }
 }
 
-static l0_status io_write(conn *k, const uint8_t *p, size_t n, uint64_t deadline) {
-    while (n > 0) {
-        ssize_t w;
-        short ev = POLLOUT;
+/* Reads or writes some of n bytes: how many; 0 if none now (k->rd_ev, wr_ev: what to wait for);
+ * -1 if the connection is gone. */
+static ssize_t io_some(conn *k, uint8_t *p, size_t n, bool wr) {
+    short *ev = wr ? &k->wr_ev : &k->rd_ev;
+    *ev = wr ? POLLOUT : POLLIN;
 #ifdef LEADER0_TLS
-        if (k->ssl) {
-            int r = SSL_write(k->ssl, p, n > 1u << 30 ? 1 << 30 : (int)n);
-            if (r > 0) {
-                w = r;
-            } else {
-                int e = SSL_get_error(k->ssl, r);
-                if (e == SSL_ERROR_WANT_READ) ev = POLLIN;
-                else if (e != SSL_ERROR_WANT_WRITE) return L0_IO;
-                l0_status st = wait_fd(k->fd, ev, deadline);
-                if (st) return st;
-                continue;
-            }
-        } else
-#endif
-        {
-            w = send(k->fd, p, n, MSG_NOSIGNAL);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK) return L0_IO;
-                l0_status st = wait_fd(k->fd, ev, deadline);
-                if (st) return st;
-                continue;
-            }
-        }
-        p += w;
-        n -= (size_t)w;
+    if (k->ssl) {
+        int len = n > 1u << 30 ? 1 << 30 : (int)n;
+        ERR_clear_error(); /* (another connection's failure is not this one's) */
+        int r = wr ? SSL_write(k->ssl, p, len) : SSL_read(k->ssl, p, len);
+        if (r > 0) return r;
+        int e = SSL_get_error(k->ssl, r);
+        *ev = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+        return e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE ? 0 : -1;
     }
-    return L0_OK;
+#endif
+    for (;;) {
+        ssize_t r = wr ? send(k->fd, p, n, MSG_NOSIGNAL) : recv(k->fd, p, n, 0);
+        if (r > 0) return r;
+        if (r == 0) return -1;
+        if (errno == EINTR) continue;
+        return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    }
 }
 
-static l0_status io_read(conn *k, uint8_t *p, size_t n, uint64_t deadline) {
+static l0_status io_all(conn *k, uint8_t *p, size_t n, bool wr, uint64_t deadline) {
     while (n > 0) {
-        ssize_t r;
-        short ev = POLLIN;
-#ifdef LEADER0_TLS
-        if (k->ssl) {
-            int x = SSL_read(k->ssl, p, n > 1u << 30 ? 1 << 30 : (int)n);
-            if (x > 0) {
-                r = x;
-            } else {
-                int e = SSL_get_error(k->ssl, x);
-                if (e == SSL_ERROR_WANT_WRITE) ev = POLLOUT;
-                else if (e != SSL_ERROR_WANT_READ) return L0_IO;
-                l0_status st = wait_fd(k->fd, ev, deadline);
-                if (st) return st;
-                continue;
-            }
-        } else
-#endif
-        {
-            r = recv(k->fd, p, n, 0);
-            if (r == 0) return L0_IO;
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK) return L0_IO;
-                l0_status st = wait_fd(k->fd, ev, deadline);
-                if (st) return st;
-                continue;
-            }
-        }
+        ssize_t r = io_some(k, p, n, wr);
+        if (r < 0) return L0_IO;
+        l0_status st = r ? L0_OK : wait_fd(k->fd, wr ? k->wr_ev : k->rd_ev, deadline);
+        if (st) return st;
         p += r;
         n -= (size_t)r;
     }
     return L0_OK;
 }
 
+/* whether bytes were taken off its socket that no read has had: a poll does not tell of them */
+static bool pending(const conn *k) {
+#ifdef LEADER0_TLS
+    return k->ssl && SSL_pending(k->ssl) > 0;
+#else
+    (void)k;
+    return false;
+#endif
+}
+
 /* whether a read would find bytes now (or the connection's end) */
 static bool readable(conn *k) {
-#ifdef LEADER0_TLS
-    if (k->ssl && SSL_pending(k->ssl) > 0) return true;
-#endif
+    if (pending(k)) return true;
     struct pollfd p = {k->fd, POLLIN, 0};
     return poll(&p, 1, 0) > 0;
 }
@@ -269,7 +310,7 @@ static l0_status send_frame(conn *k, uint8_t kind, uint64_t id, const uint8_t *b
     buf f = {0};
     frame_encode(&f, kind, id, body, n);
     if (f.oom) return L0_NOMEM;
-    l0_status st = io_write(k, f.p, f.len, deadline);
+    l0_status st = io_all(k, f.p, f.len, true, deadline);
     buf_free(&f);
     return st;
 }
@@ -277,14 +318,79 @@ static l0_status send_frame(conn *k, uint8_t kind, uint64_t id, const uint8_t *b
 static l0_status read_frame(conn *k, uint8_t *kind, uint64_t *id, buf *body, uint64_t deadline) {
     uint8_t h[13];
     uint32_t n;
-    l0_status st = io_read(k, h, 13, deadline);
+    l0_status st = io_all(k, h, 13, false, deadline);
     if (st) return st;
     if ((st = frame_header(h, kind, id, &n))) return st;
     body->len = 0;
     if (!buf_reserve(body, n ? n : 1)) return L0_NOMEM;
-    if ((st = io_read(k, body->p, n, deadline))) return st;
+    if ((st = io_all(k, body->p, n, false, deadline))) return st;
     body->len = n;
     return L0_OK;
+}
+
+/* Queues a frame on a connection that no call blocks on: false, and nothing queued, if there is no
+ * memory for it. */
+static bool conn_queue(conn *k, uint8_t kind, uint64_t id, const uint8_t *body, size_t n) {
+    if (k->out_at > k->out.len / 2) {
+        memmove(k->out.p, k->out.p + k->out_at, k->out.len - k->out_at);
+        k->out.len -= k->out_at;
+        k->hail = k->hail > k->out_at ? k->hail - k->out_at : 0;
+        k->out_at = 0;
+    }
+    if (!buf_reserve(&k->out, 13 + n)) {
+        k->out.oom = false; /* (what it holds is whole still) */
+        return false;
+    }
+    frame_encode(&k->out, kind, id, body, n);
+    return true;
+}
+
+static bool conn_unsent(const conn *k) { return k->out_at < (k->state == UP ? k->out.len : k->hail); }
+
+/* Writes what may be written now. */
+static void conn_write(conn *k) {
+    if (k->state < GREETS) return;
+    while (!k->dead && conn_unsent(k)) {
+        ssize_t w = io_some(k, k->out.p + k->out_at, (k->state == UP ? k->out.len : k->hail) - k->out_at, true);
+        if (w == 0) return;
+        if (w < 0) k->dead = true;
+        else k->out_at += (size_t)w;
+    }
+}
+
+/* Reads a frame into k->in: *got false if none is whole yet, or all that had come was read. */
+static l0_status conn_frame(conn *k, uint8_t *kind, uint64_t *id, bool *got) {
+    *got = false;
+    for (;;) {
+        bool head = k->have < 13;
+        size_t want = head ? 13 : 13 + k->need;
+        if (!head && k->have == want) break;
+        if (k->left <= 0 && !pending(k)) return L0_OK;
+        ssize_t r = io_some(k, head ? k->h + k->have : k->in.p + (k->have - 13), want - k->have, false);
+        if (r <= 0) return r ? L0_IO : L0_OK;
+        k->left -= r;
+        k->have += (size_t)r;
+        if (!head || k->have < 13) continue;
+        uint32_t n;
+        l0_status st = frame_header(k->h, kind, id, &n);
+        if (st) return st;
+        k->in.len = 0;
+        k->need = n;
+        if (!buf_reserve(&k->in, n ? n : 1)) return L0_NOMEM;
+    }
+    uint32_t n;
+    frame_header(k->h, kind, id, &n);
+    k->in.len = n;
+    k->have = 0;
+    k->heard++;
+    *got = true;
+    return L0_OK;
+}
+
+/* what a poll of it waits for */
+static short conn_events(const conn *k) {
+    if (k->state == DIALS) return POLLOUT;
+    return (short)(POLLIN | k->rd_ev | (k->state == SHAKES || conn_unsent(k) ? k->wr_ev : 0));
 }
 
 #ifdef LEADER0_TLS
@@ -300,108 +406,176 @@ static l0_status tls_ctx(l0_client *c) {
         SSL_CTX_free(x);
         return L0_INVALID;
     }
+    SSL_CTX_set_mode(x, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     c->tls = x;
     return L0_OK;
 }
 #endif
 
-/* Opens addr and says hello (`dial`): the node answers an accepted hello with an Ack of its
- * peer protocol, and closes the connection otherwise. */
-static l0_status dial(l0_client *c, size_t i, uint64_t deadline, conn **out) {
+/* Connects to the next of the node's addresses that takes a connection: false if none does. */
+static bool conn_next(conn *k) {
+    if (k->fd >= 0) close(k->fd);
+    k->fd = -1;
+    for (struct addrinfo *a = k->at; a; a = a->ai_next) {
+        int fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, a->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0 || errno == EINPROGRESS) {
+            k->fd = fd;
+            k->at = a->ai_next;
+            return true;
+        }
+        close(fd);
+    }
+    return false;
+}
+
+/* Begins to dial node i, for conn_step to go on with: not after `by`. */
+static l0_status conn_begin(l0_client *c, size_t i, uint64_t by, conn **out) {
     char host[256], port[16];
     bool tls = false;
     *out = NULL;
     split_addr(c->addrs[i], &tls, host, sizeof host, port, sizeof port);
-    struct addrinfo hints = {0}, *res = NULL;
+    conn *k = calloc(1, sizeof *k);
+    if (!k) return L0_NOMEM;
+    k->fd = -1;
+    k->next_id = 2;
+    k->by = by;
+    k->rd_ev = POLLIN;
+    k->wr_ev = POLLOUT;
+    buf hello = {0};
+    ctl_hello(&hello, c->token);
+    bool said = !hello.oom && conn_queue(k, K_HELLO, 1, hello.p, hello.len);
+    buf_free(&hello);
+    k->hail = k->out.len;
+    struct addrinfo hints = {0};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    int gai = getaddrinfo(host, port, &hints, &res);
-    if (gai) {
-        seterr(c, "leader0: %s: %s", c->addrs[i], gai_strerror(gai));
-        return L0_IO;
+    int gai = said ? getaddrinfo(host, port, &hints, &k->res) : 0;
+    k->at = k->res;
+    if (said && !gai && conn_next(k)) {
+        *out = k;
+        return L0_OK;
     }
-    conn *k = calloc(1, sizeof *k);
-    if (!k) {
-        freeaddrinfo(res);
-        return L0_NOMEM;
-    }
-    k->fd = -1;
-    k->next_id = 1;
-    l0_status st = L0_IO;
-    for (struct addrinfo *a = res; a; a = a->ai_next) {
-        int fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, a->ai_protocol);
-        if (fd < 0) continue;
-        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0 || errno == EINPROGRESS) {
-            st = wait_fd(fd, POLLOUT, deadline);
-            int e = 0;
-            socklen_t el = sizeof e;
-            if (st == L0_OK && (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) || e)) st = L0_IO;
-            if (st == L0_OK) {
-                k->fd = fd;
-                break;
-            }
-        }
-        close(fd);
-    }
-    freeaddrinfo(res);
-    if (k->fd < 0) {
-        seterr(c, "leader0: cannot connect to %s%s", c->addrs[i], st == L0_TIMEOUT ? ": no answer in time" : "");
-        conn_free(k);
-        return st == L0_TIMEOUT ? L0_TIMEOUT : L0_IO;
-    }
-    int one = 1;
-    setsockopt(k->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    if (tls) {
+    if (gai) seterr(c, "leader0: %s: %s", c->addrs[i], gai_strerror(gai));
+    else if (said) seterr(c, "leader0: cannot connect to %s", c->addrs[i]);
+    conn_free(k);
+    return said ? L0_IO : L0_NOMEM;
+}
+
 #ifdef LEADER0_TLS
-        if ((st = tls_ctx(c)) || !(k->ssl = SSL_new(c->tls))) {
-            conn_free(k);
-            return st ? st : L0_NOMEM;
-        }
+/* The handshake as far as it goes now: *done once it is over. */
+static l0_status conn_shakes(l0_client *c, size_t i, conn *k, bool *done) {
+    char host[256], port[16];
+    bool tls;
+    split_addr(c->addrs[i], &tls, host, sizeof host, port, sizeof port);
+    if (!k->ssl) {
+        l0_status st = tls_ctx(c);
+        if (st || !(k->ssl = SSL_new(c->tls))) return st ? st : L0_NOMEM;
         const char *name = c->server_name ? c->server_name : host;
         SSL_set_fd(k->ssl, k->fd);
         SSL_set_tlsext_host_name(k->ssl, name);
         X509_VERIFY_PARAM *vp = SSL_get0_param(k->ssl);
         if (!X509_VERIFY_PARAM_set1_ip_asc(vp, name)) SSL_set1_host(k->ssl, name);
-        for (;;) {
-            int r = SSL_connect(k->ssl);
-            if (r == 1) break;
-            int e = SSL_get_error(k->ssl, r);
-            short ev = e == SSL_ERROR_WANT_READ ? POLLIN : e == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
-            if (!ev || (st = wait_fd(k->fd, ev, deadline))) {
-                long v = SSL_get_verify_result(k->ssl);
-                seterr(c, "leader0: TLS to %s: %s", c->addrs[i],
-                       v != X509_V_OK ? X509_verify_cert_error_string(v) : "handshake failed");
-                conn_free(k);
-                return ev ? st : L0_IO;
-            }
-        }
-#else
-        conn_free(k);
-        return L0_UNSUPPORTED;
-#endif
     }
-    buf hello = {0}, ans = {0};
-    ctl_hello(&hello, c->token);
-    uint8_t kind;
-    uint64_t id;
-    st = hello.oom ? L0_NOMEM : send_frame(k, K_HELLO, k->next_id++, hello.p, hello.len, deadline);
-    if (!st) st = read_frame(k, &kind, &id, &ans, deadline);
-    buf_free(&hello);
-    if (st) {
-        seterr(c, "leader0: hello to %s: %s (a token the node does not take closes the connection)",
-               c->addrs[i], st == L0_TIMEOUT ? "no answer in time" : "connection closed");
-    } else if (kind == K_ERROR) {
-        seterr(c, "leader0: hello to %s refused: %.*s", c->addrs[i], (int)ans.len, (const char *)ans.p);
-        st = L0_REMOTE;
-    } else {
-        uint32_t proto = kind == K_ACK && ans.len >= 4 ? rd32(ans.p) : 0;
+    ERR_clear_error();
+    int r = SSL_connect(k->ssl);
+    if ((*done = r == 1)) return L0_OK;
+    int e = SSL_get_error(k->ssl, r);
+    k->rd_ev = k->wr_ev = e == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN;
+    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return L0_OK;
+    long v = SSL_get_verify_result(k->ssl);
+    seterr(c, "leader0: TLS to %s: %s", c->addrs[i],
+           v != X509_V_OK ? X509_verify_cert_error_string(v) : "handshake failed");
+    return L0_IO;
+}
+#endif
+
+/* Node i took the hello of its connection k. */
+static void greets(l0_client *c, size_t i, conn *k) {
+    k->state = UP;
+    k->heard = 0; /* (a hello answers no append) */
+    c->nodes[i].up = true;
+    k->open = c->nodes[i].open;
+    ++*k->open;
+}
+
+/* whether a connection to node i is open, and none failed since the last was opened */
+static bool connected(const l0_client *c, size_t i) { return c->nodes[i].up && *c->nodes[i].open > 1; }
+
+/* Goes on with node i's connection k as far as it can now: its dial, its hello (the node answers an
+ * accepted one with an Ack of its peer protocol, and closes the connection otherwise), and what is
+ * to be written. An error is its end. */
+static l0_status conn_step(l0_client *c, size_t i, conn *k) {
+    int came = 0;
+    k->left = ioctl(k->fd, FIONREAD, &came) ? 1 : (int64_t)came + 1; /* (its end too) */
+    if (k->state == DIALS) {
+        struct pollfd w = {k->fd, POLLOUT, 0};
+        if (poll(&w, 1, 0) <= 0) return L0_OK;
+        int e = 0, one = 1;
+        socklen_t el = sizeof e;
+        if (getsockopt(k->fd, SOL_SOCKET, SO_ERROR, &e, &el) || e) {
+            if (conn_next(k)) return L0_OK;
+            seterr(c, "leader0: cannot connect to %s", c->addrs[i]);
+            return L0_IO;
+        }
+        setsockopt(k->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        k->state = strncmp(c->addrs[i], "tls://", 6) ? GREETS : SHAKES;
+    }
+#ifdef LEADER0_TLS
+    if (k->state == SHAKES) {
+        bool done;
+        l0_status st = conn_shakes(c, i, k, &done);
+        if (st || !done) return st;
+        k->state = GREETS;
+    }
+#endif
+    conn_write(k);
+    if (k->state == GREETS) {
+        uint8_t kind;
+        uint64_t id;
+        bool got = false;
+        l0_status st = k->dead ? L0_IO : conn_frame(k, &kind, &id, &got);
+        if (st) {
+            seterr(c, "leader0: hello to %s: connection closed (a token the node does not take closes the connection)",
+                   c->addrs[i]);
+            return st;
+        }
+        if (!got) return L0_OK;
+        if (kind == K_ERROR) {
+            seterr(c, "leader0: hello to %s refused: %.*s", c->addrs[i], (int)k->in.len, (const char *)k->in.p);
+            return L0_REMOTE;
+        }
+        uint32_t proto = kind == K_ACK && k->in.len >= 4 ? rd32(k->in.p) : 0;
         if (proto < OLDEST_PEER_PROTOCOL) {
             seterr(c, "leader0: an older node: %s: a node of peer protocol %u (0: its hello answer says none): this client speaks %u",
                    c->addrs[i], proto, PEER_PROTOCOL);
-            st = L0_OLD_PROTOCOL;
+            return L0_OLD_PROTOCOL;
         }
+        greets(c, i, k);
+        conn_write(k);
     }
-    buf_free(&ans);
+    if (k->dead) seterr(c, "leader0: %s: connection closed", c->addrs[i]);
+    return k->dead ? L0_IO : L0_OK;
+}
+
+/* why a dial that is out of time failed */
+static void dial_late(l0_client *c, size_t i, const conn *k) {
+    if (k->state == DIALS) seterr(c, "leader0: cannot connect to %s: no answer in time", c->addrs[i]);
+    else if (k->state == SHAKES) seterr(c, "leader0: TLS to %s: handshake failed", c->addrs[i]);
+    else seterr(c, "leader0: hello to %s: no answer in time (a token the node does not take closes the connection)", c->addrs[i]);
+}
+
+/* Opens a connection to node i and says hello (`dial`). */
+static l0_status dial(l0_client *c, size_t i, uint64_t deadline, conn **out) {
+    conn *k;
+    *out = NULL;
+    l0_status st = conn_begin(c, i, deadline, &k);
+    if (st) return st;
+    while (!(st = conn_step(c, i, k)) && k->state != UP)
+        if ((st = wait_fd(k->fd, conn_events(k), deadline))) {
+            if (st == L0_TIMEOUT) dial_late(c, i, k);
+            break;
+        }
     if (st) {
         conn_free(k);
         return st;
@@ -428,7 +602,8 @@ static l0_status call(l0_client *c, size_t i, uint8_t kind, const uint8_t *body,
     *sent = true;
     if ((st = send_frame(k, kind, id, body, n, deadline))) goto fail;
     do {
-        if ((st = read_frame(k, rkind, &got, resp, deadline))) goto fail;
+        if (!(st = read_frame(k, rkind, &got, resp, deadline)) && got != id && now_ms() >= deadline) st = L0_TIMEOUT;
+        if (st) goto fail;
     } while (got != id); /* (an answer to a request given up on before) */
     if (*rkind == K_ERROR) {
         seterr(c, "leader0: remote error from %s: %.*s", c->addrs[i], (int)resp->len, (const char *)resp->p);
@@ -465,6 +640,262 @@ static l0_status control(l0_client *c, size_t start, const buf *req, jdoc *out, 
 }
 
 static const char *op_of(const jdoc *d) { return json_str(json_get(&d->root, "op")); }
+
+/* ---- whom the nodes follow (R21; the asking itself is follow.c's) ---- */
+
+/* how long a node has to say where a stream is before the next is asked too */
+#define ASKED_NEXT_MS 25u
+/* how long nodes that say nothing of a leader are not asked again */
+#define LEADERLESS_MS 10000u
+/* a question's id on a lane: whom a node follows (with the home it is of, and when it was asked: ms
+ * since the client's birth), or where a stream is */
+#define ASK_ID (UINT64_C(1) << 63)
+#define START_ID (UINT64_C(1) << 62)
+#define ASKED_BITS 44
+
+static uint64_t max64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+static uint64_t min64(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+/* Whether the nodes say whom they follow: one did lately, or was the last to answer. */
+static bool leads(const l0_client *c) {
+    return c->names && (c->names >= c->nothing || now_ms() - c->names < LEADERLESS_MS);
+}
+
+/* till when the nodes are not asked: they were lately, and none names a leader */
+static uint64_t unasked_till(const l0_client *c) {
+    return c->nothing && !leads(c) ? c->nothing + LEADERLESS_MS : 0;
+}
+
+/* a node answered where a stream is, with whom it follows or without */
+static void heard(l0_client *c, bool follows) { *(follows ? &c->names : &c->nothing) = now_ms(); }
+
+static bool whom_in(const jdoc *d, uint64_t *term) {
+    return json_u64(json_get(json_get(&d->root, "follows"), "term"), term);
+}
+
+/* how many nodes are learnt at most: an answer may list any number, and each is one more to poll */
+#define LEARNT_MAX 256u
+
+/* One more node, learnt: false if there is no memory for it. */
+static bool learn(l0_client *c, const char *addr) {
+    size_t n = c->all + 1;
+    char **a = realloc(c->addrs, n * sizeof *a);
+    if (a) c->addrs = a;
+    struct node *v = realloc(c->nodes, n * sizeof *v);
+    if (v) c->nodes = v;
+    struct pollfd *f = realloc(c->fds, 2 * n * sizeof *f);
+    if (f) c->fds = f;
+    if (!a || !v || !f || !node_init(&v[n - 1], n - 1)) return false;
+    if (!(a[n - 1] = strdup(addr))) {
+        free(v[n - 1].open);
+        return false;
+    }
+    c->all = n;
+    return true;
+}
+
+/* A node that moved, with no room to learn one more: at its new address in a place that it was learnt
+ * at before (-1: it has none). Whoever sends to that place means this node. False: no memory. */
+static bool moves(l0_client *c, uint64_t id, const char *addr, int64_t *at) {
+    for (size_t k = c->n; k < c->all && *at < 0; k++)
+        if (c->nodes[k].id == id && !connected(c, k)) *at = (int64_t)k;
+    if (*at < 0) return true;
+    struct node *x = &c->nodes[*at];
+    char *a = strdup(addr);
+    if (!a) return false;
+    free(c->addrs[*at]);
+    c->addrs[*at] = a;
+    if (x->lane && x->lane->state != UP) { /* (a dial of where it was) */
+        conn_free(x->lane);
+        x->lane = NULL;
+    }
+    return true;
+}
+
+/* Where the node m of node i's answer is here (*at; -1: it names no address that reads, or there is no
+ * room for it), learnt if it is new. By its id: a node may be known here by another address than the
+ * others have. One that is not connected there may have moved, and is looked for at the address it has
+ * now. False: no memory. */
+static bool member_at(l0_client *c, size_t i, const jval *m, int64_t *at) {
+    const char *a = json_str(json_get(m, "addr"));
+    char h[256], port[16];
+    uint64_t id;
+    bool tls;
+    *at = -1;
+    if (!a || !json_u64(json_get(m, "id"), &id)) return true;
+    for (size_t k = 0; k < c->all && *at < 0; k++) {
+        const struct node *x = &c->nodes[k];
+        if (x->has_id && x->id == id && (connected(c, k) || !strcmp(c->addrs[k], a))) *at = (int64_t)k;
+    }
+    if (*at < 0 && !*a) *at = (int64_t)i; /* (the node itself) */
+    for (size_t k = 0; k < c->all && *at < 0; k++)
+        if (!strcmp(c->addrs[k], a)) *at = (int64_t)k;
+    if (*at < 0) {
+        if (!split_addr(a, &tls, h, sizeof h, port, sizeof port)) return true;
+#ifndef LEADER0_TLS
+        if (tls) return true;
+#endif
+        bool room = c->all < c->n + LEARNT_MAX;
+        if (room ? !learn(c, a) : !moves(c, id, a, at)) return false;
+        if (room) *at = (int64_t)c->all - 1;
+        if (*at < 0) return true;
+    }
+    for (size_t k = 0; k < c->all; k++)
+        if (c->nodes[k].id == id) c->nodes[k].has_id = false;
+    c->nodes[*at].has_id = true;
+    c->nodes[*at].id = id;
+    return true;
+}
+
+/* Whom node i follows, as its answer says, and the first node it lists (-1: none). False: no memory
+ * to learn a node of it (an answer to be asked for again: its leader may be that one). */
+static bool whom(l0_client *c, size_t i, const jdoc *d, follow_said *s, int64_t *first) {
+    const jval *ns = json_get(&d->root, "nodes"), *f = json_get(&d->root, "follows");
+    uint64_t leader, id;
+    *s = (follow_said){SAYS_NOTHING, 0};
+    *first = -1;
+    if (!whom_in(d, &s->term)) return true;
+    s->leader = NOBODY;
+    bool led = json_u64(json_get(f, "leader"), &leader);
+    for (size_t k = 0; ns && ns->t == J_ARR && k < ns->n; k++) {
+        int64_t at;
+        if (!member_at(c, i, &ns->kids[k], &at)) return false;
+        if (k == 0) *first = at;
+        if (led && json_u64(json_get(&ns->kids[k], "id"), &id) && id == leader)
+            s->leader = at < 0 ? SAYS_NOTHING : at; /* (it follows one, whom this client cannot reach) */
+    }
+    return true;
+}
+
+/* Takes a frame of node i's lane. */
+static void lane_takes(l0_client *c, size_t i, uint8_t kind, uint64_t id, uint64_t now) {
+    const buf *b = &c->nodes[i].lane->in;
+    jdoc d;
+    bool named = kind == K_CONTROL_RESP && json_parse((const char *)b->p, b->len, &d);
+    if (named && (!op_of(&d) || strcmp(op_of(&d), "nodes"))) {
+        json_free(&d);
+        named = false;
+    }
+    uint64_t term;
+    if (named) heard(c, whom_in(&d, &term));
+    if (id & ASK_ID) {
+        size_t home = (size_t)((id & ~ASK_ID) >> ASKED_BITS);
+        int64_t asked = (int64_t)(id & ((UINT64_C(1) << ASKED_BITS) - 1)), first;
+        follow_said s = {NOBODY, 0}; /* (a refusal names nobody; and it has nothing to say of a leader, */
+        if (kind == K_ERROR && !c->names) heard(c, false); /* unless some node ever had) */
+        if ((kind == K_ERROR || (named && whom(c, i, &d, &s, &first))) && home < c->all) { /* (a node says which) */
+            /* (it came once the lanes were read before this: in time, if the caller was away since) */
+            uint64_t came = i == home ? max64(c->listened, c->born + (uint64_t)asked) : now;
+            asking_said(&c->nodes[home].ask, i, asked, (int64_t)(came - c->born), s);
+        }
+    } else if (id == c->start && c->nodes[i].waits) {
+        c->nodes[i].waits = false;
+        if (named && !c->started) {
+            c->started = true;
+            c->start_by = i;
+            c->start_doc = d;
+            return;
+        }
+    }
+    if (named) json_free(&d);
+}
+
+/* Goes on with node i's lane, and takes what it said. */
+static void lane_read(l0_client *c, size_t i, uint64_t now) {
+    conn *k = c->nodes[i].lane;
+    bool got = true;
+    l0_status st = conn_step(c, i, k);
+    while (!st && got && k->state == UP) {
+        uint8_t kind;
+        uint64_t id;
+        st = conn_frame(k, &kind, &id, &got);
+        if (st || !got) break;
+        k->asked = 0;
+        lane_takes(c, i, kind, id, now);
+    }
+    if (!st) return;
+    conn_free(k);
+    c->nodes[i].lane = NULL;
+    c->nodes[i].up = false;
+    c->nodes[i].waits = false;
+}
+
+/* Node i's lane, dialled if it has none: false if it cannot be. */
+static bool lane_open(l0_client *c, size_t i, uint64_t now) {
+    return c->nodes[i].lane || !conn_begin(c, i, now + c->rpc_ms, &c->nodes[i].lane);
+}
+
+/* Asks node i on its lane: false if it cannot be. A lane that took too long over an answer, or its
+ * dial, is let go: the node may be back at another. */
+static bool lane_ask(l0_client *c, size_t i, const buf *q, uint64_t id, uint64_t now) {
+    conn *k = c->nodes[i].lane;
+    if (k && ((k->state != UP && now >= k->by) || (k->asked && now - k->asked >= c->rpc_ms))) {
+        conn_free(k);
+        c->nodes[i].lane = NULL;
+        c->nodes[i].up = false;
+    }
+    if (c->nodes[i].lane) lane_read(c, i, now);
+    if (!lane_open(c, i, now)) return false;
+    k = c->nodes[i].lane;
+    if (k->state == UP && conn_unsent(k)) return true; /* (it reads nothing: no more is written) */
+    if (q->oom || !conn_queue(k, K_CONTROL, id, q->p, q->len)) return false;
+    if (!k->asked) k->asked = now;
+    if (k->state == UP) conn_write(k);
+    return true;
+}
+
+/* The lanes into c->fds, node i's at i; and those ready read. */
+static void lanes_watch(l0_client *c) {
+    for (size_t i = 0; i < c->all; i++) {
+        const conn *k = c->nodes[i].lane;
+        c->fds[i] = (struct pollfd){k ? k->fd : -1, k ? conn_events(k) : 0, 0};
+    }
+}
+static void lanes_read(l0_client *c, size_t n, uint64_t now) {
+    char why[sizeof c->err];
+    bool did = false;
+    for (size_t i = 0; i < n; i++) {
+        if (!c->nodes[i].lane || !(c->fds[i].revents || c->nodes[i].lane->dead)) continue;
+        if (!did) memcpy(why, c->err, sizeof why);
+        did = true;
+        lane_read(c, i, now);
+    }
+    if (did) memcpy(c->err, why, sizeof why); /* (what an ask met is no call's error) */
+    c->listened = now;
+}
+
+/* Asks where `stream` is, the nodes given in turn from `start`, the next once those asked failed or
+ * ASKED_NEXT_MS went by: the answer that came first (d, for the caller to free) and whose it is. */
+static bool where_is(l0_client *c, const char *stream, size_t start, jdoc *d, size_t *by) {
+    static const uint64_t mask = START_ID - 1;
+    buf q = {0};
+    ctl_stream(&q, "nodes", stream);
+    c->start = START_ID | ((c->start + 1) & mask);
+    c->started = false;
+    uint64_t next = 0, limit = 0;
+    for (size_t asked = 0; !c->started;) {
+        uint64_t now = now_ms();
+        bool out = false;
+        for (size_t i = 0; i < c->n; i++) out = out || c->nodes[i].waits;
+        if (asked < c->n && (!out || now >= next)) {
+            size_t i = (start + asked++) % c->n;
+            c->nodes[i].waits = lane_ask(c, i, &q, c->start, now);
+            next = now + ASKED_NEXT_MS;
+            limit = now + c->rpc_ms;
+            continue;
+        }
+        if (!out || (asked == c->n && now >= limit)) break;
+        lanes_watch(c);
+        uint64_t till = asked < c->n ? next : limit;
+        poll(c->fds, (nfds_t)c->all, till - now > 60000 ? 60000 : (int)(till - now));
+        lanes_read(c, c->all, now_ms());
+    }
+    for (size_t i = 0; i < c->n; i++) c->nodes[i].waits = false;
+    buf_free(&q);
+    *d = c->start_doc;
+    *by = c->start_by;
+    return c->started;
+}
 
 /* ---- appends ---- */
 
@@ -513,17 +944,22 @@ static bool settle(l0_client *c, tries *t, l0_status st, bool sent, uint8_t kind
     }
     if (kind != K_ACK || !alen || ack_len(ack, alen) != alen) {
         seterr(c, "leader0: bad ack (kind %u, %zu bytes)", kind, alen);
+        t->unknown = true; /* (of whatever it was to say) */
         return false;
     }
     return settle_ack(c, t, ack, out);
 }
 
-static void backoff(unsigned round, uint64_t deadline) {
+/* how long to wait after `round` rounds of the nodes */
+static uint64_t backoff_ms(unsigned round) {
     unsigned shift = round > 1 ? round - 1 : 0;
     uint64_t d = 25u << (shift > 6 ? 6 : shift);
     if (d > 1000) d = 1000;
-    d = d / 2 + (uint64_t)rand() % (d / 2 + 1);
-    uint64_t now = now_ms();
+    return d / 2 + (uint64_t)rand() % (d / 2 + 1);
+}
+
+static void backoff(unsigned round, uint64_t deadline) {
+    uint64_t d = backoff_ms(round), now = now_ms();
     if (now + d > deadline) d = deadline > now ? deadline - now : 0;
     struct timespec ts = {(time_t)(d / 1000), (long)(d % 1000) * 1000000};
     while (nanosleep(&ts, &ts) && errno == EINTR) {
@@ -552,8 +988,9 @@ static size_t after_node(const l0_client *c, size_t home, size_t sent_to) {
 
 /* Sends an Append body (u8 copies | batch) from node `node` on, round-robin, until it settles or
  * the deadline (`appendQueued`). `home`: the preferred node, where `node` is already one after it;
- * HOME: `node` is the preferred one. */
-static l0_status append_from(l0_client *c, size_t node, const buf *body, tries *t, uint64_t deadline, size_t home) {
+ * HOME: `node` is the preferred one. *last (if not NULL): the node it was sent to last. */
+static l0_status append_from(l0_client *c, size_t node, const buf *body, tries *t, uint64_t deadline, size_t home,
+                             size_t *last) {
     buf resp = {0};
     bool passed = home != HOME;
     if (!passed) {
@@ -565,6 +1002,7 @@ static l0_status append_from(l0_client *c, size_t node, const buf *body, tries *
         t->attempt++;
         uint8_t kind = 0;
         bool sent;
+        if (last) *last = node % c->n;
         l0_status st = call(c, node % c->n, K_APPEND, body->p, body->len, &kind, &resp, &sent);
         if (settle(c, t, st, sent, kind, resp.p, resp.len, &out)) {
             /* (set once for its time: a batch the node in its place takes does not renew it) */
@@ -600,7 +1038,7 @@ static l0_status append_bytes(l0_client *c, size_t node, const uint8_t *batch, s
     buf_put(&body, batch, len);
     if (body.oom) return L0_NOMEM;
     tries t = {0};
-    l0_status st = append_from(c, node, &body, &t, now_ms() + c->append_ms, HOME);
+    l0_status st = append_from(c, node, &body, &t, now_ms() + c->append_ms, HOME, NULL);
     if (expired) *expired = t.expired;
     buf_free(&body);
     return st;
@@ -745,7 +1183,7 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
     if (k) qsort(left, k, sizeof *left, by_listed);
     for (size_t j = 0; j < k; j++) {
         size_t i = left[j].i, home = l0_preferred(c, batches[i].stream);
-        batches[i].status = append_from(c, after_node(c, home, sent_to[i]), &bodies[i], &t[i], deadline, home);
+        batches[i].status = append_from(c, after_node(c, home, sent_to[i]), &bodies[i], &t[i], deadline, home, NULL);
     }
     free(left);
     l0_status first = L0_OK;
@@ -766,10 +1204,29 @@ l0_status l0_append_many(l0_client *c, l0_batch_in *batches, size_t n, l0_codec 
 
 static bool readers(l0_client *c, const char *stream, size_t start, size_t *its, size_t *k, size_t *total,
                     bool *dedup);
+static void listed(const l0_client *c, const jdoc *d, size_t asked, size_t start, size_t *its, size_t *k, size_t *total,
+                   bool *dedup);
+
+/* a producer's connection to a node, and its attempts out there, by the window's slot of their
+ * batch: how many, the last one's number, since when it has waited, and the frames heard by then */
+typedef struct way {
+    struct way *next;
+    size_t node;
+    conn *k;
+    bool ready; /* it is to be read (pass) */
+    size_t nout;
+    uint64_t due;    /* no attempt has waited its time before this */
+    uint64_t drained; /* when a write that had blocked was last over */
+    /* since when an attempt has waited whose batch was settled elsewhere, and the frames heard by
+     * then (owes: 0, none has) */
+    uint64_t owes, owes_mark;
+    /* gone: the last one that was given up on: an answer to it, or one before, is none to a later */
+    uint32_t out[MAX_IN_FLIGHT], last[MAX_IN_FLIGHT], gone[MAX_IN_FLIGHT];
+    uint64_t at[MAX_IN_FLIGHT], mark[MAX_IN_FLIGHT];
+} way;
 
 struct l0_producer {
     l0_client *c;
-    size_t at; /* the node `pk` is to */
     char *stream, *writer;
     uint64_t epoch, next;
     l0_codec codec;
@@ -780,20 +1237,49 @@ struct l0_producer {
         size_t k, kl, p, pl;
     } *ev;
     size_t n, cap;
-    /* the batches flushed and not yet settled, oldest first (a ring of MAX_IN_FLIGHT): each its
-     * Append body, its attempts, and whether it waits on `pk` for its ack or for a send */
+    /* the batches flushed and not yet settled, oldest first, numbered from `head` to `tail`: number s
+     * in slot s % MAX_IN_FLIGHT */
     struct flight {
         buf body;
-        uint64_t id, deadline;
-        tries t;
-        bool on_pk;
-        bool acked;
-        uint8_t ack[2]; /* its status and copies; 0xff: a bad ack */
+        uint64_t start, deadline;
+        tries t; /* (t.unknown: one may have stored it; only ever set) */
+        enum {
+            DUE,    /* to be sent to the home */
+            OUT,    /* its newest attempt is out */
+            SLEEPS, /* between rounds of the nodes, till `wake`: then node `node` */
+            IDLE,   /* answered without an outcome: settle_oldest goes on with it, */
+            LOST,   /* or its connection went, or it was never sent, and so do those after it */
+            HELD,   /* refused; told once no attempt is out */
+            DONE    /* its outcome is `outcome` */
+        } state;
+        l0_status outcome;
+        uint32_t out, newest; /* its attempts out, and the newest's number */
+        size_t node;          /* that one's node */
+        unsigned turns, old;  /* the nodes it went on to by itself, and those of an old protocol in a row */
+        bool all_old;         /* every node is: settle_oldest tells so */
+        uint64_t wake;
     } fl[MAX_IN_FLIGHT];
-    size_t head, nfl, fl_bytes;
-    /* its own connection to its home node, which the window's batches go out on */
-    conn *pk;
-    /* the node it sends to first, and the copies it asks for, once asked (home) */
+    uint64_t head, tail;
+    /* every batch before `first` is done, and none before `due` is due: what is begun, sent or
+     * answered walks no more of them than it moved on */
+    uint64_t first, due;
+    size_t fl_bytes, lost; /* lost: how many are LOST */
+    uint64_t wake;         /* no batch sleeps till before this (0: none does) */
+    /* its own connections, one a node it sends to */
+    way *ways;
+    /* the node its appends go to, since when, and whether the nodes name their leader (led): then it
+     * is their home (R21), else the one of from_node */
+    size_t at;
+    uint64_t since, stored; /* stored: when a batch last was (0: none) */
+    uint64_t unasked;       /* till when no asks move its home again: they did twice within LATE_MS */
+    bool led;
+    /* the homes that failed in a row, the last that the appends then went to, how many in a row were
+     * of an old protocol, and till when the next is let be: every node failed */
+    unsigned failed, old;
+    size_t turn;
+    uint64_t rest;
+    /* the node it sends to first where none names a leader, and the copies it asks for, once asked
+     * (home) */
     bool asked;
     size_t home;
     uint8_t copies;
@@ -810,6 +1296,7 @@ l0_status l0_producer_at(l0_client *c, const char *stream, const char *writer, u
         return L0_NOMEM;
     }
     p->c = c;
+    p->at = l0_preferred(c, stream);
     p->epoch = epoch;
     p->next = next_seq;
     p->copies = copies_of(c, 0);
@@ -828,8 +1315,13 @@ void l0_producer_free(l0_producer *p) {
     free(p->writer);
     buf_free(&p->mem);
     free(p->ev);
-    for (size_t i = 0; i < p->nfl; i++) buf_free(&p->fl[(p->head + i) % MAX_IN_FLIGHT].body);
-    conn_free(p->pk);
+    for (uint64_t s = p->head; s < p->tail; s++) buf_free(&p->fl[s % MAX_IN_FLIGHT].body);
+    for (way *w = p->ways; w;) {
+        way *next = w->next;
+        conn_free(w->k);
+        free(w);
+        w = next;
+    }
     free(p);
 }
 
@@ -864,43 +1356,38 @@ l0_status l0_producer_send(l0_producer *p, uint64_t time_us, const void *id, siz
     return l0_producer_put(p, time_us, key, kl, payload, len);
 }
 
-/* Once: the stream's nodes, and as many copies as they say, two at most (not the one of a client
- * given one node of many, nor more than a stream on one node takes). Without a dedup window a
- * writer's log goes to a node of its own among them (xxh3 of stream NUL writer); with one, every
- * writer's to the first, whose index meets each copy of an event (`Producer.Flush`). */
-static void home(l0_producer *p) {
-    l0_client *c = p->c;
-    if (p->asked) return;
-    p->home = l0_preferred(c, p->stream);
-    size_t *its = calloc(c->n, sizeof *its), k, total;
-    bool dedup;
-    if (!its) return;
-    bool named = readers(c, p->stream, p->home, its, &k, &total, &dedup);
-    if (total) p->copies = (uint8_t)(total < 2 ? total : 2); /* (by whatever names; what a node said stands) */
-    if (!named) {
-        free(its);
-        return; /* (asked again by the next flush) */
-    }
-    char key[2 * MAX_NAME + 2];
-    size_t sl = strlen(p->stream), wl = strlen(p->writer);
-    memcpy(key, p->stream, sl);
-    key[sl] = 0;
-    memcpy(key + sl + 1, p->writer, wl);
-    p->home = dedup || k < 2 ? its[0] : its[l0_xxh3_64(key, sl + 1 + wl) % k];
-    p->asked = true;
-    free(its);
+size_t l0_producer_in_flight(const l0_producer *p) { return (size_t)(p->tail - p->head); }
+
+static struct flight *nth(l0_producer *p, uint64_t s) { return &p->fl[s % MAX_IN_FLIGHT]; }
+static uint64_t number(const l0_producer *p, const struct flight *f) {
+    uint64_t slot = (uint64_t)(f - p->fl);
+    return p->head + (slot + MAX_IN_FLIGHT - p->head % MAX_IN_FLIGHT) % MAX_IN_FLIGHT;
 }
 
-size_t l0_producer_in_flight(const l0_producer *p) { return p->nfl; }
-
-static struct flight *oldest(l0_producer *p) { return &p->fl[p->head]; }
+static void turns_to(l0_producer *p, struct flight *f, int state) {
+    p->lost += (size_t)(state == LOST) - (size_t)(f->state == LOST);
+    f->state = state;
+}
 
 static void pop(l0_producer *p) {
-    struct flight *f = oldest(p);
+    struct flight *f = nth(p, p->head);
+    size_t slot = p->head % MAX_IN_FLIGHT;
+    turns_to(p, f, DONE);
+    for (way *w = p->ways; w; w = w->next) { /* (what is out of it still says nothing of the slot's next) */
+        w->gone[slot] = 0;
+        if (!w->out[slot]) continue;
+        w->out[slot] = 0;
+        w->nout--;
+        if (!w->owes || w->owes_mark != w->k->heard) {
+            w->owes = w->at[slot];
+            w->owes_mark = w->mark[slot];
+        }
+    }
     p->fl_bytes -= f->body.len;
     buf_free(&f->body);
-    p->head = (p->head + 1) % MAX_IN_FLIGHT;
-    p->nfl--;
+    p->head++;
+    p->first = max64(p->first, p->head);
+    p->due = max64(p->due, p->head);
 }
 
 /* The newest epoch of `writer` the nodes of `stream` that answer Ends name: the epoch below which
@@ -947,110 +1434,548 @@ static uint64_t newest(l0_client *c, const char *stream, const char *writer) {
  * name, which a producer whose clock is ahead of this one's may hold (CursorBound,
  * NewestPlusOne). */
 static l0_status refuse_all(l0_producer *p, l0_status st, bool fenced) {
-    while (p->nfl) pop(p);
+    while (p->head < p->tail) pop(p);
     uint64_t top = fenced ? newest(p->c, p->stream, p->writer) : 0;
     p->epoch = next_epoch(epoch_now(), p->epoch, top);
     p->next = 0;
     return st;
 }
 
-/* The producer's connection gone: each batch waiting on it for its ack may be stored (it was
- * sent), and is sent again alone, the same bytes, by settle. */
-static void pk_lost(l0_producer *p) {
-    conn_free(p->pk);
-    p->pk = NULL;
-    for (size_t i = 0; i < p->nfl; i++) {
-        struct flight *f = &p->fl[(p->head + i) % MAX_IN_FLIGHT];
-        if (f->on_pk && !f->acked) {
-            f->on_pk = false;
-            f->t.unknown = true;
-        }
-    }
+/* ---- a producer's batches on their way (R21; Go's follow.go, Rust's client/follow.rs) ----
+ *
+ * A batch's attempts are out at one node or more. It is stored once one says so; refused once one
+ * does, unless another may have stored it. Nothing here blocks: a call that waits goes through `pass`
+ * and `rest_till` until what it waits for is there. */
+
+/* The oldest batch without an outcome, NULL if there is none. */
+static struct flight *oldest_waiting(l0_producer *p) {
+    while (p->first < p->tail && nth(p, p->first)->state == DONE) p->first++;
+    return p->first < p->tail ? nth(p, p->first) : NULL;
 }
 
-/* Reads the producer's connection till the oldest batch's ack is in (those of later ones kept). */
-static void await_oldest(l0_producer *p) {
-    l0_client *c = p->c;
-    buf ans = {0};
-    while (p->pk && oldest(p)->on_pk && !oldest(p)->acked) {
-        uint8_t kind;
-        uint64_t id;
-        if (read_frame(p->pk, &kind, &id, &ans, now_ms() + c->rpc_ms)) {
-            seterr(c, "leader0: %s: no ack in time", c->addrs[p->home]);
-            pk_lost(p);
-            break;
-        }
-        for (size_t i = 0; i < p->nfl; i++) {
-            struct flight *f = &p->fl[(p->head + i) % MAX_IN_FLIGHT];
-            if (f->on_pk && f->id == id) {
-                f->acked = true;
-                /* (anything but one ack: settled as a bad ack, and retried) */
-                memset(f->ack, 0xff, sizeof f->ack);
-                if (kind == K_ACK && ans.len && ack_len(ans.p, ans.len) == ans.len) memcpy(f->ack, ans.p, 2);
-                break;
+/* The oldest batch that is due, NULL if none is. */
+static struct flight *oldest_due(l0_producer *p) {
+    while (p->due < p->tail && nth(p, p->due)->state != DUE) p->due++;
+    return p->due < p->tail ? nth(p, p->due) : NULL;
+}
+
+static void finish(l0_producer *p, struct flight *f, l0_status st, uint64_t now) {
+    turns_to(p, f, DONE);
+    f->outcome = st;
+    if (!st) p->stored = now;
+}
+
+/* a refusal settles once no attempt is out: as an outcome unknown if one that ended may have stored
+ * the batch */
+static void held(l0_producer *p, struct flight *f, uint64_t now) {
+    if (!f->out) finish(p, f, f->t.unknown ? L0_OUTCOME_UNKNOWN : L0_REFUSED, now);
+    else turns_to(p, f, HELD);
+}
+
+static way *way_to(l0_producer *p, size_t node) {
+    way *w = p->ways;
+    while (w && w->node != node) w = w->next;
+    return w;
+}
+
+/* The connection to a node, dialled if there is none: NULL if it cannot be. */
+static way *way_open(l0_producer *p, size_t node, uint64_t now) {
+    way *w = way_to(p, node);
+    if (w || !(w = calloc(1, sizeof *w))) return w;
+    if (conn_begin(p->c, node, now + p->c->rpc_ms, &w->k)) {
+        free(w);
+        return NULL;
+    }
+    w->node = node;
+    w->next = p->ways;
+    p->ways = w;
+    return w;
+}
+
+static void way_unlink(l0_producer *p, way *w) {
+    way **at = &p->ways;
+    while (*at != w) at = &(*at)->next;
+    *at = w->next;
+}
+
+/* an attempt's id: its batch's number and its own */
+#define TRY_BITS 20
+#define TRY_MASK ((1u << TRY_BITS) - 1)
+
+/* Begins an attempt of f at w: false, and none begun, if there is no memory for it. */
+static bool post(l0_producer *p, way *w, struct flight *f, uint64_t now) {
+    uint64_t s = number(p, f);
+    size_t slot = s % MAX_IN_FLIGHT;
+    uint32_t no = (f->newest + 1) & TRY_MASK;
+    if (!conn_queue(w->k, K_APPEND, s << TRY_BITS | no, f->body.p, f->body.len)) return false;
+    if (!w->nout) w->due = now + p->c->rpc_ms;
+    if (!w->out[slot]++) w->nout++;
+    w->last[slot] = f->newest = no;
+    w->at[slot] = now;
+    w->mark[slot] = w->k->heard;
+    f->out++;
+    f->node = w->node;
+    f->t.attempt++;
+    turns_to(p, f, OUT);
+    return true;
+}
+
+static void sleeps(l0_producer *p, struct flight *f, uint64_t till) {
+    turns_to(p, f, SLEEPS);
+    f->wake = till;
+    p->wake = p->wake ? min64(p->wake, till) : till;
+}
+
+/* how long until what there was no memory for is tried again */
+#define NOMEM_MS 25u
+
+/* f, whose newest attempt ended without an outcome, goes on by itself to the next node in turn, one
+ * where no attempt of it is out, and waits after each round of them; `slept`: it has, before f->node. */
+static void go_on(l0_producer *p, struct flight *f, uint64_t now, bool slept) {
+    size_t n = p->c->all, slot = (size_t)(f - p->fl);
+    for (;; slept = false) {
+        if (!slept) {
+            f->node = (f->node + 1) % n;
+            if (++f->turns % n == 0) {
+                sleeps(p, f, now + backoff_ms(f->turns / (unsigned)n));
+                return;
             }
         }
-    }
-    buf_free(&ans);
-}
-
-/* Settles the oldest batch: its ack, else its attempts alone from the next node, the same bytes,
- * till its deadline (`appendQueued`). L0_OK: settled and gone; L0_REFUSED and L0_OUTCOME_UNKNOWN
- * (refused after an attempt that may have stored it): settled, and every one after with it (all
- * of its epoch), the producer in a new epoch from 0; L0_OUTCOME_UNKNOWN or L0_IO with the batch
- * kept: its deadline passed, unsettled. */
-static l0_status settle_oldest(l0_producer *p) {
-    l0_client *c = p->c;
-    struct flight *f = oldest(p);
-    await_oldest(p);
-    l0_status out = L0_OK;
-    if (f->acked) {
-        f->t.attempt++;
-        bool bad = f->ack[0] == 0xff;
-        f->on_pk = f->acked = false;
-        if (!bad && settle_ack(c, &f->t, f->ack, &out)) goto settled;
-        if (bad) seterr(c, "leader0: %s: a bad ack", c->addrs[p->home]);
-    }
-    if (now_ms() >= f->deadline) {
-        /* (never answered on the window: unknown at its deadline, sent again by the next sync) */
-        f->deadline = now_ms() + c->append_ms;
-        return f->t.unknown ? L0_OUTCOME_UNKNOWN : L0_IO;
-    }
-    out = append_from(c, after_node(c, p->home, p->at), &f->body, &f->t, f->deadline, p->home);
-    if (f->t.expired) {
-        f->t.expired = false;
-        f->deadline = now_ms() + c->append_ms; /* (its next try's) */
-        return out;
-    }
-settled:
-    if (out != L0_OK) return refuse_all(p, out, f->t.refusal == 4);
-    pop(p);
-    return L0_OK;
-}
-
-/* sends a batch's Append body on the producer's connection, or leaves it to settle's retries */
-static void launch(l0_producer *p, struct flight *f) {
-    l0_client *c = p->c;
-    size_t node = from_node(c, p->home);
-    if (p->pk && node != p->at) {
-        /* (with batches unanswered on it, leaving would let this one overtake them: it moves once
-         * none is) */
-        bool waiting = false;
-        for (size_t i = 0; i < p->nfl; i++) waiting = waiting || p->fl[(p->head + i) % MAX_IN_FLIGHT].on_pk;
-        if (!waiting) {
-            conn_free(p->pk);
-            p->pk = NULL;
+        way *w = way_to(p, f->node);
+        if (w && w->out[slot]) {
+            f->old = 0; /* (one passed over may be of this protocol) */
+            continue;
         }
-    }
-    if (!p->pk && dial(c, p->at = node, now_ms() + c->rpc_ms, &p->pk)) p->pk = NULL;
-    if (!p->pk) return;
-    f->id = p->pk->next_id++;
-    if (send_frame(p->pk, K_APPEND, f->id, f->body.p, f->body.len, now_ms() + c->rpc_ms)) {
-        f->t.unknown = true; /* (some of it may have gone) */
-        pk_lost(p);
+        if (!w && !(w = way_open(p, f->node, now))) {
+            f->old = 0;
+            continue;
+        }
+        if (!post(p, w, f, now)) sleeps(p, f, now + NOMEM_MS);
+        else if (w->k->state == UP) conn_write(w->k);
         return;
     }
-    f->on_pk = true;
+}
+
+/* n attempts of f ended without an outcome, its newest too or not; `may`: they may have stored it. */
+static void ended(l0_producer *p, struct flight *f, uint32_t n, bool newest, bool may, int then, uint64_t now) {
+    f->out -= n;
+    newest = newest || !f->out; /* (whatever its answers' ids said: none is left to wait for) */
+    f->t.unknown = f->t.unknown || may;
+    if (f->state == HELD) held(p, f, now);
+    else if (f->state == OUT && newest && p->led && !f->all_old) go_on(p, f, now, false);
+    else if (f->state == OUT && newest) turns_to(p, f, then);
+}
+
+/* Node `to` is the home, to be sent all that is unanswered, in its order. */
+static void home_to(l0_producer *p, size_t to, uint64_t now) {
+    p->at = to;
+    p->since = now;
+    p->rest = 0;
+    p->old = 0;
+    p->wake = 0;
+    p->due = p->first;
+    for (uint64_t s = p->first; s < p->tail; s++) {
+        struct flight *f = nth(p, s);
+        if (f->state != DONE && f->state != HELD) turns_to(p, f, DUE);
+    }
+    if (p->c->all > 1) lane_open(p->c, to, now); /* (so that it can answer an ask at once) */
+}
+
+/* Leaves a home that failed for the next node in turn, whoever leads: after the last that this chose,
+ * not after the home. */
+static void next_home(l0_producer *p, uint64_t now) {
+    size_t n = p->c->all;
+    home_to(p, next_of(p->turn, p->at, n), now);
+    p->turn = p->at;
+    if (++p->failed % n == 0) p->rest = now + backoff_ms(p->failed / (unsigned)n);
+}
+
+/* Sends the batches that are due to the node they go to, in their order. */
+static void send_due(l0_producer *p, uint64_t now) {
+    struct flight *f;
+    while (p->rest <= now && (f = oldest_due(p))) {
+        way *w = way_open(p, p->at, now);
+        if (!w && p->led) next_home(p, now);
+        else if (!w) turns_to(p, f, LOST);
+        else if (!post(p, w, f, now)) p->rest = now + NOMEM_MS;
+    }
+    way *w = way_to(p, p->at);
+    if (w && w->k->state == UP) conn_write(w->k);
+}
+
+/* The connection w is gone (st: why). What was on it may be stored if it was up; else it was sent
+ * nothing. The home's end has another be it; elsewhere each batch goes on by itself. */
+static void way_lost(l0_producer *p, way *w, l0_status st, uint64_t now) {
+    bool up = w->k->state == UP, home = p->led && w->node == p->at;
+    unsigned old = st == L0_OLD_PROTOCOL;
+    bool all_old = home && old && p->old + 1 >= p->c->all;
+    way_unlink(p, w);
+    p->c->nodes[w->node].up = false;
+    if (home && !all_old) {
+        old = old ? p->old + 1 : 0;
+        next_home(p, now);
+        p->old = old;
+    }
+    for (uint64_t s = p->head; s < p->tail; s++) {
+        struct flight *f = nth(p, s);
+        size_t slot = s % MAX_IN_FLIGHT;
+        if (!w->out[slot]) continue;
+        bool newest = w->last[slot] == f->newest;
+        if (!home && newest) f->old = old ? f->old + 1 : 0;
+        f->all_old = f->all_old || all_old || f->old >= p->c->all;
+        ended(p, f, w->out[slot], newest, up, LOST, now);
+    }
+    conn_free(w->k);
+    free(w);
+    send_due(p, now);
+}
+
+/* Takes an answer of w. */
+static void takes(l0_producer *p, way *w, uint8_t kind, uint64_t id, uint64_t now) {
+    l0_client *c = p->c;
+    const buf *b = &w->k->in;
+    uint64_t s = id >> TRY_BITS;
+    if (s < p->head || s >= p->tail) return; /* (of a batch whose outcome was told) */
+    struct flight *f = nth(p, s);
+    size_t slot = s % MAX_IN_FLIGHT;
+    bool out = w->out[slot] && (((uint32_t)id - w->gone[slot]) & TRY_MASK) - 1 < TRY_MASK / 2, newest = (id & TRY_MASK) == f->newest;
+    if (out && !--w->out[slot]) w->nout--;
+    if (out) f->out--;
+    if (kind == K_ACK) p->failed = 0;
+    if (f->state == DONE) return;
+    bool reads = kind == K_ACK && b->len && ack_len(b->p, b->len) == b->len;
+    uint8_t status = reads ? b->p[0] & (uint8_t)~ACK_BY_ID : 3;
+    if (status <= 1) { /* (Ok or Duplicate; that of an attempt given up on too) */
+        finish(p, f, L0_OK, now);
+    } else if (out && (status == 2 || status == 4)) {
+        f->t.refusal = status;
+        held(p, f, now);
+    } else if (out) {
+        if (kind == K_ERROR) seterr(c, "leader0: remote error from %s: %.*s", c->addrs[w->node], (int)b->len, (const char *)b->p);
+        else if (!reads) seterr(c, "leader0: %s: a bad ack", c->addrs[w->node]);
+        else seterr(c, "leader0: append outcome unknown (status %u, %u copies)", status, b->p[1]);
+        f->old = 0;
+        ended(p, f, 0, newest, true, IDLE, now);
+    }
+}
+
+/* The attempts out at w that began since a write of it was last over wait from now. */
+static void restamp(l0_producer *p, way *w, uint64_t now) {
+    for (size_t i = 0; i < MAX_IN_FLIGHT; i++)
+        if (w->out[i] && w->at[i] >= w->drained) w->at[i] = now;
+    if (w->owes >= w->drained && w->owes) w->owes = now;
+    w->due = now + p->c->rpc_ms;
+}
+
+/* Goes on with w, and takes what it said: all that came, before its end counts. */
+static void way_read(l0_producer *p, way *w, uint64_t now) {
+    conn *k = w->k;
+    bool was_up = k->state == UP, blocked = conn_unsent(k), got = true;
+    l0_status st = conn_step(p->c, w->node, k), rd = L0_OK;
+    while (k->state == UP && !rd && got) {
+        uint8_t kind;
+        uint64_t id;
+        rd = conn_frame(k, &kind, &id, &got);
+        if (!rd && got) takes(p, w, kind, id, now);
+    }
+    if (!st && rd) seterr(p->c, "leader0: %s: connection closed", p->c->addrs[w->node]);
+    if (st || rd) {
+        way_lost(p, w, st ? st : rd, now);
+    } else if (k->state == UP && (!was_up || (blocked && !conn_unsent(k)))) {
+        restamp(p, w, now);
+        if (was_up) w->drained = now;
+    }
+}
+
+/* Ends what is out of time at w: its dial, or attempts. An attempt that nothing was heard since is
+ * the connection's end; else that batch alone goes on. Whether something ended. (settles: the caller
+ * waits for the batches. Where no node leads, a flush alone goes on sending to a silent node.) */
+static bool way_late(l0_producer *p, way *w, uint64_t now, bool settles) {
+    l0_client *c = p->c;
+    bool up = w->k->state == UP, silent = !up && now >= w->k->by, any = false;
+    if (!up && silent) dial_late(c, w->node, w->k);
+    if (up && w->owes && w->owes_mark == w->k->heard && now >= w->owes + c->rpc_ms) silent = true;
+    if (up && w->nout && now >= w->due) {
+        w->due = UINT64_MAX;
+        for (size_t i = 0; i < MAX_IN_FLIGHT; i++) {
+            if (!w->out[i]) continue;
+            bool over = now - w->at[i] >= c->rpc_ms;
+            silent = silent || (over && w->mark[i] == w->k->heard);
+            any = any || over;
+            if (!over) w->due = min64(w->due, w->at[i] + c->rpc_ms);
+        }
+        if (any) seterr(c, "leader0: %s: no answer in time", c->addrs[w->node]);
+    }
+    if (silent && up && !p->led && !settles) {
+        w->owes = now - c->rpc_ms; /* (it ends once they are waited for) */
+        w->owes_mark = w->k->heard;
+        silent = false;
+    }
+    if (silent) {
+        way_lost(p, w, L0_TIMEOUT, now);
+        return true;
+    }
+    for (uint64_t s = p->head; any && s < p->tail; s++) {
+        size_t slot = s % MAX_IN_FLIGHT;
+        uint32_t n = w->out[slot];
+        if (!n || now - w->at[slot] < c->rpc_ms) continue;
+        w->out[slot] = 0;
+        w->gone[slot] = w->last[slot];
+        w->nout--;
+        nth(p, s)->old = 0;
+        ended(p, nth(p, s), n, w->last[slot] == nth(p, s)->newest, true, IDLE, now);
+    }
+    return any;
+}
+
+/* The nodes began to name their leader, or name none any more: the batches that settle_oldest would
+ * go on with go to the home, or the other way round. */
+static void leads_now(l0_producer *p) {
+    if (leads(p->c) == p->led) return;
+    p->led = !p->led;
+    p->turn = p->at;
+    p->failed = p->old = 0;
+    p->due = p->first;
+    for (uint64_t s = p->first; s < p->tail; s++) {
+        struct flight *f = nth(p, s);
+        if (p->led && (f->state == IDLE || f->state == LOST)) turns_to(p, f, DUE);
+        else if (!p->led && f->state == SLEEPS) turns_to(p, f, LOST);
+    }
+}
+
+/* From when on f, the oldest waiting, has waited, none stored since. */
+static uint64_t waits_from(const l0_producer *p, const struct flight *f) { return max64(f->start, p->stored); }
+
+/* Once the appends are late: moves them by what the asks of their home gave, or asks it and another
+ * node whom they follow. Whether it did either. */
+static bool asks(l0_producer *p, uint64_t now) {
+    l0_client *c = p->c;
+    const struct flight *f = oldest_waiting(p);
+    if (!f || c->all < 2 || now < waits_from(p, f) + LATE_MS || now < max64(p->unasked, unasked_till(c))) return false;
+    asking *a = &c->nodes[p->at].ask;
+    /* (what was asked before they waited was another wait's: it may be old) */
+    int64_t ms = (int64_t)(now - c->born), since = (int64_t)(max64(p->since, waits_from(p, f)) - c->born);
+    int64_t to = asking_to(a, ms, since);
+    if (p->led && to >= 0) {
+        /* (nodes that name each other would have it go to and fro as fast as they answer; an answer of
+         * this very ms, to another producer's ask, counts as given since) */
+        if (now - p->since < LATE_MS) p->unasked = now + LATE_MS;
+        home_to(p, (size_t)to, now);
+        send_due(p, now);
+        return true;
+    }
+    if (a->asked != INT64_MIN && ms < a->asked + LATE_MS) return false;
+    size_t who[2] = {p->at, asking_ask(a, ms, c->all)};
+    char why[sizeof c->err];
+    memcpy(why, c->err, sizeof why);
+    buf q = {0};
+    ctl_stream(&q, "nodes", p->stream);
+    for (int i = 0; i < 2; i++) lane_ask(c, who[i], &q, ASK_ID | (uint64_t)p->at << ASKED_BITS | (uint64_t)ms, now);
+    buf_free(&q);
+    memcpy(c->err, why, sizeof why);
+    return true;
+}
+
+/* the connections polled: the lanes, then the ways: how many */
+static size_t watch(l0_producer *p) {
+    size_t n = p->c->all;
+    lanes_watch(p->c);
+    for (way *w = p->ways; w; w = w->next) p->c->fds[n++] = (struct pollfd){w->k->fd, conn_events(w->k), 0};
+    return n;
+}
+
+/* Takes what came, then does what is due by now, whatever may come meanwhile: false if nothing was.
+ * (What came is read before any time counts as over: the caller may have been away.) */
+static bool pass(l0_producer *p, bool settles) {
+    l0_client *c = p->c;
+    uint64_t now = now_ms();
+    size_t lanes = c->all, i = lanes;
+    poll(c->fds, (nfds_t)watch(p), 0);
+    for (way *w = p->ways; w; w = w->next) w->ready = c->fds[i++].revents || w->k->dead;
+    lanes_read(c, lanes, now);
+    for (way *w = p->ways; w;) {
+        bool ready = w->ready;
+        w->ready = false;
+        if (ready) way_read(p, w, now);
+        w = ready ? p->ways : w->next; /* (the ways may be others now) */
+    }
+    leads_now(p);
+    for (way *w = p->ways; w; w = w->next)
+        if (way_late(p, w, now, settles)) return true;
+    if (p->rest <= now && oldest_due(p)) {
+        send_due(p, now);
+        return true;
+    }
+    if (p->wake && now >= p->wake) {
+        p->wake = 0;
+        for (uint64_t s = p->first; s < p->tail; s++) {
+            struct flight *f = nth(p, s);
+            if (f->state != SLEEPS) continue;
+            if (now >= f->wake) go_on(p, f, now, true);
+            else sleeps(p, f, f->wake);
+        }
+        return true;
+    }
+    return asks(p, now);
+}
+
+/* Waits for something to come, for the next time something is due, or till `till`. */
+static void rest_till(l0_producer *p, uint64_t till) {
+    l0_client *c = p->c;
+    uint64_t now = now_ms();
+    for (way *w = p->ways; w; w = w->next) {
+        if (w->k->state != UP) till = min64(till, w->k->by);
+        else if (w->nout) till = min64(till, w->due);
+    }
+    if (oldest_due(p)) till = min64(till, p->rest);
+    if (p->wake) till = min64(till, p->wake);
+    const struct flight *f = oldest_waiting(p);
+    if (f && c->all > 1) {
+        const asking *a = &c->nodes[p->at].ask;
+        uint64_t from = waits_from(p, f), late = max64(from + LATE_MS, max64(p->unasked, unasked_till(c)));
+        if (a->asked != INT64_MIN) {
+            uint64_t asked = c->born + (uint64_t)a->asked;
+            bool answers = asked >= from && !a->answered && now < asked + ANSWERS_MS;
+            late = max64(late, asked + (answers ? ANSWERS_MS : LATE_MS));
+        }
+        till = min64(till, late);
+    }
+    size_t n = watch(p);
+    poll(c->fds, (nfds_t)n, till <= now ? 0 : till - now > 60000 ? 60000 : (int)(till - now));
+}
+
+/* whether an attempt of f is out that may store it */
+static bool out_somewhere(const l0_producer *p, const struct flight *f) {
+    for (const way *w = p->ways; w; w = w->next)
+        if (w->out[f - p->fl] && w->k->state == UP) return true;
+    return false;
+}
+
+/* Settles the oldest batch: its attempts out, and, where no node names a leader, those alone from the
+ * next node, the same bytes, till its deadline (`appendQueued`). L0_OK: settled and gone; L0_REFUSED
+ * and L0_OUTCOME_UNKNOWN (refused after an attempt that may have stored it): settled, and every one
+ * after with it (all of its epoch), the producer in a new epoch from 0; L0_OUTCOME_UNKNOWN or L0_IO
+ * with the batch kept: its deadline passed, unsettled. */
+static l0_status settle_oldest(l0_producer *p) {
+    l0_client *c = p->c;
+    struct flight *f = nth(p, p->head);
+    for (;;) {
+        uint64_t now = now_ms(); /* (what came by the deadline is read before it counts as over) */
+        bool did = f->state != DONE && pass(p, true);
+        if (f->state == DONE) break;
+        if (now >= f->deadline) {
+            bool may = f->t.unknown || out_somewhere(p, f);
+            if (f->state == HELD) { /* (others are out, or queued to go out once their node is up) */
+                finish(p, f, L0_OUTCOME_UNKNOWN, now);
+                break;
+            }
+            char why[sizeof c->err];
+            memcpy(why, c->err, sizeof why);
+            seterr(c, "leader0: append outcome unknown after %u attempts: %s", f->t.attempt, *why ? why : "no answer in time");
+            f->start = now; /* (the next call goes on with it) */
+            f->deadline = now + c->append_ms;
+            return may ? L0_OUTCOME_UNKNOWN : L0_IO;
+        }
+        if (did) continue;
+        if (f->state != IDLE && f->state != LOST) {
+            rest_till(p, f->deadline);
+            continue;
+        }
+        size_t node = f->t.expired ? f->node + 1 : after_node(c, p->home, p->at); /* (on round the nodes) */
+        f->t.expired = false;
+        f->t.unknown = f->t.unknown || f->out; /* (given up on, those that are queued still too) */
+        l0_status st = append_from(c, node, &f->body, &f->t, f->deadline, p->home, &f->node);
+        if (f->t.expired) {
+            f->deadline = now_ms() + c->append_ms; /* (its next try's) */
+            return st;
+        }
+        finish(p, f, st, now_ms());
+    }
+    l0_status st = f->outcome;
+    if (st == L0_OK) {
+        pop(p);
+        return st;
+    }
+    if (f->t.refusal)
+        seterr(c, "leader0: append refused (status %u)%s", f->t.refusal,
+               st == L0_OUTCOME_UNKNOWN ? " after an attempt whose outcome was unknown" : "");
+    return refuse_all(p, st, f->t.refusal == 4);
+}
+
+/* Sends a batch just flushed, or leaves it to settle_oldest. */
+static void launch(l0_producer *p, struct flight *f, uint64_t now) {
+    leads_now(p);
+    if (!p->led && p->lost) {
+        turns_to(p, f, LOST); /* (behind one that waits for a send, none goes ahead of it) */
+        return;
+    }
+    size_t node = p->led ? p->at : from_node(p->c, p->home);
+    if (node != p->at && oldest_waiting(p) == f) {
+        /* (with batches unanswered at the other, leaving would let this one overtake them: it moves
+         * once none is) */
+        way *w = way_to(p, p->at);
+        if (w) {
+            way_unlink(p, w);
+            conn_free(w->k);
+            free(w);
+        }
+        p->at = node;
+        p->since = now;
+    }
+    turns_to(p, f, DUE);
+    send_due(p, now);
+}
+
+/* whether f waits to be written, to a node that can be reached */
+static bool unsent(l0_producer *p, const struct flight *f, uint64_t now) {
+    if (f->state == DUE) return p->rest <= now;
+    const way *w = f->state == OUT ? way_to(p, f->node) : NULL;
+    return w && (w->k->state != UP || conn_unsent(w->k));
+}
+
+/* Where nodes name their leader, the producer's home is first the one that node `by`'s answer lists
+ * first, whatever its writer (R21, rule 1). One that stored a batch stays. */
+static void starts(l0_producer *p, const jdoc *d, size_t by) {
+    follow_said s;
+    int64_t first;
+    leads_now(p);
+    if (!whom(p->c, by, d, &s, &first) || first < 0 || !p->led || p->stored) return;
+    if ((size_t)first != p->at) home_to(p, (size_t)first, now_ms());
+    p->turn = p->at;
+}
+
+/* Once: the stream's nodes, and as many copies as they say, two at most (not the one of a client
+ * given one node of many, nor more than a stream on one node takes). Without a dedup window a
+ * writer's log goes to a node of its own among them (xxh3 of stream NUL writer); with one, every
+ * writer's to the first, whose index meets each copy of an event (`Producer.Flush`). */
+static void home(l0_producer *p) {
+    l0_client *c = p->c;
+    if (p->asked) return;
+    p->home = l0_preferred(c, p->stream);
+    size_t *its = calloc(c->n, sizeof *its), k, total;
+    bool dedup;
+    if (!its) return;
+    jdoc d;
+    size_t by;
+    k = total = 0;
+    if (where_is(c, p->stream, p->home, &d, &by)) {
+        listed(c, &d, by, p->home, its, &k, &total, &dedup);
+        starts(p, &d, by);
+        json_free(&d);
+    }
+    if (total) p->copies = (uint8_t)(total < 2 ? total : 2); /* (by whatever names; what a node said stands) */
+    if (k == 0) {
+        free(its);
+        return; /* (asked again by the next flush) */
+    }
+    char key[2 * MAX_NAME + 2];
+    size_t sl = strlen(p->stream), wl = strlen(p->writer);
+    memcpy(key, p->stream, sl);
+    key[sl] = 0;
+    memcpy(key + sl + 1, p->writer, wl);
+    p->home = dedup || k < 2 ? its[0] : its[l0_xxh3_64(key, sl + 1 + wl) % k];
+    p->asked = true;
+    free(its);
 }
 
 l0_status l0_producer_sync(l0_producer *p) {
@@ -1060,7 +1985,7 @@ l0_status l0_producer_sync(l0_producer *p) {
      * waited for, and the refusal is told whatever their outcome; one kept is told by the next) */
     l0_status told = l0_producer_flush(p);
     if (told && p->n) return told;
-    while (p->nfl) {
+    while (p->head < p->tail) {
         l0_status st = settle_oldest(p);
         if (st) return told ? told : st;
     }
@@ -1087,13 +2012,15 @@ l0_status l0_producer_flush(l0_producer *p) {
             seterr(c, "leader0: a batch that cannot be sent: %s", l0_status_name(st));
             return st;
         }
+        while (pass(p, false)) { /* (what came since the last call) */
+        }
         home(p);
         /* (room in the window: the oldest settled first, as many as it takes) */
-        while (p->nfl && (p->nfl == MAX_IN_FLIGHT || p->fl_bytes + len + 1 > MAX_IN_FLIGHT_BYTES))
+        while (p->head < p->tail && (p->tail - p->head == MAX_IN_FLIGHT || p->fl_bytes + len + 1 > MAX_IN_FLIGHT_BYTES))
             if ((st = settle_oldest(p))) break;
         if (!st) break;
         free(b);
-        if (p->nfl) { /* (the oldest kept, unsettled at its deadline) */
+        if (p->head < p->tail) { /* (the oldest kept, unsettled at its deadline) */
             free(in);
             return st;
         }
@@ -1101,7 +2028,7 @@ l0_status l0_producer_flush(l0_producer *p) {
         told = st;
     }
     free(in);
-    struct flight *f = &p->fl[(p->head + p->nfl) % MAX_IN_FLIGHT];
+    struct flight *f = nth(p, p->tail);
     memset(f, 0, sizeof *f);
     buf_u8(&f->body, p->copies);
     buf_put(&f->body, b, len);
@@ -1110,58 +2037,43 @@ l0_status l0_producer_flush(l0_producer *p) {
         buf_free(&f->body);
         return L0_NOMEM;
     }
-    f->deadline = now_ms() + c->append_ms;
-    p->nfl++;
+    uint64_t now = now_ms(), till = now + c->rpc_ms;
+    f->start = now;
+    f->deadline = now + c->append_ms;
+    p->tail++;
     p->fl_bytes += f->body.len;
     p->next += p->n;
     p->n = 0;
     p->mem.len = 0;
-    /* (behind a batch waiting for a send, none goes ahead of it on the window) */
-    bool behind = false;
-    for (size_t i = 0; i + 1 < p->nfl; i++) behind = behind || !p->fl[(p->head + i) % MAX_IN_FLIGHT].on_pk;
-    if (!behind) launch(p, f);
+    launch(p, f, now);
+    /* (written before this returns: the caller may be long to call again) */
+    for (; unsent(p, f, now) && now < till; now = now_ms())
+        if (!pass(p, false) && unsent(p, f, now_ms())) rest_till(p, till);
     return told;
 }
 
 /* ---- the stream's nodes ---- */
 
-/* The stream's nodes as the first node that answers from `start` has them (`nodesOf`), as
- * indexes of this client's: into its[] (c->n of them at most), *k how many; *total how many the
- * stream has (0: no node said); *dedup whether they keep a dedup window. If none names one this
- * client has (false), every node of the client's, from start. */
-static bool readers(l0_client *c, const char *stream, size_t start, size_t *its, size_t *k, size_t *total,
-                    bool *dedup) {
-    buf req = {0};
-    jdoc d;
-    size_t asked;
+/* The stream's nodes as node `asked`'s answer has them, as indexes of this client's, `start` first if
+ * it is one: into its[] (c->n of them at most), *k how many; *total how many the stream has (0: it
+ * says none); *dedup whether they keep a dedup window. */
+static void listed(const l0_client *c, const jdoc *d, size_t asked, size_t start, size_t *its, size_t *k, size_t *total,
+                   bool *dedup) {
+    const jval *ns = json_get(&d->root, "nodes"), *dd = json_get(&d->root, "dedup");
     *k = *total = 0;
     if (dedup) *dedup = false;
-    ctl_stream(&req, "nodes", stream);
-    if (control(c, start, &req, &d, &asked) == L0_OK) {
-        const jval *ns = json_get(&d.root, "nodes");
-        if (op_of(&d) && strcmp(op_of(&d), "nodes") == 0 && ns && ns->t == J_ARR) {
-            *total = ns->n;
-            const jval *dd = json_get(&d.root, "dedup");
-            if (dedup) *dedup = dd && dd->t == J_ARR;
-            for (size_t m = 0; m < ns->n && *k < c->n; m++) {
-                const char *a = json_str(json_get(&ns->kids[m], "addr"));
-                if (!a) continue;
-                for (size_t i = 0; i < c->n; i++)
-                    if ((!a[0] && i == asked) || (a[0] && strcmp(a, c->addrs[i]) == 0)) {
-                        its[(*k)++] = i;
-                        break;
-                    }
+    if (!op_of(d) || strcmp(op_of(d), "nodes") || !ns || ns->t != J_ARR) return;
+    *total = ns->n;
+    if (dedup) *dedup = dd && dd->t == J_ARR;
+    for (size_t m = 0; m < ns->n && *k < c->n; m++) {
+        const char *a = json_str(json_get(&ns->kids[m], "addr"));
+        if (!a) continue;
+        for (size_t i = 0; i < c->n; i++)
+            if ((!a[0] && i == asked) || (a[0] && strcmp(a, c->addrs[i]) == 0)) {
+                its[(*k)++] = i;
+                break;
             }
-        }
-        json_free(&d);
     }
-    buf_free(&req);
-    if (*k == 0) {
-        for (size_t i = 0; i < c->n; i++) its[i] = (start + i) % c->n;
-        *k = c->n;
-        return false;
-    }
-    /* (the one asked first, first) */
     for (size_t i = 0; i < *k; i++)
         if (its[i] == start) {
             size_t tmp = its[0];
@@ -1169,7 +2081,29 @@ static bool readers(l0_client *c, const char *stream, size_t start, size_t *its,
             its[i] = tmp;
             break;
         }
-    return true;
+}
+
+/* `listed` of the first node that answers from `start` (`nodesOf`). If none names one this client
+ * has (false), every node of the client's, from start. */
+static bool readers(l0_client *c, const char *stream, size_t start, size_t *its, size_t *k, size_t *total,
+                    bool *dedup) {
+    buf req = {0};
+    jdoc d;
+    size_t asked;
+    uint64_t term;
+    *k = *total = 0;
+    if (dedup) *dedup = false;
+    ctl_stream(&req, "nodes", stream);
+    if (control(c, start, &req, &d, &asked) == L0_OK) {
+        listed(c, &d, asked, start, its, k, total, dedup);
+        if (*total) heard(c, whom_in(&d, &term));
+        json_free(&d);
+    }
+    buf_free(&req);
+    if (*k) return true;
+    for (size_t i = 0; i < c->n; i++) its[i] = (start + i) % c->n;
+    *k = c->n;
+    return false;
 }
 
 /* need: as many of n nodes as meet every two a batch is acknowledged on (n - min(n, 2) + 1) */

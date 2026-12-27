@@ -165,6 +165,31 @@ uint64_t epoch_now(void);
  * owned.rs, past_fence). */
 uint64_t next_epoch(uint64_t now, uint64_t old, uint64_t newest);
 
+/* ---- whom the nodes follow (follow.c) ---- */
+/* an append has waited LATE_MS, none stored: its home and another node are asked, and so each LATE_MS
+ * after; the home has ANSWERS_MS to answer */
+#define LATE_MS 50
+#define ANSWERS_MS 25
+enum { SAYS_NOTHING = -2, NOBODY = -1 };
+/* what a node says: its leader (a node of this client's, NOBODY or SAYS_NOTHING) and its term */
+typedef struct follow_said {
+    int64_t leader;
+    uint64_t term;
+} follow_said;
+/* what the asks of one home gave */
+typedef struct asking {
+    size_t home, other;    /* other: the one asked last */
+    int64_t asked;         /* when the home was asked last (INT64_MIN: never) */
+    bool answered;         /* it answered that in time */
+    follow_said its, named; /* what the home said last; the leader another named last */
+    int64_t its_at, named_at;
+} asking;
+void asking_init(asking *a, size_t home);
+size_t next_of(size_t last, size_t but, size_t n);
+size_t asking_ask(asking *a, int64_t now, size_t n);
+void asking_said(asking *a, size_t i, int64_t asked, int64_t now, follow_said s);
+int64_t asking_to(const asking *a, int64_t now, int64_t since);
+
 /* sets a client's message */
 void seterr(l0_client *c, const char *fmt, ...)
 #if defined(__GNUC__)
