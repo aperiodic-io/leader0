@@ -73,6 +73,7 @@ mod store;
 mod suspend;
 mod sync;
 mod tiered;
+mod traces_reader;
 mod voter_swap;
 mod voters;
 mod wal;
@@ -198,6 +199,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(checkpoint_saver::cases());
     out.extend(stream_state::cases());
     out.extend(tasks::cases());
+    out.extend(traces_reader::cases());
     out
 }
 
@@ -241,6 +243,7 @@ mod tests {
                 ("export compact", export::compact_cases().len(), 13),
                 ("export compactor", export_compactor::cases().len(), 15),
                 ("export iceberg", export_iceberg::cases().len(), 8),
+                ("traces_reader", traces_reader::cases().len(), 7),
                 ("early_ack", early_ack::cases().len(), 26),
                 ("gate", gate::cases().len(), 9),
                 ("groups", groups::cases().len(), 36),
