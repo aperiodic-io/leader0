@@ -12,7 +12,7 @@ corpus=$build/corpus
 cmake -S "$here/.." -B "$build" -DCMAKE_C_COMPILER=clang -DLEADER0_FUZZ=ON -DLEADER0_TESTS=OFF > /dev/null
 cmake --build "$build" -j"$(nproc)" > /dev/null
 # (the seeds: every hex string of the fixtures as bytes to the batch and frame targets, every
-# control request and answer of wire.json as text to the json and answers ones)
+# control request and answer of wire.json as text to the json, answers and lane ones)
 python3 - "$here/../../fixtures" "$corpus" <<'PY'
 import hashlib, json, os, re, sys
 fx, out = sys.argv[1:]
@@ -31,9 +31,10 @@ for f in os.listdir(fx):
             put("batch", bytes.fromhex(s)); put("frame", b"\0" + bytes.fromhex(s))
         elif s.startswith("{"):
             put("json", s.encode()); put("answers", s.encode() + b"\0" + s.encode())
+            put("lane", b"\4" + bytes(8) + s.encode())
 PY
 targets=("$@")
-[ ${#targets[@]} -gt 0 ] || targets=(batch frame json answers)
+[ ${#targets[@]} -gt 0 ] || targets=(batch frame json answers lane)
 for t in "${targets[@]}"; do
   echo "fuzz_$t: ${secs}s from $(ls "$corpus/$t" | wc -l) seeds"
   (cd "$here" && "$build/fuzz_$t" -max_total_time="$secs" -print_final_stats=1 "$corpus/$t" 2>&1 | grep -E 'stat::number_of_executed_units|ERROR|SUMMARY|crash-' || true)

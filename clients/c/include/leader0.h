@@ -148,7 +148,7 @@ l0_status l0_producer_put(l0_producer *p, uint64_t time_us, const void *key, siz
 /* Whether the buffered events make a full batch (4096 events or 1 MiB): flush. */
 int l0_producer_full(const l0_producer *p);
 /* Sends the buffered events as one batch and numbers on past them, without waiting for its ack:
- * up to 128 batches (8 MiB) wait for theirs at once, on a connection of the producer's own, and
+ * up to 128 batches (8 MiB) wait for theirs at once, on connections of the producer's own, and
  * past that a flush waits for the oldest. Its result is that of the batches it waited for (L0_OK
  * if none); one of them refused (L0_REFUSED, as l0_producer_sync says), the flush's own events go
  * in the new epoch, sent. l0_producer_sync waits for every one. */
