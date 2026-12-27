@@ -182,6 +182,41 @@ def test_r2_silence_and_closes_then_the_deadline() -> None:
     run(go)
 
 
+def test_what_is_out_as_the_client_closes_has_an_unknown_outcome() -> None:
+    """Why: a node took it, and may do it: "closed" has the caller do it again."""
+
+    def on(n: FakeNode, k: int, body: bytes) -> Reply:
+        if k == codec.K_CONTROL and json.loads(body)["op"] == "floor":
+            return [ctl({"op": "deleted", "epoch": 5})]
+        if k == codec.K_OWNER and b'"claim"' in body:
+            return [owner({"is": "claimed", "len": 0, "ckpt": None})]
+        return HANG
+
+    async def go() -> None:
+        for what in ("append", "append_many", "delete", "owner"):
+            ns = await nodes(2, on)
+            async with client(ns, rpc_timeout=30) as c:
+                o = await c.takeover("s", 5)
+                calls: dict[str, Callable[[], Awaitable[Any]]] = {
+                    "append": lambda c=c: c.append("s", "w", 1, 0, EV),  # type: ignore[misc]
+                    "append_many": lambda c=c: c.append_many([BatchIn("s", "w", 1, i, EV) for i in (0, 1)]),  # type: ignore[misc]
+                    "delete": lambda c=c: c.delete("s"),  # type: ignore[misc]
+                    "owner": lambda o=o: o.append([OwnedEvent(1, b"x")]),  # type: ignore[misc]
+                }
+                before = sum(len(n.frames) for n in ns) + (what == "delete")  # (it asks for the floor first)
+                t = asyncio.ensure_future(calls[what]())
+                while sum(len(n.frames) for n in ns) <= before:
+                    await asyncio.sleep(0.005)
+                await c.close()
+                [out] = await asyncio.gather(t, return_exceptions=True)
+                for e in out if isinstance(out, list) else [out]:
+                    assert isinstance(e, errors.OutcomeUnknown), (what, e)
+                [out] = await asyncio.gather(calls["append"](), return_exceptions=True)
+                assert isinstance(out, errors.Closed), "sent nothing"
+
+    run(go)
+
+
 def test_append_refuses_what_cannot_be_sent() -> None:
     async def go() -> None:
         [n] = await nodes(1)

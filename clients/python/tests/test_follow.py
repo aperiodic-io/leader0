@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import math
 import random
 import selectors
 import struct
@@ -96,6 +97,9 @@ class Node:
         self.sent: list[Batch] = []
         self.outcome: list[tuple[Batch, int]] = []  # what its answers to appends said, once written
         self.asked = 0
+        self.mute = False  # it answers no question
+        # what the client's process does no work for once this frame (by its kind) is on its way to it
+        self.stalls: dict[int, float] = {}
 
     @property
     def addr(self) -> str:
@@ -122,6 +126,8 @@ class Node:
                 await self.runs.wait()
                 if kind == codec.K_HELLO:
                     self._write(w, self.hello, codec.K_ACK, rid, struct.pack("<I", codec.PEER_PROTOCOL))
+                elif kind == codec.K_CONTROL and self.mute:
+                    continue
                 elif kind == codec.K_CONTROL:
                     self._write(w, 0, *self._control(rid, json.loads(body)))
                 else:
@@ -148,6 +154,9 @@ class Node:
         def answer() -> None:
             if not w.is_closing():
                 w.write(codec.encode_frame(kind, rid, body))
+                lp = asyncio.get_running_loop()
+                assert isinstance(lp, _Loop)
+                lp.clock.now += self.stalls.pop(kind, 0)
                 if batch is not None:
                     self.outcome.append((batch, body[0]))
                 if batch is not None and body[0] in (0, 1):
@@ -902,6 +911,147 @@ async def test_model_where_no_leader_is_named_a_timeout_drops_the_connection_tho
     assert c._open(0) is None
 
 
+@test(3)
+async def test_model_a_slow_request_that_is_no_append_has_no_home_left(k: Nodes) -> None:
+    """Why: a node that is long over a question works: the appends that wait on the connection the two
+    share stay there, and so does the producer of a home that has nothing out."""
+    append = b"\x01" + codec.encode_batch("s0", "w9", 1, 0, [EventIn(1, b"", b"x")])
+    for idle in (False, True):
+        for x in k:
+            x.sent.clear()
+        c = await k.client(rpc_timeout=0.3)
+        p = c.producer("s0", f"w{idle:d}")
+        await k.put(p)
+        await p.sync()
+        link = c._links[0]
+        assert link is not None
+        k[0].mute = True
+        asks = asyncio.ensure_future(c._ask(0, codec.ctl_stream("nodes", "s0")))
+        await asyncio.sleep(0.2)
+        if not idle:
+            k[0].slow = 0.2
+            await k.put(p)
+        with pytest.raises(errors.Timeout):
+            await asks
+        assert c._open(0) is not link, "a request sent now would wait for a node that may be gone"
+        assert (link.dead is None) != idle
+        k[0].slow = 0
+        await k.put(p)
+        await p.sync()
+        await k.put(p)
+        await p.sync()
+        assert home(p) == 0 and not k[1].sent and not k[2].sent
+        await asyncio.sleep(0.3)
+        assert link.dead is not None, "nothing waits on it any more"
+        k[0].mute = False
+        # (one closes as the last of what waited on it is answered, or with the client)
+        for x in k:
+            x.mute, x.slow = True, 0.2
+        link = await c._link(0, now() + 1)
+        asks = asyncio.ensure_future(c._ask(0, codec.ctl_stream("nodes", "s0")))
+        await asyncio.sleep(0.2)
+        waits = asyncio.ensure_future(c._call(0, codec.K_APPEND, append))
+        with pytest.raises(errors.Timeout):
+            await asks
+        assert link.dead is None
+        await waits
+        assert link.dead is not None
+        for x in k:
+            x.mute, x.slow = False, 0
+        k[0].mute, k[0].slow = True, 60
+        link = c._links[0] = await c._link(0, now() + 1)
+        asks = asyncio.ensure_future(c._ask(0, codec.ctl_stream("nodes", "s0")))
+        await asyncio.sleep(0.2)
+        waits = asyncio.ensure_future(c._call(0, codec.K_APPEND, append))
+        with pytest.raises(errors.Timeout):
+            await asks
+        assert link.dead is None
+        await c.close()
+        assert link.dead is not None
+        with pytest.raises(errors.Closed):
+            await waits
+        k[0].mute, k[0].slow = False, 0
+
+
+@test(3)
+async def test_model_what_is_in_the_socket_is_read_before_a_node_is_taken_for_silent(k: Nodes) -> None:
+    """Why: a process that did no work for a while finds its timers over and the answers there: its
+    nodes were not silent."""
+    c = await k.client(rpc_timeout=0.3)
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    k[0].slow, k[0].stalls = 0.02, {codec.K_ACK: 1}  # (an append's answer)
+    await k.put(p)
+    await p.sync()
+    k[0].stalls = {codec.K_ACK: 1}  # (of one that is no producer's)
+    at = c.preferred("s0")
+    k[at].stalls = {codec.K_ACK: 1}
+    await c.append("s0", "w1", 1, 0, [EventIn(1, b"", b"x")])
+    assert sum(x.sent.count((1, 0)) for x in k) == 1
+    k[at].stalls = {codec.K_CONTROL_RESP: 1}  # (a question's)
+    await c._ask(at, codec.ctl_stream("nodes", "s0"))
+    k[0].slow, k[0].stalls = 0.2, {}
+    k.elect(1, 1, 1, 2)
+    one = await k.put(p)
+    await asyncio.sleep(0.045)
+    k[0].stalls = {codec.K_CONTROL_RESP: 0.03}  # (whom it follows)
+    await p.sync()
+    assert not k[0].stalls and k[0].sent.count(one) == 1
+    c = await k.client(1, rpc_timeout=0.3)
+    k[0].slow, k[0].stalls = 0, {codec.K_ACK: 1}  # (a hello's)
+    p = c.producer("s0", "w2")
+    await k.put(p)
+    await p.sync()
+    assert home(p) == 0 and not any(b[0] != 1 for x in k[1:] for b in x.sent)
+
+
+@test(3)
+async def test_model_a_client_that_waits_for_ever_does(k: Nodes) -> None:
+    """Why: no timeout and no deadline are infinite ones, and a timer must take them."""
+    for w, leads in enumerate((True, False)):
+        for x in k:
+            x.follows = Said(0, 1) if leads else None
+        c = await k.client(rpc_timeout=math.inf, append_deadline=math.inf)
+        p = c.producer("s0", f"w{w}")
+        for _ in range(2):
+            await k.put(p)
+            await p.sync()
+        at = home(p) if leads else p._at
+        k[at].slow = 60
+        one = await k.put(p)
+        await asyncio.sleep(0.01)
+        k[at].kill()
+        await p.sync()
+        assert one in k.stored
+        k[at].slow = 0
+        await k[at].listen()
+        await c.append("s0", f"w{w + 5}", 1, 0, [EventIn(1, b"", b"x")])
+
+
+@test(3)
+async def test_model_short_syncs_go_round_all_the_nodes(k: Nodes) -> None:
+    """Why: given up on at the node after the one that failed, a batch began there again with the next
+    sync: behind two silent nodes the third was never tried."""
+    for x in k:
+        x.follows = None
+    c = await k.client(rpc_timeout=0.3)
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    works = (p._at + 2) % 3
+    for x in k:
+        if x.i != works:
+            x.runs.clear()
+    k[works].slow = 0.15  # (longer than a wait: its answer is waited for on)
+    one = await k.put(p)
+    for _ in range(30):
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(p.sync(), 0.2)
+            break
+    assert k.stored[one] - k.flushed[one] <= 1.2
+
+
 @test(4)
 async def test_model_a_batch_goes_on_from_its_newest_attempt_whatever_older_ones_wait_for(k: Nodes) -> None:
     """Why: an attempt left at a silent node, at a home left or on the batch's way by itself, ends
@@ -1384,7 +1534,7 @@ async def test_model_a_client_of_one_node_asks_nobody(k: Nodes) -> None:
     one = await k.put(p)
     await asyncio.sleep(0.1)
     await k[0].listen()
-    assert await k.told(p, one) <= 0.45
+    assert await k.told(p, one) <= 0.51  # (0.1 down, the fourth wait, 0.2 at most, and the answer, 0.2)
     k[0].kill()
     await asyncio.sleep(0.01)
     one = await k.put(p)

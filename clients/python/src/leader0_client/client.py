@@ -289,8 +289,13 @@ class Client(Mesh):
             except NotSent as e:
                 err = e
                 continue
-            except (RemoteError, Closed, OldProtocol):
+            except (RemoteError, OldProtocol):
                 raise
+            except Closed as e:
+                if not e.sent:
+                    raise
+                err = e
+                break
             except Leader0Error as e:
                 err = e
                 break
@@ -304,8 +309,6 @@ class Client(Mesh):
                 now = await self._floor_at(node + 1, stream)
                 if now > before:
                     return now
-            except Closed:
-                raise
             except Leader0Error:
                 pass
         raise OutcomeUnknown(

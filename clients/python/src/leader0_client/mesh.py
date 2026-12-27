@@ -14,13 +14,14 @@ import contextlib
 import random
 import socket
 import ssl
+import weakref
 from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from . import codec
 from .codec import Cursor
-from .connection import Addr, Link, close_writer, read_frame, split_addr, text
+from .connection import Addr, Link, close_writer, read_frame, split_addr, text, within
 from .errors import (
     Closed,
     InvalidArgument,
@@ -55,13 +56,14 @@ def need_of(n: int) -> int:
 @dataclass
 class Tries:
     """An append's attempts so far: whether one may have stored it (only ever set, and after it the
-    append is never told refused, or not sent), why the last did not settle it, and whether its
-    deadline passed unsettled."""
+    append is never told refused, or not sent), why the last did not settle it, whether its
+    deadline passed unsettled, and the node it is tried at by itself, since when."""
 
     attempt: int = 0
     unknown: bool = False
     expired: bool = False
     last: Leader0Error | None = None
+    at: tuple[int, float] | None = None
 
 
 async def backoff(round_: int, deadline: float) -> None:
@@ -99,6 +101,7 @@ class Mesh:
         self.append_deadline = append_deadline
         self._ca_file, self._server_name, self._ssl = ca_file, server_name, ssl_context
         self._links: list[Link | None] = [None] * len(self._addrs)
+        self._left: weakref.WeakSet[Link] = weakref.WeakSet()  # those kept for what waits on them only
         self._detours: dict[int, tuple[int, float]] = {}  # preferred node -> (node, until)
         self._locks = [asyncio.Lock() for _ in self._addrs]
         self._closed = False
@@ -116,11 +119,11 @@ class Mesh:
         for h in list(self._follow.homes):
             h.end(Closed("leader0: client closed"))
         tasks = [t for t in self._tasks if t.cancel()]
-        for i, link in enumerate(self._links):
+        for link in (*self._links, *self._left):
             if link is not None:
                 link.close()
                 tasks.append(link.task)
-                self._links[i] = None
+        self._links = [None] * len(self._links)
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def _spawn(self, c: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
@@ -172,7 +175,7 @@ class Mesh:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             w.write(codec.encode_frame(codec.K_HELLO, 1, codec.ctl_hello(self._token)))
-            kind, _, body = await asyncio.wait_for(read_frame(r), max(deadline - loop.time(), 0.001))
+            kind, _, body = await within(asyncio.ensure_future(read_frame(r)), max(deadline - loop.time(), 0.001))
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError, ProtocolError) as e:
             close_writer(w)
             why = "no answer in time" if isinstance(e, asyncio.TimeoutError) else "connection closed"
@@ -210,6 +213,13 @@ class Mesh:
             self._links[i] = link
             return link
 
+    def _leave(self, i: int, link: Link) -> None:
+        """Sends no new request on a connection; what waits on it, a home's appends too, still may."""
+        if self._links[i] is link:
+            self._links[i] = None
+        self._left.add(link)
+        link.leave()
+
     def _drop(self, i: int, link: Link) -> None:
         link.w.transport.abort()  # (a frozen node never reads what waits to be written)
         link.close()
@@ -219,7 +229,8 @@ class Mesh:
     async def _call(self, i: int, kind: int, body: bytes, t: Tries | None = None) -> tuple[int, bytes]:
         """One request to node i and its answer (``Client.call``); on any failure the link is
         dropped, so a hung connection is not reused; but where nodes name their leader, producers'
-        homes may be on it: one that was heard since, or had not its whole time, is kept.
+        homes may be on it: one that was heard since, or had not its whole time, is kept, and one
+        that was silent is closed only once nothing waits on it.
         NotSent: it was sent nothing. ``t``: those of an append, which is told if this is given up
         on once it was sent."""
         if self._closed:
@@ -231,17 +242,20 @@ class Mesh:
         sent, heard, f = loop.time(), link.heard, None
         try:
             f = link.start(kind, body)
-            await asyncio.wait_for(link.w.drain(), max(deadline - loop.time(), 0.001))
-            k, b = await asyncio.wait_for(f, max(deadline - loop.time(), 0.001))
+            k, b = await within(f, max(deadline - loop.time(), 0.001))
         except asyncio.TimeoutError:
             silent = link.heard == heard and loop.time() - sent > 0.9 * self.rpc_timeout
-            if silent or not self._follow.leads():
+            if not self._follow.leads():
                 self._drop(i, link)
+            elif silent:
+                self._leave(i, link)
             raise Timeout(f"leader0: {name}: no answer in time") from None
         except (TransportError, OSError):
             self._drop(i, link)
             if self._closed:
-                raise Closed("leader0: client closed") from None
+                closed = Closed("leader0: client closed")
+                closed.sent = True
+                raise closed from None
             raise TransportError(f"leader0: {name}: connection closed") from None
         except asyncio.CancelledError:
             if t is not None:
@@ -285,7 +299,8 @@ class Mesh:
     ) -> tuple[bool, Leader0Error | None]:
         """Takes an attempt's answer (``settle``): whether it settles the append, and its outcome."""
         if isinstance(err, (OldProtocol, Closed)):  # (a deployment to fix, or the client closed)
-            return True, OutcomeUnknown(f"{err}; an attempt before may have stored it") if t.unknown else err
+            maybe = t.unknown or (isinstance(err, Closed) and err.sent)
+            return True, OutcomeUnknown(f"{err}; an attempt may have stored it") if maybe else err
         if err is not None:
             t.unknown = t.unknown or not isinstance(err, NotSent)
             t.last = err
@@ -332,6 +347,11 @@ class Mesh:
         if home is None:
             home = node % n
             node = self._from(home)
+        if t.at is not None:  # (a wait for it was given up: it has the rest of its time there, then goes on)
+            node, since = t.at
+            if loop.time() - since >= self.rpc_timeout:
+                node, t.at = node + 1, None
+        t.at = t.at or (node, loop.time())
         while True:
             t.attempt += 1
             try:
@@ -353,6 +373,7 @@ class Mesh:
                     return OutcomeUnknown(msg)
                 return NotSent(f"leader0: append not sent: no node took it in {t.attempt} attempts: {t.last}")
             node = (node + 1) % n
+            t.at = node, loop.time()
             if t.attempt % n == 0:
                 await backoff(t.attempt // n, deadline)
 

@@ -105,7 +105,8 @@ module, and the rules (R1 to R17) and errors are named the same as in the other 
   multiplexed by request id. It is dropped on any failure, so a hung connection is not reused.
   A producer, a tail and a feed each have connections of their own (close them with their own
   `close`). Where the nodes name a leader, producers share the client's, and one that a node is
-  still heard on is kept when a request on it fails. `rpc_timeout` (1.5 s) bounds a request and a dial.
+  still heard on is kept when a request on it fails; a silent one closes once nothing waits on it.
+  `rpc_timeout` (1.5 s) bounds a request and a dial.
 - **Errors.** Every error is a `Leader0Error` and follows the other SDKs' classification:
 
   | Python | Go | C | Means |

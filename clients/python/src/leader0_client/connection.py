@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 from . import codec
 from .errors import (
@@ -16,6 +16,8 @@ from .errors import (
     ProtocolError,
     TransportError,
 )
+
+T = TypeVar("T")
 
 
 def text(b: bytes) -> str:
@@ -62,6 +64,18 @@ class Request(asyncio.Future[tuple[int, bytes]]):
     link: Link
 
 
+async def within(f: asyncio.Future[T], timeout: float) -> T:
+    """``f``'s result; a timeout only once what had come for it by then is read: a process that did
+    no work for a while finds its timers over and the answers in the socket."""
+    try:
+        await asyncio.wait({f}, timeout=timeout)
+        if not f.done():
+            raise asyncio.TimeoutError
+        return f.result()
+    finally:
+        f.cancel()
+
+
 class Link:
     """A connection after its hello, its answers matched to its requests by id by a reader task."""
 
@@ -71,6 +85,7 @@ class Link:
         self.pending: dict[int, Request] = {}
         self.dead: Leader0Error | None = None
         self.heard = 0  # the frames read of it
+        self.left = False  # no new request is sent on it: it closes once none waits
         self.task = asyncio.get_running_loop().create_task(self._read())
 
     async def _read(self) -> None:
@@ -81,6 +96,8 @@ class Link:
                 f = self.pending.pop(rid, None)  # (an answer to a request given up on: skipped)
                 if f is not None and not f.done():
                     f.set_result((kind, body))
+                if self.left:
+                    self.leave()
         except (asyncio.IncompleteReadError, OSError, ProtocolError):
             self.fail(TransportError(f"leader0: {self.name}: connection closed"))
         except asyncio.CancelledError:
@@ -105,6 +122,15 @@ class Link:
         """Waits no more for a request's answer; the connection stays."""
         self.pending.pop(f.rid, None)
         f.cancel()
+        if self.left:
+            self.leave()
+
+    def leave(self) -> None:
+        """Has it closed once no request waits on it."""
+        self.left = True
+        if not self.pending and self.dead is None:
+            self.w.transport.abort()  # (a frozen node never reads what waits to be written)
+            self.close()
 
     def start(self, kind: int, body: bytes) -> Request:
         """Writes a request: its answer's future."""

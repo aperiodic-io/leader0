@@ -272,12 +272,15 @@ class Following:
             try:
                 got = [await asyncio.wait_for(news.get(), max(until - now, 0.1) / 1000)]
             except asyncio.TimeoutError:
-                continue
+                got = []
+                for _ in range(8):  # (the answers that have come by now are read: as ``within``)
+                    await asyncio.sleep(0)
+            at = min(loop.time() * 1000, until)
             while not news.empty():  # (the homes are looked at once for all of it)
                 got.append(news.get_nowait())
             for said in got:
                 if said is not None:
-                    a.said(said[0], said[1], loop.time() * 1000, said[2])
+                    a.said(said[0], said[1], at, said[2])
 
 
 class Out:
@@ -349,7 +352,8 @@ class Home:
             self._expect(o, answer)
         else:
             self._due[o] = None
-            if self._link is not None and self._link.dead is not None and self._c._follow.leads():
+            link = self._link  # (one that this client left did not fail)
+            if link is not None and link.dead is not None and not link.left and self._c._follow.leads():
                 self._next()
             else:
                 self._flush()
@@ -426,7 +430,8 @@ class Home:
             else:
                 link.forget(answer)
 
-        timer = asyncio.get_running_loop().call_later(c.rpc_timeout, over)
+        loop = asyncio.get_running_loop()  # (over: once what has come by then is read, as ``within``)
+        timer = loop.call_later(c.rpc_timeout, loop.call_soon, over)
 
         def ended(f: Request) -> None:
             timer.cancel()
