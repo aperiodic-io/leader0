@@ -580,14 +580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "leader0-codec"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "zstd",
-]
-
-[[package]]
 name = "leader0-wire"
 version = "0.9.0"
 dependencies = [
@@ -612,7 +604,6 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
- "leader0-codec",
  "leader0-wire",
 ]
 

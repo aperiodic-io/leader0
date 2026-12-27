@@ -36,7 +36,7 @@ leader0-client = { path = "../../clients/rust", default-features = false, featur
 leader0-client-agents = { path = "../../clients/rust-agents" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 leader0-node = { path = "../node", default-features = false, features = ["test-util", "export"] }
-leader0-codec = { path = "../../clients/codec", features = ["sessions"] }
+leader0-wire = { path = "../wire", default-features = false, features = ["codec-sessions"] }
 leader0-storage = { path = "../storage" }
 proptest = "1"
 tempfile = "3"
