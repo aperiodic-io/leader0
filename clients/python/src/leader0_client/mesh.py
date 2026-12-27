@@ -54,13 +54,12 @@ def need_of(n: int) -> int:
 
 @dataclass
 class Tries:
-    """An append's attempts so far: whether one may have stored it, or was answered what does not
-    read (both only ever set, and after either it is never told refused), why the last did not settle
-    it, and whether its deadline passed unsettled."""
+    """An append's attempts so far: whether one may have stored it (only ever set, and after it the
+    append is never told refused, or not sent), why the last did not settle it, and whether its
+    deadline passed unsettled."""
 
     attempt: int = 0
     unknown: bool = False
-    unread: bool = False
     expired: bool = False
     last: Leader0Error | None = None
 
@@ -217,11 +216,12 @@ class Mesh:
         if self._links[i] is link:
             self._links[i] = None
 
-    async def _call(self, i: int, kind: int, body: bytes) -> tuple[int, bytes]:
+    async def _call(self, i: int, kind: int, body: bytes, t: Tries | None = None) -> tuple[int, bytes]:
         """One request to node i and its answer (``Client.call``); on any failure the link is
         dropped, so a hung connection is not reused; but where nodes name their leader, producers'
         homes may be on it: one that was heard since, or had not its whole time, is kept.
-        NotSent: it was sent nothing."""
+        NotSent: it was sent nothing. ``t``: those of an append, which is told if this is given up
+        on once it was sent."""
         if self._closed:
             raise Closed("leader0: client closed")
         loop = asyncio.get_running_loop()
@@ -243,6 +243,10 @@ class Mesh:
             if self._closed:
                 raise Closed("leader0: client closed") from None
             raise TransportError(f"leader0: {name}: connection closed") from None
+        except asyncio.CancelledError:
+            if t is not None:
+                t.unknown = True
+            raise
         finally:
             if f is not None and not (f.done() and not f.cancelled()):
                 link.forget(f)
@@ -287,7 +291,7 @@ class Mesh:
             t.last = err
             return False, None
         if kind != codec.K_ACK or codec.ack_len(ack) != len(ack):
-            t.unread = True
+            t.unknown = True  # (what the node did with it is not known)
             t.last = ProtocolError(f"leader0: bad ack (kind {kind}, {len(ack)} bytes)")
             return False, None
         s = ack[0] & ~codec.ACK_BY_ID
@@ -296,7 +300,7 @@ class Mesh:
         if s in (2, 4):  # Conflict, Rejected: none of it stored, unless an attempt before may have
             msg = f"leader0: append refused (status {s})"
             reason = "conflict" if s == 2 else "rejected"
-            if t.unknown or t.unread:
+            if t.unknown:
                 return True, OutcomeUnknown(msg + " after an attempt whose outcome was unknown", reason)
             return True, Refused(msg, reason)
         t.unknown = True  # (Unknown: fewer copies than asked; retry)
@@ -331,13 +335,10 @@ class Mesh:
         while True:
             t.attempt += 1
             try:
-                kind, resp = await self._call(node % n, codec.K_APPEND, body)
+                kind, resp = await self._call(node % n, codec.K_APPEND, body, t)
                 settled, out = self._settle(t, None, kind, resp)
             except Leader0Error as e:
                 settled, out = self._settle(t, e)
-            except asyncio.CancelledError:  # (given up on: it may have been sent)
-                t.unknown = True
-                raise
             if settled:
                 if out is None and (passed or t.attempt > 1):
                     if node % n == home:

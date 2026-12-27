@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import random
 import selectors
 import struct
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -32,13 +33,17 @@ class _Clock(selectors.DefaultSelector):
     and the clock is on by as much. So no bound here depends on the machine."""
 
     now = 1000.0
+    busy = 0  # how often it was asked since time passed last
 
     def select(self, timeout: float | None = None) -> Any:
+        self.busy += 1
+        assert self.busy < 50_000, "the client goes on and on while no time passes"
         if timeout is None or timeout <= 0:
             return super().select(timeout)
         events = super().select(0) or super().select(0.002)  # (what is on its way over loopback)
         if not events:
             self.now += timeout
+            self.busy = 0
         return events
 
 
@@ -58,14 +63,15 @@ def run(body: Callable[[], Awaitable[None]]) -> None:
     try:
         try:
             lp.run_until_complete(asyncio.wait_for(body(), 300))
+            problems.extend(asyncio.all_tasks(lp))  # (none is left over)
         finally:
-            for t in asyncio.all_tasks(lp):  # (nodes' connections)
+            for t in asyncio.all_tasks(lp):
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     lp.run_until_complete(t)
     finally:
         lp.close()
-    assert not problems
+    assert not problems, problems
 
 
 def now() -> float:
@@ -88,7 +94,7 @@ class Node:
         self.slow = self.hello = 0.0  # it answers an append, or a hello, this much later
         self.says = 0  # and an append with this
         self.sent: list[Batch] = []
-        self.outcome: list[int] = []  # what its answers to appends said, once written
+        self.outcome: list[tuple[Batch, int]] = []  # what its answers to appends said, once written
         self.asked = 0
 
     @property
@@ -143,7 +149,7 @@ class Node:
             if not w.is_closing():
                 w.write(codec.encode_frame(kind, rid, body))
                 if batch is not None:
-                    self.outcome.append(body[0])
+                    self.outcome.append((batch, body[0]))
                 if batch is not None and body[0] in (0, 1):
                     self.k.stored.setdefault(batch, now())
 
@@ -924,36 +930,319 @@ async def test_model_a_batch_no_node_knows_the_outcome_of_is_not_sent_in_a_loop(
 
 
 @test(3)
-async def test_props_a_batch_that_may_be_stored_is_never_told_refused(k: Nodes) -> None:
-    """Why: a caller told "refused" writes the event again: once an attempt ended, or was given up,
-    without an outcome, it may be stored, in whatever order the others end and however it is sent."""
-    r, told = random.Random(5), [0, 0, 0]
-    for w in range(120):
+async def test_props_what_a_batch_is_told_is_what_the_nodes_did_with_it(k: Nodes) -> None:
+    """Why: a caller told "refused" or "not sent" writes the event again: once an attempt ended, or was
+    given up, without an outcome, it may be stored, in whatever order the others end and however it is
+    sent: a leader named and named no more, connections closed, the producer closed and used again."""
+    r, told = random.Random(5), Counter[str]()
+
+    def sent(b: Batch) -> int:
+        return sum(x.sent.count(b) for x in k)
+
+    def said(b: Batch) -> list[int]:
+        return [o for x in k for of, o in x.outcome if of == b]
+
+    async def change(c: Client, w: int) -> None:
+        what, x = r.randrange(8), r.choice(k)
+        if what == 0:
+            x.kill()
+            await asyncio.sleep(r.choice([0, 0.02]))
+            await x.listen()
+        elif what < 3 and w % 3:
+            for y in k:
+                y.follows = Said(r.choice([None, 0, 1, 2]), r.randrange(3)) if what == 1 else None
+            if what == 2:
+                c._follow._names = -1.0  # (as if it was long ago)
+            with contextlib.suppress(errors.Leader0Error):
+                await c._control(x.i, codec.ctl_stream("nodes", "s0"))
+        else:
+            x.says, x.slow = r.choice([0, 3, 4, 4, -1, -2, -3]), r.choice([0, 0, 0.06, 0.12, 0.6])
+
+    for w in range(300):
         for x in k:
-            x.follows = Said(r.choice([None, 0, 1, 2]), r.randrange(3)) if w % 3 else None
+            x.follows = Said(r.choice([None, 0, 1, 2]), r.randrange(3)) if w % 3 == 1 else None
             x.says, x.slow = r.choice([0, 3, 4, 4, -2, -3]), r.choice([0, 0, 0.06, 0.12, 0.6])
             x.outcome.clear()
+            x.sent.clear()
         c = await k.client(rpc_timeout=0.3, append_deadline=1)
         p = c.producer("s0", f"w{w}")
-        await k.put(p)
-        for _ in range(4):  # (a caller may give up waiting, and wait again)
+        waits: list[Batch] = []
+        for _ in range(r.randint(4, 14)):  # (a caller may give up waiting, and wait again)
             try:
-                await asyncio.wait_for(p.sync(), r.choice([0.02, 0.2, 5]))
-                told[0] += 1
-                break
+                if len(waits) < 5 and r.random() < 0.5:
+                    waits.append(await k.put(p))
+                elif waits:
+                    # (as sync does, a batch at a time; what a cancelled one met, the next sync says)
+                    await asyncio.wait_for(p._settle_oldest() if p.in_flight else p.sync(), r.choice([0.02, 0.2, 5]))
+                    assert {0, 1} & set(said(waits.pop(0))), f"{w}: stored"
+                    told["stored"] += 1
+                if r.random() < 0.1:
+                    await p.close()
+                await change(c, w)
             except errors.Refused:
-                told[1] += 1
-                assert all(o == 4 for x in k for o in x.outcome), f"{w}: refused"
-                assert all(len(x.outcome) == x.sent.count((w, 0)) for x in k), f"{w}: refused with one out"
+                told["refused"] += 1
+                assert said(waits[0]) == [4] * sent(waits[0]), f"{w}: refused"
                 break
             except errors.OutcomeUnknown:
-                told[2] += 1
+                told["unknown"] += 1
                 break
-            except (asyncio.TimeoutError, errors.StillInFlight):
-                pass
+            except errors.StillInFlight as e:
+                told["sent" if e.sent else "not sent"] += 1
+                assert e.sent or not sent(waits[0]), f"{w}: in flight, not sent"
+            except asyncio.TimeoutError:
+                told["given up"] += 1
         await p.close()
+        try:
+            await c.append("s0", f"w{w}", 1, 9, [EventIn(1, b"", b"x")])
+        except errors.Refused:
+            assert said((w, 9)) == [4] * sent((w, 9)), f"{w}: refused"
+        except errors.NotSent:
+            assert not sent((w, 9)), f"{w}: not sent"
+        except errors.OutcomeUnknown:
+            pass
         await c.close()
-    assert min(told) > 5, told
+    assert min(told[x] for x in ("stored", "refused", "unknown", "sent", "given up")) > 5, told
+
+
+@test(3)
+async def test_model_an_answer_read_before_its_connection_closed_settles_its_batch(k: Nodes) -> None:
+    """Why: a stored batch sent again to the leader named meanwhile is stored twice, or told refused."""
+    for w, (lost, flushed) in enumerate([("closed", True), ("closed", False), ("timed out", False)]):
+        for x in k:
+            x.follows, x.slow = None, 0
+        c = await k.client(rpc_timeout=0.3)
+        p = c.producer("s0", f"w{w}")
+        await k.put(p)
+        await p.sync()
+        at = p._at
+        if lost == "timed out":  # (the batch before it is not answered, there or at the next node)
+            for x in k:
+                x.slow = 60
+            await k.put(p)
+            await asyncio.sleep(0.01)
+            k[at].slow = 0
+        one = await k.put(p)
+        await asyncio.sleep(0.01)
+        assert one in k.stored
+        if lost == "timed out":
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(p.sync(), 0.4)
+        else:
+            k[at].kill()
+            await asyncio.sleep(0.01)
+            if flushed:  # (its node refuses the dial)
+                await k.put(p)
+        for x in k:
+            x.follows, x.slow = Said((at + 1) % 3, 2), 0
+        await c._control((at + 1) % 3, codec.ctl_stream("nodes", "s0"))
+        await k.put(p)
+        await p.sync()
+        assert sum(x.sent.count(one) for x in k) == 1, (lost, flushed)
+        if lost == "closed":
+            await k[at].listen()
+
+
+@test(3)
+async def test_model_nodes_that_contradict_each_other_do_not_have_a_producer_go_round(k: Nodes) -> None:
+    """Why: a leader that has stepped down, one of an older term that does not know it yet, and a node
+    that still follows the first send a home from one to the other as fast as they answer, with all that
+    waits."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    k[0].follows, k[1].follows, k[2].follows = Said(None, 2), Said(1, 1), Said(0, 2)
+    for x in k:
+        x.slow = 60
+    before, one = p._moves.count, await k.put(p)
+    for _ in range(500):
+        await asyncio.sleep(0.001)
+        assert p._moves.count - before <= 2 + 2 * (now() - k.flushed[one]) / LATE
+    assert p._moves.count - before >= 5, "it is looked for on"
+    for x in k:
+        x.slow = 0
+    k.elect(2, 3, 0, 1, 2)
+    await p.sync()
+
+
+@test(4)
+async def test_model_a_connection_lost_before_a_leader_is_named_has_its_node_left_once(k: Nodes) -> None:
+    """Why: its node closed it, so the next in turn takes the batches, all of them, though the node takes
+    a dial again."""
+    for x in k:
+        x.follows = None
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    at = p._at
+    k[at].slow = 60
+    for _ in range(3):
+        await k.put(p)
+    k[at].kill()
+    await k[at].listen()
+    await asyncio.sleep(0.01)
+    k[at].sent.clear()
+    k.elect(at, 1, 0, 1, 2, 3)
+    await c._control(at, codec.ctl_stream("nodes", "s0"))
+    await p.sync()
+    assert [x.sent for x in k] == [seqs(0, 1, 2, 3) if x.i == (at + 1) % 4 else [] for x in k]
+
+
+@test(2)
+async def test_model_an_answer_that_does_not_read_leaves_the_outcome_unknown(k: Nodes) -> None:
+    """Why: the node may have stored the batch that it answered so: "not sent" has it written again."""
+    for x in k:
+        x.says = -3
+    c = await k.client(append_deadline=0.3)
+    with pytest.raises(errors.OutcomeUnknown):
+        await c.append("s0", "w1", 1, 0, [EventIn(1, b"", b"x")])
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    for _ in range(3):
+        with pytest.raises(errors.StillInFlight) as e:
+            await p.sync()
+        assert e.value.sent
+    waits = asyncio.ensure_future(c.append("s0", "w1", 1, 0, [EventIn(1, b"", b"x")]))
+    await asyncio.sleep(0.2)
+    await c.close()
+    with pytest.raises(errors.OutcomeUnknown):
+        await waits
+
+
+@test(2)
+async def test_model_a_dial_given_up_on_sent_nothing(k: Nodes) -> None:
+    """Why: a batch that no node was sent is refused, not of an unknown outcome, when one refuses it."""
+    k[0].follows = k[1].follows = None
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    for x in k:
+        x.kill()
+    await asyncio.sleep(0.01)
+    await k.put(p)  # (refused the dial)
+    for x in k:
+        x.hello, x.says = 0.5, 4
+        await x.listen()
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(p.sync(), 0.1)
+    with pytest.raises(errors.Refused):
+        await p.sync()
+
+
+@test(3)
+async def test_model_short_syncs_leave_a_frozen_node_too(k: Nodes) -> None:
+    """Why: a caller that waits a second at a time gives its batch the same time at a node, not each
+    wait anew, or it stays at a frozen one for ever."""
+    for x in k:
+        x.follows = None
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    k[p._at].runs.clear()
+    one = await k.put(p)
+    for _ in range(3):
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(p.sync(), 1.0)
+    assert k.stored[one] - k.flushed[one] <= c.rpc_timeout + 0.01
+
+
+@test(3)
+async def test_model_a_producer_closed_and_used_again_sends_in_order(k: Nodes) -> None:
+    """Why: a batch settled between two that are not must not have the older one sent last."""
+    c = await k.client()
+    p = c.producer("s0", "w0")
+    await k.put(p)
+    await p.sync()
+    for x in k:
+        x.says = 3
+    await k.put(p)
+    await asyncio.sleep(0.01)
+    k[0].says = 0
+    await k.put(p)
+    outs = [f.out for f in p._flights if f.out is not None]
+    while not outs[1].told.done():
+        await asyncio.sleep(0.001)
+    k[0].slow = 60
+    last = await k.put(p)
+    while last not in k[0].sent:
+        await asyncio.sleep(0.001)
+    await p.close()
+    assert [f.out is not None for f in p._flights] == [False, True, False]
+    for x in k:
+        x.sent.clear()
+        x.says = x.slow = 0
+    await p.sync()
+    assert [x.sent for x in k] == [seqs(0, 1, 3), [], []]
+
+
+@test(3)
+async def test_model_a_producer_closed_and_used_again_keeps_its_home(k: Nodes) -> None:
+    """Why: the connection was closed here: its node did not fail, and may lead."""
+    for w, leads in enumerate((True, False)):
+        for x in k:
+            x.follows = None
+        c = await k.client()
+        p = c.producer("s0", f"w{w}")
+        await k.put(p)
+        at = p._at
+        if leads:  # (its connection is the home's at first)
+            for x in k:
+                x.follows = Said(at, 1)
+            await c._control(at, codec.ctl_stream("nodes", "s0"))
+        for wait in (True, False):  # (nothing waits, or some do)
+            await k.put(p)
+            if wait:
+                await p.sync()
+            else:
+                k[at].slow = 60
+                for _ in range(2):
+                    await k.put(p)
+                await asyncio.sleep(0.005)
+            await p.close()
+            k[at].slow = 0
+            await k.put(p)
+            await p.sync()
+        await k.put(p)
+        await p.sync()
+        assert all(b[0] != w for x in k if x.i != at for b in x.sent), leads
+        assert not p._shut, "a node that fails from now on is left"
+
+
+@test(3)
+async def test_model_a_producer_dropped_is_sent_for_until_its_deadline(k: Nodes) -> None:
+    """Why: nobody closes a producer that was dropped, nor hears of its batches: a cluster that takes
+    none of them would be sent them until the client is closed."""
+    for says in (3, -1):
+        for x in k:
+            x.says = says
+        c = await k.client(append_deadline=3)
+        p = c.producer("s0", "w0")
+        await k.put(p)
+
+        def sent() -> int:
+            return sum(len(x.sent) for x in k)
+
+        await asyncio.sleep(6)
+        before = sent()
+        await asyncio.sleep(3)
+        assert sent() > before, "it is sent for as long as the producer is there"
+        q = c.producer("s0", "w1")
+        await k.put(q)
+        moves = q._moves
+        await p.close()
+        del q
+        gc.collect()
+        before = sent()
+        await asyncio.sleep(2)
+        assert sent() > before
+        await asyncio.sleep(3)
+        before = sent()
+        await asyncio.sleep(9)
+        assert sent() == before and not moves.out
+        await c.close()
 
 
 @test(3)

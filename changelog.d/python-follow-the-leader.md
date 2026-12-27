@@ -4,5 +4,7 @@
   to the next node at once. Leader0's nodes follow no leader: their clients do as before, but that a
   producer that starts asks a second node where its stream is after 25 ms, and one that waits for a
   batch asks two nodes again whom they follow, at most every 10 s.
-- The Python client no longer tells a batch refused after a wait for it was cancelled, or after a node's
-  answer that did not read: it may be stored, and is told of as an unknown outcome.
+- The Python client no longer tells a batch refused after a wait for it was cancelled, or refused or not
+  sent after a node's answer that did not read: it may be stored, and is told of as an unknown outcome.
+- A producer of the Python client whose `sync` is given up on sooner than the request timeout, time after
+  time, leaves a node that does not answer too; and one closed and used again starts at the node it had.

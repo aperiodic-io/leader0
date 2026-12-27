@@ -56,9 +56,10 @@ def close_writer(w: asyncio.StreamWriter) -> None:
 
 
 class Request(asyncio.Future[tuple[int, bytes]]):
-    """A request's answer, once it is read."""
+    """A request's answer, once it is read, and the connection it was sent on."""
 
-    rid = 0
+    rid: int
+    link: Link
 
 
 class Link:
@@ -110,7 +111,7 @@ class Link:
         if self.dead is not None:
             raise self.dead
         f = Request(loop=asyncio.get_running_loop())
-        f.rid = self.next_id
+        f.rid, f.link = self.next_id, self
         self.next_id += 1
         self.pending[f.rid] = f
         self.w.write(codec.encode_frame(kind, f.rid, body))

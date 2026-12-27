@@ -254,9 +254,13 @@ class Following:
                     stream = h.stream
                     continue
                 homes.discard(h)
+                again_soon = to is not None and loop.time() - h.since < LATE
                 if to is not None:
                     h.go(to)
-                h.look()  # (at once: the new home may be silent too)
+                if again_soon:  # (nodes that contradict each other would have it go round and round)
+                    loop.call_later(LATE, h.look)
+                else:
+                    h.look()  # (at once: the new home may be silent too)
             if not homes:
                 del self._asks[node]
                 return
@@ -299,8 +303,8 @@ class Out:
 class Home:
     """Where the appends of a producer go, and those whose outcome is waited for, in their order."""
 
-    def __init__(self, c: mesh.Mesh, stream: str, at: int) -> None:
-        self._c, self.stream = c, stream
+    def __init__(self, c: mesh.Mesh, stream: str, at: int, producer: object) -> None:
+        self._c, self.stream, self._producer = c, stream, weakref.ref(producer)
         # (none is walked for one append: only a move, or the home's connection's end, goes over all)
         self.out: OrderedDict[Out, None] = OrderedDict()
         self._due: OrderedDict[Out, None] = OrderedDict()  # those to be sent to it, once it is reached
@@ -328,6 +332,8 @@ class Home:
     def _next(self) -> None:
         """The home failed its appends: the next node in turn is the home, whoever leads, after the
         last that this chose, not after the home."""
+        if self._dropped():
+            return
         n = self._c._follow.count()
         self._failed += 1
         self._turn = _turn(self._turn, self.at, n)
@@ -339,8 +345,8 @@ class Home:
         o = Out(body, tries)
         self.out[o] = None
         self._c._follow.homes.add(self)
-        if answer is not None and self._link is not None:
-            self._expect(o, answer, self._link)
+        if answer is not None:
+            self._expect(o, answer)
         else:
             self._due[o] = None
             if self._link is not None and self._link.dead is not None and self._c._follow.leads():
@@ -353,11 +359,21 @@ class Home:
         return o
 
     def end(self, err: Leader0Error | None) -> None:
-        """Waits for none of its appends any more, each told ``err`` (None: nothing)."""
+        """Waits for none of its appends any more, each told ``err`` (None: nothing), and lets go of
+        the connection, which its producer may close."""
         for o in list(self.out):
             o.tries.unknown |= o.flying > 0
             self._tell(o, err or Closed("leader0: producer closed"))
-        self._dials = False  # (a client closed has ended the dial)
+        self._link, self._dials = None, False  # (a client closed has ended the dial)
+
+    def _dropped(self) -> bool:
+        """Its producer is gone, unclosed, and the last append past its deadline: sends none again."""
+        last = next(reversed(self.out), None)
+        until = math.inf if last is None or self._producer() else last.since + self._c.append_deadline
+        if asyncio.get_running_loop().time() < until:
+            return False
+        self.end(None)
+        return True
 
     def _flush(self) -> None:
         """Sends the home what is due, in its order; dials it first if it is not connected."""
@@ -372,7 +388,7 @@ class Home:
             return
         while self._due:
             o, _ = self._due.popitem(last=False)
-            self._expect(o, self._link.start(codec.K_APPEND, o.body), self._link)
+            self._expect(o, self._link.start(codec.K_APPEND, o.body))
 
     async def _dial(self, count: int) -> None:
         """Reaches the home, while it is the ``count``-th, for what is due there."""
@@ -398,10 +414,10 @@ class Home:
             for o in due:
                 self._ended(o, o.attempt(), self.at, count, False, err)
 
-    def _expect(self, o: Out, answer: Request, link: Link) -> None:
-        """An attempt of ``o`` is out at the home on ``link``: its end is the answer, the link's, or
-        its time's. A link that said nothing in all that time is closed, with all that is on it."""
-        c, at, count, heard = self._c, self.at, self.count, link.heard
+    def _expect(self, o: Out, answer: Request) -> None:
+        """An attempt of ``o`` is out at the home: its end is the answer, its connection's, or its
+        time's. A connection that said nothing in all that time is closed, with all that is on it."""
+        c, at, count, link, heard = self._c, self.at, self.count, answer.link, answer.link.heard
         k = o.attempt()
 
         def over() -> None:
@@ -421,7 +437,10 @@ class Home:
             else:
                 self._ended(o, k, at, count, False, None, *f.result())
 
-        answer.add_done_callback(ended)
+        if answer.done():  # (what it says counts before anything is sent again)
+            ended(answer)
+        else:
+            answer.add_done_callback(ended)
 
     def _ended(
         self,
@@ -470,6 +489,8 @@ class Home:
             await mesh.backoff(o.steps // n, math.inf)
         if o.told.done() or o.refused is not None or k != o.tries.attempt or o in self._due:
             return  # (its home has it sent, or no attempt begins)
+        if self._dropped():
+            return
         k, node = o.attempt(), (node + 1) % n
         try:
             kind, ack = await c._call(node, codec.K_APPEND, o.body)
@@ -486,7 +507,7 @@ class Home:
             t.cancel()
         if out is None:
             self._stored = asyncio.get_running_loop().time()
-        elif (o.tries.unknown or o.tries.unread) and not isinstance(out, OutcomeUnknown):
+        elif o.tries.unknown and not isinstance(out, OutcomeUnknown):
             reason = out.reason if isinstance(out, Refused) else ""
             out = OutcomeUnknown(f"{out}, after an attempt whose outcome was unknown", reason)
         o.told.set_result(out)

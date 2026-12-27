@@ -50,6 +50,7 @@ class _Flight:
     deadline: float
     tries: Tries = field(default_factory=Tries)
     fut: Request | None = None
+    began: float | None = None  # when it was first waited for as the oldest
     out: Out | None = None  # (its home sends it, where nodes name their leader)
 
 
@@ -74,7 +75,8 @@ class Producer:
         self._asked = False
         self._home = c.preferred(stream)
         self._at = self._home  # the node the connection is to
-        self._moves = Home(c, stream, self._home)
+        self._moves = Home(c, stream, self._home, self)
+        self._shut = False  # closed, and nothing sent since: the node it was connected to did not fail
         self._copies = c._copies(0)
         self._untold: Leader0Error | None = None  # what ended the last epoch, until a call raised it
 
@@ -158,9 +160,8 @@ class Producer:
             if f.out is not None and not f.out.told.done():
                 f.out = None
         self._moves.end(None)
-        if self._link is not None:
-            self._link.close()
-            self._link = None
+        self._lost()
+        self._shut = True
 
     async def _home_once(self) -> None:
         """Once: the stream's nodes, and as many copies as they say, two at most. Without a dedup
@@ -203,9 +204,15 @@ class Producer:
     def _move(self) -> None:
         """Has the producer's home send the batches it does not yet, those out on the producer's
         connection waited for there too, in their order."""
-        mine = list(itertools.takewhile(lambda f: f.out is None, reversed(self._flights)))[::-1]
+        # (behind those it has, but where the producer was closed: then those told are in between)
+        last = itertools.takewhile(lambda f: f.out is None or self._shut, reversed(self._flights))
+        mine = [f for f in last if f.out is None][::-1]
+        self._shut = False
         if any(f.fut is not None for f in mine):
-            self._moves.begin(self._at, self._link)
+            link = self._link
+            if link is not None and link.dead is not None:
+                self._lost()
+            self._moves.begin(self._at, link)
         for f in mine:
             f.out = self._moves.give(f.body, f.tries, f.fut)
             f.fut = None
@@ -214,6 +221,7 @@ class Producer:
         """Sends a batch on the producer's connection, or leaves it to the retries of settle."""
         c = self._c
         loop = asyncio.get_running_loop()
+        self._shut = False
         node = c._from(self._home)
         # (with batches unanswered on its connection, open or not, leaving would let this one
         # overtake them: it moves once none is)
@@ -242,7 +250,8 @@ class Producer:
         same bytes, till its deadline (``appendQueued``)."""
         c = self._c
         loop = asyncio.get_running_loop()
-        f, began = self._flights[0], loop.time()
+        f = self._flights[0]
+        began = f.began = loop.time() if f.began is None else f.began  # (the batch's time, not this call's)
         if f.fut is not None and not c._follow.leads():
             await c._follow.learn(self.stream, self._at, f.fut)
         if f.out is None and c._follow.leads():
@@ -276,7 +285,8 @@ class Producer:
             # (never answered on the window: unknown at its deadline, sent again by the next sync)
             f.deadline = loop.time() + c.append_deadline
             raise StillInFlight(f"leader0: append outcome unknown so far, sent again: {f.tries.last}", f.tries.unknown)
-        out = await c._append_from(c._after(self._home, self._at), f.body, f.tries, f.deadline, self._home)
+        node = c._from(self._home) if self._shut else c._after(self._home, self._at)
+        out = await c._append_from(node, f.body, f.tries, f.deadline, self._home)
         if f.tries.expired:
             f.tries.expired = False
             f.deadline = loop.time() + c.append_deadline  # (its next try's)

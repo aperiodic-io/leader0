@@ -168,10 +168,10 @@ def test_r2_silence_and_closes_then_the_deadline() -> None:
         async with client(ns, append_deadline=0.5) as c:
             with pytest.raises(errors.OutcomeUnknown):
                 await c.append("s", "w", 1, 0, EV)
-        # bad acks: retried till the deadline, never sent anywhere else stored
+        # bad acks: retried till the deadline; the node may have stored it (as the Rust SDK)
         ns = await nodes(1, lambda n, k, b: [(codec.K_ACK, b"short")])
         async with client(ns, append_deadline=0.3) as c:
-            with pytest.raises(errors.NotSent):
+            with pytest.raises(errors.OutcomeUnknown):
                 await c.append("s", "w", 1, 0, EV)
         # an error answer: the node may have taken it (as the C SDK: L0_REMOTE, sent)
         ns = await nodes(1, lambda n, k, b: [(codec.K_ERROR, b"busy")])
