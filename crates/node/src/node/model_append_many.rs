@@ -89,6 +89,36 @@ async fn a_hello_of_a_protocol_older_than_this_node_takes_is_refused_naming_both
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hello_that_names_a_cell_is_refused() {
+    // Why: a node of a cell and one of a mesh share no log: taken for a peer, each would be
+    // asked for what it does not have, and could count the other as a copy of its data.
+    let d = tempfile::tempdir().unwrap();
+    let node = node(d.path()).await;
+    for (cell, taken) in [(None, true), (Some("cell-1"), false)] {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (sr, sw) = tokio::io::split(server);
+        tokio::spawn(node.clone().serve_conn(Box::new(sr), Box::new(sw), None));
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let mut hello = serde_json::json!({ "token": "tok", "protocol": PEER_PROTOCOL });
+        if let Some(cell) = cell {
+            hello["cell"] = cell.into();
+        }
+        let mut out = BytesMut::new();
+        Frame::new(Kind::Hello, 1, serde_json::to_vec(&hello).unwrap().into())
+            .encode_into(&mut out);
+        tokio::io::AsyncWriteExt::write_all(&mut cw, &out)
+            .await
+            .unwrap();
+        let mut buf = BytesMut::new();
+        let f = crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap();
+        let f = f.expect("an answer");
+        let said = String::from_utf8_lossy(&f.body).to_string();
+        assert_eq!(f.kind == Kind::Ack, taken, "{cell:?}: {said}");
+        assert!(taken || said.contains("cell-1"), "{said}");
+    }
+}
+
 async fn greeted(protocol: Option<u32>, by_id: bool) {
     let d = tempfile::tempdir().unwrap();
     let node = node(d.path()).await;

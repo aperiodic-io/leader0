@@ -5180,6 +5180,31 @@ pub async fn no_client_peer(w: &mut Mesh, node: usize) {
     }
 }
 
+#[then(regex = r#"^a node of a cell is refused as a peer by node (\d+)$"#)]
+pub async fn no_cell_peer(w: &mut Mesh, node: usize) {
+    let cf: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(w.root().join("cluster.json")).unwrap()).unwrap();
+    let addr: Addr = cf["nodes"][node].as_str().unwrap().parse().unwrap();
+    let t = Duration::from_secs(2);
+    let peer = serde_json::json!({
+        "token": cf["token"],
+        "node_id": (node + 1) % w.n,
+        "protocol": PEER_PROTOCOL,
+    });
+    let mut of_a_cell = peer.clone();
+    of_a_cell["cell"] = "cell-1".into();
+    for (hello, taken) in [(peer, true), (of_a_cell, false)] {
+        let conn = leader0_wire::transport::connect(&addr, t).await.unwrap();
+        let r = conn
+            .call(Kind::Hello, serde_json::to_vec(&hello).unwrap().into(), t)
+            .await;
+        match r {
+            Ok(_) => assert!(taken, "{hello} was taken"),
+            Err(e) => assert!(!taken && format!("{e:#}").contains("cell-1"), "{hello}: {e:#}"),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stream delete (features/delete.feature)
 

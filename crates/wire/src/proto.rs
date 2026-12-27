@@ -1033,7 +1033,18 @@ pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
 
 /// The peer protocol a hello's body says, refused below `OLDEST_PEER_PROTOCOL`; 0 for one that
 /// says none, as no SDK's or node's does, whose client is answered in the layouts before them all.
+/// One that names a cell is refused: a node of a cell shares no log with this one.
 pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
+    #[derive(Deserialize)]
+    struct Cell {
+        cell: Option<serde_json::Value>,
+    }
+    if let Some(cell) = serde_json::from_slice::<Cell>(hello)
+        .ok()
+        .and_then(|h| h.cell)
+    {
+        bail!("a node of cell {cell}: this node is of a mesh and takes none of a cell's");
+    }
     let hello = serde_json::from_slice::<Hello>(hello).ok();
     let Some(v) = hello.and_then(|h| h.protocol) else {
         return Ok(0);
