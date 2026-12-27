@@ -60,7 +60,7 @@ whole programs. The header documents every call.
 
 | | |
 |---|---|
-| Appends | `l0_append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `l0_append_many` (several, one AppendMany frame a node, an ack each), `l0_producer_*` (numbers its log; `flush` sends without waiting, up to 128 batches out at once on a connection of its own, and `sync` flushes what is buffered, then waits for each, oldest first; a batch unknown at its deadline is kept, the oldest still, and sent again, the same bytes) |
+| Appends | `l0_append` (a batch of an identity you choose: stream, writer, epoch, first sequence), `l0_append_many` (several, one AppendMany frame a node, an ack each), `l0_producer_*` (numbers its log; `flush` sends without waiting, up to 128 batches out at once on connections of its own, and `sync` flushes what is buffered, then waits for each, oldest first; a batch unknown at its deadline is kept, the oldest still, and sent again, the same bytes) |
 | Reads | `l0_consumer_*` (from the beginning, the end, a time, a group's position; caught up only when enough of the stream's nodes say so), `l0_position`, `l0_rewind`, `l0_tail_*`, `l0_follow_*` (a live feed of a set of streams, a part on each stream's preferred node, changed while it runs) |
 | Streams | `l0_latest` (a compacted stream, merged from enough nodes), `l0_streams`, `l0_delete`, `l0_deleted_below` |
 | Owned streams | `l0_own`, `l0_takeover`, `l0_owner_*` (append with the number expected, checkpoint, handoff, read, told; a takeover fences the owner before) |
@@ -91,6 +91,9 @@ whole programs. The header documents every call.
   producer's does not shut it out (rules R9 and R18 of [`../ARCHITECTURE.md`](../ARCHITECTURE.md)).
 - **Threads.** Every call is synchronous; a client, and what it made, is one thread's. Give each
   thread its own client: a node serves many connections.
+- **The leader the nodes name.** Where nodes say whom they follow, a producer's appends move off a
+  node that went silent or was cut off to the leader another names (rule R21), while the caller
+  flushes or syncs: between its calls nothing runs. A host's name is looked up in a call that blocks.
 - **Not here (yet)**, which the Go and Rust SDKs have: a producer's coalescing of flushes into
   one batch while acks are out, a reader's dedup window of ids it delivered, the fold of a cursor
   of more than 1024 writer logs (past 4096 a poll is refused), and a producer's lz4 (PCZ6
@@ -112,11 +115,14 @@ clients/c/fuzz/run.sh 60 # the fuzz targets, a minute each
   refuse any flipped bit or cut; a read's batches against a reference of what a cursor takes;
   JSON; LZ4 blocks; the merge of nodes' newest values against a reference; xxh3 against the
   reference implementation at a length of each of its branches; a producer's epoch after a
-  refusal (`epoch_after_refusal`).
+  refusal (`epoch_after_refusal`); when a home is left (`conformance/follow.json`).
 - `test_client`: the client against fake nodes in the process: every ack status, a node's
   error, silence, a closed connection; AppendMany's acks; quorum reads; tails; deletes; owners;
   a producer refused going on in a new epoch (`producers`, `producer_refused_in_a_flush`), past
   its writer's newest epoch when a node's fence refused it (`producer_fenced`).
+- `test_follow`: producers against nodes in the process that freeze, die, are cut off, come back and
+  name a leader (rule R21), each fault alone and drawn at random, with the library's clock set on and
+  its allocations failing. `test_follow <part of a name>` runs some.
 - `test_acceptance`: real `leader0-node` processes (`$LEADER0_NODE`): a round trip with a
   committed position resumed through another client, large events, a token refused, replicas'
   duplicates dropped, an owned stream taken over and the old owner fenced, a producer behind a
