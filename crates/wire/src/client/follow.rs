@@ -907,8 +907,12 @@ mod model_follow {
 
         /// A client that does not hedge, and has asked where a stream is.
         async fn client(&self) -> Arc<MeshClient> {
+            self.client_hedging(Duration::from_secs(3600)).await
+        }
+
+        async fn client_hedging(&self, after: Duration) -> Arc<MeshClient> {
             let mut c = MeshClient::new(self.addrs.clone(), String::new()).unwrap();
-            Arc::get_mut(&mut c).unwrap().hedge_after = Duration::from_secs(3600);
+            Arc::get_mut(&mut c).unwrap().hedge_after = after;
             c.nodes_of("s", 0).await.unwrap();
             for i in 0..self.nodes.len() {
                 let _ = c.link(i).await;
@@ -1311,6 +1315,95 @@ mod model_follow {
             let (took, r) = start(&c, &home, 0, 0).await.await.unwrap();
             assert_eq!((r.unwrap().node, home.node()), (2, 1));
             assert!(took < Duration::from_millis(200), "{took:?}");
+        });
+    }
+
+    /// Why (rule 5): so it does from a node that had to be dialled first, whose own hedge, which
+    /// a client that does not hedge has far off, is not to come back.
+    #[test]
+    fn an_append_goes_on_from_a_node_just_dialled_that_has_no_outcome_for_it() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            c.links.read()[2].conn.lock().take();
+            set(&k.nodes[0].frozen);
+            k.elect(&[1, 2], 1, 2);
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(150).await;
+            assert!(!k.sent(2).is_empty(), "went on to the node it dialled");
+            *k.nodes[1].says.lock() = None;
+            let (took, r) = one.await.unwrap();
+            assert_eq!(r.unwrap().node, 1);
+            assert!(took < Duration::from_millis(400), "{took:?}");
+        });
+    }
+
+    /// Why: a client that hedges goes on after `hedge_after` whatever a node answered: a round
+    /// without an outcome is no reason to wait longer than that while a node is silent.
+    #[test]
+    fn a_client_that_hedges_waits_no_longer_than_a_hedge_between_rounds() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client_hedging(Duration::from_millis(25)).await;
+            set(&k.nodes[0].frozen);
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(800).await;
+            for i in [1, 2] {
+                *k.nodes[i].says.lock() = None;
+            }
+            let (took, r) = one.await.unwrap();
+            r.unwrap();
+            assert!(took < Duration::from_millis(850), "{took:?}");
+        });
+    }
+
+    /// Why: the nodes a batch may go on to may all be passed over just then: they are tried
+    /// again once they are back, not once the silent node's timeout is over.
+    #[test]
+    fn an_append_with_every_other_node_down_goes_on_once_one_is_back() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client_hedging(Duration::from_millis(25)).await;
+            set(&k.nodes[0].frozen);
+            for i in [1, 2] {
+                set(&k.nodes[i].dead);
+            }
+            ms(5).await;
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(200).await;
+            for i in [1, 2] {
+                k.nodes[i].dead.store(false, Ordering::Relaxed);
+            }
+            let (took, r) = one.await.unwrap();
+            r.unwrap();
+            assert!(took < Duration::from_millis(800), "{took:?}");
+        });
+    }
+
+    /// Why: a batch goes on to its stream's nodes while one of them holds it, few of many: a
+    /// round is over once those answered, not once as many answers came as the client has nodes.
+    #[test]
+    fn a_round_beside_a_silent_node_is_of_the_streams_nodes() {
+        paused().block_on(async {
+            let k = Cluster::start(12).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&(1..12).collect::<Vec<_>>(), 1, 2);
+            for i in 1..12 {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let (home, b) = (c.new_home(0), batch(0, 0));
+            let (mut flying, most) = (Flying::new(), Duration::from_secs(9));
+            let one = c.append_within(&home, &[0, 1, 2], &b, 1, None, most, false, &mut flying);
+            let _ = tokio::time::timeout(Duration::from_millis(1_000), one).await;
+            let sent = k.sent(1).len() + k.sent(2).len();
+            assert!((6..=20).contains(&sent), "sent {sent} times");
         });
     }
 

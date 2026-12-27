@@ -999,6 +999,9 @@ impl MeshClient {
         // the attempts that settled nothing (a round is as many as the nodes), and the next
         // round's end: past it the next attempt waits (`backoff`)
         let (mut failed, mut round_end) = (0u32, order.len() as u32);
+        // the same of the nodes it went on to beside an attempt in flight: the ends since the last
+        // such round, and the rounds
+        let (mut ends, mut rounds) = (0, 0);
         // a node of a peer protocol no release kept speaks: it was sent nothing, and is the
         // answer only once nothing else may have stored the batch
         let mut old: Option<anyhow::Error> = None;
@@ -1073,8 +1076,12 @@ impl MeshClient {
                     newest = Some(i);
                     break;
                 }
-                // (a round asks the nodes it passed over too, once they are up)
-                if once_each && hedge.is_none() && !all(&busy) {
+                // (the nodes passed over are asked too, once they are up)
+                let left = match once_each {
+                    true => !all(&busy),
+                    false => self.leads() && order[..among].iter().any(|i| !busy.contains(i)),
+                };
+                if hedge.is_none() && left {
                     hedge = Some(now + Duration::from_millis(50));
                 }
             }
@@ -1100,7 +1107,10 @@ impl MeshClient {
                     continue;
                 }
             };
-            busy.retain(|&b| once_each || b != i);
+            // (a home moved to may have it twice in hand: one of the two ended)
+            if !once_each && let Some(at) = busy.iter().position(|&b| b == i) {
+                busy.swap_remove(at);
+            }
             let r = r.unwrap_or_else(|e| Ok(Err(e.into())));
             match r {
                 // a deployment to fix, not a node to fail over from (a tenant cannot fix it)
@@ -1125,17 +1135,19 @@ impl MeshClient {
                 // (an attempt its home began may store it: it is waited for, and none begins)
                 flying.extend(waits.close().into_iter().map(|(i, a)| fly(i, a)));
             }
-            let nodes = order.len() as u32;
             if !flying.is_empty() || waits.owed() {
                 // (the newest attempt ended without an outcome: the batch goes on, though a silent
-                // node was sent it too (R21, rule 5); a round of such ends waits as below)
-                let ended = newest == Some(i) && !waits.owed();
-                if self.leads() && ended && refused.is_none() && old.is_none() {
-                    let rest = round_over(failed, round_end, nodes).map(|(round, end)| {
-                        round_end = end;
-                        backoff(round, crate::proto::batch_ident(batch))
-                    });
-                    hedge = Some(crate::clock::tokio_now() + rest.unwrap_or_default());
+                // node was sent it too (R21, rule 5); a round of such ends over the nodes that do
+                // not have it waits as below, or for the hedge)
+                let ended = newest == Some(i) && (once_each || !busy.contains(&i));
+                if self.leads() && ended && !waits.owed() {
+                    ends += 1;
+                    let mut at = crate::clock::tokio_now();
+                    if ends >= order[..among].iter().filter(|i| !busy.contains(i)).count() {
+                        (ends, rounds) = (0, rounds + 1);
+                        at += backoff(rounds, crate::proto::batch_ident(batch));
+                    }
+                    (hedge, dials) = (Some(hedge.map_or(at, |t| t.min(at))), None);
                 }
                 continue;
             }
@@ -1161,7 +1173,7 @@ impl MeshClient {
             }
             // (a round over every node answered nothing it settles on: the next waits longer,
             // so a node that answers `Unknown` at once, a full one, is not sent it as fast)
-            if let Some((round, end)) = round_over(failed, round_end, nodes) {
+            if let Some((round, end)) = round_over(failed, round_end, order.len() as u32) {
                 round_end = end;
                 let left = deadline.saturating_sub(crate::clock::tokio_now() - start);
                 let salt = crate::proto::batch_ident(batch);
