@@ -1079,7 +1079,7 @@ impl MeshClient {
                 // (the nodes passed over are asked too, once they are up)
                 let left = match once_each {
                     true => !all(&busy),
-                    false => self.leads() && order[..among].iter().any(|i| !busy.contains(i)),
+                    false => self.leads(),
                 };
                 if hedge.is_none() && left {
                     hedge = Some(now + Duration::from_millis(50));

@@ -528,7 +528,7 @@ impl Follower {
                     if let Some(to) = a.to(ms(now), ms(g.since)) {
                         let link = self.links.read()[to].clone();
                         // (nodes that name each other: not to and fro as fast as they answer)
-                        if now < g.since + LATE {
+                        if now < g.since.max(g.calm) + LATE {
                             g.calm = now + LATE;
                         }
                         g.go(to, link);
@@ -1398,6 +1398,49 @@ mod model_follow {
         });
     }
 
+    /// Why: only the newest attempt's end sends a batch on: an older one's leaves it where it is
+    /// waited for, or each late answer would add to what a slow leader is sent.
+    #[test]
+    fn an_older_attempt_that_ends_without_an_outcome_sends_nothing_on() {
+        paused().block_on(async {
+            let k = Cluster::start(3).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&[0, 1, 2], 1, 2);
+            *k.nodes[0].says.lock() = Some(AckStatus::Unknown);
+            k.nodes[1].slow.store(600, Ordering::Relaxed);
+            let home = c.new_home(0);
+            let one = start(&c, &home, 0, 0).await;
+            ms(200).await;
+            assert_eq!((home.node(), k.sent(1).len()), (1, 1));
+            k.nodes[0].frozen.store(false, Ordering::Relaxed);
+            ms(200).await;
+            assert_eq!(k.sent(0).len(), 1, "answered late");
+            let (_, r) = one.await.unwrap();
+            assert_eq!((r.unwrap().node, k.sent(2).len()), (1, 0));
+        });
+    }
+
+    /// Why: a round goes over the nodes at once, however many: a wait after each would leave the
+    /// one that could store the batch unasked for seconds.
+    #[test]
+    fn a_round_beside_a_silent_node_goes_over_the_others_at_once() {
+        paused().block_on(async {
+            let k = Cluster::start(9).await;
+            let c = k.client().await;
+            set(&k.nodes[0].frozen);
+            k.elect(&(1..9).collect::<Vec<_>>(), 1, 2);
+            for i in 1..9 {
+                *k.nodes[i].says.lock() = Some(AckStatus::Unknown);
+            }
+            let one = start(&c, &c.new_home(0), 0, 0).await;
+            ms(1_000).await;
+            let sent: Vec<_> = (1..9).map(|i| k.sent(i).len()).collect();
+            assert!(sent.iter().all(|n| (2..=10).contains(n)), "sent {sent:?}");
+            one.abort();
+        });
+    }
+
     /// Why: a batch goes on to its stream's nodes while one of them holds it, few of many: a
     /// round is over once those answered, not once as many answers came as the client has nodes.
     #[test]
@@ -1453,10 +1496,14 @@ mod model_follow {
             for n in &k.nodes {
                 n.slow.store(60_000, Ordering::Relaxed);
             }
-            let one = start(&c, &c.new_home(0), 0, 0).await;
+            let home = c.new_home(0);
+            let one = start(&c, &home, 0, 0).await;
             ms(1_000).await;
             let sent = [0, 1, 2].map(|i| k.sent(i).len());
             assert!(sent.iter().sum::<usize>() <= 22, "sent {sent:?}");
+            // (what it was sent may wait on a connection: its moves are counted too)
+            let moves = home.0.lock().count;
+            assert!((5..=22).contains(&moves), "{moves} moves");
             one.abort();
         });
     }
