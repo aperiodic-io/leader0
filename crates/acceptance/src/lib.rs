@@ -31,7 +31,6 @@ pub mod damage;
 pub mod drain;
 pub mod export;
 pub mod history;
-pub mod kafka;
 pub mod lostwrites;
 pub mod memory;
 pub mod mesh;

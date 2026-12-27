@@ -32,6 +32,7 @@ mod digest;
 mod durable_streams;
 mod gateway;
 mod kafka;
+mod kafka_listener;
 mod mcp;
 mod otlp;
 mod owned_http;

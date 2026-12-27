@@ -1,4 +1,4 @@
-//! features/kafka.feature: the experimental Kafka listener (`leader0-kafka`, crates/kafka), a
+//! features/cluster/kafka-listener.feature: the experimental Kafka listener (`leader0-kafka`, crates/kafka), a
 //! process of its own beside the nodes, as a Kafka client library (rskafka) uses it over TCP.
 //! What rskafka cannot send (a damaged batch, a transactional or an idempotent producer's
 //! request, a request over the limit) goes as raw Kafka frames, built with the listener's own
