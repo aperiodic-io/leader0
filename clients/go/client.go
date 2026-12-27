@@ -208,6 +208,13 @@ type conn struct {
 	// before that: since the last frame read (mu held)
 	waits  time.Time
 	waited time.Duration
+	// it takes no new request, and closes once nothing waits on it (letGo), or as the client does
+	// (unhook ends that; mu held)
+	left   atomic.Bool
+	unhook func() bool
+	// its timer went off long after it was due, and what was in the socket by then was let be read
+	// (its writer's)
+	stalled bool
 }
 
 // request is a request unanswered: what takes its answer (the node's frame, or the error of its
@@ -216,6 +223,10 @@ type request struct {
 	answer   func(frame, error)
 	deadline time.Time
 }
+
+// heldUp is how late a timer is when this process was held up, and how long what came meanwhile then
+// has to be read, or written: a deadline that passed so says nothing of the node.
+const heldUp = 25 * time.Millisecond
 
 // errNoAnswer is a request's answer at its deadline.
 var errNoAnswer = fmt.Errorf("leader0: no answer in time: %w", context.DeadlineExceeded)
@@ -347,6 +358,9 @@ func (c *conn) writeLoop() {
 			}
 		}
 		// (a frame's deadline is its own, not the later frames': one without leaves it cleared)
+		if soon := time.Now().Add(heldUp); !d.IsZero() && d.Before(soon) {
+			d = soon
+		}
 		if !d.IsZero() || deadlined {
 			_ = c.nc.SetWriteDeadline(d)
 			deadlined = !d.IsZero()
@@ -369,6 +383,11 @@ func (c *conn) expire(timer *time.Timer) {
 	now := time.Now()
 	var late []func(frame, error)
 	c.mu.Lock()
+	if c.stalled = !c.stalled && now.Sub(c.armed) > heldUp; c.stalled {
+		c.mu.Unlock()
+		timer.Reset(heldUp)
+		return
+	}
 	c.armed, c.rearm = time.Time{}, false
 	for id, r := range c.pending {
 		switch {
@@ -451,6 +470,9 @@ func (c *conn) fail(err error) {
 	c.nc.Close()
 	pending := c.pending
 	c.pending = map[uint64]request{}
+	if c.unhook != nil {
+		c.unhook()
+	}
 	c.mu.Unlock()
 	go func() {
 		for _, r := range pending {
@@ -461,6 +483,7 @@ func (c *conn) fail(err error) {
 
 // call sends a request and waits for its answer, until deadline d (zero: none) or ctx's end.
 func (c *conn) call(ctx context.Context, d time.Time, kind byte, body []byte) (frame, error) {
+	defer c.closeLeft()
 	ch := make(chan answer, 1)
 	id, err := c.begin(kind, body, d, func(f frame, err error) { ch <- answer{f: f, err: err} })
 	if err != nil {
@@ -729,9 +752,13 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	// (ctx ends its own wait; the frame's write is not bound by it: one cut short closes c)
 	f, err := c.call(ctx, full, kind, body)
 	// (where nodes name their leader, producers' home may be here: one that is heard, or was not
-	// waited on for a whole time, keeps its connection)
-	if err != nil && (!cl.leads() || c.silent(heard, full) || c.mute(cl.rpcTimeout())) {
+	// waited on for a whole time, keeps its connection, and one let go is not closed under them)
+	switch {
+	case err == nil:
+	case !cl.leads():
 		cl.drop(i, c, err)
+	case c.silent(heard, full) || c.mute(cl.rpcTimeout()):
+		cl.letGo(i, c, err)
 	}
 	return f, err
 }
@@ -766,6 +793,36 @@ func (cl *Client) drop(i int, c *conn, err error) {
 	if cl.at(i).c.CompareAndSwap(c, nil) {
 		c.fail(err)
 	}
+}
+
+// letGo takes c off link i, if it is still there: the next request dials the node again. What waits
+// on c is answered there still: a slow answer to one request says nothing of the others.
+func (cl *Client) letGo(i int, c *conn, err error) {
+	if !cl.at(i).c.CompareAndSwap(c, nil) {
+		return
+	}
+	c.mu.Lock()
+	c.left.Store(true)
+	if c.err == nil { // (on no link, Close does not find it)
+		c.unhook = context.AfterFunc(cl.ctx, func() { c.fail(errors.New("client closed")) })
+	}
+	c.mu.Unlock()
+	c.closeLeft()
+}
+
+// closeLeft closes c if it is let go and nothing waits on it.
+func (c *conn) closeLeft() {
+	if !c.left.Load() {
+		return
+	}
+	c.qmu.Lock()
+	c.mu.Lock()
+	idle := c.out == 0 && len(c.waiting) == 0 && len(c.pending) == 0
+	c.mu.Unlock()
+	if idle { // (none begins meanwhile but by one that had c before: it is told so)
+		c.fail(errors.New("let go"))
+	}
+	c.qmu.Unlock()
 }
 
 // appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
@@ -807,7 +864,7 @@ func (cl *Client) enqueue(i int, c *conn, w waiter) {
 	failed, err := cl.pump(i, c)
 	c.qmu.Unlock()
 	if len(failed) > 0 { // (the connection's end: not under what the caller holds)
-		go tell(failed, err)
+		go tell(failed, err, !c.left.Load())
 	}
 }
 
@@ -826,10 +883,10 @@ func (cl *Client) queueNow(i int, w waiter) bool {
 	return true
 }
 
-// tell answers each of `ws`, whose connection closed, with err.
-func tell(ws []waiter, err error) {
+// tell answers each of `ws`, whose connection closed, with err: by its node (gone), or let go here.
+func tell(ws []waiter, err error, gone bool) {
 	for _, w := range ws {
-		w.to.take(answer{err: err, gone: true}, w.home)
+		w.to.take(answer{err: err, gone: gone}, w.home)
 	}
 }
 
@@ -918,7 +975,8 @@ func (cl *Client) answered(i int, c *conn, kind byte, group []waiter, heard uint
 			w.to.take(answer{f: frame{f.kind, acks[k]}}, w.home)
 		}
 	}
-	tell(failed, ferr)
+	tell(failed, ferr, true)
+	c.closeLeft()
 }
 
 // control sends a control request to the first node that answers, from `start` round-robin.

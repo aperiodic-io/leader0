@@ -6,3 +6,6 @@
   waits asks the nodes again whom they follow, at most every 10 s.
 - The Go client tells an append whose ack was damaged, and that a node then refused, as of an outcome
   unknown, not as refused: the first node may have stored it.
+- The Go client tells an owner's append or a delete whose answer does not read as of an outcome
+  unknown; and, no node naming a leader, sends a batch that its deadline found unsettled to the next
+  node, where a node that says nothing was sent it again each time.

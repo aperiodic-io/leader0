@@ -268,7 +268,7 @@ func (cl *Client) nodesAt(i int, question []byte) (controlResp, frame, error) {
 	f, err := c.call(cl.ctx, full, kindControl, question)
 	if err != nil {
 		if c.silent(heard, full) {
-			cl.drop(i, c, err)
+			cl.letGo(i, c, err)
 		}
 		return controlResp{}, f, err
 	}
@@ -433,7 +433,7 @@ func (g *gate) give(o *outgoing) {
 			g.at = o.node
 		}
 		g.count, g.turn, g.since = 1, g.at, o.start
-	case g.conn != nil && g.conn.closed():
+	case g.conn != nil && g.conn.closed() && !g.conn.left.Load(): // (let go here: dialled again)
 		g.next(o.cl)
 	}
 	g.flush(o.cl)
@@ -658,6 +658,10 @@ func (g *gate) finish(o *outgoing, err error) {
 	}
 	if err == nil {
 		g.stored = time.Now()
+	} else if home := o.node % len(o.cl.addrs); o.refused == nil && !o.cl.leads() && o.cl.from(home) == o.at {
+		// (unsettled at its deadline: sent again, it goes to the next node)
+		g.at = (o.at + 1) % len(o.cl.addrs)
+		o.cl.detours.Store(home, detour{g.at, time.Now().Add(awayFor)})
 	}
 	o.ch <- err // (it has room for the one outcome)
 	g.over(o.cl, o.epoch, err)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -165,6 +166,8 @@ type follower struct {
 	// it answers an append this much later, and with this
 	slow time.Duration
 	says byte
+	// and a question this much later
+	slowReads time.Duration
 	// the (writer, first sequence) of each batch it was sent, and how often it was asked
 	sent  [][2]uint64
 	asked int
@@ -304,7 +307,7 @@ func (f *follower) answer(kind byte, body []byte) (byte, []byte, time.Duration) 
 		if f.refuses || json.Unmarshal(body, &q) != nil || q.Stream != "s" {
 			return kindError, []byte("no"), 0
 		}
-		return kindControlResp, f.names(), 0
+		return kindControlResp, f.names(), f.slowReads
 	}
 	parts := [][]byte{body}
 	if kind == kindAppendMany {
@@ -566,8 +569,7 @@ func TestModelATimeoutGoesOnInTurnToANodeNotTriedYet(t *testing.T) {
 	cl.RPCTimeout = 300 * time.Millisecond
 	k.freeze(0) // (the others go on naming it)
 	k.freeze(1)
-	// (node 1 fails no sooner than the ask it was sent after 50 ms does)
-	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || r.took < 345*time.Millisecond {
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil || r.took < 550*time.Millisecond {
 		t.Fatalf("%v in %v", r.err, r.took)
 	}
 	if at, _ := g.homeNow(); at != 2 {
@@ -1778,6 +1780,149 @@ func TestModelARequestOutOfTimeClosesNoConnection(t *testing.T) {
 	}
 	if cl.at(0).open() != c {
 		t.Fatal(c.err)
+	}
+}
+
+// Why: a read that the node is slow to answer says nothing of the producers whose home it is: the
+// connection takes no new request, but the appends on it are answered there, and the home stays.
+func TestModelASlowReadDoesNotMoveAHome(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl, g, idle := k.connect(), &gate{}, &gate{}
+	cl.RPCTimeout = 400 * time.Millisecond
+	if r := <-sends(t, cl, idle, 0, 1, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+	c := cl.at(0).open()
+	k.nodes[0].set(func(f *follower) { f.slow, f.slowReads = 0, time.Minute })
+	read := make(chan error, 1)
+	go func() {
+		_, err := cl.call(context.Background(), 0, kindControl, []byte(`{"op":"nodes","stream":"s"}`))
+		read <- err
+	}()
+	time.Sleep(365 * time.Millisecond)
+	k.slow(0, 60*time.Millisecond)
+	one := sends(t, cl, g, 0, 0, 0)
+	if err := <-read; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if cl.at(0).open() == c {
+		t.Fatal("not let go")
+	}
+	r := <-one
+	at, n := g.homeNow()
+	if r.err != nil || at != 0 || n != 1 || len(k.nodes[1].got())+len(k.nodes[2].got()) != 0 || len(k.nodes[0].got()) != 2 {
+		t.Fatalf("%v; home %d, the %d-th; sent %v", r.err, at, n, k.nodes[0].got())
+	}
+	eventually(t, "left open", c.closed)
+	// (one that had nothing on its way dials the same node)
+	r = <-sends(t, cl, idle, 0, 1, 1)
+	if at, n := idle.homeNow(); r.err != nil || at != 0 || n != 1 {
+		t.Fatalf("%v; idle home %d, the %d-th", r.err, at, n)
+	}
+}
+
+// Why: a connection let go is closed once nothing waits on it, and by the client's Close at the
+// latest: on no link, nothing else would.
+func TestModelAConnectionLetGoIsClosedWithTheClient(t *testing.T) {
+	k := newFollowers(t, 1)
+	k.slow(0, time.Minute)
+	cl, g := k.connect(), &gate{}
+	cl.RPCTimeout = time.Minute
+	one := sends(t, cl, g, 0, 0, 0)
+	c := cl.at(0).open()
+	cl.letGo(0, c, errNoAnswer)
+	if c.closed() || cl.at(0).open() != nil {
+		t.Fatal("closed under an append, or not let go")
+	}
+	cl.Close()
+	eventually(t, "left open", c.closed)
+	if r := <-one; r.err == nil {
+		t.Fatal("stored")
+	}
+}
+
+// Why: an operator's "for ever" is the longest duration there is: added to a time, it must not come
+// out as one long past, or every append would end at once.
+func TestModelADeadlineForEverIsNone(t *testing.T) {
+	for _, leads := range []bool{true, false} {
+		k, st := newFollowers(t, 3), watchStalls(t)
+		cl, g := k.connect(), &gate{}
+		cl.RPCTimeout, cl.AppendDeadline = math.MaxInt64, math.MaxInt64
+		if leads {
+			k.freeze(0)
+			k.elect(1, 2, 1, 2)
+		} else {
+			cl.follow.names.Store(0)
+			k.say(0, 3)
+		}
+		st.within(t, <-sends(t, cl, g, 0, 0, 0), 200*time.Millisecond)
+	}
+	k := newFollowers(t, 1)
+	cl, g := k.connect(), &gate{}
+	cl.RPCTimeout, cl.AppendDeadline = math.MaxInt64, math.MaxInt64
+	k.slow(0, 100*time.Millisecond)
+	if r := <-sends(t, cl, g, 0, 0, 0); r.err != nil {
+		t.Fatal(r.err)
+	}
+}
+
+// Why: a process held up past a timeout finds the timer and the answer both due as it goes on: what
+// is in the socket is read first, or a node that answered would be left as silent.
+func TestModelAnAnswerInTheSocketIsReadBeforeItsTimeout(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	for range 50 {
+		nc, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		far, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &conn{nc: nc, pending: map[uint64]request{}, nextID: 1, done: make(chan struct{}), wake: make(chan struct{}, 1)}
+		got := make(chan error, 1)
+		c.begin(kindControl, nil, time.Now().Add(-time.Second), func(_ frame, err error) { got <- err })
+		b := encodeFrame(kindControlResp, 1, nil)
+		far.Write(b)
+		go c.writeLoop() // (the process goes on)
+		time.Sleep(100 * time.Microsecond)
+		go c.readLoop()
+		if err := <-got; err != nil || c.closed() {
+			t.Fatalf("%v; closed %v", err, c.closed())
+		}
+		// (what has no answer is told so still)
+		c.begin(kindControl, nil, time.Now().Add(-time.Second), func(_ frame, err error) { got <- err })
+		if err := <-got; err != errNoAnswer {
+			t.Fatal(err)
+		}
+		c.fail(net.ErrClosed)
+		far.Close()
+	}
+}
+
+// Why: no leader named, a batch whose deadline comes before its node's timeout is sent again by its
+// producer: to that silent node each time, it would never be stored.
+func TestModelABatchSentAgainAtItsDeadlineGoesRoundTheNodes(t *testing.T) {
+	k := newFollowers(t, 3)
+	cl := k.connect()
+	cl.follow.names.Store(0)
+	for i := range 3 {
+		k.nodes[i].set(func(f *follower) { f.follows = nil })
+	}
+	cl.RPCTimeout, cl.AppendDeadline = 100*time.Millisecond, 60*time.Millisecond
+	p := cl.Producer("s", "w0")
+	p.asked = true
+	k.slow(0, time.Minute)
+	k.slow(1, time.Minute)
+	flushes(t, p, 4)
+	for end := time.Now().Add(3 * time.Second); len(p.inFlight) > 0; {
+		if err := p.Reaped(<-p.Oldest()); err != nil && !errors.Is(err, ErrStillInFlight) || time.Now().After(end) {
+			t.Fatalf("%v; %v, %v and %v", err, k.nodes[0].got(), k.nodes[1].got(), k.nodes[2].got())
+		}
 	}
 }
 
