@@ -14,26 +14,29 @@
 //! - `create`: a commit is the exclusive create of the next version (`PutMode::Create`), so one
 //!   of two writers wins it. Overwrite instead: one commit replaces the other's rows, messages
 //!   that committed spans name among them.
-//! - `reread`: a writer whose create is refused reads the table again and drops what it holds
-//!   that the watermark has passed. Off: it commits the same rows one version later.
+//! - `reread`: a writer whose create is refused reads the table again and, if the watermark has
+//!   moved, drops its whole batch and reads again (`Exporter::catch_up`). Off: it commits the
+//!   same rows one version later.
 //! - `messages_first`: the messages of a batch are committed before its spans, and the spans'
 //!   watermark is what a restarted writer reads from. Off: a crash between the two leaves spans
 //!   whose messages are never written.
 //! - `ask_written`: before it writes a batch's files, a writer asks `Floor` for their streams
 //!   and leaves out what is deleted. Off: rows the node had said were deleted are written.
 //! - `round`: a writer asks `Floor` in turn for the streams with live files, and removes what is
-//!   deleted. Off: a file written from a stale answer stays.
+//!   deleted, a commit a table. Off: a file written from a stale answer stays.
 //!
 //! Invariants. `Once`: no span, and no message, is in two live files. `NoLoss`: every row
 //! below its table's watermark, not deleted, is in a live file. `Referenced`: every span in a
 //! live file, not deleted, has its message in one. `NoResurrect`: no commit holds a row below
 //! the floor that its writer was answered before writing it. `DeletesPropagate`: after a round
-//! answered by a node that had applied the delete, and no commit of rows since, no live file
-//! holds a deleted row.
+//! answered by a node that had applied the delete, and no commit of rows since it asked, no live
+//! file holds a deleted row. (That a later round comes at all is not checked: no liveness.)
 //!
 //! Abstracted: one stream (the floor of each is asked alone), a writer's read of the log as one
-//! step (`dedup_read` and `chunked_read` are the consumer's), Parquet and compaction, and a
-//! bounded number of streams a round asks for.
+//! step (`dedup_read` and `chunked_read` are the consumer's), Parquet and compaction, a bounded
+//! number of streams a round asks for, and a writer's memory of the messages it has written
+//! (each span here names a message of its own): a message shared by spans, and one another
+//! writer's round removed since it was remembered, are for the model test of `apps/traces`.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};
 
@@ -83,6 +86,9 @@ enum Phase {
     Asked,
     /// The first of the two commits done.
     Half,
+    /// The floor asked for the live files; then, their spans' removed.
+    Round,
+    RoundHalf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -93,6 +99,8 @@ struct Writer {
     to: u8,
     /// The floor it was answered for the batch.
     floor: u8,
+    /// In a round: no commit of rows since it asked.
+    clean: bool,
     /// Each table as it last read it: its next version and its watermark.
     ver: [u8; 2],
     wm: [u8; 2],
@@ -173,13 +181,10 @@ impl TracesReader {
         let adds = w.buf & !below(w.wm[t]);
         let refused = self.create && s.tables[t].nv as usize != v;
         if refused {
-            (w.ver[t], w.wm[t]) = match self.reread {
-                true => (s.tables[t].nv, s.tables[t].watermark()),
-                // (the version alone is learnt, not what took it)
-                false => (s.tables[t].nv, w.wm[t]),
-            };
-            if self.reread && t == SPANS && w.wm[t] >= w.to {
-                w.phase = if first { w.phase } else { Phase::Idle };
+            let moved = s.tables[t].watermark() != w.wm[t];
+            w.ver[t] = s.tables[t].nv;
+            if self.reread && moved {
+                Self::load(s, &mut w);
             }
         } else {
             if adds != 0 || w.to > w.wm[t] {
@@ -190,6 +195,8 @@ impl TracesReader {
                 (w.ver[t], w.wm[t]) = (v as u8 + 1, table.wms[v]);
                 if adds != 0 {
                     ns.rounded = false;
+                    ns.w.iter_mut().for_each(|o| o.clean = false);
+                    w.clean = false;
                     ns.resurrected |= adds & below(w.floor) != 0;
                 }
             }
@@ -199,32 +206,38 @@ impl TracesReader {
         out.push(ns);
     }
 
-    /// Writer `i` asks the floor of the streams with live files, and removes what is deleted:
-    /// one commit a table, the next version of it.
-    fn sweep(&self, s: &St, i: usize, floor: u8, out: &mut Vec<St>) {
+    /// Writer `i` removes what its round was answered is deleted from one table, the spans'
+    /// first: a commit of the next version, refused if another took it.
+    fn sweep(&self, s: &St, i: usize, out: &mut Vec<St>) {
         let mut ns = *s;
-        let w = &mut ns.w[i];
-        if self.round {
-            for t in [MESSAGES, SPANS] {
-                let table = &mut ns.tables[t];
-                if table.rows() & below(floor) == 0 {
-                    continue;
-                }
-                let v = table.nv as usize;
-                if w.ver[t] as usize != v || v >= V {
-                    // (refused: another took the version, and the table is read again)
-                    (w.ver[t], w.wm[t]) = (table.nv, table.watermark());
-                    out.push(ns);
-                    return;
-                }
+        let mut w = s.w[i];
+        let t = match w.phase {
+            Phase::Round => SPANS,
+            _ => MESSAGES,
+        };
+        let mut done = true;
+        let table = &mut ns.tables[t];
+        if self.round && table.rows() & below(w.floor) != 0 {
+            let v = table.nv as usize;
+            if w.ver[t] as usize != v || v >= V {
+                // (refused: the table is read again, and the round asks again)
+                Self::load(s, &mut w);
+                done = false;
+            } else {
                 let wm = table.watermark();
-                table.files.iter_mut().for_each(|f| *f &= !below(floor));
+                table.files.iter_mut().for_each(|f| *f &= !below(w.floor));
                 table.wms[v] = wm;
                 table.nv += 1;
                 w.ver[t] = table.nv;
             }
         }
-        ns.rounded |= s.deleted && floor == s.del;
+        if done && w.phase == Phase::Round {
+            w.phase = Phase::RoundHalf;
+        } else if done {
+            ns.rounded |= w.clean && s.deleted && w.floor == s.del;
+            w.phase = Phase::Idle;
+        }
+        ns.w[i] = w;
         out.push(ns);
     }
 }
@@ -279,7 +292,7 @@ impl Model for TracesReader {
                 f(&mut ns.w[i]);
                 ns
             };
-            if s.crashes < 1 && w.phase != Phase::Down {
+            if s.crashes < 2 && w.phase != Phase::Down {
                 let mut ns = with(&|w| *w = Writer::default());
                 ns.crashes += 1;
                 out.push(ns);
@@ -300,7 +313,10 @@ impl Model for TracesReader {
                     }
                     for floor in Self::answers(s) {
                         if floor > 0 {
-                            self.sweep(s, i, floor, out);
+                            out.push(with(&|w| {
+                                w.phase = Phase::Round;
+                                (w.floor, w.clean) = (floor, true);
+                            }));
                         }
                     }
                 }
@@ -316,6 +332,7 @@ impl Model for TracesReader {
                     }
                 }
                 Phase::Asked | Phase::Half => self.commit(s, i, out),
+                Phase::Round | Phase::RoundHalf => self.sweep(s, i, out),
             }
         }
     }
@@ -336,9 +353,7 @@ impl Model for TracesReader {
         if s.tables.iter().any(lost) {
             return Err("NoLoss");
         }
-        // (while a writer is between the two commits, the second table lags, by design)
-        let settled = s.w.iter().all(|w| w.phase != Phase::Half);
-        if settled && spans.rows() & kept & !messages.rows() != 0 {
+        if spans.rows() & kept & !messages.rows() != 0 {
             return Err("Referenced");
         }
         if s.resurrected {
