@@ -35,9 +35,9 @@
 //! Limitation: a deleted scope's list is let go of by the node that exports it; one that did
 //! before keeps it until its streams' own floors say so.
 
+use super::Host;
 use super::{Exporter, Ext, Row, State, app_id};
-use crate::addon::Addon;
-use crate::node::{LocalNode, NodeConfig, blocking};
+use crate::node::{NodeConfig, blocking};
 use crate::proto::{Batch, LogId, decode_log_key, encode_log_key};
 use crate::summary::Db;
 use anyhow::{Context, Result};
@@ -299,15 +299,11 @@ impl<X: Ext> State<X> {
 impl<X: Ext> Exporter<X> {
     /// The model's `rebuild`, of a table just loaded: the ids the node's list holds below its
     /// watermarks. Those past the list are the logs' (`fill`); none is read from its files.
-    pub(super) async fn rebuild<A: Addon>(
-        &self,
-        node: &LocalNode<A>,
-        st: &mut State<X>,
-    ) -> Result<()> {
+    pub(super) async fn rebuild<H: Host>(&self, node: &H, st: &mut State<X>) -> Result<()> {
         if self.window(node).is_none() {
             return Ok(());
         }
-        let (db, scope) = (node.store.db().share(), st.scope.clone());
+        let (db, scope) = (node.db(), st.scope.clone());
         let (ids, listed) = blocking(move || db.export_ids(&scope)).await??;
         for (log, to) in listed {
             let id = app_id(&log);
@@ -327,9 +323,9 @@ impl<X: Ext> Exporter<X> {
     /// watermarks are past (a list lost with its disk, another node's commits, a table of an
     /// earlier release) are read from the node's logs. The logs of a stream whose ids are not all
     /// there yet are taken out of `logs`: they stay noted, for the next pass.
-    pub(super) async fn fill<A: Addon>(
+    pub(super) async fn fill<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         now_ms: u64,
         logs: &mut BTreeSet<LogId>,
         st: &mut State<X>,
@@ -391,9 +387,9 @@ impl<X: Ext> Exporter<X> {
     }
 
     /// `fill`, of one stream: its logs `own` behind the table's watermarks.
-    async fn fill_stream<A: Addon>(
+    async fn fill_stream<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         (s, own): (&str, Vec<(LogId, u64)>),
         (now_ms, newest, w): (u64, u64, u64),
         st: &mut State<X>,
@@ -403,7 +399,7 @@ impl<X: Ext> Exporter<X> {
         // (asked before the logs are looked at: one its peers bring meanwhile is not one that
         // no node holds; a node alone has no peer to bring what it does not hold)
         let filled = self.filled.get().map(|f| f());
-        let here: HashMap<LogId, u64> = (node.store.frontiers(Some(s))?.into_iter())
+        let here: HashMap<LogId, u64> = (node.logs_of(s)?.into_iter())
             .map(|f| (f.log, f.contiguous))
             .collect();
         // (waited for no more: every id held here is, whatever is missing below it)
@@ -412,7 +408,7 @@ impl<X: Ext> Exporter<X> {
         let waited = now - asked.unwrap_or(now);
         let over = gap(true, filled.is_some(), waited) == Gap::Lost;
         let since = newest.saturating_sub(w);
-        let start = node.store.cursor_at(s, since)?;
+        let start = node.cursor_at(s, since)?;
         let (mut ids, mut missing, mut gone) = (vec![], vec![], 0);
         for (log, mark) in own {
             let id = app_id(&log);
@@ -510,9 +506,9 @@ impl<X: Ext> Exporter<X> {
     }
 
     /// The model's `ids_whole`: what `fill` found is on the list, and only then held as known.
-    async fn found<A: Addon>(
+    async fn found<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         Found { ids, to }: Found,
     ) -> Result<()> {
@@ -520,16 +516,16 @@ impl<X: Ext> Exporter<X> {
             return Ok(());
         }
         let known: Vec<_> = to.iter().map(|(l, m)| (app_id(l), *m)).collect();
-        let (db, scope) = (node.store.db().share(), st.scope.clone());
+        let (db, scope) = (node.db(), st.scope.clone());
         blocking(move || db.set_export_ids(&scope, &ids, &to, 0)).await??;
         st.known.extend(known);
         Ok(())
     }
 
     /// Says that `log`, read from `at` on, begins there on this node, if it does.
-    fn cut<A: Addon>(&self, node: &LocalNode<A>, log: &LogId, at: u64, w: u64) {
-        let held = node.store.log_batches(log, 0, 1).unwrap_or_default();
-        let first = held.into_iter().next().and_then(|b| Batch::parse(b).ok());
+    fn cut<H: Host>(&self, node: &H, log: &LogId, at: u64, w: u64) {
+        let held = node.batches(log, 0, 1).unwrap_or_default();
+        let first = held.into_iter().next().and_then(|b| Batch::parse(b.0).ok());
         if first.is_none_or(|b| b.id.first_seq >= at) {
             tracing::warn!(
                 "export: {log:?} begins at {at} here, within the dedup window ({w} ms): a copy \
@@ -542,9 +538,9 @@ impl<X: Ext> Exporter<X> {
     /// it is read with nothing missing: short of `end` where the log is or has a hole (`over`:
     /// the ids past it are read too), or (true) where a batch does not read, said in the log.
     /// Limitation: what is past a batch that does not read is not read, `over` or not.
-    async fn read_ids<A: Addon>(
+    async fn read_ids<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         log: &LogId,
         (mut at, end): (u64, u64),
         over: bool,
@@ -553,19 +549,18 @@ impl<X: Ext> Exporter<X> {
         let mut hole = None;
         while at < end {
             tokio::task::yield_now().await;
-            let read = (node.store).log_batches_below(log, at, READ_BYTES, u64::MAX);
-            let read = read.map_err(anyhow::Error::msg).and_then(|got| {
+            let read = node.batches(log, at, READ_BYTES).and_then(|got| {
                 let (mut next, mut ids, mut hole) = (at, vec![], hole);
-                for (bytes, lsn) in got {
+                for (bytes, took) in got {
                     let b = Batch::parse(bytes)?;
                     // (a range that went here, brought out of its order, is no hole)
-                    if b.id.first_seq > next && b.id.first_seq > node.store.past_gone(log, next) {
+                    if b.id.first_seq > next && b.id.first_seq > node.past_gone(log, next) {
                         hole = hole.or(Some(next));
                         if !over {
                             break;
                         }
                     }
-                    let accept = self.accept_of(&b, node.store.time_at(lsn));
+                    let accept = self.accept_of(&b, took);
                     next = next.max(b.end_seq());
                     for (seq, _, key, _) in b.keyed()? {
                         if (at..end).contains(&seq) && !key.is_empty() {
@@ -600,7 +595,7 @@ impl<X: Ext> Exporter<X> {
 
     /// Lets go of what the lists hold of deleted streams (`node::deleted` asks, and each start:
     /// a delete the node stopped before the pass of).
-    pub(super) async fn forget<A: Addon>(&self, node: &LocalNode<A>) -> Result<()> {
+    pub(super) async fn forget<H: Host>(&self, node: &H) -> Result<()> {
         if !self.purge.swap(false, Relaxed) {
             return Ok(());
         }
@@ -610,8 +605,8 @@ impl<X: Ext> Exporter<X> {
         r
     }
 
-    async fn forget_dead<A: Addon>(&self, node: &LocalNode<A>) -> Result<()> {
-        let db = node.store.db().share();
+    async fn forget_dead<H: Host>(&self, node: &H) -> Result<()> {
+        let db = node.db();
         let logs = blocking(move || db.export_logs()).await??;
         let dead: HashSet<LogId> = (logs.into_iter())
             .filter(|l| l.epoch < self.floor(node, &l.stream))
@@ -619,15 +614,15 @@ impl<X: Ext> Exporter<X> {
         if dead.is_empty() {
             return Ok(());
         }
-        let db = node.store.db().share();
+        let db = node.db();
         blocking(move || db.forget_export_ids(&dead)).await?
     }
 
     /// The model's `ids_first`: the ids of the `rows` a commit writes, and how far it takes each
     /// log, durable on this node before anything of the commit is sent.
-    pub(super) async fn record<'r, A: Addon>(
+    pub(super) async fn record<'r, H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         st: &mut State<X>,
         rows: impl Iterator<Item = &'r Row>,
     ) -> Result<()> {
@@ -666,7 +661,7 @@ impl<X: Ext> Exporter<X> {
         // (an id a window before the last sweep whose rows are all in the table: a row read
         // again after a crash is newer)
         let before = st.landed.checked_sub(w).map_or(0, |t| t + 1);
-        let (db, scope) = (node.store.db().share(), st.scope.clone());
+        let (db, scope) = (node.db(), st.scope.clone());
         blocking(move || db.set_export_ids(&scope, &ids, &marks, before))
             .await?
             .context("the export's dedup ids")

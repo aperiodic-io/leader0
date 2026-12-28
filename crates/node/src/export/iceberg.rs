@@ -1569,7 +1569,7 @@ impl<X: Ext> Exporter<X> {
                 parts.push((part, rows));
             }
         }
-        node.record(self, st, parts.iter().flat_map(|p| &p.1).collect())
+        self.record(node, st, parts.iter().flat_map(|p| &p.1))
             .await?;
         for (part, rows) in parts {
             for rows in bounds::split(rows, &self.cfg.columns, self.merge_bytes.load(Relaxed)) {
@@ -1731,9 +1731,9 @@ impl<X: Ext> Exporter<X> {
         Ok(())
     }
 
-    pub(super) async fn pass_inner_iceberg<A: Addon>(
+    pub(super) async fn pass_inner_iceberg<H: Host>(
         &self,
-        node: &LocalNode<A>,
+        node: &H,
         now: u64,
         st: &mut State<X>,
         logs: &mut std::collections::BTreeSet<LogId>,
