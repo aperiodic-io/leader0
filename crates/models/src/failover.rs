@@ -45,8 +45,9 @@
 //! - `at_disk`: a leader that waits for its disk says each tick that it leads (`Node::still`: another
 //!   thread of it does, so a process that hangs says nothing). A sync of 65 ms, as any load meets
 //!   now and then, is no death.
+//!   (The log syncs beside its loop, which says so itself meanwhile: this is of what the loop waits for.)
 //! - `says`: but only for so long: a disk that does not come back holds the cell up as a dead
-//!   leader does.
+//!   leader does. (So the loop too waits for a write of the log that takes as long: `Node::round`)
 //! - `window`: a node has only so much with the leader that it has not seen applied (`Core::give`).
 //!   What it says to the leader waits behind that, and a leader that hears no majority for `LEASE`
 //!   leads no more. (Off: each new leader is sent all that waits, hears nobody, and is the next to go.)

@@ -184,6 +184,8 @@ fn write(
     let (mut group, mut bytes) = (vec![], 0);
     // the entry that comes next: from the first that the snapshot sent counts on, one by one
     let mut next = None;
+    // (terms are within what `core::sound` takes, and a log's terms never go back)
+    let (far, mut term) = (hard.term.saturating_add(crate::core::TERMS), 0);
     let mut got = BTreeMap::<String, (u64, u32)>::new();
     let (upto, formed, line, of): (u64, Vec<u64>, Vec<u64>, BTreeMap<_, _>) = loop {
         let (kind, b) = get(r)?;
@@ -219,6 +221,12 @@ fn write(
                     e.index
                 );
                 ensure!(want < PLACES, "a copy has an entry at place {want}");
+                ensure!(
+                    (term..=far).contains(&e.term),
+                    "a copy has entry {want} of term {} after term {term}, past {far} or before",
+                    e.term
+                );
+                term = e.term;
                 next = Some(want + 1);
                 bytes += e.data.len();
                 group.push(e);
@@ -251,6 +259,7 @@ fn write(
         mine.1,
         mine.0
     );
+    ensure!(last <= far, "a copy ends in term {last}, past {far}");
     // (its vote stands in a term it voted in; in a later one it has none yet)
     let mut h = hard.clone();
     if last > h.term {
@@ -745,6 +754,52 @@ mod model {
             );
             assert_eq!(got.is_ok(), taken, "{mine:?}: {got:?}");
             assert_eq!(to.path().join("new").exists(), taken);
+        }
+    }
+
+    /// Why: a node takes the term of a copy's last entry for its own, and keeps it on its disk for
+    /// good, so it is held to the bound that a peer's message is held to.
+    #[test]
+    fn a_copy_of_a_term_that_no_node_is_in_is_refused() {
+        let t = crate::core::TERMS;
+        // (of any of its entries, not only the last; and a log's terms never go back)
+        for (terms, taken) in [
+            (&[t][..], true),
+            (&[t + 1], false),
+            (&[t + 1, 1], false),
+            (&[2, 1], false),
+            (&[1, 1, 2], true),
+        ] {
+            let mut w = vec![];
+            for (i, &term) in terms.iter().enumerate() {
+                let e = Entry {
+                    index: i as u64 + 1,
+                    term,
+                    data: vec![0; 8].into(),
+                    ..Entry::default()
+                };
+                put(&mut w, ENTRY, &[&Peer::Have(e).encode().concat()]).unwrap();
+            }
+            let of = BTreeMap::<String, (u64, u32)>::new();
+            let upto = terms.len() as u64;
+            let end = serde_json::to_vec(&(upto, [0u64; 0], [0u64; 0], of)).unwrap();
+            put(&mut w, END, &[&end]).unwrap();
+            let to = tempfile::tempdir().unwrap();
+            let cfg = leader0_storage::Config {
+                segment_size: 1 << 20,
+                spares: 0,
+                ..leader0_storage::Config::new(to.path().join(LOG))
+            };
+            let got = receive(
+                &mut &w[..],
+                to.path(),
+                &cfg,
+                &HardState::default(),
+                (0, 0),
+                |_, _| vec![],
+                &|_| true,
+            );
+            assert_eq!(got.is_ok(), taken, "{terms:?}: {got:?}");
         }
     }
 

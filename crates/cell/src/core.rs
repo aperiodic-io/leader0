@@ -2,9 +2,10 @@
 //! requests that wait. The node (`node`) and the simulator (`model_cell`) run this same code.
 //!
 //! One round: `begin` puts every op that came since the last one in the log as one entry, and
-//! says what to send and whom to answer; then `sync` writes, and says what may be sent only now
-//! it is on disk. So a group forms while the one before it syncs, with no thread but the loop's
-//!
+//! says what to send and whom to answer; then `hand` gives the disk what the round has to keep. A later
+//! round says what may be sent only once that is on disk (`told`), and meanwhile the loop goes on, a
+//! leader's too: its rules are crates/models/src/cell_sync.rs's. A group forms while
+//! those before it sync.
 //!
 //! The rules are crates/models/src/cell_log.rs's; where each is kept is said here.
 use crate::archive::Sealed;
@@ -67,6 +68,14 @@ const LEAST_AGE: u64 = 1000;
 
 /// Ticks till a segment's files that found no room are tried again.
 const CROWDED: usize = 1000;
+/// A leader puts nothing in the log while so many of its rounds are under way to its disk, or so many
+/// bytes: what comes meanwhile is one group.
+const UNDER_WAY: u64 = 2;
+const AHEAD: u64 = 16 << 20;
+/// A round of fewer bytes is synced by the loop, if nothing is under way. (In a log of smaller segments, as
+/// much fewer.) Measured: with 64 writers of 1 KiB a thread for each round took a quarter more CPU, and
+/// with one of 1 MiB groups it wrote two fifths more.
+const BESIDE: u64 = 512 << 10;
 /// Clients' writes are refused while the log can list no more segments than these, and no entry is
 /// taken at a third of them.
 pub const LIST: u64 = 24;
@@ -406,6 +415,9 @@ pub struct Core<R> {
     pub me: u64,
     raft: Option<RawNode<Store>>,
     ready: Option<Ready>,
+    /// The rounds that are under way to the disk, as the log and as Raft number them, and what each says
+    /// once it is there.
+    under_way: VecDeque<(u64, u64, Vec<Message>)>,
     pub wal: Wal,
     pub table: Table,
     pub segs: Segs,
@@ -554,7 +566,7 @@ fn frees(g: &[u8]) -> bool {
 
 /// How far a peer's term may be past this node's: more elections than there will ever be. A term is on
 /// the disk for good, so one that is close to the last there is would leave none.
-const TERMS: u64 = 1 << 32;
+pub(crate) const TERMS: u64 = 1 << 32;
 
 /// Raft's library panics at numbers that no node of ours says, and a panic ends the node. Who says one
 /// is broken, or holds the peers' token and is none: its link goes, and nothing else. (A heartbeat that
@@ -658,7 +670,7 @@ impl<R> Core<R> {
         // (`form` writes to it before the disk says that it is of a cell. Without it the node would
         // vote again in terms it voted in, and miss entries that it said it had)
         ensure!(
-            disk.formed.is_empty() || wal.log.next_lsn() > 0,
+            disk.formed.is_empty() || wal.next_lsn() > 0,
             "corrupt: this node of a cell lost its log ({}): empty its data directory for it to \
              join as a new disk, or put the log back",
             cfg.log.dir.display()
@@ -689,7 +701,8 @@ impl<R> Core<R> {
             disk,
             raft: None,
             ready: None,
-            scanned: wal.log.stats().recovery_scanned_bytes,
+            under_way: VecDeque::new(),
+            scanned: wal.stats().recovery_scanned_bytes,
             wal,
             table,
             segs,
@@ -842,7 +855,7 @@ impl<R> Core<R> {
             spare: self.spare,
             closed: self.leads() && !self.open,
             floor: self.floor() || self.copying,
-            end: self.last(),
+            end: self.wal.store.synced(),
             term: self.term(),
             last: self.end(),
             // (the segment being filled, the one that `copy::receive` leaves free, and the log's manifest)
@@ -1122,7 +1135,7 @@ impl<R> Core<R> {
     /// The largest op taken: an entry goes in one segment of the log, its record's head too, and no
     /// node reads a larger one than `MAX_BODY`.
     pub fn most(&self) -> usize {
-        (self.wal.most - 512).min(op::MAX_BODY)
+        (self.wal.most() - 512).min(op::MAX_BODY)
     }
 
     /// The leader's own op, which `frees`: in a group of its own, for that is let through before what
@@ -1216,9 +1229,22 @@ impl<R> Core<R> {
     pub fn due(&self) -> bool {
         let to = self.leader();
         let linked = to.is_some_and(|n| n == self.cfg.node || self.peers.contains_key(&n));
+        let linked = linked && !self.busy();
         let more = !self.queue.is_empty() && !self.held;
         let more = more || !self.own.is_empty() && !self.has_enough();
-        (linked && more && !self.hands_over()) || self.raft.as_ref().is_some_and(RawNode::has_ready)
+        (linked && more && !self.hands_over())
+            || self.raft.as_ref().is_some_and(RawNode::has_ready)
+            || (self.under_way.front()).is_some_and(|w| self.wal.over(w.0))
+    }
+
+    /// Whether this node leads, and its disk has enough to write for now.
+    fn busy(&self) -> bool {
+        self.leads() && (self.wal.under_way() >= UNDER_WAY || self.wal.owes() >= AHEAD)
+    }
+
+    /// Whether a round's write is not on the disk yet, as far as this node was told.
+    pub fn syncing(&self) -> bool {
+        !self.under_way.is_empty()
     }
 
     /// `node` takes nothing for now: what is sent it is dropped, and Raft is told so.
@@ -1247,7 +1273,8 @@ impl<R> Core<R> {
         let of = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let keep = self.keep(reserve);
         // (what is written by now of the files that a step counts whole)
-        let free = free.map(|f| f + self.placed());
+        // (and less what no disk has yet: rule `counts_queued`)
+        let free = free.map(|f| (f + self.placed()).saturating_sub(self.wal.owes()));
         self.spare = free.map_or(i64::MAX, |f| of(f) - of(keep));
         self.left = free.unwrap_or(u64::MAX);
         self.free = self.left;
@@ -2192,6 +2219,8 @@ impl<R> Core<R> {
             self.segs.drop_to(to)?;
             self.unlinked = to;
         }
+        // (of what those wrote too)
+        self.told(out)?;
         if let Some((_, d)) = self.unsealed.clone()
             && self.read_again(&d, out)
         {
@@ -2241,23 +2270,57 @@ impl<R> Core<R> {
         Ok(true)
     }
 
-    /// The other half: what Raft has to keep is written, with one `fdatasync`, and what it says
-    /// on the strength of that goes out (rules `synced_only`, `vote_synced`).
+    /// The other half, on the disk as it returns.
     pub fn sync(&mut self, out: &mut Out<R>) -> Result<()> {
+        self.hand(out)?;
+        self.wait(out)
+    }
+
+    /// Whether the loop waits for the round that began: a change of members was applied, and a restart is
+    /// to know it; or it is small and alone, and to hand it over costs more than its sync.
+    pub fn in_line(&self) -> bool {
+        let bytes = |r: &Ready| r.entries().iter().map(|e| e.data.len() as u64).sum::<u64>();
+        let small = BESIDE.min(self.cfg.log.segment_size >> 11);
+        let is_small = || self.ready.as_ref().is_some_and(|r| bytes(r) < small);
+        self.changed || !self.syncing() && is_small()
+    }
+
+    /// The other half: what Raft has to keep goes to who writes it (`Wal::hand`).
+    pub fn hand(&mut self, out: &mut Out<R>) -> Result<()> {
         let mut rd = self.ready.take().context("a round not begun")?;
         let r = self.raft.as_mut().context("a round of no cell")?;
-        self.wal.write(
+        let round = self.wal.hand(
             rd.entries(),
             rd.hs(),
             r.raft.raft_log.committed,
             self.changed,
-        )?;
-        self.changed = false;
+        );
         let (n, msgs) = (rd.number(), rd.take_persisted_messages());
         r.advance_append_async(rd);
-        r.on_persist_ready(n);
         r.advance_apply_to(self.applied);
-        self.post(msgs, out);
+        self.under_way.push_back((round, n, msgs));
+        match std::mem::take(&mut self.changed) {
+            true => self.wait(out),
+            false => self.told(out),
+        }
+    }
+
+    /// Returns with all that is under way on the disk, and says what goes by it.
+    pub fn wait(&mut self, out: &mut Out<R>) -> Result<()> {
+        self.wal.wait()?;
+        self.told(out)
+    }
+
+    /// Raft hears which rounds are on the disk (rules `told`, `covers`: by their numbers), and what they
+    /// say on the strength of that goes out (rules `votes_held`, `appends_held`). An entry is applied, and
+    /// so acknowledged, no sooner (rule `applies_held`: Raft's own, `RaftLog::next_entries_since`).
+    fn told(&mut self, out: &mut Out<R>) -> Result<()> {
+        let done = self.wal.done()?;
+        while let Some((_, n, msgs)) = self.under_way.pop_front_if(|w| w.0 <= done) {
+            let r = self.raft.as_mut().context("a round of no cell")?;
+            r.on_persist_ready(n);
+            self.post(msgs, out);
+        }
         if self
             .wal
             .store
@@ -2336,7 +2399,7 @@ impl<R> Core<R> {
         // (Raft would refuse them, and who sent a peer's gives them no second time. Not before `given` is
         // this leader: what came till then would be thrown away as another's.
         // Rule `kept`)
-        if self.hands_over() {
+        if self.hands_over() || self.busy() {
             return;
         }
         self.enqueue();

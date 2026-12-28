@@ -1,18 +1,23 @@
-//! Raft's log and vote on leader0's log (`leader0_storage::Log`): an entry is a record, and what
-//! one round of the loop writes is one group, with one `fdatasync` (rules `synced_only`,
-//! `vote_synced` of crates/models/src/cell_log.rs). It is the node's only copy of the
-//! batches: an index (`seg`) and a read (`read`) name a batch by its entry.
+//! Raft's log and vote on leader0's log (`leader0_storage::Log`): an entry is a record. It is the
+//! node's only copy of the batches: an index (`seg`) and a read (`read`) name a batch by its entry.
+//!
+//! What a round has to keep is handed off (`Wal::hand`), and a thread writes it (`Writer::write`): what was
+//! handed off meanwhile is one group, with one `fdatasync`. Till then the log's readers have it from
+//! memory, and the round is not `done`: its node says nothing on the strength of it (the rules are
+//! crates/models/src/cell_sync.rs's). Whatever else changes the log writes what is under way
+//! first.
 use crate::op::u64_at;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use leader0_storage::record::Meta;
-use leader0_storage::{Config, Log, Lsn, Reader};
-use parking_lot::{Mutex, RwLock};
+use leader0_storage::{Config, Log, Lsn, Reader, Sealed, Stats};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Snapshot};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// No entry is at this place or past it: a place is added to, and no log gets near the end of
 /// the numbers.
@@ -38,6 +43,9 @@ struct Run {
 struct State {
     runs: Vec<Run>,
     again: HashMap<u64, Lsn>,
+    /// The log's end that is under way, each entry with the number of its record: over whatever the runs
+    /// have from the first of them on.
+    ahead: VecDeque<(u64, Entry)>,
     hard: HardState,
     conf: ConfState,
     /// The entry that Raft is to hand out next (`Store::look`).
@@ -48,7 +56,29 @@ struct State {
 
 impl State {
     fn last(&self) -> u64 {
-        self.runs.last().map_or(self.base.0, |r| r.idx + r.n - 1)
+        match self.ahead.back() {
+            Some((_, e)) => e.index,
+            None => self.synced(),
+        }
+    }
+    /// The last entry that is on the disk and in the log still.
+    fn synced(&self) -> u64 {
+        let end = self.runs.last().map_or(self.base.0, |r| r.idx + r.n - 1);
+        end.min(self.from() - 1)
+    }
+    /// The first entry under way.
+    fn from(&self) -> u64 {
+        self.ahead.front().map_or(PLACES, |(_, e)| e.index)
+    }
+    fn ahead(&self, idx: u64) -> Option<&Entry> {
+        let i = idx.checked_sub(self.from())?;
+        self.ahead.get(i as usize).map(|(_, e)| e)
+    }
+    /// Entries from `idx` on are replaced, or new.
+    fn cut(&mut self, idx: u64) {
+        while self.ahead.back().is_some_and(|(_, e)| e.index >= idx) {
+            self.ahead.pop_back();
+        }
     }
     /// The oldest entry whose term is known: Raft's log starts after it.
     fn before(&self) -> u64 {
@@ -58,7 +88,8 @@ impl State {
     }
     fn run(&self, idx: u64) -> Option<&Run> {
         let i = self.runs.partition_point(|r| r.idx <= idx);
-        self.runs[..i].last().filter(|r| idx < r.idx + r.n)
+        let run = self.runs[..i].last().filter(|r| idx < r.idx + r.n);
+        run.filter(|_| idx < self.from())
     }
     fn term(&self, idx: u64) -> Option<u64> {
         match idx {
@@ -66,7 +97,10 @@ impl State {
             _ if idx == self.base.0 && self.runs.first().is_none_or(|r| idx < r.idx) => {
                 Some(self.base.1)
             }
-            _ => self.run(idx).map(|r| r.term),
+            _ => match self.ahead(idx) {
+                Some(e) => Some(e.term),
+                None => self.run(idx).map(|r| r.term),
+            },
         }
     }
     /// Entry `idx` is the record `lsn`: what was there from `idx` on is not in the log.
@@ -127,6 +161,9 @@ pub struct Store {
 impl Store {
     /// The bytes of entry `idx`; none if it is not here (retention took it, or not yet written).
     pub fn entry(&self, idx: u64) -> leader0_storage::Result<Option<Bytes>> {
+        if let Some(e) = self.state.read().ahead(idx) {
+            return Ok(Some(e.data.clone()));
+        }
         match self.lsn_of(idx) {
             Some(lsn) => Ok(self.reader.read(lsn)?.map(|r| r.payload)),
             None => Ok(None),
@@ -144,6 +181,10 @@ impl Store {
     /// The record that entry `idx` is in.
     fn lsn_of(&self, idx: u64) -> Option<Lsn> {
         let s = self.state.read();
+        // (one under way is not in a record yet, whatever the log had there)
+        if idx >= s.from() {
+            return None;
+        }
         let again = s.again.get(&idx).copied();
         again.or_else(|| s.run(idx).map(|r| r.lsn + (idx - r.idx)))
     }
@@ -152,6 +193,9 @@ impl Store {
     pub fn whole(&self, idx: u64) -> Result<Option<Entry>> {
         let at = {
             let s = self.state.read();
+            if let Some(e) = s.ahead(idx) {
+                return Ok(Some(e.clone()));
+            }
             let of = |r: &Run| (r.term, r.lsn + (idx - r.idx));
             let again = s.again.get(&idx).copied();
             s.run(idx)
@@ -186,11 +230,20 @@ impl Store {
     }
 
     pub fn first(&self) -> u64 {
-        self.state.read().runs.first().map_or(u64::MAX, |r| r.idx)
+        let s = self.state.read();
+        match s.runs.first() {
+            Some(r) => r.idx.min(s.from()),
+            None => s.ahead.front().map_or(u64::MAX, |(_, e)| e.index),
+        }
     }
 
     pub fn last(&self) -> u64 {
         self.state.read().last()
+    }
+
+    /// The last entry that is on this disk: what the others may count on.
+    pub fn synced(&self) -> u64 {
+        self.state.read().synced()
     }
 
     pub fn term_of(&self, idx: u64) -> Option<u64> {
@@ -320,11 +373,143 @@ impl Storage for Store {
     }
 }
 
-pub struct Wal {
-    pub log: Log,
+/// A record under way.
+struct Item {
+    /// Its number, and that of the round it is of.
+    at: u64,
+    round: u64,
+    rec: (Meta, Bytes),
+    /// The entry it is: its place and term.
+    entry: Option<(u64, u64)>,
+}
+
+/// What of the log is asked for while a write may hold it.
+#[derive(Default)]
+struct Seen {
+    sealed: Vec<Sealed>,
+    stats: Stats,
+    spare: bool,
+}
+
+/// The log, and what is to be written to it, in order (rule `in_order`: one lock, one queue, one file).
+pub struct Writer {
+    log: Mutex<Log>,
+    items: Mutex<VecDeque<Item>>,
+    /// The bytes of `items`, and of what is being written.
+    pub bytes: AtomicU64,
+    state: Arc<RwLock<State>>,
+    seen: RwLock<Seen>,
+    /// The last round that is on the disk, with all before it.
+    done: AtomicU64,
+    /// A write failed: none after it is made (rule `fail_stops`). And why, till the loop asks.
+    failed: AtomicBool,
+    fault: Mutex<Option<anyhow::Error>>,
+    /// How long each sync took that is not counted yet, whichever thread made it.
+    took: Mutex<Vec<Duration>>,
     /// The largest group written at once.
-    pub most: usize,
+    most: usize,
+}
+
+/// A write under way: unless it is forgotten, it failed.
+struct Fails<'a>(&'a AtomicBool);
+
+impl Drop for Fails<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Writer {
+    /// Writes a group of what is under way, and returns with it on disk; false if there is nothing to
+    /// write. A failure is the loop's to hear of (`Wal::done`).
+    pub fn write(&self) -> bool {
+        self.group(&mut self.log.lock())
+    }
+
+    fn group(&self, log: &mut Log) -> bool {
+        let (mut group, mut of, mut bytes) = (vec![], vec![], 0);
+        let (mut round, mut took) = (None, 0);
+        {
+            let mut items = self.items.lock();
+            if self.failed.load(Ordering::Acquire) {
+                items.clear();
+                return false;
+            }
+            while let Some(i) = items.front() {
+                // (more than one group takes, or than a small segment does: several, in order)
+                let len = i.entry.map_or(0, |_| i.rec.1.len() + 256);
+                if bytes > 0 && bytes + len > self.most {
+                    break;
+                }
+                let i = items.pop_front().expect("just seen");
+                bytes += len;
+                took = i.at;
+                // (the round is done if none of it is left)
+                if items.front().is_none_or(|n| n.round != i.round) {
+                    round = Some(i.round);
+                }
+                group.push(i.rec);
+                of.push(i.entry);
+            }
+        }
+        if took == 0 {
+            return false;
+        }
+        // (as this goes, before the log's lock does: a panic took the group along)
+        let fails = Fails(&self.failed);
+        let began = crate::node::now();
+        let lsn = match log.append_bytes(&group) {
+            Ok(lsn) => lsn,
+            Err(e) => {
+                *self.fault.lock() = Some(e.into());
+                return false;
+            }
+        };
+        self.took.lock().push(crate::node::now() - began);
+        let mut s = self.state.write();
+        for (of, lsn) in of.into_iter().zip(lsn..) {
+            if let Some((idx, term)) = of {
+                s.put(idx, term, lsn);
+            }
+        }
+        while s.ahead.front().is_some_and(|(at, _)| *at <= took) {
+            s.ahead.pop_front();
+        }
+        drop(s);
+        self.see(log);
+        self.bytes.fetch_sub(bytes as u64, Ordering::AcqRel);
+        if let Some(n) = round {
+            self.done.store(n, Ordering::Release);
+        }
+        std::mem::forget(fails);
+        true
+    }
+
+    /// As after a write that failed.
+    #[cfg(test)]
+    pub fn fail(&self) {
+        *self.fault.lock() = Some(anyhow::anyhow!("the disk is gone"));
+        self.failed.store(true, Ordering::Release);
+    }
+
+    fn see(&self, log: &Log) {
+        let stats = log.stats();
+        let (spare, mut seen) = (log.spare_ready(), self.seen.write());
+        // (what is listed changes with a segment that ends or goes alone)
+        if (stats.segments, stats.room) != (seen.stats.segments, seen.stats.room) {
+            seen.sealed = log.segments().0;
+        }
+        (seen.stats, seen.spare) = (stats, spare);
+    }
+}
+
+pub struct Wal {
+    /// What the thread that writes has of it.
+    pub writer: Arc<Writer>,
     pub store: Store,
+    /// The rounds handed off, and the records.
+    round: u64,
+    at: u64,
     /// What was written since the round began, as `AT_ONCE` counts.
     wrote: u64,
 }
@@ -383,19 +568,105 @@ impl Wal {
         }
         s.hard.commit = s.hard.commit.max(base.0).min(s.last());
         s.hard.term = s.hard.term.max(s.term(s.last()).unwrap_or(0));
+        let state = Arc::new(RwLock::new(s));
         let store = Store {
             reader,
-            state: Arc::new(RwLock::new(s)),
+            state: state.clone(),
             damaged: Arc::default(),
             hold: Arc::default(),
             shares: Arc::default(),
         };
-        Ok(Wal {
-            log,
+        let writer = Writer {
+            seen: RwLock::new(Seen {
+                sealed: log.segments().0,
+                stats: log.stats(),
+                spare: log.spare_ready(),
+            }),
+            log: Mutex::new(log),
+            items: Mutex::default(),
+            bytes: AtomicU64::new(0),
+            state,
+            done: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            fault: Mutex::default(),
+            took: Mutex::default(),
             most,
+        };
+        Ok(Wal {
+            writer: Arc::new(writer),
             store,
+            round: 0,
+            at: 0,
             wrote: 0,
         })
+    }
+
+    /// The last round whose write is on the disk, with all before it (rule `told`): an error once one
+    /// failed.
+    pub fn done(&self) -> Result<u64> {
+        if self.writer.failed.load(Ordering::Acquire) {
+            let e = self.writer.fault.lock().take();
+            return Err(e.unwrap_or_else(|| anyhow::anyhow!("a write of the log failed")));
+        }
+        Ok(self.writer.done.load(Ordering::Acquire))
+    }
+
+    /// Whether there is news of round `n`: it is on the disk, or a write failed.
+    pub fn over(&self, n: u64) -> bool {
+        self.writer.failed.load(Ordering::Acquire) || self.writer.done.load(Ordering::Acquire) >= n
+    }
+
+    /// The largest group written at once.
+    pub fn most(&self) -> usize {
+        self.writer.most
+    }
+
+    pub fn next_lsn(&self) -> Lsn {
+        self.store.reader.next_lsn()
+    }
+
+    /// How many rounds are under way.
+    pub fn under_way(&self) -> u64 {
+        self.round - self.writer.done.load(Ordering::Acquire)
+    }
+
+    /// The bytes of the entries under way: no disk has them yet.
+    pub fn owes(&self) -> u64 {
+        self.writer.bytes.load(Ordering::Acquire)
+    }
+
+    /// The log with nothing under way: what is, is written here.
+    fn still(&self) -> Result<MutexGuard<'_, Log>> {
+        let mut log = self.writer.log.lock();
+        while self.writer.group(&mut log) {}
+        self.done()?;
+        Ok(log)
+    }
+
+    /// Returns once all that was handed off is on the disk.
+    pub fn wait(&self) -> Result<()> {
+        self.still().map(drop)
+    }
+
+    /// How long the syncs took that it was not asked of yet.
+    pub fn took(&self) -> Vec<Duration> {
+        std::mem::take(&mut self.writer.took.lock())
+    }
+
+    /// As the log is now, or was at its last write if one is being made.
+    fn seen<T>(&self, of: impl FnOnce(&Seen) -> T) -> T {
+        if let Some(log) = self.writer.log.try_lock() {
+            self.writer.see(&log);
+        }
+        of(&self.writer.seen.read())
+    }
+
+    pub fn sealed(&self) -> Vec<Sealed> {
+        self.seen(|s| s.sealed.clone())
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.seen(|s| s.stats.clone())
     }
 
     /// A round begins (`AT_ONCE`). What a large one allowed goes by halves: the answers to what it sent
@@ -407,9 +678,7 @@ impl Wal {
         s.left.clear();
     }
 
-    /// Writes what a round of Raft has to keep, and returns with it on disk: the entries, and
-    /// the vote if it changed. `commit` goes with them, for a restart to know what is committed.
-    /// `keep`: it is to be known for certain (a change of members was applied), entries or none.
+    /// Writes what a round of Raft has to keep, and returns with it on disk (`hand`).
     pub fn write(
         &mut self,
         entries: &[Entry],
@@ -417,60 +686,81 @@ impl Wal {
         commit: u64,
         keep: bool,
     ) -> Result<()> {
-        let voted = {
-            let s = self.store.state.read();
-            let mut h = hard.unwrap_or(&s.hard).clone();
-            h.commit = h.commit.max(s.hard.commit).max(commit);
-            Some(h).filter(|h| keep || (h.term, h.vote) != (s.hard.term, s.hard.vote))
+        self.hand(entries, hard, commit, keep);
+        self.wait()
+    }
+
+    /// Hands off what a round of Raft has to keep, and returns its number: the entries, and the vote if it
+    /// changed. `commit` goes with them, for a restart to know what is committed. `keep`: it is to be
+    /// known for certain (a change of members was applied), entries or none.
+    pub fn hand(
+        &mut self,
+        entries: &[Entry],
+        hard: Option<&HardState>,
+        commit: u64,
+        keep: bool,
+    ) -> u64 {
+        let (round, mut at) = (self.round + 1, self.at);
+        let mut item = |rec, entry| {
+            at += 1;
+            Item {
+                at,
+                round,
+                rec,
+                entry,
+            }
         };
-        let mut group: Vec<(Meta, Bytes)> = Vec::with_capacity(entries.len() + 1);
-        group.extend(voted.as_ref().map(hard_record));
-        let (first, mut lsn) = (group.len() as u64, None);
         let cost = |e: &Entry| e.data.len() as u64 + READ;
         self.wrote += entries.iter().map(cost).sum::<u64>();
-        let mut bytes = 0;
+        let mut items = Vec::with_capacity(entries.len() + 1);
+        let mut s = self.store.state.write();
+        let mut h = hard.unwrap_or(&s.hard).clone();
+        h.commit = h.commit.max(s.hard.commit).max(commit);
+        if keep || (h.term, h.vote) != (s.hard.term, s.hard.vote) {
+            // (it may be there without the entries: it says nothing of what they replace)
+            let mut of = h.clone();
+            of.commit = of
+                .commit
+                .min(entries.first().map_or(PLACES, |e| e.index - 1));
+            items.push(item(hard_record(&of), None));
+        }
+        if let Some(e) = entries.first() {
+            s.cut(e.index);
+        }
         for e in entries {
-            // (more than one group takes, or than a small segment does: several, in order)
-            if bytes > 0 && bytes + e.data.len() + 256 > self.most {
-                let at = self.log.append_bytes(&group)?;
-                lsn = lsn.or(Some(at));
-                (group, bytes) = (vec![], 0);
-            }
-            bytes += e.data.len() + 256;
             let key = match e.get_entry_type() {
                 EntryType::EntryNormal => ENTRY,
                 _ => CONF,
             };
-            group.push((
-                Meta {
-                    key: key.into(),
-                    first_seq: e.index,
-                    count: 1,
-                    tag: e.term,
-                    time_ms: time_of(e),
-                    accept_ms: commit,
-                },
-                e.data.clone(),
-            ));
-        }
-        if !group.is_empty() {
-            let at = self.log.append_bytes(&group)?;
-            lsn = lsn.or(Some(at));
-        }
-        let lsn = lsn.unwrap_or(0) + first;
-        let mut s = self.store.state.write();
-        for (e, lsn) in entries.iter().zip(lsn..) {
-            s.put(e.index, e.term, lsn);
+            let m = Meta {
+                key: key.into(),
+                first_seq: e.index,
+                count: 1,
+                tag: e.term,
+                time_ms: time_of(e),
+                accept_ms: commit,
+            };
+            let i = item((m, e.data.clone()), Some((e.index, e.term)));
+            s.ahead.push_back((i.at, e.clone()));
+            items.push(i);
         }
         if let Some(h) = hard {
             s.hard = h.clone();
         }
         s.hard.commit = s.hard.commit.max(commit);
-        Ok(())
+        drop(s);
+        self.at = at;
+        let bytes: usize = entries.iter().map(|e| e.data.len() + 256).sum();
+        self.writer.bytes.fetch_add(bytes as u64, Ordering::AcqRel);
+        // (one with nothing to keep is done as those before it are)
+        self.round += !items.is_empty() as u64;
+        self.writer.items.lock().extend(items);
+        self.round
     }
 
     /// Entry `e` from a peer, in place of the record of it that does not read.
     pub fn again(&mut self, e: &Entry) -> Result<()> {
+        let mut log = self.still()?;
         ensure!(
             self.store.term_of(e.index) == Some(e.term),
             "a peer's entry {} is of another term",
@@ -479,9 +769,8 @@ impl Wal {
         // (a start refuses a last segment with damage before its end: it is to be none by then)
         let sealed = self.store.reader.sealed().last().map_or(0, |s| s.1);
         // (no spare ready, or no room for one more: it is asked for again)
-        if self.store.lsn_of(e.index).is_some_and(|lsn| lsn >= sealed)
-            && !(self.may_end() && self.end()?)
-        {
+        let had = self.store.lsn_of(e.index);
+        if had.is_some_and(|lsn| lsn >= sealed) && !(log.spare_ready() && self.seal(&mut log)?) {
             return Ok(());
         }
         let conf = e.get_entry_type() != EntryType::EntryNormal;
@@ -493,13 +782,14 @@ impl Wal {
             time_ms: time_of(e),
             accept_ms: 0,
         };
-        let lsn = self.log.append_bytes(&[(m, e.data.clone())])?;
+        let lsn = log.append_bytes(&[(m, e.data.clone())])?;
         self.store.state.write().again.insert(e.index, lsn);
         Ok(())
     }
 
     /// Drops the segments whose every entry is below `to`: the oldest ones, whole.
     pub fn drop_to(&mut self, to: u64) -> Result<()> {
+        let mut log = self.still()?;
         let end = {
             let s = self.store.state.read();
             match s.run(to) {
@@ -507,15 +797,15 @@ impl Wal {
                 None => return Ok(()),
             }
         };
-        let (sealed, _) = self.log.segments();
+        let (sealed, _) = log.segments();
         if sealed.first().is_none_or(|s| s.end > end) {
             return Ok(());
         }
         // (the vote may be in a segment that goes)
-        self.log.append_bytes(&[hard_record(&self.store.hard())])?;
+        log.append_bytes(&[hard_record(&self.store.hard())])?;
         // (no file is kept to write the next segment to: it has all that is to be gone, for as long as
         // a quiet cell needs none)
-        let (floor, files) = self.log.begin_drop(end, false)?;
+        let (floor, files) = log.begin_drop(end, false)?;
         files.finish()?;
         let mut s = self.store.state.write();
         while let Some(r) = s.runs.first_mut().filter(|r| r.lsn < floor) {
@@ -527,6 +817,10 @@ impl Wal {
             (r.idx, r.lsn, r.n) = (r.idx + gone, r.lsn + gone, r.n - gone);
         }
         s.again.retain(|_, lsn| *lsn >= floor);
+        drop(s);
+        // (as many as before, if the vote began one)
+        self.writer.seen.write().sealed = log.segments().0;
+        self.writer.see(&log);
         Ok(())
     }
 
@@ -534,18 +828,26 @@ impl Wal {
     pub fn past(&self, idx: u64) -> usize {
         let lsn = {
             let s = self.store.state.read();
-            s.run(idx).map_or(0, |r| r.lsn + (idx - r.idx))
+            match s.ahead(idx) {
+                Some(_) => return 0,
+                None => s.run(idx).map_or(0, |r| r.lsn + (idx - r.idx)),
+            }
         };
-        let (sealed, _) = self.log.segments();
-        sealed.iter().filter(|s| s.end > lsn).count()
+        self.seen(|l| l.sealed.iter().filter(|s| s.end > lsn).count())
     }
 
     /// Where retention would drop to: the first entry past the oldest segments that go for the
     /// log to be within `max_bytes`, and to hold none whose newest record is before `min_time`.
     /// An entry before that lets all before it go, whatever times those have (rule `drop_through`).
     pub fn retire(&self, max_bytes: Option<u64>, min_time: Option<u64>) -> Option<u64> {
-        let n = self.log.retirable(max_bytes, min_time);
-        let segs = self.log.segments().0;
+        let (segs, mut left) = self.seen(|s| (s.sealed.clone(), s.stats.log_bytes));
+        // (`Log::retirable`)
+        let goes = |s: &&Sealed| {
+            let by_size = max_bytes.is_some_and(|m| left > m);
+            left -= s.bytes;
+            by_size || min_time.is_some_and(|t| s.max_time < t)
+        };
+        let n = segs.iter().take_while(goes).count();
         let min = min_time.unwrap_or(0);
         let by_age = (n + 1..=segs.len())
             .rev()
@@ -563,20 +865,26 @@ impl Wal {
 
     /// Whether `end` has a file ready to go on in: to make one takes long.
     pub fn may_end(&self) -> bool {
-        self.log.spare_ready()
+        self.seen(|s| s.spare)
     }
 
     /// Ends the last segment now, though it is not full. False: the log has no room for one more.
     pub fn end(&mut self) -> Result<bool> {
-        match self.log.seal_active() {
-            Err(leader0_storage::Error::Full(_)) => Ok(false),
-            r => Ok(r.map(|_| true)?),
-        }
+        self.seal(&mut *self.still()?)
+    }
+
+    fn seal(&self, log: &mut Log) -> Result<bool> {
+        match log.seal_active() {
+            Err(leader0_storage::Error::Full(_)) => return Ok(false),
+            r => r?,
+        };
+        self.writer.see(log);
+        Ok(true)
     }
 
     /// The time of the first entry in the last segment that has one and is `lasts`.
     pub fn begun(&self, lasts: impl Fn(&[u8]) -> bool) -> Option<u64> {
-        let first = match self.log.segments().0.len() {
+        let first = match self.sealed().len() {
             0 => self.store.first(),
             n => self.after(n)?,
         };
@@ -590,7 +898,7 @@ impl Wal {
     /// How many segments of `size` bytes at most have all that the sealed ones have. (None takes more than
     /// half of one, so each but the last is half full at least)
     pub fn packed(&self, size: u64) -> u64 {
-        let (sealed, _) = self.log.segments();
+        let sealed = self.sealed();
         let bytes: u64 = sealed.iter().map(|s| s.bytes).sum();
         (sealed.len() as u64).min(2 * bytes / size + 1)
     }
@@ -598,10 +906,11 @@ impl Wal {
     /// The first entry past the `n` oldest segments: the next one to come, if they have all there are
     /// (what drops them is an entry itself). None: there are fewer.
     pub fn after(&self, n: usize) -> Option<u64> {
-        let end = self.log.segments().0.get(n.checked_sub(1)?)?.end;
+        let end = self.seen(|s| Some(s.sealed.get(n.checked_sub(1)?)?.end))?;
         let s = self.store.state.read();
         let r = s.runs.iter().find(|r| r.lsn + r.n > end);
-        Some(r.map_or(s.last() + 1, |r| r.idx + end.saturating_sub(r.lsn)))
+        let at = r.map_or(s.last() + 1, |r| r.idx + end.saturating_sub(r.lsn));
+        Some(at.min(s.from()))
     }
 }
 
@@ -669,6 +978,8 @@ mod model {
             up: u64,
             vote: bool,
             len: usize,
+            /// It is not waited for.
+            hand: bool,
         },
         Again {
             at: u64,
@@ -676,17 +987,22 @@ mod model {
         Drop {
             at: u64,
         },
+        /// The thread that writes comes to a group.
+        Land,
         Restart,
     }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..Default::default() })]
         /// Why: Raft is right only if the disk gives back what it was told is on it: the vote,
-        /// and the last entry written at each place, whatever was dropped or written twice.
+        /// and the last entry written at each place, whatever was dropped or written twice. What
+        /// is under way reads as if it were there; a crash leaves the rounds that are done, and of the
+        /// next a beginning (rules `told`, `in_order`).
         #[test]
         fn it_is_the_entries_and_the_vote_written_last(steps in prop::collection::vec(prop_oneof![
-            6 => (0u64..4, 1u64..5, 0u64..2, any::<bool>(), 8usize..3000)
-                .prop_map(|(back, n, up, vote, len)| Do::Write { back, n, up, vote, len }),
+            6 => (0u64..4, 0u64..5, 0u64..2, any::<bool>(), 8usize..6000, any::<bool>()).prop_map(
+                |(back, n, up, vote, len, hand)| Do::Write { back, n, up, vote, len, hand }),
+            3 => Just(Do::Land),
             1 => (0u64..40).prop_map(|at| Do::Again { at }),
             1 => (0u64..40).prop_map(|at| Do::Drop { at }),
             1 => Just(Do::Restart),
@@ -696,18 +1012,40 @@ mod model {
             let mut wal = Wal::open(cfg(), ConfState::default(), (0, 0)).unwrap();
             // what is to be there: entry i at i - 1; the vote; where drops may have gone to
             let (mut log, mut hard, mut floor) = (Vec::<Entry>::new(), (0, 0), 1);
+            // and as each round left it: its first new entry too
+            let mut was = vec![(log.clone(), hard, 0)];
             for s in steps {
                 match s {
-                    Do::Write { back, n, up, vote, len } => {
+                    Do::Write { back, n, up, vote, len, hand } => {
                         let at = (log.len() as u64).saturating_sub(back).max(floor) + 1;
                         let at = at.min(log.len() as u64 + 1);
-                        let term = hard.0 + up;
+                        // (two entries of one place and one term are one entry: what replaces another is of a later)
+                        let term = hard.0 + up.max((n > 0 && at <= log.len() as u64) as u64);
                         log.truncate(at as usize - 1);
                         let new: Vec<_> = (at..at + n).map(|i| entry(i, term, len)).collect();
                         log.extend(new.clone());
-                        hard = (term, if vote || up > 0 { term % 3 } else { hard.1 });
+                        hard = (term, if vote || term > hard.0 { term % 3 } else { hard.1 });
                         let h = HardState { term: hard.0, vote: hard.1, ..HardState::default() };
-                        wal.write(&new, Some(&h), 0, false).unwrap();
+                        // (a leader replaces what it means to add to)
+                        if n == 0 {
+                            log = was.last().unwrap().0.clone();
+                        }
+                        // (a round with nothing to keep is the one before it)
+                        if n > 0 || hard != was.last().unwrap().1 {
+                            was.push((log.clone(), hard, at));
+                        }
+                        match hand {
+                            true => prop_assert_eq!(wal.hand(&new, Some(&h), 0, false), was.len() as u64 - 1),
+                            false => wal.write(&new, Some(&h), 0, false).unwrap(),
+                        }
+                        prop_assert!(hand || wal.under_way() == 0);
+                    }
+                    Do::Land => {
+                        let (more, before) = (wal.under_way() > 0, wal.done().unwrap());
+                        prop_assert_eq!(wal.writer.write(), more);
+                        // (a group may be a part of a round, and has several if they are small)
+                        prop_assert!(wal.done().unwrap() >= before);
+                        prop_assert_eq!(wal.owes() > 0 , wal.store.synced() < wal.store.last());
                     }
                     Do::Again { at } => if let Some(e) = log.get(at as usize).filter(|e| e.index >= wal.store.first()) {
                         wal.again(e).unwrap();
@@ -718,8 +1056,27 @@ mod model {
                         floor = floor.max(at);
                     }
                     Do::Restart => {
+                        let done = wal.done().unwrap() as usize;
                         drop(wal);
                         wal = Wal::open(cfg(), ConfState::default(), (0, 0)).unwrap();
+                        let (l, h, _) = was[done].clone();
+                        let mut may = vec![(l.clone(), h)];
+                        if let Some((next, h, at)) = was.get(done + 1) {
+                            may.extend((at - 1..=next.len() as u64).map(|to| {
+                                let new = to >= *at;
+                                (if new { next[..to as usize].to_vec() } else { l.clone() }, *h)
+                            }));
+                        }
+                        let end = wal.store.last();
+                        let is = |i: &(Vec<Entry>, (u64, u64))| {
+                            let h = wal.store.hard();
+                            i.0.len() as u64 == end && i.0.last().map(|e| e.term) == wal.store.term_of(end)
+                                .filter(|_| end > 0) && i.1 == (h.term, h.vote)
+                        };
+                        let got = may.into_iter().find(is);
+                        prop_assert!(got.is_some(), "the disk ends at {end}, after round {done}");
+                        (log, hard) = got.unwrap();
+                        was = vec![(log.clone(), hard, 0)];
                     }
                 }
                 let st = &wal.store;
@@ -738,6 +1095,76 @@ mod model {
         }
     }
 
+    /// Why: a disk that failed once may have lost what it said it took, and what follows it in the file
+    /// is past a hole. So nothing after it is ever said to be done (rule `fail_stops`).
+    #[test]
+    fn nothing_is_done_after_a_write_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(dir.path().join("log"));
+        let fails = Arc::new(AtomicBool::new(false));
+        cfg.failpoints.data_sync_error_once = Some(fails.clone());
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        wal.hand(&[entry(1, 1, 100)], None, 0, false);
+        assert!(wal.writer.write() && !wal.writer.write());
+        assert_eq!((wal.done().unwrap(), wal.store.synced()), (1, 1));
+        fails.store(true, Ordering::Release);
+        wal.hand(&[entry(2, 1, 100)], None, 0, false);
+        assert!(!wal.writer.write());
+        wal.hand(&[entry(3, 1, 100)], None, 0, false);
+        assert!(!wal.writer.write());
+        assert_eq!((wal.under_way(), wal.store.synced()), (2, 1));
+        assert!(wal.done().is_err() && wal.done().is_err() && wal.wait().is_err());
+    }
+
+    /// Why: the loop hands off and reads while the thread writes: an entry is there at every moment, from
+    /// memory or the disk, and is the newest one of its place.
+    #[test]
+    fn an_entry_reads_while_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            segment_size: 256 << 10,
+            ..Config::new(dir.path().join("log"))
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let w = wal.writer.clone();
+        let t = std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                while w.write() {}
+            }
+        });
+        for i in 1..400u64 {
+            // (every other round replaces the entry before it too)
+            let from = (i - (i % 2)).max(1);
+            let es: Vec<_> = (from..=i).map(|n| entry(n, i, 500)).collect();
+            let n = wal.hand(&es, None, 0, false);
+            tx.send(()).unwrap();
+            for back in 0..5 {
+                let idx = i.saturating_sub(back).max(1);
+                let e = wal.store.whole(idx).unwrap().unwrap();
+                let term = wal.store.term_of(idx).unwrap();
+                assert_eq!(
+                    (e.index, e.term, e.data[0]),
+                    (idx, term, idx as u8 ^ term as u8)
+                );
+                assert_eq!(
+                    term,
+                    if idx == i {
+                        i
+                    } else {
+                        idx + (idx % 2 == 0) as u64
+                    }
+                );
+                assert_eq!(wal.store.entry(idx).unwrap().unwrap(), e.data);
+            }
+            assert!(wal.done().unwrap() <= n && wal.store.last() == i);
+        }
+        wal.wait().unwrap();
+        assert_eq!((wal.done().unwrap(), wal.owes()), (399, 0));
+        drop(tx);
+        t.join().unwrap();
+    }
+
     /// Why: a vote, an answer to the leader and an acknowledgement go out when `write` returns,
     /// so the group is on disk then, whatever today's node is told of write caching.
     #[test]
@@ -748,9 +1175,130 @@ mod model {
             ..Config::new(dir.path().join("log"))
         };
         let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
-        let before = wal.log.stats().syncs;
+        let before = wal.stats().syncs;
         wal.write(&[entry(1, 1, 100)], None, 0, false).unwrap();
-        assert!(wal.log.stats().syncs > before);
+        assert!(wal.stats().syncs > before);
+    }
+
+    /// Why: a thread that ends in the middle of a write takes the group along, and the loop writes what
+    /// comes next itself. Were that said to be done, so would be what no disk has (rule `fail_stops`).
+    /// (A release build counts on past the last place: nothing there ends the thread.)
+    #[cfg(debug_assertions)]
+    #[test]
+    fn nothing_is_done_after_a_write_that_did_not_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(dir.path().join("log"));
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        // (no count goes past the last place: the second one there ends the thread)
+        for _ in 0..2 {
+            wal.hand(&[entry(u64::MAX, 1, 100)], None, 0, false);
+        }
+        let w = wal.writer.clone();
+        assert!(std::thread::spawn(move || w.write()).join().is_err());
+        assert!(wal.over(1));
+        wal.hand(&[entry(1, 1, 100)], None, 0, false);
+        assert!(wal.wait().is_err() && wal.done().is_err());
+        assert_eq!(wal.under_way(), 3);
+    }
+
+    /// Why: a scrub compares what the disk has with a peer's. While a round replaces an entry that was
+    /// repaired, the disk has the one that goes, which would pass for damage or be given to a peer.
+    #[test]
+    fn a_replaced_entry_is_not_read_from_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            segment_size: 32 << 10,
+            ..Config::new(dir.path().join("log"))
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        wal.hand(&[entry(1, 1, 100)], None, 0, false);
+        assert!(wal.store.on_disk(1).unwrap().is_none() && wal.writer.write());
+        // (it waits for a spare segment)
+        while !wal.store.state.read().again.contains_key(&1) {
+            wal.again(&entry(1, 1, 100)).unwrap();
+        }
+        assert!(wal.store.on_disk(1).unwrap().is_some());
+        wal.hand(&[entry(1, 2, 100)], None, 0, false);
+        assert!(wal.store.on_disk(1).unwrap().is_none());
+    }
+
+    /// Why: the vote of a round may be on the disk without its first entry. Were the place committed
+    /// with it past that one, a start would take what the round replaces for committed.
+    #[test]
+    fn a_vote_commits_nothing_that_its_round_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            segment_size: 32 << 10,
+            spares: 0,
+            ..Config::new(dir.path())
+        };
+        let mut wal = Wal::open(cfg.clone(), ConfState::default(), (0, 0)).unwrap();
+        let len = wal.writer.most - 256;
+        wal.hand(&[entry(1, 1, len)], None, 0, false);
+        let hard = HardState {
+            term: 2,
+            ..HardState::default()
+        };
+        wal.hand(&[entry(1, 2, len)], Some(&hard), 1, false);
+        assert!(wal.writer.write());
+        drop(wal);
+        let wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let h = wal.store.hard();
+        assert_eq!((h.term, h.commit), (2, 0), "{:?}", wal.store.term_of(1));
+    }
+
+    /// Why: a drop writes the vote again, which may begin a segment as another goes: as many as there
+    /// were, and not the same. Retention goes by what is listed.
+    #[test]
+    fn a_drop_lists_the_segments_that_are_there() {
+        let mut began = 0;
+        for len in (0..500).step_by(20) {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = Config {
+                segment_size: 32 << 10,
+                spares: 0,
+                ..Config::new(dir.path())
+            };
+            let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+            for at in 1..=4 {
+                wal.write(&[entry(at, 1, 14_000)], None, 0, false).unwrap();
+            }
+            let last = [entry(5, 1, 14_000), entry(6, 1, 14_000)];
+            wal.write(&last, None, 0, false).unwrap();
+            let last = [entry(7, 1, len)];
+            wal.write(&last, None, 0, false).unwrap();
+            let had = wal.stats().segments;
+            wal.drop_to(3).unwrap();
+            began += (wal.stats().segments == had) as u32;
+            let is = wal.writer.log.lock().segments().0;
+            let of = |l: &[Sealed]| l.iter().map(|s| s.end).collect::<Vec<_>>();
+            assert_eq!(of(&wal.sealed()), of(&is), "{len}");
+        }
+        assert!(began > 0);
+    }
+
+    /// Why: an entry of more than one group takes is a group of its own: were it left for the next one,
+    /// it and all after it would never be written. And what fits in one group is synced once.
+    #[test]
+    fn a_group_takes_what_it_may_and_one_entry_at_least() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            segment_size: 32 << 10,
+            spares: 0,
+            ..Config::new(dir.path())
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let of = |at, len| entry(at, 1, len);
+        let most = wal.writer.most;
+        let mut syncs = |e: &[Entry]| {
+            wal.took();
+            wal.write(e, None, 0, false).unwrap();
+            assert_eq!(wal.store.last(), e.last().unwrap().index);
+            wal.took().len()
+        };
+        assert_eq!(syncs(&[of(1, most + 1000)]), 1);
+        assert_eq!(syncs(&[of(2, most / 2 - 256), of(3, most / 2 - 256)]), 1);
+        assert_eq!(syncs(&[of(4, most / 2 - 256), of(5, most / 2 - 255)]), 2);
     }
 
     proptest! {
@@ -808,6 +1356,32 @@ mod model {
         assert!(!wal.may_end(), "64 MiB were written at once");
     }
 
+    /// Why: a log that can list no more segments goes on in the one it has: a node that ended for it
+    /// would end at each start.
+    #[test]
+    fn a_log_with_no_room_for_one_more_segment_ends_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            segment_size: 32 << 10,
+            spares: 0,
+            ..Config::new(dir.path())
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let mut at = 0;
+        loop {
+            at += 1;
+            wal.write(&[entry(at, 1, 0)], None, 0, false).unwrap();
+            if !wal.end().unwrap() {
+                break;
+            }
+            assert!(at < 10_000);
+        }
+        let had = wal.sealed().len();
+        wal.write(&[entry(at + 1, 1, 0)], None, 0, false).unwrap();
+        assert_eq!((wal.sealed().len(), wal.store.last()), (had, at + 1));
+        assert_eq!(had as u64, at - 1);
+    }
+
     /// Why: one time that is ahead, in the oldest segment, must not keep all after it; nor may what
     /// is young go with it. And there is an entry where the log is to begin.
     #[test]
@@ -828,7 +1402,7 @@ mod model {
             first.get_or_insert(e);
         }
         wal.again(&first.unwrap()).unwrap();
-        assert_eq!(wal.log.segments().0.len(), 3);
+        assert_eq!(wal.sealed().len(), 3);
         assert_eq!(wal.retire(None, Some(50)), Some(7));
         assert_eq!(wal.retire(None, Some(20)), None);
         // (nothing is after the last one yet: the log is to begin at the next entry, whichever that is)
@@ -843,7 +1417,7 @@ mod model {
         assert_eq!(wal.begun(|_| true), Some(200));
         assert_eq!(wal.begun(|_| false), None);
         assert!(wal.end().unwrap());
-        assert_eq!((wal.log.segments().0.len(), wal.begun(|_| true)), (4, None));
+        assert_eq!((wal.sealed().len(), wal.begun(|_| true)), (4, None));
         assert_eq!(wal.retire(None, Some(300)), Some(11));
         // (each has less than a half of what one may)
         assert_eq!((wal.packed(32 << 10), wal.packed(1 << 30)), (4, 1));
@@ -863,7 +1437,7 @@ mod model {
         // (nor is one of another term, of a peer that has another there, taken: rule `same_term`)
         e.term += 1;
         assert!(wal.again(&e).is_err());
-        let all = wal.log.reader().entries(0, 1 << 16).unwrap();
+        let all = wal.store.reader.entries(0, 1 << 16).unwrap();
         assert_eq!(all.iter().map(|e| e.meta.time_ms).max(), Some(0));
     }
 
@@ -887,7 +1461,7 @@ mod model {
         let e = entry(2, 1, 100);
         wal.write(std::slice::from_ref(&e), None, 0, true).unwrap();
         wal.again(&e).unwrap();
-        assert_eq!(wal.log.reader().sealed().len(), 1);
+        assert_eq!(wal.sealed().len(), 1);
         assert!(!wal.store.state.read().again.contains_key(&2));
     }
 
@@ -914,7 +1488,7 @@ mod model {
         for (e, sealed) in [(&all[1], 1), (&all[2], 2)] {
             ready(&wal);
             wal.again(e).unwrap();
-            assert_eq!(wal.log.reader().sealed().len(), sealed, "entry {}", e.index);
+            assert_eq!(wal.sealed().len(), sealed, "entry {}", e.index);
             assert!(wal.store.state.read().again.contains_key(&e.index));
         }
     }
@@ -1010,7 +1584,11 @@ mod model {
                     count: 1,
                     ..Meta::default()
                 };
-                w.log.append_bytes(&[(m, Bytes::new())]).unwrap();
+                w.writer
+                    .log
+                    .lock()
+                    .append_bytes(&[(m, Bytes::new())])
+                    .unwrap();
             }),
         ];
         for (why, with) in bad {

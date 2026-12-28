@@ -497,6 +497,10 @@ proptest! {
                 (Done::Taken, Done::Duplicate) => {}
                 _ => prop_assert_eq!(&got, &want, "{:?}", d),
             }
+            // (a row that was only asked for goes, and its place is another's. No other does)
+            t.row("asked");
+            (0..t.streams.len() as u32).for_each(|at| t.unname(at));
+            prop_assert!(t.get("asked").is_none() && t.streams.len() <= STREAMS.len() + 1);
             // (one at a time, as a node lets go of those past their age: two calls see both)
             t.sweep(1);
             if i % 3 == 0 {
@@ -510,7 +514,10 @@ proptest! {
                 let p = t.position(&("g".to_string(), name.to_string()));
                 let at = |p: &super::At| (super::time(&t.left.back, p.1, p.2), p.1);
                 prop_assert_eq!(p.map(at), m.position);
-                let Some(s) = t.get(name) else { continue };
+                let Some(s) = t.get(name) else {
+                    prop_assert!(m.floor == 0 && m.claim.is_none() && m.took.is_empty());
+                    continue;
+                };
                 prop_assert_eq!(s.floor, m.floor);
                 prop_assert_eq!(s.own.as_ref().map(|o| (o.epoch, o.len, o.ckpt)), m.claim.map(|c| (c, m.len, m.ckpt)));
                 for l in &s.logs {
@@ -1504,4 +1511,39 @@ fn a_claim_keeps_the_runs_of_the_owners_that_wrote() {
     t.streams[at as usize].own.as_mut().unwrap().len = 3;
     t.claim("s", 3);
     assert_eq!(runs(&t), [(2, 0), (3, 3)]);
+}
+
+/// Why: a stream that came from another cell with nothing in it yet has only the place that its copy
+/// goes on from. Taken for one that nobody wrote, it would be copied from its start again.
+#[test]
+fn a_stream_half_copied_keeps_its_row() {
+    let mut t = Table::new(1);
+    let (kept, gone) = (t.row("kept"), t.row("gone"));
+    t.streams[kept as usize].from = (1, 0);
+    [kept, gone].into_iter().for_each(|at| t.unname(at));
+    assert_eq!(
+        (t.get("kept").is_some(), t.get("gone").is_some()),
+        (true, false)
+    );
+}
+
+/// Why: rows that many connections named and left go, and so does what they took, once no more
+/// than a quarter of it is used; but not at each row, and with room left to grow without copying.
+#[test]
+fn a_table_whose_rows_go_gives_back_what_they_took_but_not_at_each_row() {
+    let mut t = Table::new(1);
+    (0..1000).for_each(|i| _ = t.row(&format!("s{i}")));
+    let all = t.streams.capacity();
+    let mut first = None;
+    for at in (0..1000).rev() {
+        t.unname(at);
+        let (len, cap) = (t.streams.len(), t.streams.capacity());
+        if first.is_none() && cap != all {
+            first = Some((len, cap));
+        }
+    }
+    let (len, cap) = first.expect("it gives back what it took");
+    assert_eq!(len, all / 4 - 1, "{all} {cap}");
+    assert!((2 * len..all).contains(&cap), "{len} {cap} {all}");
+    assert_eq!(t.named(), 0);
 }

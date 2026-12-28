@@ -17,7 +17,7 @@ use crate::serve::{
 };
 use crate::table::{Log, Table};
 use crate::tls::{self, Tls};
-use crate::wal::Store;
+use crate::wal::{Store, Writer};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use leader0_node::metrics::{Histogram, SECONDS};
@@ -31,7 +31,7 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, ToSocketAddrs};
@@ -157,7 +157,12 @@ pub struct Conn {
     pub wire: Wire,
     pub end: End,
     pub protocol: u32,
-    pub feeds: Vec<u64>,
+    /// Each by its request, its row and its id: what asks for one of them does not look at them all.
+    pub feeds: BTreeSet<(u64, u32, u64)>,
+    /// The requests that they are of: `FEEDS_PER_CONN` at the most.
+    pub subs: usize,
+    /// The feeds, and the logs that their cursors named.
+    pub names: usize,
     /// Of its last frame of appends: nothing after it is taken before.
     pub rest: Option<Rest>,
     /// Its requests that wait, or are being read for, and the bytes held of them (`Parked::held`,
@@ -204,6 +209,16 @@ impl ConnRoom {
 }
 
 impl Conn {
+    /// The feeds of its request `req`, by their ids.
+    pub fn feeds_of(&self, req: u64) -> impl Iterator<Item = u64> {
+        let its = self.feeds.range((req, 0, 0)..=(req, u32::MAX, u64::MAX));
+        its.map(|f| f.2)
+    }
+
+    pub fn has_feed(&self, req: u64) -> bool {
+        self.feeds_of(req).next().is_some()
+    }
+
     /// No request more is taken from it: it does not read its answers, or asks for more than the
     /// node gets to.
     fn stopped(&self) -> bool {
@@ -352,6 +367,8 @@ enum Back {
     Copied(u64, Result<u64>),
     /// A peer's name, looked up.
     Found(u32, Result<std::net::SocketAddr>),
+    /// A group is on the disk, or no more will be.
+    Wrote,
     /// The first entry of what the archive was given, and the last that it has.
     Stored(u64, Result<(u64, u64)>),
     /// A scrub came upon it, or is done: who asked for it.
@@ -467,6 +484,10 @@ pub struct Node {
     /// Reads, and retries to be told from other batches: a node that was cut off comes back to
     /// hundreds of those, and no reader waits behind them.
     jobs: [Sender<(Job, Segs, Store)>; 2],
+    /// To the thread that writes the log; and since when the disk owes the oldest write, or the last group
+    /// it gave.
+    writer: Sender<Arc<Writer>>,
+    writes: Instant,
     /// None once it is to stop.
     listen: Option<TcpListener>,
     still: Arc<Lent>,
@@ -511,7 +532,7 @@ pub struct Node {
     pub feeds: FxHashMap<u64, Feed>,
     /// What a key opens, as it was last looked up: at which entry applied, and when.
     pub scope: std::cell::RefCell<Option<Opened>>,
-    pub by_row: FxHashMap<u32, Vec<u64>>,
+    pub by_row: FxHashMap<u32, BTreeSet<u64>>,
     /// Feeds that read what they have not sent from the log.
     pub behind: Vec<u64>,
     /// Jobs whose entry did not read, till a peer's is put in its place.
@@ -1132,7 +1153,8 @@ impl Node {
         let asked = asked + self.parked.values().filter(theirs).count();
         let asked =
             asked + self.walks.len() + self.stores.len() + self.asked.len() + self.waits.len();
-        if leads || asked + self.core.waits().0 > 0 {
+        // (nor does it leave a write to the end of its process)
+        if leads || asked + self.core.waits().0 > 0 || self.core.syncing() {
             return false;
         }
         let client = |c: &Conn| !matches!(c.end, End::Peer(_) | End::Dialled(..));
@@ -1184,7 +1206,7 @@ impl Node {
             _ticks: ticks,
         });
         let export = crate::export::open(&cfg)?;
-        let cut = core.wal.log.stats();
+        let cut = core.wal.stats();
         if cut.recovery_truncated_bytes > 0 {
             say!(
                 "recovery truncated the end of the log: {} bytes",
@@ -1234,6 +1256,18 @@ impl Node {
                 }
             })?;
         }
+        let (writer, take) = channel::<Arc<Writer>>();
+        let (tx, wakes) = (back.0.clone(), waker.clone());
+        (std::thread::Builder::new().name("log".into())).spawn(move || {
+            for w in take {
+                while w.write() {
+                    let _ = tx.send(Back::Wrote);
+                    let _ = wakes.wake();
+                }
+                // (one that failed is the loop's to hear of)
+                let _ = wakes.wake();
+            }
+        })?;
         let still = Arc::new(Lent::default());
         let lent = Arc::downgrade(&still);
         (std::thread::Builder::new().name("still".into())).spawn(move || {
@@ -1276,6 +1310,8 @@ impl Node {
             back,
             waker,
             jobs: [reads, sames],
+            writer,
+            writes: now(),
             listen: Some(listen),
             still,
             metrics,
@@ -1496,6 +1532,12 @@ impl Node {
     /// A group: decided, sent to the peers, and synced meanwhile.
     fn round(&mut self) -> Result<()> {
         let mut out = std::mem::take(&mut self.out);
+        // (a disk that does not come back is as bad as a dead node: it says nothing till then, and leads no
+        // more. Rule `says` of `CellFailover`)
+        if self.core.syncing() && self.now.saturating_duration_since(self.writes) >= Still::MOST {
+            self.at_disk(|c| c.wait(&mut out))?;
+            self.lap(3);
+        }
         let now_ms = self.times().1;
         // (the turn may have stood still since it began: `Core::give` lets go of what is late by this)
         self.core.mono = crate::clock::mono();
@@ -1513,16 +1555,25 @@ impl Node {
                 self.write(t);
             }
             self.lap(2);
-            let t = now();
-            self.at_disk(|c| c.sync(&mut out))?;
+            if !self.core.syncing() {
+                self.writes = now();
+            }
+            match self.core.in_line() {
+                true => self.at_disk(|c| c.sync(&mut out))?,
+                false => self.core.hand(&mut out)?,
+            }
+            if self.core.syncing() {
+                let _ = self.writer.send(self.core.wal.writer.clone());
+            }
             self.lap(3);
-            self.times.fsync.observe_since(t);
-            self.count.fsyncs += 1;
             self.deliver(&mut out)?;
         }
         if let Some(from) = copy {
             let fits = self.core.may_copy(from);
             if fits {
+                // (it is given the vote, and says where this log ends)
+                self.at_disk(|c| c.wait(&mut out))?;
+                self.deliver(&mut out)?;
                 self.copy(from)?;
             } else if !self.cramped {
                 say!(
@@ -1531,6 +1582,10 @@ impl Node {
                 );
             }
             self.cramped = !fits;
+        }
+        for t in self.core.wal.took() {
+            self.times.fsync.observe(t.as_nanos() as u64);
+            self.count.fsyncs += 1;
         }
         if self.out.send.is_empty() {
             self.out = out;
@@ -1549,12 +1604,16 @@ impl Node {
 
     /// What the core does that waits for the disk: its links are lent meanwhile.
     fn at_disk<T>(&mut self, f: impl FnOnce(&mut Core<Req>) -> Result<T>) -> Result<T> {
+        // (what is under way it waits for too)
+        let since = match self.core.syncing() {
+            true => self.writes,
+            false => now(),
+        };
         let of = |(n, p)| {
             let t = *self.links.get(&n)?;
             Some((t, self.conns.remove(&t)?, p))
         };
         let links: Vec<_> = self.core.still().into_iter().filter_map(of).collect();
-        let since = now();
         *self.still.lock() = Some(Still { since, links });
         let got = f(&mut self.core);
         let back = self.still.lock().take();
@@ -1680,6 +1739,7 @@ impl Node {
         match b {
             Back::Ask(f) => f(self),
             Back::Found(n, at) => self.found(n, at),
+            Back::Wrote => self.writes = self.now,
             Back::Read(job, Err(e)) if e.is::<Damaged>() => {
                 self.away -= 1;
                 say!("{e}: a peer is asked for it");
@@ -1885,7 +1945,7 @@ impl Node {
         if self.export.as_ref().is_some_and(failed) {
             return Err(leader0_storage::Error::Fatal("the export's ids".into()).into());
         }
-        let room = self.core.wal.log.stats().room;
+        let room = self.core.wal.stats().room;
         self.room(room);
         self.due();
         self.free = (self.room_of)();
@@ -2070,7 +2130,9 @@ impl Node {
             wire: Wire::new(s, tls),
             end,
             protocol: 0,
-            feeds: vec![],
+            feeds: BTreeSet::new(),
+            subs: 0,
+            names: 0,
             rest: None,
             waits: 0,
             asks: 0,
@@ -2103,7 +2165,7 @@ impl Node {
             self.parked.retain(|_, p| p.to.0 != t);
         }
         self.https -= matches!(c.end, End::Http) as usize;
-        for f in c.feeds {
+        for (.., f) in c.feeds {
             self.unfeed(f);
         }
         // (nobody waits for it any more, and it would be asked about till its time is over)
@@ -2806,10 +2868,10 @@ impl Node {
     }
 
     fn scrape(&mut self, lags: &Lags) -> String {
-        let s = self.core.wal.log.stats();
+        let s = self.core.wal.stats();
         // (by what batches are stamped with)
         let held = self.times().1.saturating_sub(self.cfg.gap_held_ms);
-        let segments = self.core.wal.log.segments().0.len() as u64;
+        let segments = self.core.wal.sealed().len() as u64;
         self.gone = self.gone.max(self.core.table.left.oldest);
         let n = &self.count;
         let (mut o, mut last) = (String::new(), String::new());
@@ -2878,7 +2940,7 @@ impl Node {
         );
         put("leader0_under_replicated_batches", self.core.behind());
         put("leader0_segments", segments);
-        put("leader0_streams", self.core.table.streams.len() as u64);
+        put("leader0_streams", self.core.table.named() as u64);
         put("leader0_unsent_bytes", self.unsent() as u64);
         put("leader0_streams_leaving", 0);
         if let Some(cap) = self.cfg.retention_bytes {

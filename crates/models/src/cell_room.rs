@@ -9,6 +9,8 @@
 //!
 //! `NoFault`: no node writes to a full disk, which would end it. `Frees`: a drop can be committed.
 //!   - `floor`: a node with no room takes no entry of the leader's. It falls behind.
+//!   - `counts_queued`: and in that room is none that an entry under way to the disk is about to take: a
+//!     node writes beside its loop (`Core::has`, `Wal::owes`; off: as the disk is when it is looked at).
 //!   - `reserve`: a write is taken only while a majority, the leader in it, has room past it for the
 //!     drop and for what other files take meanwhile (off: for the write alone).
 //!   - `gates_all`: and so is all else that clients ask for: positions, deletes. (Off: deletes are taken
@@ -60,6 +62,7 @@ struct Room {
     sizes: (u8, u8),
     others: u8,
     floor: bool,
+    counts_queued: bool,
     reserve: u8,
     gates_all: bool,
     majority: bool,
@@ -76,6 +79,7 @@ const ROOM: Room = Room {
     sizes: (3, 4),
     others: 1,
     floor: true,
+    counts_queued: true,
     reserve: 2,
     gates_all: true,
     majority: true,
@@ -125,6 +129,11 @@ impl State {
 }
 
 impl Room {
+    /// What node `n` takes its disk to have free. (An entry may be under way at any time)
+    fn sees(&self, s: &State, n: usize) -> i8 {
+        s.free(n, s.len[n]) + (!self.counts_queued && s.len[n] > 0) as i8
+    }
+
     /// Whether the leader takes what clients ask for.
     fn opens(&self, s: &State) -> bool {
         let (l, last) = (s.leader as usize, s.len[s.leader as usize]);
@@ -133,7 +142,7 @@ impl Room {
             let lag = if self.counts_lag { last - at } else { 0 };
             room > lag + self.reserve
         };
-        let own = s.free(l, last) > self.reserve as i8;
+        let own = self.sees(s, l) > self.reserve as i8;
         let with = (0..NODES).filter(|&n| n != l && has(n)).count();
         own && (with > 0 || !self.majority) || !self.gates_all
     }
@@ -175,7 +184,7 @@ impl Model for Room {
             (to_drop, true, false),
             (to_store, false, true),
         ] {
-            if last < self.entries && may && (s.free(l, last) > 0 || !self.floor) {
+            if last < self.entries && may && (self.sees(s, l) > 0 || !self.floor) {
                 let mut ns = *s;
                 if s.free(l, last) <= 0 {
                     ns.broke = Some("NoFault");
@@ -193,7 +202,7 @@ impl Model for Room {
             if n != l
                 && n != s.copy.0 as usize
                 && s.len[n] < last
-                && (s.free(n, s.len[n]) > 0 || !self.floor)
+                && (self.sees(s, n) > 0 || !self.floor)
             {
                 let mut ns = *s;
                 if s.free(n, s.len[n]) <= 0 {
@@ -317,6 +326,7 @@ pub fn cases() -> Vec<Case> {
         "MC_room_copy_any", Some("NoFault"), false, Room { copies: true, copy_fits: false, ..ROOM };
         "Nightly_room", None, true, Room { sizes: (3, 5), ..ROOM };
         "MC_room_full", Some("NoFault"), false, Room { floor: false, ..ROOM };
+        "MC_room_queued", Some("NoFault"), false, Room { counts_queued: false, ..ROOM };
         "MC_room_last", Some("Frees"), false, Room { reserve: 0, ..ROOM };
         "MC_room_small", Some("Frees"), false, Room { gates_all: false, ..ROOM };
         "MC_room_alone", Some("Frees"), false, Room { sizes: (3, 6), majority: false, ..ROOM };

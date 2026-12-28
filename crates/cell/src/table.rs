@@ -23,7 +23,7 @@ use crate::reads::Reads;
 use hashbrown::HashTable;
 use leader0_wire::proto::{OWNER, WireCursor};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::BuildHasher;
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -144,6 +144,16 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// It is as `row` makes it: nothing that was logged is in it.
+    fn unmade(&self) -> bool {
+        let n = (self.floor, self.bytes, self.next_lid);
+        n == (0, 0, 0)
+            && self.from == (0, 0)
+            && self.tail == (0, 0)
+            && self.logs.is_empty()
+            && self.own.is_none()
+    }
+
     pub fn log(&self, lid: u32) -> Option<&Log> {
         // (each is made with a higher one than all before it)
         let i = self.logs.binary_search_by_key(&lid, |l| l.lid).ok()?;
@@ -545,6 +555,8 @@ pub struct Table {
     pub streams: Vec<Stream>,
     /// In parts (`part`): one that grows hashes all its names again, and the cell waits for it.
     by_name: Vec<HashTable<u32>>,
+    /// The rows that are no stream's (`unname`): without a name.
+    free: BTreeSet<u32>,
     /// Each with the entry it was committed by, and when. Those past their stream's age too, till
     /// `sweep`: none of these is said (`position`, `positions`).
     pub(crate) kept: BTreeMap<(String, String), At>,
@@ -614,6 +626,32 @@ impl Table {
         self.find(name).map(|i| &self.streams[i as usize])
     }
 
+    /// The streams there are, and those a feed waits for.
+    pub fn named(&self) -> usize {
+        self.streams.len() - self.free.len()
+    }
+
+    /// Row `at` is another stream's from now on, if there never was any of its own.
+    pub fn unname(&mut self, at: u32) {
+        if let Some(s) = self.streams.get_mut(at as usize)
+            && !s.name.is_empty()
+            && s.unmade()
+        {
+            let h = hash(&std::mem::take(&mut s.name));
+            let row = self.by_name[part(h)].find_entry(h, |&i| i == at);
+            row.expect("each has its name").remove();
+            self.free.insert(at);
+            // (the last ones go: what many connections asked for is not kept for good)
+            while self.streams.last().is_some_and(|s| s.name.is_empty()) {
+                self.streams.pop();
+                self.free.remove(&(self.streams.len() as u32));
+            }
+            if self.streams.len() < self.streams.capacity() / 4 {
+                self.streams.shrink_to(self.streams.len() * 2);
+            }
+        }
+    }
+
     /// A row as it is, from a snapshot. (Which has it as the last entry about it left it: a drop
     /// since is about all of them.)
     pub fn put(&mut self, mut s: Stream) -> u32 {
@@ -621,7 +659,7 @@ impl Table {
             let oldest = self.left.oldest;
             s.logs.iter_mut().for_each(|l| _ = l.forget(oldest));
         }
-        let i = self.streams.len() as u32;
+        let i = self.free.pop_first().unwrap_or(self.streams.len() as u32);
         let (streams, h) = (&self.streams, hash(&s.name));
         self.by_name[part(h)].insert_unique(h, i, |&i| hash(&streams[i as usize].name));
         let gapped = s
@@ -633,7 +671,10 @@ impl Table {
         let of = |b: Born| time(&self.left.back, b.idx, b.accept_ms);
         let ms = s.logs.iter().map(|l| of(l.newest)).max();
         self.newest_ms = self.newest_ms.max(ms.unwrap_or(0));
-        self.streams.push(s);
+        match self.streams.get_mut(i as usize) {
+            Some(row) => *row = s,
+            None => self.streams.push(s),
+        }
         i
     }
 

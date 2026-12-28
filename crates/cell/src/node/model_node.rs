@@ -5,7 +5,7 @@ mod model_export;
 mod model_power;
 
 use super::*;
-use crate::serve::{FEED_OUT, FEED_READ, INFLATE, JSON};
+use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, NAMES_PER_CONN};
 use crate::table::{self, Done, Refusal};
 use leader0_node::node::PeerConfig;
 use leader0_wire::owned::ControlEvent;
@@ -2154,7 +2154,8 @@ fn a_node_just_started_holds_the_question_of_its_nodes_until_it_hears_a_peer() {
     leader(&cell, &[0, 1, 2]);
     (0..3).for_each(|n| cell.stop(n));
     cell.start(2);
-    assert!(cell.page(2, "/health").contains("no leader"));
+    // (it may still say that it replays its log)
+    until("no leader", || cell.page(2, "/health").contains("no leader"));
     let mut to = cell.to(2);
     let c = serde_json::to_vec(&Control::Nodes { stream: "a".into() }).unwrap();
     let id = to.put(Kind::Control, &c).unwrap();
@@ -4400,6 +4401,49 @@ fn a_node_is_alone_only_if_it_knows_no_leader_and_hears_nobody() {
     assert!(n.core.leads() && !n.alone());
 }
 
+/// Why: every client waits while a request is served, so a change of a feed costs what that feed
+/// has, not what the connection has.
+#[test]
+fn a_change_of_a_feed_does_not_look_at_all_feeds() {
+    const FEEDS: u64 = FEEDS_PER_CONN as u64;
+    let (_dir, mut n, _to, t) = lone(|_| {});
+    let ask = |n: &mut Node, id, add: Vec<String>, remove: Vec<String>| {
+        let c = serde_json::to_vec(&SubscribeMany { add, remove }).unwrap();
+        n.frame(t, Frame::new(Kind::SubscribeMany, id, c.into()));
+    };
+    let a = || vec!["s/a".to_string()];
+    let many = || (0..60).map(|i| format!("s/{i}")).chain(a()).collect();
+    let begun = now();
+    (0..FEEDS).for_each(|id| ask(&mut n, id, many(), vec![]));
+    let all = 61 * FEEDS as usize;
+    assert_eq!((n.feeds.len(), n.conns[&t].names), (all, all));
+    // (each is sent every batch, so there are no more of them. One that has gone leaves its room)
+    ask(&mut n, FEEDS, a(), vec![]);
+    assert_eq!((n.feeds.len(), n.conns[&t].subs), (all, FEEDS_PER_CONN));
+    ask(&mut n, 0, vec![], many());
+    ask(&mut n, FEEDS, a(), vec![]);
+    let all = all - 60;
+    assert_eq!((n.feeds.len(), n.conns[&t].subs), (all, FEEDS_PER_CONN));
+    // (last of all)
+    for id in [FEEDS - 1, FEEDS] {
+        ask(
+            &mut n,
+            id,
+            vec![a()[0].clone(); 30_000],
+            vec![a()[0].clone(); 30_000],
+        );
+    }
+    assert_eq!(n.feeds.len(), all);
+    (1..5000).for_each(|id| ask(&mut n, id % FEEDS + 1, a(), a()));
+    n.close(t, "enough");
+    assert!(n.feeds.is_empty() && n.core.table.named() == 0);
+    // (nor are their rows kept)
+    let rows = &n.core.table.streams;
+    assert!(rows.is_empty() && rows.capacity() < 100);
+    // (a second or two in a build for tests)
+    assert!(now() - begun < Duration::from_secs(20));
+}
+
 /// Why: a node without a majority waits, for hours it may be: what it asks must not pile up
 /// meanwhile, and an answer must stay the one that its reader waits for. One that is always asked
 /// again is always further on, and a node that applies slower than it is written to never gets there.
@@ -5268,6 +5312,108 @@ fn forget(n: &mut Node) {
     n.core.table.forget();
 }
 
+/// Why: what a connection's feeds name is bounded, and once it names a stream no more, nothing is
+/// left of one that nobody wrote.
+#[test]
+fn a_connection_s_feeds_name_so_many_and_leave_no_row() {
+    let mut cell = Cell::new(1, |_| {});
+    let rows = |c: &Cell| c.metric(0, "leader0_streams");
+    let change = |to: &mut To, id: Option<u64>, add: Vec<String>, remove: Vec<String>| {
+        let c = serde_json::to_vec(&SubscribeMany { add, remove }).unwrap();
+        to.id = id.map_or(to.id, |id| id - 1);
+        let f = to.ask(Kind::SubscribeMany, &c).unwrap();
+        let r = match f.kind {
+            Kind::Error => Err(String::from_utf8(f.body.to_vec()).unwrap()),
+            _ => Ok(serde_json::from_slice::<FeedChanged>(&f.body).unwrap()),
+        };
+        (f.req_id, r)
+    };
+    let of = |r: std::ops::Range<usize>| r.map(|i| format!("n{i}")).collect::<Vec<_>>();
+    let mut to = cell.to(0);
+    let (id, r) = change(&mut to, None, of(0..3), vec![]);
+    assert_eq!((r.unwrap().added.len(), rows(&cell)), (3, 3));
+    // (the row is there for the stream, once it is written)
+    let mut w = cell.to(0);
+    let one = batch(&log("n1", "w", 1), 0, 1, 0);
+    assert_eq!(w.store(1, &one), AckStatus::Ok);
+    assert_eq!(to.pushed(id), one);
+    let (_, r) = change(&mut to, Some(id), vec![], of(0..5));
+    assert_eq!((r.unwrap().removed.len(), rows(&cell)), (5, 1));
+    // (another's in the place of one that went)
+    let (id, r) = change(&mut to, None, of(5..7), vec![]);
+    assert_eq!((r.unwrap().added.len(), rows(&cell)), (2, 3));
+    for i in [6, 1, 5] {
+        let b = batch(&log(&format!("n{i}"), "x", 1), 0, 1, 0);
+        assert_eq!(w.store(1, &b), AckStatus::Ok);
+        if i > 1 {
+            assert_eq!(to.pushed(id), b);
+        }
+    }
+    // as many as there may be: two are there, a feed's own cursor counts, and none is taken twice
+    let logs = |n: u64| (0..n).map(|e| ("w".to_string(), e, 1)).collect::<Vec<_>>();
+    let sub = to.subscribe("n1", logs(4096)).unwrap();
+    let (_, r) = change(&mut to, Some(id), of(9..10), vec![]);
+    assert_eq!((r.unwrap().added.len(), rows(&cell)), (1, 4));
+    let (_, r) = change(&mut to, Some(id), of(0..NAMES_PER_CONN + 1), vec![]);
+    assert!(r.unwrap_err().contains("a request names"));
+    // (that ended the feed, as its client takes it. And millions of names are not even looked at)
+    assert_eq!(rows(&cell), 3);
+    let (_, r) = change(&mut to, Some(id), vec![String::new(); 4 << 20], vec![]);
+    assert!(r.unwrap_err().contains("a request names"));
+    // (they are counted before the request is parsed: what follows them is never read)
+    let mut many = br#"{"add":["#.to_vec();
+    many.extend(br#""","#.repeat(NAMES_PER_CONN + 3));
+    to.id = id - 1;
+    let f = to.ask(Kind::SubscribeMany, &many).unwrap();
+    let why = String::from_utf8_lossy(&f.body);
+    assert!(why.contains("a request names"), "{:?} {why}", f.kind);
+    let (_, r) = change(&mut to, Some(id), of(0..NAMES_PER_CONN), vec![]);
+    let r = r.unwrap();
+    assert_eq!(r.added.len(), NAMES_PER_CONN - 4097);
+    assert!(r.refused[0].1.contains("a connection's feeds name"));
+    let again = to.subscribe("n1", vec![]).unwrap();
+    assert_eq!(to.answer(again).unwrap().kind, Kind::Error);
+    let (_, r) = change(&mut to, Some(id), of(0..1), of(1..2));
+    assert_eq!(r.unwrap().added.len(), 1);
+    let (_, r) = change(&mut to, Some(id), of(1..3), vec![]);
+    assert_eq!(r.unwrap().added.len(), 2);
+    let _ = sub;
+    drop(to);
+    until("nothing is left of what was asked for", || rows(&cell) == 3);
+
+    // (feeds with cursors: 16 of 4,096 names each and no more)
+    let mut to = cell.to(0);
+    for _ in 0..16 {
+        to.subscribe("n1", logs(4095)).unwrap();
+    }
+    let sub = to.subscribe("n1", logs(4095)).unwrap();
+    assert_eq!(to.answer(sub).unwrap().kind, Kind::Error);
+    assert!(to.early.is_empty());
+    // what a feed has let go of counts for nothing
+    let mut to = cell.to(0);
+    let (id, _) = change(&mut to, None, of(0..2000), vec![]);
+    change(&mut to, Some(id), vec![], of(0..2000)).1.unwrap();
+    to.subscribe("n1", vec![]).unwrap();
+    change(&mut to, None, vec![], vec![]).1.unwrap();
+    assert!(to.early.is_empty());
+
+    // a cursor of more logs than today's node takes is none, wherever it is
+    let mut to = cell.to(0);
+    let sub = to.subscribe("n1", logs(4097)).unwrap();
+    assert_eq!(to.answer(sub).unwrap().kind, Kind::Error);
+    for (n, want) in [(4096, Kind::Batches), (4097, Kind::Error)] {
+        let c = Control::ReadCursor {
+            stream: "n1".into(),
+            cursor: logs(n),
+            max_bytes: 1,
+            times: false,
+        };
+        let f = to.ask(Kind::Control, &serde_json::to_vec(&c).unwrap());
+        assert_eq!(f.unwrap().kind, want);
+    }
+    cell.stop(0);
+}
+
 /// Why: a tenant's rate is its own whichever nodes it writes to, so one of them counts; past it an
 /// append waits, and past the longest wait it is refused before it is stored, to be sent again.
 /// Nobody else waits for it.
@@ -5875,7 +6021,8 @@ fn a_round_takes_a_part_of_much() {
         n.frame(t, Frame::new(Kind::Append, i, encode_append(1, &b)));
     }
     let mut last = was;
-    while n.core.due() {
+    // (or the disk has what a leader may have under way, and the rest waits)
+    while n.core.due() || n.core.syncing() {
         n.round().unwrap();
         assert!(
             n.core.last() <= last + 4,
@@ -6022,17 +6169,72 @@ fn an_owner_s_batch_is_whole_and_no_larger_than_a_move_takes() {
 }
 
 /// Why: a disk that does not come back holds the cell up as a dead leader does. The others write on
-/// before it is back.
+/// before it is back: also if the loop itself did not wait for it (a round that is not small).
 #[test]
 fn a_leader_whose_disk_does_not_come_back_is_replaced() {
-    let cell = Cell::new(3, |_| {});
-    let l = leader(&cell, &[0, 1, 2]);
-    let (mut to, of) = (cell.to((l + 1) % 3), log("a", "w", 1));
-    let _slow = crate::disk::slow(&cell.cfgs[l].data_dir, Duration::from_secs(2));
-    let at = now();
-    assert_eq!(to.store(2, &batch(&of, 0, 1, 0)), AckStatus::Ok);
-    assert!(now() - at < Duration::from_millis(1500), "{:?}", now() - at);
-    assert_ne!(leader(&cell, &[(l + 1) % 3, (l + 2) % 3]), l);
+    for len in [8, 9000] {
+        let cell = Cell::new(3, |_| {});
+        let l = leader(&cell, &[0, 1, 2]);
+        let (mut to, of) = (cell.to((l + 1) % 3), log("a", "w", 1));
+        let _slow = crate::disk::slow(&cell.cfgs[l].data_dir, Duration::from_secs(2));
+        let at = now();
+        assert_eq!(to.store(2, &big(&of, 0, len)), AckStatus::Ok);
+        let took = now() - at;
+        assert!(took < Duration::from_millis(1500), "{len}: {took:?}");
+        assert_ne!(leader(&cell, &[(l + 1) % 3, (l + 2) % 3]), l);
+    }
+}
+
+/// Why: a write that is not small is for the disk alone to wait for, till it is over the limit: the loop goes
+/// on meanwhile, and then stands still, that a node whose disk hangs says nothing (rule `says` of
+/// `CellFailover`). The time counts from when the write began, not from the last one, or a node that was
+/// idle stands still at once. And an operator reads in `/metrics` of the syncs of both.
+#[test]
+fn the_loop_goes_on_while_its_disk_is_not_late() {
+    let (_dir, mut n, _to, t) = lone_with(&[]);
+    n.core.cfg.log.segment_size = 1 << 20;
+    let of = log("a", "w", 1);
+    let ask = |n: &mut Node, first, len| {
+        let b = encode_append(1, &big(&of, first, len));
+        n.frame(t, Frame::new(Kind::Append, first + 1, b));
+    };
+    until("nothing is under way", || {
+        n.turn().unwrap();
+        !n.core.syncing()
+    });
+    let had = n.count.fsyncs;
+    ask(&mut n, 0, 8);
+    n.round().unwrap();
+    assert!(!n.core.syncing());
+    assert_eq!(n.count.fsyncs, had + 1);
+    // (one that is to stop has yet to answer this)
+    ask(&mut n, 1, 9000);
+    assert!(n.core.waits().0 > 0);
+    assert!(!n.left());
+    assert!(n.conns[&t].ended.is_none());
+    let slow = crate::disk::slow(&n.cfg.data_dir, Duration::from_secs(1));
+    let long = Still::MOST * 2;
+    n.writes = now().checked_sub(long).unwrap();
+    n.now = now();
+    n.round().unwrap();
+    assert!(n.core.syncing() && !n.left());
+    n.round().unwrap();
+    assert!(n.core.syncing(), "it waited for a disk that is not late");
+    assert_eq!(n.count.fsyncs, had + 1);
+    // (whatever else the loop waits for the disk for)
+    let still = n.still.clone();
+    let since = n.at_disk(|_| Ok(still.lock().as_ref().unwrap().since));
+    assert_eq!(since.unwrap(), n.writes);
+    n.now += long;
+    n.round().unwrap();
+    assert!(!n.core.syncing(), "it went on with a disk that hangs");
+    drop(slow);
+    // (whichever thread made it)
+    assert_eq!(n.count.fsyncs, had + 2);
+    n.came(Back::Wrote).unwrap();
+    assert_eq!(n.writes, n.now);
+    let s = n.status();
+    assert!(s.bytes > 9000 && s.wal_bytes > s.bytes, "{s:?}");
 }
 
 /// Why: a disk that does not come back is no leader's excuse; and a peer that takes no more is
@@ -6059,7 +6261,9 @@ fn a_leader_says_that_it_leads_for_so_long_and_between_frames() {
         wire,
         end: End::Peer(1),
         protocol: 0,
-        feeds: vec![],
+        feeds: Default::default(),
+        subs: 0,
+        names: 0,
         rest: None,
         held: false,
         heard: now(),
@@ -6118,7 +6322,9 @@ fn a_client_is_stopped_past_its_bounds_not_at_them() {
         wire: Wire::new(TcpStream::from_std(near), None),
         end: End::Client,
         protocol: 0,
-        feeds: vec![],
+        feeds: Default::default(),
+        subs: 0,
+        names: 0,
         rest: None,
         held: false,
         heard: now(),
@@ -7698,4 +7904,50 @@ fn a_number_of_voters_is_refused_by_name() {
     let mut cfg = NodeConfig::single(0, "127.0.0.1:0", "d".into(), "t".into());
     cfg.control_voters = Some(5);
     assert_eq!(unserved(&cfg), ["control_voters"]);
+}
+
+/// Why: an operator reads how many streams there are in `status`: one that is not written to now is
+/// still one.
+#[test]
+fn status_counts_the_streams_that_there_are() {
+    let cell = Cell::new(1, |c| c.segment_size = 1 << 20);
+    let mut to = cell.to(0);
+    assert_eq!(
+        to.store(1, &batch(&log("a", "w", 1), 0, 1, 0)),
+        AckStatus::Ok
+    );
+    // (past a segment: `a` is no longer in the one that is filled; `b` may be)
+    for i in 0..12 {
+        assert_eq!(
+            to.store(1, &big(&log("b", "w", 1), i, 200 << 10)),
+            AckStatus::Ok
+        );
+    }
+    let ControlResp::Status(s) = to.tell(&Control::Status).unwrap() else {
+        panic!("no status")
+    };
+    assert_eq!(s.streams_hot + s.streams_dormant, 2);
+    assert!(s.streams_dormant > 0);
+}
+
+/// Why: who hears an error takes its feed for ended, so it ends: nothing is sent on it, and its
+/// names count no more.
+#[test]
+fn a_subscribe_refused_ends_the_feed_of_its_request() {
+    let cell = Cell::new(1, |_| {});
+    let rows = |c: &Cell| c.metric(0, "leader0_streams");
+    let mut to = cell.to(0);
+    let id = to.subscribe("x", vec![]).unwrap();
+    until("its row", || rows(&cell) == 1);
+    let many = (0..4097).map(|e| ("w".to_string(), e, 1)).collect();
+    to.id = id - 1;
+    let s = Subscribe {
+        stream: "x".into(),
+        cursor: many,
+    };
+    let f = to
+        .ask(Kind::Subscribe, &serde_json::to_vec(&s).unwrap())
+        .unwrap();
+    assert_eq!((f.kind, f.req_id), (Kind::Error, id));
+    until("no row", || rows(&cell) == 0);
 }

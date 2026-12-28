@@ -44,18 +44,38 @@ const AGED: u64 = 200;
 
 /// (not by `cp`: a program that is started holds the locks of every test here for a moment)
 fn copy_dir(from: &Path, to: &Path) {
+    // (of a node that runs, whose log readies a spare segment on a thread of its own and renames it:
+    // a file listed may be gone when it is copied. A copy is of the disk at one moment: one in which
+    // a file went is made again)
+    while !copy_once(from, to) {
+        std::fs::remove_dir_all(to).unwrap();
+    }
+}
+
+fn copy_once(from: &Path, to: &Path) -> bool {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
         let to = to.join(e.file_name());
-        match e.file_type().unwrap().is_dir() {
-            true => copy_dir(&e.path(), &to),
-            false => _ = std::fs::copy(e.path(), to).unwrap(),
+        let whole = match e.file_type().unwrap().is_dir() {
+            true => copy_once(&e.path(), &to),
+            false => match std::fs::copy(e.path(), to) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                r => r.map(|_| true).unwrap(),
+            },
+        };
+        if !whole {
+            return false;
         }
     }
+    true
 }
 
 struct Sim {
     seed: u64,
+    /// In some runs a disk takes its time, and the node goes on: what says when each write is there. And
+    /// how many nodes stopped with a write under way, one that leads and one that does not.
+    lags: Option<StdRng>,
+    torn: [usize; 2],
     rng: StdRng,
     dir: tempfile::TempDir,
     nodes: Vec<Node>,
@@ -251,6 +271,8 @@ impl Sim {
         };
         let mut s = Sim {
             seed,
+            lags: None,
+            torn: [0; 2],
             rng: StdRng::seed_from_u64(seed),
             dir,
             nodes: vec![],
@@ -411,6 +433,9 @@ impl Sim {
     }
 
     fn stop(&mut self, n: u32) {
+        if let Some(c) = self.nodes[n as usize].core.as_ref().filter(|c| c.syncing()) {
+            self.torn[c.leads() as usize] += 1;
+        }
         self.nodes[n as usize].read = None;
         // (its files may be there, and the core not have heard)
         if self.nodes[n as usize].seal.is_some() && self.rng.random_bool(0.3) {
@@ -533,7 +558,7 @@ impl Sim {
                             return true;
                         }
                         let c = self.nodes[c as usize].core.as_ref();
-                        c.is_none_or(|c| c.wal.store.last() >= a.idx)
+                        c.is_none_or(|c| c.wal.store.synced() >= a.idx)
                     };
                     assert!(
                         copies.iter().all(|&c| holds(c)),
@@ -601,6 +626,10 @@ impl Sim {
             b.truncate(self.rng.random_range(0..b.len()));
         }
         let cfg = self.cfg(n);
+        // (`Node::round`: it is given the vote, and says where this log ends)
+        let to = &mut self.nodes[n as usize];
+        to.core.as_mut().unwrap().wait(&mut to.out).unwrap();
+        self.flush(n);
         let c = self.core(n);
         let (hard, mine, disk) = (c.hard(), c.newest(), c.disk());
         let keep = c.a_step();
@@ -638,7 +667,15 @@ impl Sim {
         };
         c.mono = now;
         let before = c.applied;
+        if let Some(l) = &mut self.lags {
+            while l.random_bool(0.4) && c.wal.writer.write() {}
+        }
         let more = c.begin(now, out).unwrap();
+        // (`Held` of `CellSync`: a snapshot of the table is of what the log has after a crash)
+        assert!(
+            c.applied <= c.wal.store.synced(),
+            "node {n} applied what its disk lacks"
+        );
         self.dropped = self.dropped.max(c.table.left.oldest);
         let halved = c.table.left.limits.iter().map(|l| l.1.halved);
         self.halved = self.halved.max(halved.max().unwrap_or(0));
@@ -707,7 +744,11 @@ impl Sim {
             return;
         }
         if more {
-            c.sync(out).unwrap();
+            let goes_on = (self.lags.as_mut()).is_some_and(|l| l.random_bool(0.8));
+            match goes_on {
+                true => c.hand(out).unwrap(),
+                false => c.sync(out).unwrap(),
+            }
         }
         self.flush(n);
     }
@@ -1287,7 +1328,7 @@ impl Sim {
 }
 
 /// What happened, for the test to say that all of it did.
-const WHAT: [&str; 17] = [
+const WHAT: [&str; 19] = [
     "acked",
     "disks lost",
     "copies",
@@ -1304,11 +1345,14 @@ const WHAT: [&str; 17] = [
     "batches forgotten at a gap",
     "acknowledged once a gap was filled",
     "leases",
+    "stopped as its disk had yet to write",
+    "and as it led",
     "checked for loss",
 ];
 
-fn run(seed: u64, steps: usize) -> [usize; 17] {
+fn run(seed: u64, steps: usize) -> [usize; 19] {
     let mut s = Sim::new(seed);
+    s.lags = (!seed.is_multiple_of(3)).then(|| StdRng::seed_from_u64(seed ^ 0x1a95));
     for _ in 0..steps {
         s.step(true);
     }
@@ -1316,11 +1360,11 @@ fn run(seed: u64, steps: usize) -> [usize; 17] {
 }
 
 /// The faults end: every node comes to hold the same, and all that was acknowledged.
-fn together(s: Sim) -> [usize; 17] {
+fn together(s: Sim) -> [usize; 19] {
     together_then(s, |_| {})
 }
 
-fn together_then(mut s: Sim, then: impl FnOnce(&mut Sim)) -> [usize; 17] {
+fn together_then(mut s: Sim, then: impl FnOnce(&mut Sim)) -> [usize; 19] {
     let seed = s.seed;
     for i in 0.. {
         assert!(
@@ -1379,6 +1423,8 @@ fn together_then(mut s: Sim, then: impl FnOnce(&mut Sim)) -> [usize; 17] {
         s.forgot,
         s.late,
         s.leased,
+        s.torn[0],
+        s.torn[1],
         owed,
     ]
 }
@@ -1424,7 +1470,7 @@ fn a_cell_keeps_what_it_acknowledged_through_crashes_cut_links_and_a_lost_disk()
     // is checked: some 320 and 170 a run; 140 and 33 where writers did not go back)
     assert!(seeds < 24 || sum.iter().all(|x| x.1 > 0), "{sum:?}");
     let enough = |i: usize, least| sum[i].1 as u64 >= least * seeds;
-    assert!(seeds < 24 || enough(0, 250) && enough(16, 100), "{sum:?}");
+    assert!(seeds < 24 || enough(0, 250) && enough(18, 100), "{sum:?}");
 }
 
 /// Why: two rules that a random run seldom needs. A disk that came back blank holds nothing of
@@ -3155,7 +3201,7 @@ fn aged_of(mut s: Sim) -> (Sim, u32) {
         turn(&mut s);
     }
     let l = (0..N).find(|&n| s.core(n).leads()).unwrap();
-    assert!(s.core(l).wal.log.segments().0.len() > 6);
+    assert!(s.core(l).wal.sealed().len() > 6);
     (s, l)
 }
 
@@ -3500,7 +3546,7 @@ fn a_drop_takes_no_more_than_the_disks_have_room_to_keep_of_it() {
         c.retain(now + 100_000);
         let b = &c.queue[0][op::GROUP_HEAD + op::OP_HEAD..];
         let (to, _): (u64, Limits) = serde_json::from_slice(b).unwrap();
-        c.wal.log.segments().0.len() - c.wal.past(to)
+        c.wal.sealed().len() - c.wal.past(to)
     };
     assert_eq!(takes(c, -5), 1);
     assert_eq!(takes(c, 0), 1);
@@ -3987,7 +4033,7 @@ fn a_cell_never_fills_its_logs_lists_and_takes_writes_again_after_a_drop() {
         for i in 0..9_000 {
             let n = i % N;
             for n in 0..N {
-                let has = s.core(n).wal.log.segments().0.len() as u64 + 1;
+                let has = s.core(n).wal.sealed().len() as u64 + 1;
                 let most = most[n as usize];
                 assert!(has <= most, "seed {seed}, turn {i}: {has} of {most}");
                 let c = s.core(n);
@@ -4180,7 +4226,7 @@ fn a_node_that_ended_its_segment_late_lets_go_of_it_with_the_next() {
     let late = (lead + 1) % N;
     ages(&mut s, late, 2 * age);
     let from = s.now;
-    let ended = |s: &mut Sim, n| !s.core(n).wal.log.segments().0.is_empty();
+    let ended = |s: &mut Sim, n| !s.core(n).wal.sealed().is_empty();
     while !ended(&mut s, lead) {
         turn(&mut s);
     }
@@ -4266,7 +4312,7 @@ fn no_segment_ends_for_what_the_archive_has() {
 fn a_new_cell_says_that_a_copy_takes_two_segments() {
     let mut s = Sim::new(2);
     let c = s.core(0);
-    assert_eq!(c.wal.log.segments().0.len(), 0);
+    assert_eq!(c.wal.sealed().len(), 0);
     assert!(c.say().whole >= (256 << 10) + 2 * c.cfg.log.segment_size);
 }
 
@@ -6499,6 +6545,247 @@ fn what_the_cell_says_to_itself_is_not_owed_to_the_archive() {
         op::put(&mut b, kind, origin, tag, &[b"x"]);
         assert_eq!(super::clients(&b), owed, "{kind:?} of {origin}, {tag}");
     }
+}
+
+/// Rounds of `n` till it has nothing to do but wait for its disk; what they say goes out. And how many
+/// requests they answered.
+fn goes_on(s: &mut Sim, n: u32) -> usize {
+    let mut done = 0;
+    for _ in 0..50 {
+        let now = s.now;
+        let Node {
+            core: Some(c), out, ..
+        } = &mut s.nodes[n as usize]
+        else {
+            unreachable!()
+        };
+        let more = c.begin(now, out).unwrap();
+        done += out.done.drain(..).filter(|a| a.done.is_some()).count();
+        if !more {
+            // (what a write that is done allows is said all the same)
+            s.flush(n);
+            break;
+        }
+        c.hand(out).unwrap();
+        done += out.done.drain(..).filter(|a| a.done.is_some()).count();
+        s.flush(n);
+    }
+    done
+}
+
+fn writes(s: &mut Sim, n: u32) {
+    while s.core(n).wal.writer.write() {}
+}
+
+/// Why: an ack names the leader's disk, and what is applied goes in the table's snapshot: neither may
+/// be of an entry that this disk could lose (rule `applies_held` of `CellSync`), though the two others
+/// have it and it is committed. And its followers are told of no disk that has not got it.
+#[test]
+fn a_leader_answers_for_no_entry_that_its_own_disk_has_yet_to_write() {
+    let (mut s, l, rest) = Sim::led(3);
+    (0..5).for_each(|_| s.beat(&[0, 1, 2]));
+    s.in_order = true;
+    let had = s.core(l).last();
+    s.append(l);
+    assert_eq!(goes_on(&mut s, l), 0);
+    for &n in &rest {
+        s.arrive(&[n]);
+        (0..8).for_each(|_| s.deliver(l, n));
+        s.round(n, false);
+        (0..8).for_each(|_| s.deliver(n, l));
+    }
+    assert_eq!(goes_on(&mut s, l), 0);
+    let committed = |c: &mut Core<Req>| c.raft.as_ref().unwrap().raft.raft_log.committed;
+    assert!(committed(s.core(l)) > had);
+    let c = s.core(l);
+    assert_eq!((c.applied, c.say().end), (had, had));
+    assert!(s.core(l).syncing() && !s.core(l).due());
+    writes(&mut s, l);
+    assert!(s.core(l).due());
+    assert_eq!(goes_on(&mut s, l), 1);
+    let c = s.core(l);
+    assert!(c.applied > had && c.say().end > had && !c.syncing());
+}
+
+/// Why: a vote that a crash takes back is given twice, and two lead in one term (rule `votes_held`).
+#[test]
+fn a_vote_is_given_once_the_disk_has_it() {
+    let (mut s, l, rest) = Sim::led(3);
+    let (asks, votes) = (rest[0], rest[1]);
+    s.stop(l);
+    let term = s.core(votes).term();
+    let gives = |s: &mut Sim| {
+        s.arrive(&[asks]);
+        (0..8).for_each(|_| s.deliver(asks, votes));
+        goes_on(s, votes);
+    };
+    for i in 0.. {
+        assert!(i < 1_000, "nobody asks");
+        s.now += 10;
+        let now = s.now;
+        s.tick(asks, now);
+        s.tick(votes, now);
+        gives(&mut s);
+        if s.core(votes).term() > term {
+            break;
+        }
+        (0..8).for_each(|_| s.deliver(votes, asks));
+        s.round(asks, false);
+    }
+    // (it has the vote to write, and its word is held)
+    assert!(s.core(votes).syncing());
+    (0..8).for_each(|_| s.deliver(votes, asks));
+    s.round(asks, false);
+    assert!(!s.core(asks).leads());
+    writes(&mut s, votes);
+    goes_on(&mut s, votes);
+    (0..8).for_each(|_| s.deliver(votes, asks));
+    s.arrive(&[asks]);
+    let got = (s.state(asks), s.state(votes), s.core(votes).term());
+    assert!(s.core(asks).leads(), "{got:?}");
+}
+
+/// Why: a disk behind its node owes more with each round, and all that is in memory: what comes is
+/// one group once it has caught up with some. In rounds, and in bytes.
+#[test]
+fn a_leader_takes_no_more_in_than_its_disk_may_owe() {
+    let (mut s, l, _) = Sim::led(3);
+    let submit = |s: &mut Sim, len: usize| {
+        let now = s.now;
+        let b = vec![1u8; len];
+        s.core(l)
+            .submit(Kind::Drop, vec![], b.into(), Req::Delete, now);
+        let mut out = Out::default();
+        let c = s.core(l);
+        c.has(Some(1 << 40), u64::MAX, 0);
+        if c.begin(now, &mut out).unwrap() {
+            c.hand(&mut out).unwrap();
+        }
+        c.own.len()
+    };
+    writes(&mut s, l);
+    goes_on(&mut s, l);
+    for n in 0..UNDER_WAY {
+        assert_eq!(s.core(l).wal.under_way(), n);
+        assert_eq!(submit(&mut s, 10), 0);
+    }
+    assert_eq!(submit(&mut s, 10), 1);
+    assert_eq!(submit(&mut s, 10), 2);
+    // (what waits for the disk is no work)
+    assert!(s.core(l).busy() && !s.core(l).due());
+    writes(&mut s, l);
+    assert!(s.core(l).due());
+    assert_eq!(submit(&mut s, 10), 0);
+    assert_eq!(s.core(l).wal.under_way(), 1);
+    // and a round that has nothing to write is none that is under way
+    let mut out = Out::default();
+    s.core(l).raft.as_mut().unwrap().ping();
+    let now = s.now;
+    assert!(s.core(l).begin(now, &mut out).unwrap());
+    s.core(l).hand(&mut out).unwrap();
+    assert_eq!(s.core(l).wal.under_way(), 1);
+    s.core(l).wal.writer.bytes.store(AHEAD - 1, Relaxed);
+    assert!(!s.core(l).busy());
+    s.core(l).wal.writer.bytes.store(AHEAD, Relaxed);
+    assert!(s.core(l).busy());
+}
+
+/// Why: an entry that is under way takes room that the disk still shows as free: a leader that took more
+/// on the strength of it would fill the disk (rule `counts_queued` of `CellRoom`).
+#[test]
+fn what_is_under_way_to_the_disk_is_no_room() {
+    let (mut s, l, _) = Sim::led(3);
+    let look = |s: &mut Sim| {
+        let c = s.core(l);
+        c.has(Some(1 << 30), u64::MAX, 0);
+        (c.spare, c.left, c.wal.owes())
+    };
+    writes(&mut s, l);
+    let was = look(&mut s);
+    assert_eq!(was.2, 0);
+    s.append(l);
+    goes_on(&mut s, l);
+    let now = look(&mut s);
+    assert!(now.2 > 256);
+    assert_eq!((was.0 - now.0, was.1 - now.1), (now.2 as i64, now.2));
+    writes(&mut s, l);
+    assert_eq!(look(&mut s), was);
+}
+
+/// Why: a disk that failed a sync may have lost what it took. The node ends, and what waited for that
+/// write is never said (rule `fail_stops`).
+#[test]
+fn nothing_is_said_after_a_write_that_failed() {
+    let (mut s, l, rest) = Sim::led(3);
+    let f = rest[0];
+    s.append(l);
+    goes_on(&mut s, l);
+    (0..8).for_each(|_| s.deliver(l, f));
+    goes_on(&mut s, f);
+    assert!(s.core(f).syncing());
+    s.links.values_mut().for_each(|l| l.clear());
+    s.core(f).wal.writer.fail();
+    let now = s.now;
+    let mut out = Out::default();
+    let c = s.core(f);
+    // (and it says why, whoever looked before)
+    assert!(c.due() && c.due());
+    let why = c.begin(now, &mut out).unwrap_err().to_string();
+    assert_eq!(why, "the disk is gone");
+    assert!(c.wait(&mut out).is_err());
+    assert!(out.send.is_empty() && out.done.is_empty() && c.syncing());
+}
+
+/// Why: a round that drops segments writes what is under way itself. Were that not told, the next write
+/// would be taken for as old as it, and a leader with a healthy disk fall silent.
+#[test]
+fn a_round_that_drops_is_told_of_what_it_wrote() {
+    let (mut s, l, _) = Sim::led(3);
+    writes(&mut s, l);
+    s.append(l);
+    goes_on(&mut s, l);
+    let now = s.now;
+    let c = s.core(l);
+    assert!(c.syncing());
+    c.sealed_drop.0 = c.unlinked + 1;
+    c.begin(now, &mut Out::default()).unwrap();
+    assert!(!c.syncing());
+}
+
+/// Why: a loop that waits for a large round's sync takes nothing in meanwhile; a small one's costs less
+/// than to hand it over, but not behind another, whose sync it would wait for too.
+#[test]
+fn a_round_is_waited_for_if_it_is_small_and_alone() {
+    let (mut s, l, _) = Sim::led(3);
+    writes(&mut s, l);
+    goes_on(&mut s, l);
+    let now = s.now;
+    let c = s.core(l);
+    let mut out = Out::default();
+    c.cfg.log.segment_size = 4 << 20;
+    c.has(Some(1 << 40), u64::MAX, 0);
+    let mut round = |c: &mut Core<Req>, len| {
+        c.submit(Kind::Drop, vec![], vec![1u8; len].into(), Req::Delete, now);
+        assert!(c.begin(now, &mut out).unwrap());
+        let waits = c.in_line();
+        c.hand(&mut out).unwrap();
+        waits
+    };
+    assert!(!round(c, 2048));
+    assert!(!round(c, 10));
+    c.wal.wait().unwrap();
+    assert!(round(c, 1500));
+    // (and one of just so much is not small)
+    c.wal.wait().unwrap();
+    c.told(&mut Out::default()).unwrap();
+    c.submit(Kind::Drop, vec![], vec![1u8; 1500].into(), Req::Delete, now);
+    assert!(c.begin(now, &mut Out::default()).unwrap());
+    let of = |r: &Ready| r.entries().iter().map(|e| e.data.len() as u64).sum::<u64>();
+    let len = of(c.ready.as_ref().unwrap());
+    c.cfg.log.segment_size = len << 11;
+    assert!(!c.in_line());
+    c.cfg.log.segment_size = (len + 1) << 11;
+    assert!(c.in_line());
 }
 
 /// Why: a group is one entry, and one that outgrows its bound is of more than a segment takes, or a peer

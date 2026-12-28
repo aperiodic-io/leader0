@@ -29,7 +29,10 @@ pub(crate) const FEED_OUT: usize = 8 << 20;
 pub(crate) const FEED_READ: usize = 1 << 20;
 /// Batches in one answer.
 const FETCH_MOST: usize = MAX_FRAME_BYTES - (1 << 20);
-const FEEDS_PER_CONN: usize = 1024;
+pub const FEEDS_PER_CONN: usize = 1024;
+/// The streams that a connection's feeds are of and the logs that their cursors name, together: up to
+/// 50 MiB of them.
+pub const NAMES_PER_CONN: usize = 64 << 10;
 /// What a client is told of a stream whose tenant is on its way to another cell, or there.
 pub const MOVING: &str = "the stream is being moved to another cell, or was: try again";
 
@@ -119,15 +122,6 @@ pub struct Rest {
 pub const INFLATE: usize = 16 << 20;
 
 /// An ack of a batch refused before it is stored.
-/// Refuses a cursor from the wire that names more writer logs than a reader has.
-fn cursor_fits(logs: usize) -> Result<()> {
-    ensure!(
-        logs <= MAX_CURSOR_LOGS,
-        "a cursor names at most {MAX_CURSOR_LOGS} writer logs: {logs}"
-    );
-    Ok(())
-}
-
 fn none(crc: u32) -> Ack {
     Ack {
         status: AckStatus::Rejected,
@@ -256,6 +250,8 @@ pub struct Feed {
     since: u64,
     /// The stay of the stream's tenant that it began in (`Marks::stay`).
     pub stay: u64,
+    /// What it counts for in `Conn::names`.
+    names: usize,
     /// What it has not sent, read from the log: each log's next number, and whether a thread is
     /// at it. None: it sends as entries are applied.
     pub(crate) behind: Behind,
@@ -352,6 +348,15 @@ fn ruled(r: Refusal) -> Got {
     }
 }
 
+/// A cursor names as many logs as today's node takes in one.
+fn few(cursor: &WireCursor) -> Result<()> {
+    ensure!(
+        cursor.len() <= MAX_CURSOR_LOGS,
+        "a cursor names at most {MAX_CURSOR_LOGS} writer logs"
+    );
+    Ok(())
+}
+
 fn refusal(r: Refusal) -> (OwnerCode, u64) {
     match r {
         Refusal::Deleted(f) => (OwnerCode::Deleted, f),
@@ -443,8 +448,19 @@ impl Node {
                 Err(e) => Err(e.into()),
             },
             Kind::Owner => self.own(to, &f.body),
-            Kind::Subscribe => Subscribe::decode(&f.body).and_then(|s| self.subscribe(to, s)),
-            Kind::SubscribeMany => self.subscribe_many(to, &f.body),
+            Kind::Subscribe | Kind::SubscribeMany => {
+                let r = match f.kind {
+                    Kind::Subscribe => {
+                        Subscribe::decode(&f.body).and_then(|s| self.subscribe(to, s))
+                    }
+                    _ => self.subscribe_many(to, &f.body),
+                };
+                // (who hears an error takes its feed for ended)
+                if let Err(e) = r {
+                    self.end_feed(to, format!("{e:#}"));
+                }
+                Ok(())
+            }
             Kind::Raft => self.mover(to, f.body),
             Kind::HashOnly => Err(anyhow::anyhow!(HASH_ONLY_REMOVED)),
             Kind::ReplicateMany => Err(anyhow::anyhow!(REPLICATE_MANY_REMOVED)),
@@ -1403,10 +1419,7 @@ impl Node {
             } => {
                 names("group", &group)?;
                 names("stream", &stream)?;
-                ensure!(
-                    cursor.len() <= MAX_CURSOR_LOGS,
-                    "a position of too many logs"
-                );
+                few(&cursor)?;
                 let end = self.conns.get(&to.0).map(|c| &c.end);
                 if let Some(End::Scoped(_) | End::Key(_)) = end {
                     let logs = t.get(&stream).into_iter().flat_map(|s| &s.logs);
@@ -1431,7 +1444,7 @@ impl Node {
                 max_bytes,
                 times,
             } => {
-                cursor_fits(cursor.len())?;
+                few(cursor)?;
                 let from = cursor_from_wire(cursor.clone(), stream);
                 let v = View::of(t, stream, |l| {
                     let at = position(&from, &log_id(stream, &l.writer, l.epoch));
@@ -1886,7 +1899,7 @@ impl Node {
         Ok(())
     }
 
-    fn status(&self) -> Status {
+    pub(crate) fn status(&self) -> Status {
         let t = &self.core.table;
         let mut held = self.core.segs.held();
         for r in &t.fill.recs {
@@ -1901,7 +1914,7 @@ impl Node {
             contiguous: l.next,
             high: l.high(),
         });
-        let (sealed, _) = self.core.wal.log.segments();
+        let sealed = self.core.wal.sealed();
         let keys = self.core.keys.as_ref();
         let hot = t.streams.iter().filter(|s| s.tail.0 == t.fill.seg).count() as u64;
         Status {
@@ -1910,14 +1923,14 @@ impl Node {
             batches: held.0,
             events: held.1,
             bytes: held.2,
-            wal_bytes: self.core.wal.log.stats().log_bytes,
+            wal_bytes: self.core.wal.stats().log_bytes,
             fsyncs: self.count.fsyncs,
             segments: sealed.len() as u64 + 1,
             recovery_scanned_bytes: self.core.scanned,
             logs: first.collect(),
             logs_total: logs.count() as u64,
             streams_hot: hot,
-            streams_dormant: t.streams.len() as u64 - hot,
+            streams_dormant: t.named() as u64 - hot,
             dedup_dropped: keys.map_or(0, |k| k.dropped),
             dedup_entries: keys.map_or(0, |k| k.len as u64),
             dedup_window_s: keys.map_or(0, |k| k.window_s(self.times().1 / 1000)),
@@ -2083,8 +2096,10 @@ impl Node {
         }
         // (whoever calls this looked whether it is read here)
         let stay = self.core.table.marks.stay(stream).unwrap_or(0);
+        let names = 1 + past.as_ref().map_or(0, Cursor::len);
         let f = Feed {
             to,
+            names,
             row,
             since: self.core.applied,
             stay,
@@ -2092,22 +2107,40 @@ impl Node {
             past: past.unwrap_or_default(),
         };
         self.feeds.insert(id, f);
-        self.by_row.entry(row).or_default().push(id);
+        self.by_row.entry(row).or_default().insert(id);
         self.core.watched.insert(row);
         if let Some(c) = self.conns.get_mut(&to.0) {
-            c.feeds.push(id);
+            c.subs += !c.has_feed(to.1) as usize;
+            c.feeds.insert((to.1, row, id));
+            c.names += names;
         }
+    }
+
+    /// The feeds of a row.
+    fn feeds_of(&self, row: u32) -> Vec<u64> {
+        self.by_row
+            .get(&row)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect()
     }
 
     pub fn unfeed(&mut self, id: u64) {
         let Some(f) = self.feeds.remove(&id) else {
             return;
         };
+        if let Some(c) = self.conns.get_mut(&f.to.0) {
+            c.names -= f.names;
+            c.feeds.remove(&(f.to.1, f.row, id));
+            c.subs -= !c.has_feed(f.to.1) as usize;
+        }
         if let Some(of) = self.by_row.get_mut(&f.row) {
-            of.retain(|&x| x != id);
+            of.remove(&id);
             if of.is_empty() {
                 self.by_row.remove(&f.row);
                 self.core.watched.remove(&f.row);
+                self.core.table.unname(f.row);
             }
         }
     }
@@ -2118,34 +2151,57 @@ impl Node {
         if let Some(why) = self.hidden(&s.stream) {
             anyhow::bail!(why);
         }
-        let n = self.conns.get(&to.0).map_or(0, |c| c.feeds.len());
-        ensure!(
-            n < FEEDS_PER_CONN,
-            "a connection has {FEEDS_PER_CONN} feeds at most"
-        );
-        cursor_fits(s.cursor.len())?;
+        self.room_of_feeds(to)?;
+        few(&s.cursor)?;
+        self.room_of_names(to.0, 1 + s.cursor.len())?;
         let from = cursor_from_wire(s.cursor, &s.stream);
         self.send(to.0, Kind::Push, to.1, &[]);
         self.feed(to, &s.stream, Some(from));
         Ok(())
     }
 
+    /// Whether its connection may have one more feed, if `to` is none yet: a batch is sent to each.
+    fn room_of_feeds(&self, to: To) -> Result<()> {
+        let room = |c: &Conn| c.subs < FEEDS_PER_CONN || c.has_feed(to.1);
+        ensure!(
+            self.conns.get(&to.0).is_none_or(room),
+            "a connection has {FEEDS_PER_CONN} feeds at most"
+        );
+        Ok(())
+    }
+
+    /// Whether the feeds of `t` may name `more`.
+    fn room_of_names(&self, t: usize, more: usize) -> Result<()> {
+        let n = self.conns.get(&t).map_or(0, |c| c.names);
+        ensure!(
+            n + more <= NAMES_PER_CONN,
+            "a connection's feeds name {NAMES_PER_CONN} streams and logs at most"
+        );
+        Ok(())
+    }
+
     fn subscribe_many(&mut self, to: To, body: &[u8]) -> Result<()> {
+        let few = |n: usize| {
+            ensure!(
+                n <= NAMES_PER_CONN,
+                "a request names {NAMES_PER_CONN} streams at most"
+            );
+            Ok(())
+        };
+        // (counted before the body is parsed: each name is in two quotes, and so are `add` and `remove`)
+        few((body.iter().filter(|&&b| b == b'"').count() / 2).saturating_sub(2))?;
         let s: SubscribeMany = serde_json::from_slice(body)?;
+        few(s.add.len() + s.remove.len())?;
+        self.room_of_feeds(to)?;
         let mut r = FeedChanged::default();
-        let mine: Vec<u64> = (self.conns.get(&to.0)).map_or(vec![], |c| c.feeds.clone());
-        let mut mine: HashMap<String, u64> = (mine.into_iter())
-            .filter_map(|id| {
-                let f = self.feeds.get(&id).filter(|f| f.to == to)?;
-                Some((self.core.table.streams[f.row as usize].name.to_string(), id))
-            })
-            .collect();
+        let mine = |n: &Self, name: &str| -> Option<u64> {
+            let row = n.core.table.find(name)?;
+            let its = (to.1, row, 0)..=(to.1, row, u64::MAX);
+            Some(n.conns.get(&to.0)?.feeds.range(its).next()?.2)
+        };
         for name in s.remove {
-            if let Some(id) = mine.remove(&name) {
+            if let Some(id) = mine(self, &name) {
                 self.unfeed(id);
-                if let Some(c) = self.conns.get_mut(&to.0) {
-                    c.feeds.retain(|&x| x != id);
-                }
             }
             r.removed.push(name);
         }
@@ -2157,21 +2213,20 @@ impl Node {
             };
             match bad {
                 Some(why) => r.refused.push((name, why)),
-                None => {
-                    if !mine.contains_key(&name) {
+                None if mine(self, &name).is_some() => r.added.push(name),
+                None => match self.room_of_names(to.0, 1) {
+                    Err(e) => r.refused.push((name, e.to_string())),
+                    Ok(()) => {
                         self.feed(to, &name, None);
-                        mine.insert(name.clone(), 0);
+                        r.added.push(name);
                     }
-                    r.added.push(name);
-                }
+                },
             }
         }
-        self.send(
-            to.0,
-            Kind::ControlResp,
-            to.1,
-            &[serde_json::to_vec(&r)?.into()],
-        );
+        let r = serde_json::to_vec(&r)?;
+        // (a refusal says more than the name that it is of)
+        ensure!(r.len() < MAX_FRAME_BYTES, "too many names at once");
+        self.send(to.0, Kind::ControlResp, to.1, &[r.into()]);
         Ok(())
     }
 
@@ -2185,7 +2240,7 @@ impl Node {
             ((l.writer.to_string(), l.epoch), first)
         });
         let at: HashMap<_, _> = at.collect();
-        for id in self.by_row.get(&row).cloned().unwrap_or_default() {
+        for id in self.feeds_of(row) {
             if let Some(f) = self.feeds.get_mut(&id).filter(|f| f.behind.is_none()) {
                 f.behind = Some((at.clone(), false));
                 self.behind.push(id);
@@ -2206,34 +2261,8 @@ impl Node {
         let over = self.feeds.values().filter_map(|f| Some((f.to, why(f)?)));
         // (one that is of many streams ends whole: it is one request, with one end)
         let over: BTreeMap<To, _> = over.collect();
-        if over.is_empty() {
-            return;
-        }
-        // (many end at once, and a pass over all for each would hold up the node)
-        let mut rows = HashSet::new();
-        self.feeds.retain(|_, f| {
-            let stays = !over.contains_key(&f.to);
-            if !stays {
-                rows.insert(f.row);
-            }
-            stays
-        });
-        for row in rows {
-            let of = self.by_row.get_mut(&row);
-            if of.is_some_and(|of| {
-                of.retain(|id| self.feeds.contains_key(id));
-                of.is_empty()
-            }) {
-                self.by_row.remove(&row);
-                self.core.watched.remove(&row);
-            }
-        }
-        for t in over.keys().map(|to| to.0).collect::<HashSet<_>>() {
-            if let Some(c) = self.conns.get_mut(&t) {
-                c.feeds.retain(|id| self.feeds.contains_key(id));
-            }
-        }
-        over.into_iter().for_each(|(to, why)| self.error(to, why));
+        over.into_iter()
+            .for_each(|(to, why)| self.end_feed(to, why.into()));
     }
 
     /// A batch readers see now.
@@ -2245,7 +2274,7 @@ impl Node {
             });
             (head.as_ref()).is_some_and(|(log, end)| position(past, log) >= Some(*end))
         };
-        for id in self.by_row.get(&row).cloned().unwrap_or_default() {
+        for id in self.feeds_of(row) {
             let Some(to) = (self.feeds.get(&id))
                 .filter(|f| f.behind.is_none() && (f.past.is_empty() || !read(&f.past)))
                 .map(|f| f.to)
@@ -2265,7 +2294,7 @@ impl Node {
             if c.feeds.is_empty() || !full(self, *t) {
                 continue;
             }
-            for id in &c.feeds {
+            for (.., id) in &c.feeds {
                 let Some(f) = self.feeds.get_mut(id).filter(|f| f.behind.is_none()) else {
                     continue;
                 };
@@ -2375,12 +2404,8 @@ impl Node {
         let Some(c) = self.conns.get(&to.0) else {
             return;
         };
-        let its = |id: &u64| self.feeds.get(id).is_some_and(|f| f.to == to);
-        let (its, rest): (Vec<_>, Vec<_>) = c.feeds.iter().copied().partition(its);
+        let its: Vec<u64> = c.feeds_of(to.1).collect();
         its.into_iter().for_each(|id| self.unfeed(id));
-        if let Some(c) = self.conns.get_mut(&to.0) {
-            c.feeds = rest;
-        }
     }
 
     /// Ends each feed whose streams had more batches come behind gaps since it was opened than

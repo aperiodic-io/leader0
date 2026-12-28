@@ -8,7 +8,7 @@
 //!   once sent, a lost disk's too. A sync is one step, since the engine's loop writes in line:
 //!   nothing it answers for changes while the write is under way (`Core::sync`). An engine that
 //!   syncs beside its loop has to answer for what the write covered, never for what the log has
-//!   by then: that breaks `OneOrder`, and is not modelled here.
+//!   by then: `CellSync` (`cell_sync.rs`) has that one.
 //!   `OneOrder`: no two nodes commit different entries at one place. `NoLostAck`: an acknowledged
 //!   write keeps its place. `NoPhantom`: so does one that was read. `Copies`: an ack for `c` copies
 //!   is on `c` disks, or was on one lost since. `ReadsAcked`: a barrier's reader, and one told it
