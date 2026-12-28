@@ -227,7 +227,7 @@ mod tests {
                 ("export iceberg", export_iceberg::cases().len(), 8),
                 ("traces_reader", traces_reader::cases().len(), 7),
                 ("gate", gate::cases().len(), 9),
-                ("identity", identity::cases().len(), 5),
+                ("identity", identity::cases().len(), 4),
                 ("kafka", kafka::cases().len(), 9),
                 ("livefeed", livefeed::cases().len(), 15),
                 ("livefeed news", livefeed::news_cases().len(), 3),
