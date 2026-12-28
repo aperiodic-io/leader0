@@ -162,9 +162,8 @@ pub struct Shared {
     pub client: leader0_client::Client,
     pub admit: Arc<dyn Admit>,
     pub tenants: Vec<(TokenConfig, Arc<dyn Held>)>,
-    /// `Config::node_tokens`: the clients of the trace router, of share links' reads and of
-    /// the MCP tasks' re-driver, each `client` where the config names no token for it.
-    pub router: leader0_client::Client,
+    /// `Config::node_tokens`: the clients of share links' reads and of the MCP tasks'
+    /// re-driver, each `client` where the config names no token for it.
     pub shares: leader0_client::Client,
     pub redrive: leader0_client::Client,
     /// `Config::forward_tokens`: the clients of the tokens tenants presented.
@@ -214,19 +213,14 @@ impl Shared {
                 connect(cfg, t)
             }
         };
-        let crate::NodeTokens {
-            router,
-            shares,
-            redrive,
-        } = &cfg.node_tokens;
-        let (router, shares, redrive) = (of(router)?, of(shares)?, of(redrive)?);
+        let crate::NodeTokens { shares, redrive } = &cfg.node_tokens;
+        let (shares, redrive) = (of(shares)?, of(redrive)?);
         let forwarded = (cfg.forward_tokens).then(|| {
             let clients = Default::default();
             let cfg = cfg.clone();
             Arc::new(Forwarded { cfg, clients })
         });
         Ok(Shared {
-            router,
             shares,
             redrive,
             forwarded,
@@ -302,7 +296,6 @@ impl Shared {
         Ok(Shared {
             tenants: tokens.iter().map(|t| (t.clone(), held(t))).collect(),
             admit,
-            router: client.clone(),
             shares: client.clone(),
             redrive: client.clone(),
             forwarded: None,

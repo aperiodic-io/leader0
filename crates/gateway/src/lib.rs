@@ -200,10 +200,6 @@ pub struct Config {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeTokens {
-    /// The client a gateway gives the agent trace router (`frames::Shared::router`): it reads
-    /// the route streams and writes its own.
-    #[serde(default)]
-    pub router: Option<String>,
     /// Share links' reads (`share`): a link presents no token of its own.
     #[serde(default)]
     pub shares: Option<String>,

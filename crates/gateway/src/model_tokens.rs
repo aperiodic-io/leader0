@@ -35,7 +35,6 @@ async fn node(acme: &str) -> crate::testkit::Node {
     let tokens = json!([{"token": "acme", "prefixes": [acme]},
            {"token": "bolt", "prefixes": ["bolt/"]},
            {"token": "shares", "prefixes": ["acme/public/"], "write": false},
-           {"token": "router", "prefixes": ["_route/"]},
            {"token": "redrive", "prefixes": ["acme/"]}]);
     let node = one_node().set("tokens", tokens).set("peer_token", "peers");
     node.start().await
@@ -104,7 +103,7 @@ async fn a_forwarded_token_reaches_only_what_the_nodes_let_it() {
 async fn each_job_reaches_the_nodes_with_its_own_token() {
     let node = node("acme/").await;
     let (nodes, seen) = seen_by(node.addr()).await;
-    let jobs = json!({"router": "router", "shares": "shares", "redrive": "redrive"});
+    let jobs = json!({"shares": "shares", "redrive": "redrive"});
     let cfg = config(&nodes, json!({"node_tokens": jobs}));
     let (http, _, shared) = crate::doors(&cfg, DEFAULT_ADMIT, NO_PRODUCTS).unwrap();
     let at = http
@@ -137,10 +136,6 @@ async fn each_job_reaches_the_nodes_with_its_own_token() {
     let mut p = shared.shares.producer("acme/public/p", "w");
     p.send(0, b"", b"written");
     assert!(p.sync().await.is_err(), "the share links' token wrote");
-    assert_eq!(
-        shared.router.streams("_route/").await.unwrap(),
-        Vec::<String>::new()
-    );
     let mut acme = shared.redrive.streams("acme/").await.unwrap();
     acme.sort();
     assert_eq!(acme, ["acme/public/p", "acme/q"]);
@@ -148,7 +143,7 @@ async fn each_job_reaches_the_nodes_with_its_own_token() {
         shared.redrive.streams("bolt/").await.is_err(),
         "the re-driver's token listed bolt/"
     );
-    assert_eq!(*seen.lock().unwrap(), set(&["router", "shares", "redrive", "tok"]));
+    assert_eq!(*seen.lock().unwrap(), set(&["shares", "redrive", "tok"]));
 }
 
 /// Why: a token of `node_tokens` is held to `node_token`'s rules: none is empty, and none is
@@ -162,7 +157,7 @@ fn a_config_whose_node_tokens_would_not_confine_a_job_is_refused() {
             .unwrap_err();
         assert!(format!("{e:#}").contains(why), "{e:#}");
     };
-    for job in ["router", "shares", "redrive"] {
+    for job in ["shares", "redrive"] {
         refused(
             json!({"node_tokens": {job: ""}}),
             "a token of node_tokens is empty",
