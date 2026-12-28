@@ -2,13 +2,11 @@
 # `@community_build` keeps them out of the shards, whose node is the Enterprise one.
 @community @community_build
 Feature: The Community edition is one node that keeps one copy
-  A Community node (`cargo build -p leader0-node --bin leader0-node-single`) runs alone: a
-  config that asks for more copies, peers, the control plane, write caching or what an object
-  store adds in a cluster (a tenant's own destination, the bound after which another node takes
-  over its puts) is refused when the node starts, by the setting's name, saying that the cluster
-  binary is `leader0-node` (Core), before the node writes anything, so the same directory still
-  opens under it. A scoped token is Core's, one node's too. The operator backs a stopped node up to one file and restores it into an empty
-  data directory (the design notes).
+  A node of a cell of one runs alone: a config that asks for what a cell has not (more copies
+  than it has nodes, a tenant's own object store, a takeover bound) is refused when the node
+  starts, by the setting's name, before the node writes anything. A scoped token is taken, one
+  node's too. The operator backs a stopped node up to one file and restores it into an empty
+  data directory.
 
   Scenario Outline: A cell of one node refuses a config that asks for what it has not, before it writes anything
     Given a 1-node cluster with 1 MiB segments
