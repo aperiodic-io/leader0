@@ -58,9 +58,9 @@ const (
 	// (ackLen); 17, a position says the events a reader missed; 18, batch format 4;
 	// 19, a node may say which leader it follows (no client here reads it yet)
 	peerProtocol = 19
-	// the oldest it takes, the first whose batches it reads, as leader0's OLDEST_PEER_PROTOCOL;
-	// one below is refused (ErrOldProtocol)
-	oldestPeerProtocol = 18
+	// the oldest it takes, this one, as leader0's OLDEST_PEER_PROTOCOL; one below is refused
+	// (ErrOldProtocol)
+	oldestPeerProtocol = 19
 
 	// the most appends one AppendMany frame carries, as leader0's MAX_PARTS_PER_FRAME: a node
 	// refuses a frame of more
