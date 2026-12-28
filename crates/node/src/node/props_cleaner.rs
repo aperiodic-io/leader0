@@ -383,61 +383,6 @@ async fn copies_keep_their_place_after_the_streams_retention_is_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_batch_replaced_after_the_cleaner_picked_it_is_not_copied() {
-    // Why: a replacement can land between the cleaner picking a batch and copying it. A copy
-    // of the superseded bytes logged after the replacement would conflict with it on disk:
-    // the next start refuses the log. The copy must take only what is still retained.
-    let d = tempfile::tempdir().unwrap();
-    let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
-    c.segment_size = 64 << 10;
-    c.retention_bytes = Some(4 * (64 << 10));
-    c.streams.insert(
-        "low".into(),
-        StreamConfig {
-            retention_bytes: Some(1 << 20),
-            ..Default::default()
-        },
-    );
-    let node = Node::open(c.clone()).await.unwrap();
-    let log = |stream: &str| LogId {
-        stream: stream.into(),
-        writer: "w".into(),
-        epoch: 1,
-    };
-    let at = |stream: &str, seq: u64, v: u8| {
-        Batch::encode(&log(stream), seq, &[(seq, &[v; 1000][..])]).unwrap()
-    };
-    for seq in 0..5 {
-        assert!(node.append(1, at("low", seq, 1)).await.is_success());
-    }
-    for seq in 0..300 {
-        assert!(node.append(1, at("high", seq, 1)).await.is_success());
-    }
-    node.store.absorb();
-    let base = node.wal.retirable(None, None).0[0].base;
-    let own: Vec<&str> = (node.cfg.streams.keys())
-        .filter(|s| node.retains(s))
-        .map(|s| s.as_str())
-        .collect();
-    let keep = node.store.retained(&[base], &own, 0);
-    assert!(!keep.is_empty());
-    let theirs = Batch::parse(at("low", 0, 2)).unwrap();
-    node.replace_with(&theirs).await.unwrap();
-    node.copy_forward(keep, false).await.unwrap();
-    let id = BatchId {
-        log: log("low"),
-        first_seq: 0,
-    };
-    assert_eq!(
-        node.store.get(&id).map(|b| b.bytes),
-        Some(theirs.bytes.clone())
-    );
-    drop(node);
-    let node = Node::open(c).await.expect("the log reopens");
-    assert_eq!(node.store.get(&id).map(|b| b.bytes), Some(theirs.bytes));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_segment_waiting_to_be_absorbed_does_not_force_a_cut() {
     // Why: the cleaner drops only absorbed segments; a sealed one holding a batch not marked
     // durable yet waits a pass. Its bytes are not what streams retain: counting them against
@@ -670,8 +615,6 @@ enum Op {
     Write(Vec<(usize, usize, usize)>),
     /// a batch logged but not marked durable until the next `Retain`: absorption waits
     Slow,
-    /// a held batch of (stream, writer, which) replaced by other bytes (a majority's)
-    Replace(usize, usize, prop::sample::Index),
     Retain,
     Reopen,
     /// a pass that crashes at a step (a failpoint), then a restart without it
@@ -684,8 +627,6 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
             6 => prop::collection::vec((0usize..4, 0usize..2, 200usize..3000), 1..40)
                 .prop_map(Op::Write),
             1 => Just(Op::Slow),
-            1 => (0usize..4, 0usize..2, any::<prop::sample::Index>())
-                .prop_map(|(s, w, i)| Op::Replace(s, w, i)),
             3 => Just(Op::Retain),
             1 => Just(Op::Reopen),
             1 => any::<prop::sample::Index>().prop_map(Op::Crash),
@@ -785,10 +726,6 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
         let mut slow: Option<(Batch, u64)> = None;
         let mut slow_seq = 0;
         let mut cut = std::collections::BTreeSet::new();
-        // logs with a replacement: its record is later than its neighbours' and so is its
-        // append time, so it may outlive them (Limitation: a replacement does not keep the
-        // batch's age); for those, only that what is served is what was written last
-        let mut replaced = std::collections::BTreeSet::new();
         for op in ops {
             let pass = match op {
                 Op::Write(bs) => {
@@ -818,30 +755,6 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
                         prop_assert!(matches!(node.store.reserve(&b), Reserve::New));
                         let lsn = node.wal.append(b.clone()).await.unwrap();
                         slow = Some((b, lsn));
-                    }
-                    false
-                }
-                Op::Replace(s, w, i) => {
-                    let l = log(s, w);
-                    let of: Vec<usize> = (0..written[s].len())
-                        .filter(|&j| written[s][j].0 == l)
-                        .collect();
-                    if !of.is_empty() {
-                        let j = of[i.index(of.len())];
-                        let (seq, old) = (written[s][j].1, written[s][j].2.len());
-                        // other bytes, as many of them
-                        let size = old - Batch::encode(&l, seq, &[(seq, &[][..])]).unwrap().len();
-                        let theirs =
-                            Batch::encode(&l, seq, &[(seq, &vec![!(seq as u8); size][..])])
-                                .unwrap();
-                        if node
-                            .replace_with(&Batch::parse(theirs.clone()).unwrap())
-                            .await
-                            .is_ok()
-                        {
-                            written[s][j].2 = theirs;
-                            replaced.insert(l);
-                        }
                     }
                     false
                 }
@@ -892,22 +805,7 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
             for (s, w) in written.iter().enumerate() {
                 let got = cursor(&node, names[s]);
                 let (mut held, mut held_bytes) = (0, 0u64);
-                let whole = !replaced.iter().any(|l: &LogId| l.stream == names[s]);
                 for (l, seqs) in &got {
-                    if replaced.contains(l) {
-                        for &seq in seqs {
-                            let id = BatchId {
-                                log: l.clone(),
-                                first_seq: seq,
-                            };
-                            let x = w
-                                .iter()
-                                .find(|x| &x.0 == l && x.1 == seq)
-                                .map(|x| x.2.clone());
-                            prop_assert_eq!(node.store.get(&id).map(|x| x.bytes), x);
-                        }
-                        continue;
-                    }
                     let all = next[l];
                     let first = all - seqs.len() as u64;
                     prop_assert_eq!(
@@ -929,9 +827,6 @@ fn run(caching: bool, doze: bool, classes: bool, ops: Vec<Op>) -> Result<(), Tes
                         .filter(|x| &x.0 == l && x.1 >= first)
                         .map(|x| x.2.len() as u64)
                         .sum::<u64>();
-                }
-                if !whole {
-                    continue;
                 }
                 prop_assert_eq!(
                     node.store.read(names[s], 0, 1 << 20).unwrap().0.len(),

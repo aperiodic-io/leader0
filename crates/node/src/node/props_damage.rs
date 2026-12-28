@@ -275,60 +275,6 @@ async fn a_scrub_alone_says_why_it_restores_no_damaged_batch() {
     assert!(errors[0].contains("no peer holds the bytes"), "{errors:?}");
 }
 
-/// Why: a damaged batch is replaced only by the bytes this node acknowledged (Scrub.tla,
-/// Restore: `same_ident`), logged anew; then it reads, here and after a restart. The
-/// damaged record in the active segment is sealed first, or the next start's recovery of
-/// the log would stop at it. Other bytes under its identity restore nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_batch_is_restored_only_with_the_bytes_this_node_acknowledged() {
-    let d = tempfile::tempdir().unwrap();
-    let node = node(&d).await;
-    // (a sealed segment before the one the damaged batch begins: the active segment is
-    // told from it by where the batch is, not by there being none)
-    let other = LogId {
-        stream: "other".into(),
-        writer: "w".into(),
-        epoch: 1,
-    };
-    let filler = Batch::encode(&other, 0, &[(0, b"filler")]).unwrap();
-    assert!(node.append(1, filler).await.is_success());
-    node.wal.seal_when_ready().await.unwrap();
-    for seq in 0..2 {
-        assert!(node.append(1, batch(seq)).await.is_success());
-    }
-    damage(&d, 0);
-    let (_, damaged) = node.damaged().unwrap();
-    let [(id, lsn)] = &damaged[..] else {
-        panic!("{damaged:?}")
-    };
-    let at = |r: &leader0_storage::Reader| {
-        (r.sealed().iter()).any(|&(base, end)| base <= *lsn && *lsn < end)
-    };
-    assert!(!at(&node.wal.reader), "in the active segment");
-    let log = Batch::parse(batch(0)).unwrap().id.log;
-    let other = Batch::encode(&log, 0, &[(0, b"other bytes")]).unwrap();
-    let other = Batch::parse(other).unwrap();
-    assert!(!node.restore_with(*lsn, other).await.unwrap());
-    assert!(node.store.try_get(id).is_err(), "still damaged");
-    // (a seal takes a spare segment, made in the background: `Wal::seal_when_ready`)
-    while !node.wal.spare_ready() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let ours = Batch::parse(batch(0)).unwrap();
-    assert!(node.restore_with(*lsn, ours).await.unwrap());
-    assert!(at(&node.wal.reader), "sealed first");
-    assert!(node.store.try_get(id).unwrap().is_some());
-    drop(node);
-    let node = self::node(&d).await;
-    for seq in 0..2 {
-        let id = Batch::parse(batch(seq)).unwrap().id;
-        assert!(
-            node.store.try_get(&id).unwrap().is_some(),
-            "{seq} after a restart"
-        );
-    }
-}
-
 /// Why: a feed that met a batch whose record does not read went past it (the codebase
 /// audit of 2026-11-27, finding 1). A feed from a cursor at the start ends with the
 /// error and sends nothing past it: its reader asks again from where it is.

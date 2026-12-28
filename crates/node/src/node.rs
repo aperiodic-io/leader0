@@ -18,9 +18,9 @@ mod listen;
 mod metrics;
 mod ownership;
 mod read;
-mod repair;
 mod retention;
 mod rpc;
+mod scrub;
 mod status;
 mod suspend;
 
