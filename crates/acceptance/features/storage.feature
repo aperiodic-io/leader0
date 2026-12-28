@@ -316,3 +316,62 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And node 0 is started
     Then node 0's last start applied fewer than 3000 log entries past its snapshot
     And every acknowledged batch is readable from node 0
+
+  @community
+  Scenario: A node says at its start that its streams retain most of its cap
+    Expected: what streams retain of a dropped segment is written again, so a node whose
+    streams may retain more than half of its cap would rewrite more than it takes in, and cuts
+    them instead. An operator who sizes it so is told at the start, with the share; one who
+    does not is told nothing.
+    Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where stream "low" retains 3 MiB
+    Then the log of node 0 warns that its streams may retain 75% of its cap
+
+  @community
+  Scenario: A node told to bound its copies copies forward no more than it takes in
+    Expected: what a stream retains in the segments the cap drops is written again, and comes
+    round to be written again. A stream that may retain most of the cap has the node rewrite
+    its log many times over, its appends waiting behind the copies. An operator who sets
+    `copy_ratio` to 1 has the node copy no more than it takes in, and a cap's worth, and cut
+    the stream's oldest batches for the rest.
+    Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 1 MiB segments and 8 MiB retention and:
+      | copy_ratio            | 1                                      |
+      | retention_interval_ms | 20                                     |
+      | streams               | {"slow": {"retention_bytes": 7340032}} |
+    When 2 writers that start 120 times each append, at every start, 40 batches of 16 KiB to stream "fast" and 40 batches of 8192 bytes to stream "slow"
+    Then node 0 has copied forward no more than it took in, and its cap cut stream "slow"
+
+  @community
+  Scenario: A node whose class of streams retains more than its copies allow says so when it first cuts one
+    Expected: what a class of streams retains is not in the config (its streams and their
+    rates are not known at the start), so the start says nothing of it. When the node first
+    cuts a stream of the class short of its retention it says so in its log, once, with the
+    class, and /metrics counts the cuts.
+    Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 1 MiB segments and 8 MiB retention and:
+      | copy_ratio            | 1                                      |
+      | retention_interval_ms | 20                                     |
+      | streams               | {"slo*": {"retention_ms": 2592000000}} |
+    When 2 writers that start 120 times each append, at every start, 40 batches of 16 KiB to stream "fast" and 40 batches of 8192 bytes to stream "slow"
+    Then the log of node 0 has no warning of what its streams retain
+    And node 0 has copied forward no more than it took in, and its cap cut stream "slo*"
+    And the log of node 0 says once that it cut stream "slo*" short of its retention
+
+  @community
+  Scenario: A node whose streams retain more than its copies allow cuts them, with no copy_ratio set
+    Expected: an operator who sets a stream's retention past half of the node's cap and sets
+    no `copy_ratio` is told so at the start, and the node copies forward no more than it takes
+    in, and a cap's worth: it cuts the stream's oldest batches instead, and says so in /metrics.
+    Given a 1-node cluster of nodes limited to 256 MiB of memory each, with 1 MiB segments and 8 MiB retention and:
+      | retention_interval_ms | 20                                     |
+      | streams               | {"slow": {"retention_bytes": 7340032}} |
+    When 2 writers that start 120 times each append, at every start, 40 batches of 16 KiB to stream "fast" and 40 batches of 8192 bytes to stream "slow"
+    Then the log of node 0 warns that its streams may retain 88% of its cap
+    And node 0 has copied forward no more than it took in, and its cap cut stream "slow"
+
+  # Fsync per group (the default), the acks wait for each group's fsync, and a group over
+  # zeros syncs cheaper than one over a fallocated extent, which it converts (-20% on
+  # NVMe): a node whose config does not name the fill zero-fills its spares.
+  @community
+  Scenario: A node that fsyncs every group and whose config does not name the spare fill zero-fills its spares
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 400 batches of 4000 bytes with 1 copy
+    Then node 0's metrics count spare segments written with zeros

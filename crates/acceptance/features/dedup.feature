@@ -362,3 +362,33 @@ Feature: Key-based dedup is the operator's choice
     And the frozen nodes run again
     Then stream "raw" holds 1 event on node 0
     And a consumer of stream "raw" opened while every node is frozen, the nodes running again once it asked each of them, delivers 1 event
+
+  # A copy keeps when it was appended: the rewrite leaves old batches in the log after the id, a
+  # segment of them and more, and the restart reads the window back from before them.
+  @community
+  Scenario: A delete's rewrite of old batches past a dedup key's hides it from no restart within the window
+    Given nodes of the Community edition
+    And a 1-node cluster with 1 MiB segments
+    When the operator sets "dedup_window_ms" to 20000 in node 0's config
+    And the operator sets "delete_within_ms" to 2000 in node 0's config
+    And the operator sets "retention_interval_ms" to 500 in node 0's config
+    And node 0 is killed and restarted
+    And a writer appends 5 batches of 1000 bytes to stream "gone" with 1 copy
+    And a writer appends 30 batches of 100000 bytes to stream "kept" with 1 copy
+    And a writer appends 5 batches of 1000 bytes to stream "gone" with 1 copy
+    And a writer appends 20 batches of 100000 bytes to stream "other" with 1 copy
+    And 21 seconds pass
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
+    And stream "gone" is deleted through node 0
+    And within 10 seconds node 0 has copied 30 batches or more past a delete
+    And node 0 is killed and restarted
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through its first node
+    Then stream "raw" holds 1 event on node 0
+
+  @node
+  Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
+    Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window
+    When the SDK puts key 0 = 10 to stream "state"
+    And the SDK puts key 0 = 20 to stream "state"
+    Then two consumers of stream "state" each deliver 2 events
+    And the SDK reads the newest values of stream "state" as 0 = 20

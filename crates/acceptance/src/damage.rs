@@ -162,3 +162,24 @@ pub async fn not_leading(w: &mut Mesh, i: usize) {
     w.start(i);
     w.wait_ready(i).await;
 }
+
+#[then(
+    regex = r#"^a consumer that seeks to the first batch by time on node (\d+) is refused, saying "([^"]+)"$"#
+)]
+pub async fn seek_refused(w: &mut Mesh, i: usize, why: String) {
+    let e = seek_first(w, i)
+        .await
+        .expect_err("placed past what it was never given");
+    assert!(format!("{e:#}").contains(&why), "{e:#}");
+}
+
+#[then(
+    regex = r"^a consumer that reads from the start on node (\d+) is given an error, not an end$"
+)]
+pub async fn read_refused(w: &mut Mesh, i: usize) {
+    let f = read_start(w, i).await.map(|f| f.body.len());
+    assert!(
+        f.is_err(),
+        "an answer of {f:?} bytes: the consumer takes it for all there is"
+    );
+}
