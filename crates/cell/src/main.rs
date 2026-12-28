@@ -335,6 +335,20 @@ fn run() -> Result<()> {
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Memory that was freed goes back to the system after 10 ms, not mimalloc's second: batches are
+/// allocated by one thread and freed by another, and a second of them is tens of MiB
+/// (`features/memory.feature`, a node of 128 MiB).
+#[allow(unsafe_code)]
+fn purge_soon() {
+    /// `mi_option_purge_delay` of mimalloc.h.
+    const PURGE_DELAY: std::ffi::c_int = 15;
+    unsafe extern "C" {
+        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // SAFETY: sets a number of the allocator that this process links: no pointer.
+    unsafe { mi_option_set(PURGE_DELAY, 10) };
+}
+
 /// As leader0's node has it: on a host that gives them, each 2 MiB that the allocator touched is all in
 /// memory. A kernel without the call keeps its setting.
 #[allow(unsafe_code)]
@@ -346,6 +360,7 @@ fn no_huge_pages() {
 fn main() -> ExitCode {
     // (first: a page that the allocator touched before it is huge for good)
     no_huge_pages();
+    purge_soon();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
