@@ -10,7 +10,7 @@ use std::sync::Once;
 #[derive(Debug, arbitrary::Arbitrary)]
 struct Row {
     name: String,
-    nums: [u64; 4],
+    nums: [u64; 5],
     seg_lid: [u32; 2],
     logs: Vec<(u32, String, [u64; 10], Vec<([u32; 4], [u64; 6])>)>,
     own: Option<([u64; 3], Vec<[u64; 2]>)>,
@@ -106,8 +106,8 @@ fuzz_target!(|input: In| {
     KNOWN.call_once(|| {
         let one = Row {
             name: "s".into(),
-            nums: [0; 4],
-            seg_lid: [0; 2],
+            nums: [0; 5],
+            seg_lid: [0, 1],
             logs: vec![(0, "w".into(), [0; 10], vec![([0; 4], [0; 6])])],
             own: Some(([0; 3], vec![[0; 2]])),
         };
