@@ -406,10 +406,17 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     await c.kill(pref);
     await sleep(200); // (the close seen: an append written in the instant of the kill may have reached it)
     try {
-      await assert.rejects(o.append([{ timeUs: 2n, payload: "b" }]), (e: unknown) => e instanceof ReclaimError || (e instanceof RefusedError && e.reason === "fenced"));
+      // (a cell's next node holds the claim and stores it; one of releases up to 0.10 does not)
+      let stored = 1n;
+      try {
+        assert.equal(await o.append([{ timeUs: 2n, payload: "b" }]), 1n);
+        stored = 2n;
+      } catch (e) {
+        if (!(e instanceof ReclaimError || (e instanceof RefusedError && e.reason === "fenced"))) throw e;
+      }
       const again = await cl.own("ts.own.kill");
-      assert.equal(again.len, 1n);
-      assert.equal(await again.append([{ timeUs: 3n, payload: "c" }]), 1n);
+      assert.equal(again.len, stored);
+      assert.equal(await again.append([{ timeUs: 3n, payload: "c" }]), stored);
     } finally {
       await c.start(pref);
     }

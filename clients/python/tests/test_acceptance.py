@@ -629,9 +629,9 @@ def test_a_claim_waits_out_peers_that_stall_for_a_moment(cluster: Cluster) -> No
 
 
 def test_c17_an_owner_whose_node_was_killed(cluster: Cluster) -> None:
-    """R8: the owner's node killed; its append goes to the next node, which holds no owner of the
-    claim: Reclaim (or Refused, fenced), storing nothing; the owner is not stopped by it; owned
-    again, the next number is 1, and it appends there."""
+    """R8: the owner's node killed; its append goes to the next node. A cell's holds the claim:
+    stored. A node that holds none (releases up to 0.10) answers Reclaim (or Refused, fenced),
+    storing nothing. Owned again, the next number is after what was stored."""
     three(cluster)
 
     async def go() -> None:
@@ -644,11 +644,15 @@ def test_c17_an_owner_whose_node_was_killed(cluster: Cluster) -> None:
             # very instant of a write is a write that may have reached it, OutcomeUnknown: R7)
             await asyncio.sleep(0.2)
             try:
-                with pytest.raises((errors.Reclaim, errors.OwnerRefused)):
-                    await o.append([OwnedEvent(2, b"o1")])
+                stored = 1
+                try:
+                    assert await o.append([OwnedEvent(2, b"o1")]) == 1
+                    stored = 2
+                except (errors.Reclaim, errors.OwnerRefused):
+                    pass
                 o2 = await cl.own("py.c17")
-                assert o2.len == 1
-                assert await o2.append([OwnedEvent(3, b"o2")]) == 1
+                assert o2.len == stored
+                assert await o2.append([OwnedEvent(3, b"o2")]) == stored
             finally:
                 cluster.start(node)
 
