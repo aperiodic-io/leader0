@@ -32,3 +32,13 @@ Feature: A cluster's export: each stream's archiver exports it, and another take
     And writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
     And writers "e" and "f" each append an event with dedup key "t2" to stream "raw"
     And within 60 seconds the export table holds 2 events of stream "raw"
+
+  # A batch past a gap is held unanswered till the gap fills, so no log gets far ahead of itself.
+  @cluster
+  Scenario: In a cell, a writer log held at a gap does not stop the other streams' export
+    Given a 1-node cluster with 1 MiB segments
+    And the operator exports class "edge" of node 0 to a directory every 200 ms
+    And the operator exports class "raw.*" of node 0 to a directory every 200 ms
+    When the writer of stream "edge" sends its batch 5 with 1 copy, and it is not acknowledged yet
+    And a writer appends 20 batches of 100 bytes to stream "raw.trades.binance" with 1 copy
+    Then within 30 seconds the export table holds the writer's 20 events of stream "raw.trades.binance", each once

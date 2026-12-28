@@ -5045,18 +5045,49 @@ pub fn plain(log: &str) -> String {
 /// The lines of the node's last start in its log.
 pub fn last_start(log: &str) -> Vec<&str> {
     let lines: Vec<&str> = log.lines().collect();
-    // (a start's first line of its recovery: its snapshot)
-    let first = |l: &&str| l.contains(" recovered ") && field(l, "phase") == Some("snapshot");
-    let from = lines.iter().rposition(first).unwrap_or(0);
+    // (a start's first line of its recovery: a cell's snapshot, the one-node binary's log
+    // segments)
+    let first = |phase| {
+        let is = |l: &&str| l.contains(" recovered ") && field(l, "phase") == Some(phase);
+        lines.iter().rposition(is)
+    };
+    let from = first("snapshot").or_else(|| first("log segments"));
+    let from = from.unwrap_or(0);
     lines[from..].to_vec()
 }
 
 #[then(regex = r"^node (\d+)'s log says how far each phase of its recovery was$")]
 pub async fn recovery_logged(w: &mut Mesh, i: usize) {
+    let phases = [
+        "log segments",
+        "index replay",
+        "compacted replay",
+        "dedup window",
+    ];
+    let on_the_way = phases_logged(w, i, &phases);
+    // the dedup window's records are all of the log here (written within it): a line of
+    // that phase on the way says so
+    let held = w.status(i).await.unwrap().batches;
+    if let Some(l) = (on_the_way.iter()).find(|l| field(l, "phase") == Some("dedup window")) {
+        assert_eq!(field(l, "unit"), Some("records"), "{l}");
+        assert!(
+            field(l, "total").unwrap().parse::<u64>().unwrap() >= held,
+            "{l}"
+        );
+    }
+}
+
+#[then(regex = r"^node (\d+)'s log says how far each phase of its recovery from its snapshot was$")]
+pub async fn cell_recovery_logged(w: &mut Mesh, i: usize) {
+    phases_logged(w, i, &["snapshot", "log segments", "log replay"]);
+}
+
+/// A line for each of `phases` once it is done, with what it took, and lines on the way, which
+/// are returned.
+fn phases_logged(w: &Mesh, i: usize, phases: &[&str]) -> Vec<String> {
     let log = plain(&w.node_log(i));
     let lines = last_start(&log);
-    // a line a phase once it is done, with what it took
-    for phase in ["snapshot", "log segments", "log replay"] {
+    for &phase in phases {
         let done =
             (lines.iter()).find(|l| l.contains(" recovered ") && field(l, "phase") == Some(phase));
         let done = done.unwrap_or_else(|| panic!("no line of {phase:?} done:\n{log}"));
@@ -5064,9 +5095,10 @@ pub async fn recovery_logged(w: &mut Mesh, i: usize) {
         assert!(n("steps").is_some() && n("ms").is_some(), "{done}");
     }
     // and lines on the way: the phase, how far of how much, and how fast
-    let on_the_way: Vec<_> = lines
+    let on_the_way: Vec<String> = lines
         .iter()
         .filter(|l| l.contains(" recovering "))
+        .map(|l| l.to_string())
         .collect();
     assert!(!on_the_way.is_empty(), "no line on the way:\n{log}");
     for l in &on_the_way {
@@ -5075,6 +5107,7 @@ pub async fn recovery_logged(w: &mut Mesh, i: usize) {
         assert!(field(l, "phase").is_some() && n("per_s").is_some(), "{l}");
         assert!(done <= total, "{l}");
     }
+    on_the_way
 }
 
 #[when(regex = r"^node (\d+) is killed (\d+) times while it starts$")]
@@ -5092,19 +5125,33 @@ pub async fn killed_starting(w: &mut Mesh, i: usize, times: u32) {
 #[then(regex = r"^node (\d+)'s last start replayed the index of fewer than (\d+) records$")]
 pub async fn replayed_fewer(w: &mut Mesh, i: usize, n: u64) {
     let log = plain(&w.node_log(i));
-    let lines = last_start(&log);
-    let steps = |phase| {
-        let is = |l: &&&str| l.contains(" recovered ") && field(l, "phase") == Some(phase);
-        let line = lines.iter().find(is);
-        let line = line.unwrap_or_else(|| panic!("no {phase}:\n{log}"));
-        field(line, "steps").unwrap().parse::<u64>().unwrap()
-    };
-    let (snapshot, replay) = (steps("snapshot"), steps("log replay"));
+    let steps = recovered_steps(&log, "index replay");
+    let held = w.status(i).await.unwrap().batches;
+    assert!(
+        steps < n && n < held,
+        "{steps} records replayed of {held}:\n{log}"
+    );
+}
+
+#[then(regex = r"^node (\d+)'s last start applied fewer than (\d+) log entries past its snapshot$")]
+pub async fn applied_fewer(w: &mut Mesh, i: usize, n: u64) {
+    let log = plain(&w.node_log(i));
+    let snapshot = recovered_steps(&log, "snapshot");
+    let replay = recovered_steps(&log, "log replay");
     let held = w.status(i).await.unwrap().batches;
     assert!(
         snapshot > 0 && replay < n && n < held,
         "{replay} entries replayed past snapshot {snapshot}, of {held} batches:\n{log}"
     );
+}
+
+/// The steps the last start's `phase` took.
+fn recovered_steps(log: &str, phase: &str) -> u64 {
+    let lines = last_start(log);
+    let is = |l: &&&str| l.contains(" recovered ") && field(l, "phase") == Some(phase);
+    let line = lines.iter().find(is);
+    let line = line.unwrap_or_else(|| panic!("no {phase}:\n{log}"));
+    field(line, "steps").unwrap().parse().unwrap()
 }
 
 /// One probe of the node: the status and body, or None while nothing listens.

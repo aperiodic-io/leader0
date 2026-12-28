@@ -163,12 +163,14 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     Then the oldest batch is gone from node 0
     And a reader that stood at the writer's first batch reads its newest 500 batches from node 0
 
-  # A batch past a gap in its writer's log is held, unanswered, and read by no one till the gap fills. An
-  # operator sees such a log, held for longer than `gap_held_ms`, in leader0_logs_held_at_gap.
+  # A cursor reads a writer log only as far as it goes on without a gap, and stops at a gap until
+  # it fills: a writer that left one has its later batches read by no reader. An operator
+  # sees such a log, held at a gap for longer than the node's `gap_held_ms`, in
+  # leader0_logs_held_at_gap, and sees it go once the gap fills.
   @community
   Scenario: A writer log held at a gap for long is counted in the metrics until its gap fills
     Given a 1-node cluster with 1 MiB segments, where a log held at a gap counts after a second
-    When the writer of stream "gapped" sends its batch 5 with 1 copy, and it is not acknowledged yet
+    When a writer of stream "gapped" sends its batch 5 with 1 copy
     Then within 10 seconds node 0's metrics count 1 writer log held at a gap
     When the writer of stream "gapped" sends its batches 0 to 4 late
     Then within 10 seconds node 0's metrics count 0 writer logs held at a gap
@@ -188,19 +190,29 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And a retry of batch 8 of stream "late" is refused by node 0
     And node 0 serves no batch 8 of stream "late"
 
-  # A writer's batches sent out of order: those past a gap are held, across a restart too, and a cursor
-  # reads up to the gap, and past it once it fills.
+  # A writer's batches can land out of order (a repair, a late retry): its batch 9 in a segment
+  # the cap drops, its batches 0 to 8 after it, but for 4, which never reached the node. The node
+  # forgot 9 alone: a cursor reads what it holds of the rest and stops at 4, which a repair then
+  # brings, idle on disk and across a restart too (the log keeps the ranges it dropped).
   @community
-  Scenario: A cursor reads batches sent out of order up to the gap, and past it once it fills
-    Given a 1-node cluster with 1 MiB segments
-    When a writer of stream "late" sends its batch 0 with 1 copy
-    And the writer of stream "late" sends its batches 1 to 3 late
-    And the writer of stream "late" sends its batch 5 with 1 copy, and it is not acknowledged yet
-    Then a cursor reads batches 0 to 3 of stream "late" from node 0
+  Scenario: A cursor reads batches that landed late below the floor
+    Given a 1-node cluster with 1 MiB segments and 4 MiB retention, where idle streams leave RAM
+    When a writer of stream "late" sends its batch 9 with 1 copy
+    And a writer appends 2000 batches of 1000 bytes with 1 copy
+    And the writer of stream "late" sends its batches 0 to 3 late
+    And the writer of stream "late" sends its batches 5 to 8 late
+    And the writer appends 1000 more batches
+    Then node 0 holds every stream but the writer's only on disk
+    When the writer appends 2000 more batches
+    And retention has run on node 0
+    Then the oldest batch is gone from node 0
+    And node 0 serves no batch 9 of stream "late"
+    And a cursor reads batches 0 to 3 of stream "late" from node 0
     When node 0 is killed and restarted
     Then a cursor reads batches 0 to 3 of stream "late" from node 0
     And a repair of batch 4 of stream "late" is acknowledged by node 0
-    And a cursor reads batches 0 to 5 of stream "late" from node 0
+    And a cursor reads batches 0 to 8 of stream "late" from node 0
+    And a retry of batch 9 of stream "late" is refused by node 0
 
   # What a stream with a retention of its own keeps, the cap copies forward from the segments
   # it drops, while the stream is idle on disk as well: a cursor reads all of it, across a
@@ -260,3 +272,47 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And node 0 is killed and restarted
     And a writer appends 400 batches of 4000 bytes with 1 copy
     Then node 0's metrics count spare segments written with zeros
+
+  # A batch past a gap in its writer's log is held, unanswered, and read by no one till the gap fills. An
+  # operator sees such a log, held for longer than `gap_held_ms`, in leader0_logs_held_at_gap.
+  @cluster
+  Scenario: In a cell, a writer log held at a gap for long is counted in the metrics until its gap fills
+    Given a 1-node cluster with 1 MiB segments, where a log held at a gap counts after a second
+    When the writer of stream "gapped" sends its batch 5 with 1 copy, and it is not acknowledged yet
+    Then within 10 seconds node 0's metrics count 1 writer log held at a gap
+    When the writer of stream "gapped" sends its batches 0 to 4 late
+    Then within 10 seconds node 0's metrics count 0 writer logs held at a gap
+
+  # A writer's batches sent out of order: those past a gap are held, across a restart too, and a cursor
+  # reads up to the gap, and past it once it fills.
+  @cluster
+  Scenario: In a cell, a cursor reads batches sent out of order up to the gap, and past it once it fills
+    Given a 1-node cluster with 1 MiB segments
+    When a writer of stream "late" sends its batch 0 with 1 copy
+    And the writer of stream "late" sends its batches 1 to 3 late
+    And the writer of stream "late" sends its batch 5 with 1 copy, and it is not acknowledged yet
+    Then a cursor reads batches 0 to 3 of stream "late" from node 0
+    When node 0 is killed and restarted
+    Then a cursor reads batches 0 to 3 of stream "late" from node 0
+    And a repair of batch 4 of stream "late" is acknowledged by node 0
+    And a cursor reads batches 0 to 5 of stream "late" from node 0
+
+  @cluster
+  Scenario: A cell's node says how far each phase of its recovery from its snapshot is
+    Given a 1-node cluster with 1 MiB segments
+    When 4 writers each append 1500 batches of 2000 bytes with 1 copies
+    And the nodes log how far their recovery is every 1 ms
+    And node 0 is killed and restarted
+    Then node 0's log says how far each phase of its recovery from its snapshot was
+    And every acknowledged batch is readable from node 0
+
+  @cluster
+  Scenario: A cell's node killed while it starts recovers from its snapshot, not from the start of its log
+    Given a 1-node cluster with 1 MiB segments
+    When 4 writers each append 1500 batches of 2000 bytes with 1 copies
+    And retention has run on node 0
+    And the nodes log how far their recovery is every 1000 ms
+    And node 0 is killed 6 times while it starts
+    And node 0 is started
+    Then node 0's last start applied fewer than 3000 log entries past its snapshot
+    And every acknowledged batch is readable from node 0
