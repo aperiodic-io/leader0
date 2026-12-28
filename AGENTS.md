@@ -101,7 +101,7 @@ in the pull request.
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
-| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cluster -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) and runs every row; `--shard k/n` runs a part of them |
+| Wall-clock perf gate | `python3 bench/perf-gate/test_gate.py`, then `python3 bench/perf-gate/gate.py --base <dir> --head <dir>`: each dir holds `leader0-node`, `leader0-bench` (`cargo build --release -p leader0-cell -p leader0-bench`), `throughput` (`cargo build --release -p leader0-storage --example throughput`) and `go-sdk.test` (`go test -c` in `clients/go`); CI's `perf-gate` job builds both sides (the merge base's kept per base) and runs every row; `--shard k/n` runs a part of them |
 | Mutants of a diff | `scripts/mutants.sh` (in a worktree of its own; result in `./mutants.out`; the tests' fsync is a no-op, `LEADER0_MUTANTS_SYNC=1` keeps it) |
 | Several pull requests merged as one | `scripts/train-check.sh <pr>...` (merges them onto main in order in a worktree of its own, compiles, runs the unit tests and the scenarios they reach, and names the first that breaks the rest) |
 | Whether a pull request's CI is still good after a merge of main | `scripts/green-since.sh <pr>` (its last green head, and whether main alone came in since; needs `gh`) |
@@ -148,7 +148,8 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/router` | the agent trace router: a tenant's spans delivered to its OTLP/HTTP destinations (a library: a gateway starts it) |
 | `crates/cli` | the `leader0` command: the HTTP door from a shell |
 | `crates/acceptance` | `leader0-acceptance`: the acceptance suite: its scenarios (`features/`), their runner, World and steps; no dependency on `leader0-cluster` |
-| `crates/cluster` | `leader0-cluster`: replication, repair, placement, moves, the Raft control plane, the archive, and the clustered `leader0-node` |
+| `crates/cell` | `leader0-cell`: the engine of one replicated log, and its binary `leader0-node` |
+| `crates/cluster` | `leader0-cluster`: the engine of releases up to 0.10 (its node is `leader0-node-mesh`), to be deleted: replication, repair, placement, moves, the Raft control plane, the archive |
 | `crates/testkit` | `leader0-testkit`: a node process for a test of what stands in front of the nodes, which links none |
 | `crates/acceptance-agents` | the agents' acceptance scenarios (`features/cluster`: the ones of several nodes), on that World and its steps |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |

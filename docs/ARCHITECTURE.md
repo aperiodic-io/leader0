@@ -1,5 +1,28 @@
 # Architecture and guarantees
 
+## The engine: a cell, one replicated log
+
+`leader0-node` (`crates/cell`) runs a **cell**: one node or three that keep one log, ordered by
+Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
+
+* Every append, delete, owner's claim, commit of a position and drop of old data is an entry of the
+  log. An entry is acknowledged once a majority has it on stable storage (`fdatasync`); an fsync
+  error is fatal. The log is also where the batches are kept, written once, in `entries/`.
+* Any node takes a request. An append goes on to the leader; a node answers a read from what it has
+  applied, having asked the leader where the log ends. A node without word of a majority refuses
+  writes, and after a few seconds reads too.
+* Each node makes indexes and snapshots of the log on its own (`seg`), and drops segments as
+  retention lets it; what a stream still keeps is copied to a file first. A node that lost its disk,
+  or fell behind what the log still has, copies a peer's files (`copy`).
+* One thread polls the sockets and orders; the log is written and reads are served beside it.
+* A leader's death stops writes for an election. Clients send their batches again, and each is
+  stored once.
+
+The sections below were written for the engine of releases up to 0.10 (`crates/cluster`), which any
+node of a cluster of up to 128 takes writes on. Where they say otherwise than the section above, of
+who orders, how many copies a stream has, repair, placement, moves, the control plane's voters or
+the files on a node's disk, the section above holds for this release.
+
 ## The idea in one paragraph
 
 Apache Iggy 0.10 replicates every partition with Viewstamped Replication
