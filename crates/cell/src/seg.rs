@@ -1866,10 +1866,10 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn a_row_is_read_or_refused() {
-        let mut b: [u8; 42] = kani::any();
+        let mut b: [u8; 50] = kani::any();
         // (the name's length, the count of logs, and whether it is owned)
         b[1..5].copy_from_slice(&0u32.to_le_bytes());
-        b[37..42].copy_from_slice(&[0; 5]);
-        let _ = get_row(&b, kani::any());
+        b[45..50].copy_from_slice(&[0; 5]);
+        kani::cover!(get_row(&b, kani::any()).is_ok(), "a row is read");
     }
 }

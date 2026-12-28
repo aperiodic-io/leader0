@@ -206,7 +206,7 @@ cargo run --release --locked -p leader0-models -- pr       # all 610 PR model co
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
-# also: -p leader0-wire, "leader0-kafka -Z stubbing",
+# also: -p leader0-wire, "leader0-kafka -Z stubbing", "leader0-cell --lib -Z stubbing",
 # "leader0-node --lib --features export", "leader0-object --lib", and the products' (ci.yml's `kani` matrix)
 ```
 

@@ -164,6 +164,7 @@ jobs:
           - { name: kafka, crates: "leader0-kafka -Z stubbing" }
           - { name: "storage, node", crates: "leader0-storage -Z stubbing;leader0-node --lib --features export" }
           - { name: "otlp, wire", crates: "leader0-otlp --lib;leader0-wire;leader0-object --lib" }
+          - { name: cell, crates: "leader0-cell --lib -Z stubbing" }
     name: kani (${{ matrix.name }})
     env: { KANI: 0.68.0, CRATES: "${{ matrix.crates }}" }
     steps:
