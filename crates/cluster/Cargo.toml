@@ -87,6 +87,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 name = "gate"
 harness = false
 
+# The mesh's node, till the mesh is deleted: `leader0-node` is the engine's (crates/cell).
+[[bin]]
+name = "leader0-node-mesh"
+path = "src/bin/leader0-node.rs"
+
 # (no tests of their own: a test target would link the whole node again)
 [[bin]]
 name = "leader0-node-core-agents"

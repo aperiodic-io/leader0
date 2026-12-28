@@ -94,7 +94,7 @@ def wait_port(port, timeout=120):
     raise RuntimeError(f"port {port} not ready")
 
 
-def mesh(bindir, work, port, flush_ms=0, producers=6, single=False, bench=None, burst=0, follow=0, runtime=(),
+def mesh(bindir, work, port, flush_ms=0, producers=6, single=False, bench=None, burst=0, follow=0,
          batch=0, catchup=False, latency=False):
     """A 3-node mesh's acked msg/s at 2 copies. `flush_ms` > 0: write caching (`flush_delay_ms`),
     acked once written on 2 nodes, the fsync deferred: the peer link's rate, not the disk's, is
@@ -107,9 +107,6 @@ def mesh(bindir, work, port, flush_ms=0, producers=6, single=False, bench=None, 
     (no SDK, so no coalescing: every batch is one on the wire). `follow`: one record a batch from the bench's own writers (no SDK to merge them)
     over that many streams, and one feed of them all (`--follow`: the SDKs' Follow). `bench`: the
     directory of the leader0-bench to drive it with (default `bindir`'s).
-    The nodes run the runtime `serve` gives by default (`current-thread`), as operators run them;
-    `runtime`: other `serve` flags (`--runtime multi-thread`). Before, `--threads 1` here ran
-    every row on the multi-thread scheduler with one worker: a runtime no default gives.
     `catchup`: a backlog of 3 streams written first (5 s of batches of 100), then 10 live feeds of
     them with a reader replaying them from their start and a slow feed beside them. `latency`:
     the bench's writers report their acks' p50 and p99 (`ack_p50_us`, `ack_p99_us`)."""
@@ -128,7 +125,7 @@ def mesh(bindir, work, port, flush_ms=0, producers=6, single=False, bench=None, 
             json.dump(cfg, open(path, "w"))
         for i in range(3):
             log = open(f"{d}/n{i}.log", "w")
-            procs.append(subprocess.Popen([f"{bindir}/leader0-node", "serve", "--config", f"{d}/node-{i}.json", *runtime],
+            procs.append(subprocess.Popen([f"{bindir}/leader0-node", "serve", "--config", f"{d}/node-{i}.json"],
                                           stdout=subprocess.DEVNULL, stderr=log))
         for i in range(3):
             wait_port(port + i)
@@ -372,12 +369,6 @@ def main():
               # its 0 was 0.79-0.91 pair by pair, 0.874 best and 0.903 pairs; identical builds
               # 0.964 on both at their worst: fails at 8% worse, test_gate.py holds both)
               ("mesh write-caching-2 node CPU us/msg (lower is better)", 0.08, True)]),
-        # the same on `--runtime multi-thread` (all cores), the option an operator sets for peak
-        # throughput: it must not become a trap (multi-thread runs
-        # lost to current-thread under small batches)
-        (lambda b, k: (mesh(b, work, 18000 + 10 * k, flush_ms=100, producers=128,
-                            runtime=("--runtime", "multi-thread"))["msgs_per_sec"],),
-         [("mesh write-caching-2 msg/s, --runtime multi-thread (128 producers)", a.threshold, False)]),
         # one record a batch through the SDK's window, as a feed handler sends each message as it
         # comes: one writer log alone (its window over the round trip), and 16 of them (the nodes'
         # cost of a batch)

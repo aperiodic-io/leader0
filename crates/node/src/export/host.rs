@@ -1,6 +1,6 @@
 //! What the export asks of the node it runs in: its config's classes, the delete floors, the logs
 //! and what is durable of them, and the database its dedup ids are kept in. A node answers from its
-//! own WAL and store (`LocalNode`); another engine from what it has (a cell's, leader0-cell).
+//! own WAL and store (`LocalNode`); another engine from what it has (a cell's, leader0-cell's).
 
 use crate::addon::Addon;
 use crate::node::{LocalNode, StreamConfig};

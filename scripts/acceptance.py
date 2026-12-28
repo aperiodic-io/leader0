@@ -33,15 +33,15 @@ SUITES = {
 }
 BUILDS = {
     "node": ["-p", "leader0-node", "--features", "enterprise,export,test-util", "--bin", "leader0-node-single", "--bin", "leader0-export-compactor"],
-    "cluster": ["-p", "leader0-cluster", "--features", "leader0-node/test-util", "--bin", "leader0-node"],
-    "agents": ["-p", "leader0-cluster", "--features", "agents", "--bin", "leader0-node-core-agents"],
+    "cluster": ["-p", "leader0-cell", "--bin", "leader0-node"],
+    "agents": ["-p", "leader0-cluster", "--features", "agents", "--bin", "leader0-node-core-agents", "--bin", "leader0-node-mesh"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
-NODES = ("crates/storage/", "crates/node/", "crates/wire/", "crates/object/", "crates/cluster/src/", "crates/acceptance/")
+NODES = ("crates/cell/", "crates/storage/", "crates/node/", "crates/wire/", "crates/object/", "crates/cluster/src/", "crates/acceptance/")
 # Under every scenario, so a change of one reaches them all: what the steps and the nodes talk by
 UNDER = ("crates/wire/src/", "clients/rust/src/")
 # (words of a path that say nothing of what it does)
-PLAIN = {"src", "crates", "clients", "tests", "acceptance", "features", "node", "cluster", "leader0", "lib", "mod", "main", "model", "props", "test", "one", "single", "core", "community", "large", "stress", "nightly", "fault"}
+PLAIN = {"cell", "src", "crates", "clients", "tests", "acceptance", "features", "node", "cluster", "leader0", "lib", "mod", "main", "model", "props", "test", "one", "single", "core", "community", "large", "stress", "nightly", "fault"}
 # What the agents' scenarios import, pinned and hashed whole: they run the SDKs and other tools'
 # clients against the gateway (the OpenTelemetry SDK, what docs/QUERY-TRACES.md's examples import,
 # the A2A SDK, the OpenAI and Claude Agent SDKs, LangGraph, and docs/OTLP.md's LangSmith and
@@ -194,9 +194,8 @@ def test():
     assert len(tags(SUITES["agents"][2][0][1], [AGENTS + "otlp.feature"])) == 1
     # no suite is of a node's crate, so none builds the node it runs against: BUILDS does, for each
     assert set(BUILDS) == set(SUITES)
-    # the cluster's node has leader0-node's hooks, not the cluster crate's own: with those its
-    # archive waits for a store for ever, and no scenario would miss its `timeout_ms`
-    assert "test-util" not in BUILDS["cluster"] and "leader0-node/test-util" in BUILDS["cluster"]
+    # `leader0-node` is the engine's, and the mesh's is beside the agents' for the build without them
+    assert BUILDS["cluster"][1] == "leader0-cell" and "leader0-node-mesh" in BUILDS["agents"]
     # the power cuts run in both suites, and for a change of the log before CI's
     cuts = CORE + "lostwrites.feature"
     assert not any("not @lostwrites" in tags for s in SUITES.values() for _, tags in s[2])

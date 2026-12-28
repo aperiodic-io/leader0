@@ -17,7 +17,7 @@ impl Drop for Running {
 
 /// One node on `port`, metrics on the next, its config changed by `with`.
 fn node(dir: &Path, port: u16, with: impl Fn(&mut serde_json::Value)) -> Running {
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let mut init = Command::new(bin);
     init.args(["init", "--nodes", "1", "--base-port", &port.to_string()]);
     // (a node takes no write on a disk with less free than some segments)
@@ -96,7 +96,7 @@ async fn a_node_that_starts_shows_nothing_till_it_asked_the_leader() {
     let base = common::ports(2);
     use leader0_wire::proto::*;
     let dir = tempfile::tempdir().unwrap();
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let mut init = Command::new(bin);
     init.args(["init", "--nodes", "3", "--base-port", &base.to_string()]);
     // (a node takes no write with less free than six segments)
@@ -309,7 +309,7 @@ async fn three_nodes_drop_by_age_by_each_others_clocks() {
     let base = common::ports(2);
     use leader0_wire::proto::{AckStatus, Batch, Kind, LogId, encode_append, parse_frame_ack};
     let dir = tempfile::tempdir().unwrap();
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let mut init = Command::new(bin);
     init.args(["init", "--nodes", "3", "--base-port", &base.to_string()]);
     init.args(["--segment-mb", "1", "--dir"]).arg(dir.path());
@@ -386,7 +386,7 @@ async fn an_event_goes_from_the_disks_of_a_cell_that_nobody_writes_to_again() {
     let base = common::ports(2);
     use leader0_wire::proto::{AckStatus, Batch, Kind, LogId, encode_append, parse_frame_ack};
     let dir = tempfile::tempdir().unwrap();
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let mut init = Command::new(bin);
     init.args(["init", "--nodes", "3", "--base-port", &base.to_string()]);
     init.args(["--segment-mb", "4", "--dir"]).arg(dir.path());
@@ -858,7 +858,7 @@ async fn a_writer_stuck_at_a_gap_past_retention_goes_on_once_it_is_filled() {
 async fn a_cell_goes_on_from_one_disk_on_the_operator_s_word() {
     let base = common::ports(2);
     use leader0_wire::proto::{AckStatus, Batch, Kind, LogId, encode_append, parse_frame_ack};
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let dir = tempfile::tempdir().unwrap();
     let mut init = Command::new(bin);
     let of = [
@@ -948,7 +948,7 @@ async fn a_cell_goes_on_from_one_disk_on_the_operator_s_word() {
 async fn a_cell_made_again_acknowledges_nothing_past_what_it_lost() {
     let base = common::ports(2);
     use leader0_wire::proto::*;
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let dir = tempfile::tempdir().unwrap();
     let (data, behind) = (dir.path().join("n0"), dir.path().join("behind"));
     let config = dir.path().join("node-0.json");
@@ -1151,7 +1151,7 @@ async fn a_killed_leader_stops_the_cell_for_a_moment_only() {
         true => tempfile::tempdir_in(shm).unwrap(),
         false => tempfile::tempdir().unwrap(),
     };
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let mut init = Command::new(bin);
     init.args(["init", "--base-port", &port.to_string()]);
     init.args(["--segment-mb", "16", "--dir"]).arg(dir.path());
@@ -1243,7 +1243,7 @@ async fn a_killed_leader_stops_the_cell_for_a_moment_only() {
 fn init_with_hosts_gives_each_node_its_own_address() {
     let dir = tempfile::tempdir().unwrap();
     let init = |more: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_leader0-cell"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leader0-node"))
             .args(["init", "--base-port", "7000", "--dir"])
             .arg(dir.path())
             .args(more)
@@ -1292,7 +1292,7 @@ fn the_clients_token_of_an_inited_cell_makes_no_peer() {
     let base = common::ports(2);
     use leader0_wire::proto::{Hello, Kind, PEER_PROTOCOL};
     let dir = tempfile::tempdir().unwrap();
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let init = Command::new(bin)
         .args([
             "init",
@@ -1361,7 +1361,7 @@ fn the_clients_token_of_an_inited_cell_makes_no_peer() {
 fn init_writes_an_age_limit() {
     let init = |more: &[&str]| {
         let dir = tempfile::tempdir().unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_leader0-cell"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leader0-node"))
             .args(["init", "--dir"])
             .arg(dir.path())
             .args(more)
@@ -1390,7 +1390,7 @@ fn init_writes_an_age_limit() {
 #[test]
 fn init_writes_the_data_directory_and_the_metrics_port_it_is_told() {
     let dir = tempfile::tempdir().unwrap();
-    let init = Command::new(env!("CARGO_BIN_EXE_leader0-cell"))
+    let init = Command::new(env!("CARGO_BIN_EXE_leader0-node"))
         .args(["init", "--hosts", "a,b,c", "--data-dir", "/var/lib/leader0"])
         .args(["--metrics-port", "9100", "--dir"])
         .arg(dir.path())
@@ -1405,7 +1405,7 @@ fn init_writes_the_data_directory_and_the_metrics_port_it_is_told() {
     }
     // (and serves none that was not asked for: it has no token)
     let dir = tempfile::tempdir().unwrap();
-    let init = Command::new(env!("CARGO_BIN_EXE_leader0-cell"))
+    let init = Command::new(env!("CARGO_BIN_EXE_leader0-node"))
         .args(["init", "--dir"])
         .arg(dir.path())
         .status()
@@ -1421,7 +1421,7 @@ fn init_writes_the_data_directory_and_the_metrics_port_it_is_told() {
 #[test]
 fn a_command_that_a_cell_has_none_of_says_why() {
     let says = |what: &str| {
-        let bin = env!("CARGO_BIN_EXE_leader0-cell");
+        let bin = env!("CARGO_BIN_EXE_leader0-node");
         let out = Command::new(bin).arg(what).output().unwrap();
         let all = [out.stdout, out.stderr].concat();
         (out.status.success(), String::from_utf8(all).unwrap())
@@ -1430,6 +1430,30 @@ fn a_command_that_a_cell_has_none_of_says_why() {
     assert!(ok && version.starts_with("leader0"), "{version}");
     let (ok, why) = says("place");
     assert!(!ok && why.contains("no place in a cell: "), "{why}");
+    // a flag of the mesh's is not taken without a word
+    let serve = |more: &[&str]| {
+        let bin = env!("CARGO_BIN_EXE_leader0-node");
+        let dir = tempfile::tempdir().unwrap();
+        let init = Command::new(bin)
+            .args(["init", "--dir"])
+            .arg(dir.path())
+            .status();
+        assert!(init.unwrap().success());
+        let out = Command::new(bin)
+            .args(["serve", "--config"])
+            .arg(dir.path().join("node-0.json"))
+            .args(more)
+            .env("HOSTNAME", "leader0-9")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let why = serve(&["--force"]);
+    assert!(why.contains("--force: not taken"), "{why}");
+    // (a StatefulSet's pod is the node its name ends in)
+    let why = serve(&["--member-from-hostname"]);
+    assert!(why.contains("node 9 is not in the peer list"), "{why}");
     let (ok, usage) = says("plaice");
     assert!(!ok && usage.contains("leader0-node init"), "{usage}");
 }

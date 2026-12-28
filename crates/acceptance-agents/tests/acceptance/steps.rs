@@ -360,7 +360,7 @@ pub async fn v1_refused_by_node(w: &mut Mesh, n: u64, stream: String) {
     assert!(e.contains("version 1"), "{e}");
 }
 
-/// The nodes start on the build without the addon, Core's own `leader0-node` beside this one's
+/// The nodes start on the build without the addon, `leader0-node-mesh` beside this one's
 /// (features/no-agents.feature).
 #[given(regex = r"^nodes of the build without agents$")]
 pub async fn without_agents(w: &mut Mesh) {

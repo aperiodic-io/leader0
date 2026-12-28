@@ -120,9 +120,9 @@ pub fn node_bin() -> &'static Path {
     &BIN
 }
 
-/// The `leader0-node` built beside this suite, next to `Suite::core_node`.
+/// The node built beside this suite: `Suite::core_node`.
 pub fn built_node() -> PathBuf {
-    suite().core_node.with_file_name("leader0-node")
+    suite().core_node.clone()
 }
 
 /// The service gateway's binary: `LEADER0_GATEWAY_BIN`, else `leader0-gateway` beside the node's.
@@ -486,8 +486,18 @@ impl Mesh {
         out
     }
 
+    /// Where node `i` keeps its log: a cell's `entries`, the mesh's and the one-node binary's
+    /// `log`.
+    pub fn log_dir(&self, i: usize) -> PathBuf {
+        let data = self.root().join(format!("n{i}"));
+        match data.join("entries") {
+            cell if cell.is_dir() => cell,
+            _ => data.join("log"),
+        }
+    }
+
     pub fn active_segment(&self, i: usize) -> PathBuf {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(self.root().join(format!("n{i}/log")))
+        let mut v: Vec<PathBuf> = std::fs::read_dir(self.log_dir(i))
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| {
@@ -1387,7 +1397,7 @@ pub async fn sigterm(w: &mut Mesh, _who: String, node: String, secs: u64) {
 )]
 pub async fn sigterm_in_recovery(w: &mut Mesh, i: usize, secs: u64) {
     use std::os::unix::fs::OpenOptionsExt;
-    let manifest = w.root().join(format!("n{i}/log/MANIFEST"));
+    let manifest = w.log_dir(i).join("MANIFEST");
     let aside = manifest.with_extension("aside");
     std::fs::rename(&manifest, &aside).unwrap();
     assert!(
@@ -1436,7 +1446,7 @@ pub async fn append_more_within(w: &mut Mesh, n: u64, secs: u64) {
 #[then(regex = r"^node (\d+) has rolled past the segment whose index write is held$")]
 pub async fn rolled_past_held(w: &mut Mesh, i: usize) {
     use std::os::unix::fs::FileTypeExt;
-    let dir = w.root().join(format!("n{i}/log"));
+    let dir = w.log_dir(i);
     let held: Vec<PathBuf> = (std::fs::read_dir(&dir).unwrap())
         .map(|e| e.unwrap().path())
         .filter(|p| p.to_string_lossy().ends_with(".idx.tmp"))
@@ -1504,7 +1514,7 @@ pub async fn damage(w: &mut Mesh, i: usize) {
 
 /// Node `i`'s segment files, oldest first.
 pub fn segments(w: &Mesh, i: usize) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(w.root().join(format!("n{i}/log")))
+    let mut v: Vec<PathBuf> = std::fs::read_dir(w.log_dir(i))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| {
@@ -2578,7 +2588,7 @@ pub async fn holds_exactly(w: &mut Mesh, i: usize, n: String) {
 pub async fn damage_first(w: &mut Mesh, stream: String, i: usize) {
     let ws = w.writers.iter().rev().find(|x| x.stream == stream).unwrap();
     let want = payload(&ws.name, 0, ws.size);
-    let dir = w.root().join(format!("n{i}/log"));
+    let dir = w.log_dir(i);
     for e in std::fs::read_dir(&dir).unwrap() {
         let p = e.unwrap().path();
         let name = p.file_name().unwrap().to_string_lossy().to_string();
@@ -2740,7 +2750,7 @@ pub async fn second_on_one_directory(w: &mut Mesh, i: usize, secs: u64, msg: Str
     regex = r"^node (\d+)'s (MANIFEST|first segment) is rewritten as format (\d+), under a valid checksum$"
 )]
 pub async fn rewrite_format(w: &mut Mesh, i: usize, file: String, version: u32) {
-    let dir = w.root().join(format!("n{i}/log"));
+    let dir = w.log_dir(i);
     let (path, at) = match file.as_str() {
         "MANIFEST" => (dir.join("MANIFEST"), vec![0, 64 << 10]),
         _ => (dir.join(format!("seg-{:016}.log", 1)), vec![0]),
@@ -2769,7 +2779,7 @@ pub async fn rewrite_format(w: &mut Mesh, i: usize, file: String, version: u32) 
     regex = r"^node (\d+)'s MANIFEST lists its first two segments the other way round, under a valid checksum$"
 )]
 pub async fn swap_manifest_segments(w: &mut Mesh, i: usize) {
-    let path = w.root().join(format!("n{i}/log/MANIFEST"));
+    let path = w.log_dir(i).join("MANIFEST");
     let mut b = std::fs::read(&path).unwrap();
     for o in [0, 64 << 10] {
         let n = u32::from_le_bytes(b[o + 16..o + 20].try_into().unwrap()) as usize;

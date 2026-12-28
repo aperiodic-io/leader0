@@ -28,7 +28,7 @@ impl Drop for Node {
 
 /// A cell of one node, which takes writes by itself.
 fn node(dir: &Path, port: u16) -> Node {
-    let bin = env!("CARGO_BIN_EXE_leader0-cell");
+    let bin = env!("CARGO_BIN_EXE_leader0-node");
     let init = Command::new(bin)
         .args(["init", "--nodes", "1", "--segment-mb", "16", "--base-port"])
         .arg(port.to_string())

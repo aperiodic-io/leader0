@@ -6,7 +6,7 @@ use leader0_cell::mover::Cell;
 use leader0_cell::node::Stop;
 use leader0_cell::restore::Says;
 use leader0_cell::tls;
-use leader0_node::node::{NodeConfig, PeerConfig, copies_of, volume};
+use leader0_node::node::{NodeConfig, PeerConfig, copies_of, ordinal, volume};
 use leader0_wire::serve::{TlsConfig, private_dir, private_file};
 use leader0_wire::transport::Addr;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ const USAGE: &str = "leader0-node init --dir D [--nodes 3 | --hosts a,b,c] [--ba
 [--data-dir D (with --hosts)] [--metrics-port P] [--tls D]\n\
 (--tls: every node serves TLS, with D/node.pem, D/node.key and D/ca.pem on its own machine)\n\
 (--hosts: each node at its own name or address, all on --base-port, listening on every interface)\n\
-leader0-node serve --config F\n\
+leader0-node serve --config F [--member-from-hostname]\n\
 leader0-node check --config F  (this node stopped: whether this build reads its files; serves nothing)\n\
 leader0-node form --config F   (this node stopped, the others' disks lost: its disk alone is the cell)\n\
 leader0-node status|streams|owner|stored|read|demo|repair|scrub|suspend|resume --cluster F \n\
@@ -180,6 +180,30 @@ fn config(args: &[String]) -> Result<NodeConfig> {
     NodeConfig::parse(&text)
 }
 
+/// The config of `serve`, whose other words are taken or refused by name.
+fn serve_config(args: &[String]) -> Result<NodeConfig> {
+    let mut words = args.iter().skip(1);
+    let mut member = false;
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--config" => _ = words.next(),
+            "--member-from-hostname" => member = true,
+            // (of the mesh's node: a node here is one thread)
+            "--threads" | "--runtime" => {
+                words.next();
+                eprintln!("{word} does nothing: a node is one thread");
+            }
+            _ => bail!("{word}: not taken\n{USAGE}"),
+        }
+    }
+    let cfg = config(args)?;
+    if !member {
+        return Ok(cfg);
+    }
+    let host = std::env::var("HOSTNAME").context("HOSTNAME")?;
+    cfg.for_member(ordinal(&host)?)
+}
+
 /// `node::run`, till a SIGTERM.
 fn serve(mut cfg: NodeConfig, term: &leader0_node::sigterm::Stop) -> Result<Option<anyhow::Error>> {
     let deadline = Duration::from_millis(cfg.drain_timeout_ms);
@@ -315,10 +339,11 @@ fn run() -> Result<()> {
         }
         Some("restore") => restore(&args),
         Some("serve") => {
+            let cfg = serve_config(&args)?;
             says();
             // (before any other thread starts)
             let term = leader0_node::sigterm::watch();
-            if let Some(e) = serve(config(&args)?, &term)? {
+            if let Some(e) = serve(cfg, &term)? {
                 eprintln!("the node's storage failed: {e:#}");
                 std::process::exit(70);
             }

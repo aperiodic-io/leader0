@@ -1,4 +1,4 @@
-//! `leader0-cell restore`: what a lost cell's archive has, into a cell with nothing in it
+//! `leader0-node restore`: what a lost cell's archive has, into a cell with nothing in it
 //! (`CellRestore`). It is a move with no
 //! source, of the tenant with no name whose one prefix is empty: `Hold`, the batches, the rows,
 //! `Open`. A run that dies is run again, and sends what the cell does not have yet.

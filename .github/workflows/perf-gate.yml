@@ -6,7 +6,7 @@ run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
     # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
-    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cluster/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cluster/**", "crates/cell/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
@@ -62,11 +62,14 @@ jobs:
             # (the node and the bench in one build, as AGENTS.md has it: apart, the bench built the
             # node's crates again for its own features. A merge base from before the bench has
             # none: the gate runs it with the head's)
+            # (a merge base from before the engine builds the node from the cluster crate)
+            node=leader0-cell
+            [ -d crates/cell ] || node=leader0-cluster
             if [ -d crates/bench ]; then
-              cargo build --release --locked -p leader0-cluster -p leader0-bench --bin leader0-node --bin leader0-bench
+              cargo build --release --locked -p "$node" -p leader0-bench --bin leader0-node --bin leader0-bench
               cp target/release/leader0-bench "$1"/
             else
-              cargo build --release --locked -p leader0-cluster --bin leader0-node
+              cargo build --release --locked -p "$node" --bin leader0-node
             fi
             # (apart: an example's build takes the dev-dependencies, the node's test hooks with them)
             cargo build --release --locked -p leader0-storage --example throughput

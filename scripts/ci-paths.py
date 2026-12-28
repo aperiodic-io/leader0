@@ -141,7 +141,7 @@ def closure(roots, dev=(), optional=False):
 def measured():
     """The directories of the crates in the perf gate's binaries: leader0-node and leader0-bench,
     and leader0-storage's example, which its dev-dependencies are built for too."""
-    return closure(["leader0-cluster", "leader0-bench", "leader0-storage"], dev=["leader0-storage"])
+    return closure(["leader0-cell", "leader0-bench", "leader0-storage"], dev=["leader0-storage"])
 
 
 def released(file):
@@ -150,7 +150,7 @@ def released(file):
     checks and the sources of a crate no release ships. (Its manifest counts: the release builds at the workspace's root,
     where cargo unifies the features every member asks for.)"""
     if file.startswith("crates/") and not file.endswith("/Cargo.toml"):
-        shipped = closure(["leader0-cluster", "leader0-node", "leader0-wire", "leader0-client", "leader0-codec"])
+        shipped = closure(["leader0-cell", "leader0-node", "leader0-wire", "leader0-client", "leader0-codec"])
         return any(file.startswith(d) for d in shipped)
     if file.startswith(".github/"):
         return file in (".github/workflows/release.yml", ".github/workflows/cut-release.yml")

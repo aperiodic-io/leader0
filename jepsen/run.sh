@@ -27,8 +27,7 @@ LAZYFS_COMMIT=0.3.0
 
 build() {
   cd "$root"
-  cargo build --release --locked -p leader0-cluster --bin leader0-node \
-    --no-default-features --features enterprise,mimalloc,export
+  cargo build --release --locked -p leader0-cell --bin leader0-node
   cp target/release/leader0-node "$dk/leader0-node-leader0"
   # (`--build full` runs the same node)
   cp "$dk/leader0-node-leader0" "$dk/leader0-node-full"

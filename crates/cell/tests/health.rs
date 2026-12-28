@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_leader0-cell");
+const BIN: &str = env!("CARGO_BIN_EXE_leader0-node");
 static PORT: std::sync::LazyLock<u16> = std::sync::LazyLock::new(|| common::ports(2));
 
 struct Cell {

@@ -5020,7 +5020,7 @@ mod props_move {
         let place = async |ids: &[u32]| {
             let to = dir.path().join("nodes.json");
             std::fs::write(&to, serde_json::to_vec(&list(&c, ids)).unwrap()).unwrap();
-            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_leader0-node"))
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_leader0-node-mesh"))
                 .args(["place", "--cluster"])
                 .arg(&file)
                 .arg("--nodes")

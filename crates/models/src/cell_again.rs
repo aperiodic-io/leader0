@@ -1,4 +1,4 @@
-//! A cell made again from one disk, on an operator's word (`leader0-cell form`): two of three disks
+//! A cell made again from one disk, on an operator's word (`leader0-node form`): two of three disks
 //! are gone, or a new cell is to start without its third node. The code is `Core::form_alone` and
 //! `Core::apart` in crates/cell. How a cell orders its log is `CellOrder`'s (`cell_log.rs`); here an
 //! entry's number stands for its term too: a later one is newer, and who heard of it follows no older.

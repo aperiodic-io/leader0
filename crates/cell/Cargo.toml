@@ -6,10 +6,10 @@ license.workspace = true
 version.workspace = true
 publish = false
 
-[features]
-# The log where Core's acceptance steps look for its files, and no mark against leader0 0.10: only
-# for runs of those scenarios, never a build that is deployed.
-scenarios = []
+# The node: what `leader0-node` is.
+[[bin]]
+name = "leader0-node"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

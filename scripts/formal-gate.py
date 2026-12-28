@@ -39,7 +39,8 @@ WORKSPACES = {"": ("crates/", "clients/"), "apps": ("apps/",)}
 # Process setup, transport setup, and test-only sources are outside the gate, and so is every
 # crate's binaries' `src/bin/` (a main: argument parsing and process setup).
 EXEMPT = {
-    "crates/cluster/src/bin/": "the leader0-node binary: its main",
+    "crates/cluster/src/bin/": "the mesh's node binary: its main",
+    "crates/cell/src/main.rs": "the leader0-node binary: argument parsing and process setup",
     "crates/cluster/src/cli.rs": "the leader0-node CLI: argument parsing and process setup",
     "crates/node/src/bin/": "the leader0-node-single CLI: argument parsing and process setup",
     "crates/node/src/community.rs": "the leader0-node-single CLI's body, which a build with an addon's binary runs too",

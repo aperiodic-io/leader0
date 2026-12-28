@@ -9,7 +9,7 @@ A row fails past its limit, not its target: the limit is the target with room fo
 runner where the target is met, and what a node does today where it is not (the pull request that
 the plan has for it lowers it). `scale.yml` runs both sizes, by hand.
 
-BIN holds leader0-node and leader0-bench (cargo build --release -p leader0-cluster -p leader0-bench).
+BIN holds leader0-node and leader0-bench (cargo build --release -p leader0-cell -p leader0-bench).
 """
 import argparse
 import http.client

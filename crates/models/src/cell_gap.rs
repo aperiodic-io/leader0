@@ -1,4 +1,4 @@
-//! A producer that runs across a cell's being made again from an older disk (`leader0-cell form`):
+//! A producer that runs across a cell's being made again from an older disk (`leader0-node form`):
 //! what it was told is stored went with the other disks, so it never sends it again, and what it
 //! sends next lies past a gap that nothing fills. The code is `Table::plain` in crates/cell, by
 //! what `core::form_alone` puts in the log (`Kind::Again`).

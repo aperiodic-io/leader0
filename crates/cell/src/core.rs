@@ -110,12 +110,7 @@ pub struct Config {
 }
 
 /// The directory of a cell's log, in the node's: not where leader0 up to 0.10 looks for one.
-/// (Core's scenarios damage files under `log`: they run a build that has it there.)
-pub const LOG: &str = if cfg!(feature = "scenarios") {
-    "log"
-} else {
-    "entries"
-};
+pub const LOG: &str = "entries";
 
 /// Puts a manifest where a node of leader0 up to 0.10 looks for its log first, of a format it
 /// does not know: it says so and stops, and changes nothing. Refused where its own is.
@@ -631,9 +626,7 @@ impl<R> Core<R> {
                     "corrupt: a log or a snapshot, and no cell.json in {}",
                     dir.display()
                 );
-                if LOG != "log" {
-                    mark(dir)?;
-                }
+                mark(dir)?;
                 let d = Disk {
                     nonce: (rand >> 32) as u32 | 1,
                     ..Disk::default()

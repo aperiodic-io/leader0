@@ -128,7 +128,7 @@ pub async fn read_starts(w: &mut Mesh, i: usize) {
 /// bytes of a slot's body overwritten, so its checksum no longer holds.
 #[when(regex = r"^node (\d+)'s MANIFEST is damaged in (its first slot|both slots)$")]
 pub async fn damage_manifest(w: &mut Mesh, i: usize, slots: String) {
-    let path = w.root().join(format!("n{i}/log/MANIFEST"));
+    let path = w.log_dir(i).join("MANIFEST");
     let at: &[u64] = if slots == "both slots" {
         &[0, 64 << 10]
     } else {
