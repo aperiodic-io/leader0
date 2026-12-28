@@ -167,6 +167,12 @@ impl View {
         }
     }
 
+    /// How many records it holds and their bytes, which it lets go of: what it reads after is the rest.
+    pub fn tally(&mut self) -> (u64, u64) {
+        let bytes = self.recs.iter().map(|r| r.len as u64).sum();
+        (std::mem::take(&mut self.recs).len() as u64, bytes)
+    }
+
     /// The bytes that it holds.
     pub fn held(&self) -> usize {
         let logs = self.logs.iter().map(|l| size_of::<Want>() + l.writer.len());
@@ -892,6 +898,28 @@ mod model {
             let bytes: usize = some.iter().map(|r| r.len as usize).sum();
             let last = some.last().map_or(0, |r| r.len as usize);
             prop_assert!(bytes - last <= most, "{} keeps {} for {}", n, bytes, most);
+            // one tallied as it is begun holds no record, and counts the same with the rest
+            let mut v = View::of(t, n, range).unwrap();
+            let had = v.tally();
+            prop_assert_eq!(
+                v.held(),
+                View {
+                    recs: VecDeque::new(),
+                    ..v.clone()
+                }
+                .held()
+            );
+            prop_assert!(v.recs.is_empty());
+            let rest = v.records(segs).unwrap().0;
+            let rest = (
+                rest.len() as u64,
+                rest.iter().map(|r| r.len as u64).sum::<u64>(),
+            );
+            let whole = (
+                all.len() as u64,
+                all.iter().map(|r| r.len as u64).sum::<u64>(),
+            );
+            prop_assert_eq!((had.0 + rest.0, had.1 + rest.1), whole, "{}", n);
         }
         Ok(())
     }

@@ -3847,7 +3847,8 @@ fails if a new leader takes no id from its log, and one where retention overtake
 there (the scenarios of `features/export*.feature` do that), and Iceberg (the same reading side).
 
 **A cell's read of a page (`View::paged`).** It keeps only the records its page takes, and the page and whether there
-is more are those of a read that keeps all (`read::model`: `a_read_is_every_batch_past_its_cursor`, `check_paged`). Not
+is more are those of a read that keeps all (`read::model`: `a_read_is_every_batch_past_its_cursor`, `check_paged`); a view tallied as it is begun counts the
+same (`View::tally`, what `stored` keeps of each stream as it walks them). Not
 verified: a read of a whole stream (by time, `ends`, `cursor_at`, `latest`) holds all of its records, one at a time a
 thread.
 

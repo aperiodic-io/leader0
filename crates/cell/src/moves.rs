@@ -207,6 +207,12 @@ impl Node {
                 Said::From(names.iter().map(from).collect())
             }
             Ask::Pull { streams, most } => {
+                // (a view of each)
+                let mut names: Vec<&str> = streams.iter().map(|s| &*s.0).collect();
+                names.sort_unstable();
+                if names.windows(2).any(|w| w[0] == w[1]) {
+                    return self.error(to, "a stream named twice in one pull");
+                }
                 let of = |(s, from): &(String, Upto)| Pull::of(t, s, *from);
                 let all: Vec<Pull> = streams.iter().filter_map(of).collect();
                 // (an import of it is one op of the target's, with a head besides, or one entry's of half
