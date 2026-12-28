@@ -1428,7 +1428,7 @@ fn a_command_that_a_cell_has_none_of_says_why() {
     let (ok, why) = says("place");
     assert!(!ok && why.contains("no place in a cell: "), "{why}");
     let (ok, usage) = says("plaice");
-    assert!(!ok && usage.contains("leader0-cell init"), "{usage}");
+    assert!(!ok && usage.contains("leader0-node init"), "{usage}");
 }
 
 /// Why: a disk that fills is seen before writes stop, and a dashboard says which build each node

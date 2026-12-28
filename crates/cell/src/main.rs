@@ -1,4 +1,6 @@
 //! A cell's node: `init` writes a cell's configs, `serve` runs one.
+mod cli;
+
 use anyhow::{Context, Result, bail, ensure};
 use leader0_cell::mover::Cell;
 use leader0_cell::node::Stop;
@@ -14,19 +16,19 @@ use std::time::Duration;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 
-const USAGE: &str = "leader0-cell init --dir D [--nodes 3 | --hosts a,b,c] [--base-port 7000] \
+const USAGE: &str = "leader0-node init --dir D [--nodes 3 | --hosts a,b,c] [--base-port 7000] \
 [--segment-mb 1024] [--retention-hours 168] [--retention-mb N] [--rpc-timeout-ms 1000]\n\
 [--data-dir D (with --hosts)] [--metrics-port P] [--tls D]\n\
 (--tls: every node serves TLS, with D/node.pem, D/node.key and D/ca.pem on its own machine)\n\
 (--hosts: each node at its own name or address, all on --base-port, listening on every interface)\n\
-leader0-cell serve --config F\n\
-leader0-cell check --config F  (this node stopped: whether this build reads its files; serves nothing)\n\
-leader0-cell form --config F   (this node stopped, the others' disks lost: its disk alone is the cell)\n\
-leader0-cell status|streams|owner|stored|read|demo|repair|scrub|suspend|resume --cluster F (as leader0-node's)\n\
-leader0-cell restore --config F --cluster F (--leave T [--leave T]... | --no-moves) [--keep T]... [--missing-start]\n\
+leader0-node serve --config F\n\
+leader0-node check --config F  (this node stopped: whether this build reads its files; serves nothing)\n\
+leader0-node form --config F   (this node stopped, the others' disks lost: its disk alone is the cell)\n\
+leader0-node status|streams|owner|stored|read|demo|repair|scrub|suspend|resume --cluster F \n\
+leader0-node restore --config F --cluster F (--leave T [--leave T]... | --no-moves) [--keep T]... [--missing-start]\n\
 (the bucket of the node config F, into the empty cell of the cluster F)";
 
-/// Today's commands that only ask a node over the wire: today's code runs them.
+/// The commands that only ask a node over the wire (`cli`).
 const ASKS: [&str; 11] = [
     "status",
     "streams",
@@ -322,7 +324,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Some(what) if ASKS.contains(&what) => leader0_cluster::cli::core("leader0-cell"),
+        Some(what) if ASKS.contains(&what) => cli::main(),
         what => match NOT_HERE.iter().find(|n| Some(n.0) == what) {
             Some((what, why)) => bail!("no {what} in a cell: {why}"),
             None => bail!(USAGE),

@@ -1795,10 +1795,10 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "clap",
  "crc32c",
  "hashbrown",
  "leader0-client",
- "leader0-cluster",
  "leader0-node",
  "leader0-object",
  "leader0-storage",

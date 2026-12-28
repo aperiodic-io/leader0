@@ -2155,7 +2155,9 @@ fn a_node_just_started_holds_the_question_of_its_nodes_until_it_hears_a_peer() {
     (0..3).for_each(|n| cell.stop(n));
     cell.start(2);
     // (it may still say that it replays its log)
-    until("no leader", || cell.page(2, "/health").contains("no leader"));
+    until("no leader", || {
+        cell.page(2, "/health").contains("no leader")
+    });
     let mut to = cell.to(2);
     let c = serde_json::to_vec(&Control::Nodes { stream: "a".into() }).unwrap();
     let id = to.put(Kind::Control, &c).unwrap();

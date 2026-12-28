@@ -300,7 +300,10 @@ fn json(r: &ControlResp) -> Got {
     let (mut kind, mut b) = r.encode().map_or_else(failed, |b| (Kind::ControlResp, b));
     // (a frame's header is 9 bytes of it)
     if b.len() + 9 > MAX_FRAME_BYTES {
-        (kind, b) = (Kind::Error, b"the answer is too large for one frame".to_vec());
+        (kind, b) = (
+            Kind::Error,
+            b"the answer is too large for one frame".to_vec(),
+        );
     }
     Got::Frame(kind, vec![b.into()])
 }
@@ -1913,7 +1916,11 @@ impl Node {
         // ponytail: a reference a log, on the loop; a heap of `STATUS_LOGS` if a node has millions
         let logs = t.streams.iter();
         let mut logs: Vec<_> = logs
-            .flat_map(|s| s.logs.iter().map(move |l| ((&*s.name, &*l.writer, l.epoch), l)))
+            .flat_map(|s| {
+                s.logs
+                    .iter()
+                    .map(move |l| ((&*s.name, &*l.writer, l.epoch), l))
+            })
             .collect();
         let logs_total = logs.len() as u64;
         if logs.len() > STATUS_LOGS {
@@ -1921,11 +1928,13 @@ impl Node {
             logs.truncate(STATUS_LOGS);
         }
         logs.sort_unstable_by_key(|l| l.0);
-        let first = logs.into_iter().map(|((stream, writer, epoch), l)| Frontier {
-            log: log_id(stream, writer, epoch),
-            contiguous: l.next,
-            high: l.high(),
-        });
+        let first = logs
+            .into_iter()
+            .map(|((stream, writer, epoch), l)| Frontier {
+                log: log_id(stream, writer, epoch),
+                contiguous: l.next,
+                high: l.high(),
+            });
         let sealed = self.core.wal.sealed();
         let keys = self.core.keys.as_ref();
         let hot = t.streams.iter().filter(|s| s.tail.0 == t.fill.seg).count() as u64;

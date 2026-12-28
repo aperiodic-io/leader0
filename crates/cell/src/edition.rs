@@ -1,14 +1,14 @@
 //! What an edition keeps beside the streams: a state made by ops of the one log (`op::Kind::Command`),
 //! as the table is, so every node that applied the same entries holds the same. An
 //! edition's is its tenants, their keys and classes; Core's is the prefixes an operator suspended
-//! (`Command::Suspend`), by the mesh's own rules (`StateOf`). The engine knows only its bytes.
+//! (`Command::Suspend`, `Suspensions`). The engine knows only its bytes.
 //!
 //! A node of a build with none stops at such an op, by name (`halt` of the Editions model in
 //! leader0's crates/models/src/editions.rs): it would hold another state than its peers.
 use crate::op::Kind;
+use crate::suspensions::Suspensions;
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use leader0_cluster::control::{NoTenants, StateOf};
 use leader0_node::node::NodeConfig;
 use leader0_wire::control::{Command, Level, Scope, Suspension};
 use leader0_wire::keys::Presented;
@@ -220,8 +220,8 @@ fn load_of(l: Option<&Load>, b: &[u8]) -> Result<Box<dyn State>> {
         Some(l) => l(b),
         None => Ok(Box::new(Core(match b.is_empty() {
             true => Default::default(),
-            // (the mesh's format of a state, which refuses one that holds tenants)
-            false => StateOf::load(b).map_err(|e| anyhow::anyhow!("{NOT_HERE} ({e})"))?,
+            // (which refuses one that holds tenants)
+            false => Suspensions::load(b).map_err(|e| anyhow::anyhow!("{NOT_HERE} ({e})"))?,
         }))),
     }
 }
@@ -236,7 +236,7 @@ const NOT_HERE: &str = "the cell holds what this build does not serve (its tenan
                         build of the edition that its other nodes run";
 
 /// Core's: what an operator suspended, and no tenants.
-struct Core(StateOf<NoTenants>);
+struct Core(Suspensions);
 
 /// Why a client's write or read of a suspended stream is refused.
 const SUSPENDED: &str = "the stream is suspended: ask again later";
@@ -254,7 +254,7 @@ impl State for Core {
     }
     fn save(&self) -> Vec<u8> {
         // (nothing, of one that never suspended: a build before reads it)
-        match self.0 == StateOf::default() {
+        match self.0 == Suspensions::default() {
             true => vec![],
             false => self.0.encode(),
         }
@@ -279,11 +279,11 @@ impl State for Core {
     }
     fn refuses(&self, stream: &str, _: Kind, cell: bool) -> Option<No> {
         let why = SUSPENDED;
-        let on = !cell && self.0.suspended(stream).is_some();
+        let on = !cell && self.0.of(stream).is_some();
         on.then_some(No { why, again: true })
     }
     fn hides(&self, stream: &str) -> Option<&'static str> {
-        let level = self.0.suspended(stream)?.level;
+        let level = self.0.of(stream)?.level;
         (level == Some(Level::Reads)).then_some(SUSPENDED)
     }
 }
