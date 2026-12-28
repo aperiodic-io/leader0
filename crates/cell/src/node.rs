@@ -2903,7 +2903,7 @@ impl Node {
         let version = env!("CARGO_PKG_VERSION");
         put(
             &format!(
-                "leader0_build_info{{edition=\"cell-prototype\",version=\"{version}\",commit=\"{commit}\"}}"
+                "leader0_build_info{{edition=\"cell\",version=\"{version}\",commit=\"{commit}\"}}"
             ),
             1,
         );

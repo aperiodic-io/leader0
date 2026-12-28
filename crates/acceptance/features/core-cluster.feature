@@ -30,3 +30,8 @@ Feature: A cluster is Core: two nodes keep two copies, with no tenant in it
     And every acknowledged batch is readable from node 1
     When node 0 is killed
     Then every acknowledged batch is readable from node 1
+
+  @cluster
+  Scenario: A cell refuses a fork by name
+    Given a 1-node cluster with 1 MiB segments
+    Then a client asking node 0 to fork stream "acme/a" is told a fork is not in this build

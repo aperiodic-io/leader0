@@ -5027,19 +5027,23 @@ fn each_outcome_has_its_answer() {
     n.room(LIST + 1);
     assert!(!n.no_room);
     // what this release does not serve is said to be so
-    for r in [
-        OwnerReq::Fork {
-            from: "a".into(),
-            at: 0,
-            to: "b".into(),
-            epoch,
-        },
-        OwnerReq::Peer {
-            own: Control::Status,
-        },
+    let fork = OwnerReq::Fork {
+        from: "a".into(),
+        at: 0,
+        to: "b".into(),
+        epoch,
+    };
+    let peer = OwnerReq::Peer {
+        own: Control::Status,
+    };
+    for (r, said) in [
+        (fork, "a fork is not in this build"),
+        (peer, "a peer's owner request is not in this build"),
     ] {
         own(&mut n, &r, &[]);
-        assert_eq!(to.frame().unwrap().kind, Kind::Error, "{r:?}");
+        let f = to.frame().unwrap();
+        assert_eq!(f.kind, Kind::Error, "{r:?}");
+        assert_eq!(String::from_utf8_lossy(&f.body), said);
     }
     let c = serde_json::to_vec(&Control::Voters { change: None }).unwrap();
     n.frame(t, Frame::new(Kind::Control, 5, c.into()));

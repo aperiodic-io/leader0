@@ -13,6 +13,7 @@ use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use leader0_node::addon::NOT_IN_BUILD;
 use leader0_wire::control::{Command, Scope};
 use leader0_wire::cursor::{Cursor, cursor_from_wire, position};
 use leader0_wire::keys::Presented;
@@ -1945,7 +1946,7 @@ impl Node {
                 let node = self.cfg.id;
                 ControlResp::Suspension { node, now, quiet }
             }
-            c => anyhow::bail!("this prototype does not serve {c:?}"),
+            c => anyhow::bail!("this node does not serve {c:?}"),
         };
         let g = self.encoded(&r);
         self.reply(to, g);
@@ -2085,8 +2086,10 @@ impl Node {
                 let req = Req::Own(to, logged(&head, &tail), tail.clone());
                 self.put(to.0, Op::Own, head, tail, req);
             }
-            OwnerReq::Fork { .. } | OwnerReq::Peer { .. } => {
-                anyhow::bail!("this prototype does not serve a fork, nor a peer's own")
+            // (refused by name, as the one-node build without the agents' addon does)
+            OwnerReq::Fork { .. } => anyhow::bail!("a fork is {NOT_IN_BUILD}"),
+            OwnerReq::Peer { .. } => {
+                anyhow::bail!("a peer's owner request is {NOT_IN_BUILD}")
             }
             r => self.park(None, Ask::Owner(r), to),
         }

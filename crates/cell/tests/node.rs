@@ -1483,6 +1483,10 @@ fn metrics_say_how_full_the_disk_is_and_which_build_runs() {
     let page = page(base + 1);
     let build = page.lines().find(|l| l.starts_with("leader0_build_info{"));
     assert!(build.is_some_and(|b| b.contains("commit=\"")), "{build:?}");
+    assert!(
+        build.is_some_and(|b| b.contains("edition=\"cell\"")),
+        "{build:?}"
+    );
 }
 
 fn page(port: u16) -> String {
