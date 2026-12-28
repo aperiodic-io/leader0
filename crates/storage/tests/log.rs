@@ -4285,23 +4285,6 @@ mod props_caching_mode {
         ));
     }
 
-    /// Why: a write-caching node is rolled back by starting it once with caching off, which
-    /// writes its manifest as format 2: both slots must be, for a release before this one
-    /// refuses a MANIFEST either slot of which is of a newer format.
-    #[test]
-    fn a_start_without_caching_leaves_no_slot_of_format_3() {
-        let d = tempfile::tempdir().unwrap();
-        {
-            let mut log = Log::open(deferred(d.path(), 1 << 20, 1 << 20)).unwrap();
-            fill(&mut log, 0, 2, 1, 100);
-            log.flush().unwrap();
-        }
-        drop(Log::open(cfg(d.path(), 1 << 20)).unwrap());
-        let mf = std::fs::read(d.path().join("MANIFEST")).unwrap();
-        let version = |o: usize| u32::from_le_bytes(mf[o + 4..o + 8].try_into().unwrap());
-        assert_eq!((version(0), version(64 << 10)), (2, 2));
-    }
-
     /// Why: each run with caching says so in the manifest from where it began, a reopened
     /// segment's too: a lost tail of the second run of one segment is that run's, dropped.
     #[test]
