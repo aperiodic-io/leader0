@@ -84,11 +84,11 @@ impl<A: Addon> LocalNode<A> {
         Ok(Frame::new(Kind::ControlResp, f.req_id, body.into()))
     }
 
-    /// `admit_import`, for a stream this node holds: another keeps nothing it is handed of it.
+    /// `admit_import`, for a stream that is not the node's own.
     fn admit_copy(&self, stream: &str, token: Option<u64>) -> Result<suspend::Admitted> {
         ensure!(
-            !stream.starts_with("__") && self.holds(stream),
-            "stream {stream:?} is not this node's by its list of nodes"
+            !stream.starts_with("__"),
+            "stream {stream:?} is the node's own"
         );
         self.admit_import(stream, token)
     }

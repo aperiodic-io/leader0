@@ -102,37 +102,18 @@ impl<A: Addon> LocalNode<A> {
                     is(&t.token).then_some(Ident::Scoped(i)).or(found)
                 });
                 let config = is(&self.cfg.token).then_some(Ident::Client).or(scoped);
-                // A tenant's key, on a node that keeps the control plane. The config's tokens
-                // come first, and whole: one shaped like a key (`pk_prod_ingest_8f3a`) stays
-                // the token it is, and whether the plane is asked depends on the shape of
-                // what was presented alone, never on how it compared to a config token.
-                let key = || self.ext()?.key(&h.token);
-                let key = self.cfg.control.then(key).flatten();
-                config.or(key).context("bad token")
+                config.context("bad token")
             }
             Some(id) => {
                 // A holder of the peers' token may claim any node's id but this node's: one
                 // the node's list does not have yet, or no longer has, is a peer all the same
                 // (a node that joins asks before the others go by the list that has it; one
                 // that leaves hands its streams off after they do).
-                // One the list has a key of signs its hello with it, and the token makes no
-                // peer of that id (crates/models/src/node_keys.rs).
-                match self.ext().and_then(|x| x.peer_key(id)) {
-                    Some(key) => {
-                        let s: Signed = serde_json::from_slice(body)?;
-                        let ok = s
-                            .signed
-                            .is_some_and(|s| crate::node_key::signed_by(&key, id, self.cfg.id, &s));
-                        anyhow::ensure!(ok, "a hello of node {id} not signed with its key");
-                    }
-                    None => {
-                        anyhow::ensure!(
-                            !self.cfg.require_node_keys,
-                            "node {id} has no key in the list of nodes"
-                        );
-                        anyhow::ensure!(is(self.peer_token()), "bad token");
-                    }
-                }
+                anyhow::ensure!(
+                    !self.cfg.require_node_keys,
+                    "node {id} has no key in the list of nodes"
+                );
+                anyhow::ensure!(is(self.peer_token()), "bad token");
                 anyhow::ensure!(id < HANDOFF && id != self.cfg.id, "bad peer id {id}");
                 Ok(Ident::Peer(id, h.incarnation.unwrap_or(0)))
             }
@@ -149,22 +130,9 @@ impl<A: Addon> LocalNode<A> {
 
 impl<A: Addon> LocalNode<A> {
     /// Whether the connection may do what the request needs. The unscoped token and peers may
-    /// do anything a client can ask (replication has its own check); a scoped token only reads
-    /// or writes, as it is allowed, streams under its prefixes that are not the node's own.
+    /// do anything a client can ask; a scoped token only reads or writes, as it is allowed,
+    /// streams under its prefixes that are not the node's own.
     pub(super) fn allow(&self, ident: Ident, need: Need<'_>) -> Result<()> {
-        if let Need::Read(stream) | Need::Write(stream) = need
-            && self.ext().is_some_and(|x| x.class_unknown(stream))
-        {
-            bail!(
-                "stream {stream:?} waits: this node has not confirmed its copy of the \
-                 tenants' classes since it started (ask again, or another node)"
-            );
-        }
-        self.permit(ident, need)
-    }
-
-    /// `allow`, for a request that does not wait for the tenants' classes.
-    pub(super) fn permit(&self, ident: Ident, need: Need<'_>) -> Result<()> {
         // a tenant's audit stream is written by the cluster alone (the Audit model: a record is a
         // committed action's): no token, key or operator deletes it
         if let Need::Write(stream) = need
@@ -176,12 +144,8 @@ impl<A: Addon> LocalNode<A> {
         }
         match ident {
             Ident::Scoped(i) if !self.cfg.tokens[i].allows(need) => bail!("forbidden: {need:?}"),
-            // a key is asked for again at every request: revoked, or on a node that has not
-            // confirmed its copy of the control plane within the lease, it opens nothing
-            Ident::Key(k) => match self.ext().and_then(|x| x.scope(&k)) {
-                Some(s) if key_allows(&s, need) => Ok(()),
-                _ => bail!("forbidden: {need:?}"),
-            },
+            // (a tenant's key: this node keeps no control plane, and takes none)
+            Ident::Key(_) => bail!("forbidden: {need:?}"),
             _ => Ok(()),
         }
     }
@@ -280,13 +244,7 @@ impl<A: Addon> LocalNode<A> {
             Control::Commit { .. } => 4,
             _ => 5,
         };
-        // a peer's repair is answered with what is here, whatever the node knows of the
-        // classes: it trims by none it has not learnt, and the copies of a tenant's streams
-        // must not wait for the control plane to have a leader
-        match (&ident, &c) {
-            (Ident::Peer(..), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
-            _ => self.allow(ident, need(&c))?,
-        }
+        self.allow(ident, need(&c))?;
         // an owner's requests to the nodes are a node's, which runs the owner (`owner`): an
         // SDK of a version before it is refused, loudly, rather than run a second owner
         if matches!(c, Control::Promise { .. } | Control::Own { .. })
@@ -295,45 +253,6 @@ impl<A: Addon> LocalNode<A> {
             bail!(OWNER_MOVED);
         }
         edition_serves(Kind::Control, Some(&c), cluster)?;
-        // a stream this node does not hold: one of its nodes answers, and the answer takes
-        // its room here as one built here would. An owner's fetch of an owner log asks what
-        // this node holds, and is answered here (`serve_control`: another node's answer would
-        // be taken for this one's, OwnedLists `CatchUp`)
-        let ext = self.ext();
-        let mine = matches!(&c, Control::FetchLog { log, .. } if log.writer == OWNER);
-        if let Some((stream, x)) =
-            (on_its_nodes(&c).zip(ext)).filter(|(s, x)| !mine && x.passes_on(ident, s))
-        {
-            // (`own_end`, below: a client counts an end, and the newest values, as this node's)
-            ensure!(
-                !matches!(
-                    c,
-                    Control::CursorAt { settled: true, .. } | Control::Latest { .. }
-                ),
-                "this node does not hold stream {stream:?} by its list, and does not say its end or \
-                 its newest values"
-            );
-            let request = f.body;
-            drop(body);
-            let room = out.room(answer_bound(&c)).await;
-            // (held until the answer is made: `suspend`. After the room, which a client that
-            // reads nothing keeps it waiting for)
-            let _admitted = self.admit_control(&c, ident)?;
-            // (applied again, a delete forgets a writer that started in between: an earlier change)
-            let once = matches!(c, Control::Delete { .. } | Control::DeleteOwned { .. });
-            let answer = x
-                .forward(stream.into(), Kind::Control, request, once)
-                .await?;
-            // a read passed on is answered by another node: its "nothing more" is not this
-            // node's, and counts toward no reader's end (Placement rule `own_end`:
-            // crates/models/src/mesh_b.rs, MC_move_end_passed_on)
-            ensure!(
-                !matches!(c, Control::ReadCursor { .. }) || !no_batches(&answer),
-                "this node does not hold stream {stream:?} by its list: the node it passed the \
-                 read to says nothing for it"
-            );
-            return Ok((Frame::new(answer.kind, id, answer.body), room));
-        }
         // the request is parsed: its bytes are gone, and the answer's room comes first
         drop((f, body));
         let bound = answer_bound(&c);
@@ -371,7 +290,6 @@ impl<A: Addon> LocalNode<A> {
         let id = f.req_id;
         match f.kind {
             Kind::Append => {
-                let body = f.body.clone();
                 let (copies, batch) = decode_append(f.body)?;
                 #[cfg(any(test, feature = "test-util"))]
                 if let Some(s) = Batch::stream_of(&batch) {
@@ -410,12 +328,7 @@ impl<A: Addon> LocalNode<A> {
                     };
                     Ok(Frame::new(Kind::Ack, id, ack.encode()))
                 };
-                // (a tenant's stream on a node that has no copy of the classes yet: asked again)
                 let stream = Batch::stream_of(&batch).and_then(|s| std::str::from_utf8(s).ok());
-                let ext = self.ext();
-                if stream.is_some_and(|s| ext.as_ref().is_some_and(|x| x.class_unknown(s))) {
-                    return unknown(&batch);
-                }
                 // Limitation: a scoped token's batch is parsed twice (here for its stream, then by
                 // `append`). One that does not parse is rejected here: its stream cannot be
                 // checked, and passed on it would arrive at the stream's node as a peer's
@@ -449,18 +362,6 @@ impl<A: Addon> LocalNode<A> {
                     return reject(batch_ident(&batch));
                 }
                 let len = batch.len() as u64;
-                // the token's rate: the append waits its turn, or is refused before any side
-                // effect with the answer a client retries (`Unknown`, no copy)
-                if let Some((t, (rate, key), x)) =
-                    traffic.and_then(|t| Some((t, t.limit.as_ref()?, ext.clone()?)))
-                {
-                    let Some(wait) = x.admit_rate(key.clone(), *rate, len).await else {
-                        t.over_rate.fetch_add(1, Ordering::Relaxed);
-                        return unknown(&batch);
-                    };
-                    t.rate_wait_us.fetch_add(wait / 1000, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_nanos(wait)).await;
-                }
                 // over its streams' budget with no room to make (`relieve`): a stream that
                 // is not in RAM waits, with the answer a client retries
                 if self.crowded.load(Ordering::Relaxed)
@@ -468,27 +369,12 @@ impl<A: Addon> LocalNode<A> {
                 {
                     return unknown(&batch);
                 }
-                // a stream this node does not hold: one of its nodes accepts the append
-                let on = |s: &&str| ext.as_ref().is_some_and(|x| x.passes_on(ident, s));
-                let ack = match stream.filter(on).zip(ext) {
-                    Some((stream, x)) => {
-                        let answer = x.forward(stream.into(), Kind::Append, body, false).await;
-                        answer.and_then(|f| parse_frame_ack(&f)).unwrap_or(Ack {
-                            status: AckStatus::Unknown,
-                            copies: 0,
-                            nodes: vec![],
-                            crc: ack_crc(batch_ident(&batch)),
-                        })
-                    }
-                    None => {
-                        // the write gate (crates/models/src/gate.rs, Admit): refused before
-                        // any side effect, with the answer a client retries
-                        let Ok(_admitted) = self.gate.admit(len) else {
-                            return unknown(&batch);
-                        };
-                        self.append(copies, batch).await
-                    }
+                // the write gate (crates/models/src/gate.rs, Admit): refused before any side
+                // effect, with the answer a client retries
+                let Ok(_admitted) = self.gate.admit(len) else {
+                    return unknown(&batch);
                 };
+                let ack = self.append(copies, batch).await;
                 if let Some(t) = traffic.filter(|_| ack.is_success()) {
                     t.appends.fetch_add(1, Ordering::Relaxed);
                     t.append_bytes.fetch_add(len, Ordering::Relaxed);
@@ -518,94 +404,15 @@ impl<A: Addon> LocalNode<A> {
                 let acks = self.wal.held(futures::future::join_all(acks)).await;
                 Ok(Frame::new(Kind::Ack, id, encode_acks(&acks)))
             }
-            Kind::Replicate => {
-                let Ident::Peer(pid, inc) = ident else {
-                    bail!("replicate from non-peer connection")
-                };
-                let (origin, batch) = decode_replicate(f.body)?;
-                let (origin, handoff) = (origin & !HANDOFF, origin & HANDOFF != 0);
-                anyhow::ensure!(
-                    origin == pid,
-                    "replicate origin {origin} != authenticated peer {pid}"
-                );
-                let x = self.ext().context("this node has no peers")?;
-                let ack = x.replicate(batch, !handoff, (pid, inc), None).await;
-                Ok(Frame::new(Kind::Ack, id, ack.encode()))
-            }
             Kind::ReplicateMany => bail!(REPLICATE_MANY_REMOVED),
-            // a peer's replicates, each batch with when its origin accepted it, as a
-            // `Replicate` of each, side by side, their writes meeting in a group commit
-            // (crates/models/src/replicate_many.rs), or a hand-off's copy alone (its origin's
-            // `HANDOFF` bit)
-            Kind::ReplicateTimed => {
-                let Ident::Peer(pid, inc) = ident else {
-                    bail!("replicate from non-peer connection")
-                };
-                let (origin, batches) = decode_replicate_timed(f.body)?;
-                let (origin, handoff) = (origin & !HANDOFF, origin & HANDOFF != 0);
-                anyhow::ensure!(
-                    origin == pid,
-                    "replicate origin {origin} != authenticated peer {pid}"
-                );
-                anyhow::ensure!(
-                    !handoff || batches.len() == 1,
-                    "a hand-off's copy goes alone"
-                );
-                let x = self.ext().context("this node has no peers")?;
-                let acks = (batches.into_iter())
-                    // (a time of 0 is none: the batch is accepted here, now, as repair takes it)
-                    .map(|(t, b)| {
-                        let t = Some(t).filter(|&t| t > 0);
-                        x.clone().replicate(b, !handoff, (pid, inc), t)
-                    });
-                // (their writes one group under write caching: `Wal::held`)
-                let acks = self.wal.held(futures::future::join_all(acks)).await;
-                Ok(Frame::new(Kind::Ack, id, encode_acks(&acks)))
-            }
-            Kind::Raft => {
-                let Ident::Peer(pid, _) = ident else {
-                    bail!("a message of the control plane from a non-peer connection")
-                };
-                let x = self.ext().context("this node keeps no control plane")?;
-                Ok(Frame::new(Kind::Raft, id, x.raft(pid, f.body).await?))
+            Kind::Replicate | Kind::ReplicateTimed | Kind::Raft => {
+                bail!("this node has no peers")
             }
             Kind::HashOnly => bail!(HASH_ONLY_REMOVED),
             Kind::Owner => {
                 let (req, tail): (OwnerReq, Bytes) = decode_owner(&f.body)?;
-                if let OwnerReq::Peer { own } = req {
-                    // a peer's owner's `Control::Own`, its batch after the head
-                    let Ident::Peer(..) = ident else {
-                        bail!("an owner's batch to a peer from a non-peer connection")
-                    };
-                    let Control::Own {
-                        stream,
-                        epoch,
-                        log,
-                        gone,
-                        acked,
-                        ckpt,
-                        ..
-                    } = own
-                    else {
-                        bail!("a peer's owner request is a Control::Own")
-                    };
-                    // (the write gate: a copy of what its coordinator admitted waits under the
-                    // floor, as a hand-off's does; refused before any side effect)
-                    let Some(_admitted) = self.gate.repair(tail.len() as u64) else {
-                        bail!(crate::gate::UNDER_FLOOR)
-                    };
-                    let batch = Some(tail.to_vec());
-                    let own = Control::Own {
-                        stream,
-                        epoch,
-                        log,
-                        batch,
-                        gone,
-                        acked,
-                        ckpt,
-                        handed: false,
-                    };
-                    return self.serve_control(own, id, ident).await;
+                if let OwnerReq::Peer { .. } = req {
+                    bail!("this node has no peers");
                 }
                 self.allow(ident, Need::Write(req.stream()))?;
                 let level = match &req {
@@ -637,29 +444,10 @@ impl<A: Addon> LocalNode<A> {
                     };
                     return Ok(Frame::new(Kind::Owner, id, encode_owner(&refused, &[])));
                 }
-                // (the cluster's owner, else this node's own: `Ext::owner`)
-                let answer = match self.ext().and_then(|x| x.owner(&req, &tail)) {
-                    Some(cluster) => cluster.await,
-                    None => crate::owner::Local::serve(self, req, tail).await,
-                };
+                let answer = crate::owner::Local::serve(self, req, tail).await;
                 Ok(Frame::new(Kind::Owner, id, answer))
             }
             k => bail!("unexpected frame {k:?}"),
-        }
-    }
-
-    /// A peer's request about `stream` on its own account (its repair, its yield), served
-    /// what is here; not a client's request it passed on, which arrives on the peer link as it
-    /// came and is served as the client's: a node passes on only a stream it does not hold
-    /// (`Ext::passes_on`), and repairs and yields only one it holds. A peer this node's list
-    /// does not name for the stream is the client's door (the review of an earlier change: a contested
-    /// batch reached a reader so; an owner log's fetch is never passed on). Limitation: by this
-    /// node's list; a
-    /// list change in flight serves either once as the other, until both lists agree.
-    fn peer_own(&self, ident: Ident, stream: &str) -> bool {
-        match ident {
-            Ident::Peer(pid, _) => self.ext().is_none_or(|x| x.peer_holds(pid, stream)),
-            _ => false,
         }
     }
 
@@ -670,14 +458,6 @@ impl<A: Addon> LocalNode<A> {
         id: u64,
         ident: Ident,
     ) -> Result<Frame> {
-        // a peer passed it on, and by this node's list the stream is not its own (the two
-        // lists differ): an answer from here would say the stream is empty. What a peer asks
-        // on its own account is answered with what is here: repair's fetches, and where the
-        // stream ends (a delete counts its writers)
-        let own = matches!(c, Control::FetchLog { .. } | Control::CursorAt { .. });
-        if let Some(stream) = on_its_nodes(&c).filter(|s| !own && !self.holds(s)) {
-            bail!("stream {stream:?} is not this node's by its list of nodes");
-        }
         if let Control::Fetch { ids } = &c {
             let mut out = BytesMut::new();
             let streams: HashSet<&str> = ids.iter().map(|i| i.log.stream.as_str()).collect();
@@ -717,7 +497,7 @@ impl<A: Addon> LocalNode<A> {
             // (a reader's stops at the first contested batch; a peer's repair takes it, settled
             // with its peers after: the Replication model's mesh/MC_contested_stalls, where a log
             // with two contents hidden, neither acknowledged, stalled for good)
-            let batches = match self.peer_own(ident, &log.stream) {
+            let batches = match matches!(ident, Ident::Peer(..)) {
                 true => {
                     (self.store).log_batches_below(log, *from_seq, max, leader0_storage::Lsn::MAX)
                 }
@@ -783,9 +563,6 @@ impl<A: Addon> LocalNode<A> {
             cursor_fits(cursor)?;
             let mut cursor = crate::store::cursor_from_wire(cursor.clone(), stream);
             self.owner_starts(stream, &mut cursor);
-            // (the list it had settled under, if any)
-            let settled = |x: &dyn ext::Ext| (!x.unsettled(stream)).then(|| x.list_key());
-            let was = self.ext().map(|x| settled(&*x));
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             self.expire(stream, crate::store::now_ms());
             // (an owner log is read as far as its owner said, by one look: `owner_ends`)
@@ -797,7 +574,7 @@ impl<A: Addon> LocalNode<A> {
             // thread of its own, not on the one that serves the live feeds and the appends
             // (a reader catching up took 15% of a node's runtime thread)
             let (store, s, times) = (self.store.clone(), stream.clone(), *times);
-            let (n, read, (kind, body)) = blocking(move || -> Result<_> {
+            let (read, (kind, body)) = blocking(move || -> Result<_> {
                 let batches = match cold {
                     Some((.., cold)) => cold.into_iter().map(|b| (b, 0)).collect(),
                     None => {
@@ -816,28 +593,11 @@ impl<A: Addon> LocalNode<A> {
                 let read = out.len();
                 // (a reader that asked: when this node took each, its dedup window's time)
                 Ok(match times {
-                    true => (
-                        ts.len(),
-                        read,
-                        (Kind::TimedBatches, encode_timed_batches(&ts, &out)),
-                    ),
-                    false => (ts.len(), read, (Kind::Batches, out.freeze())),
+                    true => (read, (Kind::TimedBatches, encode_timed_batches(&ts, &out))),
+                    false => (read, (Kind::Batches, out.freeze())),
                 })
             })
             .await??;
-            // a node new to the stream may lack what its earlier nodes acknowledged: its
-            // "nothing more" counts toward no reader's end (Placement rule `gained_unheard`:
-            // crates/models/src/mesh_b.rs, MC_move_end_heard), and so does one that has not settled
-            // since a list by which the stream was on more nodes (ListChange rule `fewer_silent`:
-            // crates/models/src/lists.rs)
-            if n == 0 {
-                self.has_all(stream, "says nothing more of").await?;
-                // (settled since the read began, or under another list, it may have been repaired
-                // after it found nothing: it reads again, ListChange rule `checks_first`)
-                if was.is_some_and(|w| w.is_none() || w != self.ext().and_then(|x| settled(&*x))) {
-                    return Box::pin(self.serve_control(c, id, ident)).await;
-                }
-            }
             self.count(stream, |c| c.read_bytes += read as u64);
             return Ok(Frame::new(kind, id, body));
         }
@@ -858,32 +618,6 @@ impl<A: Addon> LocalNode<A> {
             self.count(&stream, |c| c.read_bytes += resp.len() as u64);
         }
         Ok(Frame::new(Kind::ControlResp, id, resp))
-    }
-
-    /// An error unless this node's answer about `stream` counts toward what every acknowledged
-    /// batch of it is in: a reader's "nothing more", its end, a compacted stream's newest values.
-    /// `says`: what it does not answer. (One that started looks first, `restart_looks`.)
-    async fn has_all(&self, stream: &str, says: &str) -> Result<()> {
-        let Some(x) = self.ext() else {
-            return Ok(());
-        };
-        x.clone().look().await;
-        // (this before the next: a list taken between the two that drops the stream leaves the node
-        // new to nothing)
-        ensure!(
-            !x.unsettled(stream),
-            "this node {says} stream {stream:?}: it is new to it since it last settled, or the \
-             stream was on more nodes then; or it has not heard more than half of its list's nodes \
-             since it started, or goes by its config's list and has not heard a majority of that \
-             list go by it; or it ran with write caching (flush_delay_ms) and has not followed \
-             each other node of the stream since it started"
-        );
-        // (a list taken since the request came, by that look or meanwhile: ListChange rule `still_on`)
-        ensure!(
-            x.holds(stream),
-            "this node {says} stream {stream:?}: it is no longer this node's by its list of nodes"
-        );
-        Ok(())
     }
 
     pub async fn control(self: &Arc<Self>, c: Control, ident: Ident) -> Result<ControlResp> {
@@ -935,25 +669,18 @@ impl<A: Addon> LocalNode<A> {
                     errors,
                 }
             }
-            // (a peer's: with the lists of nodes this one goes by, which only a cluster's has)
-            c @ Control::Streams { have: Some(_), .. }
-                if matches!(ident, Ident::Peer(..)) && self.ext().is_some() =>
-            {
-                let x = self.ext().expect("looked");
-                return x.control(c, ident).await;
-            }
             Control::Streams {
                 prefix,
                 after,
                 limit,
-                local,
+                local: _,
                 have: _,
             } => {
-                let (names, more) = self.streams(&prefix, &after, limit, local).await?;
+                let (names, more) = self.streams(&prefix, &after, limit).await?;
                 let of = None;
                 ControlResp::Streams { names, more, of }
             }
-            c @ (Control::Repair
+            Control::Repair
             | Control::Tenant { .. }
             | Control::Tenants
             | Control::Admit { .. }
@@ -964,23 +691,9 @@ impl<A: Addon> LocalNode<A> {
             | Control::Suspension { .. }
             | Control::Lacks { .. }
             | Control::Fences { .. }
-            | Control::Inventory { .. }) => {
-                let x = self
-                    .ext()
-                    .context("an Enterprise request: this node is one node")?;
-                return x.control(c, ident).await;
-            }
-            // (a cluster's node answers for a stream it holds: `Node::owned_control`)
+            | Control::Inventory { .. } => bail!("an Enterprise request: this node is one node"),
             c @ (Control::Promise { .. } | Control::Own { .. } | Control::Owned { .. }) => {
-                match self.ext() {
-                    Some(x) => return x.control(c, ident).await,
-                    None => self.owned_control(c).await?,
-                }
-            }
-            c @ (Control::Scope { .. } | Control::ScopeOf { .. } | Control::Nodes { .. })
-                if self.ext().is_some() =>
-            {
-                return self.ext().expect("a cluster").control(c, ident).await;
+                self.owned_control(c).await?
             }
             // (one node: it keeps no control plane, so it takes no key, and holds every stream)
             Control::Scope { .. } | Control::ScopeOf { .. } => ControlResp::Scope { scope: None },
@@ -1016,11 +729,8 @@ impl<A: Addon> LocalNode<A> {
             Control::CursorAt {
                 stream,
                 time_ms,
-                settled,
+                settled: _,
             } => {
-                if settled {
-                    self.has_all(&stream, "does not say the end of").await?;
-                }
                 self.expire(&stream, crate::store::now_ms());
                 let mut gaps = match time_ms {
                     u64::MAX => vec![],
@@ -1071,33 +781,11 @@ impl<A: Addon> LocalNode<A> {
                 if let Ident::Scoped(_) | Ident::Key(_) = ident {
                     // (positions are on every node, so any node takes the commit; the
                     // stream's writers are known to its nodes)
-                    let has: HashSet<(String, u64)> = if self.holds(&stream) {
+                    let has: HashSet<(String, u64)> =
                         (self.store.frontiers(Some(&stream))?.into_iter())
                             .map(|f| (f.log.writer, f.log.epoch))
-                            .collect()
-                    } else {
-                        let end = Control::CursorAt {
-                            stream: stream.clone(),
-                            time_ms: u64::MAX,
-                            settled: false,
-                        };
-                        let body = Bytes::from(serde_json::to_vec(&end)?);
-                        let x = self.ext().context("a stream of no node")?;
-                        let f = x
-                            .forward(stream.clone(), Kind::Control, body, false)
-                            .await?;
-                        let end: ControlResp = serde_json::from_slice(&f.body)?;
-                        let end = end.cursor().unwrap_or_default();
-                        end.into_iter().map(|(w, e, _)| (w, e)).collect()
-                    };
+                            .collect();
                     names_its_writers(&stream, &cursor, &has)?;
-                }
-                // a tenant's reader groups, at most its class's (`Class::position_groups_max`)
-                if let Ident::Key(k) = &ident
-                    && let Some(s) = self.ext().and_then(|x| x.scope(k))
-                    && let Some(max) = s.class.position_groups_max
-                {
-                    self.groups_room(&s.prefix, &group, max)?;
                 }
                 self.commit_ranked(
                     &group,
@@ -1131,26 +819,13 @@ impl<A: Addon> LocalNode<A> {
             Control::Floor { stream } => ControlResp::Deleted {
                 epoch: self.store.floor(&stream),
             },
-            Control::Delete { stream } => {
-                if let Some(x) = self.ext() {
-                    return x.control(Control::Delete { stream }, ident).await;
-                }
-                ControlResp::Deleted {
-                    epoch: self.delete_stream(&stream).await?,
-                }
-            }
-            Control::DeleteOwned { stream, epoch } => {
-                if let Some(x) = self.ext() {
-                    return x
-                        .control(Control::DeleteOwned { stream, epoch }, ident)
-                        .await;
-                }
-                ControlResp::Deleted {
-                    epoch: self.delete_owned(&stream, epoch).await?,
-                }
-            }
+            Control::Delete { stream } => ControlResp::Deleted {
+                epoch: self.delete_stream(&stream).await?,
+            },
+            Control::DeleteOwned { stream, epoch } => ControlResp::Deleted {
+                epoch: self.delete_owned(&stream, epoch).await?,
+            },
             Control::Latest { stream } => {
-                self.has_all(&stream, "gives no newest values of").await?;
                 // (a contested batch's puts, and what follows them in their log, read by no
                 // one: `contest`. Limitation: a key whose newest put is one reads as none, the put
                 // before it gone from the map; its other nodes' answers have it)
@@ -1201,14 +876,4 @@ impl<A: Addon> LocalNode<A> {
 /// writer's name.
 pub(super) fn latest_bytes(k: &[u8], p: &[u8], writer: &str) -> u64 {
     4 * (k.len() + p.len()) as u64 + 96 + writer.len() as u64
-}
-
-/// Whether a read's answer holds no batch (`Kind::Batches` empty, or `Kind::TimedBatches` of
-/// none).
-pub(super) fn no_batches(f: &Frame) -> bool {
-    match f.kind {
-        Kind::Batches => f.body.is_empty(),
-        Kind::TimedBatches => f.body.get(..4).is_some_and(|n| n == [0; 4]),
-        _ => false,
-    }
 }

@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[doc(hidden)] // (a cluster's owner decides by the same rules: `ext::Ext::owner`)
+#[doc(hidden)]
 pub mod decide;
 pub(crate) mod replica;
 use replica::{Action, Answer, Event, Observe, Replica};

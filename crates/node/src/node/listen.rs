@@ -79,10 +79,8 @@ impl<A: Addon> LocalNode<A> {
                     .await
                     .with_context(|| format!("bind metrics {addr}"))?,
             };
-            // (a listener holds the node, and its cluster, while it listens)
-            let (node, ext) = (self.clone(), self.ext());
+            let node = self.clone();
             let task = tokio::spawn(async move {
-                let _ext = ext;
                 // (its requests' tasks go with it: `shutdown`)
                 let mut conns = tokio::task::JoinSet::new();
                 let room = Arc::new(Semaphore::new(METRICS_CONNS));
@@ -127,9 +125,8 @@ impl<A: Addon> LocalNode<A> {
             };
             let how = if tls.is_some() { "tls" } else { "tcp" };
             tracing::info!(node = self.cfg.id, "{how} listening on {addr}");
-            let (node, ext) = (self.clone(), self.ext());
+            let node = self.clone();
             let task = tokio::spawn(async move {
-                let _ext = ext;
                 // (its connections' tasks go with it: `shutdown`)
                 let mut conns = tokio::task::JoinSet::new();
                 let room = Arc::new(Semaphore::new(node.cfg.max_conns));

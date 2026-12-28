@@ -119,28 +119,21 @@ impl<A: Addon> LocalNode<A> {
         Ok(node)
     }
 
-    /// A restore's batches (`Archive::restore`): those of this node's streams go to its log
+    /// A restore's batches go to its log
     /// as a repair's do, each under its identity (one of a deleted stream is refused, a
     /// delete's record deletes: `durable`). Of each: whether this node holds it now, or
     /// `Err` of what it holds under the batch's identity with other bytes.
     pub async fn take(&self, batches: &[Batch]) -> Result<Vec<Result<bool, String>>> {
-        let mine = |b: &&Batch| self.holds(&b.id.log.stream);
         // (together: one group commit, not one each)
         // (unfenced, as repair: a restore puts back every epoch of a writer, in any order)
-        let stored = (batches.iter().filter(mine)).map(|b| self.store_unexpired(b, false));
-        let mut stored = futures::future::join_all(stored).await.into_iter();
+        let stored = batches.iter().map(|b| self.store_unexpired(b, false));
         let mut held = vec![];
-        for b in batches {
-            held.push(
-                match mine(&b)
-                    .then(|| stored.next().expect("one each"))
-                    .transpose()?
-                {
-                    Some(Ok(Local::Stored | Local::Duplicate)) => Ok(true),
-                    Some(Ok(Local::Conflict(e))) => Err(e),
-                    Some(Err(_) | Ok(Local::Expired(_) | Local::Closed(_))) | None => Ok(false),
-                },
-            );
+        for stored in futures::future::join_all(stored).await {
+            held.push(match stored? {
+                Ok(Local::Stored | Local::Duplicate) => Ok(true),
+                Ok(Local::Conflict(e)) => Err(e),
+                Err(_) | Ok(Local::Expired(_) | Local::Closed(_)) => Ok(false),
+            });
         }
         Ok(held)
     }
@@ -703,7 +696,6 @@ impl<A: Addon> LocalNode<A> {
             append_frames: AtomicU64::new(0),
             connections: Default::default(),
             retention_seconds: Histogram::new(SECONDS),
-            ext: Default::default(),
             cluster,
             owned,
             held: Default::default(),

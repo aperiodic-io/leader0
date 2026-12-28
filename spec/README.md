@@ -40,7 +40,6 @@ export, the SDK's agent features, the gateway and its products) are in
 | Live subscriptions: the start point, per-log order, held batches, per-stream watch and damage stop | `leader0-models` (`LiveFeed`, `TailWatch`) | Batches become durable out of order around the moment a feed starts; per-stream `Store::watch` with interleaved streams and disk damage | `crates/models/src/livefeed.rs` (`LiveFeed` (`crates/models/src/livefeed.rs`)) |
 | A compacted stream's map capped at `compacted_stream_bytes_max`, and `Latest` past one frame | model test, acceptance | `node::model_compacted_cap`: client puts, peers' copies and repair (fenced or not), and byte-identical retries in any order, against a reference map of each key's value. A put that would grow the map past the cap is refused; one that does not grow it, a retry and a copy are taken; the map serves what the reference holds, past the cap too (failed first: growth taken; then a retry of a put whose key shrank since was refused, now taken by `restorable`). `latest_past_one_frame_says_to_read_the_stream_from_a_consumer`. Not verified: puts in flight together may pass the check together (it is before the batch is applied), a few over the cap; a value's pinned batch is not counted. | `crates/node/src/node.rs` (`Compact`), `crates/node/src/node/append.rs` (`compacted_full`), `crates/node/src/node/rpc.rs` (`Latest`), `crates/cluster/src/node/replicate.rs` (`append_timed`) |
 | A compacted stream has no dedup window: each put of a key is an event | deterministic tests, cluster test, Go test, acceptance | Each failed first. `node::props_alone::a_node_alone_names_itself_for_every_stream_and_takes_no_key`: `Nodes` says the window of a stream, none of a compacted one. `model_archive::the_archive_holds_every_put_of_a_compacted_stream_s_key`, `model_export::every_put_of_a_compacted_stream_s_key_is_a_row`: the archive and the table hold every put, and `model_ids::a_wiped_node_waits_for_no_log_of_a_compacted_stream`: the export waits for no ids of it. `sdk_model.rs` and `clients/go/integration_test.go`: a Rust and a Go consumer deliver every put. `features/dedup.feature`: consumers of a node with a window, and a restore from the archive that gives back a key's newest value. No protocol model: which streams have a window is each node's config; `DedupRead` is of those that have one. Not verified: nodes whose configs differ on whether a stream is compacted. | `crates/node/src/node/listen.rs` (`dedup_window`), `crates/cluster/src/archive.rs` (`prepare`), `crates/node/src/export.rs` |
-| A tenant's reader groups held to its class's `position_groups_max` (control-plane state format 8) | model test, property test, acceptance | `node::model_position_groups::a_tenant_commits_under_its_quota_of_groups_and_its_groups_commit_on`: a tenant's key and the cluster's token commit under groups across the tenant's streams in any order, against a reference set; a new group past the quota is refused saying so, a held one commits on, the cluster's token is not held to it (failed first: every group taken). `commits_in_flight_together_pass_the_quota_by_at_most_their_number`: 6 new groups at once from one under the quota land at most 6 over it, and none after. `tenants::a_snapshot_that_is_not_one_is_refused` (the lowest format that holds a state) and `a_list_takes_its_room_once_and_an_older_snapshot_reads_without_one` (the format sequence): 8 once a class sets it, refused by a reader of 7, a format 7 state read as it is. `features/control.feature`: a quota of 2, the third group refused, across a node's kill and restart, a held group committing on. Not verified (stated): each node counts its own positions, so commits of new groups in flight together, here or on other nodes, pass the quota by as many as are in flight. | `crates/node/src/node/status.rs` (`groups_room`), `crates/node/src/node/rpc.rs` (`Control::Commit`), `crates/wire/src/control.rs` (`Class::position_groups_max`), `private:tenant-suite/src/tenants.rs` (`State::format`) |
 | A feed's batches held behind gaps capped at `max_held_batches_per_feed` | property test, acceptance | `node::props_many_feed::a_feed_ends_past_its_held_batches_and_sends_none_out_of_order`: a writer leaves a gap and writes on while another's batches wake the feed; it holds up to the cap, sends nothing of the gapped log, and past the cap ends with an error naming it (failed first: it held on); opened again while the gap stays, it holds afresh from none and goes on until the cap's worth more, so no loop of opens. `features/feed-gaps.feature`: a cap of 4, the feed ends saying why, and the node logs it. A feed of one stream reads each log in sequence from the store and holds none. No protocol model: one feed's own bound, an end the client already handles. | `crates/node/src/node/feed.rs` (`max_held_batches_per_feed`) |
 | A stream's writer logs capped at `max_writer_logs_per_stream` for a client's append | model test, acceptance | `node::model_writer_logs`: client appends, peers' copies and repair (`store_local`, fenced or not), and byte-identical retries in any order, against a reference set of the stream's live logs. A client opens logs up to the cap and is refused past it; a log held takes more; a retry of what is stored is a duplicate; a copy is never refused (failed first: a third log was taken at a cap of 2). No protocol model: one node's admission of one batch, checked before any side effect. Not verified: appends that open logs at once may pass the check together (it is not under `begin_local`'s lock), a few over the cap. | `crates/node/src/node/append.rs` (`logs_full`), `crates/node/src/store/write.rs` (`opens_past`), `crates/cluster/src/node/replicate.rs` (`append_timed`) |
 | A status cut at `STATUS_LOGS` logs, saying how many there are (`logs_total`, peer protocol 10) | proptest, unit, acceptance | `proto::props_status`: `logs_total` round-trips, an answer without it (a node of 9) reads as 0, and a status of `STATUS_LOGS` frontiers at the longest names, every character escaped, fits `MAX_FRAME_BYTES`. `node::status::props`: a node names the first logs in order up to its cap and counts them all (failed first: no `logs_total`). `features/dormant.feature`: 5000 writer logs, a restart, then a status of the first 4096 and 5000. No protocol model: one answer, no interleaving. | `crates/wire/src/proto.rs` (`Status`, `STATUS_LOGS`), `crates/node/src/node/status.rs` |
@@ -365,8 +364,7 @@ there (the design notes, M). Before it ran so, the lines only `leader0-cluster`'
 ran (llvm-cov of each crate's tests over `crates/node/src`) carried 133 of the crate's 3,705
 mutants; each now has a `leader0-node` test that catches it: the arena class's refusals,
 `store`'s `a_log_out_of_ram_begins_past_the_segments_the_log_dropped` and replay test,
-`node::props_config`, `node::props_cluster_hooks` over a fake of the cluster's hook
-(`node::fake_ext::Fake`, an `Ext` a test sets), `node::props_damage`'s restore and scrub, the
+`node::props_config`, `node::props_damage`'s restore and scrub, the
 list of a node's streams, and `node::model_packs` (the model of a node's packs, moved from
 `leader0-cluster`; gone with the packs store in U6, its tier test kept as
 `node::model_tier_events`).
@@ -423,9 +421,7 @@ SDK's `TestANodeWhoseHelloSaysAnOlderProtocolIsRefusedNamingIt`), and a hello th
 below 18, at a node and at a gateway (`hello_protocol`:
 `model_append_many::a_hello_of_a_protocol_older_than_this_node_takes_is_refused_naming_both`, failed
 first: it was let in; `frames::tests::the_door_acks_in_the_layout_the_client_s_hello_reads`). A frame of
-replicates without times is refused too (`Kind::ReplicateMany`: `REPLICATE_MANY_REMOVED`,
-`props_cluster_hooks::a_replicate_is_a_peer_s_own_and_a_hand_off_s_copy_is_not_fenced`, failed
-first: it was taken). A hello that says no protocol, as no SDK's or node's does, is taken, and
+replicates without times is refused too (`Kind::ReplicateMany`: `REPLICATE_MANY_REMOVED`). A hello that says no protocol, as no SDK's or node's does, is taken, and
 answered a read without times
 (`node::props_classes::a_read_with_times_is_answered_without_them_to_a_connection_before_them`)
 and an ack without ids, a bit for each node below 32 (`acks_for`:
@@ -3388,7 +3384,7 @@ are skipped as sent. Test that failed first:
 The other rules at the code: `direct_multicast_handles_gaps_folded_epochs_and_owner_logs`
 (gaps, folded epochs, owner logs), `direct_multicast_delivers_identically_with_dedup_off_and_on_and_recovers_lag`
 (the bytes after dedup's rewrite; a receiver 276 batches behind gets each once from the store),
-`direct_multicast_enforces_holds_and_key_revocation`, the property
+the property
 `direct_multicast_matches_store_read_cursor_across_writers` (what a feed takes is what a read of
 the store gives, two writers, any order), and `store::model_watch` (the push and the wake-up
 between them cover every batch a read gives more of; a ring only while the stream has a feed of
@@ -6018,7 +6014,7 @@ Not verified: that Ed25519 signatures are not forged (the model takes it as give
 | Part | Tool | What it holds | Where |
 |---|---|---|---|
 | Three peers of two connections each that ask for batches, any of which may take none of them, against each connection's room, each peer's share and one budget for all | `leader0-models` (`PeerAnswers`, `pr`) | `Bound`: the budget is never passed. `OneTakesAll`: a peer holds no more of it than its share, over all its connections. `AcksWaitForOwn`: a request that waits for the budget holds none of its connection's room. `Stuck`: while peers read, every request is answered. Rules off that fail: `all`, `share`, `by_peer`, `room_last`, `back` | `crates/models/src/peer_answers.rs` |
-| The same, in the code | node tests, proptest | A peer's request for batches waits for the budget, holds what its answer takes until its last copy is gone, and nothing else waits for it; more requests than fit are all answered; peers that take nothing hold their shares at most | `node::peer_answers::model`, `node::props_cluster_hooks` |
+| The same, in the code | node tests, proptest | A peer's request for batches waits for the budget, holds what its answer takes until its last copy is gone, and nothing else waits for it; more requests than fit are all answered; peers that take nothing hold their shares at most | `node::peer_answers::model` |
 | A link closed for being idle | `leader0-models` (`PeerLink`, rule `unheld`), a cluster test against a scripted peer, acceptance | No request holds a link that is closed for being idle; the peer reads as up, and the next request dials | `crates/models/src/peer_link.rs`, `node::peer::model_idle`, `features/metrics.feature` |
 
 ## An owned stream's nodes as the list changes: `OwnedConfig` (`crates/models/src/owned_config.rs`)
@@ -6090,8 +6086,8 @@ not given (a quorum of the nodes it knows is not one of the stream's); `checks_f
 `LocalNode::serve_control`'s `ReadCursor`, which reads again if the node had not settled when it began, or goes by another list since
 (an end and the newest values are read after the check); `still_on` is `LocalNode::has_all`, which
 looks at the node's list after a read that found nothing, and before it reads an end or the newest
-values (`props_cluster_hooks::a_node_dropped_from_a_stream_*`, and
-on real nodes `props_move::a_node_that_learns_during_a_read_*`); `gate` is `cli::unsettled` and `one_out`
+values (on real
+nodes, then, `props_move::a_node_that_learns_during_a_read_*`); `gate` is `cli::unsettled` and `one_out`
 is `cli::silent_out`, both at `leader0-node place`, which `--force` turns off. The lowered and raised
 cases were reproduced on real nodes before the rules
 (`props_move` in `crates/cluster/tests/cluster.rs`, one test a rule: a consumer caught up with none
@@ -6105,8 +6101,8 @@ An owner's count leaves out the nodes only an earlier list names (`ControlResp::
 `Client::end` and `latest` count answers as a reader does, and a node that would say nothing more of
 none gives them none (`LocalNode::has_all`; `end` asks so, `Control::CursorAt`'s `settled`; a node of
 the release before does not know the question, and answers), and one that does not hold the stream
-passes on neither, as one node's answer would count twice
-(`props_cluster_hooks::a_node_that_does_not_hold_a_stream_*`). Reproduced on real nodes as the others.
+passes on neither, as one node's answer would count twice.
+Reproduced on real nodes as the others.
 
 Not verified: asks and reads are one step in the model, so not a list that changes the stream's nodes
 and settles between a read's ask and its answers; two nodes that both stop after a list took both out ("Not verified", below); sequences

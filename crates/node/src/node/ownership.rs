@@ -528,10 +528,7 @@ impl<A: Addon> LocalNode<A> {
         }
         drop(g);
         self.store.fire_feeds(&id.log.stream);
-        // (the archive and the export read the log on from where it stopped)
-        if let (Some(x), Some(b)) = (self.ext(), self.store.get(id)) {
-            x.durable(&b);
-        }
+        // (the export reads the log on from where it stopped)
         #[cfg(feature = "export")]
         if let Some(x) = &self.exporter {
             x.dirty.note(&id.log);

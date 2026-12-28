@@ -933,7 +933,7 @@ impl Gateway {
 
 impl Gateway {
     /// A tenant's feed of several streams: one of its places among its feeds, opened
-    /// on a node, which carries the members it does not hold (`Node::relay_many`). The nodes
+    /// on a node. The nodes
     /// see the gateway, so the tenant is kept to its prefixes here: a member outside them is
     /// refused with why in the gateway's own answer, and never reaches a node. What the node
     /// answers and pushes is passed on, its pushes metered as the tenant's reads, and the

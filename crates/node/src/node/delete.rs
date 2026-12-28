@@ -162,13 +162,9 @@ impl<A: Addon> LocalNode<A> {
         prefix: &str,
         after: &str,
         limit: u32,
-        local: bool,
     ) -> Result<(Vec<String>, bool)> {
         let limit = limit.clamp(1, LIST_MAX);
-        match self.ext().filter(|_| !local) {
-            Some(x) => x.streams((prefix.into(), after.into(), limit)).await,
-            None => self.streams_here(prefix, after, limit as usize),
-        }
+        self.streams_here(prefix, after, limit as usize)
     }
 
     /// What the node keeps of a stream outside its log, deleted below `epoch`: a compacted
@@ -198,12 +194,7 @@ impl<A: Addon> LocalNode<A> {
     /// archive's pass of each stream's first fresh node puts them (`leader0_cluster::archive`),
     /// and the uploader serves cold reads and deletes alone: two would put every batch twice.
     pub fn uploads(&self) -> Option<&crate::tier::Uploader> {
-        self.uploader.as_ref().filter(|_| self.alone())
-    }
-
-    /// Whether this node runs alone: no cluster around it (`Ext`).
-    pub fn alone(&self) -> bool {
-        self.ext().is_none()
+        self.uploader.as_ref()
     }
 
     /// Whether the stream is of a tier class (`StreamConfig::tier`).

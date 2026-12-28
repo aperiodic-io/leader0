@@ -103,9 +103,6 @@ impl<A: Addon> LocalNode<A> {
                 self.forget_deleted(&stream, epoch, at);
             }
         }
-        if let Some(x) = self.ext() {
-            x.durable(batch);
-        }
         // (the node's own streams are not put: what they hold is the node's, as the archive's)
         if let Some(u) = self.uploads()
             && !batch.id.log.stream.starts_with("__")
@@ -310,9 +307,6 @@ impl<A: Addon> LocalNode<A> {
             }
         }
         let checkpointed = self.retain_segments(now).await?;
-        if let Some(x) = self.ext() {
-            x.retained();
-        }
         // what changed goes to disk; then unused streams leave RAM. A pass that dropped
         // segments checkpointed before the drop: what the drop and the moments since changed
         // is the next pass's to write, as what appends change after a checkpoint is (a crash

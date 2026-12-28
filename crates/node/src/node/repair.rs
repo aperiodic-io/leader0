@@ -43,9 +43,6 @@ impl<A: Addon> LocalNode<A> {
             }
             d.record(&id.log.stream, &ids(theirs), dedup_now_s());
         }
-        if let Some(x) = self.ext() {
-            x.replaced(&theirs.id.log, theirs.id.first_seq);
-        }
         Ok(())
     }
 
@@ -57,20 +54,11 @@ impl<A: Addon> LocalNode<A> {
         let node = self.clone();
         // (a read a batch, of the whole log: not on the runtime's threads)
         let (checked, damaged) = blocking(move || node.damaged()).await??;
-        let (mut restored, mut errors) = (0, vec![]);
-        for (id, lsn) in &damaged {
+        let (restored, mut errors) = (0, vec![]);
+        for (id, _) in &damaged {
             tracing::warn!("scrub: {id:?} does not read from this node's disk");
-            let restore = match self.ext() {
-                Some(x) => x.restore(id.clone(), *lsn).await,
-                None => Err(anyhow!("no peer holds the bytes this node acknowledged")),
-            };
-            match restore {
-                Ok(()) => {
-                    restored += 1;
-                    tracing::warn!("scrub: {id:?} restored from a peer");
-                }
-                Err(e) => errors.push(format!("{id:?}: {e:#}")),
-            }
+            let e = anyhow!("no peer holds the bytes this node acknowledged");
+            errors.push(format!("{id:?}: {e:#}"));
         }
         Ok((checked, damaged.len() as u64, restored, errors))
     }

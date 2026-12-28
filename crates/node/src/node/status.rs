@@ -38,7 +38,7 @@ impl<A: Addon> LocalNode<A> {
         let h = self.store.hot_stats();
         Status {
             node_id: self.cfg.id,
-            domain: self.domain(),
+            domain: self.cfg.domain.clone(),
             batches,
             events,
             bytes,
@@ -154,7 +154,7 @@ impl<A: Addon> LocalNode<A> {
             seq,
             &[(time, &position_key(group, stream), &payload)],
         )?;
-        let ack = self.append(self.majority(), b).await;
+        let ack = self.append(1, b).await;
         anyhow::ensure!(
             ack.is_success(),
             "position commit not acknowledged: {ack:?}"

@@ -126,15 +126,15 @@ def fake_run(cmd, timeout, d):  # the bench: what it was asked, and its report
     owned = cmd[1] == "owned"
     open(cmd[cmd.index("--json") + 1], "w").write(_json.dumps(
         {"msgs_per_sec": 160e3 if owned else 170e3, "ack_p99_us": 900 if owned else 800}) + "\n")
-saved = (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.cpu_secs, _gate.run)
+saved = (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.run)
 _gate.subprocess.run, _gate.subprocess.Popen = fake_subprocess_run, lambda *a, **kw: FakeNode()
-_gate.wait_port, _gate.cpu_secs, _gate.run = (lambda port: None), (lambda pid: 0.0), fake_run
+_gate.wait_port, _gate.run = (lambda port: None), fake_run
 _gate.HEAD = "head-dir"  # (main sets it: the mesh's driver when a directory has no leader0-bench)
 try:
     with tempfile.TemporaryDirectory() as w:
         got = _gate.single_stream("base-dir", w, 18030, "head-dir")
 finally:
-    (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.cpu_secs, _gate.run) = saved
+    (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.run) = saved
 assert got == (160e3, 900, 170e3, 800), got
 assert [c[:2] for c in cmds] == [["head-dir/leader0-bench", "owned"], ["head-dir/leader0-bench", "mesh"]], cmds
 arg = lambda c, f: c[c.index(f) + 1] if f in c else None
@@ -143,44 +143,13 @@ for c in cmds:
     assert arg(c, "--rate") in (None, "0"), f"a single-stream run must be unthrottled: {c}"
     assert "--pipelined" not in c, f"one append in flight, as an owner has: {c}"
 assert arg(cmds[1], "--copies") == "2" and "--latency" in cmds[1], cmds[1]
-assert all(c["flush_delay_ms"] == 0 for c in configs), configs
+assert all(c["flush_delay_ms"] == 0 for c in configs), "a cell refuses write caching"
 # a head whose ack is 3x slower fails its row; the same code's spread passes
 P99_BASE = [880.0, 910.0, 1250.0, 870.0, 905.0]
 P99_SAME = [900.0, 1400.0, 890.0, 915.0, 880.0]
 assert not verdict(P99_BASE, [3 * x for x in P99_BASE], 0.5, lower=True)[0], "a 3x slower ack p99 must fail"
 assert verdict(P99_BASE, P99_SAME, 0.5, lower=True)[0], "the same code's p99 spread must pass"
 print("perf-gate single-stream rows: ok")
-
-# Many streams on one node, four times what its budget keeps in RAM: the row drives the node of
-# its own side, with the head's bench where the base has no `streams` target, and reads the mix's
-# ack p99, not the load's.
-cmds.clear()
-def fake_streams(cmd, timeout, d):
-    cmds.append((cmd, _json.load(open(f"{d}/node-0.json"))))
-    open(cmd[cmd.index("--json") + 1], "w").write(
-        _json.dumps({"step": "load", "ack": {"p99_ms": 90.0}}) + "\n" + _json.dumps({"step": "mix", "ack": {"p99_ms": 7.5}}) + "\n")
-nodes = []
-def fake_init(cmd, **kw):
-    _json.dump({}, open(f"{cmd[cmd.index('--dir') + 1]}/node-0.json", "w"))
-saved = (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.run)
-_gate.subprocess.run, _gate.wait_port, _gate.run = fake_init, (lambda port: None), fake_streams
-_gate.subprocess.Popen = lambda cmd, **kw: nodes.append(cmd) or FakeNode()
-try:
-    with tempfile.TemporaryDirectory() as w:
-        got = _gate.many_streams("base-dir", w, 18030, "head-dir")
-finally:
-    (_gate.subprocess.run, _gate.subprocess.Popen, _gate.wait_port, _gate.run) = saved
-assert got == 7.5, got
-[(cmd, cfg)] = cmds
-assert cmd[:2] == ["head-dir/leader0-bench", "streams"] and nodes[0][0] == "base-dir/leader0-node", (cmd, nodes)
-assert int(arg(cmd, "--streams")) >= 3 * cfg["hot_streams_bytes"] / 1600, "the streams must not fit in RAM"
-assert cfg["flush_delay_ms"] > 0, "an fsync before each ack hides what the row is for"
-# a node that swept the streams in RAM twice an eviction, against its base (alternating runs)
-ONCE = [15.4, 15.6, 15.9, 15.6, 11.8]
-TWICE = [22.0, 22.2, 23.3, 22.9, 22.6]
-assert not verdict(ONCE, TWICE, 0.25, lower=True)[0], "an eviction run twice must fail"
-assert verdict(ONCE, ONCE[::-1], 0.25, lower=True)[0], "the same build's spread must pass"
-print("perf-gate many streams row: ok")
 
 # The rows can be run in parts (`--shard k/n`): together they run each row once, and a
 # shard that is not one, or that would judge nothing, is refused rather than passed

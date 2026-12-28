@@ -320,9 +320,6 @@ impl<A: Addon> LocalNode<A> {
             };
         }
         self.to_end(|node| async move {
-            if let Some(x) = node.ext() {
-                return x.append(copies, bytes).await;
-            }
             let t = crate::clock::now();
             let ack = node.append_here(copies, bytes).await;
             node.appended(&ack, t);

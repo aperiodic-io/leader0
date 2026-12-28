@@ -472,33 +472,6 @@ async fn a_wrong_expect_is_answered_before_the_batch_is_read() {
     node.shutdown().await;
 }
 
-/// Why: a cluster's layer supplies its own owner (`Ext::owner`, the cluster's coordinator): its
-/// answer is the node's, and the node's own owner is not asked; a cluster that supplies none
-/// leaves the node's (`owner::Local`), as a node with no cluster has.
-#[tokio::test]
-async fn a_cluster_s_owner_answers_in_place_of_the_node_s() {
-    use crate::node::fake_ext::Fake;
-    let claim = || OwnerReq::Claim {
-        stream: STREAM.into(),
-        epoch: 4,
-    };
-    let theirs = encode_owner(&refusal(OwnerCode::Unknown, 9, "the cluster's"), &[]);
-    for (supplied, want) in [
-        (Some(theirs), Said::Refused(OwnerCode::Unknown, 9)),
-        (None, Said::Claimed(0)),
-    ] {
-        let d = tempfile::tempdir().unwrap();
-        let node = LocalNode::start(config(d.path())).await.unwrap();
-        let fake = Fake {
-            owner: supplied,
-            ..Fake::default()
-        };
-        let _x = fake.attach(&node);
-        assert_eq!(ask(&node, claim(), Bytes::new()).await, want);
-        node.shutdown().await;
-    }
-}
-
 /// Why (review): an append whose batch the copy stored, and whose mark a newer claim refused
 /// (the claim landed between the two), was answered `fenced`: a refusal says nothing was
 /// stored, and the client sent the event again, which the newer claim's log already held at

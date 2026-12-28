@@ -1,7 +1,5 @@
 //! The local node (`LocalNode`): accepts appends for *any* writer log and stores them in its
-//! group-commit WAL; a cluster (`leader0-cluster`'s `Node`, through `ext::Ext`) replicates them
-//! directly to peers in other failure domains and acknowledges once `copies` distinct
-//! domains hold a durable copy.
+//! group-commit WAL.
 //!
 //! There is no leader and no per-partition consensus on the data path:
 //! every writer log has exactly one writer, so the order inside a log is fixed
@@ -28,11 +26,10 @@ mod status;
 mod suspend;
 
 use crate::addon::{Addon, NoAddon};
-use leader0_wire::control::Scope;
 use leader0_wire::keys::{Presented, constant_time_eq};
 use leader0_wire::serve::{
     CONN_OUT_BYTES, Feeds, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TlsConfig, TokenConfig,
-    answer_bound, key_allows, names_its_writers, need, rate_key, retried, warn_unbounded,
+    answer_bound, names_its_writers, need, rate_key, retried, warn_unbounded,
 };
 
 use crate::dedup::{self, Streams};
@@ -296,156 +293,6 @@ pub struct Traffic {
     pub limit: Option<(u64, String)>,
 }
 
-/// The hooks a cluster adds (`ext::Ext`): the one way the local node reaches the cluster, which
-/// reaches it back through `Node::local` alone (the design notes §6.3). Called on
-/// the `dyn Ext` alone.
-pub mod ext {
-    use super::*;
-
-    /// What a cluster adds to the local node (`Node` is the one there is): a `LocalNode` with
-    /// none is one node on its own, and answers each of these as one node does.
-    pub trait Ext: Send + Sync {
-        /// This node's failure domain, by the cluster's list.
-        fn domain(&self) -> String;
-        /// Whether this node is one of the stream's nodes.
-        fn holds(&self, stream: &str) -> bool;
-        /// The copies the node's own records (reader positions, deletes) are acknowledged at.
-        fn majority(&self) -> u8;
-        /// An append: this node's copy, and the stream's other nodes' (`Node::append`).
-        fn append(self: Arc<Self>, copies: u8, bytes: Bytes) -> BoxFuture<'static, Ack>;
-        /// The streams of every node, this one's among them (`Node::streams`).
-        fn streams(
-            self: Arc<Self>,
-            q: (String, String, u32),
-        ) -> BoxFuture<'static, Result<(Vec<String>, bool)>>;
-        /// `batch` is durable on this node (the archive takes note).
-        fn durable(&self, batch: &Batch);
-        /// A retention pass dropped what it dropped (`Node::forget_gone`).
-        fn retained(&self);
-        /// Why the node is not ready (`/health` answers 503 with it, `/live` does not): the
-        /// cluster's control plane stopped for good on this node.
-        fn unready(&self) -> Option<&'static str> {
-            None
-        }
-        /// The class a stream the config does not name is kept by: its tenant's (under the
-        /// key `<tenant>/*`, which `LocalNode::class` makes: an append reads no key).
-        fn class(&self, stream: &str) -> Option<StreamConfig>;
-        /// Whether the list the node goes by places the stream in an owned class
-        /// (`Rules::owned`): it refuses a plain writer's batch of it.
-        fn owned_class(&self, _stream: &str) -> bool {
-            false
-        }
-        /// Whether the stream's requests wait for the node's first copy of the tenants' classes.
-        fn class_unknown(&self, stream: &str) -> bool;
-        /// What is suspended of the stream (`control::Command::Suspend`), as far as this node
-        /// knows.
-        fn suspended(&self, _stream: &str) -> Option<leader0_wire::control::Suspension> {
-            None
-        }
-        /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
-        fn passes_on(&self, ident: Ident, stream: &str) -> bool;
-        /// Whether the node is new to the stream since it last settled (Placement rule
-        /// `gained_unheard`), or the stream was on more nodes then (ListChange rule
-        /// `fewer_silent`): its read answer with nothing past the cursor says nothing.
-        fn unsettled(&self, _stream: &str) -> bool {
-            false
-        }
-        /// The list of nodes the node goes by: another, once it takes one.
-        fn list_key(&self) -> (u64, u64);
-        /// Asks the peers' lists once the node started (Placement rule `restart_looks`):
-        /// whether a majority of its list answered.
-        fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
-            Box::pin(async { true })
-        }
-        /// The public key the list of nodes gives node `id` (`Rules::keys`).
-        fn peer_key(&self, _id: u32) -> Option<[u8; 32]> {
-            None
-        }
-        /// Whether peer `peer` is one of the stream's nodes.
-        fn peer_holds(&self, peer: u32, stream: &str) -> bool;
-        /// A request one of the stream's nodes answers (`Node::forward`); `once`: one that
-        /// must be applied at most once (a delete), sent to one node at most.
-        fn forward(
-            self: Arc<Self>,
-            stream: String,
-            kind: Kind,
-            body: Bytes,
-            once: bool,
-        ) -> BoxFuture<'static, Result<Frame>>;
-        /// A live feed one of the stream's nodes serves (`Node::relay_feed`).
-        fn relay_feed(
-            self: Arc<Self>,
-            stream: String,
-            req: Frame,
-            ident: Ident,
-            tx: Out,
-        ) -> BoxFuture<'static, ()>;
-        /// The members of a feed of several streams this node does not hold, each carried by
-        /// one of its nodes (`Node::relay_many`): `changes` are their adds and removes, and
-        /// what their nodes answer and push goes to `tx`. It returns when one of them ends its
-        /// part, with why (the feed ends, and says so), or with none once that is said (a key
-        /// refused) or nobody is told (`changes` closed, `tx` gone).
-        fn relay_many(
-            self: Arc<Self>,
-            req_id: u64,
-            ident: Ident,
-            tx: Out,
-            changes: mpsc::Receiver<SubscribeMany>,
-        ) -> BoxFuture<'static, Option<String>>;
-        /// A tenant's key a connection presented, if the control plane takes it.
-        fn key(&self, token: &str) -> Option<Ident>;
-        /// What a tenant's key may do now.
-        fn scope(&self, key: &Presented) -> Option<Scope>;
-        /// A token's append rate, counted for the cluster (`Node::admit_rate`): the wait, or
-        /// none if it is refused.
-        fn admit_rate(
-            self: Arc<Self>,
-            key: String,
-            rate: u64,
-            bytes: u64,
-        ) -> BoxFuture<'static, Option<u64>>;
-        /// A peer's copy of a batch (`Node::replicate`).
-        /// `from`: the peer that sent it, and the incarnation its link's hello said.
-        /// `accept`: when its origin accepted it (`Kind::ReplicateTimed`), else None (a peer of a
-        /// version before it: it is accepted now, here).
-        fn replicate(
-            self: Arc<Self>,
-            batch: Bytes,
-            fenced: bool,
-            from: (u32, u64),
-            accept: Option<u64>,
-        ) -> BoxFuture<'static, Ack>;
-        /// A message of the control plane's log, from peer `from` (authenticated).
-        fn raft(self: Arc<Self>, from: u32, body: Bytes) -> BoxFuture<'static, Result<Bytes>>;
-        /// A request of the Enterprise edition, and those a cluster answers its own way.
-        fn control(
-            self: Arc<Self>,
-            c: Control,
-            ident: Ident,
-        ) -> BoxFuture<'static, Result<ControlResp>>;
-        /// The owner of an owned stream's request (`Kind::Owner`, `OwnerReq`; `tail`: an
-        /// append's batch), when the cluster runs it: its answer as `encode_owner` encodes it.
-        /// None: the node runs it alone (`owner::Local`, crates/models/src/owned_local.rs), as
-        /// a node with no cluster does.
-        fn owner(
-            self: Arc<Self>,
-            _req: &OwnerReq,
-            _tail: &Bytes,
-        ) -> Option<BoxFuture<'static, Bytes>> {
-            None
-        }
-        /// Restores a batch whose copy here (at `lsn`) does not read, from a peer.
-        fn restore(self: Arc<Self>, id: BatchId, lsn: u64) -> BoxFuture<'static, Result<()>>;
-        /// A batch was logged in place of another (the archive takes note).
-        fn replaced(&self, log: &LogId, first_seq: u64);
-        /// The cluster's own series of `/metrics`, and its peers'.
-        fn metrics(&self, out: &mut String);
-        fn peer_metrics(&self, out: &mut String);
-        /// The oldest delete the archive has yet to follow.
-        fn oldest_deleted(&self) -> Option<u64>;
-    }
-}
-
 /// Probes in a row a peer must miss to be gone (with `replace_after_ms` since its last answer):
 /// a peer is gone because it does not answer, not because the leader was slow to ask.
 pub const MISSES: u32 = 3;
@@ -578,8 +425,6 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// Open connections: clients', peers'.
     pub connections: [AtomicU64; 2],
     pub retention_seconds: Histogram,
-    /// The cluster this node is part of, if any (`Ext`): none, and the node is one node.
-    pub ext: std::sync::OnceLock<std::sync::Weak<dyn ext::Ext>>,
     /// Whether the node serves a cluster's requests (`edition_serves`): false for the binary that
     /// runs one node.
     pub cluster: bool,
@@ -667,12 +512,8 @@ impl<A: Addon> LocalNode<A> {
             .unwrap_or(0);
         // (a promise at the floor's own epoch is the new stream's owner, `Copy::promise`; a
         // delete's floor is above every fence it saw; a stream of an owned class takes no
-        // plain writer's batch at all, OwnedWriter rule `class_refuses`: a cluster's node by
-        // the list it goes by, a node on its own by its config, its only list)
-        let class = match self.ext() {
-            Some(x) => x.owned_class(stream),
-            None => self.cfg.stream(stream).is_some_and(|(_, c)| c.owned),
-        };
+        // plain writer's batch at all, OwnedWriter rule `class_refuses`)
+        let class = self.cfg.stream(stream).is_some_and(|(_, c)| c.owned);
         fence > 0 && fence >= self.store.floor(stream) || class
     }
 
@@ -714,29 +555,7 @@ impl<A: Addon> LocalNode<A> {
 }
 
 impl<A: Addon> LocalNode<A> {
-    /// The cluster this node is part of, if any.
-    fn ext(&self) -> Option<Arc<dyn ext::Ext>> {
-        self.ext.get().and_then(std::sync::Weak::upgrade)
-    }
-
-    /// This node's failure domain.
-    fn domain(&self) -> String {
-        self.ext()
-            .map_or_else(|| self.cfg.domain.clone(), |x| x.domain())
-    }
-
-    /// Whether this node is one of the stream's nodes: one node alone holds every stream.
-    fn holds(&self, stream: &str) -> bool {
-        self.ext().is_none_or(|x| x.holds(stream))
-    }
-
-    /// The copies the node's own records are acknowledged at.
-    fn majority(&self) -> u8 {
-        self.ext().map_or(1, |x| x.majority())
-    }
-
     /// This node's answer to its own owner's request, as a peer's owner is answered.
-    #[doc(hidden)] // (a cluster's owner: `ext::Ext::owner`)
     pub async fn owner_call(self: &Arc<Self>, c: Control) -> Result<Frame> {
         // (the write gate's floor, as a peer's owner's batch waits under: a fork's copies and a
         // claim's catch-up are many, and what they take is not known when they are admitted)
@@ -1526,51 +1345,6 @@ const METRICS_CONNS: usize = 64;
 /// Admin reads served at once (`LocalNode::admin`): a scrape and an operator's status.
 const ADMIN_READS: usize = 2;
 
-/// The stream a control request is answered from, by one of its nodes: what the request reads
-/// or deletes is only there. None: any node answers (a reader's position is on every node, and
-/// so is what a request not about one stream asks for).
-fn on_its_nodes(c: &Control) -> Option<&str> {
-    match c {
-        Control::Read { stream, .. }
-        | Control::ReadCursor { stream, .. }
-        | Control::CursorAt { stream, .. }
-        | Control::Latest { stream }
-        | Control::Delete { stream }
-        | Control::DeleteOwned { stream, .. }
-        | Control::Floor { stream } => Some(stream),
-        Control::FetchLog { log, .. } => Some(&log.stream),
-        Control::ReadEvent { log, .. } => Some(&log.stream),
-        // (what this node holds and fences, whatever its list says: the CursorBound model, Ask)
-        Control::Ends { .. }
-        | Control::Commit { .. }
-        | Control::Position { .. }
-        | Control::Nodes { .. }
-        // (an owner asks each of the stream's nodes itself: `Node::owned_control`)
-        | Control::Promise { .. }
-        | Control::Own { .. }
-        | Control::Owned { .. }
-        | Control::Streams { .. }
-        | Control::Stored { .. }
-        | Control::Tenant { .. }
-        | Control::Tenants
-        | Control::Scope { .. }
-        | Control::ScopeOf { .. }
-        | Control::Admit { .. }
-        | Control::Status
-        | Control::Repair
-        | Control::Scrub
-        | Control::Fetch { .. }
-        | Control::Inventory { .. }
-        | Control::Placement { .. }
-        | Control::Place { .. }
-        | Control::Suspend { .. }
-        | Control::Suspension { .. }
-        | Control::Voters { .. }
-        | Control::Fences { .. }
-        | Control::Lacks { .. } => None,
-    }
-}
-
 const UNAVAILABLE: &str = "503 Service Unavailable";
 
 /// An answer of the metrics port: a status line, the headers, and a body of text.
@@ -1682,10 +1456,6 @@ fn encode_floors(m: &BTreeMap<String, crate::store::Age>) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod model_compacted_cap;
-#[cfg(test)]
-mod model_position_groups;
-#[cfg(test)]
 mod model_positions;
 #[cfg(test)]
 mod model_writer_logs;
@@ -1793,17 +1563,6 @@ mod props_copy_limit;
 /// the pure functions only leader0-cluster's tests ran: step M of the design notes).
 #[cfg(test)]
 mod props_config;
-
-/// A cluster for the node's own tests (`ext::Ext`): what leader0-cluster's `Node` answers, as
-/// the test sets it, so the code a cluster reaches in this crate is run by this crate's tests
-/// (step M of the design notes). What a test does not set answers as a node alone would.
-#[cfg(test)]
-pub(crate) mod fake_ext;
-
-/// What the node does with what its cluster says (`ext::Ext`, here `fake_ext::Fake`): the code
-/// a cluster reaches in this crate, run by this crate's tests (step M of the design notes).
-#[cfg(test)]
-mod props_cluster_hooks;
 
 /// A tier class's sessions on a node alone with an object store (`tier`, the Tiered model in
 /// crates/models/src/tiered.rs, with extents: the design notes, 8), and where a

@@ -275,26 +275,6 @@ async fn a_scrub_alone_says_why_it_restores_no_damaged_batch() {
     assert!(errors[0].contains("no peer holds the bytes"), "{errors:?}");
 }
 
-/// Why: a damaged batch a peer gives back is counted restored, and is no error of the
-/// scrub's (`Ext::restore`, here `fake_ext::Fake`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_scrub_counts_a_damaged_batch_a_peer_restores() {
-    let d = tempfile::tempdir().unwrap();
-    let node = node(&d).await;
-    for seq in 0..2 {
-        assert!(node.append(1, batch(seq)).await.is_success());
-    }
-    damage(&d, 0);
-    let _x = crate::node::fake_ext::Fake {
-        restores: true,
-        ..Default::default()
-    }
-    .attach(&node);
-    let (checked, damaged, restored, errors) = node.scrub().await.unwrap();
-    assert_eq!((checked, damaged, restored), (2, 1, 1));
-    assert!(errors.is_empty(), "{errors:?}");
-}
-
 /// Why: a damaged batch is replaced only by the bytes this node acknowledged (Scrub.tla,
 /// Restore: `same_ident`), logged anew; then it reads, here and after a restart. The
 /// damaged record in the active segment is sealed first, or the next start's recovery of

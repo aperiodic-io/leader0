@@ -73,7 +73,7 @@ step take from where.
 | **2. The hooks** | What a build may add to the control plane (`control::Tenancy`) becomes operations of the one log, applied through a hook of the cell. This repository's build adds none | written in `crates/cell`; `control.rs` stays until step 5 |
 | **3. The switch** | `leader0-node` is the cell: the binary, what it refuses, the scenarios whose promise changes, the README and [ARCHITECTURE.md](../ARCHITECTURE.md), in one | the binary's name |
 | **4. One binary** | PRs 11 to 13 and 16 to 18 of one-node-binary.md, and the agents' features on a cell | `leader0-node-single` off the store of releases up to 0.10 |
-| **5. The deletion** | `crates/cluster`, the clustered agents' build, the mesh's models, openraft. Done, before step 4. Left in `crates/node`: the cluster's hooks (`node::ext`) and the peer requests they serve, which no binary reaches. redb stays: the one-node binary's database | deletions only |
+| **5. The deletion** | `crates/cluster`, the clustered agents' build, the mesh's models, openraft. Done, before step 4. The cluster's hooks in `crates/node` (`node::ext`) and the peer requests they served went after. redb stays: the one-node binary's database | deletions only |
 
 PRs 11 to 13 and 16 to 18 of one-node-binary.md (extents, forks and event reads in every build, the
 traces reader, `serve --single`) are not done. `leader0-node-single` and its agents' build stay on
