@@ -2050,6 +2050,10 @@ impl Node {
 
     fn own(&mut self, to: To, body: &Bytes) -> Result<()> {
         let (r, tail): (OwnerReq, _) = decode_owner(body)?;
+        // (it names no stream of its own: refused before a stream is looked for)
+        if matches!(r, OwnerReq::Peer { .. }) {
+            anyhow::bail!("a peer's owner request is {NOT_IN_BUILD}");
+        }
         ensure!(self.may(to.0, Need::Write(r.stream())), "forbidden");
         names("stream", r.stream())?;
         ensure!(!r.stream().starts_with("__"), "a stream of the node's");
@@ -2088,9 +2092,6 @@ impl Node {
             }
             // (refused by name, as the one-node build without the agents' addon does)
             OwnerReq::Fork { .. } => anyhow::bail!("a fork is {NOT_IN_BUILD}"),
-            OwnerReq::Peer { .. } => {
-                anyhow::bail!("a peer's owner request is {NOT_IN_BUILD}")
-            }
             r => self.park(None, Ask::Owner(r), to),
         }
         Ok(())
