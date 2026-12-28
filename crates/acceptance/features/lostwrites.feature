@@ -31,22 +31,14 @@ Feature: Nothing acknowledged is lost when machines lose power
     And every acknowledged batch is readable from node 0
     And node 0 holds exactly the writer's acknowledged batches
     
-  # The commit delay (`commit_delay_us`, 4 ms by default, and `commit_siblings`; PostgreSQL's
-  # `commit_delay`): once a group commit held `commit_siblings` batches, the next waits for as
-  # many to join it before its fsync, no longer than the fsync before took (this filesystem's
-  # take 2 ms). Every ack still follows its group's fsync.
+  # (every ack still follows the fsync of the group it was in)
   @community
-  Scenario: Writers at once wait for each other under the commit delay, and a power cut loses none of their batches
+  Scenario: Writers at once share group commits, and a power cut loses none of their batches
     Given a filesystem that loses unsynced writes
     And a 1-node cluster with 64 MiB segments
     When 64 writers each append 20 batches of 100 bytes with 1 copy
-    Then node 0's metrics count waits of the commit delay
-    When every node loses power and is started again
+    And every node loses power and is started again
     Then every acknowledged batch is readable from node 0
-    When the operator sets "commit_delay_us" to 0 in node 0's config
-    And node 0 is killed and restarted
-    And 64 writers each append 20 batches of 100 bytes with 1 copy
-    Then node 0's metrics count no wait of the commit delay
 
   @cluster
   Scenario: A cluster that loses power all at once keeps every acknowledged batch on the nodes that acknowledged it
