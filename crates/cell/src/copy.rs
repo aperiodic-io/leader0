@@ -237,7 +237,10 @@ fn write(
                 }
             }
             END => break serde_json::from_slice(&b)?,
-            3 => anyhow::bail!("a copy of the earlier format: that node is to be upgraded"),
+            3 => anyhow::bail!(
+                "a copy of a release before this one, whose format this node does not take: \
+                 copy from a node of this release"
+            ),
             k => anyhow::bail!("a copy's part of an unknown kind {k}"),
         }
     };
@@ -628,7 +631,7 @@ mod model {
         let mut before = all.clone();
         *before.last_mut().unwrap() = &old;
         let no = take_in(&before).unwrap_err().to_string();
-        assert!(no.contains("earlier format"), "{no}");
+        assert!(no.contains("a release before this one"), "{no}");
     }
 
     /// Why: a copy whose log is at a place that no log has makes a node that never starts, its

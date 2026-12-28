@@ -91,98 +91,33 @@ fn a_format_1_snapshot_is_refused_naming_its_format() {
     );
 }
 
-/// streams.redb 12 (`summary::VERSION`): the compacted streams' snapshots are rows of its
-/// `compact` table, committed as the rest of the database is; a node before kept each in
-/// `<data_dir>/compact/<hex>.snap` (PCS2), which its first start carries in once
-/// (`load_snapshots`, `Db::carry`).
+/// The compacted streams' snapshots are rows of streams.redb's `compact` table, committed as
+/// the rest of the database is; a release before kept each in `<data_dir>/compact/<hex>.snap`
+/// (PCS2), which this one refuses (`load_snapshots`).
 mod carry {
     use super::*;
-    use crate::summary::{CARRY_STEPS, Db};
-    use proptest::prelude::*;
+    use crate::summary::Db;
 
-    fn compacted() -> impl Strategy<Value = Compacted> {
-        let order = (any::<u64>(), "[a-z0-9-]{0,6}", any::<u64>(), any::<u64>());
-        let entry = (
-            order,
-            any::<u64>(),
-            prop::collection::vec(any::<u8>(), 0..4),
-        );
-        prop::collection::btree_map(prop::collection::vec(any::<u8>(), 0..4), entry, 0..4).prop_map(
-            |m| {
-                m.into_iter()
-                    .map(|(k, (o, l, p))| (k, (o, l, Bytes::from(p))))
-                    .collect()
-            },
-        )
-    }
-
-    /// The files a node before streams.redb 12 kept, as it wrote them.
-    fn old_files(dir: &std::path::Path, snaps: &BTreeMap<String, Compacted>) {
-        let files = snaps
-            .iter()
-            .map(|(s, m)| (snapshot_path(dir, s), encode_snapshot(m)));
-        write_durably(&dir.join("compact"), files.collect()).unwrap();
-    }
-
-    fn db(dir: &std::path::Path, crash: Option<&'static str>) -> Db {
-        Db::open(&dir.join("streams.redb"), 1 << 20)
-            .unwrap()
-            .with_failpoint(crash)
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(48))]
-        /// Why: once retention dropped the segments that held a key, its snapshot is the only
-        /// copy of its newest value. An upgrade carries each file into the table as it was (the
-        /// row and the file decode to the same map), and a crash at any step of the carry
-        /// (before its commit, after it, after the file's removal) is carried again, or found
-        /// done, by the next start.
-        #[test]
-        fn pcs2_snapshots_carry_into_the_table_as_they_were_and_a_crash_at_any_step_recovers(
-            snaps in prop::collection::btree_map("[a-z_]{1,6}", compacted(), 0..3),
-            crash in prop::option::of(prop::sample::select(CARRY_STEPS.to_vec())),
-        ) {
-            let d = tempfile::tempdir().unwrap();
-            let dir = d.path();
-            old_files(dir, &snaps);
-            let names = || snaps.keys().map(String::as_str);
-            if crash.is_some() && !snaps.is_empty() {
-                prop_assert!(load_snapshots(&db(dir, crash), dir, names()).is_err());
-            }
-            let db = db(dir, None);
-            let got = load_snapshots(&db, dir, names()).unwrap();
-            for (s, m) in &snaps {
-                prop_assert!(!snapshot_path(dir, s).exists(), "{} carried once", s);
-                prop_assert_eq!(&got[s], m);
-                let row = db.snapshot(s).unwrap().expect("its row");
-                prop_assert_eq!(&decode_snapshot(&row).unwrap(), m);
-            }
-            // (once: the next start finds nothing to carry, and the same)
-            prop_assert_eq!(load_snapshots(&db, dir, names()).unwrap(), got);
-        }
-    }
-
-    /// Why: a damaged file (a disk that acknowledged an fsync it did not keep) is the only
-    /// copy of what retention dropped: starting without it would serve old values as newest.
-    /// It is refused, naming the file, and stays where it is; nothing is carried.
+    /// Why: once retention dropped the segments that held a key, its snapshot is the only
+    /// copy of its newest value. A data directory where a release before kept them in files
+    /// (`compact/`) is refused by name, saying what the operator does, and the files are kept:
+    /// started without them, the node would serve old values as newest.
     #[test]
-    fn a_damaged_pcs2_snapshot_is_refused_loudly_and_kept() {
+    fn snapshots_in_files_of_a_release_before_are_refused_by_name_and_kept() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path();
         let m: Compacted = [(b"k".to_vec(), ((1, "w".into(), 1, 0), 9, Bytes::from("v")))].into();
-        old_files(dir, &[("kv".to_string(), m)].into());
-        let p = snapshot_path(dir, "kv");
-        let mut b = std::fs::read(&p).unwrap();
-        let n = b.len();
-        b[n / 2] ^= 1;
-        std::fs::write(&p, &b).unwrap();
-        let db = db(dir, None);
+        let p = dir
+            .join("compact")
+            .join(format!("{}.snap", hex_encode(b"kv")));
+        write_durably(&dir.join("compact"), vec![(p.clone(), encode_snapshot(&m))]).unwrap();
+        let db = Db::open(&dir.join("streams.redb"), 1 << 20).unwrap();
         let e = format!(
             "{:#}",
             load_snapshots(&db, dir, ["kv"].into_iter()).unwrap_err()
         );
         assert!(
-            e.contains("damaged") && e.contains(&p.display().to_string()),
+            e.contains("compact") && e.contains("start on an empty data directory"),
             "{e}"
         );
         assert!(p.exists(), "a refused file is kept");

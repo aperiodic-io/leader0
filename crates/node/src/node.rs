@@ -1065,23 +1065,24 @@ pub fn write_durably(dir: &std::path::Path, files: Vec<(PathBuf, Vec<u8>)>) -> R
     Ok(())
 }
 
-/// Each of `names`' snapshots (empty where none was written), from `db` (streams.redb 12), with
-/// the file a node before kept each in (`snapshot_path`, PCS2) carried into it first, once
-/// (`Db::carry`). A file that does not read or decode is refused, and kept: once retention
-/// dropped the segments of a key, it is the only copy of its newest value.
+/// Each of `names`' snapshots (empty where none was written), from `db`. A data directory that
+/// holds `compact/`, where a release before kept them in files (PCS2), is refused by name: this
+/// release reads them from the database alone, and taken without them, the keys retention
+/// dropped would lose their newest values.
 pub(crate) fn load_snapshots<'a>(
     db: &crate::summary::Db,
     dir: &std::path::Path,
     names: impl Iterator<Item = &'a str>,
 ) -> Result<HashMap<String, Compacted>> {
+    let old = dir.join("compact");
+    ensure!(
+        !old.try_exists()?,
+        "{}: compacted streams' snapshots in files, of a release before this one, which reads \
+         them only from streams.redb: start on an empty data directory",
+        old.display()
+    );
     let mut out = HashMap::new();
     for name in names {
-        let p = snapshot_path(dir, name);
-        if p.try_exists()? {
-            let b = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
-            decode_snapshot(&b).with_context(|| format!("{}", p.display()))?;
-            db.carry_snapshot(&p, name, &b)?;
-        }
         let m = match db.snapshot(name)? {
             Some(b) => decode_snapshot(&b)
                 .with_context(|| format!("streams.redb: stream {name:?}'s snapshot"))?,
@@ -1090,11 +1091,6 @@ pub(crate) fn load_snapshots<'a>(
         out.insert(name.to_string(), m);
     }
     Ok(out)
-}
-
-fn snapshot_path(dir: &std::path::Path, stream: &str) -> PathBuf {
-    dir.join("compact")
-        .join(format!("{}.snap", hex_encode(stream.as_bytes())))
 }
 
 /// The digests of a batch's keyed events, with their positions, by this node's secret

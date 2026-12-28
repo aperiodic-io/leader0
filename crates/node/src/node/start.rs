@@ -418,13 +418,12 @@ impl<A: Addon> LocalNode<A> {
         }
         let store = Arc::new(Store::open_with(wal.reader.clone(), db, &rec)?);
         // the streams' retention floors of a node before the streams database: no release
-        // kept since writes the file, and a rebuild without it would bring back what they forgot
+        // kept since writes the file, and a start without it would bring back what they forgot
         let p = cfg.data_dir.join("floors");
-        if rebuilt && p.exists() {
+        if p.exists() {
             bail!(
-                "{}: retention floors of format 1 (PCF1), of a node before the streams database: \
-                 this node no longer reads them; remove the file to rebuild from the log, and what \
-                 the streams' retention forgot comes back until it runs again",
+                "{}: retention floors of format 1 (PCF1), of a node before the streams database, \
+                 which this release does not read: start on an empty data directory",
                 p.display()
             );
         }

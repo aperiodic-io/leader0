@@ -1380,7 +1380,7 @@ impl Cells {
         let up: Vec<_> = (0..NODES).filter(|&m| self.at[m].up).collect();
         self.dark(&up);
         self.down.clear();
-        // (what `upgrade.sh` asks a new build first)
+        // (what an operator asks a new build first: `leader0-node check`)
         for m in 0..NODES {
             let r = self.command(m, |c| super::super::verify(c, Default::default()));
             r.unwrap_or_else(|e| panic!("node {m}'s files do not open: {e:#}"));

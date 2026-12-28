@@ -979,10 +979,11 @@ pub fn form(cfg: NodeConfig, shares: Shares) -> Result<u64> {
     crate::core::form_alone(&core_cfg(&cfg, shares)?, rand::random(), epoch)
 }
 
-/// Opens the stopped node's files as a start would, and serves nothing: what `upgrade.sh` asks a new
-/// build before it stops the old one. Returns the entry of the snapshot and the last of the log. (It
-/// does not apply the entries past the snapshot: a change of what one means has another `SPEAKS` or
-/// file magic, and one in how `apply` treats it, with no number, is not detected.)
+/// Opens the stopped node's files as a start would, and serves nothing: what an operator asks a
+/// new build of its own release (`leader0-node check`) before it stops the old one. Returns the
+/// entry of the snapshot and the last of the log. (It does not apply the entries past the
+/// snapshot: a change of what one means has another `SPEAKS` or file magic, and one in how
+/// `apply` treats it, with no number, is not detected.)
 pub fn verify(cfg: NodeConfig, shares: Shares) -> Result<(u64, u64)> {
     check(&cfg)?;
     cfg.tls.as_ref().map(Tls::open).transpose()?;

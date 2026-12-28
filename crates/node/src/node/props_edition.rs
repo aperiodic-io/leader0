@@ -593,8 +593,8 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
         LocalNode::start(community(d.path())).await.err().unwrap()
     );
     assert!(e.contains("owned") && e.contains("streams.redb"), "{e}");
-    // (a rebuild beside an owned.redb, the fences of a node before streams.redb 11: refused
-    // too, naming it, and kept; this release carries none)
+    // (a rebuild beside an owned.redb, the fences of a release before: refused too, naming
+    // it, and kept; this release carries none)
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = std::fs::remove_file(d.path().join("n/streams.redb"));
     let old = redb::Database::create(d.path().join("n/owned.redb")).unwrap();
@@ -612,7 +612,7 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
         LocalNode::start(community(d.path())).await.err().unwrap()
     );
     assert!(
-        e.contains("owned.redb") && e.contains("release before this one"),
+        e.contains("owned.redb") && e.contains("start on an empty data directory"),
         "{e}"
     );
     assert!(d.path().join("n/owned.redb").exists());
