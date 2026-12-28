@@ -30,5 +30,6 @@ impl Sealed {
     }
 }
 
-/// Puts all of it in the bucket and reads it back; the last entry that is stored then.
-pub type Archive = Arc<dyn Fn(&Sealed) -> Result<u64> + Send + Sync>;
+/// Puts all of it in the bucket and reads it back; the last entry that is stored then, and the chunks
+/// of batches that it put.
+pub type Archive = Arc<dyn Fn(&Sealed) -> Result<(u64, u64)> + Send + Sync>;

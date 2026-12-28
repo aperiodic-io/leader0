@@ -2557,7 +2557,7 @@ fn nothing_is_dropped_that_the_archive_has_not() {
                 }
                 Some((r, 0)) => {
                     // (the one that was asked may have been stopped since, with its files wiped)
-                    let Ok(upto) = put(&r) else { continue };
+                    let Ok((upto, _)) = put(&r) else { continue };
                     runs += 1;
                     late += (upto + 1 < stored) as usize;
                     if let Some(c) = &mut s.nodes[n as usize].core {

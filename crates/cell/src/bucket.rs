@@ -281,7 +281,7 @@ impl Store {
     }
 
     /// Stores a run: its packs, then its state (rule `confirm`; the engine logs it as stored).
-    async fn upload(&self, sealed: &Sealed) -> Result<u64> {
+    async fn upload(&self, sealed: &Sealed) -> Result<(u64, u64)> {
         let (head, table) = sealed.table()?;
         let of = Of {
             line: sealed.line.clone(),
@@ -290,7 +290,7 @@ impl Store {
             node: sealed.node,
             run: rand::random(),
         };
-        let (mut due, mut bytes, mut names) = (vec![], 0, vec![]);
+        let (mut due, mut bytes, mut names, mut put) = (vec![], 0, vec![], 0);
         for stream in &table.streams {
             let mut next = Pull::since(&table, &stream.name, sealed.first - 1);
             while let Some(pull) = next {
@@ -305,12 +305,12 @@ impl Store {
                     bytes += r.batch.len();
                 }
                 if bytes >= PACK_BYTES {
-                    self.put_packs(&of, &mut due, &mut names).await?;
+                    put += self.put_packs(&of, &mut due, &mut names).await?;
                     bytes = 0;
                 }
             }
         }
-        self.put_packs(&of, &mut due, &mut names).await?;
+        put += self.put_packs(&of, &mut due, &mut names).await?;
         let positions = table.positions(None);
         let state = State {
             marks: table.marks.all().clone(),
@@ -334,7 +334,7 @@ impl Store {
             from: 0,
         };
         self.put(&of.name("state"), state.encode()).await?;
-        Ok(head.upto)
+        Ok((head.upto, put))
     }
 
     async fn put_packs(
@@ -342,14 +342,16 @@ impl Store {
         of: &Of,
         due: &mut Vec<(Bytes, u64)>,
         names: &mut Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let mut chunks = 0;
         for (scope, pack) in packs(due)? {
             let name = of.name(&format!("{scope}.{}", names.len()));
+            chunks += pack_index(&pack, pack.len() as u64)?.len() as u64;
             self.put(&name, pack).await?;
             names.push(name);
         }
         due.clear();
-        Ok(())
+        Ok(chunks)
     }
 
     async fn read(&self) -> Result<(State, Vec<(Bytes, u64)>)> {

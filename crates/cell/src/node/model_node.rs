@@ -3145,6 +3145,8 @@ fn an_op_too_large_to_be_read_is_refused_and_ends_no_node() {
 /// away, an archive that panics and a leader that dies; and a quiet cell comes to rest.
 #[test]
 fn all_that_is_written_gets_to_the_archive() {
+    const FAILED: &str = "leader0_archive_failures_total{destination=\"default\"}";
+    const LAG: &str = "leader0_archive_lag_seconds{destination=\"default\"}";
     let bucket: Arc<parking_lot::Mutex<BTreeMap<u64, u64>>> = Default::default();
     let away = Arc::new(AtomicU32::new(1));
     let (b, a) = (bucket.clone(), away.clone());
@@ -3166,7 +3168,7 @@ fn all_that_is_written_gets_to_the_archive() {
         let of = crate::mv::chunks(&got, 0).unwrap();
         let recs = of.iter().flat_map(|c| &c.recs).map(|r| (r.ident, h.upto));
         b.lock().extend(recs);
-        Ok(h.upto)
+        Ok((h.upto, 1))
     };
     let mut cell = Cell::archived(3, |_| {}, Some((300, Arc::new(put))));
     let l = leader(&cell, &[0, 1, 2]);
@@ -3179,17 +3181,16 @@ fn all_that_is_written_gets_to_the_archive() {
     };
     sent(&cell, l, 0..5);
     until("it fails and says so", || {
-        cell.metric(l, "leader0_archive_failures_total") > 0
-            && cell.metric(l, "leader0_archive_lag_seconds") > 0
+        cell.metric(l, FAILED) > 0 && cell.metric(l, LAG) > 0
     });
     // (in seconds)
-    let late = cell.metric(l, "leader0_archive_lag_seconds");
+    let late = cell.metric(l, LAG);
     assert!((1..120).contains(&late), "{late}");
     assert_eq!(cell.metric(l, "leader0_archived_entry"), 0);
     away.store(2, Relaxed);
-    let was = cell.metric(l, "leader0_archive_failures_total");
+    let was = cell.metric(l, FAILED);
     until("it dies, and is tried again", || {
-        cell.metric(l, "leader0_archive_failures_total") > was + 1
+        cell.metric(l, FAILED) > was + 1
     });
     // (with the leader that tried goes what it knew)
     cell.stop(l);
@@ -3197,19 +3198,19 @@ fn all_that_is_written_gets_to_the_archive() {
     let l2 = leader(&cell, &rest);
     // (an entry that does not read there is asked of a peer, and it is tried again)
     away.store(3, Relaxed);
-    let was = cell.metric(l2, "leader0_archive_failures_total");
+    let was = cell.metric(l2, FAILED);
     until("an entry does not read", || {
-        cell.metric(l2, "leader0_archive_failures_total") > was + 1
+        cell.metric(l2, FAILED) > was + 1
     });
     away.store(0, Relaxed);
     sent(&cell, l2, 5..10);
     until("all is there", || bucket.lock().len() == 10);
+    // (what `put` below says it put, on the node that put it)
+    let chunks = "leader0_archive_chunks_total{destination=\"default\"}";
+    until("its chunks are counted", || cell.metric(l2, chunks) > 0);
     cell.start(l);
     until("each node knows, and nothing is left", || {
-        (0..3).all(|n| {
-            cell.metric(n, "leader0_archived_entry") > 0
-                && cell.metric(n, "leader0_archive_lag_seconds") == 0
-        })
+        (0..3).all(|n| cell.metric(n, "leader0_archived_entry") > 0 && cell.metric(n, LAG) == 0)
     });
     // (the cell's own entries make no segment)
     std::thread::sleep(Duration::from_millis(1200));

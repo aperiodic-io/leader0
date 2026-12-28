@@ -347,7 +347,7 @@ enum Back {
     /// A peer's name, looked up.
     Found(u32, Result<std::net::SocketAddr>),
     /// The first entry of what the archive was given, and the last that it has.
-    Stored(u64, Result<u64>),
+    Stored(u64, Result<(u64, u64)>),
     /// A scrub came upon it, or is done: who asked for it.
     Rotten(u64, Damaged),
     Scrubbed(u64, (usize, u64), Result<Found>),
@@ -439,6 +439,8 @@ pub struct Count {
     pub retentions: u64,
     /// Tries of the archive that failed.
     pub unstored: u64,
+    /// Chunks of batches that this node put in the archive.
+    pub chunks: u64,
     pub segments: u64,
     pub fsyncs: u64,
     /// By token, as `cfg.tokens`: the us its appends waited for its rate, and those refused.
@@ -1666,7 +1668,10 @@ impl Node {
             Back::Stored(first, got) => {
                 self.storing = false;
                 match got {
-                    Ok(last) => self.core.stored(first, last),
+                    Ok((last, chunks)) => {
+                        self.count.chunks += chunks;
+                        self.core.stored(first, last)
+                    }
                     Err(e) => {
                         say!(
                             "the archive has not what follows entry {}: {e:#}",
@@ -2859,8 +2864,11 @@ impl Node {
             let since = self.core.unstored().unwrap_or(self.now_ms);
             let late = self.now_ms.saturating_sub(since) / 1000;
             put("leader0_archived_entry", self.core.table.left.stored);
-            put("leader0_archive_lag_seconds", late);
-            put("leader0_archive_failures_total", n.unstored);
+            // (by the names, and the label, that the mesh has: a cell has one destination)
+            let of = |name: &str| format!("leader0_archive_{name}{{destination=\"default\"}}");
+            put(&of("lag_seconds"), late);
+            put(&of("failures_total"), n.unstored);
+            put(&of("chunks_total"), n.chunks);
         }
         // (by the token's prefixes, never the token)
         let mut by = BTreeMap::from([("*".to_string(), [0; 2])]);
