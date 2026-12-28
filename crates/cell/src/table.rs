@@ -237,6 +237,8 @@ pub enum Refusal {
     Other,
     /// Its tenant is being moved, or was: it is asked again, and by then of the cell that has it.
     Moving,
+    /// Its tenant is at its share of the log (`share::Shares`, by its number there).
+    Share(u64),
     /// Not an op this version reads.
     Malformed,
     /// The edition does not take it (`edition::State::refuses`).
@@ -924,7 +926,7 @@ impl Table {
             Kind::Own => (9, None),
             _ => (0, body.get(8..).and_then(|n| std::str::from_utf8(n).ok())),
         };
-        let cell = (op.origin, op.tag) == (0, 0);
+        let cell = op.is_cell_s();
         let no = |t: &Self, stream| t.edition.refuses(stream, op.kind, cell);
         match op.kind {
             Kind::Append | Kind::Own => {
@@ -1022,6 +1024,7 @@ impl Table {
                 }
                 _ => bad,
             },
+            Kind::Full => Done::Refused(Refusal::Share(u64_at(body, 0).unwrap_or(0))),
             Kind::Again => match u64_at(body, 0) {
                 Some(epoch) => {
                     self.left.again = self.left.again.max(epoch);
@@ -1105,6 +1108,24 @@ impl Table {
             true => Done::Stored(h.first),
             false => Done::Waits,
         }
+    }
+
+    /// What is said of batch `b` if it is stored already, a retry: the newest of its writer log, or, of a stream
+    /// with no owner, one at a place before (`Taken`: whether that is the same is looked up).
+    pub fn retried(&self, kind: Kind, b: &bytes::Bytes) -> Option<Done> {
+        let h = Head::of(b)?;
+        let s = self.get(h.stream)?;
+        let (l, done) = match kind {
+            Kind::Append => (s.log_of(h.writer, h.epoch)?, Done::Duplicate),
+            Kind::Own if s.own.as_ref()?.epoch == h.epoch => {
+                (s.log_of(OWNER, h.epoch)?, Done::Stored(h.first))
+            }
+            _ => return None,
+        };
+        let there =
+            l.last.2 >= self.left.oldest && (l.last.0, l.last.1) == (h.first, crate::op::ident(b));
+        let before = kind == Kind::Append && h.first < l.next;
+        there.then_some(done).or(before.then_some(Done::Taken))
     }
 
     fn own(

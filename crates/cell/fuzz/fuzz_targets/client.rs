@@ -292,7 +292,7 @@ static NODE: LazyLock<SocketAddr> = LazyLock::new(|| {
     (c.target_copies, c.segment_size) = (1, 1 << 20);
     (c.retention_bytes, c.retention_ms) = (Some(8 << 20), Some(604_800_000));
     std::thread::spawn(move || {
-        let ended = run(c, || Stop::No, std::sync::Arc::new(|| None), None);
+        let ended = run(c, Default::default(), || Stop::No, std::sync::Arc::new(|| None), None);
         panic!("the node ended: {ended:?}");
     });
     let mut own = dial(at, OWN);

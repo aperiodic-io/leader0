@@ -6,6 +6,7 @@ use crate::mv::{self, Marks};
 use crate::old::Old;
 use crate::op::{self, GROUP_HEAD, Head, Kind, u32_at, u64_at};
 use crate::read::Damaged;
+use crate::share::Count;
 use crate::table::{Born, Done, Fill, Log, NONE, Own, Rec, Stream, Table};
 use crate::wal::{PLACES, Store};
 use anyhow::{Context, Result, ensure};
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const IDX: &[u8; 8] = b"L0CIDX03";
-const SNAP: &[u8; 8] = b"L0CSNP20";
+pub const SNAP: &[u8; 8] = b"L0CSNP21";
 const IDX_HEAD: u64 = 72;
 pub const REC: usize = 64;
 pub const DIR: usize = 32;
@@ -324,6 +325,10 @@ pub struct SnapHead {
     pub conf: ConfState,
     /// The file of what streams keep that goes with it (`old-N`; 0: none), which `seal` sets.
     pub old: u32,
+    /// What streams keep is to be written again, though no drop is due (`Core::frees`).
+    pub again: bool,
+    /// What the log has of each tenant's by then (and in `old`, which `seal` sets too).
+    pub count: Count,
 }
 
 fn put_head(o: &mut Vec<u8>, h: &SnapHead, t: &Table) {
@@ -352,6 +357,7 @@ fn put_head(o: &mut Vec<u8>, h: &SnapHead, t: &Table) {
         .expect("positions are JSON"),
     );
     put_bytes(o, &t.edition.save());
+    put_bytes(o, &serde_json::to_vec(&h.count).expect("counts are JSON"));
 }
 
 fn get_head(b: &[u8]) -> Result<(SnapHead, Table)> {
@@ -362,6 +368,8 @@ fn get_head(b: &[u8]) -> Result<(SnapHead, Table)> {
         upto: g.u64()?,
         term: g.u64()?,
         conf: ConfState::default(),
+        again: false,
+        count: Count::default(),
     };
     let after = h.seg.checked_add(1);
     let mut t = Table::new(after.context("corrupt: a snapshot of no segment")?);
@@ -389,6 +397,7 @@ fn get_head(b: &[u8]) -> Result<(SnapHead, Table)> {
     (t.left.limits, t.left.back) = (limits, back);
     t.commits(p);
     t.edition = crate::edition::load(g.bytes()?)?;
+    h.count = serde_json::from_slice(g.bytes()?).context("corrupt: counts")?;
     Ok((h, t))
 }
 
@@ -568,7 +577,8 @@ impl Touched {
                     mv::touches(&m, &mut name, &mut self.under);
                 }
             }
-            Kind::Commit | Kind::Drop | Kind::Command | Kind::Stored | Kind::Again => {}
+            Kind::Commit | Kind::Drop | Kind::Command | Kind::Stored | Kind::Again | Kind::Full => {
+            }
         }
     }
     fn has(&self, k: u128, row: &[u8]) -> Result<bool> {
@@ -642,7 +652,9 @@ pub fn seal(
     let index = |w: &mut dyn Write| write_index(w, (h.seg, from, h.upto), &t, &order);
     place(&p, index, |_| Ok(()))?;
     let mut kept = (was > 0).then(|| Old::open(dir, was)).transpose()?;
-    if t.left.oldest > gone {
+    let mut of = h.count.kept.clone();
+    if t.left.oldest > gone || h.again {
+        of.clear();
         let idx = list(dir, "idx")?.into_iter().filter(|&n| n <= h.seg);
         let idx = idx.map(|n| Index::open(&name(dir, "idx", n)));
         let mut idx = idx.collect::<Result<Vec<_>>>()?;
@@ -671,10 +683,15 @@ pub fn seal(
             (store, segs),
             &t,
             row,
+            &mut |stream, n| Count::keep(&mut of, &h.count.shares, stream, n),
         )?;
+    }
+    if let Some(old) = &mut kept {
+        old.of = of.clone();
     }
     let h = &SnapHead {
         old: kept.as_ref().map_or(0, |o| o.n),
+        count: h.count.clone().keeping(of),
         ..h.clone()
     };
     let snap = name(dir, "snap", h.seg);
@@ -1176,6 +1193,69 @@ mod model {
         }
     }
 
+    /// Why: a node that restarts counts what its streams keep by its snapshot. Were the snapshot to
+    /// have what was kept before the seal, a tenant would be charged for what it no longer keeps, or
+    /// not for what it does, till the next seal.
+    #[test]
+    fn a_snapshot_counts_what_is_kept_after_its_seal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config {
+            segment_size: 1 << 20,
+            spares: 0,
+            ..leader0_storage::Config::new(dir.path().join("log"))
+        };
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let mut oldest = 0;
+        let put = |s, first| Do::Append {
+            s,
+            w: 0,
+            epoch: 1,
+            first,
+            n: 1,
+            salt: 0,
+        };
+        let gone = Do::Drop {
+            archive: false,
+            rest: true,
+            back: 0,
+            most: [Some(9999); 2],
+            ages: [99; 2],
+            halved: 0,
+        };
+        for (i, d) in [put(0, 0), put(1, 0), put(0, 1), gone]
+            .into_iter()
+            .enumerate()
+        {
+            let data = encode(&d, |_| 0, i as u64 + 1, &mut oldest).into();
+            wal.write(
+                &[Entry {
+                    index: i as u64 + 1,
+                    term: 1,
+                    data,
+                    ..Entry::default()
+                }],
+                None,
+                0,
+                false,
+            )
+            .unwrap();
+        }
+        let mut h = SnapHead {
+            seg: 1,
+            upto: 4,
+            term: 1,
+            ..Default::default()
+        };
+        h.count.kept = [("before".to_string(), 7)].into();
+        let (_, old) = seal(dir.path(), (&wal.store, &Segs::default()), &h, &|_| true).unwrap();
+        let of = old.expect("streams keep what was dropped").of;
+        assert!(!of.is_empty());
+        let snap = get_head(&Rows::open(&name(dir.path(), "snap", 1)).unwrap().head)
+            .unwrap()
+            .0;
+        assert_eq!(snap.count.kept, of);
+    }
+
     /// A row but for what only the node that filled a segment knows: a record's place in it.
     fn same(s: &Stream) -> Stream {
         let mut s = s.clone();
@@ -1234,11 +1314,12 @@ mod model {
                     let f = Arc::new(all.cut());
                     segs.sealing(f.clone());
                     for s in STREAMS { chain(&all, &segs, s); }
-                    let h = SnapHead { seg: f.seg, upto: idx, term: 1, conf: ConfState { voters: vec![1, 2, 3], ..Default::default() }, old: 0 };
+                    let h = SnapHead { seg: f.seg, upto: idx, term: 1, conf: ConfState { voters: vec![1, 2, 3], ..Default::default() }, old: 0, again: false, count: Default::default() };
                     segs.sealed(seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap());
                     segs.drop_to(oldest).unwrap();
                     let (got, t) = load(&name(dir.path(), "snap", f.seg)).unwrap();
-                    prop_assert_eq!(&SnapHead { old: 0, ..got.clone() }, &h);
+                    // (what the files alone say)
+                    prop_assert_eq!(&SnapHead { old: 0, count: Default::default(), ..got.clone() }, &h);
                     prop_assert_eq!(t.streams.len(), all.streams.len());
                     for s in &all.streams {
                         prop_assert_eq!(same(t.get(&s.name).unwrap()), same(s));

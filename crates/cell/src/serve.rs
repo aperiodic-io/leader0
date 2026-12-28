@@ -21,6 +21,7 @@ use leader0_wire::proto::*;
 use leader0_wire::serve::{Need, key_allows, names_its_writers, need, rate_key};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Queued to a client's socket: past it its feeds read from the log what they have not sent.
@@ -69,7 +70,8 @@ pub enum Req {
     Delete(To, usize),
     Commit(To, usize),
     Claim(To, u64, usize),
-    Own(To, usize),
+    /// (and its batch: a retry of it is told that it is stored)
+    Own(To, usize, Bytes),
     /// A step of a tenant's move, or batches of it, of so many bytes.
     Move(To, usize),
     /// A command of the edition's.
@@ -80,13 +82,13 @@ pub enum Req {
 
 impl Req {
     /// What it adds to `inflight`, and is charged under its token's rate.
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Req::Append { batch, .. } => logged(&[], batch),
             Req::Delete(_, n)
             | Req::Commit(_, n)
             | Req::Claim(_, _, n)
-            | Req::Own(_, n)
+            | Req::Own(_, n, _)
             | Req::Move(_, n) => *n,
             Req::Command(_) | Req::Suspend(_) => 0,
         }
@@ -120,6 +122,10 @@ pub struct Rest {
 /// Decompressed in a turn of the loop, and a batch more: some tens of milliseconds.
 // ponytail: on the loop; a thread that does if clients send much of it
 pub const INFLATE: usize = 16 << 20;
+
+/// How many looks at what is stored may be under way for one more to begin for a batch that its tenant's share
+/// has no room for: nothing else counts it, and its client could ask for any number.
+pub const LOOKS: usize = 64;
 
 /// An ack of a batch refused before it is stored.
 fn none(crc: u32) -> Ack {
@@ -373,7 +379,7 @@ fn refusal(r: Refusal) -> (OwnerCode, u64) {
         Refusal::NotNext(n) => (OwnerCode::SeqMismatch, n),
         Refusal::Other => (OwnerCode::Exists, 0),
         // (it claims again, and reads: by then of the cell that has the stream)
-        Refusal::Moving => (OwnerCode::Unknown, 0),
+        Refusal::Moving | Refusal::Share(_) => (OwnerCode::Unknown, 0),
         Refusal::Malformed
         | Refusal::Far
         | Refusal::Lost(_)
@@ -590,6 +596,15 @@ impl Node {
     /// operator's commands do not come by here: they have the cell's own token.)
     fn put(&mut self, t: usize, kind: Op, head: Vec<u8>, body: Bytes, req: Req) {
         self.inflight += req.len();
+        // (stored nowhere: the leader would refuse it too)
+        if let Some((n, why)) = self.short_of(t, kind, &head, &body) {
+            // (but it may be one that is stored, whose answer was lost)
+            if let Some(a) = self.retried(kind, &body) {
+                return self.said_of(a(req), "");
+            }
+            self.say_full(n, &why);
+            return self.undone(req, &why);
+        }
         let (payer, rate) = self.rate(t);
         let r = Rated {
             kind,
@@ -612,6 +627,58 @@ impl Node {
                 self.admitted(r, Some(0));
             }
             None => self.log(r),
+        }
+    }
+
+    /// The answer to a write of batch `b` that is stored already.
+    fn retried(
+        &self,
+        kind: Op,
+        b: &Bytes,
+    ) -> Option<impl FnOnce(Req) -> crate::core::Answer<Req> + use<>> {
+        let done = self.core.table.retried(kind, b)?;
+        // (past that nobody knows, and it is asked again)
+        if matches!(done, Done::Taken) && Arc::strong_count(&self.looks) > LOOKS {
+            return None;
+        }
+        // (what showed it may have come after)
+        let (idx, ident) = (self.core.applied, crate::op::ident(b));
+        Some(move |req| crate::core::Answer {
+            req,
+            idx,
+            ident,
+            done: Some(done),
+        })
+    }
+
+    /// Why the share of its tenant has no room for a write of `t`'s, and the number that this is said by.
+    fn short_of(&self, t: usize, kind: Op, head: &[u8], body: &[u8]) -> Option<(u64, String)> {
+        let (count, shares) = (&self.core.count, &self.core.cfg.shares);
+        // (the config's tokens have one each, `Shares::of`: a tenant may be made later than that)
+        let payer = self.conns.get(&t).map(|c| c.end.pays());
+        if let Some(prefix) = payer.and_then(|p| p.prefix())
+            && count.whose(kind, body) == Some("")
+        {
+            let why = format!("tenant {prefix} has no share of the log: log_shares gives it one");
+            return Some((
+                crate::share::Shares::number(&format!("no share: {prefix}")),
+                why,
+            ));
+        }
+        let n = count.over(kind, head, body)?;
+        Some((n, shares.refused(n)))
+    }
+
+    /// Says `why` writes are refused, at most once a minute for each `n`. (An append's answer has no room for it.)
+    fn say_full(&mut self, n: u64, why: &str) {
+        let minute = std::time::Duration::from_secs(60);
+        let f = self.full.entry(n).or_insert((0, self.now - minute));
+        f.0 += 1;
+        if self.now - f.1 >= minute {
+            f.1 = self.now;
+            say(format_args!(
+                "{why}: its writes are refused (said once a minute)"
+            ));
         }
     }
 
@@ -929,6 +996,19 @@ impl Node {
     // ---- writes, applied ----
 
     pub fn done(&mut self, a: crate::core::Answer<Req>) {
+        if let Some(Done::Refused(Refusal::Share(n))) = a.done {
+            let retried = match &a.req {
+                Req::Append { batch, .. } => self.retried(Op::Append, batch),
+                Req::Own(.., batch) => self.retried(Op::Own, batch),
+                _ => None,
+            };
+            if let Some(again) = retried {
+                return self.said_of(again(a.req), "");
+            }
+            let why = self.core.cfg.shares.refused(n);
+            self.say_full(n, &why);
+            return self.undone(a.req, &why);
+        }
         self.said_of(a, "no majority answered in time: it may be done or not");
     }
 
@@ -1017,7 +1097,7 @@ impl Node {
                 };
                 self.told(to, got);
             }
-            Req::Own(to, _) => {
+            Req::Own(to, ..) => {
                 let got = match a.done {
                     Some(Done::Stored(seq)) => owner(&OwnerResp::Stored { seq }, &[]),
                     Some(Done::Refused(r)) => ruled(r),
@@ -1095,10 +1175,12 @@ impl Node {
             }
             (None, w) => who = w,
         }
+        let looks = self.looks.clone();
         self.job(
             who,
             0,
             Box::new(move |segs, _| {
+                let _one = &looks;
                 let (recs, _) = v.clone().records(segs)?;
                 Ok(Got::Same(read::same(&recs, at, ident)))
             }),
@@ -1761,7 +1843,7 @@ impl Node {
                 };
                 let size = self.size + HELD;
                 self.waits_for(to.0, size);
-                let begins = move |n: &mut Node, one: std::sync::Arc<()>| {
+                let begins = move |n: &mut Node, one: Arc<()>| {
                     let (mut at, mut views, mut one) = (0, vec![], Some(one));
                     let by = n.by();
                     n.walks.push_back(Box::new(move |n| {
@@ -1890,6 +1972,10 @@ impl Node {
         // (one that would be refused is not recorded, as far as this node knows)
         let taken =
             t.marks.writes(&stream) && t.edition.refuses(&stream, Op::Delete, false).is_none();
+        let taken = taken
+            && self
+                .short_of(to.0, Op::Delete, &epoch.to_le_bytes(), stream.as_bytes())
+                .is_none();
         let first = t.edition.before(&stream, &self.cfg, self.times().1);
         let mut head = epoch.to_le_bytes().to_vec();
         let mut kind = Op::Delete;
@@ -1996,7 +2082,7 @@ impl Node {
                 }
                 let mut head = expect.unwrap_or(u64::MAX).to_le_bytes().to_vec();
                 head.push(ckpt as u8);
-                let req = Req::Own(to, logged(&head, &tail));
+                let req = Req::Own(to, logged(&head, &tail), tail.clone());
                 self.put(to.0, Op::Own, head, tail, req);
             }
             OwnerReq::Fork { .. } | OwnerReq::Peer { .. } => {
@@ -2698,7 +2784,11 @@ mod model {
             // (each kind from when it is taken, waiting or not)
             n.leaving = false;
             let to = (t, 6);
-            for req in [Req::Delete(to, 10), Req::Claim(to, 1, 10), Req::Own(to, 10)] {
+            for req in [
+                Req::Delete(to, 10),
+                Req::Claim(to, 1, 10),
+                Req::Own(to, 10, Bytes::new()),
+            ] {
                 n.put(t, Op::Delete, 0u64.to_le_bytes().to_vec(), "a".into(), req);
             }
             assert_eq!(n.inflight, 30);

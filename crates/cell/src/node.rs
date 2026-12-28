@@ -15,6 +15,7 @@ use crate::seg::{self, Segs, SnapHead};
 use crate::serve::{
     Ask, CUT, Feed, Frame1, Got, HELD, INFLATE, Opened, Parked, Pend, Rated, Req, Rest, Who,
 };
+use crate::share::Shares;
 use crate::table::{Log, Table};
 use crate::tls::{self, Tls};
 use crate::wal::{Store, Writer};
@@ -363,7 +364,11 @@ enum Back {
     /// Not read: its client is to read some of its answers first.
     Later(Job),
     Read(Job, Result<Got>),
-    Sealed(u64, SnapHead, Result<(seg::Index, Option<crate::old::Old>)>),
+    Sealed(
+        u64,
+        Box<SnapHead>,
+        Result<(seg::Index, Option<crate::old::Old>)>,
+    ),
     Copied(u64, Result<u64>),
     /// A peer's name, looked up.
     Found(u32, Result<std::net::SocketAddr>),
@@ -550,6 +555,8 @@ pub struct Node {
     pub walks: VecDeque<Walk>,
     /// Shared with the one `Control::Stored` that is being answered, and those that wait for it.
     pub stored: Arc<()>,
+    /// And with each look at whether a batch is the one that is stored in its place.
+    pub looks: Arc<()>,
     pub stores: VecDeque<Store1>,
     /// When it was last said of a node that is away why it is not reached.
     why: HashMap<u32, Instant>,
@@ -586,6 +593,8 @@ pub struct Node {
     pub marks: u64,
     /// When it last said that an append asks for more copies than there are.
     pub many_at: Option<Instant>,
+    /// By the number of a share: how often a write was refused as past it, and when that was last said.
+    pub full: BTreeMap<u64, (u64, Instant)>,
     gone: u64,
     /// Which run of the core this is: what other threads did for one before is none of its.
     pub run: u64,
@@ -907,7 +916,7 @@ const IN_HAND: usize = 64 << 20;
 /// applied: with less than what is in hand kept, that read is of the files, with a CRC and a copy.
 const TAIL: usize = IN_HAND;
 
-fn core_cfg(cfg: &NodeConfig) -> Result<Config> {
+fn core_cfg(cfg: &NodeConfig, shares: Shares) -> Result<Config> {
     let mut nodes: Vec<u32> = cfg.peers.iter().map(|p| p.id).chain([cfg.id]).collect();
     nodes.sort_unstable();
     nodes.dedup();
@@ -930,6 +939,7 @@ fn core_cfg(cfg: &NodeConfig) -> Result<Config> {
         retention_ms: cfg.retention_ms,
         keeps: keeps(cfg),
         archive: None,
+        shares: Arc::new(shares),
         retention_interval_ms: cfg.retention_interval_ms,
         waits_ms: cfg.rpc_timeout_ms,
         dedup: cfg.dedup_window_ms.map(|ms| Window {
@@ -942,7 +952,7 @@ fn core_cfg(cfg: &NodeConfig) -> Result<Config> {
 
 /// Makes the stopped node of `cfg` a cell's one member (`core::form_alone`), and returns the end
 /// of its log.
-pub fn form(cfg: NodeConfig) -> Result<u64> {
+pub fn form(cfg: NodeConfig, shares: Shares) -> Result<u64> {
     check(&cfg)?;
     // (rule `asks_first`: with one more disk the cell has its majority. A blank one says so too:
     // it is started after)
@@ -962,14 +972,14 @@ pub fn form(cfg: NodeConfig) -> Result<u64> {
     leader0_wire::serve::private_dir(&cfg.data_dir)?;
     // (a writer's epoch is its clock when it began, in ns, which may be ahead by some)
     let epoch = (wall() + 24 * 3_600_000).saturating_mul(1_000_000);
-    crate::core::form_alone(&core_cfg(&cfg)?, rand::random(), epoch)
+    crate::core::form_alone(&core_cfg(&cfg, shares)?, rand::random(), epoch)
 }
 
 /// Opens the stopped node's files as a start would, and serves nothing: what `upgrade.sh` asks a new
 /// build before it stops the old one. Returns the entry of the snapshot and the last of the log. (It
 /// does not apply the entries past the snapshot: a change of what one means has another `SPEAKS` or
 /// file magic, and one in how `apply` treats it, with no number, is not detected.)
-pub fn verify(cfg: NodeConfig) -> Result<(u64, u64)> {
+pub fn verify(cfg: NodeConfig, shares: Shares) -> Result<(u64, u64)> {
     check(&cfg)?;
     cfg.tls.as_ref().map(Tls::open).transpose()?;
     ensure!(
@@ -977,7 +987,7 @@ pub fn verify(cfg: NodeConfig) -> Result<(u64, u64)> {
         "{} holds no node of a cell",
         cfg.data_dir.display()
     );
-    let c = open(&core_cfg(&cfg)?, Duration::ZERO)?;
+    let c = open(&core_cfg(&cfg, shares)?, Duration::ZERO)?;
     Ok((c.applied, c.wal.store.last()))
 }
 
@@ -1001,12 +1011,13 @@ pub type Archived = Option<(u64, Archive)>;
 /// again, and recovers); or till `stop` says so.
 pub fn run(
     cfg: NodeConfig,
+    shares: Shares,
     mut stop: impl FnMut() -> Stop,
     room: Room,
     archive: Archived,
 ) -> Result<Option<anyhow::Error>> {
     check(&cfg)?;
-    let mut n = Node::new(cfg, room, archive)?;
+    let mut n = Node::new(cfg, shares, room, archive)?;
     let failed = loop {
         match stop() {
             Stop::No => {}
@@ -1175,11 +1186,11 @@ impl Node {
         left
     }
 
-    fn new(cfg: NodeConfig, room_of: Room, archive: Archived) -> Result<Node> {
+    fn new(cfg: NodeConfig, shares: Shares, room_of: Room, archive: Archived) -> Result<Node> {
         let tls = cfg.tls.as_ref().map(Tls::open).transpose()?.map(Arc::new);
         let local = crate::edition::open(&cfg)?;
         leader0_wire::serve::private_dir(&cfg.data_dir)?;
-        let mut core_cfg = core_cfg(&cfg)?;
+        let mut core_cfg = core_cfg(&cfg, shares)?;
         core_cfg.archive = archive.as_ref().map(|a| a.0);
         // (the directory is held from here on, and no port before it is)
         let held = hold(&core_cfg, Duration::from_secs(1))?;
@@ -1349,6 +1360,7 @@ impl Node {
             waits: BTreeMap::new(),
             walks: VecDeque::new(),
             stored: Arc::new(()),
+            looks: Arc::default(),
             stores: VecDeque::new(),
             why: HashMap::new(),
             started: now(),
@@ -1374,6 +1386,7 @@ impl Node {
             leaving: false,
             no_room: false,
             many_at: None,
+            full: BTreeMap::new(),
             room_of,
             free: None,
             taking: true,
@@ -1665,7 +1678,7 @@ impl Node {
             let room = |n| free().is_none_or(|f| f >= beside + n);
             let i = seg::seal(&dir, (&store, &segs), &h, &room);
             drop(store);
-            let _ = tx.send(Back::Sealed(run, h, i));
+            let _ = tx.send(Back::Sealed(run, h.into(), i));
             let _ = waker.wake();
         })?;
         self.sealing = Some(t);
@@ -1772,7 +1785,7 @@ impl Node {
                 }
             }
             Back::Sealed(run, h, i) if run == self.run => {
-                self.core.sealed(h, i)?;
+                self.core.sealed(*h, i)?;
                 self.count.segments += 1;
             }
             Back::Copied(run, got) if run == self.run => {
@@ -2982,6 +2995,13 @@ impl Node {
             let capped = |of: &str| format!("leader0_dedup_capped_ids_total{{dropped=\"{of}\"}}");
             put(&capped("window"), k.capped - k.capped_now);
             put(&capped("second"), k.capped_now);
+        }
+        for (who, most) in self.core.cfg.shares.all() {
+            let of = format!("{{prefix=\"{}\"}}", label(who));
+            put(&format!("leader0_share_bytes{of}"), self.core.count.of(who));
+            put(&format!("leader0_share_bytes_limit{of}"), most);
+            let n = self.full.get(&Shares::number(who)).map_or(0, |f| f.0);
+            put(&format!("leader0_share_refused_total{of}"), n);
         }
         put("leader0_leads", self.core.leads() as u64);
         put("leader0_term", self.core.term());

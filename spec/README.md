@@ -506,6 +506,25 @@ is cached by the toolchain, the checker, its model and the modules its model use
 (`checker::cache_key`), not the runner's registry (`main.rs`), so a pull request that adds a
 case checks that case, not every one.
 
+## A tenant's share of the cell's log: `CellShare` (`crates/models/src/cell_share.rs`)
+
+Each tenant has a share of the one log (`log_shares`), and no drop by bytes takes what is stored of
+one within its own, whoever leads, and with a drop of an earlier leader still to be applied.
+
+| Model | Invariant | Rules (each off fails it) | Bound |
+|---|---|---|---|
+| `CellShare` | `Share` | `leader_counts`, `counts_tail`, `till_dropped`, `counts_kept`, `apart`, `rest`, `sum` | three nodes, six entries of two tenants, segments of two (nightly: seven, and a stream that keeps one; and seven with deletes past the share) |
+
+Sizes are not in it: `share::props` holds the count to what the disk has, and
+`what_a_stream_wrote_within_its_share_is_there_till_its_age` to three nodes' logs. A refusal is an
+entry too, and counts for who is refused: a node that is asked and has let go of more than the
+leader then sees that share full in its turn
+(`refusals_are_of_who_is_refused_and_so_have_an_end`). That deletes have a budget of their own and
+no more is `deletes_past_a_share_have_an_end`; that a tenant can always write what makes room for
+it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
+`who_is_full_may_write_what_makes_room` and
+`what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
+
 ## Storage: `crates/models/src/storage.rs`
 
 ### `SegmentLog`: one active segment

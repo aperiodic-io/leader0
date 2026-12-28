@@ -82,6 +82,8 @@ pub struct Old {
     pub len: u64,
     /// Of `len`, what is here only since it waited at a gap: an entry the log still has showed it.
     pub new: u64,
+    /// And of that, each tenant's: of one that was just made.
+    pub of: crate::share::Bytes,
 }
 
 impl Old {
@@ -116,6 +118,7 @@ impl Old {
             events,
             len,
             new,
+            of: Default::default(),
         };
         let (mut crc, mut dir) = (0, old.dir());
         while let Some((_, d)) = dir.head()? {
@@ -199,7 +202,7 @@ impl Old {
 
 /// Makes `old-n`: of `old` and what the entries from `from` to where `t` has the log begin hold (`idx`: the indexes that
 /// have some of them), all that readers see of it by table `t`, whose rows `row` gives by key,
-/// asked in their order. None if that is nothing.
+/// asked in their order. `count` is told what each stream takes. None if that is nothing.
 pub fn merge(
     (dir, room): (&Path, &dyn Fn(u64) -> bool),
     n: u32,
@@ -207,6 +210,7 @@ pub fn merge(
     (store, segs): (&Store, &Segs),
     t: &Table,
     mut row: impl FnMut(u128) -> Result<Option<Stream>>,
+    count: &mut dyn FnMut(&str, u64),
 ) -> Result<Option<Old>> {
     let mut olds = old.map(Old::dir);
     let mut news: Vec<_> = idx.iter().map(|i| (i, i.dir())).collect();
@@ -256,6 +260,8 @@ pub fn merge(
             w.write_all(&b)?;
             at += b.len() as u64;
             let name = Rc::<str>::from(&*s.name);
+            let batches_of: u64 = recs.iter().map(|(r, _)| r.len as u64).sum();
+            count(&name, (DIR + b.len()) as u64 + batches_of);
             for (r, was) in recs {
                 // (as it is, if it is damaged or does not read too: a peer has it when it is asked for)
                 b.clear();
@@ -341,6 +347,7 @@ mod model {
             events: 0,
             len: 4,
             new: 0,
+            of: Default::default(),
         };
         old.put(1, b"ab").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b".ab.");

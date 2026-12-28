@@ -24,6 +24,7 @@ fn open(b: &[u8]) {
         retention_ms: None,
         keeps: Default::default(),
         archive: None,
+        shares: Default::default(),
     };
     let _ = Core::<()>::open(cfg, 7);
 }

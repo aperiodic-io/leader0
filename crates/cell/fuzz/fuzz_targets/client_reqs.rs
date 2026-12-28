@@ -307,7 +307,7 @@ impl Node {
             false => Stop::No,
         };
         self.runs = Some(std::thread::spawn(move || {
-            let failed = run(cfg, ends, Arc::new(|| Some(1 << 40)), None);
+            let failed = run(cfg, Default::default(), ends, Arc::new(|| Some(1 << 40)), None);
             assert!(matches!(failed, Ok(None)), "the node ended: {failed:?}");
         }));
     }
@@ -372,14 +372,6 @@ impl Node {
 
 thread_local!(static NODE: RefCell<Option<Node>> = const { RefCell::new(None) });
 
-/// One whose sequence number is the last there is overflows.
-// ponytail: left out by hand till it is fixed; then this goes
-fn known(kind: Kind, body: &[u8]) -> bool {
-    let c = (kind == Kind::Control).then(|| serde_json::from_slice(body).ok()).flatten();
-    matches!(c, Some(Control::Fetch { ids }) if ids.iter().any(|i| i.first_seq == u64::MAX))
-}
-
-pub fn sends<const K: u8>(mut a: Asks<K>) {
-    a.0.retain(|(kind, body)| !known(*kind, body));
+pub fn sends<const K: u8>(a: Asks<K>) {
     NODE.with_borrow_mut(|n| n.get_or_insert_with(Node::new).asks(&a.0));
 }

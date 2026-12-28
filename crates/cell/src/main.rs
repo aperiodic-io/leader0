@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use leader0_cell::mover::Cell;
 use leader0_cell::node::Stop;
 use leader0_cell::restore::Says;
+use leader0_cell::share::Shares;
 use leader0_cell::tls;
 use leader0_node::node::{NodeConfig, PeerConfig, copies_of, ordinal, volume};
 use leader0_wire::serve::{TlsConfig, private_dir, private_file};
@@ -174,14 +175,21 @@ fn init(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn config(args: &[String]) -> Result<NodeConfig> {
+/// The node's config, and its `log_shares`, which today's node does not know: `{ "<prefix>": bytes }`.
+fn config(args: &[String]) -> Result<(NodeConfig, Shares)> {
     let path = arg(args, "--config")?.context(USAGE)?;
     let text = std::fs::read(Path::new(&path)).with_context(|| path.clone())?;
-    NodeConfig::parse(&text)
+    let mut all: serde_json::Value = serde_json::from_slice(&text)?;
+    let shares = all.as_object_mut().and_then(|a| a.remove("log_shares"));
+    let cfg = NodeConfig::parse(&serde_json::to_vec(&all)?)?;
+    let shares = shares.map(serde_json::from_value).transpose();
+    let shares = shares.context("log_shares are bytes, by the prefix of a tenant's streams")?;
+    let shares = Shares::of(&cfg, shares.unwrap_or_default())?;
+    Ok((cfg, shares))
 }
 
 /// The config of `serve`, whose other words are taken or refused by name.
-fn serve_config(args: &[String]) -> Result<NodeConfig> {
+fn serve_config(args: &[String]) -> Result<(NodeConfig, Shares)> {
     let mut words = args.iter().skip(1);
     let mut member = false;
     while let Some(word) = words.next() {
@@ -196,16 +204,19 @@ fn serve_config(args: &[String]) -> Result<NodeConfig> {
             _ => bail!("{word}: not taken\n{USAGE}"),
         }
     }
-    let cfg = config(args)?;
+    let (cfg, shares) = config(args)?;
     if !member {
-        return Ok(cfg);
+        return Ok((cfg, shares));
     }
     let host = std::env::var("HOSTNAME").context("HOSTNAME")?;
-    cfg.for_member(ordinal(&host)?)
+    Ok((cfg.for_member(ordinal(&host)?)?, shares))
 }
 
 /// `node::run`, till a SIGTERM.
-fn serve(mut cfg: NodeConfig, term: &leader0_node::sigterm::Stop) -> Result<Option<anyhow::Error>> {
+fn serve(
+    (mut cfg, shares): (NodeConfig, Shares),
+    term: &leader0_node::sigterm::Stop,
+) -> Result<Option<anyhow::Error>> {
     let deadline = Duration::from_millis(cfg.drain_timeout_ms);
     // (a fault of the storage ends `run` at once: the thread that waits for the deadline need not
     // know of one)
@@ -225,7 +236,7 @@ fn serve(mut cfg: NodeConfig, term: &leader0_node::sigterm::Stop) -> Result<Opti
         Some(s) => Some((s.interval_ms, leader0_cell::bucket::archive(&s)?)),
         None => None,
     };
-    leader0_cell::node::run(cfg, stop, room, archive)
+    leader0_cell::node::run(cfg, shares, stop, room, archive)
 }
 
 /// What the bucket of a lost cell has, into an empty one.
@@ -249,7 +260,7 @@ fn restore(args: &[String]) -> Result<()> {
             _ => bail!("{word}: not taken\n{USAGE}"),
         }
     }
-    let mut lost = config(args)?;
+    let (mut lost, _) = config(args)?;
     let from = (lost.object_store.take()).context("the lost node's config has no object_store")?;
     let to = arg(args, "--cluster")?.context(USAGE)?;
     // (the archive is older than the loss: a tenant may have left since, and would be in two cells)
@@ -317,7 +328,8 @@ fn run() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("init") => init(&args),
         Some("form") => {
-            let upto = leader0_cell::node::form(config(&args)?)?;
+            let (cfg, shares) = config(&args)?;
+            let upto = leader0_cell::node::form(cfg, shares)?;
             println!(
                 "this disk alone is the cell now, with all its log, to entry {upto}. Start this \
                  node, then the others with empty data directories"
@@ -325,13 +337,13 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("check") => {
-            let mut cfg = config(&args)?;
+            let (mut cfg, shares) = config(&args)?;
             if let Some(s) = cfg.object_store.take() {
                 leader0_cell::bucket::archive(&s)?;
             }
             says();
             leader0_cell::edition::open(&cfg)?;
-            let (snapshot, last) = leader0_cell::node::verify(cfg)?;
+            let (snapshot, last) = leader0_cell::node::verify(cfg, shares)?;
             println!(
                 "this build reads this node: its snapshot at entry {snapshot}, its log to {last}"
             );

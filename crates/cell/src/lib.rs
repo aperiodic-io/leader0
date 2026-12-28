@@ -38,6 +38,7 @@ pub mod restore;
 pub mod scrub;
 pub mod seg;
 mod serve;
+pub mod share;
 mod suspensions;
 pub mod table;
 pub mod tls;

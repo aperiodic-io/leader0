@@ -15,6 +15,8 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
   retention lets it; what a stream still keeps is copied to a file first. A node that lost its disk,
   or fell behind what the log still has, copies a peer's files (`copy`).
 * One thread polls the sockets and orders; the log is written and reads are served beside it.
+* `retention_bytes` drops the oldest of the one log, whoever wrote it. `log_shares` in the node
+  config, `{ "<prefix>": bytes }`, gives each tenant's prefix its share; see below.
 * A leader's death stops writes for an election. Clients send their batches again, and each is
   stored once.
 * **Known limit: a node that starts while another is down waits about 10 s.** With node B down,
@@ -23,6 +25,40 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
   `crates/cell/src/core.rs`). A alone is no majority, so writes stall up to about 10 s after C is
   back, or until B is. It guards against a disk put back from an older copy: what that disk lost is
   then still with the node that C waits to hear.
+
+### Shares of the log (`log_shares`)
+
+Several tenants share one log, and so `retention_bytes`. Without shares, one that writes a lot has
+the others' data dropped before its age:
+
+```json
+"retention_ms": 604800000,
+"retention_bytes": 400000000000,
+"log_shares": { "acme/": 200000000000, "globex/": 100000000000 }
+```
+
+* A tenant at its share is refused by name until its oldest segments are past `retention_ms` and
+  dropped (1.25 times that where any stream of the cell keeps records past the log: size every
+  share for it); the others go on. The router's streams of a tenant (`_route/<id>/`) are of its
+  share. Every node has the same shares.
+* A share is three segments at least. Once one tenant has one, each token needs one, those that
+  only read too: their positions may take a quarter of it. The shares, with three segments for
+  streams of no share, fit in `retention_bytes` less an eighth and two segments; a node that is
+  given more does not start, and says how much there is. No share is within another's.
+* Deletes and claims have a sixteenth of their own past the share. What a checkpoint or a delete
+  frees is counted within a minute or so.
+* What is counted is what the log has, not the events: `leader0_share_bytes` against
+  `leader0_share_bytes_limit`, by `prefix`. `leader0_share_refused_total` counts who was refused; a
+  tenant with no share is named in the node's log alone.
+* A tenant at its share (`tenant <prefix> is at its share of <n> bytes of the log`) writes more in
+  `retention_ms` than its share holds: raise it, or have it write less. If what its streams keep
+  past the log is what fills it, it writes a checkpoint (still taken if no larger than a sixteenth
+  of the share) or deletes streams.
+* A new tenant, or one to be moved here, is given its share first (`"<id>/"`, on every node, then
+  restart them in turn), a sixteenth more than it has already: till then its keys read and write
+  nothing. A restore into a cell with `log_shares` needs each a sixteenth more than what the archive
+  has of the tenant; set them before the restore, for what is there by then counts for no tenant.
+* A share says nothing of the disk's speed: give each tenant's token an `append_bytes_per_s` too.
 
 The sections below were written for the engine of releases up to 0.10, whose crate is no longer
 in this repository, and which any

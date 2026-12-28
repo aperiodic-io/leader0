@@ -639,7 +639,7 @@ mod model {
         // file of what streams keep, which does not open
         for (oldest, kept, whole) in [(2, 0u32, true), (u64::MAX / 2, 0, false), (2, 1, false)] {
             let mut snap = vec![];
-            snap.extend(b"L0CSNP20");
+            snap.extend(seg::SNAP);
             let mut head = vec![];
             [1, kept].iter().for_each(|x| head.extend(x.to_le_bytes()));
             [oldest, 1, oldest, 0]
@@ -648,6 +648,8 @@ mod model {
             head.extend([0; 17]); // (no members)
             put_bytes(&mut head, b"[[],[],{},0,0,0,[]]");
             put_bytes(&mut head, b""); // (no edition's)
+            let count = serde_json::to_vec(&crate::share::Count::default()).unwrap();
+            put_bytes(&mut head, &count);
             put_bytes(&mut snap, &head);
             snap.extend(u32::MAX.to_le_bytes());
             let hash = xxhash_rust::xxh3::xxh3_64(&snap);

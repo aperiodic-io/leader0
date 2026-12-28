@@ -117,6 +117,16 @@ impl Node {
                     let own = p.starts_with("__") || "__".starts_with(&**p);
                     ensure!(!own, "a stream of the node's");
                 }
+                // (it would fill what is for the streams of no tenant, and write nothing once it is here)
+                if matches!(m.step, Step::Hold { .. }) && !whole {
+                    for p in &m.prefixes {
+                        let has = self.core.cfg.shares.covers(p);
+                        ensure!(
+                            has,
+                            "{p} has no share of this cell's log: log_shares gives it one"
+                        );
+                    }
+                }
                 // (a full log can still let a tenant go, and say that its copy is not open)
                 let grows = matches!(m.step, Step::Rows(_));
                 self.log_move(to, Op::Move, serde_json::to_vec(&m)?.into(), grows)?;

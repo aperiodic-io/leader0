@@ -15,6 +15,7 @@ use crate::op::{self, Kind, u64_at};
 use crate::peer::{Peer, SPEAKS, Said};
 use crate::read::Damaged;
 use crate::seg::{self, Index, Segs, SnapHead};
+use crate::share::{Count, Shares, Tail};
 use crate::table::{Done, Keep, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
@@ -56,6 +57,10 @@ pub const TICK_MS: u64 = 10;
 /// Longer than an election with a silent leader takes; what is deleted, and a token that is taken
 /// back, may be seen on a node that is cut off for so long, by a clock that may be 1% slow.
 pub const LEASE: u64 = 3000;
+/// What streams keep is written again for a checkpoint or a delete (`Core::frees`) no more often than this,
+/// and for no more than so many bytes a second.
+const FREED_MS: u64 = if cfg!(test) { 100 } else { 60_000 };
+const FREED_BYTES: u64 = 16 << 20;
 /// Ticks of its leader's silence before a node takes it for dead, if it was never wrong in that.
 pub const PATIENCE: usize = 4;
 /// And at most: more than Raft's timer waits at first (rule `cap`).
@@ -107,6 +112,8 @@ pub struct Config {
     /// How long who asks waits for an answer, at least: what `expire` is given.
     pub waits_ms: u64,
     pub dedup: Option<dedup::Window>,
+    /// What each tenant may have in the log.
+    pub shares: Arc<Shares>,
 }
 
 /// The directory of a cell's log, in the node's: not where leader0 up to 0.10 looks for one.
@@ -418,6 +425,9 @@ pub struct Core<R> {
     pub table: Table,
     pub segs: Segs,
     pub applied: u64,
+    /// What the log has of each tenant's, and what this leader's has past what is applied.
+    pub count: Count,
+    tail: Tail,
     /// Entries through here are in a snapshot of the table.
     snapped: u64,
     /// The bytes on disk of the indexes, the log's own too, as the last segment was sealed.
@@ -462,6 +472,9 @@ pub struct Core<R> {
     owed: (u64, Option<u64>),
     /// Bytes of the entries of the segment being filled.
     filled: u64,
+    /// An owner wrote a checkpoint, or a stream was deleted: what is kept may have less to it. And the
+    /// tick from which it may be written again for that.
+    freed: (bool, usize),
     sealing: bool,
     /// Ops to be put in the log here, or sent to the leader: groups, the last still filling.
     queue: Vec<Vec<u8>>,
@@ -687,6 +700,7 @@ impl<R> Core<R> {
         );
         let others = cfg.nodes.iter().filter(|&&n| n != cfg.node);
         let unheard = others.copied().collect();
+        let shares = cfg.shares.clone();
         let mut c = Core {
             _lock: lock,
             me: raft_id(cfg.node, disk.nonce),
@@ -701,6 +715,8 @@ impl<R> Core<R> {
             table,
             segs,
             applied: head.upto,
+            count: head.count.read(shares),
+            tail: Tail::default(),
             snapped: head.upto,
             unsealed: None,
             crowded: None,
@@ -721,6 +737,8 @@ impl<R> Core<R> {
             holds: None,
             owed: (0, None),
             filled: 0,
+            // (it may have been before this node started)
+            freed: (true, 0),
             sealing: false,
             queue: vec![],
             waiting: FxHashMap::default(),
@@ -772,6 +790,7 @@ impl<R> Core<R> {
         c.sealed_drop = (c.table.left.oldest, 0);
         // (what is applied again adds nothing to that)
         c.holds = c.wal.begun(lasts).map(|ms| (0, ms));
+        c.count.dropped(c.wal.store.first());
         if c.formed() {
             c.start()?;
         } else if c.cfg.nodes.len() == 1 {
@@ -1763,7 +1782,9 @@ impl<R> Core<R> {
         let least = self.wal.after(self.may_drop());
         let to = to.map(|to| to.min(least.unwrap_or(u64::MAX)));
         let (kept, cap) = (self.segs.kept_len(), self.cfg.retention_bytes);
-        let halved = to.map_or(was.halved, |_| halved(was.halved, kept, cap));
+        // (with shares, what one tenant's streams keep is in its own, and halves nobody's)
+        let of = cap.map(|c| c.saturating_mul(1 + !self.cfg.shares.none() as u64));
+        let halved = to.map_or(was.halved, |_| halved(was.halved, kept, of));
         // (a checkpoint that its owner writes no newer one of is not halved)
         if to.is_some() && cap.is_some_and(|c| kept > c) {
             eprintln!(
@@ -2212,6 +2233,8 @@ impl<R> Core<R> {
             self.wal.drop_to(to)?;
             self.segs.drop_to(to)?;
             self.unlinked = to;
+            // (a segment that this node cut elsewhere stays whole)
+            self.count.dropped(self.wal.store.first());
         }
         // (of what those wrote too)
         self.told(out)?;
@@ -2396,6 +2419,19 @@ impl<R> Core<R> {
         if self.hands_over() || self.busy() {
             return;
         }
+        // (one of them does not read, and those after it are not given either: nothing is taken till it does)
+        let Some(r) = &self.raft else { return };
+        let (from, log) = (self.applied + 1, &r.raft.raft_log);
+        let all = || {
+            let all = log.entries(from, None, raft::GetEntriesContext::empty(false));
+            let all = all
+                .ok()
+                .filter(|v| from + v.len() as u64 > log.last_index())?;
+            Some(all.into_iter().map(|e| (e.index, e.data)).collect())
+        };
+        if leader == self.me && !self.tail.begin(term, &self.cfg.shares, all) {
+            return;
+        }
         self.enqueue();
         // (what is kept for deletes, and for writes let in before, is not for ones let in on a guess: with
         // those there, the deletes wait as they do)
@@ -2454,13 +2490,17 @@ impl<R> Core<R> {
             }
             // (it may be before the last: a guess that was ahead is over with it, rule `stamp_afresh`)
             g[..op::GROUP_HEAD].copy_from_slice(&now_ms.to_le_bytes());
+            // (before what is deduplicated: what is refused here is not there to be found)
+            let of = self.tail.admit(&self.count, &mut g);
             if let Some(k) = &mut self.keys {
                 g = k.without(g, &self.table, self.applied);
             }
             let Some(r) = &mut self.raft else { continue };
             // (refused by one that the cell let go of: they go again to the next that leads)
             gave += cost;
-            let _ = r.propose(vec![], g);
+            if r.propose(vec![], g).is_ok() {
+                self.tail.logged(r.raft.raft_log.last_index(), of);
+            }
             if let Some(k) = &mut self.keys {
                 k.logged(r.raft.raft_log.last_index());
             }
@@ -2514,7 +2554,7 @@ impl<R> Core<R> {
             self.applied
         );
         self.applied = idx;
-        self.filled += e.data.len() as u64;
+        self.tail.applied(idx);
         if e.get_entry_type() != EntryType::EntryNormal {
             let r = self.raft.as_mut().context("an entry of no cell")?;
             let cc = crate::peer::change(&e.data)?;
@@ -2526,6 +2566,10 @@ impl<R> Core<R> {
         if e.data.is_empty() {
             return Ok(());
         }
+        // (small entries take a few times their bytes of a share, and no age frees what is in the open segment)
+        let takes = self.count.add(idx, &e.data);
+        let takes = if self.cfg.shares.none() { 0 } else { takes };
+        self.filled += takes.max(e.data.len() as u64);
         let (watched, store) = (&self.watched, &self.wal.store);
         let (waiting, with, node) = (&mut self.waiting, &mut self.with, self.cfg.node);
         let (done, shown) = (&mut out.done, &mut out.shown);
@@ -2561,9 +2605,16 @@ impl<R> Core<R> {
             self.holds = Some((self.ticks, 0));
         }
         let (noted, noting) = (&mut self.noted, self.noting.out.as_ref().map(|o| o.0));
+        let freed = &mut self.freed.0;
         let each = |_: &Table, o: &op::Op, ident, d| {
             let own = o.origin == 0 && noting == Some(ident);
             *noted += (own && matches!(d, Done::Stored(_) | Done::Waits)) as u64;
+            *freed |= match (o.kind, &d) {
+                (Kind::Delete | Kind::Recorded, Done::Deleted(floor)) => *floor > 0,
+                (Kind::Own, Done::Stored(_)) => e.data[o.at + 8] != 0,
+                (Kind::Move, _) => true,
+                _ => false,
+            };
             if o.origin == node
                 && let Some(w) = waiting.remove(&o.tag)
             {
@@ -2619,12 +2670,25 @@ impl<R> Core<R> {
             && (self.table.fill.took >= recs
                 || self.filled >= bytes
                 || self.cfg.archive.zip(self.begun).is_some_and(aged)
-                || self.table.left.oldest > self.sealed_drop.0)
+                || self.table.left.oldest > self.sealed_drop.0
+                || self.frees())
+    }
+
+    /// Whether what streams keep is written again though the log lets go of nothing: a tenant at its share may
+    /// have made room in it, and in a cell where nobody else writes no segment ends that would show it.
+    fn frees(&self) -> bool {
+        self.freed.0 && self.ticks >= self.freed.1 && self.count.waits()
     }
 
     /// Ends the segment being filled here. Where is each node's own affair: a segment is where
     /// its index says its entries are, and entries are the same everywhere.
     pub fn cut(&mut self) -> SnapHead {
+        let again = self.frees();
+        if again {
+            // (however often one checkpoints, it costs the disk no more than this)
+            let ms = FREED_MS.max(self.segs.old_len() * 1000 / FREED_BYTES);
+            self.freed = (false, self.ticks + (ms / TICK_MS) as usize);
+        }
         let f = Arc::new(self.table.cut());
         self.segs.sealing(f.clone());
         (self.sealing, self.filled) = (true, 0);
@@ -2636,6 +2700,8 @@ impl<R> Core<R> {
             term: self.wal.store.term_of(self.applied).unwrap_or(0),
             conf: self.members(),
             old: 0,
+            again,
+            count: self.count.clone(),
         }
     }
 
@@ -2664,6 +2730,7 @@ impl<R> Core<R> {
         };
         let snap = seg::name(&self.cfg.dir, "snap", h.seg);
         self.snap = std::fs::metadata(snap).map_or(0, |m| m.len());
+        self.count.kept = (i.1.as_ref()).map_or_else(Default::default, |o| o.of.clone());
         self.segs.sealed(i);
         self.indexes = indexes(&self.cfg)?;
         self.sealing = false;
@@ -2724,7 +2791,7 @@ fn indexes(cfg: &Config) -> Result<u64> {
 pub(crate) fn clients(b: &[u8]) -> bool {
     let own = |o: &op::Op| match o.kind {
         Kind::Command => (o.origin, o.tag) == (0, 0),
-        k => matches!(k, Kind::Drop | Kind::Stored | Kind::Again),
+        k => matches!(k, Kind::Drop | Kind::Stored | Kind::Again | Kind::Full),
     };
     op::ops(b, op::GROUP_HEAD).is_some_and(|ops| !ops.iter().all(own))
 }

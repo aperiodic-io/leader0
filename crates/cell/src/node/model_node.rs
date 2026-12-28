@@ -5,7 +5,7 @@ mod model_export;
 mod model_power;
 
 use super::*;
-use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, NAMES_PER_CONN};
+use crate::serve::{FEED_OUT, FEED_READ, FEEDS_PER_CONN, INFLATE, JSON, LOOKS, NAMES_PER_CONN};
 use crate::table::{self, Done, Refusal};
 use leader0_node::node::PeerConfig;
 use leader0_wire::owned::ControlEvent;
@@ -66,7 +66,7 @@ impl Up {
                     _ => Stop::No,
                 }
             };
-            run(cfg, stop, Arc::new(room), archive)
+            run(cfg, Shares::default(), stop, Arc::new(room), archive)
         });
         let at = Some(at);
         Up {
@@ -1934,7 +1934,10 @@ fn of_the_logs_newest_as_much_is_in_memory_as_is_asked_up_to_a_bound() {
     let mut c = NodeConfig::single(0, "d", "x".into(), "own".into());
     let mut kept = |asked| {
         c.tail_cache_bytes = asked;
-        core_cfg(&c).unwrap().log.tail_cache_bytes
+        core_cfg(&c, Shares::default())
+            .unwrap()
+            .log
+            .tail_cache_bytes
     };
     assert_eq!([kept(0), kept(5000), kept(1 << 30)], [0, 5000, 64 << 20]);
 }
@@ -1946,7 +1949,10 @@ fn a_segment_s_space_is_reserved_unless_the_config_has_it_written() {
     let mut c = NodeConfig::single(0, "d", "x".into(), "own".into());
     let mut reserved = |asked| {
         c.fallocate_spares = asked;
-        core_cfg(&c).unwrap().log.fallocate_spares
+        core_cfg(&c, Shares::default())
+            .unwrap()
+            .log
+            .fallocate_spares
     };
     let asked = [None, Some(true), Some(false)];
     assert_eq!(asked.map(&mut reserved), [true, true, false]);
@@ -2131,14 +2137,19 @@ fn a_node_that_is_alone_says_which_nodes_there_are() {
     // one that is the cell, on the operator's word, waits for nobody
     cell.stop(2);
     // (what an upgrade asks first: that its files open, and it changes none)
-    let at = super::verify(cell.cfgs[2].clone()).unwrap();
+    let at = super::verify(cell.cfgs[2].clone(), Shares::default()).unwrap();
     assert!(at.1 > 0 && at.0 <= at.1, "{at:?}");
-    assert_eq!(super::verify(cell.cfgs[2].clone()).unwrap(), at);
+    assert_eq!(
+        super::verify(cell.cfgs[2].clone(), Shares::default()).unwrap(),
+        at
+    );
     let mut none = cell.cfgs[2].clone();
     none.data_dir.push("none");
-    let e = super::verify(none).unwrap_err().to_string();
+    let e = super::verify(none, Shares::default())
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("holds no node of a cell"), "{e}");
-    super::form(cell.cfgs[2].clone()).unwrap();
+    super::form(cell.cfgs[2].clone(), Shares::default()).unwrap();
     cell.start(2);
     until("it answers", || cell.to(2).tell(&c).is_ok());
     assert_eq!(ids(&cell, 2), [2, 0, 1]);
@@ -3701,20 +3712,20 @@ fn a_config_it_cannot_keep_is_refused() {
     let mut c = base();
     c.data_dir = dir.path().join("n");
     c.listen_tcp = Some(([127, 0, 0, 1], 0).into());
-    let first = Node::new(c.clone(), Arc::new(|| None), None).unwrap();
-    let e = Node::new(c.clone(), Arc::new(|| None), None)
+    let first = Node::new(c.clone(), Shares::default(), Arc::new(|| None), None).unwrap();
+    let e = Node::new(c.clone(), Shares::default(), Arc::new(|| None), None)
         .err()
         .unwrap()
         .to_string();
     assert!(e.contains("another node holds"), "{e}");
     drop(first);
     c.peers = vec![peer(0)];
-    assert!(Node::new(c.clone(), Arc::new(|| None), None).is_err());
+    assert!(Node::new(c.clone(), Shares::default(), Arc::new(|| None), None).is_err());
     // (a node whose address is gone is one that is lost: the disk left goes on without it)
     c.peers = vec![peer(1)];
     (c.peers[0].addr, c.peers[0].domain) = ("tcp://nowhere.invalid:1".into(), "e".into());
     (c.token, c.peer_token) = ("own".into(), Some("p".into()));
-    form(c).unwrap();
+    form(c, Shares::default()).unwrap();
 }
 
 /// Why: after a sync that failed nothing more may be acknowledged, so the node ends; and what a
@@ -3760,7 +3771,7 @@ fn a_node_ends_with_its_storage_and_comes_back_without_the_torn_end() {
     // (the first is the cell's forming, at the start)
     c.storage_failpoints.fail_data_sync_after = Some(1);
     assert!(
-        run(c, || Stop::No, Arc::new(|| None), None)
+        run(c, Shares::default(), || Stop::No, Arc::new(|| None), None)
             .is_ok_and(|e| e.unwrap().to_string().contains("sync"))
     );
 }
@@ -4234,7 +4245,7 @@ fn a_clock_that_steps_ends_no_request_and_keeps_none() {
                 false => Stop::No,
             }
         };
-        run(cfg, stop, Arc::new(|| None), None)
+        run(cfg, Shares::default(), stop, Arc::new(|| None), None)
     });
     cell.up[0] = Some(Up {
         frozen: Default::default(),
@@ -4359,15 +4370,322 @@ fn a_write_is_charged_what_it_takes_of_the_log() {
     }
 }
 
+/// Why: who is at its share must be told so by name, whatever it asked and whether the node it asked
+/// saw it or the leader did: "try again" alone is asked again for ever, and nobody finds out why. And its
+/// readers still commit.
+#[test]
+fn who_is_at_its_share_is_told_so_by_name() {
+    let of = [("s/".to_string(), 160_000)].into();
+    let (_dir, mut n, mut to, t) = lone_of(Shares::new(of, 40_000, 1), |_| {});
+    until("it leads", || {
+        n.turn().unwrap();
+        n.core.leads()
+    });
+    let mut ask = |n: &mut Node, kind, body: &[u8]| {
+        n.frame(t, Frame::new(kind, 7, Bytes::copy_from_slice(body)));
+        until("it is answered", || {
+            n.turn().unwrap();
+            n.inflight == 0 && n.conns[&t].wire.queued == 0
+        });
+        to.frame().unwrap()
+    };
+    let body = |c: &Control| serde_json::to_vec(c).unwrap();
+    let commits = body(&commit("s/a", "g", vec![("w".into(), 1, 1)]));
+    let status = |f: Frame| Ack::decode(f.body).unwrap().status;
+    // (150,000 are for batches)
+    let b = |i| big(&log("s/a", "w", 1), i, 70_000);
+    assert_eq!(
+        status(ask(&mut n, Kind::Append, &encode_append(1, &b(0)))),
+        AckStatus::Ok
+    );
+    assert_eq!(
+        status(ask(&mut n, Kind::Append, &encode_append(1, &b(1)))),
+        AckStatus::Ok
+    );
+    let had = n.core.wal.store.last();
+    assert_eq!(
+        status(ask(&mut n, Kind::Append, &encode_append(1, &b(2)))),
+        AckStatus::Unknown
+    );
+    assert_eq!(n.core.wal.store.last(), had);
+    // (but one that is stored is, whichever, and its producer may not have heard; another in its place is not)
+    let other = big(&log("s/a", "w", 1), 0, 60_000);
+    for (b, says) in [
+        (b(1), AckStatus::Duplicate),
+        (b(0), AckStatus::Duplicate),
+        (other, AckStatus::Conflict),
+    ] {
+        let f = ask(&mut n, Kind::Append, &encode_append(1, &b));
+        assert_eq!(status(f), says);
+    }
+    let own = encode_owner(
+        &OwnerReq::Append {
+            stream: "s/owned".into(),
+            epoch: 1,
+            expect: None,
+            ckpt: false,
+            told: false,
+        },
+        &big(&log("s/owned", OWNER, 1), 0, 70_000),
+    );
+    let f = ask(&mut n, Kind::Owner, &own);
+    let said = String::from_utf8_lossy(&f.body).to_string();
+    assert!(
+        said.contains("tenant s/ is at its share of 160000 bytes"),
+        "{said}"
+    );
+    // (others go on, and its readers)
+    let other = big(&log("x", "w", 1), 0, 30_000);
+    assert_eq!(
+        status(ask(&mut n, Kind::Append, &encode_append(1, &other))),
+        AckStatus::Ok
+    );
+    assert_eq!(ask(&mut n, Kind::Control, &commits).kind, Kind::ControlResp);
+    // (what the leader alone sees to be too much, as when another node's are on their way)
+    n.core.submit(
+        crate::op::Kind::Append,
+        vec![],
+        b(2),
+        Req::Delete((t, 9), 0),
+        n.mono,
+    );
+    until("the leader refused it", || {
+        n.turn().unwrap();
+        n.core.waits().0 == 0 && n.conns[&t].wire.queued == 0
+    });
+    let f = to.frame().unwrap();
+    assert_eq!((f.kind, f.req_id), (Kind::Error, 9));
+    assert!(String::from_utf8_lossy(&f.body).contains("tenant s/ is at its share"));
+    assert_eq!(n.core.wal.store.last(), had + 3);
+    // (each of these is a look at the disk, that no rate and no share counts: so many at a time)
+    let (tx, looks) = std::sync::mpsc::channel();
+    let jobs = std::mem::replace(&mut n.jobs[1], tx);
+    let again = encode_append_many(&vec![encode_append(1, &b(0)); 200]);
+    n.frame(t, Frame::new(Kind::AppendMany, 8, again));
+    n.turn().unwrap();
+    n.jobs[1] = jobs;
+    let looks: Vec<_> = looks.try_iter().collect();
+    assert_eq!(looks.len(), LOOKS);
+    for (job, segs, store) in looks {
+        n.jobs[1].send((job, segs, store)).unwrap();
+    }
+    until("they are answered", || {
+        n.turn().unwrap();
+        n.frames.is_empty() && n.conns[&t].wire.queued == 0
+    });
+    let acks = decode_acks(to.frame().unwrap().body, 200).unwrap();
+    let of = |s| acks.iter().filter(|a| a.status == s).count();
+    let of = [AckStatus::Duplicate, AckStatus::Unknown].map(of);
+    assert_eq!(of, [LOOKS, 200 - LOOKS]);
+    let page = n.scrape(&Lags::default());
+    for (name, value) in [
+        ("bytes_limit{prefix=\"s/\"}", 160_000),
+        ("refused_total{prefix=\"s/\"}", 3 + 200 - LOOKS),
+        ("refused_total{prefix=\"\"}", 0),
+    ] {
+        let l = format!("leader0_share_{name} {value}\n");
+        assert!(page.contains(&l), "{l}");
+    }
+}
+
 /// A node on this test's thread, and its client.
 pub fn lone(with: impl Fn(&mut NodeConfig)) -> (tempfile::TempDir, Node, To, usize) {
+    lone_of(Shares::default(), with)
+}
+
+/// Why: what an owner's stream keeps goes by no age, only with its next checkpoint or a delete. In a cell where
+/// nobody else writes, no segment ended after that, and the tenant was refused for good. (With no age the log lets
+/// go of nothing, and nothing but what was made room for ends one)
+#[test]
+fn who_makes_room_in_a_full_share_has_it_in_a_quiet_cell() {
+    for (ckpt, age) in [(true, true), (false, true), (true, false), (false, false)] {
+        let of = [("t/".to_string(), 4 << 20)].into();
+        let (_dir, mut n, mut to, t) = lone_of(Shares::new(of, 1 << 20, 256 << 10), |c| {
+            (c.segment_size, c.retention_ms) = (1 << 20, age.then_some(1000));
+            c.retention_interval_ms = 100;
+            c.retention_bytes = Some(if age { 16 << 20 } else { 2 << 20 });
+            let keep = serde_json::json!({ "retention_bytes": 1 << 20 });
+            c.streams = [("t/*".to_string(), serde_json::from_value(keep).unwrap())].into();
+        });
+        let mut ask = |n: &mut Node, r: &OwnerReq, b: &[u8]| {
+            n.frame(t, Frame::new(Kind::Owner, 7, encode_owner(r, b)));
+            until("it is answered", || {
+                n.turn().unwrap();
+                n.inflight == 0 && n.conns[&t].wire.queued == 0
+            });
+            let f = to.frame().unwrap();
+            assert_ne!(f.kind, Kind::Error);
+            String::from_utf8_lossy(&f.body).to_string()
+        };
+        until("it leads", || {
+            n.turn().unwrap();
+            n.core.leads()
+        });
+        let stream = || "t/o".to_string();
+        ask(
+            &mut n,
+            &OwnerReq::Claim {
+                stream: stream(),
+                epoch: 1,
+            },
+            &[],
+        );
+        let mut at = 0;
+        let mut write = |n: &mut Node, ckpt, len| {
+            let r = OwnerReq::Append {
+                stream: stream(),
+                epoch: 1,
+                expect: None,
+                ckpt,
+                told: false,
+            };
+            let said = ask(n, &r, &big(&log("t/o", OWNER, 1), at, len));
+            let stored = !said.contains("at its share");
+            at += stored as u64;
+            stored
+        };
+        assert!(write(&mut n, true, 10));
+        while write(&mut n, false, 100_000) {}
+        until("it is all kept, past the log", || {
+            n.turn().unwrap();
+            n.core.count.kept.get("t/").is_some_and(|&k| k > 2 << 20)
+        });
+        while write(&mut n, false, 100_000) {}
+        let since = now();
+        while now() - since < Duration::from_millis(400) {
+            n.turn().unwrap();
+        }
+        assert!(n.core.count.of("t/") > 3 << 20 && !write(&mut n, false, 500_000));
+        match ckpt {
+            true => assert!(write(&mut n, true, 10)),
+            false => {
+                let c = Control::Delete { stream: stream() };
+                n.control((t, 8), c, true).unwrap();
+            }
+        }
+        until("there is room", || {
+            n.turn().unwrap();
+            n.core.count.of("t/") < 1 << 20
+        });
+        // (and that was all: nothing is written again for nothing)
+        let seg = n.core.table.fill.seg;
+        let since = now();
+        while now() - since < Duration::from_millis(400) {
+            n.turn().unwrap();
+        }
+        assert!(n.core.table.fill.seg <= seg + 1);
+        if ckpt {
+            assert!(write(&mut n, false, 500_000));
+            // (and again, once it has made room before)
+            while write(&mut n, false, 100_000) {}
+            // (what a seal keeps is counted before its drop lets the log's pieces go: for a moment, twice)
+            until("a checkpoint is let in", || write(&mut n, true, 10));
+            // (what the log has of it since is not let go of by a checkpoint, only what was kept)
+            until("there is room again", || {
+                n.turn().unwrap();
+                n.core.count.of("t/") < 3 << 20
+            });
+        }
+    }
+}
+
+/// Why: a share counts what small records take of the disk, a few times what they are. A segment ended by what they
+/// are, so a tenant that alone writes was at its share before its first segment ended, and nothing of an open one
+/// goes by its age: it was refused for good.
+#[test]
+fn small_records_at_a_share_go_by_their_age_in_a_quiet_cell() {
+    let of = [("t/".to_string(), 3 << 20)].into();
+    let (_dir, mut n, _to, _) = lone_of(Shares::new(of, 3 << 20, 256 << 10), |c| {
+        (c.segment_size, c.retention_ms) = (1 << 20, Some(100));
+        c.retention_interval_ms = 100;
+        c.retention_bytes = Some(16 << 20);
+    });
+    until("it leads", || {
+        n.turn().unwrap();
+        n.core.leads()
+    });
+    let b = |i| batch(&log("t/s", "w", 1), i, 1, 0);
+    // (one an entry: these take the most past what they are)
+    let first = n.core.table.fill.seg;
+    let mut i = 0;
+    while n
+        .core
+        .count
+        .over(crate::op::Kind::Append, &[], &b(i))
+        .is_none()
+    {
+        let req = Req::Delete((99, 0), 0);
+        n.core
+            .submit(crate::op::Kind::Append, vec![], b(i), req, n.mono);
+        n.turn().unwrap();
+        i += 1;
+        // (a slow machine has its first segments past their age by now, as is right)
+        if i == 15_000 {
+            break;
+        }
+        // (a segment of what is counted, and a turn or two for it to end)
+        if n.core.count.of("t/") > (1 << 20) + (64 << 10) {
+            assert!(n.core.table.fill.seg > first, "{i} entries, and it is open");
+        }
+    }
+    until("there is room", || {
+        n.turn().unwrap();
+        n.core.count.of("t/") < 2 << 20
+    });
+}
+
+/// Why: a tenant that is moved to a cell where it has no share fills what is for the streams of none, and once it
+/// is there writes nothing more. Its mover is told before anything is copied.
+#[test]
+fn a_tenant_with_no_share_is_not_moved_here() {
+    use crate::mv::{Move, Step};
+    let of = [("t/".to_string(), 3 << 20)].into();
+    let (_dir, mut n, _to, t) = lone_of(Shares::new(of, 3 << 20, 256 << 10), |_| {});
+    // (a mover asks for a tenant's streams and the router's of them)
+    for (prefixes, taken) in [
+        (&["u/", "_route/u/"][..], false),
+        (&["t/", "_route/t/"], true),
+        (&["t/a/"], true),
+        (&["t/", "_route/u/"], false),
+    ] {
+        let m = Move {
+            tenant: "x".into(),
+            token: 1,
+            prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
+            step: Step::Hold { src: (1, 1) },
+        };
+        let mut b = vec![crate::moves::JSON];
+        b.extend(serde_json::to_vec(&crate::moves::Ask::Step(m)).unwrap());
+        let e = n.mover((t, 1), b.into()).map_err(|e| e.to_string());
+        match taken {
+            true => e.unwrap(),
+            false => assert!(e.clone().unwrap_err().contains("u/ has no share"), "{e:?}"),
+        }
+    }
+    // (only a hold is: the later steps of a move are the source's and the target's own)
+    let m = Move {
+        tenant: "x".into(),
+        token: 1,
+        prefixes: vec!["u/".into()],
+        step: Step::Open,
+    };
+    let mut b = vec![crate::moves::JSON];
+    b.extend(serde_json::to_vec(&crate::moves::Ask::Step(m)).unwrap());
+    let e = n.mover((t, 2), b.into()).map_err(|e| e.to_string());
+    assert!(
+        !e.clone().is_err_and(|e| e.contains("has no share")),
+        "{e:?}"
+    );
+}
+
+fn lone_of(shares: Shares, with: impl Fn(&mut NodeConfig)) -> (tempfile::TempDir, Node, To, usize) {
     let dir = tempfile::tempdir().unwrap();
     let mut c = NodeConfig::single(0, "d", dir.path().join("n"), "own".into());
     c.retention_ms = Some(YEAR);
     c.listen_tcp = Some(([127, 0, 0, 1], ports(1)[0]).into());
     (c.target_copies, c.segment_size) = (1, 1 << 20);
     with(&mut c);
-    let mut n = Node::new(c.clone(), Arc::new(|| None), None).unwrap();
+    let mut n = Node::new(c.clone(), shares, Arc::new(|| None), None).unwrap();
     let mut to = To::bare(c.listen_tcp.unwrap());
     let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
     let id = to.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
@@ -4638,7 +4956,7 @@ fn each_outcome_has_its_answer() {
         (refused(Refusal::Malformed), OwnerCode::Malformed),
         (refused(Refusal::Fenced(0)), OwnerCode::Reclaim),
     ] {
-        for req in [Req::Claim((t, 1), 1, 0), Req::Own((t, 1), 0)] {
+        for req in [Req::Claim((t, 1), 1, 0), Req::Own((t, 1), 0, Bytes::new())] {
             let f = tell(&mut n, req, done.clone());
             let (OwnerResp::Refused { code, .. }, _) = decode_owner(&f.body).unwrap() else {
                 panic!("{f:?}")
@@ -6037,7 +6355,7 @@ fn a_round_takes_a_part_of_much() {
     // the same as it starts, and has all to apply
     let c = (*n.cfg).clone();
     drop(n);
-    let mut n = Node::new(c, Arc::new(|| None), None).unwrap();
+    let mut n = Node::new(c, Shares::default(), Arc::new(|| None), None).unwrap();
     let mut applied = n.core.applied;
     until("it applied all", || {
         n.turn().unwrap();
@@ -7001,9 +7319,13 @@ fn key(tenant: &str, key: &str) -> End {
 
 /// `lone`, with an edition that holds `names`.
 fn lone_with(names: &[&str]) -> (tempfile::TempDir, Node, To, usize) {
+    lone_sharing(names, Shares::default())
+}
+
+fn lone_sharing(names: &[&str], shares: Shares) -> (tempfile::TempDir, Node, To, usize) {
     use crate::edition::State as _;
     crate::edition::model::of_the_tests();
-    let (dir, mut n, to, t) = lone(|_| {});
+    let (dir, mut n, to, t) = lone_of(shares, |_| {});
     until("it leads", || {
         n.turn().unwrap();
         n.caught && n.core.leads()
@@ -7252,6 +7574,33 @@ fn what_waits_under_a_rate_is_not_written_for_a_key_taken_back() {
         let all: Vec<_> = (0..sent).map(|_| to.frame().unwrap()).collect();
         let refused = all.iter().filter(|f| f.body.starts_with(b"forbidden"));
         assert_eq!(refused.count(), back as usize);
+    }
+}
+
+/// Why: with shares the log holds what they promise only if all that is written is of one. A tenant made
+/// since would write in the room of the streams that are no tenant's, and drop them.
+#[test]
+fn a_tenant_with_no_share_writes_nothing_once_others_have_one() {
+    let of = [("u/".to_string(), 160_000)].into();
+    let names = ["key:k", "tell:t/s"];
+    let (_dir, mut n, mut to, t) = lone_sharing(&names, Shares::new(of, 1 << 20, 1));
+    begin(&mut n, &mut to, t, &["t/s", "u/s"]);
+    let delete = |s: &str| serde_json::to_vec(&Control::Delete { stream: s.into() }).unwrap();
+    for (tenant, taken) in [("t", false), ("u", true)] {
+        n.conns.get_mut(&t).unwrap().end = key(tenant, "k");
+        let had = n.core.wal.store.last();
+        let s = format!("{tenant}/s");
+        let b = encode_append(1, &batch(&log(&s, "w", 1), 5, 1, 0));
+        let f = asked_of(&mut n, &mut to, t, Kind::Append, &b);
+        let status = Ack::decode(f.body).unwrap().status;
+        assert_eq!(status == AckStatus::Ok, taken);
+        for c in [moves_on(&s, "g"), delete(&s)] {
+            let f = asked_of(&mut n, &mut to, t, Kind::Control, &c);
+            let said = String::from_utf8_lossy(&f.body);
+            assert_eq!(said.contains("tenant t/ has no share"), !taken, "{said}");
+        }
+        // (nor is the delete told of, which is not done)
+        assert_eq!(n.core.wal.store.last() > had, taken);
     }
 }
 
@@ -7932,8 +8281,42 @@ fn status_counts_the_streams_that_there_are() {
     assert!(s.streams_dormant > 0);
 }
 
-/// Why: who hears an error takes its feed for ended, so it ends: nothing is sent on it, and its
-/// names count no more.
+/// Why: a client may ask for a batch by any sequence number, the last there is too: the node answers,
+/// in a debug build as in any.
+#[test]
+fn a_fetch_of_the_last_sequence_number_is_answered() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    let l = log("a", "w", 1);
+    let b = batch(&l, 0, 2, 0);
+    assert_eq!(to.store(1, &b), AckStatus::Ok);
+    let mut id = Batch::parse(b.clone()).unwrap().id;
+    let mut other = id.clone();
+    other.log = log("none", "w", 1);
+    for seqs in [
+        &[u64::MAX][..],
+        &[0, u64::MAX],
+        &[u64::MAX - 1, u64::MAX],
+        &[1 << 63, 2],
+    ] {
+        for of in [&id, &other] {
+            let ids = seqs
+                .iter()
+                .map(|&s| BatchId {
+                    first_seq: s,
+                    ..of.clone()
+                })
+                .collect();
+            let got = to.read(&Control::Fetch { ids });
+            assert_eq!(got.len(), (seqs[0] == 0 && of == &id) as usize, "{seqs:?}");
+        }
+    }
+    id.first_seq = 0;
+    assert_eq!(to.read(&Control::Fetch { ids: vec![id] }), [b]);
+}
+
+/// Why: who hears an error takes its feed for ended. A subscribe refused on a request that has a
+/// feed left that feed sending, and its names counted, till the connection closed.
 #[test]
 fn a_subscribe_refused_ends_the_feed_of_its_request() {
     let cell = Cell::new(1, |_| {});
@@ -7997,4 +8380,91 @@ fn a_read_by_time_is_no_larger_than_a_frame() {
     assert_eq!(got, [0, 1]);
     let why = to.tell(&read("one")).unwrap_err();
     assert!(why.contains("too large for one answer"), "{why}");
+}
+
+/// Why: the leader refuses a write that its tenant's share has no room for, and so a retry of a batch
+/// that was stored after the node that was asked looked: its producer may not have heard. That one is
+/// told it is stored, and its tenant is not said to be full for it.
+#[test]
+fn a_retry_that_the_leader_refuses_for_its_share_is_told_it_is_stored() {
+    let of = [("t/".to_string(), 4 << 20)].into();
+    let (_dir, mut n, to, t) = lone_of(Shares::new(of, 1 << 20, 256 << 10), |c| {
+        (c.segment_size, c.retention_ms) = (1 << 20, Some(1000));
+        c.retention_bytes = Some(16 << 20);
+    });
+    until("it leads", || {
+        n.turn().unwrap();
+        n.core.leads()
+    });
+    let b = batch(&log("t/a", "w", 1), 0, 1, 0);
+    let c = b.clone();
+    let writes = std::thread::spawn(move || {
+        let mut to = to;
+        (to.store(1, &c), to)
+    });
+    until("it is written", || {
+        n.turn().unwrap();
+        writes.is_finished()
+    });
+    let (stored, mut to) = writes.join().unwrap();
+    assert_eq!(stored, AckStatus::Ok);
+    let refused = |batch: &Bytes| crate::core::Answer {
+        req: Req::Append {
+            frame: u64::MAX,
+            at: 0,
+            copies: 1,
+            batch: batch.clone(),
+        },
+        idx: 0,
+        ident: 0,
+        done: Some(Done::Refused(Refusal::Share(1))),
+    };
+    // (as `put` had it in hand)
+    let done = |n: &mut Node, a: crate::core::Answer<Req>| {
+        n.inflight += a.req.len();
+        n.done(a);
+        assert_eq!(n.inflight, 0);
+    };
+    done(&mut n, refused(&b));
+    assert!(n.full.is_empty(), "{:?}", n.full);
+    done(&mut n, refused(&batch(&log("t/a", "w", 1), 1, 1, 0)));
+    assert_eq!(n.full.len(), 1);
+    // (an owner's too)
+    let ask = |n: &mut Node, to: &mut To, r: &OwnerReq, b: &[u8]| {
+        n.frame(t, Frame::new(Kind::Owner, 7, encode_owner(r, b)));
+        until("it is answered", || {
+            n.turn().unwrap();
+            n.inflight == 0 && n.conns[&t].wire.queued == 0
+        });
+        String::from_utf8_lossy(&to.frame().unwrap().body).to_string()
+    };
+    let stream = || "t/o".to_string();
+    let claim = OwnerReq::Claim {
+        stream: stream(),
+        epoch: 1,
+    };
+    ask(&mut n, &mut to, &claim, &[]);
+    let r = OwnerReq::Append {
+        stream: stream(),
+        epoch: 1,
+        expect: None,
+        ckpt: false,
+        told: false,
+    };
+    let own = batch(&log("t/o", OWNER, 1), 0, 1, 0);
+    let said = ask(&mut n, &mut to, &r, &own);
+    assert!(said.contains("Stored") || said.contains("stored"), "{said}");
+    let mut a = refused(&own);
+    a.req = Req::Own((t, 8), a.req.len(), own.clone());
+    let said = n.full[&1].0;
+    done(&mut n, a);
+    assert_eq!(n.full[&1].0, said, "not said to be full for it");
+    until("it is told", || {
+        n.turn().unwrap();
+        n.conns[&t].wire.queued == 0
+    });
+    let f = to.frame().unwrap();
+    assert_eq!(f.req_id, 8);
+    let said = String::from_utf8_lossy(&f.body).to_string();
+    assert!(said.contains("Stored") || said.contains("stored"), "{said}");
 }

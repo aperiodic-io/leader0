@@ -27,6 +27,7 @@ impl Leader<'_> {
             segment: (4, 1 << 30),
             retention_bytes: None,
             archive: None,
+            shares: Default::default(),
             retention_ms: Some(HOUR),
             retention_interval_ms: 0,
             waits_ms: 1000,

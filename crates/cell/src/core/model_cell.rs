@@ -6,7 +6,7 @@ mod model_power;
 
 use super::*;
 use crate::read::{Batches, Place, View};
-use crate::table::Stream;
+use crate::table::{Refusal, Stream};
 use crate::wal::{AT_ONCE, READ};
 use crate::{archive, bucket};
 use leader0_wire::proto::{Batch, LogId};
@@ -131,6 +131,14 @@ struct Sim {
     keeps: Option<(&'static str, u64, Option<u64>)>,
     aged: usize,
     halved: u32,
+    /// The log's age, and what each stream may have of it; and how often one was refused more
+    /// where it was asked, and by the leader.
+    age: Option<u64>,
+    shares: Arc<Shares>,
+    full: [usize; 2],
+    segment: u64,
+    /// The bytes that a batch has past its name.
+    bulk: usize,
     /// The cell has an archive: when a segment ends by its age.
     archive: Option<u64>,
     /// No writer leaves a gap: what waits for one is in every snapshot.
@@ -239,7 +247,7 @@ impl Sim {
             node: n,
             nodes: (0..N).collect(),
             log: leader0_storage::Config {
-                segment_size: 16 << 10,
+                segment_size: self.segment,
                 // (what is read is read from the disk)
                 tail_cache_bytes: 0,
                 spares: 0,
@@ -248,7 +256,8 @@ impl Sim {
             dir,
             segment: (self.fill, 1 << 30),
             retention_bytes: self.retains,
-            retention_ms: None,
+            retention_ms: self.age,
+            shares: self.shares.clone(),
             archive: self.archive,
             keeps: (self.keeps.iter())
                 .map(|k| (k.0.into(), Some((k.1, k.2))))
@@ -311,6 +320,11 @@ impl Sim {
                 _ => ("s2", 2 << 10, None),
             }),
             halved: 0,
+            age: None,
+            shares: Arc::default(),
+            full: [0; 2],
+            segment: 16 << 10,
+            bulk: 0,
             aged: 0,
             in_order: false,
             archive: None,
@@ -492,6 +506,10 @@ impl Sim {
         }
         for a in out.done.drain(..) {
             let Some(done) = a.done else { continue };
+            if matches!(done, Done::Refused(Refusal::Share(_))) {
+                self.full[1] += 1; // (its writer has no answer, and sends it again)
+                continue;
+            }
             self.newest_ack = self.newest_ack.max(a.idx);
             match a.req {
                 Req::Delete => {}
@@ -671,6 +689,31 @@ impl Sim {
             while l.random_bool(0.4) && c.wal.writer.write() {}
         }
         let more = c.begin(now, out).unwrap();
+        if !self.shares.none() {
+            // `Share` of crates/models/src/cell_share.rs: by the cap nothing goes, whoever leads
+            // next, so that what does is past its age. (A log that has yet to let go of what a drop took,
+            // here or in the log alone, is larger by that: and only that would go)
+            let kept = c.segs.old_len();
+            let cap = self.retains.unwrap() - kept;
+            let past = c.wal.retire(Some(cap), None);
+            let tail =
+                (c.applied + 1..=c.wal.store.last()).filter_map(|i| c.wal.store.whole(i).unwrap());
+            let drops = tail.flat_map(|e| {
+                let ops = op::ops(&e.data, op::GROUP_HEAD).unwrap_or_default();
+                let ops = ops.into_iter().filter(|o| o.kind == Kind::Drop);
+                let to = move |o: op::Op| {
+                    let (to, _): (u64, crate::table::Limits) =
+                        serde_json::from_slice(&e.data[o.at..o.at + o.len]).unwrap();
+                    to
+                };
+                ops.map(to).collect::<Vec<_>>()
+            });
+            let gone = drops.max().unwrap_or(0).max(c.table.left.oldest);
+            assert!(
+                past.is_none_or(|to| to <= gone),
+                "node {n} would drop to {past:?}, past {gone}"
+            );
+        }
         // (`Held` of `CellSync`: a snapshot of the table is of what the log has after a crash)
         assert!(
             c.applied <= c.wal.store.synced(),
@@ -834,8 +877,13 @@ impl Sim {
             writer: writer.clone(),
             epoch: 1,
         };
-        let body = format!("{stream}{writer}{first}");
-        let b = Batch::encode(&log, first, &[(first, body.as_bytes())]).unwrap();
+        let what = format!("{stream}{writer}{first}{}", "x".repeat(self.bulk));
+        let b = Batch::encode(&log, first, &[(first, what.as_bytes())]).unwrap();
+        // (as `Node::put` does)
+        if self.core(n).count.over(Kind::Append, &[], &b).is_some() {
+            self.full[0] += 1;
+            return;
+        }
         let (ident, now) = (op::ident(&b), self.clock(n));
         let req = Req::Append {
             stream,
@@ -844,6 +892,31 @@ impl Sim {
             ident,
         };
         self.core(n).submit(Kind::Append, vec![], b, req, now);
+    }
+
+    /// What node `n` counts of each stream's is what its log has, and what it keeps past that. (More by
+    /// no more than what was counted together, and was dropped in part.)
+    fn counted_right(&self, n: u32) {
+        let Some(c) = &self.nodes[n as usize].core else {
+            return;
+        };
+        let mut log = Count::default().read(self.shares.clone());
+        // (a blank disk was given its first from a peer: what it says of older ones is that peer's)
+        for i in c.wal.store.first().max(1)..=c.applied {
+            log.add(i, &c.wal.store.whole(i).unwrap().unwrap().data);
+        }
+        let mut kept = 0;
+        for (who, _) in self.shares.all() {
+            let (has, is) = (c.count.of(who), log.of(who));
+            let old = c.count.kept.get(who).copied().unwrap_or(0);
+            assert!(
+                (is..=is + (16 << 10)).contains(&(has - old)),
+                "{who}: {has} less {old}, and {is}"
+            );
+            kept += old;
+        }
+        let old = c.segs.old_len();
+        assert!(kept <= old && old < kept + 100, "{kept} is kept, and {old}");
     }
 
     /// Node `n` asks for a barrier, or once more for one it has no answer to.
@@ -1471,6 +1544,83 @@ fn a_cell_keeps_what_it_acknowledged_through_crashes_cut_links_and_a_lost_disk()
     assert!(seeds < 24 || sum.iter().all(|x| x.1 > 0), "{sum:?}");
     let enough = |i: usize, least| sum[i].1 as u64 >= least * seeds;
     assert!(seeds < 24 || enough(0, 250) && enough(18, 100), "{sum:?}");
+}
+
+/// Why: a tenant is told that its data is stored, and one that writes much must not have it dropped
+/// before its age, whoever leads and whatever a leader before left in its log. And who was refused
+/// has room again once what it wrote is dropped.
+#[test]
+fn what_a_stream_wrote_within_its_share_is_there_till_its_age() {
+    let mut sum = [0; 4];
+    for seed in 0..8 {
+        let mut s = Sim::new(seed);
+        (0..N).for_each(|n| s.stop(n));
+        // (as `Shares::of` has it: less an eighth and two segments)
+        (s.segment, s.retains, s.bulk) = (32 << 10, Some(300 << 10), 1000);
+        s.age = Some(5000);
+        s.keeps = (seed % 2 == 1).then_some(("s1", 4 << 10, None));
+        let of = [("s0".to_string(), 64 << 10), ("s1".into(), 70 << 10)];
+        s.shares = Arc::new(Shares::new(of.into(), 64 << 10, 8 << 10));
+        (0..N).for_each(|n| s.start(n));
+        for i in 0..15_000 {
+            s.step(true);
+            if i % 100 == 0 {
+                (0..N).for_each(|n| s.counted_right(n));
+            }
+        }
+        let (full, dropped) = (s.full, s.dropped as usize);
+        let got = together(s);
+        sum = [
+            sum[0] + full[0],
+            sum[1] + full[1],
+            sum[2] + dropped,
+            sum[3] + got[0],
+        ];
+    }
+    eprintln!("refused at once, by the leader, dropped, acknowledged: {sum:?}");
+    assert!(sum.iter().all(|&n| n > 0));
+}
+
+/// Why: where what is kept is more than half the cap, what every stream keeps was halved, to leave the log its
+/// room. With shares that room is the others' already, and one tenant that keeps its whole share would have
+/// had the others' limits halved.
+#[test]
+fn what_a_tenant_keeps_of_its_share_halves_no_other_s() {
+    let mut s = Sim::new(1);
+    (0..N).for_each(|n| s.stop(n));
+    let cap = 512 << 10;
+    (s.segment, s.retains, s.bulk) = (32 << 10, Some(cap), 4000);
+    (s.age, s.in_order) = (Some(5000), true);
+    s.keeps = Some(("s1", 300 << 10, None));
+    let of = [("s1".to_string(), 340 << 10)];
+    s.shares = Arc::new(Shares::new(of.into(), 44 << 10, 8 << 10));
+    (0..N).for_each(|n| s.start(n));
+    let mut most = 0;
+    // (no delete among what it does)
+    for i in 0..12_000 {
+        turn(&mut s);
+        s.append(i % N);
+        for n in 0..N {
+            let Some(c) = &s.nodes[n as usize].core else {
+                continue;
+            };
+            most = most.max(c.segs.old_len());
+            let limits = &c.table.left.limits;
+            assert!(limits.iter().all(|l| l.1.halved == 0));
+        }
+    }
+    assert!(most > cap / 2, "no more than {most} was kept");
+}
+
+/// Why: a tenant that asks on at its share leaves refusals in the log. Were they to count for writes, a cell
+/// in which nothing is written would send its archive one segment of them after another.
+#[test]
+fn refusals_alone_are_nothing_for_the_archive() {
+    let mut g = vec![0; op::GROUP_HEAD];
+    op::put(&mut g, Kind::Full, 0, 1, &[&[0; 9]]);
+    assert!(!clients(&g));
+    op::put(&mut g, Kind::Claim, 0, 1, &[&[0; 9]]);
+    assert!(clients(&g));
 }
 
 /// Why: two rules that a random run seldom needs. A disk that came back blank holds nothing of
@@ -2962,6 +3112,34 @@ fn only_a_batch_and_a_position_are_given_up_soon() {
     }
     assert_eq!(c.expire(100, 101).len(), 2);
     assert_eq!(c.expire(101, 101).len(), 6);
+}
+
+/// Why: a new leader counts what the one before it left in the log (rule `counts_tail`). Of an entry that does
+/// not read it does not know whose it is, nor is it given those after it: were it to go on, it would let a
+/// tenant have more than its share for all of its term.
+#[test]
+fn a_leader_that_cannot_count_its_log_takes_nothing() {
+    let (mut s, l, _) = Sim::led(3);
+    let c = s.core(l);
+    c.cfg.shares = Arc::new(Shares::new([("s".into(), 1 << 20)].into(), 1 << 20, 1));
+    c.count = std::mem::take(&mut c.count).read(c.cfg.shares.clone());
+    // (three that reach nobody)
+    for _ in 0..3 {
+        s.append(l);
+        s.round(l, false);
+    }
+    let last = s.core(l).last();
+    assert!(s.core(l).applied + 3 <= last);
+    for (at, takes) in [(0, true), (last - 1, false)] {
+        if at > 0 {
+            rot(&s, l, at);
+        }
+        s.core(l).tail = Tail::default();
+        let had = s.core(l).last();
+        s.append(l);
+        s.round(l, false);
+        assert_eq!(s.core(l).last() > had, takes, "{at}");
+    }
 }
 
 /// Why: a second process on a running node's directory cleans up what it takes for a crash's

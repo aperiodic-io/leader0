@@ -43,14 +43,17 @@ pub enum Kind {
     /// that is refused. One op, so that nothing comes between them (`CellInTurn` in
     /// crates/models/src/cell_cut.rs).
     Recorded = 16,
+    /// `u64 share | u8 kind`: in the place of an op of that kind that would have its tenant over its share
+    /// (`share::Tail`), whose number (`Shares::number`) it says.
+    Full = 17,
 }
 
 impl Kind {
-    fn of(b: u8) -> Option<Kind> {
+    pub(crate) fn of(b: u8) -> Option<Kind> {
         use Kind::*;
         [
             Append, Delete, Commit, Claim, Own, Drop, Move, Import, Command, Stored, Again,
-            Recorded,
+            Recorded, Full,
         ]
         .into_iter()
         .find(|&k| k as u8 == b)
@@ -65,6 +68,13 @@ pub struct Op {
     pub tag: u64,
     pub at: usize,
     pub len: usize,
+}
+
+impl Op {
+    /// The cell wrote it itself (`Core::note`), for no node's client: those have tags from 1 on.
+    pub fn is_cell_s(&self) -> bool {
+        (self.origin, self.tag) == (0, 0)
+    }
 }
 
 pub fn put(out: &mut Vec<u8>, kind: Kind, origin: u32, tag: u64, body: &[&[u8]]) {
@@ -190,7 +200,7 @@ mod props {
     use leader0_wire::proto::{Batch, LogId, MAX_BATCH_BYTES};
     use proptest::prelude::*;
 
-    const KINDS: [Kind; 12] = [
+    const KINDS: [Kind; 13] = [
         Kind::Append,
         Kind::Delete,
         Kind::Commit,
@@ -203,6 +213,7 @@ mod props {
         Kind::Stored,
         Kind::Again,
         Kind::Recorded,
+        Kind::Full,
     ];
 
     /// Why: a length is off a disk or a peer, and one larger than any op's is damage, with the bytes
@@ -316,8 +327,8 @@ mod proofs {
     }
 
     #[kani::proof]
-    // (`Kind::of` looks through twelve)
-    #[kani::unwind(13)]
+    // (`Kind::of` looks through thirteen)
+    #[kani::unwind(14)]
     fn ops_are_within_their_bytes_and_end_them() {
         // (two ops at most: each is 17 bytes or more)
         let b: [u8; 38] = kani::any();

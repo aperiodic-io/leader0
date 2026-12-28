@@ -1006,7 +1006,7 @@ impl Machine {
                     Stop::No
                 }
             };
-            let r = run(cfg, stop, Arc::new(room), archive);
+            let r = run(cfg, Shares::default(), stop, Arc::new(room), archive);
             *ended.lock().unwrap() = Some(r);
         };
         world::on(h, || std::thread::spawn(run));
@@ -1373,7 +1373,7 @@ impl Cells {
         self.look();
         if self.at.iter().all(|m| m.up) {
             self.kill(n, false);
-            let r = self.command(n, form);
+            let r = self.command(n, |c| form(c, Default::default()));
             let e = format!("{:#}", r.unwrap_err());
             assert!(e.contains("answers at"), "{e}");
         }
@@ -1382,13 +1382,13 @@ impl Cells {
         self.down.clear();
         // (what `upgrade.sh` asks a new build first)
         for m in 0..NODES {
-            let r = self.command(m, super::super::verify);
+            let r = self.command(m, |c| super::super::verify(c, Default::default()));
             r.unwrap_or_else(|e| panic!("node {m}'s files do not open: {e:#}"));
         }
         for &m in &others {
             self.at[m].rec.put(&crate::disk::Image::new());
         }
-        self.command(n, form).unwrap();
+        self.command(n, |c| form(c, Default::default())).unwrap();
         sh.lost.fetch_add(2, Relaxed);
         self.start(n);
         nap(self.rng.random_range(1..2_000));

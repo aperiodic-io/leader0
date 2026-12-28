@@ -1547,3 +1547,27 @@ fn a_table_whose_rows_go_gives_back_what_they_took_but_not_at_each_row() {
     assert!((2 * len..all).contains(&cap), "{len} {cap} {all}");
     assert_eq!(t.named(), 0);
 }
+
+/// Why: only an append, or an owner's of the epoch that owns its stream, is told it is stored when it
+/// is a retry. An owner's of another epoch is fenced: told it is stored, its writer would go on.
+#[test]
+fn only_a_retry_of_who_may_write_is_told_it_is_stored() {
+    let mut t = Table::new(1);
+    t.claim("s", 2);
+    let at = t.row("s");
+    let b = Batch::encode(
+        &LogId {
+            stream: "s".into(),
+            writer: OWNER.into(),
+            epoch: 1,
+        },
+        0,
+        &[(1, &b"x"[..])],
+    )
+    .unwrap();
+    let own = t.streams[at as usize].logs.is_empty();
+    assert!(own, "a claim writes no log");
+    for kind in [Kind::Own, Kind::Delete, Kind::Claim] {
+        assert_eq!(t.retried(kind, &b), None, "{kind:?}");
+    }
+}
