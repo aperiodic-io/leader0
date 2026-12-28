@@ -1097,19 +1097,3 @@ pub async fn copied_forward(w: &mut Mesh, node: usize) {
         panic!("node {node} copied no batch forward:\n{}", lines.join("\n"));
     }
 }
-
-fn streams_db(w: &Mesh, i: usize) -> u64 {
-    let p = w.root().join(format!("n{i}/streams.redb"));
-    std::fs::metadata(p).expect("its database").len()
-}
-
-#[then(regex = r"^the size of node (\d+)'s streams database is noted$")]
-pub async fn note_db(w: &mut Mesh, i: usize) {
-    w.mem.db_len = Some(streams_db(w, i));
-}
-
-#[then(regex = r"^node (\d+)'s streams database is at most (\d+) MiB larger than noted$")]
-pub async fn db_grew(w: &mut Mesh, i: usize, mib: u64) {
-    let (was, is) = (w.mem.db_len.expect("noted"), streams_db(w, i));
-    assert!(is <= was + (mib << 20), "from {was} to {is} bytes");
-}

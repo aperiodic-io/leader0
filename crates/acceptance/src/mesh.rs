@@ -3,4 +3,3 @@
 
 pub mod archive;
 pub mod followed;
-pub mod settled;

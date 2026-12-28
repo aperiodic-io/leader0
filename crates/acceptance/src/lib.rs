@@ -7937,18 +7937,6 @@ pub async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
     }
 }
 
-/// A list of the nodes named: those it leaves out hand their streams to them.
-#[when(regex = r"^the operator gives every node the list of nodes ([\d, and]+)$")]
-pub async fn place_ids(w: &mut Mesh, which: String) {
-    let t = Instant::now();
-    let said = run_place(w, members(w, ids(&which).into_iter()));
-    println!("the list of nodes {which} was given in {:?}", t.elapsed());
-    assert!(
-        said.contains(&format!("with {0} of {0} nodes", w.n)),
-        "{said}"
-    );
-}
-
 #[when(regex = r"^the operator gives the list of all (\d+) nodes while node (\d+) is down$")]
 pub async fn place_with_one_down(w: &mut Mesh, all: usize, down: usize) {
     assert_eq!(all, w.n);
@@ -7985,13 +7973,6 @@ pub fn place_with(w: &Mesh, list: serde_json::Value, extra: &[&str]) -> (bool, S
         .unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
     (out.status.success(), text(&out.stdout), text(&out.stderr))
-}
-
-#[when(regex = r"^the operator forces the list of the nodes other than node (\d+)$")]
-pub async fn place_forced(w: &mut Mesh, without: usize) {
-    let list = members(w, (0..w.n).filter(|&i| i != without));
-    let (ok, said, err) = try_place(w, list, true);
-    assert!(ok, "{said}{err}");
 }
 
 #[then(regex = r"^every node up goes by list (\d+)$")]
@@ -9437,4 +9418,14 @@ async fn repair_metrics(w: &mut Mesh) {
         dropped += skipped;
     }
     assert_eq!(dropped, 0.0);
+}
+
+/// (A node of a cell votes only once it heard every peer since it started, or went on without.)
+#[when(regex = r"^node (\d+) waits for no word of a peer, within (\d+) seconds$")]
+pub async fn waits_for_none(w: &mut Mesh, node: usize, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while metric(w, node, "leader0_waits_for_peers").await != 0 {
+        assert!(Instant::now() < deadline, "node {node} still waits");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
