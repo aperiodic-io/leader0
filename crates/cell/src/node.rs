@@ -1188,20 +1188,8 @@ impl Node {
     /// connection closed with something unread takes back what was sent and is on its way.
     pub fn left(&mut self) -> bool {
         let leads = self.core.hand_over();
-        let asked = self.away + self.damaged.len() + self.frames.len();
-        // (this node's own question to the leader is no client's, and has no end where none leads. Who
-        // reads nothing is not waited for, before the others are let go)
-        let full = |p: &Parked| self.conns.get(&p.to.0).is_some_and(Conn::full);
-        let theirs = |p: &&Parked| !matches!(p.ask, Ask::Start) && !full(p);
-        let asked = asked + self.parked.values().filter(theirs).count();
-        let asked = asked
-            + self.walks.len()
-            + self.stores.len()
-            + self.lists.len()
-            + self.asked.len()
-            + self.waits.len();
         // (nor does it leave a write to the end of its process)
-        if leads || asked + self.core.waits().0 > 0 || self.core.syncing() {
+        if leads || self.asked_still() + self.core.waits().0 > 0 || self.core.syncing() {
             return false;
         }
         let client = |c: &Conn| !matches!(c.end, End::Peer(_) | End::Dialled(..));
@@ -1220,6 +1208,22 @@ impl Node {
         }
         ended.into_iter().for_each(|t| self.close(t, "it stops"));
         left
+    }
+
+    /// What clients asked that is not answered yet, and that a node which stops waits for.
+    fn asked_still(&self) -> usize {
+        let asked = self.away + self.damaged.len() + self.frames.len();
+        // (this node's own question to the leader is no client's, and has no end where none leads. Who
+        // reads nothing is not waited for, before the others are let go)
+        let full = |p: &Parked| self.conns.get(&p.to.0).is_some_and(Conn::full);
+        let theirs = |p: &&Parked| !matches!(p.ask, Ask::Start) && !full(p);
+        asked
+            + self.parked.values().filter(theirs).count()
+            + self.walks.len()
+            + self.stores.len()
+            + self.lists.len()
+            + self.asked.len()
+            + self.waits.len()
     }
 
     fn new(cfg: NodeConfig, shares: Shares, room_of: Room, archive: Archived) -> Result<Node> {

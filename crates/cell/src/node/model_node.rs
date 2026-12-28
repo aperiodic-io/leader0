@@ -1746,6 +1746,11 @@ fn lists_go_in_pieces_and_leave_none_out() {
     n.list();
     assert!(n.halted && n.walks.is_empty());
     assert_eq!((n.lists.len(), n.conns[&t].waits), (3, 3));
+    // (a node that stops waits for them: they alone are asked still)
+    let lists = std::mem::take(&mut n.lists);
+    let none = n.asked_still();
+    n.lists = lists;
+    assert_eq!((none, n.asked_still()), (0, 3));
     // (nor another's list, that came after)
     let other = Box::new(|n: &mut Node, one| {
         n.walks
