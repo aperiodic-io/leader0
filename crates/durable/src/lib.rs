@@ -356,6 +356,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION};
 use hyper::{Method, Request, Response, StatusCode};
+use leader0_client::Client;
 use leader0_client::owned::{ControlEvent, Owner};
 use leader0_client_agents::ForkRefused;
 use leader0_gateway::admit::Use;
@@ -674,9 +675,9 @@ fn normal(ct: &str) -> String {
 }
 
 /// Takes the stream over and builds its state from its log (model rule `rescan`).
-async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
+async fn load(http: &Http, nodes: &Client, stream: &str) -> anyhow::Result<Ds> {
     let since = leader0_gateway::clock::now();
-    let owner = http.client.own(stream).await?;
+    let owner = nodes.own(stream).await?;
     let mut ds = Ds {
         owner,
         since,
@@ -701,8 +702,8 @@ async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
 /// fork's own is a config, or, where retention took that, a batch's or a checkpoint of the door's. None: there is no stream, or a fork's own event is all of it. Read as
 /// any reader reads, with no claim, which would fence the owner of a stream that is another
 /// door's or an agent's.
-async fn ours(http: &Http, stream: &str) -> anyhow::Result<Option<bool>> {
-    let mut log = http.client.consumer_at(stream, Default::default());
+async fn ours(nodes: &Client, stream: &str) -> anyhow::Result<Option<bool>> {
+    let mut log = nodes.consumer_at(stream, Default::default());
     let (mut waits, mut given) = (0..UNREAD_WAITS, false);
     loop {
         let events = log.poll(1).await?;
@@ -710,7 +711,7 @@ async fn ours(http: &Http, stream: &str) -> anyhow::Result<Option<bool>> {
             // (a reader is given an owner's events once the owner told the nodes they are
             // acknowledged, just after its answer; one that died before that never does, and
             // only a claim reads them)
-            let (names, _) = http.client.streams_page(stream, "", 1).await?;
+            let (names, _) = nodes.streams_page(stream, "", 1).await?;
             if names.first().is_none_or(|n| n != stream) {
                 return Ok(None);
             }
@@ -738,16 +739,16 @@ const UNREAD_WAITS: usize = 10;
 
 /// A stream this gateway holds no state of, or a state that says there is none, is looked at
 /// before it is claimed (`ours`): 404 if it is not this door's.
-async fn known(http: &Http, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
-    match look(http, stream, g).await? {
+async fn known(nodes: &Client, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
+    match look(nodes, stream, g).await? {
         Some(true) => Ok(()),
         _ => Err(not_found()),
     }
 }
 
 /// The same look, for a request that may create the stream: 409 if it is another's.
-async fn creatable(http: &Http, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
-    match look(http, stream, g).await? {
+async fn creatable(nodes: &Client, stream: &str, g: &mut Option<Ds>) -> Result<(), Response<Body>> {
+    match look(nodes, stream, g).await? {
         Some(false) => Err(another_s()),
         _ => Ok(()),
     }
@@ -755,7 +756,7 @@ async fn creatable(http: &Http, stream: &str, g: &mut Option<Ds>) -> Result<(), 
 
 /// `ours`, unless the state held says it is.
 async fn look(
-    http: &Http,
+    nodes: &Client,
     stream: &str,
     g: &mut Option<Ds>,
 ) -> Result<Option<bool>, Response<Body>> {
@@ -763,7 +764,7 @@ async fn look(
         return Ok(Some(true));
     }
     *g = None;
-    ours(http, stream).await.map_err(|e| failed(&e))
+    ours(nodes, stream).await.map_err(|e| failed(&e))
 }
 
 /// 409: the name is taken by a stream of another door's, or an agent's.
@@ -799,6 +800,7 @@ fn request_time() -> RequestTime {
 /// (`a_request_judges_a_stream_s_ttl_as_of_when_it_came`).
 async fn ready<'a>(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     g: &'a mut Option<Ds>,
@@ -806,7 +808,7 @@ async fn ready<'a>(
 ) -> Result<(&'a mut Ds, bool), Response<Body>> {
     let mut fresh = g.is_none();
     if fresh {
-        *g = Some(load(http, stream).await.map_err(|e| failed(&e))?);
+        *g = Some(load(http, nodes, stream).await.map_err(|e| failed(&e))?);
     }
     let expired = |g: &Option<Ds>| g.as_ref().is_some_and(|ds| ds.expired(t.at, t.now_ms));
     if expired(g) && !fresh {
@@ -822,7 +824,7 @@ async fn ready<'a>(
             let incarnation = ds.config.as_ref().map(|c| c.id);
             (*ds.idle_since.lock(), (ds.owner.len(), incarnation))
         };
-        let ds = load(http, stream).await.map_err(|e| failed(&e))?;
+        let ds = load(http, nodes, stream).await.map_err(|e| failed(&e))?;
         if (ds.owner.len(), ds.config.as_ref().map(|c| c.id)) == old {
             *ds.idle_since.lock() = old_idle;
         }
@@ -833,9 +835,9 @@ async fn ready<'a>(
         // over since, which keeps what that one was acknowledged; model rule `fenced_delete`)
         let epoch = ds.owner.epoch();
         *g = None;
-        (http.client.delete_owned(stream, epoch).await).map_err(|e| failed(&e))?;
+        (nodes.delete_owned(stream, epoch).await).map_err(|e| failed(&e))?;
         held.tail.send_replace(0);
-        *g = Some(load(http, stream).await.map_err(|e| failed(&e))?);
+        *g = Some(load(http, nodes, stream).await.map_err(|e| failed(&e))?);
     }
     Ok((g.as_mut().expect("loaded"), fresh))
 }
@@ -846,8 +848,10 @@ async fn ready<'a>(
 /// promises nothing: `Owner::current`), and only if one did, and `take_over` allows (a
 /// writer's request, not a reader's), is the stream taken over again. A reader's answer, or
 /// one within `REFRESH` of the stream's last, is the cached state's.
+#[allow(clippy::too_many_arguments)] // (`ready`'s, and the two rules)
 async fn ready_unless<'a>(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     g: &'a mut Option<Ds>,
@@ -855,11 +859,11 @@ async fn ready_unless<'a>(
     take_over: impl FnOnce() -> bool,
     t: RequestTime,
 ) -> Result<&'a mut Ds, Response<Body>> {
-    let (ds, fresh) = ready(http, held, stream, g, t).await?;
+    let (ds, fresh) = ready(http, nodes, held, stream, g, t).await?;
     if !fresh && stale(ds) && !ds.owner.current().await.unwrap_or(false) && take_over() {
         *g = None;
     }
-    Ok(ready(http, held, stream, g, t).await?.0)
+    Ok(ready(http, nodes, held, stream, g, t).await?.0)
 }
 
 /// A response, with the headers every one of the protocol's carries.
@@ -1042,8 +1046,10 @@ async fn answer(
         Method::PUT => put(http, tenant, &held, &stream, &name, req).await,
         Method::POST => post(http, tenant, &held, &stream, req).await,
         Method::GET => get(http, tenant, held, &stream, req).await,
-        Method::HEAD => head(http, &held, &stream).await,
-        Method::DELETE => delete(http, &held, &stream).await.unwrap_or_else(|r| r),
+        Method::HEAD => head(http, http.client_for(tenant, &stream), &held, &stream).await,
+        Method::DELETE => delete(http, http.client_for(tenant, &stream), &held, &stream)
+            .await
+            .unwrap_or_else(|r| r),
         _ => refused(
             StatusCode::METHOD_NOT_ALLOWED,
             "PUT, POST, GET, HEAD or DELETE",
@@ -1133,6 +1139,7 @@ enum Plan {
 /// The stream's length after the batch.
 async fn store(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     g: &mut Option<Ds>,
@@ -1142,10 +1149,10 @@ async fn store(
     let (mut again, mut plain, t) = (false, false, request_time());
     loop {
         match create {
-            true => creatable(http, stream, g).await?,
-            false => known(http, stream, g).await?,
+            true => creatable(nodes, stream, g).await?,
+            false => known(nodes, stream, g).await?,
         }
-        let (ds, fresh) = ready(http, held, stream, g, t).await?;
+        let (ds, fresh) = ready(http, nodes, held, stream, g, t).await?;
         let items = match plan(ds) {
             Plan::Whole if ds.whole => return Err(gone()),
             Plan::Whole => {
@@ -1224,15 +1231,20 @@ async fn store(
     }
 }
 
-async fn delete(http: &Http, held: &Held, stream: &str) -> Result<Response<Body>, Response<Body>> {
+async fn delete(
+    http: &Http,
+    nodes: &Client,
+    held: &Held,
+    stream: &str,
+) -> Result<Response<Body>, Response<Body>> {
     let mut g = held.ds.write().await;
-    known(http, stream, &mut g).await?;
-    let (ds, _) = ready(http, held, stream, &mut g, request_time()).await?;
+    known(nodes, stream, &mut g).await?;
+    let (ds, _) = ready(http, nodes, held, stream, &mut g, request_time()).await?;
     if !ds.exists() {
         return Err(not_found());
     }
     *g = None;
-    http.client.delete(stream).await.map_err(|e| failed(&e))?;
+    nodes.delete(stream).await.map_err(|e| failed(&e))?;
     held.tail.send_replace(0);
     Ok(reply(StatusCode::NO_CONTENT, Bytes::new(), &[]))
 }
@@ -1245,6 +1257,7 @@ async fn put(
     name: &str,
     req: Request<Incoming>,
 ) -> Response<Body> {
+    let nodes = http.client_for(tenant, stream);
     // (the stream's absolute URL, as the client reached this door)
     let scheme = if http.tls.is_some() { "https" } else { "http" };
     let host = header(&req, "host").unwrap_or("localhost");
@@ -1312,7 +1325,7 @@ async fn put(
             }
         }
     };
-    match store(http, held, stream, &mut g, true, plan).await {
+    match store(http, nodes, held, stream, &mut g, true, plan).await {
         Err(r) => r,
         Ok(_) => {
             let ds = g.as_ref().expect("stored");
@@ -1427,19 +1440,25 @@ async fn fork(
     drop(room);
     // the source, as its log says: its config, and where the fork ends
     let from_held = http.part::<Durable>().streams.held(&src, http.open_streams);
+    // (the source's, read as its owner, and the fork's, by the clients of each: `client_for`)
+    let (src_nodes, nodes) = (
+        http.client_for(tenant, &src),
+        http.client_for(tenant, stream),
+    );
     let (source, at, part, telling) = {
         let mut g = from_held.ds.write().await;
-        known(http, &src, &mut g).await?;
         let mut again = false;
         loop {
-            let (ds, fresh) = ready(http, &from_held, &src, &mut g, request_time()).await?;
+            // (a state let go of below is looked at again)
+            known(src_nodes, &src, &mut g).await?;
+            let (ds, fresh) =
+                ready(http, src_nodes, &from_held, &src, &mut g, request_time()).await?;
             // (model rule `fresh_answers`: what another gateway stored since is forked too)
             // Limitation: a fork takes a source another gateway writes from it, a reader's too
             // (that one takes it over again for its next append); ask the nodes for the
             // source's end with no claim if streams are forked often while written
             if !fresh && !ds.owner.current().await.unwrap_or(false) {
                 *g = None;
-                known(http, &src, &mut g).await?;
                 continue;
             }
             if !ds.exists() {
@@ -1458,7 +1477,6 @@ async fn fork(
                 n => match cut(ds, at, n).await {
                     Err(e) if reclaims(&e) && !again => {
                         (*g, again) = (None, true);
-                        known(http, &src, &mut g).await?;
                         continue;
                     }
                     r => r
@@ -1500,8 +1518,8 @@ async fn fork(
     // the stream: another's (or another fork) refused, this fork's the same; a copy not
     // finished, or not begun, goes on (its config, if any, is its source's)
     let mut g = held.ds.write().await;
-    creatable(http, stream, &mut g).await?;
-    let (ds, _) = ready(http, held, stream, &mut g, request_time()).await?;
+    creatable(nodes, stream, &mut g).await?;
+    let (ds, _) = ready(http, nodes, held, stream, &mut g, request_time()).await?;
     if ds.foreign {
         return Err(another_s());
     }
@@ -1524,7 +1542,7 @@ async fn fork(
     }
     *g = None;
     let epoch = leader0_client::epoch_nanos();
-    let (owner, bytes) = (leader0_client_agents::fork(&http.client, &src, at, stream, epoch))
+    let (owner, bytes) = (leader0_client_agents::fork(nodes, &src, at, stream, epoch))
         .await
         .map_err(fork_refused)?;
     // what it copied metered as an append (as `Http::fork_as` meters it)
@@ -1548,7 +1566,7 @@ async fn fork(
     // Limitation: two PUTs of one fork at once, through two gateways, both store their config
     // after the copy, and the later one's is the fork's; compare in `store`'s plan if forks
     // are created that way with other lifetimes
-    store(http, held, stream, &mut g, true, |_| {
+    store(http, nodes, held, stream, &mut g, true, |_| {
         Plan::Store(items.clone())
     })
     .await?;
@@ -1647,6 +1665,7 @@ async fn post(
     stream: &str,
     req: Request<Incoming>,
 ) -> Response<Body> {
+    let nodes = http.client_for(tenant, stream);
     let ct = header(&req, "content-type").map(normal);
     let close = says_true(header(&req, "stream-closed"));
     let stream_seq = header(&req, "stream-seq").map(String::from);
@@ -1765,7 +1784,7 @@ async fn post(
         items.extend(msgs.into_iter().map(Item::Data));
         Plan::Store(items)
     };
-    match store(http, held, stream, &mut g, false, |ds| {
+    match store(http, nodes, held, stream, &mut g, false, |ds| {
         let p = plan(ds);
         if let Plan::Store(items) = &p {
             stored = (items.iter())
@@ -1804,12 +1823,12 @@ async fn post(
     }
 }
 
-async fn head(http: &Http, held: &Held, stream: &str) -> Response<Body> {
+async fn head(http: &Http, nodes: &Client, held: &Held, stream: &str) -> Response<Body> {
     let mut g = held.ds.write().await;
-    if let Err(r) = known(http, stream, &mut g).await {
+    if let Err(r) = known(nodes, stream, &mut g).await {
         return r;
     }
-    match ready(http, held, stream, &mut g, request_time()).await {
+    match ready(http, nodes, held, stream, &mut g, request_time()).await {
         Err(r) => r,
         Ok((ds, _)) if !ds.exists() => not_found(),
         Ok((ds, _)) => {
@@ -1910,6 +1929,7 @@ async fn proven(
 /// (`proven`), once a `REFRESH` at most.
 async fn found(
     http: &Http,
+    nodes: &Client,
     held: &Held,
     stream: &str,
     at: At,
@@ -1964,12 +1984,12 @@ async fn found(
     if g.as_ref().is_some_and(|ds| Some(ds.owner.epoch()) == lost) {
         *g = None;
     }
-    known(http, stream, &mut g).await?;
+    known(nodes, stream, &mut g).await?;
     let past = |ds: &Ds| ds.at(at).is_some_and(|f| f > ds.owner.len());
     let take_over = || writer && held.may_refresh();
     let mut again = false;
     loop {
-        let ds = ready_unless(http, held, stream, &mut g, past, take_over, t).await?;
+        let ds = ready_unless(http, nodes, held, stream, &mut g, past, take_over, t).await?;
         if !ds.exists() {
             return Err(not_found());
         }
@@ -1991,7 +2011,7 @@ async fn found(
                 Ok(()) => {}
                 Err(e) if reclaims(&e) && !again => {
                     again = true;
-                    known(http, stream, &mut g).await?;
+                    known(nodes, stream, &mut g).await?;
                 }
                 Err(e) => return Err(failed(&e)),
             }
@@ -2000,7 +2020,7 @@ async fn found(
         match read_from(ds, at, first).await {
             Err(e) if reclaims(&e) && !again => {
                 (*g, again) = (None, true);
-                known(http, stream, &mut g).await?;
+                known(nodes, stream, &mut g).await?;
             }
             r => {
                 let mut f = r.map_err(|e| failed(&e))?;
@@ -2059,6 +2079,7 @@ async fn get(
     stream: &str,
     req: Request<Incoming>,
 ) -> Response<Body> {
+    let nodes = http.client_for(tenant, stream);
     let Some(q) = params(req.uri().query().unwrap_or("")) else {
         return bad("the query does not decode");
     };
@@ -2100,7 +2121,7 @@ async fn get(
     let moves = matches!(at, At::Now | At::Last(_));
     let rx = held.tail.subscribe();
     let writer = tenant.cfg.writes(stream);
-    let f = match found(http, &held, stream, at, writer).await {
+    let f = match found(http, nodes, &held, stream, at, writer).await {
         Ok(f) => f,
         Err(r) => return r,
     };
@@ -2235,6 +2256,7 @@ async fn long_poll(
         }
         f = match found(
             http,
+            http.client_for(tenant, stream),
             held,
             stream,
             At::Seq(f.next),
@@ -2332,6 +2354,7 @@ impl Sse {
                     self.http.still(&self.tenant).await.ok()?;
                     found(
                         &self.http,
+                        self.http.client_for(&self.tenant, &self.stream),
                         &self.held,
                         &self.stream,
                         At::Seq(self.from),
@@ -4690,7 +4713,7 @@ mod model {
             retaken: Default::default(),
             looked: Default::default(),
         };
-        let mut g = Some(load(&http, "acme/kept").await.unwrap());
+        let mut g = Some(load(&http, &http.client, "acme/kept").await.unwrap());
         let slow = |_: &Ds| {
             std::thread::sleep(Duration::from_millis(1_200));
             false
@@ -4698,6 +4721,7 @@ mod model {
         let now = leader0_client::now_ms();
         let ds = ready_unless(
             &http,
+            &http.client,
             &held,
             "acme/kept",
             &mut g,
@@ -4740,6 +4764,7 @@ mod model {
         let mut g = None;
         let result = ready(
             &http,
+            &http.client,
             &held,
             "acme/skew",
             &mut g,
@@ -5587,7 +5612,14 @@ mod model {
             *held.ds.write().await = None;
             assert_eq!(ask(at, "HEAD", s, "", "").await.status, 200);
             let mut left = most;
-            let mut read = Box::pin(found(&h, &held, "acme/cut", At::Message(0), true));
+            let mut read = Box::pin(found(
+                &h,
+                &h.client,
+                &held,
+                "acme/cut",
+                At::Message(0),
+                true,
+            ));
             let ended = std::future::poll_fn(|cx| match read.as_mut().poll(cx) {
                 std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
                 std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(None),
@@ -6009,5 +6041,53 @@ mod model {
                 }
             });
         }
+    }
+
+    /// Why: with `forward_tokens` a Durable Streams request reaches the nodes with the token its
+    /// client presented, so the nodes hold the tenant to their own scope of it (hostile: a token
+    /// the nodes scope tighter than the gateway does creates nothing outside it), and a reader's
+    /// request, which may take the stream over to answer, is the door's own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forwarded_token_creates_appends_reads_and_deletes_only_where_the_nodes_let_it() {
+        let tokens = serde_json::json!([{"token": "acme", "prefixes": ["acme/a/"]}]);
+        let node = one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let (nodes, seen) = leader0_gateway::testkit::seen_by(node.addr()).await;
+        let cfg = serde_json::json!({
+            "nodes": [nodes], "node_token": "tok", "forward_tokens": true,
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]},
+                       {"token": "reader", "prefixes": ["acme/"], "write": false}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let open = async || {
+            let (http, _) = leader0_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
+            let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+            (http, at.unwrap())
+        };
+        let ((_http, at), (_other, fresh)) = (open().await, open().await);
+        let text = "content-type: text/plain\r\n";
+        let ok = |g: &Got| g.status / 100 == 2;
+        let put = ask(at, "PUT", "/v1/stream/a/x", text, "").await;
+        assert!(ok(&put), "{put:?}");
+        let post = ask(at, "POST", "/v1/stream/a/x", text, "one").await;
+        assert!(ok(&post), "{post:?}");
+        // (a door that holds nothing of the stream takes it over to answer: as itself, the
+        // reader's token being none of the nodes')
+        let read = ask_as(fresh, "reader", "GET", "/v1/stream/a/x?offset=-1", "", "").await;
+        assert_eq!((read.status, &*read.body), (200, "one"));
+        let delete = ask(at, "DELETE", "/v1/stream/a/x", "", "").await;
+        assert!(ok(&delete), "{delete:?}");
+        let other = ask(at, "PUT", "/v1/stream/b/x", text, "").await;
+        assert!(
+            !ok(&other),
+            "a stream outside the nodes' scope of the token: {other:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["acme", "tok"].map(String::from).into_iter().collect()
+        );
     }
 }

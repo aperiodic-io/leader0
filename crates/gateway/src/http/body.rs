@@ -132,15 +132,20 @@ impl Http {
             let why = "an agent stream's event is raw: these bytes begin as an encoded event's";
             return refuse(StatusCode::BAD_REQUEST, why);
         }
-        // (with the tenant's client where its token reaches the stream; one the door writes
-        // for it outside its scope, `append_for`, with the door's own)
-        let client = match tenant.cfg.writes(stream) {
-            true => &tenant.client,
-            false => &self.client,
-        };
-        let at = self.put_unmetered(client, stream, dedup, body).await?;
+        let at = (self.put_unmetered(self.client_for(tenant, stream), stream, dedup, body)).await?;
         metered(tenant, body.len(), body.len());
         Ok(at)
+    }
+
+    /// The client a write of `tenant`'s to `stream` reaches the nodes with: the tenant's own
+    /// (`Tenant::client`) where its token writes the stream, else the door's (a write the door
+    /// makes for it outside its scope: A2A's inbox, `append_for`; a reader's request that takes
+    /// a stream over to answer it, Durable Streams').
+    pub fn client_for<'a>(&'a self, tenant: &'a Tenant, stream: &str) -> &'a Client {
+        match tenant.cfg.writes(stream) {
+            true => &tenant.client,
+            false => &self.client,
+        }
     }
 
     /// `put`, metered to no tenant.
