@@ -365,11 +365,7 @@ async fn a_node_takes_ids_past_31_and_a_cluster_s_most_nodes() {
         let opened = Node::open_with_as(c, Default::default(), true).await;
         opened.map(|n| (n, d)).map_err(|e| e.to_string())
     };
-    let (node, _d) = open(HANDOFF - 1, 127).await.unwrap();
-    let hello =
-        |id: u32| node.authenticate(format!(r#"{{"token":"tok","node_id":{id}}}"#).as_bytes());
-    assert_eq!(hello(HANDOFF - 2).unwrap(), Ident::Peer(HANDOFF - 2, 0));
-    assert!(hello(HANDOFF).is_err() && hello(HANDOFF - 1).is_err());
+    open(HANDOFF - 1, 127).await.unwrap();
     let e = open(200, 128).await.err().unwrap();
     assert_eq!(e, "129 nodes: a cluster has at most 128");
     assert_eq!(

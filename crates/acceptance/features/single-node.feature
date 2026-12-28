@@ -169,3 +169,9 @@ Feature: A single node keeps the promises a cluster keeps
     Then every node serves the new certificate to its next connection
     When a writer appends 10 batches of 1000 bytes to stream "session-2" with 1 copy
     Then a cursor reads every batch of stream "session-2" from every node
+
+  Scenario: A node refuses a key of a node, as it has no peers
+    Given a 1-node cluster with 1 MiB segments
+    When node 0 is stopped
+    And the operator sets "require_node_keys" in node 0's config
+    Then node 0 refuses to start, saying "this node has no peers"

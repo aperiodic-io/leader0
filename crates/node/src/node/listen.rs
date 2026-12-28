@@ -190,7 +190,6 @@ impl<A: Addon> LocalNode<A> {
             Ok(Ok(Some(f))) if f.kind == Kind::Hello => f,
             _ => return,
         };
-        let rekeyed = self.rekeyed.subscribe(); // (before the look at the list's keys)
         let ident = match self.authenticate(&hello.body) {
             Ok(i) => i,
             Err(e) => {
@@ -215,16 +214,15 @@ impl<A: Addon> LocalNode<A> {
             }
         };
         self.requests[HELLO][0].fetch_add(1, Ordering::Relaxed);
-        let role = matches!(ident, Ident::Peer(..)) as usize;
-        let _place = place.filter(|_| role == 0);
-        self.connections[role].fetch_add(1, Ordering::Relaxed);
+        let _place = place;
+        self.connections[0].fetch_add(1, Ordering::Relaxed);
         // (a client that takes none of its answers is dropped: `write_timeout_ms`)
         let after = Duration::from_millis(self.cfg.write_timeout_ms.max(1));
         let w = Box::new(leader0_wire::serve::Stalled::new(w, after));
         (self.clone())
-            .serve_frames(r, buf, w, (hello, protocol), ident, rekeyed)
+            .serve_frames(r, buf, w, (hello, protocol), ident)
             .await;
-        self.connections[role].fetch_sub(1, Ordering::Relaxed);
+        self.connections[0].fetch_sub(1, Ordering::Relaxed);
     }
 
     /// A connection's frames after its hello (its request, and the protocol it says).
@@ -235,9 +233,7 @@ impl<A: Addon> LocalNode<A> {
         w: BoxWrite,
         (hello, protocol): (Frame, u32),
         ident: Ident,
-        mut rekeyed: tokio::sync::watch::Receiver<()>,
     ) {
-        let peer = matches!(ident, Ident::Peer(..));
         let (tx, rx) = mpsc::channel::<Frame>(4096);
         let meter = Meter::new(CONN_OUT_BYTES);
         let tx = Out::metered(tx, meter.clone());
@@ -255,7 +251,7 @@ impl<A: Addon> LocalNode<A> {
         // (a connection whose hello says no protocol, as no SDK's or node's does, is answered a
         // read's batches without their times and the acks without ids: `acks_for`)
         let timed = protocol >= TIMED_PROTOCOL;
-        let admitted = &self.admitted[matches!(ident, Ident::Peer(..)) as usize];
+        let admitted = &self.admitted[0];
         let per_conn = Arc::new(Semaphore::new(4096));
         // live feeds are not requests: each is a task that walks the node's log for as long as
         // its connection lives, so a connection carries a bounded number of them
@@ -265,21 +261,12 @@ impl<A: Addon> LocalNode<A> {
             // (room for a frame's bytes before they are read: its sender waits for it, and the
             // next frame is not read until then; a drain takes none after it began)
             let mut next = std::pin::pin!(read_frame_admitted(&mut r, &mut buf, admitted));
-            let read = loop {
-                tokio::select! {
-                    biased;
-                    _ = draining.wait_for(|d| *d) => break None,
-                    // (its writer ended: the client took nothing for `write_timeout_ms`, or left)
-                    () = tx.closed() => break None,
-                    // (a peer whose key the list took away; the read goes on otherwise)
-                    _ = rekeyed.changed(), if peer => {
-                        if let Err(e) = self.authenticate(&hello.body) {
-                            tracing::warn!("closed a peer's connection: {e}");
-                            break None;
-                        }
-                    }
-                    read = &mut next => break Some(read),
-                }
+            let read = tokio::select! {
+                biased;
+                _ = draining.wait_for(|d| *d) => None,
+                // (its writer ended: the client took nothing for `write_timeout_ms`, or left)
+                () = tx.closed() => None,
+                read = &mut next => Some(read),
             };
             let Some(read) = read else { break };
             let (f, body) = match read {

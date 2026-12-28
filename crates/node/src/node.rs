@@ -26,7 +26,7 @@ mod status;
 mod suspend;
 
 use crate::addon::{Addon, NoAddon};
-use leader0_wire::keys::{Presented, constant_time_eq};
+use leader0_wire::keys::constant_time_eq;
 use leader0_wire::serve::{
     CONN_OUT_BYTES, Feeds, MAX_FEEDS_PER_CONN, MAX_HELLO_BYTES, Need, TlsConfig, TokenConfig,
     answer_bound, names_its_writers, need, rate_key, retried, warn_unbounded,
@@ -337,9 +337,6 @@ pub struct LocalNode<A: Addon = NoAddon> {
     pub stopped: Arc<AtomicBool>,
     /// Whether the node drains (`drain`): its listeners and connections take no more.
     pub draining: tokio::sync::watch::Sender<bool>,
-    /// The list's keys changed: each peer's connection has its hello checked again, and is closed
-    /// if it is refused now (crates/models/src/node_keys.rs, rule `closes`).
-    pub rekeyed: tokio::sync::watch::Sender<()>,
     pub inflight: Semaphore,
     /// The admin reads under way (`ADMIN_READS`): `Control::Status` and `/metrics`, which walk
     /// every stream under the store's lock, each on a blocking thread. A client that floods
@@ -1274,22 +1271,8 @@ pub enum Ident {
     Client,
     /// The holder of `cfg.tokens[i]`.
     Scoped(usize),
-    /// The holder of a tenant's key (`control`): what it may do is asked at every request.
-    Key(Presented),
-    /// A peer node: its id, and the incarnation its hello said (0: none, a node before it).
+    /// The node itself, asking for its owner (`owner_call`): its id and its incarnation.
     Peer(u32, u64),
-}
-
-/// Returns when a live feed with nothing to push asks for its key again
-/// (`Node::feed_goes_on`): a quarter of a lease, so a feed of an idle stream ends within
-/// seconds of its key. Never for a token of the config: its feed has no timer.
-pub async fn key_asked_again(ident: Ident) {
-    match ident {
-        Ident::Key(_) => {
-            tokio::time::sleep(Duration::from_millis(leader0_wire::keys::CONFIRM_MS)).await
-        }
-        _ => std::future::pending().await,
-    }
 }
 
 /// Why a client's batch must not be acknowledged, with its identity, or `None`: a peer's was

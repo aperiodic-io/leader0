@@ -2723,7 +2723,7 @@ mod model {
 
     /// The door's products in these tests: Durable Streams alone.
     const PRODUCTS: leader0_gateway::http::Products = |_| Ok(vec![Arc::new(Durable::default())]);
-    use leader0_gateway::testkit::{Node, as_peer, one_node};
+    use leader0_gateway::testkit::{Node, one_node};
     use proptest::prelude::*;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4319,37 +4319,9 @@ mod model {
 
     /// `events` in `stream`'s owned log at node `n`, which no owner told it are acknowledged.
     async fn untold(n: &Node, stream: &str, events: &[Vec<u8>]) {
-        use leader0_wire::proto;
-        let stream = stream.to_string();
         let events: Vec<(u64, &[u8])> = events.iter().map(|e| (0, &e[..])).collect();
-        let log = proto::LogId {
-            stream: stream.clone(),
-            writer: proto::OWNER.into(),
-            epoch: 1,
-        };
-        let batch = proto::Batch::encode(&log, 0, &events).unwrap();
-        as_peer(
-            n,
-            &proto::Control::Promise {
-                stream: stream.clone(),
-                epoch: 1,
-            },
-        )
-        .await;
-        as_peer(
-            n,
-            &proto::Control::Own {
-                stream,
-                epoch: 1,
-                log: vec![(1, 0)],
-                batch: Some(batch.to_vec()),
-                gone: 0,
-                acked: 0,
-                ckpt: None,
-                handed: false,
-            },
-        )
-        .await;
+        let mut owner = n.client().own(stream).await.unwrap();
+        owner.append(&events).await.unwrap();
     }
 
     /// Why: a door that died between its append's answer and telling the node it is

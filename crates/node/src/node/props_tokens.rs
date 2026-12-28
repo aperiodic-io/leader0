@@ -234,3 +234,33 @@ async fn a_config_that_would_not_confine_a_token_is_refused_at_the_open() {
     (c.tokens, c.peer_token) = (vec![], None);
     Node::open(c).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_hello_makes_a_peer() {
+    // Why: a node has no peers. A hello that names a node, with any token, is refused: a
+    // peer's connection passes checks a client's does not.
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(alone(d.path())).await.unwrap();
+    for token in ["admin", "peers", "acme"] {
+        for id in [1, 2] {
+            let hello = format!(r#"{{"token":"{token}","node_id":{id}}}"#);
+            assert!(node.authenticate(hello.as_bytes()).is_err(), "{hello}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_of_keys_of_nodes_is_refused() {
+    // Why: a setting that does nothing must not read as one that guards the node
+    let d = tempfile::tempdir().unwrap();
+    let cases: [fn(&mut NodeConfig); 2] = [
+        |c| c.require_node_keys = true,
+        |c| c.node_key = Some("00".repeat(32)),
+    ];
+    for change in cases {
+        let mut c = alone(d.path());
+        change(&mut c);
+        let e = Node::open(c).await.err().unwrap().to_string();
+        assert!(e.contains("this node has no peers"), "{e}");
+    }
+}

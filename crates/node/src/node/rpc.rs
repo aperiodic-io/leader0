@@ -95,36 +95,13 @@ impl<A: Addon> LocalNode<A> {
     pub fn authenticate(&self, body: &[u8]) -> Result<Ident> {
         let h: Hello = serde_json::from_slice(body)?;
         let is = |t: &str| constant_time_eq(h.token.as_bytes(), t.as_bytes());
-        match h.node_id {
-            None => {
-                // every token is compared: a miss takes as long as a hit
-                let scoped = (self.cfg.tokens.iter().enumerate()).fold(None, |found, (i, t)| {
-                    is(&t.token).then_some(Ident::Scoped(i)).or(found)
-                });
-                let config = is(&self.cfg.token).then_some(Ident::Client).or(scoped);
-                config.context("bad token")
-            }
-            Some(id) => {
-                // A holder of the peers' token may claim any node's id but this node's: one
-                // the node's list does not have yet, or no longer has, is a peer all the same
-                // (a node that joins asks before the others go by the list that has it; one
-                // that leaves hands its streams off after they do).
-                anyhow::ensure!(
-                    !self.cfg.require_node_keys,
-                    "node {id} has no key in the list of nodes"
-                );
-                anyhow::ensure!(is(self.peer_token()), "bad token");
-                anyhow::ensure!(id < HANDOFF && id != self.cfg.id, "bad peer id {id}");
-                Ok(Ident::Peer(id, h.incarnation.unwrap_or(0)))
-            }
-        }
-    }
-}
-
-impl<A: Addon> LocalNode<A> {
-    /// What this node's peers present, and it to them.
-    pub fn peer_token(&self) -> &str {
-        self.cfg.peer_token.as_deref().unwrap_or(&self.cfg.token)
+        anyhow::ensure!(h.node_id.is_none(), "this node has no peers");
+        // every token is compared: a miss takes as long as a hit
+        let scoped = (self.cfg.tokens.iter().enumerate()).fold(None, |found, (i, t)| {
+            is(&t.token).then_some(Ident::Scoped(i)).or(found)
+        });
+        let config = is(&self.cfg.token).then_some(Ident::Client).or(scoped);
+        config.context("bad token")
     }
 }
 
@@ -144,8 +121,6 @@ impl<A: Addon> LocalNode<A> {
         }
         match ident {
             Ident::Scoped(i) if !self.cfg.tokens[i].allows(need) => bail!("forbidden: {need:?}"),
-            // (a tenant's key: this node keeps no control plane, and takes none)
-            Ident::Key(_) => bail!("forbidden: {need:?}"),
             _ => Ok(()),
         }
     }
@@ -332,7 +307,7 @@ impl<A: Addon> LocalNode<A> {
                 // Limitation: a scoped token's batch is parsed twice (here for its stream, then by
                 // `append`). One that does not parse is rejected here: its stream cannot be
                 // checked, and passed on it would arrive at the stream's node as a peer's
-                if let Ident::Scoped(_) | Ident::Key(_) = ident {
+                if let Ident::Scoped(_) = ident {
                     let Ok(b) = Batch::parse(batch.clone()) else {
                         return reject(batch_ident(&batch));
                     };
@@ -778,7 +753,7 @@ impl<A: Addon> LocalNode<A> {
                 // a commit is durable, replicated and kept in RAM, and a token that may only
                 // read can make one: it names only writer logs its stream has here, so it
                 // holds no more than the stream's writers put there
-                if let Ident::Scoped(_) | Ident::Key(_) = ident {
+                if let Ident::Scoped(_) = ident {
                     // (positions are on every node, so any node takes the commit; the
                     // stream's writers are known to its nodes)
                     let has: HashSet<(String, u64)> =

@@ -5,28 +5,18 @@ use crate::addon::Addon;
 use leader0_wire::control::Level;
 
 impl<A: Addon> LocalNode<A> {
-    /// Whether a live feed goes on (the KeyLease model in crates/models/src/control.rs, Push): a feed opened with a
-    /// tenant's key is a request for as long as its connection lives, so the key is asked for
-    /// again before the feed reads what it will push, and a key that is refused (revoked,
-    /// expired, its tenant deleted, the node's copy not confirmed within the lease) ends the
-    /// feed with that refusal, sent from the room the feed holds (`room`) so that it does not
-    /// wait for more. What was read before the answer changed may still arrive. A
-    /// token of the config is what it was when the feed began: nothing is asked. A stream whose
-    /// reads are suspended ends the feed too, whoever opened it. What it returns is held until
-    /// what is read next is sent (`suspend`); None: the feed has ended.
+    /// Whether a live feed goes on: a stream whose reads are suspended ends the feed, its
+    /// refusal sent from the room the feed holds (`room`) so that it does not wait for more.
+    /// What it returns is held until what is read next is sent (`suspend`); None: the feed has
+    /// ended.
     pub async fn feed_goes_on(
         &self,
-        ident: Ident,
         stream: &str,
         req_id: u64,
         tx: &Out,
         room: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Option<super::suspend::Admitted> {
-        let key = match ident {
-            Ident::Key(_) => self.allow(ident, Need::Read(stream)),
-            _ => Ok(()),
-        };
-        let e = match key.and_then(|()| self.admit(stream, Level::Reads)) {
+        let e = match self.admit(stream, Level::Reads) {
             Ok(admitted) => return Some(admitted),
             Err(e) => e,
         };
@@ -64,7 +54,7 @@ impl<A: Addon> LocalNode<A> {
         };
         self.requests[SUBSCRIBE][0].fetch_add(1, Ordering::Relaxed);
         self.expire(&stream, crate::store::now_ms());
-        self.cursor_feed(&stream, cursor, req.req_id, ident, traffic, tx)
+        self.cursor_feed(&stream, cursor, req.req_id, traffic, tx)
             .await
     }
 
@@ -355,16 +345,6 @@ impl<A: Addon> LocalNode<A> {
                         None => return, // (its connection ended)
                     },
                     () = tx.closed() => return,
-                    // (its key asked for again with nothing to push, as a feed of one stream's:
-                    // a key refused ends it within seconds, the KeyLease model in crates/models/src/control.rs, Push;
-                    // a key is refused for every stream, so one member's check says)
-                    () = key_asked_again(ident) => {
-                        if let Some(stream) = members.keys().next()
-                            && (self.feed_goes_on(ident, stream, req_id, &tx, &mut None).await).is_none()
-                        {
-                            return;
-                        }
-                    }
                 }
                 continue;
             }
@@ -375,9 +355,7 @@ impl<A: Addon> LocalNode<A> {
                     .expect("a marked stream is a member");
                 loop {
                     let mut room = tx.room(FEED_READ).await;
-                    let Some(_admitted) = self
-                        .feed_goes_on(ident, &stream, req_id, &tx, &mut room)
-                        .await
+                    let Some(_admitted) = self.feed_goes_on(&stream, req_id, &tx, &mut room).await
                     else {
                         return;
                     };
@@ -412,7 +390,6 @@ impl<A: Addon> LocalNode<A> {
         stream: &str,
         cursor: WireCursor,
         req_id: u64,
-        ident: Ident,
         traffic: Option<&Traffic>,
         tx: Out,
     ) {
@@ -432,10 +409,7 @@ impl<A: Addon> LocalNode<A> {
             let notified = watch.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let Some(admitted) = self
-                .feed_goes_on(ident, stream, req_id, &tx, &mut room)
-                .await
-            else {
+            let Some(admitted) = self.feed_goes_on(stream, req_id, &tx, &mut room).await else {
                 return;
             };
             // (a feed open for longer than the stream's age limit serves nothing past it)
@@ -486,7 +460,6 @@ impl<A: Addon> LocalNode<A> {
                         biased;
                         _ = &mut notified => break,
                         () = tx.closed() => return,
-                        () = key_asked_again(ident) => break,
                         res = watch.live.recv() => match res {
                             Ok(b) => b,
                             Err(_) => break,
@@ -503,9 +476,7 @@ impl<A: Addon> LocalNode<A> {
                         break;
                     }
                     let mut room = tx.room(item.bytes.len()).await;
-                    let Some(_admitted) = self
-                        .feed_goes_on(ident, stream, req_id, &tx, &mut room)
-                        .await
+                    let Some(_admitted) = self.feed_goes_on(stream, req_id, &tx, &mut room).await
                     else {
                         return;
                     };

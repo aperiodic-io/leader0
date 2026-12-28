@@ -1451,22 +1451,6 @@ pub struct Hello {
     pub protocol: Option<u32>,
 }
 
-/// A peer's hello, and beside it that hello signed with the node's key (`Rules::keys`): 128 hex
-/// digits, a field a node of a release before does not read.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SignedHello {
-    #[serde(flatten)]
-    pub hello: Hello,
-    #[serde(flatten)]
-    pub signed: Signed,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Signed {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signed: Option<String>,
-}
-
 /// A live feed of one stream from a reader's position (`Node::cursor_feed`): what a cursor read
 /// from it gives, then every batch after, per writer log in sequence. A reader that lost its
 /// feed opens one again, on any node, from the position after the last batch it received.

@@ -68,7 +68,6 @@ mod livefeed;
 mod mailbox;
 mod manifest_chain;
 mod multifeed;
-mod node_keys;
 mod otlp;
 mod owned_group;
 mod owned_local;
@@ -136,7 +135,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_group::cases());
     out.extend(owned_local::cases());
     out.extend(owned_replica::cases());
-    out.extend(node_keys::cases());
     out.extend(peer_answers::cases());
     out.extend(restore::cases());
     out.extend(storage::cases());
@@ -242,7 +240,6 @@ mod tests {
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 10),
-                ("node_keys", node_keys::cases().len(), 8),
                 ("peer_answers", peer_answers::cases().len(), 6),
                 ("restore", restore::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),

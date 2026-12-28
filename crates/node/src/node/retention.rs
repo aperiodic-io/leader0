@@ -37,7 +37,7 @@ impl<A: Addon> LocalNode<A> {
         match ident {
             Ident::Client => self.traffic.first(),
             Ident::Scoped(i) => self.traffic.get(i + 1),
-            Ident::Peer(..) | Ident::Key(_) => None,
+            Ident::Peer(..) => None,
         }
     }
 
