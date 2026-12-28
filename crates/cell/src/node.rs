@@ -242,8 +242,8 @@ impl Conn {
     }
 }
 
-/// Has a `Control::Stored` begin, whose turn it is while it holds what it is given.
-pub type Store1 = Box<dyn FnOnce(&mut Node, Arc<()>)>;
+/// Has a request begin that is answered one at a time: its turn is while it holds what it is given.
+pub type Begins = Box<dyn FnOnce(&mut Node, Arc<()>)>;
 /// Looks through the table a piece a turn, for the cell does not wait for it: whether it is done.
 pub type Walk = Box<dyn FnMut(&mut Node) -> bool>;
 /// Rows that a walk looks at in a turn: some tenths of a millisecond.
@@ -557,7 +557,12 @@ pub struct Node {
     pub stored: Arc<()>,
     /// And with each look at whether a batch is the one that is stored in its place.
     pub looks: Arc<()>,
-    pub stores: VecDeque<Store1>,
+    pub stores: VecDeque<Begins>,
+    /// So of the one list of streams, and of those that wait: whose, and what is held of each.
+    pub listed: Arc<()>,
+    pub lists: VecDeque<(usize, usize, Begins)>,
+    /// Each of the first of those waits for its client to read: looked at again after a tick.
+    pub halted: bool,
     /// When it was last said of a node that is away why it is not reached.
     why: HashMap<u32, Instant>,
     started: Instant,
@@ -1162,8 +1167,12 @@ impl Node {
         let full = |p: &Parked| self.conns.get(&p.to.0).is_some_and(Conn::full);
         let theirs = |p: &&Parked| !matches!(p.ask, Ask::Start) && !full(p);
         let asked = asked + self.parked.values().filter(theirs).count();
-        let asked =
-            asked + self.walks.len() + self.stores.len() + self.asked.len() + self.waits.len();
+        let asked = asked
+            + self.walks.len()
+            + self.stores.len()
+            + self.lists.len()
+            + self.asked.len()
+            + self.waits.len();
         // (nor does it leave a write to the end of its process)
         if leads || asked + self.core.waits().0 > 0 || self.core.syncing() {
             return false;
@@ -1362,6 +1371,9 @@ impl Node {
             stored: Arc::new(()),
             looks: Arc::default(),
             stores: VecDeque::new(),
+            listed: Arc::default(),
+            lists: VecDeque::new(),
+            halted: false,
             why: HashMap::new(),
             started: now(),
             inflight: 0,
@@ -1476,10 +1488,12 @@ impl Node {
                 let one = self.stored.clone();
                 begins(self, one);
             }
+            self.list();
+            // (they take turns, so that many lists hold up no scrape)
             if let Some(mut w) = self.walks.pop_front()
                 && !w(self)
             {
-                self.walks.push_front(w);
+                self.walks.push_back(w);
             }
             self.settle();
             self.catch_up();
@@ -1522,12 +1536,42 @@ impl Node {
     fn goes_on(&self) -> bool {
         let reads = !self.ready.is_empty() && !self.full();
         let stores = !self.stores.is_empty() && !self.storing();
-        reads || !self.walks.is_empty() || stores || self.comes != [false; 2]
+        let lists = !self.lists.is_empty() && !self.listing() && !self.halted;
+        reads || !self.walks.is_empty() || stores || lists || self.comes != [false; 2]
     }
 
     /// What all that is stored of some streams is, is being read: a view of each takes megabytes.
     pub fn storing(&self) -> bool {
         Arc::strong_count(&self.stored) > 1
+    }
+
+    fn listing(&self) -> bool {
+        Arc::strong_count(&self.listed) > 1
+    }
+
+    /// Begins the next list of streams, one at a time for its names: the first whose client reads.
+    fn list(&mut self) {
+        self.halted = false;
+        if self.listing() {
+            return;
+        }
+        // (so many a turn, that none is long)
+        let mut left = self.lists.len().min(16 * PIECE);
+        while left > 0
+            && let Some((t, size, begins)) = self.lists.pop_front()
+        {
+            left -= 1;
+            match self.conns.get(&t).map(Conn::full) {
+                None => {}
+                Some(true) if self.leaving => self.let_go(t, size),
+                Some(true) => self.lists.push_back((t, size, begins)),
+                Some(false) => {
+                    let one = self.listed.clone();
+                    return begins(self, one);
+                }
+            }
+        }
+        self.halted = true;
     }
 
     /// As much was decompressed, or made, in this turn as is in one: the clients' next is of the turns after.

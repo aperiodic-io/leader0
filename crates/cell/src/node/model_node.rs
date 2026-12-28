@@ -1553,6 +1553,191 @@ fn what_is_stored_is_asked_of_one_at_a_time() {
     );
 }
 
+/// Why: a list goes a piece a turn, and a node that takes a peer's files has another table under it, its
+/// streams in another order: some would be left out, or named twice. It is told to ask again.
+#[test]
+fn a_list_whose_node_took_another_s_files_is_told_to_ask_again() {
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    let list = Control::Streams {
+        prefix: "".into(),
+        after: "".into(),
+        limit: 10,
+        local: false,
+        have: None,
+    };
+    let body = serde_json::to_vec(&list).unwrap();
+    let asks = std::thread::spawn(move || {
+        let many: Vec<_> = (0..2500)
+            .map(|i| encode_append(1, &batch(&log(&format!("s/{i}"), "w", 1), 0, 1, 0)))
+            .collect();
+        let f = to
+            .ask(Kind::AppendMany, &encode_append_many(&many))
+            .unwrap();
+        assert_eq!(f.kind, Kind::Ack, "{}", String::from_utf8_lossy(&f.body));
+        while !matches!(to.tell(&list), Ok(ControlResp::Streams { more: true, .. })) {}
+        to
+    });
+    until("they are listed", || {
+        n.turn().unwrap();
+        asks.is_finished()
+    });
+    let mut to = asks.join().unwrap();
+    // (another list holds the turn: this one waits, and is begun here)
+    let other = n.listed.clone();
+    n.frame(t, Frame::new(Kind::Control, 7, body.clone().into()));
+    until("it waits for its turn", || {
+        n.turn().unwrap();
+        !n.lists.is_empty()
+    });
+    drop(other);
+    n.list();
+    let mut walk = n.walks.pop_front().expect("it lists");
+    assert!(!walk(&mut n), "it goes a piece a turn");
+    // (as `again` has it)
+    n.run += 1;
+    while !walk(&mut n) {}
+    n.turn().unwrap();
+    let f = to.answer(7).unwrap();
+    let said = (f.kind, String::from_utf8_lossy(&f.body).to_string());
+    assert!(
+        said.0 == Kind::Error && said.1.contains("ask again"),
+        "{said:?}"
+    );
+    // (and a client that goes, before its list begins or as it goes, leaves none of it behind)
+    drop(walk);
+    for begun in [false, true] {
+        let other = n.listed.clone();
+        n.frame(t, Frame::new(Kind::Control, 8, body.clone().into()));
+        until("it waits for its turn", || {
+            n.turn().unwrap();
+            !n.lists.is_empty()
+        });
+        drop(other);
+        let conn = n.conns.remove(&t).unwrap();
+        if begun {
+            n.conns.insert(t, conn);
+            n.list();
+            let mut walk = n.walks.pop_front().expect("it lists");
+            let conn = n.conns.remove(&t).unwrap();
+            assert!(walk(&mut n), "it ends with its client");
+            drop(walk);
+            n.conns.insert(t, conn);
+        } else {
+            n.list();
+            n.conns.insert(t, conn);
+        }
+        assert!(n.lists.is_empty() && !n.listing(), "{begun}");
+    }
+}
+
+/// Why: a list looks at every stream there is. Many at once stopped the node, so each goes a piece a turn, and
+/// is the same list: the first of them, in order, and whether there are more.
+#[test]
+fn lists_go_in_pieces_and_leave_none_out() {
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    let name = |i: usize| format!("{}/{}", ["a", "b", "c"][i % 3], i * 7919 % 2500);
+    let mut all: Vec<String> = (0..2500).map(name).collect();
+    let made: Vec<_> = all
+        .iter()
+        .map(|s| batch(&log(s, "w", 1), 0, 1, 0))
+        .collect();
+    all.sort();
+    let lists: Vec<_> = [
+        ("", "", 1),
+        ("", "", 0),
+        ("b/", "", 5000),
+        ("b/", "b/2", 7),
+        ("", "c/9", 200),
+        ("", "", 2500),
+        ("", "", 2499),
+        ("x", "", 9),
+    ]
+    .map(|(prefix, after, limit)| Control::Streams {
+        prefix: prefix.into(),
+        after: after.into(),
+        limit,
+        local: false,
+        have: None,
+    })
+    .into();
+    let asks = std::thread::spawn(move || {
+        let many: Vec<_> = made.iter().map(|b| encode_append(1, b)).collect();
+        to.ask(Kind::AppendMany, &encode_append_many(&many))
+            .unwrap();
+        for c in &lists {
+            let Ok(ControlResp::Streams { names, more, .. }) = to.tell(c) else {
+                panic!("no list");
+            };
+            let Control::Streams {
+                prefix,
+                after,
+                limit,
+                ..
+            } = c
+            else {
+                unreachable!()
+            };
+            let its = all.iter().filter(|s| s.starts_with(prefix) && *s > after);
+            let its: Vec<_> = its.cloned().collect();
+            let most = (*limit as usize).clamp(1, 10_000);
+            assert_eq!(names, its[..its.len().min(most)], "{c:?}");
+            assert_eq!(more, its.len() > most, "{c:?}");
+        }
+        // (at once: one goes after the other)
+        let c = serde_json::to_vec(&lists[0]).unwrap();
+        let ids: Vec<_> = (0..20)
+            .map(|_| to.put(Kind::Control, &c).unwrap())
+            .collect();
+        for id in ids {
+            assert_eq!(to.answer(id).unwrap().kind, Kind::ControlResp);
+        }
+        to
+    });
+    let mut most = 0;
+    until("all are answered", || {
+        n.turn().unwrap();
+        most = most.max(Arc::strong_count(&n.listed));
+        asks.is_finished()
+    });
+    let _to = asks.join().unwrap();
+    assert_eq!((most, Arc::strong_count(&n.listed)), (2, 1));
+    // one whose client does not read waits, and holds up neither a scrape nor the node's end
+    let _more = dial(n.cfg.listen_tcp.unwrap());
+    until("another client is here", || {
+        n.turn().unwrap();
+        n.conns.len() == 2
+    });
+    let two = *n.conns.keys().find(|c| **c != t).unwrap();
+    let ask = |n: &mut Node| {
+        let c = Control::Streams {
+            prefix: "".into(),
+            after: "".into(),
+            limit: 1,
+            local: true,
+            have: None,
+        };
+        n.control((t, 1), c, true).unwrap();
+    };
+    n.conns.get_mut(&t).unwrap().wire.queued = CONN_OUT + 1;
+    n.conns[&t].room.queued.store(CONN_OUT + 1, Relaxed);
+    (0..3).for_each(|_| ask(&mut n));
+    n.list();
+    assert!(n.halted && n.walks.is_empty());
+    assert_eq!((n.lists.len(), n.conns[&t].waits), (3, 3));
+    // (nor another's list, that came after)
+    let other = Box::new(|n: &mut Node, one| {
+        n.walks
+            .push_back(Box::new(move |_| Arc::strong_count(&one) == 0))
+    });
+    n.lists.push_back((two, 0, other));
+    n.list();
+    assert!(!n.halted && n.listing());
+    n.walks.clear();
+    n.leaving = true;
+    n.list();
+    assert!(n.lists.is_empty() && n.conns[&t].waits == 0);
+}
+
 /// Why: a read is of a batch at least, however little is asked for, and small ones are many: what is
 /// held is what they gave, not what they said. What a client that is gone asked goes with it, and
 /// what it is refused in is held like any answer.

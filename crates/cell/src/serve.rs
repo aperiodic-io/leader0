@@ -21,7 +21,7 @@ use leader0_wire::owned::ControlEvent;
 use leader0_wire::proto::*;
 use leader0_wire::serve::{Need, key_allows, names_its_writers, need, rate_key};
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1919,19 +1919,65 @@ impl Node {
                 limit,
                 ..
             } => {
-                // ponytail: a scan of every stream a page; a sorted set of names if lists of
-                // many streams are asked for often
-                let of = |n: &str| n.starts_with(&*prefix) && *n > *after && reads(n);
-                let mut all: Vec<_> = t.streams.iter().filter(|s| of(&s.name)).collect();
-                all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                // ponytail: a look at every stream a page, one list after another; a sorted set of names
+                // if lists of many streams are asked for often
                 let most = (limit as usize).clamp(1, 10_000);
-                let all = all.into_iter().filter(|s| t.holds(s)).take(most + 1);
-                let names: Vec<&str> = all.map(|s| &*s.name).collect();
-                ControlResp::Streams {
-                    more: names.len() > most,
-                    names: names.iter().take(most).map(|n| n.to_string()).collect(),
-                    of: None,
-                }
+                let size = self.size + HELD;
+                self.waits_for(to.0, size);
+                let begins = move |n: &mut Node, one: Arc<()>| {
+                    // (the first of them so far, and one more)
+                    let (mut at, mut names, one) = (0, BinaryHeap::new(), one);
+                    // (as a read: its key may be taken back, or the table changed under it)
+                    let (by, run) = (n.by(), n.run);
+                    n.walks.push_back(Box::new(move |n| {
+                        let _one = &one;
+                        if !n.conns.contains_key(&to.0) {
+                            return true;
+                        }
+                        // (another table, of a peer's files, has its streams in another order: some would be
+                        // left out, or named twice)
+                        if n.run != run {
+                            n.let_go(to.0, size);
+                            n.error(
+                                to,
+                                "this node took a peer's files as this was listed: ask again",
+                            );
+                            return true;
+                        }
+                        let t = &n.core.table;
+                        for s in t.streams.iter().skip(at).take(crate::node::PIECE) {
+                            let its = s.name.starts_with(&*prefix) && *s.name > *after;
+                            let first =
+                                names.len() <= most || names.peek().is_some_and(|l| s.name < *l);
+                            if its && first && t.marks.reads(&s.name) && t.holds(s) {
+                                names.push(s.name.clone());
+                                if names.len() > most + 1 {
+                                    names.pop();
+                                }
+                            }
+                        }
+                        at += crate::node::PIECE;
+                        if at < t.streams.len() {
+                            return false;
+                        }
+                        let mut all = std::mem::take(&mut names).into_sorted_vec();
+                        // (a row given to a stream of the same name as it went: the next page is empty)
+                        let more = all.len() > most;
+                        all.dedup();
+                        let r = ControlResp::Streams {
+                            more,
+                            names: all.iter().take(most).map(|n| n.to_string()).collect(),
+                            of: None,
+                        };
+                        n.let_go(to.0, size);
+                        let g = n.encoded(&r);
+                        // (what the edition hides is listed still: the operator deletes it by its name)
+                        n.got(Who::Client(to, vec![]), by, Ok(g));
+                        true
+                    }));
+                };
+                self.lists.push_back((to.0, size, Box::new(begins)));
+                return Ok(());
             }
             // (none of what it asks is said again: it may hold a key)
             c @ (Control::Tenants | Control::Scope { .. } | Control::ScopeOf { .. }) => {
