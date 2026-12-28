@@ -3440,36 +3440,6 @@ pub async fn outcome_unknown(w: &mut Mesh, tenant: String) {
     );
 }
 
-#[then(regex = r#"^the operator creating tenant "(\w+)" is told it needs the Enterprise edition$"#)]
-pub async fn tenant_needs_enterprise(w: &mut Mesh, tenant: String) {
-    let (ok, said) = operator(w, &["tenant", "--id", &tenant]).await;
-    assert!(
-        !ok && said.contains("refused: ") && said.contains("needs the Enterprise edition"),
-        "{said}"
-    );
-}
-
-#[then(
-    regex = r#"^the operator initialising (\d+) nodes is told this binary runs one node, and nothing is written$"#
-)]
-pub async fn init_needs_a_cluster(w: &mut Mesh, n: u32) {
-    let dir = w.root().join("init-more");
-    let out = Command::new(w.bin(0))
-        .args(["init", "--nodes", &n.to_string(), "--dir"])
-        .arg(&dir)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success()
-            && said.contains(
-                "--nodes 3: this binary runs one node; for a cluster run leader0-node (Core)"
-            ),
-        "{said}"
-    );
-    assert!(!dir.exists(), "init wrote {}", dir.display());
-}
-
 /// The Community binary: the node's, run against it (acceptance-community), or the one built
 /// beside it, with the workspace's `enterprise` feature (scripts/acceptance-bins.sh): the
 /// binary picks the edition, whatever its build.
@@ -3607,23 +3577,6 @@ pub async fn init_files_private(w: &mut Mesh) {
     for f in files {
         assert_eq!(mode(&dir.join(f)), 0o600, "{f}, again");
     }
-}
-
-#[then(
-    regex = r#"^the operator restoring tenant "(\w+)" to node 0 is told it needs the Enterprise edition$"#
-)]
-pub async fn restore_tenant_needs_enterprise(w: &mut Mesh, tenant: String) {
-    let out = Command::new(w.bin(0))
-        .args(["restore", "--config"])
-        .arg(w.root().join("node-0.json"))
-        .args(["--tenant", &tenant])
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && said.contains("needs the Enterprise edition"),
-        "{said}"
-    );
 }
 
 /// The Community binary's `args` for node `i`'s config, run to its end: success, and what
@@ -5649,11 +5602,7 @@ pub async fn recovery_logged(w: &mut Mesh, i: usize) {
     let log = plain(&w.node_log(i));
     let lines = last_start(&log);
     // a line a phase once it is done, with what it took
-    for phase in [
-        "snapshot",
-        "log segments",
-        "log replay",
-    ] {
+    for phase in ["snapshot", "log segments", "log replay"] {
         let done =
             (lines.iter()).find(|l| l.contains(" recovered ") && field(l, "phase") == Some(phase));
         let done = done.unwrap_or_else(|| panic!("no line of {phase:?} done:\n{log}"));

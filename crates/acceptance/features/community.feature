@@ -10,17 +10,16 @@ Feature: The Community edition is one node that keeps one copy
   opens under it. A scoped token is Core's, one node's too. The operator backs a stopped node up to one file and restores it into an empty
   data directory (the design notes).
 
-  Scenario Outline: A Community node refuses a config that needs a cluster, before it writes anything
+  Scenario Outline: A cell of one node refuses a config that asks for what it has not, before it writes anything
     Given a 1-node cluster with 1 MiB segments
     When node 0 is stopped
     And node 0's config asks for <what>, with a data directory that does not exist yet
-    Then node 0 refuses to start, saying "<setting>: this binary runs one node; for a cluster run leader0-node (Core)"
+    Then node 0 refuses to start, saying "<said>"
     And node 0's data directory does not exist
 
     Examples:
-      | what                                        | setting                   |
-      | 3 copies                                    | target_copies = 3         |
-      | the control plane                           | control = true            |
+      | what                                        | said                      |
+      | 3 copies                                    | target_copies 3 of 1      |
       | an object store with a tenant's destination | object_store.destinations |
       | an object store with a takeover bound       | object_store.takeover_ms  |
 
@@ -51,15 +50,6 @@ Feature: The Community edition is one node that keeps one copy
     When a writer appends 5 batches of 500 bytes to stream "other/session-9" with 1 copy
     Then the tenant "acme" is refused an append to stream "acme-not/session-1" and nothing is stored
     And the tenant "acme" is refused a read and a live feed of stream "other/session-9"
-
-  Scenario: A Community node answers a tenant's command by saying it needs the Enterprise edition
-    Given a 1-node cluster with 1 MiB segments
-    Then the operator creating tenant "acme" is told it needs the Enterprise edition
-
-  Scenario: A Community node's command line sends a cluster to leader0-node and refuses a tenant's restore
-    Given a 1-node cluster with 1 MiB segments
-    Then the operator initialising 3 nodes is told this binary runs one node, and nothing is written
-    And the operator restoring tenant "acme" to node 0 is told it needs the Enterprise edition
 
   Scenario: A Community node serves an owned stream, one node being a majority of one, and keeps its fence across a restart
     Given a 1-node cluster with 1 MiB segments

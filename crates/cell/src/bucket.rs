@@ -465,6 +465,13 @@ fn revoke(tenants: &mut [Command], revoked: &BTreeSet<(String, String)>) {
 
 /// What the engine calls on the leader with what is not stored yet.
 pub fn archive(cfg: &ObjectStoreConfig) -> Result<Archive> {
+    let of_the_mesh = [
+        ("destinations", !cfg.destinations.is_empty()),
+        ("takeover_ms", cfg.takeover_ms.is_some()),
+    ];
+    for (name, _) in of_the_mesh.iter().filter(|s| s.1) {
+        bail!("this build does not have what the config asks for: object_store.{name}");
+    }
     let (store, rt) = Store::open(cfg)?;
     Ok(Arc::new(move |sealed| rt.block_on(store.upload(sealed))))
 }
@@ -613,6 +620,25 @@ pub fn merged(mut runs: Vec<(usize, Vec<(Bytes, u64)>)>) -> Result<Vec<(Bytes, u
 mod props {
     use super::*;
     use crate::mv::Phase;
+
+    /// Why: taken and not served, a tenant's destination would have its data put in the one
+    /// bucket, where its operator said it is not to be.
+    #[test]
+    fn an_object_store_s_settings_of_the_mesh_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |d: &str| format!("file://{}", dir.path().join(d).display());
+        let eu = serde_json::json!({ "url": at("eu") });
+        for (name, value) in [
+            ("destinations", serde_json::json!({ "eu": eu })),
+            ("takeover_ms", 30_000.into()),
+        ] {
+            let mut cfg = serde_json::json!({ "url": at("store") });
+            cfg[name] = value;
+            let e = archive(&serde_json::from_value(cfg).unwrap()).err();
+            let e = format!("{:#}", e.expect("refused"));
+            assert!(e.contains(&format!("object_store.{name}")), "{e}");
+        }
+    }
     use proptest::prelude::*;
 
     /// Batches of a few writer logs, some of them with a gap before them.

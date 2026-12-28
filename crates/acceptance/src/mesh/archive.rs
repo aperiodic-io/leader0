@@ -50,7 +50,7 @@ pub async fn archived_cluster(
     // pack compaction put again goes a second after its rewrite)
     let url = |dir: PathBuf| format!("file://{}", dir.display());
     let mut archive = serde_json::json!({
-        "url": url(store(w)), "interval_ms": 1000, "timeout_ms": 2000, "takeover_ms": 6000,
+        "url": url(store(w)), "interval_ms": 1000, "timeout_ms": 2000,
         "compact_grace_ms": 1000,
     });
     if to == "the S3 stand-in" {
