@@ -45,6 +45,7 @@ pub fn tenant_held(door: &Http, i: usize, held: Arc<dyn admit::Held>) -> Tenant 
         key: None,
         expires_s: None,
         tails: t.tails.clone(),
+        client: t.client.clone(),
     }
 }
 
@@ -58,6 +59,7 @@ pub fn revoked(door: &Http, i: usize) -> Arc<Tenant> {
         key: Some(Key::Token("pk_acme_k1_s3cret".into())),
         expires_s: None,
         tails: t.tails.clone(),
+        client: t.client.clone(),
     })
 }
 

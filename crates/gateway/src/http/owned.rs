@@ -52,8 +52,7 @@ impl Http {
             );
         }
         self.admit(tenant, stream, CLAIM_BYTES).await?;
-        let owner = self
-            .client
+        let owner = (tenant.client)
             .own(stream)
             .await
             .map_err(|e| owner_refusal(&e))?;
@@ -302,7 +301,7 @@ impl Http {
         let _room = self.room(FORK_BATCH_BYTES).await?;
         // the clock the door's claims are taken at (`Client::own`): a fork is above one before it
         let epoch = leader0_client::epoch_nanos();
-        let fork = leader0_client_agents::fork(&self.client, from, at, &to, epoch);
+        let fork = leader0_client_agents::fork(&tenant.client, from, at, &to, epoch);
         let Ok(forked) = tokio::time::timeout(self.fork_timeout, fork).await else {
             return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -589,12 +588,13 @@ impl Http {
     /// producers send one.
     pub(super) async fn store(
         &self,
+        client: &Client,
         stream: &str,
         now_us: u64,
         dedup: Option<&[u8]>,
         body: &[u8],
     ) -> leader0_client::Result<serde_json::Value> {
-        let w = self.free_writer(stream).await;
+        let w = self.free_writer(client, stream).await;
         let mut g = w.lock().await;
         g.used = crate::clock::tokio_now();
         let (log, seq) = g.producer.position();

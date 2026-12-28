@@ -445,6 +445,15 @@ What `exclusive` does, what it keeps and what it does not: [LANGGRAPH.md](LANGGR
 cargo run --release -p leader0-gateway-community -- --config gateway.json
 ```
 
+By default the gateway reaches the nodes with `node_token` for every tenant. With
+`"forward_tokens": true` each tenant's requests reach them with the token or key the tenant
+presented, so the nodes check, count and limit each tenant themselves: give the node's config the
+same token, its prefixes and its `append_bytes_per_s`, and a tenant behind several gateways has one
+rate. The gateway's own writes stay on `node_token`. Not with `listen_kafka`, whose door uses
+`node_token` alone. `"node_tokens": {"shares": "..."}` gives share links' reads a token of their
+own (`node_token` if left out): scope it in the node's config to read the streams tenants share,
+and a link reads nothing else.
+
 The door stores long context a session re-sends once, where the stream's class on the node sets
 `"extents": true` (retention then keeps what a kept event needs). Set it only for streams that
 take plain appends, proxy recordings or OTLP: a stream of such a class takes no owner, so

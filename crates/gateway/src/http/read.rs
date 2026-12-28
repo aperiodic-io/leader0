@@ -22,7 +22,7 @@ impl Http {
             tenant.cfg.allows(leader0_wire::serve::Need::List(&prefix)),
             &prefix,
         )?;
-        match self.client.streams_page(&prefix, after, limit).await {
+        match tenant.client.streams_page(&prefix, after, limit).await {
             Ok((streams, more)) => Ok(serde_json::json!({ "streams": streams, "more": more })),
             Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
         }
@@ -73,7 +73,7 @@ impl Http {
         permit: (OwnedSemaphorePermit, OwnedSemaphorePermit),
         agui: Option<crate::agui::Tail>,
     ) -> Result<Response<Body>, Refusal> {
-        let consumer = self.reader(&stream, from)?;
+        let consumer = Self::reader_on(&tenant.client, &stream, from)?;
         let tail = Tailing {
             tenant: tenant.clone(),
             door: self.clone(),
@@ -127,8 +127,7 @@ impl Http {
         };
         self.rate(tenant, SEEK_BYTES).await?;
         tenant.meter(Use::ReadBytes, SEEK_BYTES);
-        match self
-            .client
+        match (tenant.client)
             .consumer(stream, "", leader0_client::Start::Time(ms))
             .await
         {
@@ -141,11 +140,20 @@ impl Http {
     /// A raw stream's (`raw_stream`) events are given as they are stored, as the Rust SDK's
     /// producers write them; every other stream's are decoded.
     pub fn reader(&self, stream: &str, token: &str) -> Result<Consumer, Refusal> {
+        Self::reader_on(&self.client, stream, token)
+    }
+
+    /// `reader`, of `client`'s (a tenant's: `Tenant::client`).
+    pub(crate) fn reader_on(
+        client: &Client,
+        stream: &str,
+        token: &str,
+    ) -> Result<Consumer, Refusal> {
         let cursor = match parse_cursor(token, stream) {
             Ok(cursor) => cursor,
             Err(why) => return refuse(StatusCode::BAD_REQUEST, why),
         };
-        let c = self.client.consumer_at(stream, cursor);
+        let c = client.consumer_at(stream, cursor);
         Ok(c.with_hook(ExtentsReader::new(!raw_stream(stream))))
     }
 }
@@ -164,7 +172,7 @@ impl Http {
     ) -> Result<(Vec<Event>, String), Refusal> {
         scoped(tenant.cfg.reads(stream), stream)?;
         self.still(tenant).await?;
-        let mut c = self.reader(stream, cursor)?;
+        let mut c = Self::reader_on(&tenant.client, stream, cursor)?;
         // (an event the reader refused is said, never a position past it)
         let read = (c.poll(max.clamp(1, MAX_READ_BYTES)).await)
             .and_then(|e| c.take_refused().map_or(Ok(e), Err))
@@ -205,9 +213,14 @@ impl Http {
     /// once.
     /// Limitation: a feed a wait, each a connection to its node (`MeshClient::tail`); a feed
     /// kept from wait to wait if tails of busy streams cost
-    pub(crate) async fn wait_past(&self, stream: &str, from: &Cursor, wait: Duration) -> Waited {
+    pub(crate) async fn wait_past(
+        client: &Client,
+        stream: &str,
+        from: &Cursor,
+        wait: Duration,
+    ) -> Waited {
         let feed = async {
-            let mut feed = self.client.tail(stream, from).await.ok()?;
+            let mut feed = client.tail(stream, from).await.ok()?;
             feed.next().await?.ok()
         };
         match tokio::time::timeout(wait, feed).await {
@@ -230,10 +243,21 @@ impl Http {
         wait: Duration,
         woke: &mut bool,
     ) -> Option<String> {
+        Self::wait_live_on(&self.client, stream, from, wait, woke).await
+    }
+
+    /// `wait_live`, of `client`'s (a tenant's: `Tenant::client`).
+    pub(crate) async fn wait_live_on(
+        client: &Client,
+        stream: &str,
+        from: &Cursor,
+        wait: Duration,
+        woke: &mut bool,
+    ) -> Option<String> {
         if std::mem::take(woke) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        match self.wait_past(stream, from, wait).await {
+        match Self::wait_past(client, stream, from, wait).await {
             Waited::More => *woke = true,
             Waited::NoNode => tokio::time::sleep(wait.min(Duration::from_secs(1))).await,
             Waited::Nothing => return Some(": nothing new\n\n".into()),

@@ -54,6 +54,8 @@ pub mod frames;
 pub mod http;
 pub mod kafka;
 pub mod lru;
+#[cfg(test)]
+mod model_tokens;
 pub mod share;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
@@ -94,6 +96,20 @@ pub struct Config {
     /// prefixes).
     pub nodes: Vec<String>,
     pub node_token: String,
+    /// Each tenant's requests reach the nodes with the token or key the tenant presented, not
+    /// `node_token`: the nodes then check, count and limit each tenant themselves (its token's
+    /// prefixes and `append_bytes_per_s` in the nodes' config), one count however many
+    /// gateways it comes through. The gateway's own writes (the usage ledger, a stream it
+    /// writes for a tenant outside its prefixes) stay on `node_token`, and so does a product's
+    /// request sent with the door's own client (`http::Http::client`) rather than on a tenant's
+    /// behalf (`Http::read_as`, `append_as`, `claim_as`, ...). Not with `listen_kafka`, whose
+    /// door reaches the nodes with `node_token` alone. Off by default.
+    #[serde(default)]
+    pub forward_tokens: bool,
+    /// The tokens the gateway's own jobs reach the nodes with, each `node_token` unless given:
+    /// one scoped on the nodes to what its job needs.
+    #[serde(default)]
+    pub node_tokens: NodeTokens,
     /// The tenants: a token each, the stream prefixes it reaches, to read, write or both.
     pub tokens: Vec<TokenConfig>,
     /// Bytes of requests each door holds at once.
@@ -179,6 +195,23 @@ pub struct Config {
     /// (`leader0_otlp::Route`).
     #[serde(default)]
     pub router: Option<serde_json::Value>,
+}
+
+/// `Config::node_tokens`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTokens {
+    /// The client a gateway gives the agent trace router (`frames::Shared::router`): it reads
+    /// the route streams and writes its own.
+    #[serde(default)]
+    pub router: Option<String>,
+    /// Share links' reads (`share`): a link presents no token of its own.
+    #[serde(default)]
+    pub shares: Option<String>,
+    /// The client a gateway gives the MCP tasks' re-driver (`frames::Shared::redrive`): it
+    /// claims and drives again a task whose driver went.
+    #[serde(default)]
+    pub redrive: Option<String>,
 }
 
 fn proxy_upstreams() -> std::collections::BTreeMap<String, String> {
@@ -277,6 +310,11 @@ pub fn doors(cfg: &Config, make: MakeAdmit, products: http::Products) -> Result<
     if let Some(ca) = cfg.tls.as_ref().and_then(|t| t.ca.as_ref()) {
         leader0_wire::transport::trust(ca)?;
     }
+    anyhow::ensure!(
+        !(cfg.forward_tokens && cfg.listen_kafka.is_some()),
+        "forward_tokens: the Kafka door reaches the nodes with node_token alone: \
+         give listen_kafka or forward_tokens, not both"
+    );
     leader0_wire::serve::warn_unbounded(&cfg.tokens);
     // a tenant's ledger, its rate and the keys are the gateway's, one each whichever doors
     // listen (`Shared`)

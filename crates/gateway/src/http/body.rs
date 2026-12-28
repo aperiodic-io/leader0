@@ -132,7 +132,13 @@ impl Http {
             let why = "an agent stream's event is raw: these bytes begin as an encoded event's";
             return refuse(StatusCode::BAD_REQUEST, why);
         }
-        let at = self.put_unmetered(stream, dedup, body).await?;
+        // (with the tenant's client where its token reaches the stream; one the door writes
+        // for it outside its scope, `append_for`, with the door's own)
+        let client = match tenant.cfg.writes(stream) {
+            true => &tenant.client,
+            false => &self.client,
+        };
+        let at = self.put_unmetered(client, stream, dedup, body).await?;
         metered(tenant, body.len(), body.len());
         Ok(at)
     }
@@ -140,14 +146,15 @@ impl Http {
     /// `put`, metered to no tenant.
     pub(super) async fn put_unmetered(
         &self,
+        client: &Client,
         stream: &str,
         dedup: Option<&[u8]>,
         body: &[u8],
     ) -> Result<serde_json::Value, Refusal> {
         let now_us = leader0_client::now_ms() * 1000;
-        let mut stored = self.store(stream, now_us, dedup, body).await;
+        let mut stored = self.store(client, stream, now_us, dedup, body).await;
         if matches!(&stored, Err(e) if e.downcast_ref::<Refused>().is_some()) {
-            stored = self.store(stream, now_us, dedup, body).await;
+            stored = self.store(client, stream, now_us, dedup, body).await;
         }
         stored.or_else(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")))
     }
