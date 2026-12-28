@@ -447,8 +447,8 @@ impl<A: Addon> LocalNode<A> {
             // for this node's retention (`Control::Own`'s `gone`), and the node it catches up
             // would hold a hole as gone and vouch for it to a hand-off (crates/models/src/
             // owned.rs, OwnedLists rules `source_says`, `whole_range`). An owner asks for what
-            // this node holds (`passes_on` does not pass it on); a peer's fetch (repair's, an
-            // older node's without `times` too) is answered with what is here.
+            // this node holds (`passes_on` does not pass it on); a peer's fetch (repair's) is
+            // answered with what is here.
             if log.writer == OWNER && !matches!(ident, Ident::Peer(..)) {
                 let first = batches
                     .first()

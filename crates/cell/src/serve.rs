@@ -890,7 +890,6 @@ impl Node {
         };
         let (t, id) = f.to;
         let a = Frame::new(Kind::Ack, id, body);
-        let a = acks_for(a, self.conns.get(&t).map_or(0, |c| c.protocol));
         self.send(t, a.kind, id, &[a.body]);
     }
 
@@ -1543,8 +1542,6 @@ impl Node {
                 let held = v.as_ref().map_or(0, View::held);
                 let more = |v: &View| v.logs.iter().any(|w| w.from < w.to);
                 if let Some(v) = v.filter(more) {
-                    let times =
-                        times && self.conns.get(&to.0).map_or(0, |c| c.protocol) >= TIMED_PROTOCOL;
                     let most = (max_bytes as usize).min(MAX_FRAME_BYTES - (1 << 20));
                     let cold = v.on_disk();
                     let again = c.clone();

@@ -199,8 +199,8 @@ impl<A: Addon> LocalNode<A> {
             }
         };
         // (an SDK or a node of a release before: told so once, not at each request)
-        let protocol = match hello_protocol(&hello.body) {
-            Ok(p) => p,
+        match hello_protocol(&hello.body) {
+            Ok(_) => {}
             Err(old) => {
                 tracing::warn!("rejected connection: {old}");
                 self.requests[HELLO][3].fetch_add(1, Ordering::Relaxed);
@@ -219,19 +219,17 @@ impl<A: Addon> LocalNode<A> {
         // (a client that takes none of its answers is dropped: `write_timeout_ms`)
         let after = Duration::from_millis(self.cfg.write_timeout_ms.max(1));
         let w = Box::new(leader0_wire::serve::Stalled::new(w, after));
-        (self.clone())
-            .serve_frames(r, buf, w, (hello, protocol), ident)
-            .await;
+        (self.clone()).serve_frames(r, buf, w, hello, ident).await;
         self.connections[0].fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// A connection's frames after its hello (its request, and the protocol it says).
+    /// A connection's frames after its hello.
     async fn serve_frames(
         self: Arc<Self>,
         mut r: BoxRead,
         mut buf: BytesMut,
         w: BoxWrite,
-        (hello, protocol): (Frame, u32),
+        hello: Frame,
         ident: Ident,
     ) {
         let (tx, rx) = mpsc::channel::<Frame>(4096);
@@ -248,9 +246,6 @@ impl<A: Addon> LocalNode<A> {
         let speaks = Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes());
         let ack = Frame::new(Kind::Ack, hello.req_id, speaks);
         let _ = tx.send(ack, &mut None).await;
-        // (a connection whose hello says no protocol, as no SDK's or node's does, is answered a
-        // read's batches without their times and the acks without ids: `acks_for`)
-        let timed = protocol >= TIMED_PROTOCOL;
         let admitted = &self.admitted[0];
         let per_conn = Arc::new(Semaphore::new(4096));
         // live feeds are not requests: each is a task that walks the node's log for as long as
@@ -324,7 +319,6 @@ impl<A: Addon> LocalNode<A> {
                         None,
                     ),
                 };
-                let resp = acks_for(untimed_answer(resp, timed), protocol);
                 let _ = tx.send(resp, &mut room).await;
                 drop(permit);
             });

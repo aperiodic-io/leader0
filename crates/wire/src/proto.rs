@@ -820,16 +820,13 @@ pub enum Kind {
     /// (16), is reserved: a node of protocol 3 still sends one, so no kind may take its number.
     HashOnly = 15,
     /// A node's answer to a `ReadCursor` that asks for `times` (`encode_timed_batches`'s body):
-    /// each batch's node time, then the batches as `Batches` holds them, one time a batch (peer
-    /// protocol 7, `TIMED_PROTOCOL`). Sent only to a reader that asked, on a connection whose
-    /// hello says protocol 7 or more (a relay of a version before it could not read it): a node
-    /// of a version before it ignores the field and answers `Batches`, and the reader takes
-    /// those as batches without times, counted.
+    /// each batch's node time, then the batches as `Batches` holds them, one time a batch. Sent
+    /// only to a reader that asked.
     TimedBatches = 17,
     /// Several replicates to one peer in one frame, each with its batch's accept time (    /// the batched-appends plan, item 4; crates/models/src/replicate_many.rs),
     /// Each batch with its accept time, answered by one `Ack` frame of one ack per batch, in
     /// order (`encode_acks`). Each batch is taken exactly as a `Replicate` of it would be: only
-    /// the frame is shared. Every peer speaks it (protocol 7 on: `OLDEST_PEER_PROTOCOL`).
+    /// the frame is shared. Every peer speaks it.
     ReplicateTimed = 18,
     /// An owned stream's request to the node that runs its owner (`OwnerReq`, a coordinator:
     /// the design notes, complexity audit S5; crates/models/src/owner_rpc.rs), and its
@@ -851,8 +848,8 @@ pub const OWNER_MOVED: &str = "forbidden: an owned stream's owner runs on a node
 
 /// What a node answers a `Kind::ReplicateMany` frame.
 pub const REPLICATE_MANY_REMOVED: &str = "a frame of replicates without times (frame kind 13, a \
-     peer's of peer protocol 6) was removed in peer protocol 10: upgrade that peer through a \
-     release of peer protocol 9 first";
+     peer's of peer protocol 6) was removed in peer protocol 10: this node takes no peer of a \
+     release before its own";
 
 /// What a node answers a `Kind::HashOnly` frame.
 pub const HASH_ONLY_REMOVED: &str = "a hash-only append (an A/B standby collector's, frame kind \
@@ -937,63 +934,18 @@ pub const MAX_NODES: usize = 128;
 pub const MAX_DOMAINS: usize = 64;
 
 /// The protocol this version speaks, in a node's answer to a hello, a peer's or a client's
-/// (`u32`, little endian; the gateway's frames door says it too). A node of a version before it
-/// answered with an empty body: 0.
-/// 1: `Kind::ReplicateMany`. 2: `Kind::AppendMany`. 3: an A/B standby's hash-only appends and
-/// their wants. 4: those removed (`Kind::HashOnly`, refused). 5: `ControlResp::Latest` says
-/// each value's order, always (a client merges several nodes' newest values by it). 6:
-/// `Kind::Subscribe` is a feed of one stream from a cursor alone (`Subscribe`): one without is
-/// refused. A node of 5 refuses such a request in turn (it asks for `from_start`), loudly, and
-/// its reader opens the feed on another node; all else it speaks the same, so at 6 a hello
-/// answer of 5 was still taken (`OLDEST_PEER_PROTOCOL`): a rollout crossed it.
-/// 7: a read may ask for its batches' node times (`ReadCursor::times`, answered
-/// `Kind::TimedBatches`); a node of 6 ignores the field and answers `Batches`, which a reader
-/// takes by its own clock, counted.
-/// 8: `ControlResp::Cursor` says a position's order (`order`), by which a client keeps the
-/// newest of several nodes' positions; a node of 7 says none, which a client ranks below one
-/// that says it (`newest_position`), so at 8 a hello answer of 7 (and of 6) is still taken.
-/// 9: a group's position is the join of its commits of the highest generation (the Resume
-/// model's rule A): `Control::Commit` says the reader's generation, and `ControlResp::Cursor`
-/// answers a `Position` with its record's. A node of 8 ignores both (it keeps the newest by its clock, and answers
-/// neither, read as 0), so at 9 a hello answer of 8 (and of 6 and 7) is still taken: a
-/// rewind is the newest commit there by the node's clock, and the highest generation here.
-/// 10: `ControlResp::Status` names at most `STATUS_LOGS` logs and says how many there are
-/// (`logs_total`); a node of 9 names every log and says none, read as 0, so at 10 a hello answer
-/// of 9 (and of 6 to 8) is still taken.
-/// 11: `Kind::Owner`, an owned stream's owner on a node; a coordinator
-/// sends a peer of 9 or 10 its `Control::Own` in JSON, as before, so at 11 a hello answer of 9
-/// or 10 is still taken.
-/// 12: an ack names the nodes that hold its batch by their ids (`Ack::encode`,
-/// `HOLDERS_PROTOCOL`), not by a bit each of 32; a connection whose hello says less is answered
-/// the ack of before (`acks_for`), and an ack of 9 to 11 is still read (`Ack::decode`), so at 12
-/// a hello answer of 9 to 11 is still taken.
-/// 13: `ControlResp::Cursor` names the gaps before a time's position (`gaps`), by which a reader
-/// that rebuilds its dedup window picks its node; a node of 12 names none, and is read as it was.
-/// 16: it names the logs whose batch before that position retention took (`taken`), by which a
-/// reader that starts at a time goes by another node's answer; a node of 13 names none.
-/// 17: `Control::Commit` and a `Position`'s answer say the events a group's readers missed
-/// (`missed`); a node before it keeps none of them.
-/// 18: batch format 4, the only one a node or a client reads (`FORMAT`), so none before it is
-/// taken: an answer of one (`peer_protocol`) and a hello (`hello_protocol`) are refused alike.
-/// 19: `ControlResp::Nodes` may say which leader the node follows (`follows`); a node of 18, and
-/// one of a cluster with no single leader, leaves it out, so at 19 a hello answer of 18 is still
-/// taken.
-/// Protocols 1 to 17 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
+/// (`u32`, little endian; the gateway's frames door says it too), and in a hello's `protocol`.
+/// It is the only one a node or a client takes (`OLDEST_PEER_PROTOCOL`): a peer of any other
+/// before it is refused by name, by its hello answer (`peer_protocol`) and by its hello
+/// (`hello_protocol`) alike, and nothing is answered in a layout of before. 19 has batch format
+/// 4 (`FORMAT`), acks that name their nodes by id (`Ack::encode`), a read's node times when it
+/// asks (`ReadCursor::times`, `Kind::TimedBatches`), and `ControlResp::Nodes`' `follows`.
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
 pub const PEER_PROTOCOL: u32 = 19;
 
-/// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
-/// only on a connection whose hello says it (`Hello::protocol`).
-pub const TIMED_PROTOCOL: u32 = 7;
-
-/// The first peer protocol whose acks name nodes by id (`Ack::encode`): a node or a door sends
-/// one only on a connection whose hello says it (`acks_for`).
-pub const HOLDERS_PROTOCOL: u32 = 12;
-
-/// The oldest peer protocol a node or a client takes: the first whose batches it reads. Until
-/// 1.0 no release before is kept.
-pub const OLDEST_PEER_PROTOCOL: u32 = 18;
+/// The oldest peer protocol a node or a client takes: this one. No release before is kept.
+pub const OLDEST_PEER_PROTOCOL: u32 = PEER_PROTOCOL;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
 #[derive(Debug)]
@@ -1013,8 +965,7 @@ impl std::fmt::Display for OldProtocol {
 impl std::error::Error for OldProtocol {}
 
 /// The peer protocol a hello's answer says (`PEER_PROTOCOL`; 0 for an empty one), refused
-/// below `OLDEST_PEER_PROTOCOL` (`OldProtocol`): such a node closes the connection on a kind it does not
-/// know, and no release kept is one (features/upgrade.feature).
+/// below `OLDEST_PEER_PROTOCOL` (`OldProtocol`): such a node reads no batch this one writes.
 pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
     let v = (answer.get(..4)).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
     match v >= OLDEST_PEER_PROTOCOL {
@@ -1023,8 +974,8 @@ pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
     }
 }
 
-/// The peer protocol a hello's body says, refused below `OLDEST_PEER_PROTOCOL`; 0 for one that
-/// says none, as no SDK's or node's does, whose client is answered in the layouts before them all.
+/// The peer protocol a hello's body says, refused below `OLDEST_PEER_PROTOCOL`; one that says
+/// none (or does not read) is of this one, as there are no layouts of before to answer it in.
 /// One that names a cell is refused: a node of a cell shares no log with this one.
 pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
     #[derive(Deserialize)]
@@ -1039,12 +990,12 @@ pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
     }
     let hello = serde_json::from_slice::<Hello>(hello).ok();
     let Some(v) = hello.and_then(|h| h.protocol) else {
-        return Ok(0);
+        return Ok(PEER_PROTOCOL);
     };
     ensure!(
         v >= OLDEST_PEER_PROTOCOL,
-        "peer protocol {v}: this node takes {OLDEST_PEER_PROTOCOL} to {PEER_PROTOCOL}: upgrade \
-         the side that connects"
+        "peer protocol {v}: this node speaks only peer protocol {PEER_PROTOCOL}: run the side \
+         that connects at this release"
     );
     Ok(v)
 }
@@ -1146,19 +1097,16 @@ pub fn decode_acks(body: Bytes, n: usize) -> Result<Vec<Ack>> {
     Ok(acks)
 }
 
-/// Set in the first byte of an ack that names its nodes by id (`HOLDERS_PROTOCOL`); the rest of
-/// the byte is its status, in either layout.
+/// Set in the first byte of an ack, which names its nodes by id; the rest of the byte is its
+/// status. (An ack without it is of the layout before peer protocol 12: none.)
 const ACK_BY_ID: u8 = 0x80;
 
-/// The length of the ack `b` begins with, of either layout, if it begins with one: a status
-/// there is and all its bytes; by id, its ids in ascending order, each once.
+/// The length of the ack `b` begins with, if it begins with one: a status there is and all its
+/// bytes, its ids in ascending order, each once.
 fn ack_len(b: &[u8]) -> Option<usize> {
     let first = *b.first()?;
-    if first & !ACK_BY_ID > AckStatus::Rejected as u8 {
+    if first & ACK_BY_ID == 0 || first & !ACK_BY_ID > AckStatus::Rejected as u8 {
         return None;
-    }
-    if first & ACK_BY_ID == 0 {
-        return (b.len() >= 10).then_some(10);
     }
     let n = u16::from_le_bytes([*b.get(6)?, *b.get(7)?]) as usize;
     let ids = b.get(8..8 + 4 * n)?;
@@ -1193,20 +1141,6 @@ pub fn ack_succeeds(body: &[u8]) -> bool {
     ack_len(body) == Some(body.len()) && acks_succeed(body).eq([true])
 }
 
-/// An answer as a connection whose hello says `protocol` reads it: an `Ack` frame's acks as they
-/// are from `HOLDERS_PROTOCOL` on, else in the layout of before (`Ack::put_mask`). Any other
-/// frame is itself.
-pub fn acks_for(f: Frame, protocol: u32) -> Frame {
-    if f.kind != Kind::Ack || protocol >= HOLDERS_PROTOCOL {
-        return f;
-    }
-    let mut b = BytesMut::new();
-    for a in acks_in(&f.body) {
-        Ack::read(a).put_mask(&mut b);
-    }
-    Frame::new(f.kind, f.req_id, b.freeze())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AckStatus {
     /// Stored durably by `copies` distinct failure domains.
@@ -1228,8 +1162,7 @@ pub struct Ack {
     pub status: AckStatus,
     /// Number of distinct failure domains with a durable copy at reply time.
     pub copies: u8,
-    /// The ids of the nodes that confirmed a durable copy, in ascending order. (Read from a node
-    /// of a peer protocol below `HOLDERS_PROTOCOL`: those below 32.)
+    /// The ids of the nodes that confirmed a durable copy, in ascending order.
     pub nodes: Vec<u32>,
     /// The identity of the batch the replying node stored, folded to 32 bits (`ack_crc`).
     pub crc: u32,
@@ -1245,7 +1178,7 @@ pub fn ack_crc(ident: u64) -> u32 {
 
 impl Ack {
     /// `u8 0x80 | status | u8 copies | u32 crc | u16 n | n * u32 node id`, the ids in ascending
-    /// order (`HOLDERS_PROTOCOL`).
+    /// order.
     pub fn encode(&self) -> Bytes {
         let mut b = BytesMut::with_capacity(8 + 4 * self.nodes.len());
         self.put(&mut b);
@@ -1261,17 +1194,7 @@ impl Ack {
         b.put_u16_le(n);
         self.nodes.iter().for_each(|&id| b.put_u32_le(id));
     }
-    /// The layout before `HOLDERS_PROTOCOL`: `u8 status | u8 copies | u32 nodes | u32 crc`, a bit
-    /// of `nodes` for each id. An id of 32 or more has none: it is left out, and `copies` counts
-    /// its copy all the same, so what the ack promises is whole.
-    fn put_mask(&self, b: &mut BytesMut) {
-        let bit = |&id: &u32| 1u32.checked_shl(id).unwrap_or(0);
-        b.put_u8(self.status as u8);
-        b.put_u8(self.copies);
-        b.put_u32_le(self.nodes.iter().map(bit).fold(0, |m, b| m | b));
-        b.put_u32_le(self.crc);
-    }
-    /// An ack of either layout, refused unless the bytes are one and no more.
+    /// An ack, refused unless the bytes are one and no more.
     pub fn decode(b: Bytes) -> Result<Ack> {
         ensure!(ack_len(&b) == Some(b.len()), "bad ack of {} bytes", b.len());
         Ok(Ack::read(&b))
@@ -1286,15 +1209,11 @@ impl Ack {
             3 => AckStatus::Unknown,
             _ => AckStatus::Rejected,
         };
-        let (crc, nodes) = match b[0] & ACK_BY_ID != 0 {
-            true => (word(2), (8..b.len()).step_by(4).map(word).collect()),
-            false => (word(6), (0..32).filter(|i| word(2) >> i & 1 == 1).collect()),
-        };
         Ack {
             status,
             copies: b[1],
-            nodes,
-            crc,
+            nodes: (8..b.len()).step_by(4).map(word).collect(),
+            crc: word(2),
         }
     }
     pub fn is_success(&self) -> bool {
@@ -3850,9 +3769,9 @@ mod props {
     }
 
     proptest! {
-        /// Why: a node answers a client in the layouts of the protocol its hello says, and one
-        /// that reads no batch this node stores is refused before it asks for any, naming both
-        /// sides' protocols. A hello that says none, or does not read, is of the layouts first.
+        /// Why: a hello of a protocol before this one (a client that reads no batch this node
+        /// stores) is refused before it asks for any, naming both sides' protocols. A hello that
+        /// says none, or does not read, is of this one: there are no layouts of before.
         #[test]
         fn a_hello_says_its_protocol_and_an_older_one_is_refused(
             v in prop_oneof![0..PEER_PROTOCOL + 3, any::<u32>()],
@@ -3861,12 +3780,12 @@ mod props {
             let hello = |protocol: Option<u32>| {
                 serde_json::to_vec(&serde_json::json!({ "token": "t", "node_id": null, "protocol": protocol })).unwrap()
             };
-            prop_assert_eq!(hello_protocol(&hello(None)).unwrap(), 0);
-            prop_assert_eq!(hello_protocol(&junk).unwrap(), 0);
+            prop_assert_eq!(hello_protocol(&hello(None)).unwrap(), PEER_PROTOCOL);
+            prop_assert_eq!(hello_protocol(&junk).unwrap(), PEER_PROTOCOL);
             match hello_protocol(&hello(Some(v))) {
                 Ok(said) => prop_assert!(said == v && v >= OLDEST_PEER_PROTOCOL),
                 Err(e) => {
-                    let (e, takes) = (e.to_string(), format!("{OLDEST_PEER_PROTOCOL} to {PEER_PROTOCOL}"));
+                    let (e, takes) = (e.to_string(), format!("speaks only peer protocol {PEER_PROTOCOL}"));
                     prop_assert!(v < OLDEST_PEER_PROTOCOL);
                     prop_assert!(e.contains(&format!("peer protocol {v}:")) && e.contains(&takes), "{}", e);
                 }
@@ -3874,19 +3793,29 @@ mod props {
         }
     }
 
-    /// Why: a node of an earlier release reads no batch this one writes: a hello answer of a
-    /// protocol before the oldest it reads is refused naming it, never spoken to with frames it cannot
-    /// read (`OLDEST_PEER_PROTOCOL`).
+    /// Why: this release speaks its own peer protocol alone: a node of the release before
+    /// (18) or any earlier one is refused naming it, by its hello answer and by its hello alike,
+    /// never spoken to in a layout of before. A hello that says none is of this protocol.
     #[test]
-    fn a_hello_answer_older_than_this_release_is_refused_naming_it() {
+    fn a_peer_of_the_release_before_is_refused_naming_it() {
         assert_eq!(
             peer_protocol(&PEER_PROTOCOL.to_le_bytes()).unwrap(),
             PEER_PROTOCOL
         );
-        for v in [8, 9, OLDEST_PEER_PROTOCOL - 1] {
+        let hello = |protocol: Option<u32>| {
+            serde_json::to_vec(&serde_json::json!({ "token": "t", "protocol": protocol })).unwrap()
+        };
+        for v in [8u32, 9, 18] {
             let e = peer_protocol(&v.to_le_bytes()).unwrap_err().to_string();
             assert!(e.contains(&format!("peer protocol {v} ")), "{e}");
+            let e = hello_protocol(&hello(Some(v))).unwrap_err().to_string();
+            let only = format!("this node speaks only peer protocol {PEER_PROTOCOL}");
+            assert!(
+                e.contains(&format!("peer protocol {v}:")) && e.contains(&only),
+                "{e}"
+            );
         }
+        assert_eq!(hello_protocol(&hello(None)).unwrap(), PEER_PROTOCOL);
     }
 
     proptest! {}
@@ -4355,9 +4284,8 @@ mod props {
 
         /// Why: an ack is what a client counts a batch stored by, and a fan-out a peer's copy.
         /// It reads back as written whatever the nodes' ids (a bit each of 32 lost those of 32
-        /// and more), alone or among others; one of a node of peer protocol 9 to 11 still reads;
-        /// a connection of before is sent the ack of before, whose status, copies and crc are
-        /// whole and whose nodes are those it can name; and any other bytes are refused.
+        /// and more), alone or among others; one of the layout before peer protocol 12 (a bit
+        /// each of 32) is none; and any other bytes are refused.
         #[test]
         fn acks_round_trip_and_any_body_decodes_or_is_refused(
             acks in prop::collection::vec(ack(), 1..4),
@@ -4372,39 +4300,19 @@ mod props {
             let ok: Vec<bool> = acks.iter().map(Ack::is_success).collect();
             prop_assert_eq!(acks_succeed(&many).collect::<Vec<_>>(), ok.clone());
 
-            // the layout before
+            // the layout before: none
             let mut old = vec![status, copies];
             old.extend_from_slice(&mask.to_le_bytes());
             old.extend_from_slice(&crc.to_le_bytes());
-            let read = Ack::decode(Bytes::from(old.clone())).unwrap();
-            prop_assert_eq!((read.status as u8, read.copies, read.crc), (status, copies, crc));
-            let named: Vec<u32> = (0..32).filter(|i| mask & 1 << i != 0).collect();
-            prop_assert_eq!(&read.nodes, &named);
-            let f = Frame::new(Kind::Ack, 7, read.encode());
-            prop_assert_eq!(&acks_for(f, HOLDERS_PROTOCOL - 1).body[..], &old[..]);
-
-            let f = Frame::new(Kind::Ack, 7, many.clone());
-            prop_assert_eq!(&acks_for(f.clone(), HOLDERS_PROTOCOL).body, &many);
-            let before = acks_for(f, HOLDERS_PROTOCOL - 1);
-            prop_assert_eq!((before.kind, before.req_id, before.body.len()), (Kind::Ack, 7, 10 * acks.len()));
-            prop_assert_eq!(acks_succeed(&before.body).collect::<Vec<_>>(), ok);
-            let before = decode_acks(before.body, acks.len()).unwrap();
-            for (b, a) in before.iter().zip(&acks) {
-                let nodes = a.nodes.iter().copied().filter(|&id| id < 32).collect();
-                prop_assert_eq!(b, &Ack { nodes, ..a.clone() });
-            }
-            let other = Frame::new(Kind::Push, 7, many);
-            prop_assert_eq!(acks_for(other.clone(), 0).body, other.body);
+            prop_assert!(Ack::decode(Bytes::from(old.clone())).is_err());
+            prop_assert_eq!(acks_succeed(&old).count(), 0);
 
             // (what is taken is what an encoder writes: nothing else reads as an ack)
             let mut hurt = a.encode().to_vec();
             hurt[at.index(8)] ^= flip;
             for b in [hurt, junk] {
                 if let Ok(a) = Ack::decode(Bytes::from(b.clone())) {
-                    let by_id = b[0] & 0x80 != 0;
-                    let f = Frame::new(Kind::Ack, 0, a.encode());
-                    let again = acks_for(f, if by_id { HOLDERS_PROTOCOL } else { 0 });
-                    prop_assert_eq!(&again.body[..], &b[..]);
+                    prop_assert_eq!(&a.encode()[..], &b[..]);
                 }
             }
         }

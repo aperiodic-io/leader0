@@ -46,11 +46,11 @@ fn appends(m: &str) -> Vec<&str> {
 async fn a_client_s_hello_is_answered_with_the_protocol_and_a_frame_of_appends_with_its_acks() {
     // Why: a client takes only a node whose hello answer says this protocol (a node of a
     // version before it closes the connection on `AppendMany`, failing every request on
-    // it), and a frame on a connection is answered on its req_id, one ack per append, in the
-    // layout its hello's protocol reads: a client that says none takes an ack of 10 bytes
-    // alone, and would send again, for good, what any other says is stored.
-    for (protocol, by_id) in [(None, false), (Some(PEER_PROTOCOL), true)] {
-        greeted(protocol, by_id).await;
+    // it), and a frame on a connection is answered on its req_id, one ack per append, each
+    // naming its nodes by id: a hello that says no protocol is of this one, as there is no
+    // layout of before.
+    for protocol in [None, Some(PEER_PROTOCOL)] {
+        greeted(protocol).await;
     }
 }
 
@@ -81,7 +81,9 @@ async fn a_hello_of_a_protocol_older_than_this_node_takes_is_refused_naming_both
         let f = crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap();
         let f = f.expect("an answer");
         assert_eq!((f.kind, f.req_id), (Kind::Error, 1), "{protocol}");
-        let want = format!("peer protocol {protocol}: this node takes {OLDEST_PEER_PROTOCOL}");
+        let want = format!(
+            "peer protocol {protocol}: this node speaks only peer protocol {PEER_PROTOCOL}"
+        );
         let said = String::from_utf8_lossy(&f.body).to_string();
         assert!(said.contains(&want), "{said}");
         let next = crate::rpc::read_frame(&mut cr, &mut buf).await;
@@ -119,7 +121,7 @@ async fn a_hello_that_names_a_cell_is_refused() {
     }
 }
 
-async fn greeted(protocol: Option<u32>, by_id: bool) {
+async fn greeted(protocol: Option<u32>) {
     let d = tempfile::tempdir().unwrap();
     let node = node(d.path()).await;
     let (client, server) = tokio::io::duplex(1 << 20);
@@ -162,8 +164,7 @@ async fn greeted(protocol: Option<u32>, by_id: bool) {
         ack(AckStatus::Rejected, 0, vec![], acks[1].crc),
     ];
     let want = Frame::new(Kind::Ack, 7, encode_acks(&want));
-    assert_eq!(answer.body, acks_for(want, protocol.unwrap_or(0)).body);
-    assert_eq!(answer.body[0] & 0x80 != 0, by_id, "{protocol:?}");
+    assert_eq!(answer.body, want.body, "{protocol:?}");
     let status: Vec<_> = acks.iter().map(|a| a.status).collect();
     assert_eq!(status, [AckStatus::Ok, AckStatus::Rejected]);
 }

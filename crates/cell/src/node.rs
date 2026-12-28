@@ -157,7 +157,6 @@ impl End {
 pub struct Conn {
     pub wire: Wire,
     pub end: End,
-    pub protocol: u32,
     /// Each by its request, its row and its id: what asks for one of them does not look at them all.
     pub feeds: BTreeSet<(u64, u32, u64)>,
     /// The requests that they are of: `FEEDS_PER_CONN` at the most.
@@ -2186,7 +2185,6 @@ impl Node {
         let conn = Conn {
             wire: Wire::new(s, tls),
             end,
-            protocol: 0,
             feeds: BTreeSet::new(),
             subs: 0,
             names: 0,
@@ -2625,7 +2623,7 @@ impl Node {
         };
         let scoped = self.cfg.tokens.iter().enumerate().fold(None, scoped);
         // (one of before batch format 4 is refused by name, as Core's node refuses it)
-        let protocol = hello_protocol(&f.body)?;
+        hello_protocol(&f.body)?;
         let end = match (h.node_id, scoped) {
             (Some(n), _) if peer || (own && self.cfg.peer_token.is_none()) => {
                 ensure!(
@@ -2648,13 +2646,12 @@ impl Node {
                     let end = End::Asked(self.now, self.next_id);
                     self.park(None, Ask::Key(k), (t, f.req_id));
                     let c = self.conns.get_mut(&t).context("gone")?;
-                    (c.end, c.protocol) = (end, protocol);
+                    c.end = end;
                     return Ok(());
                 }
                 _ => bail!("a token that opens nothing"),
             },
         };
-        self.conns.get_mut(&t).context("gone")?.protocol = protocol;
         self.welcome((t, f.req_id), end)
     }
 

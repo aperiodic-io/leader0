@@ -5,9 +5,9 @@
 
 use bytes::{Bytes, BytesMut};
 use leader0_wire::proto::{
-    Ack, AckStatus, Batch, BatchCodec, Control, ControlResp, Frame, HOLDERS_PROTOCOL, Hello, Kind,
-    LogId, PEER_PROTOCOL, acks_for, encode_acks, encode_append, encode_append_many,
-    encode_timed_batches, hex_encode,
+    Ack, AckStatus, Batch, BatchCodec, Control, ControlResp, Frame, Hello, Kind, LogId,
+    PEER_PROTOCOL, encode_acks, encode_append, encode_append_many, encode_timed_batches,
+    hex_encode,
 };
 use serde_json::json;
 use xxhash_rust::xxh3::xxh3_64;
@@ -122,7 +122,14 @@ fn golden() -> serde_json::Value {
         crc,
     };
     let acks = encode_acks(&[ack(AckStatus::Ok, 2, 7), ack(AckStatus::Unknown, 1, 9)]);
-    let acks_before = acks_for(Frame::new(Kind::Ack, 0, acks.clone()), HOLDERS_PROTOCOL - 1);
+    // (the same acks in the layout before peer protocol 12, a bit each for the ids below 32,
+    // which no node sends any more: the SDKs' fixture of it, kept as it was written)
+    let mut acks_before = vec![];
+    for (status, copies, crc) in [(0u8, 2u8, 7u32), (3, 1, 9)] {
+        acks_before.extend([status, copies]);
+        acks_before.extend((1u32 | 1 << 2).to_le_bytes());
+        acks_before.extend(crc.to_le_bytes());
+    }
     // a read's answer with its batches' node times: two batches, the second with no time known
     let mut batches = vec![];
     for b in [&pcb2, &pcz2] {
@@ -182,7 +189,7 @@ fn golden() -> serde_json::Value {
         "append_frame": hex(&frame),
         "append_many_frame": hex(&many),
         "append_many_acks": hex(&acks),
-        "append_many_acks_11": hex(&acks_before.body),
+        "append_many_acks_11": hex(&acks_before),
         "timed_batches": hex(&timed),
         "hello": serde_json::to_string(&Hello { token: "tok".into(), node_id: None, incarnation: None, protocol: Some(PEER_PROTOCOL) }).unwrap(),
         "controls": controls,

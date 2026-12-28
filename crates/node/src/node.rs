@@ -192,19 +192,6 @@ pub fn control_edition(c: &Control) -> Edition {
     }
 }
 
-/// `resp` for a connection whose hello says no protocol with times (`timed` false, an earlier change's
-/// review): a `TimedBatches` answer without its times, as a plain read's `Batches`; one whose
-/// times do not read is an error on its request, never sent on as it is.
-fn untimed_answer(resp: Frame, timed: bool) -> Frame {
-    if timed || resp.kind != Kind::TimedBatches {
-        return resp;
-    }
-    match decode_timed_batches(resp.body) {
-        Ok((_, batches)) => Frame::new(Kind::Batches, resp.req_id, batches),
-        Err(e) => Frame::new(Kind::Error, resp.req_id, Bytes::from(e.to_string())),
-    }
-}
-
 fn rpc_ms() -> u64 {
     1000
 }
