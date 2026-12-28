@@ -465,13 +465,9 @@ fn revoke(tenants: &mut [Command], revoked: &BTreeSet<(String, String)>) {
 
 /// What the engine calls on the leader with what is not stored yet.
 pub fn archive(cfg: &ObjectStoreConfig) -> Result<Archive> {
-    let of_the_mesh = [
-        ("destinations", !cfg.destinations.is_empty()),
-        ("takeover_ms", cfg.takeover_ms.is_some()),
-    ];
-    for (name, _) in of_the_mesh.iter().filter(|s| s.1) {
-        bail!("this build does not have what the config asks for: object_store.{name}");
-    }
+    let none = "this build does not have what the config asks for: object_store";
+    ensure!(cfg.destinations.is_empty(), "{none}.destinations");
+    ensure!(cfg.takeover_ms.is_none(), "{none}.takeover_ms");
     let (store, rt) = Store::open(cfg)?;
     Ok(Arc::new(move |sealed| rt.block_on(store.upload(sealed))))
 }
