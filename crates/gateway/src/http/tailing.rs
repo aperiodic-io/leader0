@@ -177,9 +177,9 @@ impl Tailing {
             // event is not whole, which may be for ever)
             let from = self.consumer.read_position();
             let wait = left.map_or(self.door.keep_alive, |l| l.min(self.door.keep_alive));
-            let client = &self.tenant.client;
-            if let Some(comment) =
-                Http::wait_live_on(client, &self.stream, from, wait, &mut self.woke).await
+            if let Some(comment) = (self.door)
+                .wait_live(&self.tenant, &self.stream, from, wait, &mut self.woke)
+                .await
             {
                 return Some(comment);
             }

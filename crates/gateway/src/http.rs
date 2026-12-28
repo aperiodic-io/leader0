@@ -891,7 +891,7 @@ impl Http {
                 };
                 let max = q.get("max_bytes").and_then(|m| m.parse().ok());
                 let max = max.unwrap_or(READ_BYTES).clamp(1, MAX_READ_BYTES);
-                let read = self.owned_read(&stream, epoch, from.unwrap_or(0), max);
+                let read = self.owned_read(tenant, &stream, epoch, from.unwrap_or(0), max);
                 let (page, bytes) = read.await?;
                 tenant.meter(Use::ReadBytes, bytes);
                 Ok(json(StatusCode::OK, page))
@@ -935,7 +935,7 @@ impl Http {
                     );
                 };
                 let cursor = q.get("cursor").map_or("", String::as_str);
-                let consumer = Self::reader_on(&tenant.client, &stream, cursor)?;
+                let consumer = self.reader(tenant, &stream, cursor)?;
                 // (to where the stream ends now: it ends however fast a writer appends; and a
                 // cluster that cannot say is a status, not a body cut short)
                 let end = match tenant.client.end(&stream).await {

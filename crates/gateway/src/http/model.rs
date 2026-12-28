@@ -293,7 +293,7 @@ async fn a_stream_exports_as_its_events_a_row_each_within_the_reader_s_rules() {
         _permit: http.tail_place(&tenant).unwrap(),
         tenant,
         door: http.clone(),
-        consumer: http.reader("acme/s", "").unwrap(),
+        consumer: http.reader(&tenant_of(&http, 0), "acme/s", "").unwrap(),
         calls: None,
         window: (0, u64::MAX),
         end: Cursor::new(),
@@ -2240,21 +2240,30 @@ async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
             "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#
     );
     let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
-    assert!(!http.has_owner("acme/none").await, "no such stream");
+    assert!(
+        !http.has_owner(&http.client, "acme/none").await,
+        "no such stream"
+    );
     let mut p = http.client.producer("acme/plain", "w");
     p.send(0, &[], b"x");
     p.sync().await.unwrap();
-    assert!(!http.has_owner("acme/plain").await, "a writer's");
+    assert!(
+        !http.has_owner(&http.client, "acme/plain").await,
+        "a writer's"
+    );
 
     let mut owner = http.client.own("acme/owned").await.unwrap();
-    assert!(http.has_owner("acme/owned").await);
+    assert!(http.has_owner(&http.client, "acme/owned").await);
     let kept = owner.append(&[(0, b"y")]).await;
     assert_eq!(kept.unwrap(), 0, "asked, and not fenced");
-    assert!(http.has_owner("acme/owned").await);
+    assert!(http.has_owner(&http.client, "acme/owned").await);
     http.client.delete("acme/owned").await.unwrap();
-    assert!(!http.has_owner("acme/owned").await, "deleted");
+    assert!(!http.has_owner(&http.client, "acme/owned").await, "deleted");
     let _again = http.client.own("acme/owned").await.unwrap();
-    assert!(http.has_owner("acme/owned").await, "claimed anew");
+    assert!(
+        http.has_owner(&http.client, "acme/owned").await,
+        "claimed anew"
+    );
 
     // (a node that takes the call and never answers)
     let deaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2265,7 +2274,7 @@ async fn a_stream_has_an_owner_once_one_claimed_it_and_not_otherwise() {
     let http = open(&serde_json::from_str(&config).unwrap()).unwrap();
     let asked = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        http.has_owner("acme/owned"),
+        http.has_owner(&http.client, "acme/owned"),
     );
     assert_eq!(asked.await, Ok(false), "said within its two seconds");
     drop(node);
@@ -3517,7 +3526,7 @@ async fn an_append_between_a_wait_s_read_and_its_feed_ends_the_wait() {
         let (_, next) = http.read_as(&tenant, stream, "", READ_BYTES).await.unwrap();
         // (the append, between the read and the wait's feed)
         assert_eq!(ask(at, "POST", &path, "acme", b"between").await.0, 200);
-        let from = http.reader(stream, &next).unwrap();
+        let from = http.reader(&tenant, stream, &next).unwrap();
         let started = crate::clock::now();
         let waited =
             Http::wait_past(&http.client, stream, from.cursor(), Duration::from_secs(5)).await;
@@ -3752,7 +3761,9 @@ async fn the_door_s_own_append_is_stored_and_metered_to_no_tenant() {
     door.append_own("_route/acme/0", Bytes::from_static(b"\x0a\x01x"))
         .await
         .unwrap();
-    let mut c = door.reader("_route/acme/0", "").unwrap();
+    let mut c = door
+        .reader(&tenant_of(&door, 0), "_route/acme/0", "")
+        .unwrap();
     let got: Vec<Vec<u8>> = (c.poll(1 << 20).await.unwrap().iter())
         .map(|e| e.payload.to_vec())
         .collect();

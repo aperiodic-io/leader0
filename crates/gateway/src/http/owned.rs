@@ -374,6 +374,7 @@ impl Http {
     /// of the events given, metered as the tenant's read.
     pub async fn owned_read(
         &self,
+        tenant: &Tenant,
         stream: &str,
         epoch: u64,
         from: u64,
@@ -392,7 +393,7 @@ impl Http {
             }
             Err(e) => {
                 drop(h);
-                let floor = self.client.deleted_below(stream).await;
+                let floor = self.client_for(tenant, stream).deleted_below(stream).await;
                 let r = read_refusal(&e, floor, epoch);
                 // (fenced, or held by its node no more: let go of, as a failed append's owner is)
                 if r.0 == StatusCode::CONFLICT {
@@ -542,13 +543,13 @@ impl Http {
     /// too few nodes say within two seconds: the append's own refusal stands.
     // Limitation: a stream of an owned class that no one claimed has no owner, though its nodes
     // take no writer's append either; ask them their class if OTLP is sent to such streams
-    pub async fn has_owner(&self, stream: &str) -> bool {
+    pub async fn has_owner(&self, nodes: &Client, stream: &str) -> bool {
         use futures_util::{StreamExt, stream::FuturesUnordered};
         use leader0_wire::proto::{Control, ControlResp};
         let c = Control::Owned {
             stream: stream.into(),
         };
-        let mesh = self.client.mesh();
+        let mesh = nodes.mesh();
         let asked = async {
             // (its nodes by their ids: one reached by two addresses is asked once)
             let Ok(its) = mesh.nodes_of(stream, 0).await else {

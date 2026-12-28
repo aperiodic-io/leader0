@@ -291,7 +291,8 @@ impl crate::AgentDoor {
         let bytes = rec.to_json();
         drop(rec);
         kept(&stream, &bytes)?;
-        let mut owner = self.task_claim(tenant, &stream).await?;
+        let nodes = self.client_for(tenant, &stream);
+        let mut owner = self.task_claim(tenant, nodes, &stream).await?;
         (self.task_store(tenant, &stream, &mut owner, &bytes)).await?;
         let mut created = fold(&[bytes]).expect("a task").detailed(&id);
         created["resultType"] = json!("task");
@@ -313,7 +314,7 @@ impl crate::AgentDoor {
         if t.gone(now) {
             // (its TTL passed after it ended: deleted by a writer, and expired to anyone)
             if writes_tasks(tenant) {
-                self.client
+                (self.client_for(tenant, &stream))
                     .delete(&stream)
                     .await
                     .map_err(|e| internal(owner_refusal(&e)))?;
@@ -346,7 +347,9 @@ impl crate::AgentDoor {
         // a cancel, a re-drive, an end past the TTL: the newest claim's, read as it stands
         // (the model's `Cancel` and `Redrive`): a claim of a task that has not ended takes it
         // over or ends it, never leaves it (`redrive_takes_over`: it fenced the driver)
-        let mut owner = self.task_claim(tenant, &stream).await.map_err(internal)?;
+        // (the re-driver's: a claim here takes the task over from its driver, `Config::node_tokens`)
+        let redrive = &self.shared.redrive;
+        let mut owner = (self.task_claim(tenant, redrive, &stream).await).map_err(internal)?;
         let held = owner.read(0, RECORDS_BYTES).await;
         let held = held.map_err(|e| internal(owner_refusal(&e)))?;
         let mut all: Vec<Vec<u8>> = held.into_iter().map(|(_, b)| b.to_vec()).collect();
@@ -424,10 +427,15 @@ impl crate::AgentDoor {
 
     /// A claim of task `stream`, at a new epoch: within the tenant's quotas and rate, as a
     /// claim through the door is.
-    async fn task_claim(&self, tenant: &Tenant, stream: &str) -> Result<Owner, Refusal> {
+    async fn task_claim(
+        &self,
+        tenant: &Tenant,
+        nodes: &leader0_client::Client,
+        stream: &str,
+    ) -> Result<Owner, Refusal> {
         self.admit(tenant, stream, leader0_gateway::http::CLAIM_BYTES)
             .await?;
-        self.client.own(stream).await.map_err(|e| owner_refusal(&e))
+        nodes.own(stream).await.map_err(|e| owner_refusal(&e))
     }
 
     /// `rec` appended to task `stream` by `owner`, in the door's room (`task_store`).
@@ -974,6 +982,63 @@ mod model {
         assert_eq!(
             said["error"]["message"], "Failed to retrieve task: Task not found",
             "{said}"
+        );
+    }
+
+    /// Why: with `forward_tokens` a task is created, read and deleted with its tenant's own
+    /// token, and a task whose driver went is taken over and driven again with the re-driver's
+    /// (`node_tokens.redrive`), which the operator scopes on the nodes to the tasks' streams
+    /// alone (hostile: it writes nothing else).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_is_the_tenant_s_and_one_driven_again_the_re_driver_s() {
+        let tokens = json!([{"token": "acme", "prefixes": ["acme/"]},
+                            {"token": "redrive", "prefixes": [format!("acme/{TASKS}")]}]);
+        let node = leader0_gateway::testkit::one_node()
+            .set("tokens", tokens)
+            .set("peer_token", "peers")
+            .start()
+            .await;
+        let (nodes, seen) = leader0_gateway::testkit::seen_by(node.addr()).await;
+        let cfg = json!({
+            "nodes": [nodes], "node_token": "tok", "forward_tokens": true,
+            "node_tokens": {"redrive": "redrive"},
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
+        });
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let (http, _) = leader0_gateway::testkit::open_counted(&cfg, crate::PRODUCTS).unwrap();
+        let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+        let at = at.unwrap();
+        let id = waits(at, "acme/t", 200).await;
+        assert_eq!(ended(at, &id).await["status"], "completed");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["acme".to_string()].into(),
+            "created and read"
+        );
+        // a task left as a driver that went leaves it, written past the door
+        let gone = "00000000000000000000000000000001";
+        let now = leader0_client::now_ms();
+        let rec = Record::Created {
+            tool: "wait".into(),
+            arguments: json!({"stream": "acme/r", "timeout_ms": 200}),
+            at_ms: now - 10,
+            ttl_ms: TTL_MS,
+            until_ms: now - 9,
+        };
+        let mut o = client(&node)
+            .own(&stream_of("acme/", gone).unwrap())
+            .await
+            .unwrap();
+        o.append(&[(0, &rec.to_json())]).await.unwrap();
+        o.told().await;
+        assert_eq!(ended(at, gone).await["status"], "completed");
+        let both = ["acme".to_string(), "redrive".to_string()].into();
+        assert_eq!(*seen.lock().unwrap(), both, "driven again");
+        let mut p = http.shared.redrive.producer("acme/r", "w");
+        p.send(0, b"", b"x");
+        assert!(
+            p.sync().await.is_err(),
+            "the re-driver's token wrote past the tasks"
         );
     }
 

@@ -2134,7 +2134,8 @@ async fn store<R: Record>(
                 }
                 // (a tenant past its rate is told so, and costs the nodes no question)
                 Err(Some(refusal))
-                    if refusal.0 == StatusCode::TOO_MANY_REQUESTS || !door.has_owner(&to).await =>
+                    if refusal.0 == StatusCode::TOO_MANY_REQUESTS
+                        || !door.has_owner(door.client_for(tenant, &to), &to).await =>
                 {
                     return Err(refusal);
                 }
@@ -4948,7 +4949,9 @@ mod model {
     /// The spans a route stream holds, read from its start by the door's reader, each event
     /// decoded as the router decodes it.
     async fn held(door: &Http, stream: &str) -> Vec<Span> {
-        let mut c = door.reader(stream, "").unwrap();
+        let mut c = door
+            .reader(&leader0_gateway::testkit::tenant_of(door, 0), stream, "")
+            .unwrap();
         let mut out = vec![];
         loop {
             let evs = c.poll(1 << 20).await.unwrap();
