@@ -88,7 +88,7 @@ binaries() {
   cat > "$dir/$name/README.md" <<EOF
 # Leader0 $v ($target)
 
-- \`leader0-node\`: Core, the clustered node and its admin CLI
+- \`leader0-node\`: Core, a node of a cell of one or three, and its admin CLI
 - \`leader0-node-single\`: one node and its admin CLI
 
 Linux only, linked against glibc. Getting started: https://github.com/aperiodic-io/leader0#quickstart-a-three-node-docker-cluster

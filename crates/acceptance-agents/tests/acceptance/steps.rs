@@ -360,7 +360,7 @@ pub async fn v1_refused_by_node(w: &mut Mesh, n: u64, stream: String) {
     assert!(e.contains("version 1"), "{e}");
 }
 
-/// The nodes start on the build without the addon, `leader0-node-mesh` beside this one's
+/// The nodes start on the build without the addon, `leader0-node-single` beside this one's
 /// (features/no-agents.feature).
 #[given(regex = r"^nodes of the build without agents$")]
 pub async fn without_agents(w: &mut Mesh) {
@@ -373,20 +373,6 @@ pub async fn restart_on_build(w: &mut Mesh, i: usize, build: String) {
     // (`this`: the suite's node, `node_bin`)
     on_release(w, i, if build == "with" { "this" } else { "previous" });
     w.wait_ready(i).await;
-}
-
-/// `roll` (leader0_acceptance) between the builds: the suite's node (`node_bin`) has the agents,
-/// Core's own beside it has not.
-#[when(
-    regex = r"^(each node in turn|node (\d+)) is restarted on the build (with|without) agents while a writer appends with (\d+) copies$"
-)]
-pub async fn roll_build(w: &mut Mesh, which: String, node: String, build: String, copies: u8) {
-    w.previous = Some(built_node());
-    let release = match build.as_str() {
-        "with" => "this release",
-        _ => "the previous release",
-    };
-    roll(w, which, node, release.into(), copies).await;
 }
 
 #[then(

@@ -429,7 +429,7 @@ cargo_() {
 #   and a timeout of three times theirs (`--baseline=skip`: the coverage run was it);
 # - then the mutants no test ran, and those a group's tests missed, against every test of their
 #   package: a mutant is missed only if the whole suite misses it, as before. A caught mutant is
-#   caught either way. A miss of leader0-{storage,cluster,node} is not run again: nightly.yml,
+#   caught either way. A miss of leader0-{storage,node} is not run again: nightly.yml,
 #   dispatched by hand, runs every mutant of theirs against every test, and a miss against the
 #   whole suite costs it whole (on an earlier change's diff, 33 missed of 151: 3.6 hours more, and the 23 of
 #   them re-run so far were all missed by the whole suite too).

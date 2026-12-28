@@ -1,5 +1,5 @@
 Feature: A node built without the agents' addon refuses their settings and requests, by name
-  Core's node (`leader0-node`) has no extents class, so a config that asks for one is refused,
+  Core's node (`leader0-node-single`) has no extents class, so a config that asks for one is refused,
   by the setting's name, before the node writes anything, and an agent request is refused by
   name: every build decodes it, none without the addon serves it. The two builds share their
   formats: each opens the data directory the other wrote.

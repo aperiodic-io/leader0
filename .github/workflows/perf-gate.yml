@@ -6,7 +6,7 @@ run-name: "${{ github.event.pull_request.draft && 'draft: lint alone' || '' }}"
 on:
   pull_request:
     # (what the measured binaries are built from: scripts/ci-paths.py holds it to that)
-    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cluster/**", "crates/cell/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
+    paths: ["crates/storage/**", "crates/wire/**", "crates/node/**", "crates/object/**", "crates/cell/**", "crates/bench/**", "!crates/*/tests/**", "clients/go/**", "clients/rust/**", "bench/perf-gate/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/perf-gate.yml"]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
@@ -30,8 +30,7 @@ jobs:
   # follows and a catch-up reader, owned healthy appends and cold takeovers, one owned stream
   # against one plain stream (one producer, batches of 100, durable: msg/s and ack p99), more
   # streams than fit in RAM on one node (ack p99), and the
-  # Go SDK's batch path. Catches what instruction counts
-  # (crates/cluster/benches/gate.rs) cannot see: fsync, syscalls, threads, the network. The base's
+  # Go SDK's batch path. It runs the built binaries: fsync, syscalls, threads, the network. The base's
   # binaries are kept per merge base and workflow: the next push with the same base builds only the
   # head's.
   # ponytail: per PR (a PR's caches are its own); main saving each commit's would serve every PR

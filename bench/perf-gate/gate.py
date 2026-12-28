@@ -16,8 +16,7 @@ regression, not a small one: every sample goes to the summary, for a reviewer to
 
   gate.py --base DIR --head DIR [--runs 5] [--threshold 0.15]
 
-The instruction-count gate (crates/cluster/benches/gate.rs) is the precise one; this one catches
-what it cannot see: syscalls, fsync, threads, the network.
+It runs the built binaries, so it sees syscalls, fsync, threads and the network.
 
 DIR holds: leader0-node, leader0-bench (crates/bench), throughput (crates/storage/examples/throughput.rs),
 and go-sdk.test (clients/go's tests, `go test -c`).

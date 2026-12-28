@@ -1,10 +1,10 @@
 //! Golden bytes for the Go client (`clients/go`): batches, frames, control JSON and xxh3 values
 //! as this crate produces them. The Go tests encode the same inputs and must match byte for byte.
 //! Fails when the committed fixture drifts from the Rust encoders; regenerate it with
-//! `LEADER0_WRITE_FIXTURES=1 cargo test -p leader0-cluster --test go_fixtures`.
+//! `LEADER0_WRITE_FIXTURES=1 cargo test -p leader0-wire --test go_fixtures`.
 
 use bytes::{Bytes, BytesMut};
-use leader0_cluster::proto::{
+use leader0_wire::proto::{
     Ack, AckStatus, Batch, BatchCodec, Control, ControlResp, Frame, HOLDERS_PROTOCOL, Hello, Kind,
     LogId, PEER_PROTOCOL, acks_for, encode_acks, encode_append, encode_append_many,
     encode_timed_batches, hex_encode,

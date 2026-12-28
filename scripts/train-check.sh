@@ -10,7 +10,7 @@
 #   merge       a pull request that conflicts with the train before it breaks it
 #   compile     the workspace's every target, and both acceptance suites (`test = false` keeps
 #               them out of `--all-targets`)
-#   lib         the unit, property and model tests of leader0-cluster, leader0-node and every
+#   lib         the unit, property and model tests of leader0-cell, leader0-node and every
 #               other crate the train changes
 #   acceptance  the feature files the train reaches (scripts/acceptance.py reached)
 # What fails is run again on fewer of the pull requests (a bisection), what failed alone, down to
@@ -135,7 +135,7 @@ main() {
   at "${tips[n]}"
   crates=$(cd "$tree" && git diff --name-only "${tips[0]}" HEAD -- 'crates/*' 'clients/*' | cut -d/ -f1,2 | sort -u |
     while read -r d; do if [ -e "$d/Cargo.toml" ]; then name "$d"; fi; done |
-    { cat; printf 'leader0-cluster\nleader0-node\n'; } | grep -vxE 'leader0-(models|acceptance|acceptance-agents)' | sort -u | paste -sd ' ')
+    { cat; printf 'leader0-cell\nleader0-node\n'; } | grep -vxE 'leader0-(models|acceptance|acceptance-agents)' | sort -u | paste -sd ' ')
   mapfile -t reached < <("$here/acceptance.py" reached "${tips[0]}...${tips[n]}" | sed '/^$/d')
 
   for s in compile lib acceptance; do
@@ -177,7 +177,7 @@ test_() {
 echo "$* node=${LEADER0_NODE_BIN:-}" >> "$STUB/ran"
 has() { grep -rqx "$1" crates; }
 case "$1" in
-  metadata) echo '{"name":"leader0-cluster"},{"name":"leader0-node"},{"name":"leader0-a"}' ;;
+  metadata) echo '{"name":"leader0-cell"},{"name":"leader0-node"},{"name":"leader0-a"}' ;;
   check) if has x && has y; then echo "crates/a/f.rs:1:1: error[E0063]: missing field"; exit 1; fi ;;
   nextest)
     if has full; then echo "io: No space left on device (os error 28)"; echo "        FAIL [   0.1s] (1/2) leader0-a a::t"; exit 100; fi
@@ -227,7 +227,7 @@ STUB
   expect "the same, the other way" 1 "train broken by 2: compile: crates/a/f.rs:1:1: error[E0063]: missing field" 4 1 2 3
   expect "two that fail a test together" 1 "train broken by 6: lib: leader0-a a::t" 5 1 6 3
   # (what is run again is the test that failed, alone)
-  [ "$(tail -n 1 "$t/ran" | grep -v leader0-cluster | grep -c -- '-p leader0-a .*package(leader0-a) & test(=a::t)')" = 1 ] || { echo "FAIL the bisection ran more than the test that failed"; cat "$t/ran"; exit 1; }
+  [ "$(tail -n 1 "$t/ran" | grep -v leader0-cell | grep -c -- '-p leader0-a .*package(leader0-a) & test(=a::t)')" = 1 ] || { echo "FAIL the bisection ran more than the test that failed"; cat "$t/ran"; exit 1; }
   expect "two that fail a scenario together" 1 "train broken by 11: acceptance: crates/a/a.feature" 10 11 1
   expect "a tree older than scripts/acceptance.py" 0 "train ok 1 13" 1 13
   grep -q 'scenarios crates/a/a.feature' "$t/ran" || { echo "FAIL no scenario ran on the older tree"; exit 1; }

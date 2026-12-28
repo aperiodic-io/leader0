@@ -26,18 +26,15 @@ SKIP = "not @nightly and not @stress and not @memory and not @disk and not @upgr
 SUITES = {
     "node": (CORE, "leader0-acceptance", [("leader0-node-single", f"(@community or @node) and not @community_build and {SKIP}")]),
     "cluster": (CORE, "leader0-acceptance", [("leader0-node", f"(@core or @cluster) and not @node and {SKIP}")]),
-    "agents": (AGENTS, "leader0-acceptance-agents", [
-        ("leader0-node-single-agents", "not @cluster and not @nightly"),
-        ("leader0-node-core-agents", "@cluster and not @nightly"),
-    ]),
+    "agents": (AGENTS, "leader0-acceptance-agents", [("leader0-node-single-agents", "not @nightly")]),
 }
 BUILDS = {
     "node": ["-p", "leader0-node", "--features", "enterprise,export,test-util", "--bin", "leader0-node-single", "--bin", "leader0-export-compactor"],
     "cluster": ["-p", "leader0-cell", "--bin", "leader0-node"],
-    "agents": ["-p", "leader0-cluster", "--features", "agents", "--bin", "leader0-node-core-agents", "--bin", "leader0-node-mesh"],
+    "agents": ["-p", "leader0-node-agents", "--bin", "leader0-node-single-agents", "-p", "leader0-node", "--features", "leader0-node/enterprise,leader0-node/export,leader0-node/test-util", "--bin", "leader0-node-single"],
 }
 SMOKE = [CORE + "single-node.feature", CORE + "core-cluster.feature"]
-NODES = ("crates/cell/", "crates/storage/", "crates/node/", "crates/wire/", "crates/object/", "crates/cluster/src/", "crates/acceptance/")
+NODES = ("crates/cell/", "crates/storage/", "crates/node/", "crates/wire/", "crates/object/", "crates/acceptance/")
 # Under every scenario, so a change of one reaches them all: what the steps and the nodes talk by
 UNDER = ("crates/wire/src/", "clients/rust/src/")
 # (words of a path that say nothing of what it does)
@@ -174,14 +171,14 @@ def main(args):
 
 def test():
     f = {CORE + "delete.feature": "@delete\nFeature: x\n", CORE + "owned.feature": "@owned\n", CORE + "moves.feature": "@mesh\n",
-         CORE + "single-node.feature": "", AGENTS + "cluster/delete.feature": "", AGENTS + "otlp.feature": "@otlp\n"}
+         CORE + "single-node.feature": "", AGENTS + "delete.feature": "", AGENTS + "otlp.feature": "@otlp\n"}
     names = lambda *c: [x.removeprefix("crates/") for x in reached(c, f)]
     c, a = CORE.removeprefix("crates/"), AGENTS.removeprefix("crates/")
     # a source file reaches the features of its name, in both suites, and a node's crate the smoke
-    assert names("crates/node/src/node/delete.rs") == [a + "cluster/delete.feature", c + "delete.feature", c + "single-node.feature"], names("crates/node/src/node/delete.rs")
+    assert names("crates/node/src/node/delete.rs") == [a + "delete.feature", c + "delete.feature", c + "single-node.feature"], names("crates/node/src/node/delete.rs")
     # a crate's own name counts, a plural is its singular, and a tag is as good as a name
     assert names("crates/otlp/src/lib.rs") == [a + "otlp.feature"]
-    assert names("crates/cluster/src/move.rs") == [c + "moves.feature", c + "single-node.feature"]
+    assert names("crates/node/src/moves.rs") == [c + "moves.feature", c + "single-node.feature"]
     assert c + "moves.feature" in names("crates/acceptance/src/mesh/settled.rs")
     # every scenario goes through the wire's client and the Rust SDK, whatever its name says
     for under in ("crates/wire/src/client.rs", "clients/rust/src/consumer.rs"):
@@ -194,8 +191,8 @@ def test():
     assert len(tags(SUITES["agents"][2][0][1], [AGENTS + "otlp.feature"])) == 1
     # no suite is of a node's crate, so none builds the node it runs against: BUILDS does, for each
     assert set(BUILDS) == set(SUITES)
-    # `leader0-node` is the engine's, and the mesh's is beside the agents' for the build without them
-    assert BUILDS["cluster"][1] == "leader0-cell" and "leader0-node-mesh" in BUILDS["agents"]
+    # `leader0-node` is the engine's, and the single node beside the agents' is the build without them
+    assert BUILDS["cluster"][1] == "leader0-cell" and "leader0-node-single" in BUILDS["agents"]
     # the power cuts run in both suites, and for a change of the log before CI's
     cuts = CORE + "lostwrites.feature"
     assert not any("not @lostwrites" in tags for s in SUITES.values() for _, tags in s[2])
