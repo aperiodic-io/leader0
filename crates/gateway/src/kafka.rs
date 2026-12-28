@@ -16,10 +16,15 @@ pub struct TenantAdmission {
     pub shared: Shared,
 }
 
-/// A tenant's grant at the Kafka door: its topics under its first prefix, with its rights.
-/// None for an open prefix (not ending in `/` or `.`): its topics' streams
-/// (`{prefix}kafka/...`, written with the nodes' token) would be another prefix's.
-fn grant(cfg: &TokenConfig, held: Arc<dyn Held>) -> Option<Grant<Arc<dyn Held>>> {
+/// A tenant's grant at the Kafka door: its topics under its first prefix, with its rights, and
+/// with `Config::forward_tokens` the token or key it signed in with, which its requests reach
+/// the nodes with. None for an open prefix (not ending in `/` or `.`): its topics' streams
+/// (`{prefix}kafka/...`) would be another prefix's.
+fn grant(
+    cfg: &TokenConfig,
+    held: Arc<dyn Held>,
+    token: Option<&str>,
+) -> Option<Grant<Arc<dyn Held>>> {
     let prefix = &cfg.prefixes[0];
     if !prefix.ends_with(['/', '.']) {
         tracing::warn!("kafka: prefix {prefix:?} is open (end it in / or .): not signed in");
@@ -30,6 +35,7 @@ fn grant(cfg: &TokenConfig, held: Arc<dyn Held>) -> Option<Grant<Arc<dyn Held>>>
         read: cfg.read,
         write: cfg.write,
         tenant: held,
+        token: token.map(String::from),
     })
 }
 
@@ -54,11 +60,12 @@ impl Admission for TenantAdmission {
                 found = Some((cfg, held));
             }
         }
+        let forwarded = self.shared.forwards().then_some(token);
         if let Some((cfg, held)) = found {
-            return grant(cfg, held.clone());
+            return grant(cfg, held.clone(), forwarded);
         }
         match self.shared.admit.key(token).await {
-            Ok(g) => g.and_then(|(cfg, held)| grant(&cfg, held)),
+            Ok(g) => g.and_then(|(cfg, held)| grant(&cfg, held, forwarded)),
             Err(e) => {
                 tracing::warn!("kafka: a key no node could say anything of: {e:#}");
                 None
@@ -197,6 +204,35 @@ mod props {
             if !toks.contains(&other) {
                 prop_assert!(rt.block_on(door.sign_in(&other)).is_none());
                 prop_assert!(rt.block_on(door.recheck(&other)).is_none());
+            }
+        }
+
+        /// Why: with `forward_tokens` a Kafka client's requests reach the nodes with the token
+        /// or key it signed in with (`Grant::token`), so the nodes check, count and limit it
+        /// themselves, as at the other doors; without, with the gateway's `node_token`.
+        #[test]
+        fn a_grant_names_the_token_it_signed_in_with_when_forwarding(
+            forward in any::<bool>(),
+            tenant in "[a-z]{1,8}",
+            secret in "[a-z0-9]{8,16}",
+        ) {
+            let counted = Counted::new();
+            let cfg = serde_json::json!({
+                "listen_kafka": "127.0.0.1:0", "forward_tokens": forward,
+                "nodes": ["tcp://127.0.0.1:1"], "node_token": "nodes",
+                "tokens": [{"token": "tok", "prefixes": ["acme/"]}],
+            });
+            let cfg: crate::Config = serde_json::from_value(cfg).unwrap();
+            let shared = Shared::open(&cfg, |_| counted.clone() as Arc<dyn Admit>).unwrap();
+            let door = TenantAdmission { shared };
+            let key = format!("pk_{tenant}_k1_{secret}");
+            counted.grant(&key, &format!("{tenant}/"), Room::None);
+            let rt = rt();
+            for t in ["tok", key.as_str()] {
+                let token = rt.block_on(door.sign_in(t)).unwrap().token;
+                prop_assert_eq!(token, forward.then(|| t.to_string()));
+                let token = rt.block_on(door.recheck(t)).unwrap().token;
+                prop_assert_eq!(token, forward.then(|| t.to_string()));
             }
         }
 

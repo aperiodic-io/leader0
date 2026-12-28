@@ -3,48 +3,12 @@
 //! keeps the token of each connection's hello.
 #![allow(clippy::unwrap_used)]
 
-use crate::testkit::{ask_with, one_node};
+use crate::testkit::{ask_with, one_node, seen_by};
 use crate::{Config, DEFAULT_ADMIT, NO_PRODUCTS};
-use bytes::BytesMut;
-use leader0_wire::proto::Hello;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
-
-/// The tokens the node behind the relay was presented, one a connection.
-type Seen = Arc<Mutex<BTreeSet<String>>>;
-
-/// A relay to `node`, as a gateway's `nodes` names it, and the tokens its connections' hellos
-/// presented.
-async fn seen_by(node: SocketAddr) -> (String, Seen) {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = format!("tcp://{}", l.local_addr().unwrap());
-    let seen = Seen::default();
-    let keep = seen.clone();
-    tokio::spawn(async move {
-        while let Ok((mut from, _)) = l.accept().await {
-            let seen = keep.clone();
-            tokio::spawn(async move {
-                let mut buf = BytesMut::new();
-                let read = leader0_wire::rpc::read_frame(&mut from, &mut buf).await;
-                let Ok(Some(hello)) = read else { return };
-                let h: Hello = serde_json::from_slice(&hello.body).unwrap();
-                seen.lock().insert(h.token);
-                let mut to = TcpStream::connect(node).await.unwrap();
-                let mut out = BytesMut::new();
-                hello.encode_into(&mut out);
-                out.extend_from_slice(&buf);
-                to.write_all(&out).await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
-            });
-        }
-    });
-    (at, seen)
-}
 
 fn set(tokens: &[&str]) -> BTreeSet<String> {
     tokens.iter().map(|t| t.to_string()).collect()
@@ -113,7 +77,7 @@ async fn with_forward_tokens_the_nodes_see_each_tenant_s_own_token_and_without_t
             true => set(&["acme", "bolt"]),
             false => set(&["tok"]),
         };
-        assert_eq!(*seen.lock(), want, "forward_tokens {forward}");
+        assert_eq!(*seen.lock().unwrap(), want, "forward_tokens {forward}");
     }
 }
 
@@ -184,13 +148,11 @@ async fn each_job_reaches_the_nodes_with_its_own_token() {
         shared.redrive.streams("bolt/").await.is_err(),
         "the re-driver's token listed bolt/"
     );
-    assert_eq!(*seen.lock(), set(&["router", "shares", "redrive", "tok"]));
+    assert_eq!(*seen.lock().unwrap(), set(&["router", "shares", "redrive", "tok"]));
 }
 
 /// Why: a token of `node_tokens` is held to `node_token`'s rules: none is empty, and none is
-/// a tenant's (a tenant presenting it would be the job). And the Kafka door, which reaches the
-/// nodes with `node_token` alone, is refused beside `forward_tokens` rather than let its
-/// tenants past the nodes' count.
+/// a tenant's (a tenant presenting it would be the job).
 #[test]
 fn a_config_whose_node_tokens_would_not_confine_a_job_is_refused() {
     let refused = |more: Value, why: &str| {
@@ -211,7 +173,11 @@ fn a_config_whose_node_tokens_would_not_confine_a_job_is_refused() {
         );
     }
     let kafka = json!({"forward_tokens": true, "listen_kafka": "127.0.0.1:0"});
-    refused(kafka, "forward_tokens");
+    let cfg = config("tcp://127.0.0.1:1", kafka);
+    assert!(
+        crate::doors(&cfg, DEFAULT_ADMIT, NO_PRODUCTS).is_ok(),
+        "and the Kafka door"
+    );
     let cfg = config("tcp://127.0.0.1:1", json!({"node_tokens": {"shares": "s"}}));
     assert!(crate::doors(&cfg, DEFAULT_ADMIT, NO_PRODUCTS).is_ok());
 }
