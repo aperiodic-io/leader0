@@ -22,12 +22,12 @@ const USAGE: &str = "leader0-cell init --dir D [--nodes 3 | --hosts a,b,c] [--ba
 leader0-cell serve --config F\n\
 leader0-cell check --config F  (this node stopped: whether this build reads its files; serves nothing)\n\
 leader0-cell form --config F   (this node stopped, the others' disks lost: its disk alone is the cell)\n\
-leader0-cell status|streams|owner|stored|read|demo|repair|scrub --cluster F (as leader0-node's)\n\
+leader0-cell status|streams|owner|stored|read|demo|repair|scrub|suspend|resume --cluster F (as leader0-node's)\n\
 leader0-cell restore --config F --cluster F (--leave T [--leave T]... | --no-moves) [--keep T]... [--missing-start]\n\
 (the bucket of the node config F, into the empty cell of the cluster F)";
 
 /// Today's commands that only ask a node over the wire: today's code runs them.
-const ASKS: [&str; 9] = [
+const ASKS: [&str; 11] = [
     "status",
     "streams",
     "owner",
@@ -36,6 +36,8 @@ const ASKS: [&str; 9] = [
     "demo",
     "repair",
     "scrub",
+    "suspend",
+    "resume",
     "--version",
 ];
 

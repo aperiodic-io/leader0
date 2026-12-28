@@ -1,14 +1,16 @@
 //! What an edition keeps beside the streams: a state made by ops of the one log (`op::Kind::Command`),
 //! as the table is, so every node that applied the same entries holds the same. An
-//! edition's is its tenants, their keys and classes; Core has none. The engine knows only its bytes.
+//! edition's is its tenants, their keys and classes; Core's is the prefixes an operator suspended
+//! (`Command::Suspend`), by the mesh's own rules (`StateOf`). The engine knows only its bytes.
 //!
 //! A node of a build with none stops at such an op, by name (`halt` of the Editions model in
 //! leader0's crates/models/src/editions.rs): it would hold another state than its peers.
 use crate::op::Kind;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use bytes::Bytes;
+use leader0_cluster::control::{NoTenants, StateOf};
 use leader0_node::node::NodeConfig;
-use leader0_wire::control::{Command, Scope, Suspension};
+use leader0_wire::control::{Command, Level, Scope, Suspension};
 use leader0_wire::keys::Presented;
 use leader0_wire::proto::{Control, ControlResp};
 use serde::{Deserialize, Serialize};
@@ -216,27 +218,73 @@ pub fn load(b: &[u8]) -> Result<Box<dyn State>> {
 fn load_of(l: Option<&Load>, b: &[u8]) -> Result<Box<dyn State>> {
     match l {
         Some(l) => l(b),
-        None => {
-            ensure!(b.is_empty(), "{NOT_HERE}");
-            Ok(Box::new(Nothing))
-        }
+        None => Ok(Box::new(Core(match b.is_empty() {
+            true => Default::default(),
+            // (the mesh's format of a state, which refuses one that holds tenants)
+            false => StateOf::load(b).map_err(|e| anyhow::anyhow!("{NOT_HERE} ({e})"))?,
+        }))),
     }
+}
+
+/// Core's state as a node of its build loads it, whatever the tests of the process set.
+#[cfg(test)]
+pub(crate) fn core_state(b: &[u8]) -> Result<Box<dyn State>> {
+    load_of(None, b)
 }
 
 const NOT_HERE: &str = "the cell holds what this build does not serve (its tenants): start the \
                         build of the edition that its other nodes run";
 
-struct Nothing;
+/// Core's: what an operator suspended, and no tenants.
+struct Core(StateOf<NoTenants>);
 
-impl State for Nothing {
-    fn apply(&mut self, _: &[u8], _: (u64, u64)) -> Result<Result<(), String>> {
-        anyhow::bail!("{NOT_HERE}")
+/// Why a client's write or read of a suspended stream is refused.
+const SUSPENDED: &str = "the stream is suspended: ask again later";
+
+/// `command` if it suspends or resumes: the one command that Core's build serves.
+fn suspension_of(command: &[u8]) -> Option<Command> {
+    let c = serde_json::from_slice(command).ok()?;
+    matches!(c, Command::Suspend { .. }).then_some(c)
+}
+
+impl State for Core {
+    fn apply(&mut self, c: &[u8], _: (u64, u64)) -> Result<Result<(), String>> {
+        let c = suspension_of(c).context(NOT_HERE)?;
+        Ok(self.0.apply(&c).map_err(String::from))
     }
     fn save(&self) -> Vec<u8> {
-        vec![]
+        // (nothing, of one that never suspended: a build before reads it)
+        match self.0 == StateOf::default() {
+            true => vec![],
+            false => self.0.encode(),
+        }
     }
     fn any(&self) -> &dyn Any {
         self
+    }
+    fn suspension(&self, prefix: &str) -> Option<Suspension> {
+        self.0.suspension(prefix)
+    }
+    fn suspended(&self) -> Vec<String> {
+        self.0.suspended_prefixes().cloned().collect()
+    }
+    fn suspends(&self, command: &[u8]) -> Vec<String> {
+        match suspension_of(command) {
+            Some(Command::Suspend { prefixes, .. }) => prefixes,
+            _ => vec![],
+        }
+    }
+    fn carry(&mut self, held: &[(String, Suspension)]) -> bool {
+        self.0.carry(held)
+    }
+    fn refuses(&self, stream: &str, _: Kind, cell: bool) -> Option<No> {
+        let why = SUSPENDED;
+        let on = !cell && self.0.suspended(stream).is_some();
+        on.then_some(No { why, again: true })
+    }
+    fn hides(&self, stream: &str) -> Option<&'static str> {
+        let level = self.0.suspended(stream)?.level;
+        (level == Some(Level::Reads)).then_some(SUSPENDED)
     }
 }
 
@@ -249,26 +297,122 @@ impl Default for Box<dyn State> {
 #[cfg(test)]
 pub mod model {
     use super::*;
+    use anyhow::ensure;
     use leader0_wire::proto::{Batch, LogId};
+    use proptest::prelude::*;
     use std::collections::BTreeMap;
-
-    /// Why: an edition that suspends nothing has nothing to move, and must say so to a mover that has.
-    #[test]
-    fn an_edition_without_suspensions_carries_none() {
-        let mut t = Nothing;
-        assert!(t.suspended().is_empty() && t.suspends(b"x").is_empty());
-        assert!(t.carry(&[]));
-        let held = Suspension {
-            token: 1,
-            level: None,
-        };
-        assert!(!t.carry(&[("a/".into(), held)]));
-    }
 
     /// Why: an archive of a cell whose edition has no tenants names none as deleted.
     #[test]
     fn a_build_with_no_edition_has_deleted_no_tenant() {
-        assert!(Nothing.deleted().is_empty() && Nothing.tenants().is_empty());
+        let t = load_of(None, b"").unwrap();
+        assert!(t.deleted().is_empty() && t.tenants().is_empty());
+    }
+
+    /// What Core's state has of each prefix ever suspended: the run's token and what it left.
+    type Held = BTreeMap<String, (u64, Option<Level>)>;
+    /// A prefix, what it had, and the level a command would leave it at.
+    type Change = (String, Option<(u64, Option<Level>)>, Option<Level>);
+
+    /// `Command::Suspend` against `Held`, by the rules of the Suspend model (`token`, `as_it_is`).
+    fn suspend(held: &mut Held, of: &[&str], level: Option<Level>, token: u64, take: bool) -> bool {
+        let named = |p: &&str| !p.is_empty() && !"__".starts_with(p) && !p.starts_with("__");
+        if of.is_empty() || !of.iter().all(named) {
+            return false;
+        }
+        let new: Vec<Change> = (of.iter())
+            .map(|p| {
+                let was = held.get(*p).copied();
+                let on = was.is_some_and(|w| w.1.is_some());
+                (p.to_string(), was, level.filter(|_| !take || on))
+            })
+            .collect();
+        // (a later run's, or this one's that is not onward: writes, reads, lifted)
+        let late = |(_, was, new): &Change| {
+            was.is_some_and(|(t, l)| {
+                let onward = l.is_some() && (new.is_none() || l <= *new);
+                t > token || (t == token && l != *new && !onward)
+            })
+        };
+        if new.iter().any(late) {
+            return false;
+        }
+        held.extend(new.into_iter().map(|(p, _, l)| (p, (token, l))));
+        true
+    }
+
+    fn prefix() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["a/", "a/b/", "b/", "a", "", "_", "__x"])
+    }
+
+    fn level() -> impl Strategy<Value = Option<Level>> {
+        prop::sample::select(vec![None, Some(Level::Writes), Some(Level::Reads)])
+    }
+
+    proptest! {
+        /// Why: what a node of Core's build refuses and hides is what an operator takes to stand
+        /// still while the prefix is copied: after every command, and again as a snapshot has it.
+        #[test]
+        fn core_suspends_what_it_was_told_to(steps in prop::collection::vec(
+            (prop::collection::vec(prefix(), 0..3), level(), 0..4u64, any::<bool>(), any::<bool>()),
+            0..24,
+        )) {
+            let mut state = load_of(None, b"").unwrap();
+            let mut held = Held::new();
+            prop_assert!(state.suspends(b"x").is_empty());
+            for (of, level, token, take, carried) in steps {
+                if carried {
+                    // (as another cell had them, whatever this one has)
+                    let as_there: Vec<_> = (of.iter().filter(|p| !p.is_empty()))
+                        .map(|p| (p.to_string(), Suspension { token, level }))
+                        .collect();
+                    prop_assert!(state.carry(&as_there));
+                    held.extend(as_there.into_iter().map(|(p, s)| (p, (s.token, s.level))));
+                } else {
+                    let prefixes: Vec<String> = of.iter().map(|p| p.to_string()).collect();
+                    let c = Command::Suspend { prefixes: prefixes.clone(), level, token, take };
+                    let c = serde_json::to_vec(&c).unwrap();
+                    prop_assert_eq!(state.suspends(&c), prefixes);
+                    let took = suspend(&mut held, &of, level, token, take);
+                    prop_assert_eq!(state.apply(&c, (1, 1)).unwrap().is_ok(), took);
+                }
+                let again = load_of(None, &state.save()).unwrap();
+                for state in [&state, &again] {
+                    let on: Vec<_> = (held.iter().filter(|h| h.1.1.is_some()))
+                        .map(|h| h.0.clone())
+                        .collect();
+                    prop_assert_eq!(state.suspended(), on);
+                    for (p, &(token, level)) in &held {
+                        prop_assert_eq!(state.suspension(p), Some(Suspension { token, level }));
+                    }
+                    for s in ["a/s", "a/b/s", "b/s", "c"] {
+                        let most = (held.iter().filter(|h| s.starts_with(h.0.as_str())))
+                            .filter_map(|h| h.1.1)
+                            .max();
+                        let no = state.refuses(s, Kind::Append, false);
+                        prop_assert_eq!(no.map(|n| n.again), most.map(|_| true), "{}", s);
+                        // (the cell's own writes are no client's)
+                        prop_assert_eq!(state.refuses(s, Kind::Append, true), None);
+                        let hidden = state.hides(s).is_some();
+                        prop_assert_eq!(hidden, most == Some(Level::Reads), "{}", s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Why: a node takes so many prefixes: one that dropped some of what a move brought, and said
+    /// nothing, would let in whom the operator stopped.
+    #[test]
+    fn core_carries_no_more_than_it_takes() {
+        let mut state = load_of(None, b"").unwrap();
+        let held = Suspension {
+            token: 1,
+            level: Some(Level::Writes),
+        };
+        let many: Vec<_> = (0..5000).map(|i| (format!("t{i}/"), held)).collect();
+        assert!(!state.carry(&many));
+        assert!(state.save().is_empty() && state.suspended().is_empty());
     }
 
     /// An edition of the tests: names, each taken once, with the entry that took it and how often it
@@ -457,7 +601,7 @@ pub mod model {
     #[test]
     fn a_build_with_no_edition_stops_at_what_it_does_not_serve() {
         let mut none = load_of(None, b"").unwrap();
-        assert!(none.save().is_empty() && none.any().is::<Nothing>());
+        assert!(none.save().is_empty());
         let e = none.apply(b"x", (1, 1)).unwrap_err().to_string();
         assert!(e.contains("does not serve"), "{e}");
         let k = Presented::of("t", "k", [0; 32]).unwrap();

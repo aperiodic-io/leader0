@@ -497,13 +497,30 @@ impl<T: Tenancy> StateOf<T> {
             let level = of(p);
             (p.clone(), Suspension { token, level })
         }));
+        match self.keep(suspended) {
+            true => Ok(()),
+            false => Err("too many prefixes were suspended"),
+        }
+    }
+
+    /// Has these prefixes suspended or lifted as another state had them, whatever this one has of
+    /// them, tokens too: a cell that a tenant moves to, or that is restored (the CellHeld model).
+    /// Whether all are now: a state takes so many.
+    pub fn carry(&mut self, held: &[(String, Suspension)]) -> bool {
+        let mut suspended = self.suspended.clone();
+        suspended.extend(held.iter().cloned());
+        self.keep(suspended)
+    }
+
+    /// Takes `suspended` for the prefixes' suspensions, if the state holds that many.
+    fn keep(&mut self, suspended: BTreeMap<String, Suspension>) -> bool {
         let grows = suspended.len() > self.suspended.len();
         let was = std::mem::replace(&mut self.suspended, suspended);
-        if grows && (self.suspended.len() > PREFIXES || self.bytes() > MAX_STATE_BYTES) {
+        let over = grows && (self.suspended.len() > PREFIXES || self.bytes() > MAX_STATE_BYTES);
+        if over {
             self.suspended = was;
-            return Err("too many prefixes were suspended");
         }
-        Ok(())
+        !over
     }
 
     /// The suspension of `prefix`, if it ever had one.

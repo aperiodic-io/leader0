@@ -6399,6 +6399,104 @@ fn a_feed_ends_with_the_entry_that_hides_its_stream() {
     assert_eq!(n.core.watched.iter().collect::<Vec<_>>(), [&b]);
 }
 
+/// Why: an operator copies a prefix once every node says it is quiet. Core's build, which has no
+/// edition, takes the command and says so, stops the prefix's writes (with its reads, its feeds
+/// too), keeps others going, and takes them again once that is lifted.
+#[test]
+fn a_node_of_core_suspends_a_prefix_and_resumes_it() {
+    use leader0_wire::control::Level;
+    // (the mesh's `control` is taken: a cell's control plane is its log)
+    let mut cfg = NodeConfig::single(0, "", PathBuf::new(), "own".into());
+    (cfg.control, cfg.retention_ms, cfg.target_copies) = (true, Some(1000), 1);
+    crate::node::check(&cfg).unwrap();
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    until("it leads", || {
+        n.turn().unwrap();
+        n.caught && n.core.leads()
+    });
+    // (the other tests of this process may have set theirs)
+    n.core.table.edition = crate::edition::core_state(b"").unwrap();
+    let append = |n: &mut Node, to: &mut To, stream: &str, first: u64| {
+        let b = encode_append(1, &batch(&log(stream, "w", 1), first, 1, 0));
+        Ack::decode(asked_of(n, to, t, Kind::Append, &b).body)
+            .unwrap()
+            .status
+    };
+    let ask = |n: &mut Node, to: &mut To, c: Control| {
+        // (a command is answered once its entry is applied)
+        let logged = matches!(c, Control::Suspend { .. });
+        let was = n.core.applied;
+        let body = serde_json::to_vec(&c).unwrap();
+        n.frame(t, Frame::new(Kind::Control, 7, body.into()));
+        until("it is answered", || {
+            n.turn().unwrap();
+            (!logged || n.core.applied > was) && n.conns[&t].wire.queued == 0
+        });
+        ControlResp::decode(&to.frame().unwrap().body).unwrap()
+    };
+    let suspend = |level, token| Control::Suspend {
+        prefixes: vec!["a/".into()],
+        level,
+        token,
+        take: false,
+    };
+    let quiet = |token| Control::Suspension {
+        prefix: "a/".into(),
+        token,
+    };
+    let is_quiet = |r: ControlResp| {
+        matches!(
+            r,
+            ControlResp::Suspension {
+                quiet: true,
+                node: 0,
+                ..
+            }
+        )
+    };
+    assert_eq!(append(&mut n, &mut to, "a/s", 0), AckStatus::Ok);
+    assert!(!is_quiet(ask(&mut n, &mut to, quiet(1))));
+    let taken = |r: ControlResp| matches!(r, ControlResp::Suspended { refused: None });
+    assert!(taken(ask(&mut n, &mut to, suspend(Some(Level::Writes), 2))));
+    assert!(is_quiet(ask(&mut n, &mut to, quiet(2))));
+    assert_eq!(append(&mut n, &mut to, "a/s", 1), AckStatus::Unknown);
+    assert_eq!(append(&mut n, &mut to, "b/s", 0), AckStatus::Ok);
+    // (a run that died, whose command arrives late)
+    let late = ask(&mut n, &mut to, suspend(None, 1));
+    assert!(matches!(late, ControlResp::Suspended { refused: Some(_) }));
+
+    let feed = serde_json::json!({"stream": "a/s", "cursor": []});
+    n.frame(
+        t,
+        Frame::new(
+            Kind::Subscribe,
+            8,
+            serde_json::to_vec(&feed).unwrap().into(),
+        ),
+    );
+    until("the feed begins", || {
+        n.turn().unwrap();
+        !n.feeds.is_empty()
+    });
+    let c = serde_json::to_vec(&suspend(Some(Level::Reads), 3)).unwrap();
+    n.frame(t, Frame::new(Kind::Control, 9, c.into()));
+    until("the feed ends", || {
+        n.turn().unwrap();
+        n.feeds.is_empty() && n.inflight == 0 && n.conns[&t].wire.queued == 0
+    });
+    let end = loop {
+        let f = to.frame().unwrap();
+        if f.req_id == 8 && f.kind == Kind::Error {
+            break String::from_utf8(f.body.to_vec()).unwrap();
+        }
+    };
+    assert!(end.contains("is suspended"), "{end}");
+    while to.frame().unwrap().req_id != 9 {}
+
+    assert!(taken(ask(&mut n, &mut to, suspend(None, 4))));
+    assert_eq!(append(&mut n, &mut to, "a/s", 1), AckStatus::Ok);
+}
+
 /// Why: a deleted tenant's data reads out to nobody, the operator's token too, and a feed that began before
 /// is told so and ends, or its reader waits for ever; the connection's other feeds go on. A write that
 /// is refused for now is one to send again, and one refused for good is not.

@@ -3786,6 +3786,12 @@ snapshot, against a map); `suspend::model` (a drain against a list of the reques
 one under way, an open feed); `consensus::model`
 (`a_wiped_node_that_rejoined_admits_nothing_until_it_has_a_copy`, failed first); `features/suspend.feature` on three nodes.
 
+**A cell (`crates/cell`).** Its suspensions are ops of its one log, ruled by `StateOf::suspend`, so a write
+is before one or refused: `by_token`, `every` and `as_it_is` hold as above, `drained`, `disk`, `wiped` and
+`until_copy` have nothing to keep. Core's state there: `edition::model::core_suspends_what_it_was_told_to`
+(against a map, a move's `carry` and the snapshot too; failed first), and
+`node::model_node::a_node_of_core_suspends_a_prefix_and_resumes_it`.
+
 Not verified: that every way into a node goes through `admit` (read, and one test per kind of
 request), and a batch answered `Unknown` that repair completes after, which the model leaves out
 (its writer was not told that it is stored). A first start is told from a cluster that lost most

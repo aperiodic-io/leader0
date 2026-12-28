@@ -1334,7 +1334,7 @@ impl Node {
                 level,
                 token,
                 take,
-            } if crate::edition::is_set() => {
+            } => {
                 let command = Command::Suspend {
                     prefixes,
                     level,
@@ -1793,7 +1793,7 @@ impl Node {
             }
             // (writes are ordered by the log: a node that has applied it takes none from before it, and
             // answers each it did before this)
-            Control::Suspension { prefix, token } if crate::edition::is_set() => {
+            Control::Suspension { prefix, token } => {
                 let now = t.edition.suspension(&prefix);
                 let quiet = now.is_some_and(|s| s.token == token && s.level.is_some());
                 let node = self.cfg.id;
