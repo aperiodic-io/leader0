@@ -2997,6 +2997,13 @@ fn a_refused_directory_is_named_for_what_it_is() {
     )
     .unwrap();
     assert!(says(&cfg).contains("0.10 or before"), "{}", says(&cfg));
+    // (nothing copies into a cell yet: the operator is told to keep what runs, not to copy)
+    assert!(
+        says(&cfg).contains("keep the 0.10 cluster"),
+        "{}",
+        says(&cfg)
+    );
+    assert!(!says(&cfg).contains("Copy it"), "{}", says(&cfg));
     for damaged in [&b""[..], b"PCMF\xe8\x03\0\0 and so on"] {
         std::fs::write(log.join("MANIFEST"), damaged).unwrap();
         let e = says(&cfg);
