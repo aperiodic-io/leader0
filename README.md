@@ -36,6 +36,12 @@ live scaling, automatic peer repair, retention, compaction, TLS, Prometheus metr
 graceful drains. See the [guarantee documentation](https://leader0.com/docs/reference/guarantees)
 for the exact contract and its limits.
 
+**Not built yet** in the cell engine ([docs/proposals/cell.md](docs/proposals/cell.md#not-built-yet)):
+compacted streams, write caching, a cap on writer logs, `copy` into it, a one-node file backup, fair
+group filling between prefixes, `delete_within_ms`, a key for each node, tiered streams, and an
+upload limit and separate packs for the object store. Their acceptance scenarios are removed, and
+they come back with the features.
+
 ## Quickstart: a three-node Docker cluster
 
 You will start a real cluster from the published container image, write and read events, kill a

@@ -107,26 +107,6 @@ Feature: A single node keeps the promises a cluster keeps
     When node 0 is killed and restarted
     Then every acknowledged batch is readable from node 0
 
-  # Every tenant of a node shares its log and its group commit. The streams under a name's first
-  # part (`acme/...`) are one tenant's, and the groups are filled a tenant at a time, a share of
-  # bytes each: a tenant with more queued than a group holds waits for its own backlog, and the
-  # tenant beside it does not. A node's log, not a cluster's: a node passes an append on to the
-  # stream's nodes over its one connection to each, first come first served, so on three nodes a
-  # small writer's append waits behind a neighbour's frames there (and a client's hedges to the
-  # other nodes hid it: spec/README.md, Not verified).
-  # (a retention bound: on a tmpfs the writers fill the ~1,336 segments a log's manifest holds,
-  # 1.3 GiB of 1 MiB segments, within the 4 s, and the node then refuses new writes. 160
-  # writers of 100 KiB, each on a connection of its own: 16 MiB queued, more than a group
-  # holds. Counted, not timed: while the small writer waits, how many of the neighbour's
-  # appends are acknowledged, fewer than the neighbour's writers if it is not behind their
-  # backlog. @disk: on a disk, whose fsyncs make the log the bottleneck; on a tmpfs a runner
-  # short of CPU is bound by its intake, where no tenant has turns)
-  @fair @disk
-  Scenario: A small writer is acknowledged ahead of a neighbour's backlog of several groups
-    Given a 1-node cluster with 1 MiB segments and 256 MiB retention
-    When 160 writers append batches of 100 KiB under "big/" through node 0 for 4 seconds, beside one writer of 500 bytes under "small/"
-    Then the writer under "small/" was acknowledged ahead of the backlog of the writers under "big/"
-
   @metrics
   Scenario: Readers of a class's streams are one series, however many sessions there are
     Given a 1-node cluster with 1 MiB segments, where stream "acme/*" retains 2 MiB

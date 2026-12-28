@@ -31,28 +31,6 @@ Feature: Key-based dedup is the operator's choice
     When writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
     Then stream "raw" holds 1 event on node 0
 
-  # A copy keeps when it was appended: the rewrite leaves old batches in the log after the id, a
-  # segment of them and more, and the restart reads the window back from before them.
-  @community
-  Scenario: A delete's rewrite of old batches past a dedup key's hides it from no restart within the window
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    When the operator sets "dedup_window_ms" to 20000 in node 0's config
-    And the operator sets "delete_within_ms" to 2000 in node 0's config
-    And the operator sets "retention_interval_ms" to 500 in node 0's config
-    And node 0 is killed and restarted
-    And a writer appends 5 batches of 1000 bytes to stream "gone" with 1 copy
-    And a writer appends 30 batches of 100000 bytes to stream "kept" with 1 copy
-    And a writer appends 5 batches of 1000 bytes to stream "gone" with 1 copy
-    And a writer appends 20 batches of 100000 bytes to stream "other" with 1 copy
-    And 21 seconds pass
-    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And stream "gone" is deleted through node 0
-    And within 10 seconds node 0 has copied 30 batches or more past a delete
-    And node 0 is killed and restarted
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its first node
-    Then stream "raw" holds 1 event on node 0
-
   # an earlier change (crates/models/src/dedup_read.rs): dedup at the write path is each node's, and best
   # effort. A producer whose append timed out at the stream's first node (here frozen) sends it to
   # the next, which may not hold the other writer's copy yet (it was away): the log holds the id
@@ -157,31 +135,6 @@ Feature: Key-based dedup is the operator's choice
     When the first node of stream "raw" is started and has heard its peers
     Then a consumer of reader group "g" that reads the first node of stream "raw" first delivers "a" alone, and commits
     And a consumer of reader group "g" that reads the first node of stream "raw" first delivers nothing, and commits
-
-  @node
-  Scenario: A consumer reads every put of a compacted stream's key, on a node with a dedup window
-    Given a 1-node cluster with 4 MiB segments, where stream "state" is compacted, where the nodes keep a dedup window
-    When the SDK puts key 0 = 10 to stream "state"
-    And the SDK puts key 0 = 20 to stream "state"
-    Then two consumers of stream "state" each deliver 2 events
-    And the SDK reads the newest values of stream "state" as 0 = 20
-
-  @archive
-  @cluster
-  Scenario: The archive holds every put of a compacted stream's key, and a restore gives back the newest
-    Given a 3-node cluster with 4 MiB segments, where stream "state" is compacted, archived every second to a directory
-    When the operator sets "dedup_window_ms" to 300000 in node 0's config
-    And the operator sets "dedup_window_ms" to 300000 in node 1's config
-    And the operator sets "dedup_window_ms" to 300000 in node 2's config
-    And node 0 is killed and restarted
-    And node 1 is killed and restarted
-    And node 2 is killed and restarted
-    And the SDK puts key 0 = 10 to stream "state"
-    And the SDK puts key 0 = 20 to stream "state"
-    And repair has run on every node
-    Then within 30 seconds every node's metrics say the archive holds all it is to archive
-    When the cluster is lost, and its streams are restored into an empty one from the archive
-    Then the SDK reads the newest values of stream "state" as 0 = 20
 
   # an earlier change's review: a consumer's dedup window goes by when the nodes took each batch, not its own
   # clock. One restarted from a cursor that lags by more than the window reads back the window

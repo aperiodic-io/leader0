@@ -166,7 +166,7 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
    node accepting it is refused (`Rejected`, logged); a log the stream holds, a retry, a
    peer's copy and repair are never refused, so nothing acknowledged is dropped. Each node
    counts what it accepts, so a node may hold up to the cap from each node a stream's
-   writers append through (`features/writer-logs.feature`).
+   writers append through.
 9. **A gap in a writer log** made every live feed of its stream hold what followed, whole:
    8 writers that wrote 240 MB behind gaps and 4 feeds took a node to 987 MiB. *Fixed*: a feed
    holds the sequences and reads the batches from the log as it sends them. *Bounded*: a feed

@@ -56,21 +56,3 @@ Feature: A node sent SIGTERM drains before it exits
     And node 2's fsync fails
     And a writer appends 2 batches of 1000 bytes to stream "session-2" with 2 copies
     Then node 2 exits with status 70 within 10 seconds
-
-  @cluster
-  Scenario: A node whose fsync fails while a client holds its drain exits 70 at the deadline
-    A storage fault during the drain is the fault it is at any other time: the node exits
-    70, and recovers at its next start. Here it is the deferred fsync of a write it cached.
-    (No retention pass meanwhile: its checkpoint syncs the log, and one between the last
-    write and the fault left nothing for the fault to fail, the node exiting 0 on CI.)
-    Given a filesystem that can fail an fsync
-    And nodes that acknowledge a write up to 6000 ms before its fsync
-    And a 3-node cluster with 64 MiB segments
-    And node 2's config runs retention every 600000 ms
-    And node 2's config gives a drain at most 12000 ms
-    When a writer appends 40 batches of 100000 bytes to stream "session-1" with 3 copies
-    And a client asks node 2 for stream "session-1" 50 times, and reads none of the answers
-    And a writer appends 2 batches of 1000 bytes to stream "session-2" with 3 copies
-    And node 2 is sent SIGTERM
-    And node 2's fsync fails
-    Then node 2 exits with status 70 within 20 seconds

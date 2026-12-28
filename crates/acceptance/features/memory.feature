@@ -218,23 +218,6 @@ Feature: A node stays within its memory, whatever is asked of it
     And 10 seconds pass
     Then no node was killed or exited, every node answers, and no node's memory passed 768 MiB
 
-  @stress @community
-  Scenario: Dedup ids on many streams, a compacted stream of many keys, many reader groups
-    Expected (not bounds: findings 10 and 11, and dedup's row): each of these is in RAM by
-    design and grows with what clients send; the node survives them at this size, the answer
-    with every key and a restart included.
-    Given a 1-node cluster of nodes limited to 2048 MiB of memory each, with 8 MiB segments and:
-      | dedup_window_ms | 300000 |
-      | hot_streams_bytes | 16777216                       |
-      | compacted_stream_bytes_max | 268435456              |
-      | streams           | {"state": {"compacted": true}} |
-    When 100000 streams named "d/" each get 20 events with dedup ids of their own, 1024 in flight
-    And stream "state" gets 500000 keys with values of 200 bytes
-    And a client asks for the newest value of every key of stream "state"
-    And 100000 reader groups each commit a position on stream "state"
-    And node 0 is killed and restarted
-    Then no node was killed or exited, every node answers, and no node's memory passed 1536 MiB
-
   @stress
   @cluster
   Scenario: A replaced node pulls everything, under retention and the cleaner, then a restart

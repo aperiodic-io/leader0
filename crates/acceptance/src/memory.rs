@@ -795,46 +795,6 @@ pub async fn dedup_burst(w: &mut Mesh, stream: String, batches: u64, events: u64
     }
 }
 
-#[when(regex = r#"^stream "([\w/-]+)" gets (\d+) keys with values of (\d+) bytes$"#)]
-pub async fn many_keys(w: &mut Mesh, stream: String, keys: usize, size: usize) {
-    let c = conn(w, 0).await;
-    let per = 500;
-    let v = vec![7u8; size];
-    let (ok, _) = pipeline(&c, keys.div_ceil(per), 16, 1, |j| {
-        let ks: Vec<[u8; 8]> = (j * per..((j + 1) * per).min(keys))
-            .map(|k| (k as u64).to_le_bytes())
-            .collect();
-        let evs: Vec<(u64, &[u8], &[u8])> = ks.iter().map(|k| (j as u64, &k[..], &v[..])).collect();
-        Batch::encode_keyed(&log_of(&stream, "w"), (j * per) as u64, &evs).unwrap()
-    })
-    .await;
-    assert_eq!(ok, keys.div_ceil(per), "every append is acknowledged");
-}
-
-#[when(regex = r#"^(\d+) reader groups each commit a position on stream "([\w/-]+)"$"#)]
-pub async fn many_groups(w: &mut Mesh, n: usize, stream: String) {
-    let c = &conn(w, 0).await;
-    let stream = &stream;
-    let failed = futures::stream::iter(0..n)
-        .map(|j| async move {
-            let req = Control::Commit {
-                group: format!("group-{j:08}"),
-                stream: stream.clone(),
-                cursor: vec![("w0".into(), 1, 1)],
-                generation: 0,
-                missed: vec![],
-            };
-            let body = Bytes::from(serde_json::to_vec(&req).unwrap());
-            c.call(Kind::Control, body, Duration::from_secs(60))
-                .await
-                .is_err() as usize
-        })
-        .buffer_unordered(64)
-        .fold(0, |a, x| std::future::ready(a + x))
-        .await;
-    assert_eq!(failed, 0, "commits that were not acknowledged");
-}
-
 // --- hostile inputs: each is answered within a frame or refused; the verdict says the node lived
 
 #[when(
@@ -968,12 +928,6 @@ pub async fn huge_fetch(w: &mut Mesh, n: usize, stream: String) {
 #[when(regex = r"^a client asks node (\d+) for its status$")]
 pub async fn status_asked(w: &mut Mesh, i: usize) {
     let r = ask(w, i, &Control::Status).await;
-    judge(w, r);
-}
-
-#[when(regex = r#"^a client asks for the newest value of every key of stream "([\w/-]+)"$"#)]
-pub async fn latest_asked(w: &mut Mesh, stream: String) {
-    let r = ask(w, 0, &Control::Latest { stream }).await;
     judge(w, r);
 }
 

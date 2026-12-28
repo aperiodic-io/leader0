@@ -5,8 +5,7 @@ Feature: The Community edition is one node that keeps one copy
   A node of a cell of one runs alone: a config that asks for what a cell has not (more copies
   than it has nodes, a tenant's own object store, a takeover bound) is refused when the node
   starts, by the setting's name, before the node writes anything. A scoped token is taken, one
-  node's too. The operator backs a stopped node up to one file and restores it into an empty
-  data directory.
+  node's too.
 
   Scenario Outline: A cell of one node refuses a config that asks for what it has not, before it writes anything
     Given a 1-node cluster with 1 MiB segments
@@ -62,77 +61,3 @@ Feature: The Community edition is one node that keeps one copy
     Then owner "first"'s next append to stream "session-1" is refused, as another owner took over
     When owner "second" appends 3 events to stream "session-1"
     Then owner "second" reads every acknowledged event of stream "session-1" at its number, 8 of them
-
-  Scenario: The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back
-    Given a 1-node cluster with 1 MiB segments
-    When a writer appends 300 batches of 4000 bytes with 1 copy
-    And reader group "ui" commits a position in the writer's stream at batch 200 through node 0
-    Then the operator backing up node 0 while it runs is refused, saying "another node holds this data directory"
-    When node 0 is stopped
-    And the operator backs up node 0 to "node-0.backup"
-    And node 0's data directory is wiped
-    And the operator restores node 0 from "node-0.backup"
-    And node 0 is started
-    Then every acknowledged batch is readable from node 0
-    And node 0 holds exactly the writer's acknowledged batches
-    And reader group "ui"'s position in the writer's stream on node 0 is at batch 200
-
-  Scenario: A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it
-    Given a 1-node cluster with 1 MiB segments
-    When a writer appends 1 batches of 1000 bytes to stream "other" with 1 copy
-    And node 0 is stopped
-    And the operator backs up node 0 to "other.backup"
-    And node 0 is started
-    And a writer appends 2000 batches of 4000 bytes with 1 copy
-    And node 0 is stopped
-    And the operator backs up node 0 to "node-0.backup"
-    And node 0's data directory is wiped
-    And the operator's restore of node 0 from "node-0.backup" is killed after its first chunk
-    Then node 0 refuses to start, saying "a restore of this directory did not finish"
-    And the clustered node refuses to start on node 0's directory, saying "a restore of this directory did not finish"
-    And the operator restoring node 0 from "other.backup" is refused, saying "another backup file"
-    When the operator restores node 0 from "node-0.backup"
-    And node 0 is started
-    Then every acknowledged batch is readable from node 0
-    And node 0 holds exactly the writer's acknowledged batches
-
-  # (audit 2026-12-10: the marker named a file by its length, and a checksum the same for every
-  # index, and this restore took both files' streams)
-  Scenario: A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone
-    Given a 1-node cluster with 1 MiB segments
-    When a writer appends 1 batches of 100 bytes to stream "a1" with 1 copy
-    And a writer appends 1 batches of 100 bytes to stream "a2" with 1 copy
-    And a writer appends 1 batches of 100 bytes to stream "a3" with 1 copy
-    And a writer appends 1 batches of 100 bytes to stream "a4" with 1 copy
-    And node 0 is stopped
-    And the operator backs up node 0 to "a.backup"
-    And node 0's data directory is wiped
-    And node 0 is started
-    And a writer appends 1 batches of 100 bytes to stream "b1" with 1 copy
-    And a writer appends 1 batches of 100 bytes to stream "b2" with 1 copy
-    And a writer appends 1 batches of 100 bytes to stream "b3" with 1 copy
-    And a writer appends 1 batches of 100 bytes to stream "b4" with 1 copy
-    And node 0 is stopped
-    And the operator backs up node 0 to "b.backup"
-    Then the backup files "a.backup" and "b.backup" are of one length
-    When node 0's data directory is wiped
-    And the operator's restore of node 0 from "a.backup" is killed after its first chunk
-    Then the operator restoring node 0 from "b.backup" is refused, saying "another backup file"
-    When the operator restores node 0 from "a.backup"
-    And node 0 is started
-    Then node 0 holds exactly the streams "a1, a2, a3, a4"
-
-  Scenario Outline: A backup file <how> is refused, and the node is left empty
-    Given a 1-node cluster with 1 MiB segments
-    When a writer appends 300 batches of 4000 bytes with 1 copy
-    And node 0 is stopped
-    And the operator backs up node 0 to "node-0.backup"
-    And node 0's data directory is wiped
-    And the backup file "node-0.backup" <damage>
-    Then the operator restoring node 0 from "node-0.backup" is refused, saying "<said>"
-    And node 0's data directory does not exist
-
-    Examples:
-      | how                   | damage                                 | said              |
-      | with one byte changed | has one byte of its last chunk changed | checksum mismatch |
-      | cut short             | is cut short by 100 bytes              | cut short         |

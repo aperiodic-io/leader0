@@ -312,49 +312,11 @@ Feature: A node's log keeps every acknowledged batch through crashes, damage and
     And an early record of node 0's active segment is damaged
     Then node 0 refuses to start, saying "corrupt"
 
-  # (the log was written with an fsync per group: the open decides a lost tail by how it was
-  # written, as its manifest says, not by the config it starts with. Write caching with one
-  # copy makes it an Enterprise scenario)
-  @cluster
-  Scenario: Damage followed by later data stops the node, though its operator has turned write caching on
-    Given a 1-node cluster with 4 MiB segments
-    When a writer appends 200 batches of 2000 bytes with 1 copy
-    And node 0 is stopped
-    And an early record of node 0's active segment is damaged
-    And the operator sets "flush_delay_ms" to 5 in node 0's config
-    Then node 0 refuses to start, saying "corrupt"
-
   @stress @nightly @community
   Scenario: Acknowledged appends survive SIGKILL under sustained load
     Given a 1-node cluster with 8 MiB segments
     When a writer appends 30000 batches of 4000 bytes with 1 copy while node 0 is killed 20 times
     Then every acknowledged batch is readable from node 0
-
-  # (the bound is the debug binary's, at 680k records a segment: what sets it is a roll, which
-  # writes the segment's index; results/copy-forward.md has the release binary's numbers. The
-  # copies are not bounded, copy_ratio 1e300, or the default would cut "low" instead. Write
-  # caching makes it an Enterprise scenario: a Community node refuses it with one copy)
-  @nightly @copy-forward
-  @cluster
-  Scenario: Appends are answered within seconds while a capped log rolls and retention copies forward
-    Given a 1-node cluster with 64 MiB segments and 192 MiB retention, where stream "low" retains 1024 MiB, where a batch is acknowledged once written, where its copies are not bounded
-    When 64 writers each append 40000 batches of 1 bytes with 1 copy, one in 4 of them to stream "low"
-    Then node 0 has copied at least 16 MiB forward
-    And node 0 answered every append within 5 seconds
-
-  # Write caching acknowledges a batch once written on its copies' nodes: no ack waits for the
-  # fsync that zero-filled spares make cheaper, so a node whose config does not name
-  # `fallocate_spares` reserves its spares by fallocate. an earlier change's zero-filled default had a roll
-  # that found no spare write a whole segment of zeros on the WAL thread, on every node at
-  # once (256 MiB: acks stalled 1.3-2.2 s); the zeros its preallocator wrote meanwhile landed
-  # between the deferred fsyncs. (The bound is CI's: a debug node, a shared runner's disk.)
-  @cluster
-  Scenario: A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls
-    Given nodes that acknowledge a write up to 100 ms before its fsync
-    And a 3-node cluster with 4 MiB segments
-    When 8 producers append batches of 16000 bytes with 2 copies for 5 seconds, each trying node 0 first
-    Then every one of their appends was acknowledged within 2 seconds
-    And no node's metrics count a spare segment written with zeros
 
   # Fsync per group (the default), the acks wait for each group's fsync, and a group over
   # zeros syncs cheaper than one over a fallocated extent, which it converts (-20% on
