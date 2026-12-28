@@ -156,17 +156,6 @@ pub async fn acked_within(w: &mut Mesh, ms: u64) {
     );
 }
 
-/// As without the field: the appends in flight to the frozen node are sent on once it has had
-/// the client's timeout, and settled then.
-#[then(regex = r"^their appends in flight waited out the client's timeout, and were acknowledged$")]
-pub async fn waited_timeout(w: &mut Mesh) {
-    let (longest, timeout) = (w.waits.0, w.client().rpc_timeout);
-    assert!(
-        longest >= timeout && longest < 2 * timeout,
-        "the longest wait: {longest:?}, the client's timeout {timeout:?}"
-    );
-}
-
 /// The producers that wait at one node share its asks: two each 50 ms, for as long as they wait.
 /// (How many in all says how slow the machine is.)
 #[then(

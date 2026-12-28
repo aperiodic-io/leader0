@@ -31,15 +31,11 @@ Feature: Key-based dedup is the operator's choice
     When writers "c" and "d" each append an event with dedup key "t1" to stream "raw"
     Then stream "raw" holds 1 event on node 0
 
-  # an earlier change (crates/models/src/dedup_read.rs): dedup at the write path is each node's, and best
-  # effort. A producer whose append timed out at the stream's first node (here frozen) sends it to
-  # the next, which may not hold the other writer's copy yet (it was away): the log holds the id
-  # twice. The SDK's consumers deliver it once, whichever nodes they read, and one restarted
-  # mid-window from its cursor too. The off-site archive holds it once: a restore gives it back
-  # once.
+  # A producer whose node froze sends to the next: the log says what was taken, so the cell stores
+  # the id once through the failover, for every consumer and for the archive.
   @archive
   @cluster
-  Scenario: Two writers of one dedup key stored twice by a failover: each consumer delivers it once, one restarted mid-window too, and the archive holds it once
+  Scenario: Two writers of one dedup key on both sides of a failover: the cell stores it once, for each consumer, one restarted mid-window too, and for the archive
     Given a 3-node cluster with 4 MiB segments, archived every second to a directory
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
@@ -47,24 +43,28 @@ Feature: Key-based dedup is the operator's choice
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And the second node of stream "raw" is stopped
-    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And the second node of stream "raw" is started
-    And the first node of stream "raw" is frozen
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And node 1 is stopped
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through node 0
+    And node 1 is started
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 0 is frozen
+    And 5 seconds pass
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through node 1
     And the frozen nodes run again
-    And repair has run on every node
-    Then stream "raw" holds 2 events on node 0
+    Then stream "raw" holds 1 event on node 0
     And two consumers of stream "raw" each deliver 1 event
     And a consumer of stream "raw" restarted after its first event delivers 1 event in all
     And within 30 seconds every node's metrics say the archive holds all it is to archive
-    And the nodes' metrics count 1 copy of a dedup id the archive skipped
-    When the cluster is lost, and its streams are restored into an empty one from the archive
-    Then stream "raw" holds 1 event on node 0
+    And an empty cell restored from the archive holds every acknowledged batch once
+    And stream "raw" holds 1 event on node 0
 
-  # crates/models/src/chunked_read.rs: the same for an event the SDK cut in chunks, or could have.
+  # The same for an event the SDK cut in chunks, or could have.
   @cluster
-  Scenario Outline: An event of <size> KiB of a chunked producer, stored twice by a failover, is delivered once
+  Scenario Outline: An event of <size> KiB of a chunked producer, sent twice across a failover, is delivered once
     Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
@@ -72,23 +72,28 @@ Feature: Key-based dedup is the operator's choice
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And the second node of stream "raw" is stopped
-    And a chunked producer of writer "a" sends an event of <size> KiB with dedup id "t1" to stream "raw" through its first node
-    And the second node of stream "raw" is started
-    And the first node of stream "raw" is frozen
-    And a chunked producer of writer "b" sends an event of <size> KiB with dedup id "t1" to stream "raw" through its second node
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And node 1 is stopped
+    And a chunked producer of writer "a" sends an event of <size> KiB with dedup id "t1" to stream "raw" through node 0
+    And node 1 is started
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 0 is frozen
+    And 5 seconds pass
+    And a chunked producer of writer "b" sends an event of <size> KiB with dedup id "t1" to stream "raw" through node 1
     And the frozen nodes run again
-    And repair has run on every node
-    Then a chunked consumer of stream "raw" delivers the event of <size> KiB once and skips its other copy, and so does one restarted after it
+    Then a chunked consumer of stream "raw" delivers the event of <size> KiB once, and so does one restarted after it
 
     Examples:
       | size |
       | 4    |
       | 3072 |
 
-  # crates/models/src/chunked_read.rs, rule `missed`
+  # The later copy is dropped, so a group that began inside the event is past it for good.
   @cluster
-  Scenario: A reader group that began inside an event is delivered the event's other copy
+  Scenario: A reader group that began inside an event is not given a later copy of it, though sent through a failover
     Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
@@ -96,51 +101,45 @@ Feature: Key-based dedup is the operator's choice
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And the second node of stream "raw" is stopped
-    And a chunked producer of writer "a" sends an event of 3072 KiB with dedup id "t1" to stream "raw" through its first node
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And node 1 is stopped
+    And a chunked producer of writer "a" sends an event of 3072 KiB with dedup id "t1" to stream "raw" through node 0
     And a chunked consumer of reader group "g" begins inside writer "a"'s event of stream "raw", delivers nothing and commits
-    And the second node of stream "raw" is started
-    And the first node of stream "raw" is frozen
-    And a chunked producer of writer "b" sends an event of 3072 KiB with dedup id "t1" to stream "raw" through its second node
+    And node 1 is started
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 0 is frozen
+    And 5 seconds pass
+    And a chunked producer of writer "b" sends an event of 3072 KiB with dedup id "t1" to stream "raw" through node 1
     And the frozen nodes run again
-    And repair has run on every node
-    Then a chunked consumer of reader group "g" restarted on stream "raw" delivers the event of 3072 KiB, and one restarted after it nothing
+    Then a chunked consumer of reader group "g" restarted on stream "raw" delivers nothing
 
-  # A node that drops an event as a duplicate keeps the event's dedup key in the batch, and a
-  # position says it did not have the event there (crates/models/src/chunked_read.rs, rule `dropped`).
+  # The dropped event's key stays in its batch: a group reads the rest of the batch, and the id once.
   @cluster
-  Scenario: A reader group that read a batch where one of its events was dropped as a duplicate is delivered that event's other copy
-    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
+  Scenario: A reader group is delivered each dedup id once, and the rest of a batch that repeats one
+    Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
     And the operator sets "dedup_window_ms" to 300000 in node 2's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 0's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 2's config
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And node 0 says it has heard its peers since it started, within 10 seconds
-    And node 1 says it has heard its peers since it started, within 10 seconds
-    And node 2 says it has heard its peers since it started, within 10 seconds
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
     And the third node of stream "raw" is stopped
-    And the second node of stream "raw" is stopped
-    And writer "b" sends one batch of dedup keys "t1" and "t2" to stream "raw" through its first node, and it is not acknowledged
-    And the second node of stream "raw" is started and has heard its peers
-    And writer "a" appends an event with dedup key "t1" to stream "raw" for 2 copies through its second node
-    And the first node of stream "raw" is stopped
-    And the third node of stream "raw" is started and has heard its peers
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
     And writer "b" sends one batch of dedup keys "t1" and "t2" to stream "raw" through its second node, and it is acknowledged
-    Then a consumer of reader group "g" that reads the third node of stream "raw" first delivers "t2 of b" alone, and commits
-    When the first node of stream "raw" is started and has heard its peers
-    Then a consumer of reader group "g" that reads the first node of stream "raw" first delivers "a" alone, and commits
+    And the third node of stream "raw" is started and has heard its peers
+    Then a consumer of reader group "g" that reads the third node of stream "raw" first delivers "a" alone, and commits
+    And a consumer of reader group "g" that reads the first node of stream "raw" first delivers "t2 of b" alone, and commits
     And a consumer of reader group "g" that reads the first node of stream "raw" first delivers nothing, and commits
 
-  # an earlier change's review: a consumer's dedup window goes by when the nodes took each batch, not its own
-  # clock. One restarted from a cursor that lags by more than the window reads back the window
-  # before its cursor in the nodes' time, and skips the later copy.
   @cluster
-  Scenario: A consumer restarted long after its first event still delivers a dedup id stored twice once
+  Scenario: A consumer restarted long after its first event still delivers a dedup id sent twice across a failover once
     Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 15000 in node 0's config
     And the operator sets "dedup_window_ms" to 15000 in node 1's config
@@ -148,87 +147,76 @@ Feature: Key-based dedup is the operator's choice
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And the second node of stream "raw" is stopped
-    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And the second node of stream "raw" is started
-    And the first node of stream "raw" is frozen
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
-    And the frozen nodes run again
-    And repair has run on every node
-    Then stream "raw" holds 2 events on node 0
-    And a consumer of stream "raw" restarted 17 seconds after its first event delivers 1 event in all
-
-  # an earlier change's review: a batch's time is when it was accepted, carried with it to every node. A node
-  # down while both copies were written takes them by repair, later than the window: it logs
-  # each with when it was accepted, not when it took it. A consumer that moves to it skips the
-  # other copy.
-  @cluster
-  Scenario: A consumer that moves to a node that repaired both copies late still delivers a dedup id stored twice once
-    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
-    When the operator sets "dedup_window_ms" to 15000 in node 0's config
-    And the operator sets "dedup_window_ms" to 15000 in node 1's config
-    And the operator sets "dedup_window_ms" to 15000 in node 2's config
-    And node 0 is killed and restarted
-    And node 1 is killed and restarted
-    And node 2 is killed and restarted
-    And node 0 says it has heard its peers since it started, within 10 seconds
-    And node 1 says it has heard its peers since it started, within 10 seconds
-    And node 2 says it has heard its peers since it started, within 10 seconds
-    And the third node of stream "raw" is stopped
-    And the second node of stream "raw" is stopped
-    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And the second node of stream "raw" is started and has heard its peers
-    And the first node of stream "raw" is frozen
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
-    And the frozen nodes run again
-    And 17 seconds pass
-    Then a consumer of stream "raw" that delivered its first event, then reads on from its third node alone once it is started and repaired, delivers 1 event in all, and skips 1
-
-  # And on one node: node 2 takes the first copy as it is written and the second by repair,
-  # long after. By when each was accepted they are a second apart: a consumer that
-  # reads that node alone skips the second.
-  @cluster
-  Scenario: A consumer reading a node that took one copy as written and the other by repair long after delivers a dedup id stored twice once
-    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
-    When the operator sets "dedup_window_ms" to 15000 in node 0's config
-    And the operator sets "dedup_window_ms" to 15000 in node 1's config
-    And the operator sets "dedup_window_ms" to 15000 in node 2's config
-    And node 0 is killed and restarted
-    And node 1 is killed and restarted
-    And node 2 is killed and restarted
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
     And node 1 is stopped
     And writer "a" appends an event with dedup key "t1" to stream "raw" through node 0
-    And stream "raw" comes to hold 1 event on node 2
-    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
     And node 1 is started
-    And node 1 says it has heard its peers since it started, within 10 seconds
-    And node 2 is stopped
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 0 is frozen
+    And 5 seconds pass
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through node 1
+    And the frozen nodes run again
+    Then stream "raw" holds 1 event on node 0
+    And a consumer of stream "raw" restarted 17 seconds after its first event delivers 1 event in all
+
+  # The node that was down takes the log later than the window: it holds what the others do.
+  @cluster
+  Scenario: A consumer that moves to a node that caught up late delivers a dedup id sent twice once
+    Given a 3-node cluster with 4 MiB segments
+    When the operator sets "dedup_window_ms" to 15000 in node 0's config
+    And the operator sets "dedup_window_ms" to 15000 in node 1's config
+    And the operator sets "dedup_window_ms" to 15000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And the third node of stream "raw" is stopped
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
+    And 17 seconds pass
+    Then a consumer of stream "raw" that delivered its first event, then reads on from its third node alone once it is started and repaired, delivers 1 event in all, and skips 0
+
+  # The second copy is sent while the leader may be frozen, and read long after the window.
+  @cluster
+  Scenario: A node read alone long after a dedup id was sent twice through a failover delivers it once
+    Given a 3-node cluster with 4 MiB segments
+    When the operator sets "dedup_window_ms" to 15000 in node 0's config
+    And the operator sets "dedup_window_ms" to 15000 in node 1's config
+    And the operator sets "dedup_window_ms" to 15000 in node 2's config
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through node 0
+    And stream "raw" comes to hold 1 event on node 2
     And node 0 is frozen
     And writer "b" appends an event with dedup key "t1" to stream "raw" through node 1
-    And 17 seconds pass
     And the frozen nodes run again
-    And node 2 is started
-    And repair has run on every node
-    Then a consumer of stream "raw" reading node 2 alone delivers 1 event, and skips 1
+    And 17 seconds pass
+    Then a consumer of stream "raw" reading node 2 alone delivers 1 event, and skips 0
 
-  # Rule `named` (crates/models/src/dedup_read.rs): the second node missed writer "a"'s first event
-  # and took the next, and names the gap to a consumer that asks where its window starts. The
-  # consumer reads its window back from a node that has both, and skips the later copy.
   @cluster
-  Scenario: A consumer resumed on a node that missed an event of its dedup window still skips the event's later copy
-    Given a 3-node cluster with 4 MiB segments, where stream "raw" has 3 copies
+  Scenario: A consumer resumed on a node that missed an event of its dedup window is not given the event's later copy
+    Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
     And the operator sets "dedup_window_ms" to 300000 in node 2's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 0's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 1's config
-    And the operator sets "repair_interval_ms" to 3600000 in node 2's config
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And node 0 says it has heard its peers since it started, within 10 seconds
-    And node 1 says it has heard its peers since it started, within 10 seconds
-    And node 2 says it has heard its peers since it started, within 10 seconds
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
     And the second node of stream "raw" is stopped
     And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
     And the second node of stream "raw" is started and has heard its peers
@@ -306,15 +294,11 @@ Feature: Key-based dedup is the operator's choice
     Then the node refuses it as a hash-only append that was removed
     And the old standby collector's next append of stream "ab" is stored on node 0
 
-  # Rule `drop_acked_only` (crates/models/src/mesh_a.rs, `Claim::Acked`): a node drops an event
-  # only against a batch it accepted and saw acknowledged. A replica's copy, and the window a
-  # restart of a node with peers rebuilds, cannot know their batches were acknowledged (one held
-  # on one node alone may still be lost with it), so they drop nothing: a duplicate through a
-  # failover, or after a restart, is stored again, never lost, and each consumer delivers the id
-  # once. A batch the node accepted and acknowledged drops a later copy, by the node's own secret
-  # (crates/models/src/seed.rs).
+  # The log says what was acknowledged, so a later copy is dropped through a failover and after a
+  # restart too, and never against a write that was not acknowledged and was lost.
+  # A leader just elected drops nothing till it has applied what its log holds, hence the waits.
   @cluster
-  Scenario: A duplicate through a failover or after a restart is stored again, never dropped against a claim the node cannot know acknowledged
+  Scenario: A duplicate through a failover or after a restart is dropped, and never against a write that was not acknowledged
     Given a 3-node cluster with 1 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
@@ -322,28 +306,41 @@ Feature: Key-based dedup is the operator's choice
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its first node
-    Then stream "raw" holds 1 event on its first node
-    When the first node of stream "raw" is stopped
-    And writer "c" appends an event with dedup key "t1" to stream "raw" through its second node
-    And writer "d" appends an event with dedup key "t1" to stream "raw" through its second node
-    And the first node of stream "raw" is started
-    Then stream "raw" holds 2 events on its second node
-    And two consumers of stream "raw" each deliver 1 event
-    When node 0 is killed and restarted
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through node 0
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through node 0
+    Then stream "raw" holds 1 event on node 0
+    When node 0 is stopped
+    And 5 seconds pass
+    And writer "c" appends an event with dedup key "t1" to stream "raw" through node 1
+    Then stream "raw" holds 1 event on node 1
+    When node 0 is started
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And writer "e" appends an event with dedup key "t1" to stream "raw" through its first node
-    And repair has run on every node
-    Then stream "raw" holds 3 events on its first node
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And writer "d" appends an event with dedup key "t1" to stream "raw" through node 0
+    Then stream "raw" holds 1 event on node 0
     And two consumers of stream "raw" each deliver 1 event
-
-  # Rule `known` (crates/models/src/dedup_read.rs; the Jepsen suite's `dedup` under a pause of
-  # every node): a consumer that no node told its stream's window yet waits for one. Before, it
-  # read without the window when no node answered where the stream is, and delivered both copies.
+    When node 1 is stopped
+    And node 2 is stopped
+    And writer "e" sends one batch of dedup keys "t2" and "t3" to stream "raw" through node 0, and it is not acknowledged
+    And node 0 is stopped
+    And node 1 is started
+    And node 2 is started
+    And node 1 waits for no word of a peer, within 15 seconds
+    And writer "f" appends an event with dedup key "t2" to stream "raw" through node 1
+    Then stream "raw" holds 2 events on node 1
+    And two consumers of stream "raw" each deliver 2 events
   @cluster
-  Scenario: A consumer opened while every node is frozen delivers a dedup id stored twice once
+  Scenario: A consumer opened while every node is frozen delivers a dedup id sent twice across a failover once
     Given a 3-node cluster with 4 MiB segments
     When the operator sets "dedup_window_ms" to 300000 in node 0's config
     And the operator sets "dedup_window_ms" to 300000 in node 1's config
@@ -351,12 +348,17 @@ Feature: Key-based dedup is the operator's choice
     And node 0 is killed and restarted
     And node 1 is killed and restarted
     And node 2 is killed and restarted
-    And the second node of stream "raw" is stopped
-    And writer "a" appends an event with dedup key "t1" to stream "raw" through its first node
-    And the second node of stream "raw" is started
-    And the first node of stream "raw" is frozen
-    And writer "b" appends an event with dedup key "t1" to stream "raw" through its second node
+    And node 0 waits for no word of a peer, within 15 seconds
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 2 waits for no word of a peer, within 15 seconds
+    And 5 seconds pass
+    And node 1 is stopped
+    And writer "a" appends an event with dedup key "t1" to stream "raw" through node 0
+    And node 1 is started
+    And node 1 waits for no word of a peer, within 15 seconds
+    And node 0 is frozen
+    And 5 seconds pass
+    And writer "b" appends an event with dedup key "t1" to stream "raw" through node 1
     And the frozen nodes run again
-    And repair has run on every node
-    Then stream "raw" holds 2 events on node 0
+    Then stream "raw" holds 1 event on node 0
     And a consumer of stream "raw" opened while every node is frozen, the nodes running again once it asked each of them, delivers 1 event

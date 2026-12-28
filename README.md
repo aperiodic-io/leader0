@@ -37,10 +37,11 @@ graceful drains. See the [guarantee documentation](https://leader0.com/docs/refe
 for the exact contract and its limits.
 
 **Not built yet** in the cell engine ([docs/proposals/cell.md](docs/proposals/cell.md#not-built-yet)):
-compacted streams, write caching, a cap on writer logs, `copy` into it, a one-node file backup, fair
-group filling between prefixes, `delete_within_ms`, a key for each node, tiered streams, and an
-upload limit and separate packs for the object store. Their acceptance scenarios are removed, and
-they come back with the features.
+compacted streams (postponed), write caching, a cap on writer logs, `copy` into it, a one-node file
+backup, fair group filling between prefixes, `delete_within_ms`, a key for each node, tiered streams,
+an upload limit and separate packs for the object store, idle streams leaving memory, `copy_ratio`,
+and some metrics. A panicking request does not fail alone: one bad request can take the node down.
+Their acceptance scenarios are removed, and they come back with the features.
 
 ## Quickstart: a three-node Docker cluster
 

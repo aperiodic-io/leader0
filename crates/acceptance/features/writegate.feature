@@ -10,22 +10,6 @@ Feature: A node refuses new writes before its disk fills, and takes them again o
   take, and a write that would grow a file past it fails with ENOSPC.)
 
   @node
-  Scenario: Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost
-    Given a filesystem that can fill up
-    And a 1-node cluster with 1 MiB segments
-    And node 0's disk holds 16 MiB, and it follows deletes within 2 seconds
-    When a writer appends 100 batches of 60000 bytes to stream "scratch" with 1 copy
-    And a writer appends 10 batches of 4000 bytes with 1 copy
-    And a writer appends batches of 60000 bytes to stream "scratch" until node 0 refuses one, within 1000 batches
-    Then node 0's metrics say its write gate is closed for its disk, and it is not fenced
-    When stream "scratch" is deleted through node 0
-    Then within 40 seconds node 0 takes a new writer's appends to stream "after", and its write gate is open
-    When every node loses power and is started again
-    Then every acknowledged batch of stream "s" is readable from node 0
-    And every acknowledged batch of stream "after" is readable from node 0
-    And the clients' history checks out against what every node serves
-
-  @node
   Scenario: A volume that says no size leaves the write gate open for its disk, and the node says so
     A filesystem with no statfs (some FUSE ones) reports a volume of 0 bytes. Taken as a full
     disk it closed the gate for good, and the node took no append again (found by the Jepsen

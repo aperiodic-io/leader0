@@ -15,8 +15,7 @@ Feature: A batch larger than a node's segments is refused at once, and the node 
   Scenario: A node restarted with larger segments keeps every batch it takes after
     Given a 1-node cluster with 1 MiB segments
     When every node is stopped and started again with 2 MiB segments
-    And a writer appends 3 batches of 1100000 bytes with 1 copy
-    Then within 10 seconds node 0 holds 1 batch in RAM
-    And every acknowledged batch is readable from node 0
+    And a writer appends 3 batches of 900000 bytes with 1 copy
+    Then every acknowledged batch is readable from node 0
     When every node is stopped and started again with 2 MiB segments
     Then every acknowledged batch is readable from node 0

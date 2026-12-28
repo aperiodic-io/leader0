@@ -15,14 +15,14 @@ Feature: Clients move off a node that stops answering
     And repair has run on every node
     Then the clients' history checks out against what every node serves
 
-  # A node that says nothing of a leader (every node of this repository, here with no relay): its
-  # clients do as they did before there was anything to say.
+  # A client that is told nothing moves to another node when its timeout ends, and the cell has a leader
+  # by then or soon after.
   @cluster
-  Scenario: Where no node says which leader it follows, clients wait for their timeout as before
+  Scenario: Appends in flight at a node that freezes are acknowledged by the cell, and none is lost
     Given a 3-node cluster with 4 MiB segments
     And clients that do not hedge
     When 8 producers append to node 0 for 5 seconds, and it is frozen 2 seconds in
-    Then their appends in flight waited out the client's timeout, and were acknowledged
+    Then every one of their appends was acknowledged within 5000 milliseconds
     When the frozen nodes run again
     And repair has run on every node
     Then the clients' history checks out against what every node serves

@@ -1650,8 +1650,9 @@ pub async fn keyed_through(
 /// One batch of two events for two copies, sent once more for each step that says it: its
 /// producer's retry, the same bytes.
 #[when(
-    regex = r#"^writer "(\w+)" sends one batch of dedup keys "(\w+)" and "(\w+)" to stream "([\w/-]+)" through its (first|second) node, and it is (acknowledged|not acknowledged)$"#
+    regex = r#"^writer "(\w+)" sends one batch of dedup keys "(\w+)" and "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+)), and it is (acknowledged|not acknowledged)$"#
 )]
+#[allow(clippy::too_many_arguments)] // (its words)
 pub async fn keyed_batch_through(
     w: &mut Mesh,
     writer: String,
@@ -1659,9 +1660,13 @@ pub async fn keyed_batch_through(
     b: String,
     stream: String,
     k: String,
+    n: String,
     said: String,
 ) {
-    let i = its_node(w, &stream, &k).await;
+    let i = match n.parse() {
+        Ok(i) => i,
+        Err(_) => its_node(w, &stream, &k).await,
+    };
     let payload = [&a, &b].map(|key| format!("{key} of {writer}"));
     let log = LogId {
         stream,
@@ -2236,19 +2241,24 @@ pub async fn scrub(w: &mut Mesh, i: usize, damaged: String, restored: String) {
 
 #[then(regex = r"^a scrub of node (\d+) says it could not ask node (\d+) or node (\d+)$")]
 pub async fn scrub_unasked(w: &mut Mesh, i: usize, a: usize, b: usize) {
-    let Ok(ControlResp::Scrub { errors, .. }) = w.client().control(i, &Control::Scrub).await else {
+    let Ok(ControlResp::Scrub {
+        damaged,
+        restored,
+        errors,
+        ..
+    }) = w.client().control(i, &Control::Scrub).await
+    else {
         panic!("node {i}: no scrub");
     };
-    assert!(!errors.is_empty(), "node {i}: nothing said");
+    assert!(damaged > 0 && restored == 0, "node {i}: {errors:?}");
+    // (a peer down is no peer that does not hold the bytes)
     for e in &errors {
-        // (a peer down is no peer that does not hold the bytes)
         assert!(!e.contains("no peer holds"), "node {i}: {e}");
-        for j in [a, b] {
-            assert!(
-                e.contains(&format!("node {j}: ")),
-                "node {i}, node {j}: {e}"
-            );
-        }
+    }
+    for j in [a, b] {
+        let said = format!("node {j} was not asked");
+        let said = errors.iter().any(|e| e.starts_with(&said));
+        assert!(said, "node {i}, node {j}: {errors:?}");
     }
 }
 
@@ -4796,6 +4806,21 @@ pub async fn send_one(w: &mut Mesh, stream: String, seq: u64, copies: u8) {
     w.client().append(0, &b, copies).await.unwrap();
 }
 
+/// A batch past a gap in its writer's log, which a node holds unanswered till the gap fills.
+#[when(
+    regex = r#"^the writer of stream "([\w/-]+)" sends its batch (\d+) with (\d+) cop(?:y|ies), and it is not acknowledged yet$"#
+)]
+pub async fn send_held(w: &mut Mesh, stream: String, seq: u64, copies: u8) {
+    // (the stream's writer, if a step before made one: the batch is past a gap in its log)
+    if !w.writers.iter().any(|x| x.stream == stream) {
+        let i = new_writer(w, 1000, copies);
+        w.writers[i].stream = stream.clone();
+    }
+    let (b, copies) = batch_of(w, &stream, seq);
+    let r = w.client().append(0, &b, copies).await;
+    assert!(r.is_err(), "acknowledged past a gap: {r:?}");
+}
+
 /// Batches of the writer's log that land after a later one of it (a late batch, a repair's).
 #[when(regex = r#"^the writer of stream "([\w/-]+)" sends its batches (\d+) to (\d+) late$"#)]
 pub async fn send_late(w: &mut Mesh, stream: String, from: u64, to: u64) {
@@ -5649,8 +5674,9 @@ pub async fn sdk_sends(w: &mut Mesh, sizes: String, stream: String, zstd: String
 
 /// Sent to that node alone, as a producer's that failed over there is.
 #[when(
-    regex = r#"^a chunked producer of writer "(\w+)" sends an event of (\d+) KiB with dedup id "(\w+)" to stream "([\w/-]+)" through its (first|second) node$"#
+    regex = r#"^a chunked producer of writer "(\w+)" sends an event of (\d+) KiB with dedup id "(\w+)" to stream "([\w/-]+)" through (?:its (first|second) node|node (\d+))$"#
 )]
+#[allow(clippy::too_many_arguments)] // (its words)
 pub async fn chunked_through(
     w: &mut Mesh,
     writer: String,
@@ -5658,8 +5684,12 @@ pub async fn chunked_through(
     id: String,
     stream: String,
     k: String,
+    n: String,
 ) {
-    let node = its_node(w, &stream, &k).await;
+    let node = match n.parse() {
+        Ok(i) => i,
+        Err(_) => its_node(w, &stream, &k).await,
+    };
     let client = leader0_client::Client::connect(&[w.addrs[node].to_string()], &w.token).unwrap();
     let mut p = client.producer(&stream, &writer);
     p.set_chunked(true);
@@ -5670,7 +5700,7 @@ pub async fn chunked_through(
 /// One consumer, then another that goes on from the first's cursor after its first event: the
 /// event of `chunked_through` whole, once, and its other copy skipped, by each.
 #[then(
-    regex = r#"^a chunked consumer of stream "([\w/-]+)" delivers the event of (\d+) KiB once and skips its other copy, and so does one restarted after it$"#
+    regex = r#"^a chunked consumer of stream "([\w/-]+)" delivers the event of (\d+) KiB once, and so does one restarted after it$"#
 )]
 pub async fn chunked_once(w: &mut Mesh, stream: String, kib: usize) {
     for restarted in [false, true] {
@@ -5693,7 +5723,7 @@ pub async fn chunked_once(w: &mut Mesh, stream: String, kib: usize) {
         }
         assert_eq!(
             (got.len(), c.duplicates_skipped()),
-            (1, 1),
+            (1, 0),
             "restarted: {restarted}"
         );
         assert!(
@@ -5716,18 +5746,12 @@ pub async fn chunked_begins_inside(w: &mut Mesh, group: String, writer: String, 
     assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
 }
 
-/// Another process of `group`, twice: the first delivers what the group has yet to have.
+/// Another process of `group`: it began inside the event, and no other copy of it was stored.
 #[then(
-    regex = r#"^a chunked consumer of reader group "(\w+)" restarted on stream "([\w/-]+)" delivers the event of (\d+) KiB, and one restarted after it nothing$"#
+    regex = r#"^a chunked consumer of reader group "(\w+)" restarted on stream "([\w/-]+)" delivers nothing$"#
 )]
-pub async fn chunked_other_copy(w: &mut Mesh, group: String, stream: String, kib: usize) {
+pub async fn chunked_past_it(w: &mut Mesh, group: String, stream: String) {
     let end = sdk(w).end(&stream).await.unwrap();
-    let got = chunked_resumes(w, &stream, &group, &end).await;
-    assert_eq!(got.len(), 1);
-    assert!(
-        got[0].payload[..] == large_event(0, kib << 10)[..],
-        "not the event sent"
-    );
     assert!(chunked_resumes(w, &stream, &group, &end).await.is_empty());
 }
 
