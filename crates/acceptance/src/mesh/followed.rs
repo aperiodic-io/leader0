@@ -71,7 +71,6 @@ pub async fn session_tiered(w: &mut Mesh, secs: u64, stream: String) {
         acked: n,
         size: 0,
         copies: 0,
-        format_2: false,
         held: vec![],
     };
     let log = LogId {

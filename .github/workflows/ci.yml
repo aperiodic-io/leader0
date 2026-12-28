@@ -313,8 +313,8 @@ jobs:
   # - agents: crates/acceptance-agents/features against theirs, `leader0-node-single-agents`.
   # Not the scenarios that need a cgroup or minutes (`@memory`, `@nightly`, `@stress`): scale.yml,
   # by hand, runs Core's. Nor these, which no job runs: `@disk` (it compares two
-  # writers' rates on a disk of their own, and a runner's is shared), `@upgrade` (there is no
-  # rolling upgrade to keep before v1.0) and the agents' one `@nightly`.
+  # writers' rates on a disk of their own, and a runner's is shared) and the agents' one
+  # `@nightly`.
   acceptance:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest

@@ -1515,11 +1515,10 @@ mod props {
             }
         }
 
-        /// Why: until 1.0 a node reads the summaries of its release and the one before, and the
-        /// release before refuses this one's database already (its checkpoint, 12): a summary is
-        /// written as this version whatever it holds, a log's newest time with it (no rebuild
-        /// from its segments' at the next start), and one of 4, 6, 7 or 8 as the release before
-        /// wrote it still reads (`summaries_of_version_4_still_read_and_older_or_another_is_refused`).
+        /// Why: a node reads only the summaries of its release: a summary is written as this
+        /// version whatever it holds, a log's newest time with it, and reads back as written
+        /// (one of another version is refused, `a_summary_of_a_version_before_this_one_is_
+        /// refused_by_name`).
         #[test]
         fn a_summary_is_written_as_this_version_with_its_newest_times(s in stream(), c in checkpoint()) {
             let mut s = s;

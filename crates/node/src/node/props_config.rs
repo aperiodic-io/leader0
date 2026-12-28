@@ -261,8 +261,7 @@ async fn a_tier_class_takes_an_age_limit_and_a_store_and_nothing_that_drops_firs
 /// class that says `pack`) would start a node that keeps none of it, its classes held on
 /// disk or dropped by age with no store: it is refused, naming what to change, never read
 /// as a config without it. What asks for nothing (`null`, `pack: false`, as the release
-/// before's `init` writes every field) is no store: read as absent, or a rolling upgrade
-/// stops at its first node (upgrade.feature).
+/// before's `init` writes every field) is no store: read as absent.
 #[test]
 fn a_config_that_still_names_the_packs_store_is_refused_by_name() {
     let v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/x",

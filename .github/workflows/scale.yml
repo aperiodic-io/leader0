@@ -10,8 +10,8 @@ env:
   RUSTFLAGS: -D warnings
 jobs:
   # Core's `@memory`, `@stress` and `@nightly`, which ci.yml's `acceptance` leaves out, as
-  # root: each node is in a memory cgroup of its own. Not `@upgrade` (no rolling upgrade is kept
-  # before v1.0), and not the agents' one `@nightly`, which no job runs.
+  # root: each node is in a memory cgroup of its own. Not the agents' one `@nightly`, which no
+  # job runs.
   scenarios:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -25,7 +25,7 @@ jobs:
           # (sudo looks commands up on a path of its own: `env` on this one)
           sudo --preserve-env=HOME,RUSTFLAGS,CARGO_HOME,RUSTUP_HOME env "PATH=$PATH" LEADER0_MEMORY_CGROUP=require \
             cargo test --release --locked -p leader0-acceptance --test acceptance -- \
-            --tags "(@memory or @stress or @nightly) and not @upgrade"
+            --tags "@memory or @stress or @nightly"
 
   definition:
     runs-on: ubuntu-latest

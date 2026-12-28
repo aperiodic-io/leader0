@@ -16,15 +16,32 @@ Feature: A node refuses data of another format than it reads, before it writes a
     And node 0 is started
     Then every acknowledged batch is readable from node 0
 
-    # (a segment is of format 2 from an earlier change, each record with its batch's accept time, and of 3 from
-    # an earlier change, each record with its batch's 64-bit identity; a MANIFEST of format 2 from an earlier change lists
-    # segments with holes between them, and one of format 1 still opens; one of format 3 says a
-    # write-caching log's active segment is written so, and a log without caching writes 2)
+    # (a segment is of format 3, each record with its batch's 64-bit identity; a MANIFEST of
+    # format 3 says a write-caching log's active segment is written so, and a log without
+    # caching writes 2)
     Examples:
       | file          | newer | reads | said                                            |
       | MANIFEST      | 4     | 2     | MANIFEST is format 4: this node reads format 3  |
-      | MANIFEST      | 4     | 1     | MANIFEST is format 4: this node reads format 3  |
       | first segment | 4     | 3     | segment 1 is format 4: this node reads format 3 |
+
+  # This release reads only its own formats: a data directory of a release before it (a segment
+  # of format 1 or 2, a MANIFEST of format 1) is refused by name, saying what the operator does,
+  # and nothing in it is written: it is never read as damage, nor truncated.
+  Scenario Outline: A node refuses to start on a log of a release before, and changes nothing in its data directory
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 300 batches of 4000 bytes with 1 copy
+    And node 0 is stopped
+    And node 0's <file> is rewritten as format <older>, under a valid checksum
+    Then node 0 refuses to start, saying "<said>", and writes nothing in its data directory
+    When node 0's <file> is rewritten as format <reads>, under a valid checksum
+    And node 0 is started
+    Then every acknowledged batch is readable from node 0
+
+    Examples:
+      | file          | older | reads | said                                                                                       |
+      | MANIFEST      | 1     | 2     | MANIFEST is format 1: this release reads only formats 2 and 3                              |
+      | first segment | 1     | 3     | segment 1 is format 1: this release reads only format 3                                    |
+      | first segment | 2     | 3     | segment 1 is format 2: this release reads only format 3 (a release before it wrote it): start on an empty data directory |
 
   Scenario: A node refuses a batch of a newer format and stores nothing of it
     Given a 1-node cluster with 1 MiB segments

@@ -1537,8 +1537,7 @@ pub enum Control {
     /// the secret. For the cluster's own token only. Answered `ControlResp::Scope`, by the
     /// same rule (the KeyLease model in crates/models/src/control.rs: the key is its name and digest there too). A
     /// node of a version before it refuses it as an unknown op, which a gateway reads as a
-    /// node that cannot say, and asks the next: so it needs no `PEER_PROTOCOL`, whose bump
-    /// would refuse those nodes outright in a rollout (features/upgrade.feature).
+    /// node that cannot say, and asks the next: so it needs no `PEER_PROTOCOL`.
     ScopeOf {
         tenant: String,
         key: String,

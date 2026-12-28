@@ -67,7 +67,7 @@ async fn a_latest_answer_gives_each_value_s_order() {
 #[test]
 fn a_format_1_snapshot_is_refused_naming_its_format() {
     // Why: format 1 (PCS1, no read order) was written only before read-order compaction
-    //, by no release kept since (features/upgrade.feature). It is refused loudly,
+    // by no release kept since. It is refused loudly,
     // naming what it is and what this node reads, never read as format 2.
     let mut b = b"PCS1".to_vec();
     b.extend_from_slice(&1u64.to_le_bytes());

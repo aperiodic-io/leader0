@@ -61,8 +61,8 @@ pub fn suite() -> &'static Suite {
     SUITE.get().expect("acceptance::run")
 }
 
-/// The repository whose scripts, deploy files and target directory the steps use (the previous
-/// release's build, the prober, the S3 stand-in's binary): `LEADER0_ACCEPTANCE_REPO`, as a
+/// The repository whose scripts, deploy files and target directory the steps use (the prober,
+/// the S3 stand-in's binary): `LEADER0_ACCEPTANCE_REPO`, as a
 /// repository that runs this suite from a dependency on this crate sets it, else this crate's.
 pub fn repo() -> PathBuf {
     std::env::var_os("LEADER0_ACCEPTANCE_REPO").map_or_else(
@@ -157,9 +157,6 @@ pub struct WriterState {
     pub acked: u64,
     pub size: usize,
     pub copies: u8,
-    /// A producer of the release before batch format 3, begun beside its nodes: it writes
-    /// format 2 for its life, and a retry of its batch is of format 2.
-    pub format_2: bool,
     /// Each acknowledged batch's ack `nodes` (by its first_seq, the batch of one event at its
     /// index): the nodes that confirmed a durable copy when the client was answered. The
     /// copies past `copies` complete in the background (docs/ARCHITECTURE.md), so a node
@@ -247,7 +244,7 @@ pub struct Mesh {
     pub appended: Option<Bytes>,
     /// The node a scenario killed, to start again.
     pub killed: Option<usize>,
-    /// The node a scenario froze, to start again on this release (features/upgrade.feature).
+    /// The node a scenario froze, to start again.
     pub stopped: Option<usize>,
     /// The node's answer to an old standby collector's hash-only append (features/dedup.feature).
     pub refused: Option<Result<String, String>>,
@@ -285,13 +282,10 @@ pub struct Mesh {
     /// A reader's live tail, the stream it follows and the first sequences it received.
     pub tail: Option<(leader0_wire::client::Tail, String)>,
     pub tailed: Vec<u64>,
-    /// The previous release's node binary, if the cluster began on it, and the nodes that
-    /// run this release's since (features/upgrade.feature).
+    /// Another build's node binary (the Community edition's, the build without agents), if the
+    /// cluster began on it, and the nodes that run the suite's own since.
     pub previous: Option<PathBuf>,
     pub upgraded: std::collections::HashSet<usize>,
-    /// `previous` is a release before batch format 3 (not a build of this one: the Community
-    /// node's, or another build): writers begun beside it write format 2.
-    pub older: bool,
     /// The nodes' filesystem loses unsynced writes at a power cut (features/lostwrites.feature),
     /// and the writes and directory entries the cuts so far took back.
     pub lossy: Option<lostwrites::Lose>,
@@ -519,10 +513,7 @@ impl Mesh {
             let seq = writer.next_seq;
             let p = payload(&ws.name, seq, ws.size);
             let invoked = clock();
-            // (a producer of the previous release, beside its nodes: it writes format 2,
-            // which nodes of either release read; nodes are rolled before producers)
             let b = writer.encode(&[(seq, &p[..])]).unwrap();
-            let b = if ws.format_2 { format_2(&b) } else { b };
             let r = writer
                 .append_encoded(&b, 1)
                 .await
@@ -545,18 +536,6 @@ impl Mesh {
             });
         }
     }
-}
-
-/// A batch of format 3 as a producer of a release before it writes it: format 2's magic and its
-/// identity field (0, its own) in 4 bytes, under its CRC again.
-pub fn format_2(b: &Bytes) -> Bytes {
-    let at =
-        4 + 2 + Batch::stream_of(b).unwrap().len() + 2 + Batch::writer_of(b).unwrap().len() + 20;
-    assert_eq!(&b[..4], b"PCB3", "an uncompressed batch of format 3");
-    let mut v = [&b"PCB2"[..], &b[4..at + 4], &b[at + 8..b.len() - 4]].concat();
-    let crc = crc32c::crc32c(&v);
-    v.extend_from_slice(&crc.to_le_bytes());
-    Bytes::from(v)
 }
 
 /// The history's clock: nanoseconds since the run began.
@@ -870,7 +849,6 @@ pub fn new_writer(w: &mut Mesh, size: usize, copies: u8) -> usize {
         acked: 0,
         size,
         copies,
-        format_2: w.older,
         held: vec![],
     });
     i
@@ -4816,9 +4794,6 @@ pub fn batch_of(w: &Mesh, stream: &str, seq: u64) -> (Bytes, u8) {
         epoch: ws.epoch,
     };
     let b = Batch::encode(&log, seq, &[(seq, &payload(&ws.name, seq, ws.size)[..])]).unwrap();
-    // (as `Mesh::append` wrote it: of format 2 by a writer begun beside nodes of the previous
-    // release)
-    let b = if ws.format_2 { format_2(&b) } else { b };
     (b, ws.copies)
 }
 
@@ -5271,9 +5246,8 @@ pub async fn scrape(w: &Mesh, node: usize) -> String {
     current_names(body)
 }
 
-/// A scrape with its series under this release's names: a node of an earlier release (the
-/// upgrade scenarios' previous release) may name each
-/// series by an older prefix, which its `_build_info` series gives.
+/// A scrape with its series under this release's names: another build may name each series by
+/// another prefix, which its `_build_info` series gives.
 pub fn current_names(body: String) -> String {
     let prefix = body.lines().find_map(|l| {
         let name = l.strip_prefix("# TYPE ").unwrap_or(l);
@@ -7843,154 +7817,14 @@ pub async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     assert!(stored > 0 && stored * 10 < sent, "{stored} of {sent}");
 }
 
-// ---------------------------------------------------------------------------
-// Upgrade and rollback (features/upgrade.feature)
-
-/// A rollout as an operator does it, with a client writing all the while (the agents' step). While
-/// a node is down every acknowledged batch is served by a node that is up; once it is back and
-/// repair has run, by every node.
-pub async fn roll(w: &mut Mesh, _which: String, node: String, release: String, copies: u8) {
-    let release = match release.as_str() {
-        "this release" => "this",
-        _ => "previous",
-    };
-    let i = match w.writers.last() {
-        Some(_) => w.writers.len() - 1,
-        None => new_writer(w, 1000, copies),
-    };
-    let (ws, c) = (&w.writers[i], w.client());
-    let (name, size, epoch, from, old) =
-        (ws.name.clone(), ws.size, ws.epoch, ws.acked, ws.format_2);
-    let acked = Arc::new(std::sync::atomic::AtomicU64::new(from));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (a, s) = (acked.clone(), stop.clone());
-    let mut writer = tokio::spawn(async move {
-        let mut wr = Writer::new(c, "s", &name, epoch, 0, copies);
-        wr.next_seq = from;
-        while !s.load(Ordering::Acquire) {
-            let seq = wr.next_seq;
-            let p = payload(&name, seq, size);
-            let b = wr.encode(&[(seq, &p[..])]).unwrap();
-            let b = if old { format_2(&b) } else { b };
-            wr.append_encoded(&b, 1)
-                .await
-                .unwrap_or_else(|e| panic!("append {seq}: {e}"));
-            a.store(wr.next_seq, Ordering::Release);
-        }
-    });
-    let nodes = match node.parse::<usize>() {
-        Ok(i) => vec![i],
-        Err(_) => (0..w.n).collect(),
-    };
-    for i in nodes {
-        // the restart lands while the writer appends: once it has been acknowledged again
-        let (since, deadline) = (
-            acked.load(Ordering::Acquire),
-            Instant::now() + Duration::from_secs(30),
-        );
-        while acked.load(Ordering::Acquire) < since + 20 {
-            if writer.is_finished() {
-                // it ends only by panicking: its own error, not a timeout
-                let e = (&mut writer).await.expect_err("the writer stopped");
-                std::panic::resume_unwind(e.into_panic());
-            }
-            assert!(Instant::now() < deadline, "the writer is not acknowledged");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        on_release(w, i, release);
-        let told = acked.load(Ordering::Acquire);
-        let mut up = std::collections::BTreeSet::<u64>::new();
-        let mut serves = vec![];
-        for j in (0..w.n).filter(|&j| j != i) {
-            let got = tenant_read(&w.client(), j, "s").await.unwrap();
-            assert!(got.is_sorted_by(|a, b| a < b), "node {j} serves {got:?}");
-            up.extend(&got);
-            serves.push((j, got));
-        }
-        let lost: Vec<u64> = (0..told).filter(|s| !up.contains(s)).take(5).collect();
-        if let Some(&first) = lost.first() {
-            // (held and not served: behind a gap of the log, which repair closes. Held by none:
-            // lost. What is held is asked after the reads, and node `i` is starting again: a
-            // batch only it held may have been repaired from it since, if it answers by then)
-            let near: Vec<u64> = (first.saturating_sub(5)..told).take(20).collect();
-            let mut said = format!("node {i} down, {told} acknowledged: no node serves {lost:?}");
-            eprintln!("{said}"); // (a fetch that fails panics with its own error)
-            let ws = w.writers.last().unwrap();
-            for (j, got) in serves {
-                let held = w.fetch(j, ws, &near).await;
-                let held: Vec<u64> = held.iter().map(|b| b.id.first_seq).collect();
-                let got: Vec<u64> = got.into_iter().filter(|s| near.contains(s)).collect();
-                said += &format!("; of {near:?} node {j} served {got:?} and then held {held:?}");
-            }
-            let back = w.status(i).await.is_some();
-            said += &format!("; node {i} answers again by now: {back}");
-            panic!("{said}");
-        }
-        w.wait_ready(i).await;
-        let told = acked.load(Ordering::Acquire);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        for j in 0..w.n {
-            loop {
-                let got = tenant_read(&w.client(), j, "s").await.unwrap_or_default();
-                assert!(got.is_sorted_by(|a, b| a < b), "node {j} serves {got:?}");
-                if got.len() as u64 >= told {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "node {j}: {} of {told}",
-                    got.len()
-                );
-                let _ = w.client().control(j, &Control::Repair).await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    }
-    stop.store(true, Ordering::Release);
-    writer.await.unwrap();
-    w.writers[i].acked = acked.load(Ordering::Acquire);
-}
-
-/// The release this one comes from, whose control plane's messages are this one's (a tagged
-/// release's may not be, and nodes of two versions of them exchange none, docs/ARCHITECTURE.md):
-/// the commit where this branch leaves main, or on main the commit before.
-#[given(regex = r"^nodes of the commit this release comes from$")]
-pub async fn base_release(w: &mut Mesh) {
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(repo())
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
-    let head = git(&["rev-parse", "HEAD"]);
-    let base = match git(&["merge-base", "HEAD", "origin/main"]) {
-        b if b == head => git(&["rev-parse", "HEAD^"]),
-        b => b,
-    };
-    let out = Command::new(repo().join("scripts/previous-node.sh"))
-        .arg(&base)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    w.previous = Some(String::from_utf8(out.stdout).unwrap().trim().into());
-    w.older = true;
-}
-
 /// The Core node, leader0-cluster's own binary (`LEADER0_CORE_NODE_BIN`, else `leader0-node`).
 pub fn core_bin() -> PathBuf {
     std::env::var_os("LEADER0_CORE_NODE_BIN")
         .map_or_else(|| suite().core_node.clone(), PathBuf::from)
 }
 
-/// `node N is restarted on the Core build`: the others stay on the node they were (features/
-/// upgrade.feature). `node N is restarted on the Enterprise edition` takes it back.
+/// `node N is restarted on the Core build`: the others stay on the node they were. `node N is
+/// restarted on the Enterprise edition` takes it back.
 #[when(regex = r"^node (\d+) is restarted on the Core build$")]
 pub async fn restart_on_core(w: &mut Mesh, i: usize) {
     w.kill(i);
@@ -8058,6 +7892,7 @@ pub async fn export_refused(w: &mut Mesh, i: usize, msg: String) {
     assert!(!to.exists(), "an export was written");
 }
 
+/// Node `i` restarted on the suite's own build (`this`) or on `previous`, the other build.
 pub fn on_release(w: &mut Mesh, i: usize, release: &str) {
     w.kill(i);
     match release {
@@ -8166,20 +8001,6 @@ pub async fn restart_frozen(w: &mut Mesh) {
     w.wait_ready(i).await;
 }
 
-/// The node neither killed nor frozen, which stores none of the tenant's audit stream (its
-/// two nodes are those), restarted on this release.
-#[when(
-    regex = r#"^the node that does not store tenant "(\w+)"'s audit stream is restarted on this release, with the control plane's elections at (\d+) to (\d+) ms$"#
-)]
-pub async fn restart_not_storing_audit(w: &mut Mesh, _tenant: String, low: u64, high: u64) {
-    let i = (0..w.n)
-        .find(|&i| Some(i) != w.killed && Some(i) != w.stopped)
-        .unwrap();
-    control_elections(w, i, low, high).await;
-    on_release(w, i, "this");
-    w.wait_ready(i).await;
-}
-
 #[then(
     regex = r"^the metrics of the node that leads the control plane say an audit record is pending$"
 )]
@@ -8199,23 +8020,6 @@ pub async fn audit_pending_on_leader(w: &mut Mesh) {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-}
-
-/// A node of this release leads the control plane, and has had time to build the record
-/// again and append it.
-#[then(regex = r"^the node of this release leads the control plane$")]
-pub async fn upgraded_leads(w: &mut Mesh) {
-    let i = *w.upgraded.iter().next().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while gauge(w, i, "leader0_control_leader").await != 1.0 {
-        assert!(
-            Instant::now() < deadline,
-            "node {i} does not lead the control plane"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // (passes of its audit drain: it appends every `AUDIT_MS`, 250 ms, while one is pending)
-    tokio::time::sleep(Duration::from_secs(2)).await;
 }
 
 #[then(regex = r"^the metrics of every node say no audit record was dropped$")]

@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 CORE, AGENTS = "crates/acceptance/features/", "crates/acceptance-agents/features/"
-SKIP = "not @nightly and not @stress and not @memory and not @disk and not @upgrade"
+SKIP = "not @nightly and not @stress and not @memory and not @disk"
 # suite: its features, its package, then each run: the node's binary, the scenarios' tags
 SUITES = {
     "node": (CORE, "leader0-acceptance", [("leader0-node-single", f"(@community or @node) and not @community_build and {SKIP}")]),

@@ -84,7 +84,6 @@ pub async fn appends_through_sigterm(
         acked: 0,
         size,
         copies,
-        format_2: false,
         held: vec![],
     };
     let log = LogId {

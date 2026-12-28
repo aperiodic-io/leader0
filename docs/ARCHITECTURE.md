@@ -1434,7 +1434,7 @@ what a client is given. It is rustls with the ring provider (`transport.rs`).
 
 Limits.
 - **Not a rolling change.** Turning TLS on changes every address in the cluster at once, as
-  adopting `peer_token` does ("Upgrading and rolling back").
+  adopting `peer_token` does ("Upgrading").
 - **One set of trusted CAs a process** (`Limitation:` in the code). A node's own `tls.ca`, and a
   client's, are read once: a new CA takes a restart (a new certificate under the same CA does
   not).
@@ -2342,93 +2342,39 @@ Not built, in the order they are worth building:
 9. **A control-plane state past one message** (`control::MAX_STATE_BYTES`, a snapshot sent in parts):
    more tenants than it holds are for another cluster.
 
-## Upgrading and rolling back
+## Upgrading
 
-**The release that brings batch format 4 (0.10.0) is not a rolling upgrade.** Its nodes and SDKs
-work only with each other: a node, a gateway and an SDK refuse a peer protocol below 18 by name at
-the hello, and a node refuses to start on an earlier release's batches (step 4). Stop the whole
-cluster, start it on empty data directories and an empty object-store prefix (a look at one that
-holds an earlier release's chunks fails, naming their format), and move every SDK with it. The rest of this section
-holds between releases that keep the formats, each speaking a protocol the other takes.
+**This release reads only its own formats and speaks only its own peer protocol.** There is no
+rolling upgrade and no rollback before v1.0 (the owner's decision): no release reads what the
+release before it wrote, nor what the release after it will write. A data directory or a
+cluster of an earlier release does not open on this one, and one of this release does not
+open on an earlier one. Stop the whole cluster, start every node of this release on an empty
+data directory and an empty object-store prefix, and move every SDK with it.
 
-A cluster is upgraded one node at a time: stop the node, replace the binary, start it, wait
-until it answers and repair has brought it what it missed, then the next. Nodes of the
-release before and of this one serve one cluster together meanwhile. Rolling back is the same
-steps with the older binary.
+What a node refuses, each by name and before it writes anything (the format invariant: old
+data is refused loudly, never read as damage or truncated):
 
-The release rule:
+- **Its log.** A segment of format 1 or 2 (`segment N is format 2: this release reads only
+  format 3 ...: start on an empty data directory`), listed or a roll's successor; a `MANIFEST`
+  slot of format 1 (this release writes 2, a log without write caching, and 3, one with it); a
+  log whose oldest batch is of a batch format before 4. An index of another version is rebuilt
+  from its segment, which is refused first.
+- **Its database.** A stream summary, the checkpoint or an object store's row of another
+  version than `summary::VERSION` (12); an owned stream's copy of a version before 4; the files
+  a release before kept beside it: `owned.redb`, `placement.json`, `compact/` (the compacted
+  streams' snapshots) and `floors` (PCF1).
+- **Its object store.** An archive pack of a version before 3 (`PCAP` 2, no flags).
+- **Its peers and clients.** A hello, or a hello answer, of a peer protocol before 19 (`peer
+  protocol 18: this node speaks only peer protocol 19 ...`), at a node and at a gateway alike,
+  and in each SDK. A hello that says no protocol is of 19: nothing is answered in a layout of
+  before (the acks that named nodes by a bit each of 32, a read's batches without their times).
 
-1. **A release reads every format the release before it writes** (segment, index, manifest,
-   stream summaries, floors, the wire). Each format's older version has a read test.
-2. **A release refuses a format newer than it knows, loudly, and never misreads it.** A node
-   rolled back across a change of the stream summaries' format does not start: `streams
-   database: the checkpoint does not decode`, naming the format it found. The checkpoint and every
-   summary are written as this release's version (`summary::VERSION`, 12), whatever
-   they hold, so a release that reads only versions before 12 refuses the database at its start,
-   by the checkpoint (this release refuses 2 and 3, and reads 4 and on; v0.9.0 writes 12 too). Rolled back with its `streams.redb` rebuilt, a node starts with nothing doomed: the
-   deletes its log holds are applied again only where their floor is not in a summary
-   (`reapply_floors`), so what they doomed is not followed until an operator deletes the
-   streams again.
-3. **Rolling a node back across a format change needs that format's file rebuilt.** For the
-   stream summaries: remove the node's `streams.redb` and start it; the older release rebuilds
-   the summaries from its log (they are a cache of it) and serves. Not across format 11:
-   `streams.redb` then holds the owned streams' fences and the adopted list too, which no log
-   rebuilds, so such a node is replaced empty instead. A change to the segment,
-   index or manifest format cannot be rolled back this way: such a change ships in one release
-   that reads it before the release that writes it, so that the release before can still be
-   returned to.
-   Manifest format 3 (how a write-caching log's active segment is written) is written only by a
-   node with write caching on; one without writes format 2 as the release before did. To roll
-   a write-caching node back, set `flush_delay_ms` to 0 and start it once on this release (its
-   manifest is written as format 2), then roll back; the release before refuses format 3 by
-   name.
-   **The placement (in `streams.redb`) is of format 9 alone**: a node that a release with another
-   format gave an operator's list does not start on this one, nor the other way round. It says so,
-   naming the format.
-   **The exception, segment format 2, before v0.9.0: the release that brought it cannot be
-   rolled back.** It read
-   segments of format 1 and writes format 2 (each record with its batch's accept time) from its
-   first start, so once it has started on a node, the release before cannot read that node's
-   data: it refuses to start, naming the segment and its format, and writes nothing. No release
-   with data in service came before it. During the rollout from peer protocol 6, a node of 6
-   may take a batch within 8 bytes of a segment's room that a node of this release cannot log
-   (its records' header is 8 bytes longer): this release refuses that copy, so the batch stays
-   on the nodes that took it (in their segments of format 1, which read once they are
-   upgraded to that release), short of its copies. A release reads the segment format it
-   writes and the one before it: from format 3, a log that still holds a segment of format 1
-   is refused at the node's start, naming the segment and its format, and writes nothing;
-   upgrade through a release that reads formats 1 and 2 and run it until retention has
-   dropped those segments (the design notes). Only a segment size near the frame limit lets a batch come
-   that close to a segment's room.
-4. **Nodes before clients**, and every node before a feature of the new release is used
-   (a config field, a request or a record the older nodes do not know: each is refused or
-   ignored by them, and the section of each feature above says which).
-   Batch format 4 (`PCB4`, `PCZ6`, `PCZ7`) is not one: a node and an SDK read no format before
-   it, and refuse one by name (`batch format 3: this version reads format 4`). A node whose log
-   holds an earlier release's batches refuses to start, saying so, and writes nothing: start
-   it on an empty data directory. An event a node drops as a duplicate keeps its dedup key in
-   the stored batch (its key's bytes, no more: 16 for a 16-byte id), by which a reader knows which event it
-   passed over.
-   The SDKs since batch format 3 send a dedup id as itself (up to 1 KiB; a longer one as its
-   16-byte xxh3), where those before sent its 8-byte xxh3: the two are other keys to a
-   node, so an event an SDK before sent and one of this release sends again under the same id
-   are both stored, and nothing says so. Switch a producer's SDK once nothing it sent is still
-   to be retried: drain it (`sync`, every send acknowledged) and stop it, or wait out the
-   stream's dedup window (`dedup_window_ms`), before it starts on the new SDK.
-5. **A config section renamed is read under its old name for one release.** `archive`,
-   merged into `object_store` (the design notes, U5), is read as `object_store`
-   field for field (its `pack` dropped: the store always packs), and the node warns `archive:
-   read as object_store; rename it, the next release refuses it`; a config with both is
-   refused, naming them. `"packs": null` and `"archive": null`, which `init` of the release
-   before wrote, are read as absent. Rename `archive` to `object_store` before the next release.
+A release refuses a format newer than it knows the same way: `MANIFEST is format 4: this node
+reads format 3`, naming the file, and writes nothing.
 
-Not rolling changes, each a stop of the whole cluster or a second listener: turning TLS on
-(every address changes at once, "TLS" above), adopting `peer_token` (a node that has it
-refuses a peer that does not, "Tenants: scoped tokens"), a new CA (read once), and a new
-version of the control plane's messages (3, the release that rejoins a node whose `control/`
-directory was lost; 4, the hand-off of a leadership). Nodes of two such versions exchange no
-control-plane message, so a `control: true` cluster rolled one node at a time has no control
-plane while neither version has a majority.
+Not rolling changes either, each a stop of the whole cluster or a second listener: turning TLS
+on (every address changes at once, "TLS" above), adopting `peer_token` (a node that has it
+refuses a peer that does not, "Tenants: scoped tokens"), a new CA (read once).
 
 Config defaults that changed (a config that names the field keeps what it says):
 - **`fallocate_spares`**: unset, a write-caching node (`flush_delay_ms` > 0) reserves its
@@ -2442,17 +2388,9 @@ Config defaults that changed (a config that names the field keeps what it says):
   perf gate: about 16%), at the cost of the zeros between the deferred fsyncs (on a slow disk,
   ack p99 up to 2x); a roll still never stalls on them.
 
-Tests: `features/upgrade.feature`, on real processes of both releases (no CI job runs it: before
-v1.0 there is no rolling upgrade to keep):
-a node of this release beside two of the previous one (the newest `vX.Y.Z` tag,
-`scripts/previous-node.sh`), written and read through, and rolled back; every node rolled in
-turn under a writer, with every acknowledged batch served by a node that is up while one is
-down and by every node after repair, then one rolled back; and a node that wrote with write
-caching, whose rollback the previous release refuses (MANIFEST 3); and clients of both releases
-reading each other's acks (peer protocol 12). Not tested: an upgrade that
-skips a release, the
-control plane and the gateway across versions, and
-a rollback with streams out of RAM at scale.
+Tests: `features/formats.feature` (a log of a release before, and of a newer one, refused by
+name with nothing written; batches of an earlier format refused at the start), and each
+format's refusal in its crate (spec/README.md, "Format versions read").
 
 ## A reader's cursor across writer starts
 
@@ -2933,8 +2871,7 @@ rules do to them meanwhile), a rule per switch and a config per rule that fails 
    - the device's own blocks under a removed or cut file (encryption at rest is the
      volume's, the design notes, S2).
 7. **Formats.** Both took format 8, after an earlier change's 7 (dropped ranges). Since an earlier change the checkpoint and every summary are written as the release's own version
-   (12), whatever they hold, so no node is rolled back past a release without a rebuild of
-   `streams.redb` (Upgrading and rolling back, above).
+   (12), whatever they hold, and a database of another version is refused (Upgrading, above).
 
 Not built: a delete of every stream under a prefix in one request; a gauge read on a soak
 to publish N days for the service (the default is a week, stated, not yet measured); the
