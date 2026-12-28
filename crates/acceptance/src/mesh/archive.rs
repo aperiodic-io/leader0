@@ -484,38 +484,6 @@ pub async fn kill_archiver_mid_pass(w: &mut Mesh, n: u64) {
     println!("      (node {archiver}, at {seen})");
 }
 
-#[then(
-    regex = r"^within (\d+) seconds another node has taken over, and the archive holds every acknowledged batch$"
-)]
-pub async fn taken_over(w: &mut Mesh, secs: u64) {
-    let (acked, began) = (w.writers.last().unwrap().acked, Instant::now());
-    let top = |w: &Mesh| (chunks_in(&store(w)).values().flatten().map(|c| c.to)).max();
-    while top(w).unwrap_or(0) < acked {
-        assert!(
-            began.elapsed() < Duration::from_secs(secs),
-            "{:?} of {acked}",
-            top(w)
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    println!("      (after {:.1} s)", began.elapsed().as_secs_f64());
-    let mut took = 0.0;
-    for i in up(w) {
-        took += gauge(w, i, "leader0_archive_takeovers_total").await;
-    }
-    assert!(took > 0.0);
-    // and it is all there for a restore: an empty node of its own gets every batch
-    let config = empty_node(w);
-    let out = restore(&config, &[]).output().unwrap();
-    let said = String::from_utf8_lossy(&out.stdout);
-    let held = format!("{acked} batches");
-    assert!(
-        out.status.success() && said.contains(&held) && said.contains("0 objects not read"),
-        "{said}{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 #[when(regex = r#"^the operator archives tenant "(\w+)" to destination "(\w+)"$"#)]
 pub async fn archive_to(w: &mut Mesh, tenant: String, name: String) {
     let (ok, said) = crate::operator(w, &["tenant", "--id", &tenant, "--archive", &name]).await;

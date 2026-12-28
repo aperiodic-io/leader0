@@ -2661,6 +2661,22 @@ pub async fn reads_on_past_retention(w: &mut Mesh, n: u64, i: usize) {
     assert_eq!(seqs, (first..ws.acked).collect::<Vec<_>>());
 }
 
+/// Its own view, which is the cell's once it has applied what the cell committed.
+#[then(regex = r"^within (\d+) seconds node (\d+) holds exactly the writer's (\d+) batches$")]
+pub async fn holds_exactly_soon(w: &mut Mesh, secs: u64, i: usize, n: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let s = w.status(i).await.unwrap();
+        let name = &w.writers.last().unwrap().name;
+        let f = s.logs.iter().find(|f| f.log.writer == *name);
+        if f.is_some_and(|f| (f.contiguous, f.high) == (n, n)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "node {i}: {:?}", s.logs);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(regex = r"^node (\d+) holds exactly the writer's (\d+|acknowledged) batches$")]
 pub async fn holds_exactly(w: &mut Mesh, i: usize, n: String) {
     let s = w.status(i).await.unwrap();
