@@ -411,7 +411,8 @@ impl Store {
                         of_run.push((spill.put(&b)?, ms));
                     }
                     Ok(())
-                })?;
+                })
+                .with_context(|| format!("{name} in the archive"))?;
             }
             at.push((of.line.len(), of_run));
         }
@@ -881,6 +882,24 @@ mod props {
         super::revoke(&mut new, &revoked);
         assert_eq!(live(&new[0]).collect::<Vec<_>>(), [&issue("l")]);
         assert_eq!(own(&new[0]).len(), 5);
+    }
+
+    /// Why: an operator whose restore is refused has to know which object of the bucket to get back.
+    #[test]
+    fn a_damaged_pack_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("run")).unwrap();
+        let packs = vec!["run/1-5-0-1._.0".to_string()];
+        let state = State {
+            packs,
+            ..State::default()
+        };
+        std::fs::write(dir.path().join("run/1-5-0-1.state"), state.encode()).unwrap();
+        std::fs::write(dir.path().join("run/1-5-0-1._.0"), b"not a pack").unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let cfg = serde_json::from_value(serde_json::json!({ "url": url })).unwrap();
+        let e = format!("{:#}", read(&cfg).unwrap_err());
+        assert!(e.contains("run/1-5-0-1._.0"), "{e}");
     }
 
     /// Why: a torn upload leaves a state that does not read. Its run was never logged as stored,
