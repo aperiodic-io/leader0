@@ -1545,14 +1545,16 @@ impl Node {
             } => {
                 few(cursor)?;
                 let from = cursor_from_wire(cursor.clone(), stream);
-                let v = View::of(t, stream, |l| {
+                let most = (max_bytes as usize).min(MAX_FRAME_BYTES - (1 << 20));
+                // (a cursor far behind would have every record past it held, for one page)
+                let range = |l: &Log| {
                     let at = position(&from, &log_id(stream, &l.writer, l.epoch));
                     (at.unwrap_or(0).min(l.next), l.next)
-                });
+                };
+                let v = View::paged(t, stream, range, most);
                 let held = v.as_ref().map_or(0, View::held);
                 let more = |v: &View| v.logs.iter().any(|w| w.from < w.to);
                 if let Some(v) = v.filter(more) {
-                    let most = (max_bytes as usize).min(MAX_FRAME_BYTES - (1 << 20));
                     let cold = v.on_disk();
                     let again = c.clone();
                     let run: Run = Box::new(move |segs, store| {
@@ -2182,12 +2184,17 @@ impl Node {
             OwnerReq::Read {
                 from, max_bytes, ..
             } => {
-                let v = view(self, from, len);
+                let most = (max_bytes as usize).clamp(1, MAX_BATCH_BYTES / 2);
+                let v = View::paged(
+                    &self.core.table,
+                    &stream,
+                    |l| (from.clamp(l.start, l.next.max(l.start)), len.min(l.next)),
+                    most,
+                );
                 let held = v.as_ref().map_or(0, View::held);
                 let run = move |segs: &_, store: &_| {
                     let v = v.as_ref().context("the owner's stream has no row")?;
                     let (recs, _) = v.clone().records(segs)?;
-                    let most = (max_bytes as usize).clamp(1, MAX_BATCH_BYTES / 2);
                     let (mut events, mut bytes) = (vec![], 0);
                     for (b, _) in batches(place(v, segs, store), &recs, most)? {
                         for e in Batch::parse(b)?.try_events()? {
@@ -2509,11 +2516,12 @@ impl Node {
                 continue;
             }
             let name = &self.core.table.streams[f.row as usize].name;
-            let v = View::of(&self.core.table, name, |l| {
+            let range = |l: &Log| {
                 let from = at.get(&(l.writer.to_string(), l.epoch)).copied();
                 let past = position(&f.past, &log_id(name, &l.writer, l.epoch));
                 (from.max(past).unwrap_or(0), l.next)
-            });
+            };
+            let v = View::paged(&self.core.table, name, range, FEED_READ);
             let Some(v) = v.filter(|v| v.logs.iter().any(|w| w.from < w.to)) else {
                 let s = &self.core.table.streams[f.row as usize];
                 let f = self.feeds.get_mut(&id).expect("just seen");
@@ -2527,7 +2535,7 @@ impl Node {
             *reads.entry(to).or_default() += 1;
             self.behind.push(id);
             let run = move |segs: &_, store: &_| {
-                let (recs, logs) = v.clone().records(segs)?;
+                let (recs, logs, cut) = v.clone().records_cut(segs)?;
                 let (got, all) = read::page(
                     Place {
                         stream: &v.stream,
@@ -2540,7 +2548,7 @@ impl Node {
                 let to = logs.iter().map(|l| (l.writer.to_string(), l.epoch, l.to));
                 Ok(Got::Feed(
                     got.into_iter().map(|b| b.0).collect(),
-                    all,
+                    all && !cut,
                     to.collect(),
                 ))
             };
