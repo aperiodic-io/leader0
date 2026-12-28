@@ -119,6 +119,15 @@ pub struct Rest {
 pub const INFLATE: usize = 16 << 20;
 
 /// An ack of a batch refused before it is stored.
+/// Refuses a cursor from the wire that names more writer logs than a reader has.
+fn cursor_fits(logs: usize) -> Result<()> {
+    ensure!(
+        logs <= MAX_CURSOR_LOGS,
+        "a cursor names at most {MAX_CURSOR_LOGS} writer logs: {logs}"
+    );
+    Ok(())
+}
+
 fn none(crc: u32) -> Ack {
     Ack {
         status: AckStatus::Rejected,
@@ -1388,6 +1397,7 @@ impl Node {
                 max_bytes,
                 times,
             } => {
+                cursor_fits(cursor.len())?;
                 let from = cursor_from_wire(cursor.clone(), stream);
                 let v = View::of(t, stream, |l| {
                     let at = position(&from, &log_id(stream, &l.writer, l.epoch));
@@ -2079,6 +2089,7 @@ impl Node {
             n < FEEDS_PER_CONN,
             "a connection has {FEEDS_PER_CONN} feeds at most"
         );
+        cursor_fits(s.cursor.len())?;
         let from = cursor_from_wire(s.cursor, &s.stream);
         self.send(to.0, Kind::Push, to.1, &[]);
         self.feed(to, &s.stream, Some(from));

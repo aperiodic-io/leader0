@@ -7592,6 +7592,33 @@ fn the_feeds_of_a_connection_read_no_more_at_once_than_it_may_queue() {
 
 /// Why: what a payer holds is not lowered as its connections are closed, so once all of its that hold
 /// something were, those that hold nothing came next: idle clients cut for reading too little.
+/// Why: a cursor's size is the client's to choose, and every read and feed from it looks its logs up.
+#[test]
+fn a_cursor_of_more_writer_logs_than_a_reader_has_is_refused() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    to.store(1, &batch(&log("s", "w", 1), 0, 1, 0));
+    let cursor = |n: usize| -> WireCursor { (0..n).map(|i| (format!("w{i}"), 1, 0)).collect() };
+    let read = |n| Control::ReadCursor {
+        stream: "s".into(),
+        cursor: cursor(n),
+        max_bytes: 1 << 20,
+        times: false,
+    };
+    assert_eq!(to.read(&read(MAX_CURSOR_LOGS)).len(), 1);
+    let why = to.tell(&read(MAX_CURSOR_LOGS + 1)).unwrap_err();
+    assert!(why.contains("writer logs"), "{why}");
+    for (n, taken) in [(MAX_CURSOR_LOGS, true), (MAX_CURSOR_LOGS + 1, false)] {
+        let id = to.subscribe("s", cursor(n)).unwrap();
+        let f = to.frame().unwrap();
+        assert_eq!((f.req_id, f.kind != Kind::Error), (id, taken));
+        // (and what the feed that was taken brings)
+        if taken {
+            to.pushed(id);
+        }
+    }
+}
+
 /// Why: a client that takes nothing of its answers holds their memory, and a node that stops is
 /// held up by it, for as long as it likes to.
 #[test]
