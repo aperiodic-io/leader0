@@ -2,7 +2,7 @@
 # The Jepsen suite's cluster (jepsen/README.md): build, start, test, stop.
 #
 #   jepsen/run.sh build             # the node, the sidecar, LazyFS, the images
-#   jepsen/run.sh up [nodes]        # a control container and n1..nN (default 5)
+#   jepsen/run.sh up [nodes]        # a control container and n1..nN (default 3, a cell)
 #   jepsen/run.sh test <lein run test args>   # e.g. --workload append --nemesis partition,kill
 #   jepsen/run.sh suite <args>      # the standard matrix (lein run suite)
 #   jepsen/run.sh check             # the checkers' own tests (lein test)
@@ -50,7 +50,7 @@ build() {
 }
 
 up() {
-  local n=${1:-5} m2=${JEPSEN_M2:-leader0-jepsen-m2} disk=${JEPSEN_DISK_MB:-2048}
+  local n=${1:-3} m2=${JEPSEN_M2:-leader0-jepsen-m2} disk=${JEPSEN_DISK_MB:-2048}
   # (dependencies kept across runs and projects: a volume `down -v` leaves alone)
   [[ $m2 == /* ]] || docker volume create "$m2" > /dev/null
   {
@@ -97,7 +97,7 @@ lein_run() {
 
 case "${1:-}" in
   build) build ;;
-  up) up "${2:-5}" ;;
+  up) up "${2:-3}" ;;
   test) shift; lein_run test "$@" ;;
   suite) shift; lein_run suite "$@" ;;
   check) "${compose[@]}" exec -T control lein ${JEPSEN_LEIN:-} test ;;
