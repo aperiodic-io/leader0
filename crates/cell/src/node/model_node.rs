@@ -1,6 +1,7 @@
 //! Whole nodes, each with its loop and its threads on real files, asked over TCP by a client that
 //! goes by today's wire protocol alone: every answer is that of a plain reference, whichever node
 //! gives it and whichever node was killed before.
+mod model_export;
 mod model_power;
 
 use super::*;

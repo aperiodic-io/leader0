@@ -351,6 +351,8 @@ enum Back {
     /// A scrub came upon it, or is done: who asked for it.
     Rotten(u64, Damaged),
     Scrubbed(u64, (usize, u64), Result<Found>),
+    /// What the export asks of the loop.
+    Ask(crate::export::Ask),
 }
 
 /// A scrub's thread, which ends soon after this goes: it holds the log.
@@ -563,6 +565,8 @@ pub struct Node {
     cramped: bool,
     /// Who led last, and in which term.
     pub led: (Option<u32>, u64),
+    /// The table export, on a thread of its own.
+    export: Option<crate::export::Export>,
     /// Jobs that other threads have.
     away: usize,
     /// It stops once it answered what it took.
@@ -677,7 +681,7 @@ fn unserved(cfg: &NodeConfig) -> Vec<String> {
         domain, streams, flush_delay_ms, delete_within_ms, control: _, audit,
         replace_after_ms, replace_voters_after_ms, disk_reserve_bytes: _, memory_reserve_bytes,
         node_key, require_node_keys, place_through_log,
-        max_writer_logs_per_stream, object_store, entitlement, export,
+        max_writer_logs_per_stream, object_store, entitlement, export: _,
     } = cfg;
     let mut domains: Vec<&String> = cfg
         .peers
@@ -710,7 +714,6 @@ fn unserved(cfg: &NodeConfig) -> Vec<String> {
             "entitlement",
             entitlement.is_some() && !crate::edition::is_set(),
         ),
-        ("export", export.is_some()),
     ];
     let mut all: Vec<String> = (asked.iter().filter(|a| a.1)).map(|a| a.0.into()).collect();
     for (k, s) in streams {
@@ -722,7 +725,7 @@ fn unserved(cfg: &NodeConfig) -> Vec<String> {
             extents,
             tier,
             remote_retention_ms,
-            export,
+            export: _,
             owned: _,
         } = s;
         let asked = [
@@ -731,7 +734,6 @@ fn unserved(cfg: &NodeConfig) -> Vec<String> {
             ("extents", *extents),
             ("tier", *tier),
             ("remote_retention_ms", remote_retention_ms.is_some()),
-            ("export", *export),
         ];
         let asked = asked.iter().filter(|a| a.1);
         all.extend(asked.map(|a| format!("streams.{k}.{}", a.0)));
@@ -742,6 +744,7 @@ fn unserved(cfg: &NodeConfig) -> Vec<String> {
 /// What this build has none of, refused before anything is written.
 fn check(cfg: &NodeConfig) -> Result<()> {
     tls::check(cfg)?;
+    crate::export::check(cfg)?;
     ensure!(cfg.peers.len() <= 2, "a cell is of three nodes at most");
     let least = crate::edition::LEAST_SEGMENT;
     ensure!(
@@ -1119,6 +1122,7 @@ impl Node {
         core_cfg.archive = archive.as_ref().map(|a| a.0);
         // (the directory is held from here on, and no port before it is)
         let core = open(&core_cfg, Duration::from_secs(1))?;
+        let export = crate::export::open(&cfg)?;
         let cut = core.wal.log.stats();
         if cut.recovery_truncated_bytes > 0 {
             say!(
@@ -1188,12 +1192,21 @@ impl Node {
                 );
             }
         }
+        let cfg = Arc::new(cfg);
+        let export = export
+            .map(|x| {
+                let (tx, waker) = (back.0.clone(), waker.clone());
+                let post = move |a| tx.send(Back::Ask(a)).is_ok() && waker.wake().is_ok();
+                crate::export::Export::start(x, cfg.clone(), Box::new(post))
+            })
+            .transpose()?;
         Ok(Node {
+            export,
             local,
             peers: (cfg.peers.iter()).map(|p| (p.id, p.addr.clone())).collect(),
             led_at: now(),
             looked: cfg.peers.is_empty(),
-            cfg: Arc::new(cfg),
+            cfg,
             tls,
             core_cfg,
             core,
@@ -1602,6 +1615,7 @@ impl Node {
             b => b,
         };
         match b {
+            Back::Ask(f) => f(self),
             Back::Found(n, at) => self.found(n, at),
             Back::Read(job, Err(e)) if e.is::<Damaged>() => {
                 self.away -= 1;
@@ -1705,6 +1719,12 @@ impl Node {
         Ok(())
     }
 
+    /// The term in which this node is the one to export, if it is (`export`).
+    pub(crate) fn exports_in(&self) -> Option<u64> {
+        let leads = self.core.leads() && self.core.fresh() && !self.copying;
+        leads.then(|| self.core.term())
+    }
+
     /// Has a thread put what the archive has not yet in it.
     fn store(&mut self) -> Result<()> {
         let Some(a) = self.archive.clone().filter(|_| !self.storing) else {
@@ -1794,6 +1814,10 @@ impl Node {
         }
         if !self.copying {
             self.core.tick(self.times().0);
+        }
+        let failed = |e: &crate::export::Export| e.fatal.load(Relaxed);
+        if self.export.as_ref().is_some_and(failed) {
+            return Err(leader0_storage::Error::Fatal("the export's ids".into()).into());
         }
         let room = self.core.wal.log.stats().room;
         self.room(room);
@@ -2872,6 +2896,9 @@ impl Node {
             }
         }
         o += &self.local.metrics(self.times().1);
+        if let Some(e) = &self.export {
+            e.x.metrics(&mut o);
+        }
         o += "# TYPE leader0_append_seconds histogram\n";
         for (h, is) in self.times.append.iter().zip(crate::serve::OUTCOMES) {
             h.render(

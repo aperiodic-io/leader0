@@ -3797,6 +3797,14 @@ request), and a batch answered `Unknown` that repair completes after, which the 
 (its writer was not told that it is stored). A first start is told from a cluster that lost most
 nodes' directories at once by nothing: the node admits there (docs/ARCHITECTURE.md).
 
+**A cell's table export (`crates/cell/src/export.rs`).** The leader runs leader0-node's exporter on its
+copy of the log, while its lease lasts. It has no rule of its own for safety: two exporters at once and a
+takeover are `ExportShared`'s, the dedup ids past a node's list `Export`'s `gap_first`, of a node that has
+the whole log. At the code, `node::model_node::model_export`: a cell of three against a reference table,
+with its leader killed (its disk kept or lost) and streams deleted (6 random runs of up to 13 steps, one that
+fails if a new leader takes no id from its log, and one where retention overtakes the export). Not verified: a kill in the middle of a commit
+there (the scenarios of `features/export*.feature` do that), and Iceberg (the same reading side).
+
 ## A prefix copied into another cluster: `Import` (`crates/models/src/import.rs`)
 
 **Model.** One log of six kinds in the source (trimmed, with a gap, both in either order, gone, some of it only in

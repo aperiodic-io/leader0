@@ -23,6 +23,7 @@ pub mod dedup;
 #[cfg(test)]
 mod disk;
 pub mod edition;
+pub mod export;
 pub mod mover;
 mod moves;
 pub mod mv;

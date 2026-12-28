@@ -1971,6 +1971,19 @@ impl<X: Ext> Exporter<X> {
         r
     }
 
+    /// Lets go of what was read and of the tables as they were, for a node that did not export
+    /// for a while: the next pass reads them again and each log from its watermark there.
+    pub async fn restart(&self) {
+        self.state.lock().await.clear();
+        let noted = self.dirty.noted();
+        self.dirty.settle(noted.1.keys(), &noted);
+    }
+
+    /// Something was deleted: the next pass lets go of its dedup ids.
+    pub fn deleted(&self) {
+        self.purge.store(true, Relaxed);
+    }
+
     /// Its config, as `preset` fixed it.
     pub fn cfg(&self) -> &ExportConfig {
         &self.cfg

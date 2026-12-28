@@ -1037,7 +1037,6 @@ async fn a_cell_made_again_acknowledges_nothing_past_what_it_lost() {
 #[test]
 fn a_setting_this_build_lacks_is_refused_by_name() {
     let base = common::ports(2);
-    let store = serde_json::json!({"url": "file:///nowhere"});
     let of = |v: serde_json::Value| serde_json::json!({"a/*": v});
     let cases = [
         ("flush_delay_ms", 5.into(), "flush_delay_ms"),
@@ -1056,7 +1055,11 @@ fn a_setting_this_build_lacks_is_refused_by_name() {
             true.into(),
             "require_encrypted_volume",
         ),
-        ("export", store, "export"),
+        (
+            "streams",
+            of(serde_json::json!({"export": true})),
+            "that takes the node's export",
+        ),
         (
             "streams",
             of(serde_json::json!({"compacted": true})),

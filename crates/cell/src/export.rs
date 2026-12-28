@@ -1,0 +1,343 @@
+//! The table export of a cell: leader0-node's exporter (`leader0_node::export`), on a thread of its
+//! own, reading this node's copy of the log through `export::Host`. What the loop knows (the table,
+//! the floors) is asked of it between turns; the files are read off it, as any read's are.
+//!
+//! One node exports, the leader, while its lease lasts (`Core::fresh`): it has all that was
+//! acknowledged, and a leader that was cut off stops. That is to have the work done once, not for
+//! safety: two at once are what the ExportShared model takes (`PutMode::Create`, and a commit on
+//! another's is read and rebased on). A node that comes to lead reads the table again and each log
+//! from its watermark there (the model's takeover); the dedup ids past its own list it reads from
+//! its copy of the log, which is the whole log, as a node alone's (`ids`, `gap_first`).
+
+use crate::node::{Node, say};
+use crate::read::{self, Place, View};
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use leader0_node::export::{Exporter, Host, Next};
+use leader0_node::node::{NodeConfig, StreamConfig};
+use leader0_node::store::Unread;
+use leader0_node::summary::Db;
+use leader0_storage::Lsn;
+use leader0_wire::proto::{Batch, Frontier, LogId};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::sync_channel;
+use std::time::Duration;
+
+/// What the loop is asked to do between two turns.
+pub type Ask = Box<dyn FnOnce(&Node) + Send>;
+/// Hands an ask to the loop. False: it has stopped.
+pub type Post = Box<dyn Fn(Ask) -> bool + Send + Sync>;
+
+const CACHE: usize = 8 << 20;
+
+/// The export, as the node's loop holds it.
+pub struct Export {
+    pub x: Arc<Exporter>,
+    /// The export's ids could not be written: the node stops (`Ack means durable`).
+    pub fatal: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        // (not joined: it may be waiting for the loop that drops this)
+        self.stop.store(true, Relaxed);
+    }
+}
+
+/// Refused before anything is written: a stream to export, and nothing to export it to.
+pub fn check(cfg: &NodeConfig) -> Result<()> {
+    let k = cfg.streams.iter().find(|(_, c)| c.export);
+    if let Some((k, _)) = k.filter(|_| cfg.export.is_none()) {
+        anyhow::bail!("stream {k:?} export: that takes the node's export");
+    }
+    Ok(())
+}
+
+/// The exporter of `cfg`, not yet running; None: the config has none.
+pub fn open(cfg: &NodeConfig) -> Result<Option<(Arc<Exporter>, Db)>> {
+    let Some(of) = &cfg.export else {
+        return Ok(None);
+    };
+    let x = Exporter::open(of).context("export")?;
+    if let Some(w) = leader0_node::export::ids::short_logs(cfg) {
+        say(format_args!("{w}"));
+    }
+    let db = Db::open(&cfg.data_dir.join("export.redb"), CACHE).map_err(anyhow::Error::msg)?;
+    Ok(Some((Arc::new(x), db)))
+}
+
+impl Export {
+    pub fn start((x, db): (Arc<Exporter>, Db), cfg: Arc<NodeConfig>, send: Post) -> Result<Export> {
+        let fatal = Arc::new(AtomicBool::new(false));
+        db.fence_with(fatal.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let cell = Cell::new(cfg, db, send);
+        let (its, stopped) = (x.clone(), stop.clone());
+        let every = Duration::from_millis(x.cfg().interval_ms.max(1));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        std::thread::Builder::new()
+            .name("export".into())
+            .spawn(move || {
+                let mut led = None;
+                while !stopped.load(Relaxed) {
+                    rt.block_on(step(&its, &cell, &mut led));
+                    std::thread::sleep(every);
+                }
+            })?;
+        Ok(Export { x, fatal, stop })
+    }
+}
+
+/// A pass, where this node is the one to make it. `led`: the term it made its last in.
+async fn step(x: &Exporter, cell: &Cell, led: &mut Option<u64>) {
+    // (no answer: the node stops)
+    let Ok((term, deletes)) = cell.ask(|n| (n.exports_in(), n.core.table.gone)) else {
+        return;
+    };
+    if term != *led {
+        // (what was read under another lead is another's by now)
+        x.restart().await;
+        cell.forget();
+        *led = term;
+    }
+    if term.is_none() {
+        return;
+    }
+    if cell.deleted(deletes) {
+        x.deleted();
+    }
+    if let Err(e) = x.pass(cell, leader0_node::store::now_ms()).await {
+        say(format_args!(
+            "export: {e:#}; the next pass reads from the table"
+        ));
+    }
+}
+
+/// `export::Host` of a cell's node.
+struct Cell {
+    cfg: Arc<NodeConfig>,
+    db: Db,
+    send: Post,
+    /// How far each log went when it was last told of (`appended`).
+    seen: Mutex<HashMap<LogId, u64>>,
+    deletes: Mutex<u64>,
+}
+
+/// The logs of the streams that `of` takes, as far as readers see them.
+fn frontiers(n: &Node, of: impl Fn(&str) -> bool) -> Vec<Frontier> {
+    let t = &n.core.table;
+    let streams = t.streams.iter();
+    // (a tenant that moved away is exported where it is read)
+    let streams = streams.filter(|s| of(&s.name) && t.marks.reads(&s.name));
+    streams
+        .flat_map(|s| {
+            s.logs.iter().map(|l| Frontier {
+                log: LogId {
+                    stream: s.name.to_string(),
+                    writer: l.writer.to_string(),
+                    epoch: l.epoch,
+                },
+                contiguous: l.next,
+                high: l.high(),
+            })
+        })
+        .collect()
+}
+
+impl Cell {
+    fn new(cfg: Arc<NodeConfig>, db: Db, send: Post) -> Cell {
+        Cell {
+            cfg,
+            db,
+            send,
+            seen: Default::default(),
+            deletes: Default::default(),
+        }
+    }
+
+    fn ask<T: Send + 'static>(&self, f: impl FnOnce(&Node) -> T + Send + 'static) -> Result<T> {
+        let (tx, rx) = sync_channel(1);
+        let sent = (self.send)(Box::new(move |n| _ = tx.send(f(n))));
+        anyhow::ensure!(sent, "the node stops");
+        rx.recv().context("the node stops")
+    }
+
+    fn forget(&self) {
+        self.seen.lock().clear();
+    }
+
+    /// Whether something was deleted since the last ask.
+    fn deleted(&self, now: u64) -> bool {
+        std::mem::replace(&mut *self.deletes.lock(), now) != now
+    }
+
+    fn exported(&self, stream: &str) -> bool {
+        // (the node's own streams are none's)
+        !stream.starts_with("__") && self.cfg.stream(stream).is_some_and(|c| c.1.export)
+    }
+
+    /// The batches of `log` from `at`, as many as `max` bytes and at least one, with when each was
+    /// accepted; or, where retention left nothing before a later sequence, that one.
+    fn read(&self, log: &LogId, at: u64, max: usize) -> Result<Next> {
+        let id = log.clone();
+        let view = move |n: &Node| {
+            let t = &n.core.table;
+            let s = t.get(&id.stream);
+            let floor = s.map_or(0, |s| s.floor);
+            let v = s.and_then(|s| s.log_of(&id.writer, id.epoch)).map(|l| {
+                let range = (at.min(l.next), l.next);
+                let v = View::of(t, &id.stream, |of| match of.lid == l.lid {
+                    true => range,
+                    false => (0, 0),
+                });
+                (v, at.max(l.start), l.next)
+            });
+            (floor, v, n.core.segs.clone(), n.core.wal.store.clone())
+        };
+        let (floor, v, segs, store) = self.ask(view)?;
+        let Some((Some(v), from, next)) = v else {
+            return Ok(Next {
+                floor,
+                got: Ok(vec![]),
+            });
+        };
+        let stream = log.stream.as_str();
+        let (recs, _) = v.records(&segs)?;
+        // (retention takes a log from its start on: a hole before the first kept is its)
+        let first = recs.first().map_or(next, |r| r.first);
+        if first > from {
+            return Ok(Next {
+                floor,
+                got: Err(first),
+            });
+        }
+        let at = Place {
+            stream,
+            segs: &segs,
+            store: &store,
+        };
+        // Limitation: an entry that does not read fails the pass, till a client's read or a
+        // scrub has a peer's put in its place
+        let got = read::batches(at, &recs, max)?;
+        let got = got
+            .into_iter()
+            .map(|(b, ms)| Ok((Some(ms), Batch::parse(b)?)))
+            .collect::<Result<_>>()?;
+        Ok(Next {
+            floor,
+            got: Ok(got),
+        })
+    }
+}
+
+impl Host for Cell {
+    fn id(&self) -> u32 {
+        self.cfg.id
+    }
+
+    fn class(&self, stream: &str) -> Option<StreamConfig> {
+        self.cfg.stream(stream).map(|c| c.1.clone())
+    }
+
+    fn window_ms(&self) -> Option<u64> {
+        self.cfg.dedup_window_ms
+    }
+
+    // (0 of a node that stops: nothing is taken for deleted that may not be)
+    fn deleted_below(&self, stream: &str) -> u64 {
+        let stream = stream.to_string();
+        // Limitation: a turn of the loop for each file of the table, at each pass; floors kept
+        // beside the table if tables get to very many files
+        let floor = self.ask(move |n| n.core.table.get(&stream).map_or(0, |s| s.floor));
+        floor.unwrap_or(0)
+    }
+
+    fn db(&self) -> Db {
+        self.db.share()
+    }
+
+    fn appended(&self) -> Vec<LogId> {
+        let cfg = self.cfg.clone();
+        let exported = move |s: &str| cfg.stream(s).is_some_and(|c| c.1.export);
+        // Limitation: every exported log is looked at, at each pass
+        let Ok(all) = self.ask(move |n| frontiers(n, exported)) else {
+            return vec![];
+        };
+        let mut seen = self.seen.lock();
+        all.into_iter()
+            .filter(|f| seen.insert(f.log.clone(), f.contiguous) != Some(f.contiguous))
+            .map(|f| f.log)
+            .collect()
+    }
+
+    fn held(&self, _: &mut Unread) -> (Vec<Frontier>, Option<anyhow::Error>) {
+        match self.ask(|n| frontiers(n, |_| true)) {
+            Ok(mut all) => {
+                all.retain(|f| self.exported(&f.log.stream));
+                (all, None)
+            }
+            Err(e) => (vec![], Some(e)),
+        }
+    }
+
+    fn logs_of(&self, stream: &str) -> Result<Vec<Frontier>> {
+        let stream = stream.to_string();
+        self.ask(move |n| frontiers(n, |s| s == stream))
+    }
+
+    // (what a cell applied is committed: on a majority's disks)
+    async fn synced(&self) -> Result<Lsn> {
+        Ok(Lsn::MAX)
+    }
+
+    async fn next(&self, log: &LogId, at: u64, _: Lsn, max: usize) -> Result<Next> {
+        self.read(log, at, max)
+    }
+
+    fn batches(&self, log: &LogId, at: u64, max: usize) -> Result<Vec<(Bytes, Option<u64>)>> {
+        let mut next = self.read(log, at, max)?;
+        if let Err(first) = next.got {
+            next = self.read(log, first, max)?;
+        }
+        Ok((next.got.unwrap_or_default().into_iter())
+            .map(|(ms, b)| (b.bytes, ms))
+            .collect())
+    }
+
+    // (a log shows nothing past a gap: it has no hole but what retention took from its start)
+    fn past_gone(&self, _: &LogId, _: u64) -> u64 {
+        u64::MAX
+    }
+
+    fn cursor_at(&self, stream: &str, time_ms: u64) -> Result<HashMap<LogId, u64>> {
+        let name = stream.to_string();
+        let (v, segs) = self.ask(move |n| {
+            let v = View::of(&n.core.table, &name, |l| (l.start, l.next));
+            (v, n.core.segs.clone())
+        })?;
+        let Some(v) = v else {
+            return Ok(Default::default());
+        };
+        let (recs, logs) = v.records(&segs)?;
+        let at = read::at_time(&recs, &logs, time_ms).into_iter();
+        Ok(at
+            .map(|(writer, epoch, seq)| {
+                let stream = stream.to_string();
+                (
+                    LogId {
+                        stream,
+                        writer,
+                        epoch,
+                    },
+                    seq,
+                )
+            })
+            .collect())
+    }
+}
