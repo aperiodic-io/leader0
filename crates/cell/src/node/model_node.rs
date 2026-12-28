@@ -204,7 +204,12 @@ impl Cell {
     }
 
     fn metric(&self, n: usize, name: &str) -> u64 {
-        let p = self.page(n, "/metrics");
+        let mut p = String::new();
+        // (a node that recovers answers that it does)
+        until("the metrics", || {
+            p = self.page(n, "/metrics");
+            !p.contains("\nrecovering: ")
+        });
         let v = p
             .lines()
             .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
