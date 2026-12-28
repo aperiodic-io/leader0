@@ -3846,6 +3846,11 @@ with its leader killed (its disk kept or lost) and streams deleted (6 random run
 fails if a new leader takes no id from its log, and one where retention overtakes the export). Not verified: a kill in the middle of a commit
 there (the scenarios of `features/export*.feature` do that), and Iceberg (the same reading side).
 
+**A stream's writer logs in a cell (`crates/cell/src/logs.rs`).** A writer's log is found at once, as by looking through
+them all (`logs::props`); a stream has 10,000 at most, a writer past that is refused, and those let go of to stay under it
+are the same on a node that starts from a snapshot (`seg::model`: `a_stream_has_so_many_logs_and_the_same_after_a_restart`).
+A writer whose logs all went is no longer held to its older epochs.
+
 **A cell's archive on real processes.** `features/archive.feature`: everything acknowledged gets to the
 bucket through kills and a store that is away; the leader killed, also as it puts, or frozen, and a cell
 restored from the bucket holds each batch once; a damaged or missing object refuses the restore and is

@@ -671,6 +671,7 @@ mod props {
         ) {
             let names = ["a/x", "a/y", "plain"];
             let row = |name: &str| Row {
+                forgot: false,
                 name: name.into(), floor: 0, newest: (0, 0), logs: vec![], own: None,
                 aged: Default::default(),
             };
@@ -719,6 +720,7 @@ mod props {
             phase: Phase::Gone,
         };
         let row = Row {
+            forgot: false,
             name: "a/x".into(),
             aged: Default::default(),
             floor: 0,

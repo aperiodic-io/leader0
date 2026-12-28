@@ -35,6 +35,8 @@ pub struct Want {
 pub struct View {
     pub stream: Box<str>,
     pub logs: Vec<Want>,
+    /// How many of them want more.
+    wants: usize,
     /// Newest first.
     recs: Vec<Rec>,
     next: (u32, u32),
@@ -88,9 +90,11 @@ impl View {
                 left: to.saturating_sub(from),
             }
         });
+        let logs: Vec<Want> = logs.collect();
         let mut v = View {
             stream: stream.into(),
-            logs: logs.collect(),
+            wants: logs.iter().filter(|l| l.left > 0).count(),
+            logs,
             recs: vec![],
             next: s.tail,
             sees: t.sees(s),
@@ -113,7 +117,7 @@ impl View {
     }
 
     fn wants(&self) -> bool {
-        self.logs.iter().any(|l| l.left > 0)
+        self.wants > 0
     }
 
     fn see(&mut self, r: Rec) {
@@ -132,11 +136,14 @@ impl View {
             return;
         }
         // (none: its writer began another log since, and this one had nothing left)
-        let mine = self.logs.iter_mut().find(|l| l.lid == r.lid);
-        let Some(l) = mine else { return };
+        let Ok(l) = self.logs.binary_search_by_key(&r.lid, |l| l.lid) else {
+            return;
+        };
+        let l = &mut self.logs[l];
         let (from, to) = (r.first.max(l.from), r.end().min(l.to));
         if from < to {
             l.left -= to - from;
+            self.wants -= (l.left == 0) as usize;
             self.recs.push(r);
         }
     }
@@ -501,6 +508,45 @@ mod model {
         }];
         let at = |ms| at_time(&recs, &logs, ms)[0].2;
         assert_eq!([5, 20, 30, 90, 91].map(at), [0, 1, 1, 1, 4]);
+    }
+
+    /// Why: a record of the segment being filled may be of a log that went since: its writer began another
+    /// epoch once retention had emptied it, or the stream had too many (`Stream::crowded`). A read passes over
+    /// it, and reads the rest.
+    #[test]
+    fn a_record_of_a_log_that_went_is_passed_over() {
+        let mut t = Table::new(1);
+        let mut oldest = 0;
+        let put = |w, epoch| Do::Append {
+            s: 0,
+            w,
+            epoch,
+            first: 0,
+            n: 1,
+            salt: 0,
+        };
+        for (i, d) in [put(0, 1), put(1, 1)].iter().enumerate() {
+            let b = encode(d, |_| 0, i as u64 + 1, &mut oldest);
+            apply(
+                &mut t,
+                i as u64 + 1,
+                &b.into(),
+                &mut |_, _| {},
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        }
+        let v = View::of(&t, STREAMS[0], |l| (0, l.next)).unwrap();
+        assert_eq!(v.recs.len(), 2);
+        // (as if it went: the record of it is in the segment still)
+        let s = t.row(STREAMS[0]) as usize;
+        t.streams[s].logs.retain(|l| *l.writer != *"w");
+        let v = View::of(&t, STREAMS[0], |l| (0, l.next)).unwrap();
+        assert_eq!(v.logs.len(), 1);
+        assert_eq!(
+            v.recs.iter().map(|r| r.lid).collect::<Vec<_>>(),
+            [v.logs[0].lid]
+        );
     }
 
     proptest! {

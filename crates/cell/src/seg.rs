@@ -2,6 +2,7 @@
 //! sorted by stream, and the table as that range left it (`snap-N`). Both come from the entries
 //! alone and the snapshot before (`seal`), so the loop hands nothing over but where to stop, and
 //! never walks its table. A segment is that range of entries; its batches stay in the log.
+use crate::logs::Logs;
 use crate::mv::{self, Marks};
 use crate::old::Old;
 use crate::op::{self, GROUP_HEAD, Head, Kind, u32_at, u64_at};
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const IDX: &[u8; 8] = b"L0CIDX03";
-pub const SNAP: &[u8; 8] = b"L0CSNP21";
+pub const SNAP: &[u8; 8] = b"L0CSNP25";
 const IDX_HEAD: u64 = 72;
 pub const REC: usize = 64;
 pub const DIR: usize = 32;
@@ -222,11 +223,11 @@ pub fn get_rec(g: &mut Get) -> Result<Rec, Unread> {
     Ok(r)
 }
 
-/// A row: first whether a log of it holds a batch past a gap.
+/// A row: first whether a log of it holds a batch past a gap, and whether some went (`Stream::forgot`).
 fn put_row(o: &mut Vec<u8>, s: &Stream) {
-    o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8);
+    o.push(s.logs.iter().any(|l| !l.held.is_empty()) as u8 | (s.forgot as u8) << 1);
     put_bytes(o, s.name.as_bytes());
-    put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1]);
+    put_u64s(o, &[s.floor, s.bytes, s.from.0, s.from.1, s.looked]);
     [s.tail.0, s.next_lid, s.logs.len() as u32]
         .iter()
         .for_each(|x| o.extend(x.to_le_bytes()));
@@ -275,9 +276,9 @@ pub fn names(dir: &Path, of: BTreeSet<u128>) -> Result<BTreeMap<u128, String>> {
 
 fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
     let mut g = Get(b);
-    g.u8()?;
+    let forgot = g.u8()? & 2 != 0;
     let (name, floor, bytes) = (g.str()?, g.u64()?, g.u64()?);
-    let from = (g.u64()?, g.u64()?);
+    let (from, looked) = ((g.u64()?, g.u64()?), g.u64()?);
     let (seg, next_lid) = (g.u32()?, g.u32()?);
     if seg > last {
         return Err(Unread("corrupt: a row of a segment to come"));
@@ -287,7 +288,9 @@ fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
         floor,
         tail: (seg, NONE),
         next_lid,
-        logs: vec![],
+        logs: Logs::default(),
+        forgot,
+        looked,
         own: None,
         bytes,
         from,
@@ -303,6 +306,9 @@ fn get_row(b: &[u8], last: u32) -> Result<Stream, Unread> {
             first: g.u64()?,
         };
         let held = (0..g.n(REC)?).map(|_| get_rec(&mut g).map(|r| (r.first, r)));
+        if s.logs.last().is_some_and(|l| l.lid >= lid) || lid >= next_lid {
+            return Err(Unread("corrupt: a log out of its order"));
+        }
         s.logs.push(Log {
             lid,
             writer,
@@ -1304,7 +1310,7 @@ mod model {
     fn same(s: &Stream) -> Stream {
         let mut s = s.clone();
         s.tail.1 = NONE;
-        for l in &mut s.logs {
+        for l in s.logs.iter_mut() {
             l.held.values_mut().for_each(|r| r.prev = (0, NONE));
         }
         s
@@ -1600,6 +1606,145 @@ mod model {
         assert_eq!(segs.kept(of, &names).unwrap(), None);
     }
 
+    /// Why: a stream whose writers each have a name of their own (a process a run) had a log for each for ever,
+    /// and every batch looked through them all. And a node that starts again has its table from a snapshot,
+    /// which is made of the rows that the entries name: had it more logs than the others, or fewer, it
+    /// would take what they refuse.
+    #[test]
+    fn a_stream_has_so_many_logs_and_the_same_after_a_restart() {
+        use crate::table::{LOGS_MAX, Limits, Refusal};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = leader0_storage::Config::new(dir.path().join("log"));
+        let mut wal = Wal::open(cfg, ConfState::default(), (0, 0)).unwrap();
+        let (mut t, mut idx, mut upto) = (Table::new(1), 0, 0);
+        let mut run = |t: &mut Table, ms: u64, kind, body: &[&[u8]]| {
+            idx += 1;
+            let mut b = ms.to_le_bytes().to_vec();
+            op::put(&mut b, kind, 0, 0, body);
+            let e = Entry {
+                index: idx,
+                term: 1,
+                data: b.into(),
+                ..Entry::default()
+            };
+            wal.write(std::slice::from_ref(&e), None, 0, false).unwrap();
+            let mut done = None;
+            apply(t, idx, &e.data, &mut |_, _| {}, |_, _, _, d| done = Some(d)).unwrap();
+            // (what a node that starts here would have)
+            if idx - upto > 150 {
+                let f = t.cut();
+                let conf = ConfState::default();
+                let (old, again, count) = (0, false, Default::default());
+                let h = SnapHead {
+                    seg: f.seg,
+                    upto: idx,
+                    term: 1,
+                    conf,
+                    old,
+                    again,
+                    count,
+                };
+                seal(dir.path(), (&wal.store, &Segs::default()), &h, &|_| true).unwrap();
+                let read = load(&name(dir.path(), "snap", h.seg)).unwrap().1;
+                let mut all = (read.streams.clone(), t.streams.clone());
+                all.0.sort_by(|a, b| a.name.cmp(&b.name));
+                all.1.sort_by(|a, b| a.name.cmp(&b.name));
+                for (a, b) in all.0.iter().zip(&all.1) {
+                    assert_eq!(same(a), same(b));
+                }
+                assert_eq!(all.0.len(), all.1.len());
+                upto = idx;
+            }
+            done.unwrap()
+        };
+        let batch = |stream: &str, writer: &str, epoch, first| {
+            let log = leader0_wire::proto::LogId {
+                stream: stream.into(),
+                writer: writer.into(),
+                epoch,
+            };
+            leader0_wire::proto::Batch::encode(&log, first, &[(7, b"x")]).unwrap()
+        };
+        type Bat<'a> = (&'a str, &'a str, u64, u64);
+        let mut put = |t: &mut Table, ms, (stream, writer, epoch, first): Bat| {
+            run(t, ms, Kind::Append, &[&batch(stream, writer, epoch, first)])
+        };
+        let of = |i: usize| format!("run-{i}");
+        // (one that waits at a gap)
+        assert_eq!(put(&mut t, 1000, ("s", "waits", 1, 3)), Done::Waits);
+        for i in 1..LOGS_MAX {
+            assert_eq!(put(&mut t, 1000, ("s", &of(i), 1, 0)), Done::Stored(0));
+        }
+        for i in 1..10 {
+            assert_eq!(put(&mut t, 1000, ("few", &of(i), 1, 0)), Done::Stored(0));
+        }
+        // all are there still: no more, but each goes on, and other streams do
+        let more = Done::Refused(Refusal::Logs);
+        for i in 0..=200 {
+            assert_eq!(put(&mut t, 1000 + i, ("s", "one-more", 1, 0)), more);
+        }
+        assert_eq!(put(&mut t, 1200, ("s", &of(1), 1, 1)), Done::Stored(1));
+        assert_eq!(
+            put(&mut t, 1200, ("other", "one-more", 1, 0)),
+            Done::Stored(0)
+        );
+        let left = |t: &Table| t.get("s").map(|s| (s.logs.len(), s.forgot)).unwrap();
+        assert_eq!(left(&t), (LOGS_MAX, false));
+        // retention takes all but what came last, and what waits at a gap: that goes once its entries do
+        // (`Table::forget`)
+        let mut l = Limits::default();
+        let keep = crate::table::Keep {
+            most: u64::MAX,
+            from_ms: 1100,
+        };
+        l.most.insert("s".into(), Some(keep));
+        l.most.insert("few".into(), Some(keep));
+        let few = crate::table::Keep {
+            most: 1,
+            from_ms: 0,
+        };
+        l.most.insert("capped".into(), Some(few));
+        let l = serde_json::to_vec(&(0, l)).unwrap();
+        assert_eq!(run(&mut t, 1201, Kind::Drop, &[&l]), Done::Committed);
+        let mut put = |t: &mut Table, ms, (stream, writer, epoch, first): Bat| {
+            run(t, ms, Kind::Append, &[&batch(stream, writer, epoch, first)])
+        };
+        // (it looked just now)
+        assert_eq!(put(&mut t, 1201, ("s", "one-more", 1, 0)), more);
+        assert_eq!(put(&mut t, 1300, ("s", "one-more", 1, 0)), Done::Stored(0));
+        // one that went is told, and not taken to wait for what will never come
+        let lost = Done::Refused(Refusal::Lost(0));
+        assert_eq!(put(&mut t, 1301, ("s", &of(2), 1, 1)), lost);
+        // (what waits at a gap has no age till it shows, rule `by_shown`: its log stays)
+        assert_eq!(left(&t), (3, true));
+        assert_eq!(put(&mut t, 1301, ("s", &of(2), 2, 0)), Done::Stored(0));
+        assert_eq!(put(&mut t, 1302, ("s", &of(1), 1, 2)), Done::Stored(2));
+        assert_eq!(put(&mut t, 1303, ("s", "waits", 1, 0)), Done::Stored(0));
+        assert_eq!(left(&t), (4, true));
+        // (and where none went, a batch may still come before those it follows: it waits for them)
+        assert_eq!(put(&mut t, 1304, ("other", "new", 1, 4)), Done::Waits);
+        // a stream of few keeps them, and with them which epoch of a writer is fenced
+        put(&mut t, 1400, ("few", "one-more", 1, 0));
+        let few = t.get("few").unwrap();
+        assert_eq!((few.logs.len(), few.forgot), (10, false));
+        for i in 0..200 {
+            put(&mut t, 1400 + i, ("few", "w", 500 + i, 0));
+        }
+        // a stream that keeps few bytes lets go of a batch as others are written: its writer is not quiet for that
+        assert_eq!(put(&mut t, 2000, ("capped", "w", 1, 0)), Done::Stored(0));
+        for i in 0..=LOGS_MAX / 10 {
+            let at = 2010 + i as u64 / 4;
+            assert_eq!(put(&mut t, at, ("capped", &of(i), 1, 0)), Done::Stored(0));
+        }
+        assert_eq!(put(&mut t, 2030, ("capped", "w", 1, 0)), Done::Duplicate);
+        assert_eq!(put(&mut t, 2030, ("capped", "w", 1, 1)), Done::Stored(1));
+        assert_eq!(put(&mut t, 2031, ("capped", &of(1), 1, 1)), Done::Stored(1));
+        assert!(!t.get("capped").unwrap().forgot);
+        assert_eq!(put(&mut t, 2200, ("capped", "new", 1, 0)), Done::Stored(0));
+        let gone = Done::Refused(Refusal::Lost(0));
+        assert_eq!(put(&mut t, 2200, ("capped", "w", 1, 2)), gone);
+    }
+
     /// Why: a file with more after its hash is not the file that was written.
     #[test]
     fn a_snapshot_with_bytes_after_its_hash_is_refused() {
@@ -1744,7 +1889,9 @@ mod model {
             floor: 0,
             tail: (2, NONE),
             next_lid: 0,
-            logs: vec![],
+            logs: vec![].into(),
+            forgot: false,
+            looked: 0,
             own: None,
             bytes: 0,
         };
@@ -1825,7 +1972,9 @@ mod model {
                 floor: 0,
                 tail: (tail, NONE),
                 next_lid: 0,
-                logs: vec![],
+                logs: vec![].into(),
+                forgot: false,
+                looked: 0,
                 own: None,
                 bytes: 0,
             };

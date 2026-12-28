@@ -17,6 +17,7 @@
 //! - a tenant that is being moved takes no client's op where it is not served (`mv`), and what the edition
 //!   refuses (`edition::State::refuses`) is not taken, though what is stored is still told.
 use crate::edition::{Floor, No};
+use crate::logs::Logs;
 use crate::mv::{Mark, Marks, Why};
 use crate::op::{Head, Kind, Op, u64_at};
 use crate::reads::Reads;
@@ -29,6 +30,16 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 /// The batches a writer log holds past its gap at most: one more is refused.
 pub const HELD_MAX: usize = 1024;
+/// The writer logs that a stream may have. (A position names 4,096 at most, and a reader of more waits for
+/// retention to take some. An owned stream has one a claim, and is not held to it.)
+pub const LOGS_MAX: usize = if cfg!(test) { 1000 } else { 10_000 };
+/// And with more than this, those that retention emptied go when one more is opened, looked for no more often
+/// than this.
+const CROWDED: usize = LOGS_MAX / 10;
+const LOOK_MS: u64 = if cfg!(test) { 5 } else { 10_000 };
+/// But not a log that was written so lately: a stream that keeps few bytes lets go of a batch as others are
+/// written, and its writer may still send it again, or the next.
+const QUIET_MS: u64 = if cfg!(test) { 50 } else { 60_000 };
 pub const NONE: u32 = u32::MAX;
 
 /// Where a batch is, and what its index says of it. The bytes are the entry's (`idx`, from
@@ -135,7 +146,12 @@ pub struct Stream {
     /// The newest record of it: its segment (0: none), and its place there.
     pub tail: (u32, u32),
     pub next_lid: u32,
-    pub logs: Vec<Log>,
+    pub logs: Logs,
+    /// Some of its logs went once retention had emptied them (`crowded`): of a writer that has none, only a
+    /// first batch is taken.
+    pub forgot: bool,
+    /// When they were last looked for.
+    pub looked: u64,
     pub own: Option<Box<Own>>,
     /// Of all the batches it ever showed.
     pub bytes: u64,
@@ -155,12 +171,10 @@ impl Stream {
     }
 
     pub fn log(&self, lid: u32) -> Option<&Log> {
-        // (each is made with a higher one than all before it)
-        let i = self.logs.binary_search_by_key(&lid, |l| l.lid).ok()?;
-        Some(&self.logs[i])
+        self.logs.numbered(lid)
     }
     pub fn log_of(&self, writer: &str, epoch: u64) -> Option<&Log> {
-        (self.logs.iter()).find(|l| l.epoch == epoch && *l.writer == *writer)
+        self.logs.at(writer, epoch).map(|i| &self.logs[i])
     }
     fn takes(
         &mut self,
@@ -169,16 +183,37 @@ impl Stream {
         start: u64,
         sees: impl Fn(&Stream) -> Sees,
     ) -> usize {
-        if let Some(i) = (self.logs.iter()).position(|l| l.epoch == epoch && *l.writer == *writer) {
+        if let Some(i) = self.logs.at(writer, epoch) {
             return i;
         }
         // (a writer that starts again opens a log a time: those of its that retention emptied go)
         let sees = sees(self);
-        (self.logs).retain(|l| *l.writer != *writer || sees.has(l.newest) || !l.held.is_empty());
+        self.logs
+            .retain_of(writer, |l| sees.has(l.newest) || !l.held.is_empty());
         let l = self.fresh(writer, epoch, start);
-        self.logs.push(l);
-        self.logs.len() - 1
+        self.logs.push(l)
     }
+
+    /// One more log is to be opened, and it has many: those that retention emptied go, whoever's they are. Else a
+    /// stream whose writers each have a name of their own comes to `LOGS_MAX`, and has room never again. A writer
+    /// that was only quiet is told that it is not known (`Refusal::Lost`), and goes on in a new epoch.
+    /// An older epoch of a writer whose logs all went is not fenced any more: its first batch is a new log's.
+    ///
+    /// (Here, and not at a drop: a snapshot is made of the rows that entries name, `seg::seal`.)
+    fn crowded(&mut self, ms: u64, sees: impl Fn(&Stream) -> Sees) {
+        if self.logs.len() <= CROWDED || ms.abs_diff(self.looked) < LOOK_MS {
+            return;
+        }
+        self.looked = ms;
+        let (sees, had) = (sees(self), self.logs.len());
+        // (not one that waits at a gap: what it holds is forgotten once it is due, `Table::forget`, and then it goes
+        // as others do. A stream full of such has room again by then)
+        let quiet = |m: Born| ms.saturating_sub(sees.counted(m.idx, m.accept_ms)) >= QUIET_MS;
+        self.logs
+            .retain(|l| sees.has(l.newest) || !l.held.is_empty() || !quiet(l.newest));
+        self.forgot |= self.logs.len() < had;
+    }
+
     /// A log of no batch yet.
     pub fn fresh(&mut self, writer: &str, epoch: u64, start: u64) -> Log {
         self.next_lid += 1;
@@ -229,6 +264,8 @@ pub enum Refusal {
     Fenced(u64),
     /// Past a gap that may be of what the cell lost (`Left::again`), from its number on.
     Lost(u64),
+    /// It would open one log too many in its stream (`LOGS_MAX`).
+    Logs,
     /// Too many batches past a gap.
     Far,
     /// An owner's batch that is not at the stream's end (its number).
@@ -688,7 +725,9 @@ impl Table {
                 floor: 0,
                 tail: (0, 0),
                 next_lid: 0,
-                logs: vec![],
+                logs: Logs::default(),
+                forgot: false,
+                looked: 0,
                 own: None,
                 bytes: 0,
                 from: (0, 0),
@@ -1077,10 +1116,12 @@ impl Table {
         if s.own.is_some() || h.writer == OWNER {
             return refused(Refusal::Other);
         }
-        let newest = (s.logs.iter()).filter(|l| *l.writer == *h.writer);
-        match newest.map(|l| l.epoch).max() {
+        match s.logs.newest(h.writer) {
             Some(e) if h.epoch < e => return refused(Refusal::Fenced(e)),
-            _ => {}
+            Some(e) if h.epoch == e => {}
+            _ => s.crowded(self.left.ms, |s| {
+                self.left.sees(s, self.edition.floor(&s.name))
+            }),
         }
         let next = s.log_of(h.writer, h.epoch).map_or(0, |l| l.next);
         if h.epoch <= self.left.again && h.first > next {
@@ -1097,6 +1138,10 @@ impl Table {
             if h.first > l.next && l.held.len() >= HELD_MAX {
                 return refused(Refusal::Far);
             }
+        } else if h.first > 0 && s.forgot {
+            return refused(Refusal::Lost(0));
+        } else if s.logs.len() >= LOGS_MAX {
+            return refused(Refusal::Logs);
         }
         if let Some(no) = no {
             return refused(Refusal::Edition(no));
@@ -1150,7 +1195,7 @@ impl Table {
             return refused(Refusal::Fenced(own.epoch));
         }
         // (sent again after its leader died: the very batch is stored already)
-        let l = s.logs.iter().find(|l| l.epoch == h.epoch);
+        let l = s.logs.at(OWNER, h.epoch).map(|i| &s.logs[i]);
         if l.is_some_and(|l| (l.last.0, l.last.1) == (h.first, rec.ident)) {
             return Done::Stored(h.first);
         }
@@ -1255,7 +1300,8 @@ impl Table {
         for l in &s.logs {
             self.gapped.remove(&(at, l.lid));
         }
-        (s.logs, s.own, s.tail) = (vec![], None, (0, 0));
+        (s.logs, s.own, s.tail) = (Logs::default(), None, (0, 0));
+        (s.forgot, s.looked) = (false, 0);
     }
 
     fn claim(&mut self, name: &str, epoch: u64) -> Done {
@@ -1264,7 +1310,8 @@ impl Table {
         if epoch < s.floor {
             return Done::Refused(Refusal::Deleted(s.floor));
         }
-        if s.logs.iter().any(|l| *l.writer != *OWNER) {
+        // (once it is owned, all are its owners')
+        if s.own.is_none() && s.logs.iter().any(|l| *l.writer != *OWNER) {
             return Done::Refused(Refusal::Other);
         }
         let own = s.own.get_or_insert_default();

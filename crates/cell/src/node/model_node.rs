@@ -7959,6 +7959,59 @@ fn a_write_sent_after_a_delete_is_not_taken_by_it() {
     assert_eq!((ack.status, l), (AckStatus::Ok, Some(5)));
 }
 
+/// Why: a stream has `LOGS_MAX` writer logs at most. One more writer is refused, and the node's log says why, for the
+/// operator: else a producer that names each process anew is refused with no word of it.
+#[test]
+fn a_writer_past_a_stream_s_logs_is_refused_and_said() {
+    let (_dir, mut n, mut to, _) = lone(|_| {});
+    let writes = std::thread::spawn(move || {
+        let many: Vec<_> = (0..crate::table::LOGS_MAX)
+            .map(|i| encode_append(1, &batch(&log("s", &format!("w{i}"), 1), 0, 1, 0)))
+            .collect();
+        let f = to
+            .ask(Kind::AppendMany, &encode_append_many(&many))
+            .unwrap();
+        assert_eq!(f.kind, Kind::Ack, "{}", String::from_utf8_lossy(&f.body));
+        to.append(1, &batch(&log("s", "one-more", 1), 0, 1, 0))
+            .status
+    });
+    until("it is answered", || {
+        n.turn().unwrap();
+        writes.is_finished()
+    });
+    assert_eq!(writes.join().unwrap(), AckStatus::Rejected);
+    assert!(n.full.contains_key(&(u64::MAX - 1)));
+}
+
+/// Why: a reader's position goes on naming a log that the cell let go of, which holds nothing to read. Refused for
+/// it, a tenant's reader could never commit again.
+#[test]
+fn a_position_may_name_a_log_that_went() {
+    let (_dir, mut n, mut to, t) = lone_with(&["key:k"]);
+    begin(&mut n, &mut to, t, &["t/s"]);
+    let b = encode_append(1, &batch(&log("t/s", "w", 7), 0, 5, 0));
+    asked_of(&mut n, &mut to, t, Kind::Append, &b);
+    n.conns.get_mut(&t).unwrap().end = key("t", "k");
+    let mut names = |n: &mut Node, writer: &str, epoch| {
+        let c = commit(
+            "t/s",
+            "g",
+            vec![(writer.into(), epoch, 2), ("w".into(), 7, 2)],
+        );
+        let c = serde_json::to_vec(&c).unwrap();
+        asked_of(n, &mut to, t, Kind::Control, &c).kind
+    };
+    // (an older epoch goes as its writer starts again. A later one, or another's, is not there yet)
+    assert_eq!(names(&mut n, "w", 6), Kind::ControlResp);
+    assert_eq!(names(&mut n, "w", 8), Kind::Error);
+    assert_eq!(names(&mut n, "v", 1), Kind::Error);
+    n.core.table.streams[0].forgot = true;
+    assert_eq!(names(&mut n, "v", 1), Kind::ControlResp);
+    let key = ("g".to_string(), "t/s".to_string());
+    let read: Vec<_> = n.core.table.position(&key).unwrap().0.1.iter().collect();
+    assert_eq!(read, [("w", 7, 2)]);
+}
+
 /// Why: a key that was taken back writes nothing more, and what it sent may wait a second for its turn.
 #[test]
 fn what_waits_under_a_rate_is_not_written_for_a_key_taken_back() {

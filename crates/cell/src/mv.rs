@@ -144,6 +144,9 @@ pub struct Row {
     /// How far a whole copy is (rule `whole`).
     pub newest: Upto,
     pub logs: Vec<RowLog>,
+    /// `Stream::forgot`. (A page of a node that knows of none says none)
+    #[serde(default)]
+    pub forgot: bool,
     pub own: Option<Own>,
     /// Nothing of it that was accepted before is read, by its tenant's age (rule `moves_along` of `CellAges`).
     #[serde(default)]
@@ -192,6 +195,7 @@ impl Row {
             floor: s.floor,
             newest: newest(s),
             logs: s.logs.iter().map(log).collect(),
+            forgot: s.forgot,
             own: s.own.as_deref().cloned(),
             aged: t.edition.floor(&s.name),
         })
@@ -736,7 +740,13 @@ impl Table {
                 |h: &(u64, u32, u64, u64)| h.0 > l.next && h.0.checked_add(h.1 as u64).is_some();
             l.start <= l.next && l.held.iter().all(past)
         };
-        let row = |r: &Row| here(&r.name) && r.logs.iter().all(adds);
+        // (and a log of each writer's epoch: `Logs::at` finds one)
+        let once = |r: &Row| {
+            let mut of: Vec<_> = r.logs.iter().map(|l| (&l.writer, l.epoch)).collect();
+            of.sort_unstable();
+            of.windows(2).all(|w| w[0] != w[1])
+        };
+        let row = |r: &Row| here(&r.name) && r.logs.iter().all(adds) && once(r);
         let good = p.rows.iter().all(row) && p.positions.iter().all(|x| here(&x.0.1));
         if !good {
             return Err(Why::Malformed);
@@ -748,13 +758,12 @@ impl Table {
         for r in p.rows {
             let at = self.row(&r.name);
             let s = &mut self.streams[at as usize];
-            let mut had = std::mem::take(&mut s.logs);
+            let had = std::mem::take(&mut s.logs).into_iter();
+            let mut had: BTreeMap<_, _> = had.map(|l| ((l.writer.clone(), l.epoch), l)).collect();
+            let mut logs = vec![];
             for l in r.logs {
-                let mine = (had.iter()).position(|h| h.epoch == l.epoch && *h.writer == *l.writer);
-                let mut to = match mine {
-                    Some(i) => had.swap_remove(i),
-                    None => s.fresh(&l.writer, l.epoch, l.start),
-                };
+                let mine = had.remove(&(l.writer.as_str().into(), l.epoch));
+                let mut to = mine.unwrap_or_else(|| s.fresh(&l.writer, l.epoch, l.start));
                 (to.start, to.next) = (l.start, l.next);
                 to.last = (l.last.0, l.last.1, to.newest.idx);
                 let mut waits = std::mem::take(&mut to.held);
@@ -768,9 +777,10 @@ impl Table {
                     true => self.gapped.remove(&(at, to.lid)),
                     false => self.gapped.insert((at, to.lid)),
                 };
-                s.logs.push(to);
+                logs.push(to);
             }
-            s.logs.sort_unstable_by_key(|l| l.lid); // (`Stream::log`)
+            // (`Logs::from` has them in their order: `Stream::log`)
+            (s.logs, s.forgot) = (logs.into(), r.forgot);
             (s.floor, s.own) = (r.floor, r.own.map(Box::new));
             // ponytail: it is the tenant's here, for all of its streams: one that is split over two cells whose
             // classes differ has the shorter age's floor in both
@@ -844,11 +854,9 @@ impl Table {
                 let accept_ms = r.accept_ms.max(least).min(self.left.ms);
                 last = if r.held { last } else { Some(accept_ms) };
                 let s = &mut self.streams[at as usize];
-                let same = |l: &Log| l.epoch == h.epoch && *l.writer == *h.writer;
-                let l = s.logs.iter().position(same).unwrap_or_else(|| {
+                let l = s.logs.at(h.writer, h.epoch).unwrap_or_else(|| {
                     let l = s.fresh(h.writer, h.epoch, 0);
-                    s.logs.push(l);
-                    s.logs.len() - 1
+                    s.logs.push(l)
                 });
                 let rec = Rec {
                     lid: 0,

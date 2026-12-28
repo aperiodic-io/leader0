@@ -9,7 +9,7 @@ use crate::peer::{Peer, Rate};
 use crate::read::{self, Place, View, batches};
 use crate::scrub::Found;
 use crate::seg::Segs;
-use crate::table::{Done, Log, MOST_HELD, Rec, Refusal, Stream};
+use crate::table::{Done, LOGS_MAX, Log, MOST_HELD, Rec, Refusal, Stream};
 use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -392,6 +392,7 @@ fn refusal(r: Refusal) -> (OwnerCode, u64) {
         // (it claims again, and reads: by then of the cell that has the stream)
         Refusal::Moving | Refusal::Share(_) => (OwnerCode::Unknown, 0),
         Refusal::Malformed
+        | Refusal::Logs
         | Refusal::Far
         | Refusal::Lost(_)
         | Refusal::Edition(_)
@@ -1019,6 +1020,12 @@ impl Node {
             self.say_full(n, &why);
             return self.undone(a.req, &why);
         }
+        if let (Some(Done::Refused(Refusal::Logs)), Req::Append { batch, .. }) = (&a.done, &a.req) {
+            let of = Head::of(batch).map_or("", |h| h.stream);
+            let why = format!("stream {of} has {LOGS_MAX} writer logs, and has no more");
+            // (no share's number)
+            self.say_full(u64::MAX - 1, &why);
+        }
         self.said_of(a, "no majority answered in time: it may be done or not");
     }
 
@@ -1521,7 +1528,16 @@ impl Node {
                 few(&cursor)?;
                 let end = self.conns.get(&to.0).map(|c| &c.end);
                 if let Some(End::Scoped(_) | End::Key(_)) = end {
-                    let logs = t.get(&stream).into_iter().flat_map(|s| &s.logs);
+                    // (a reader goes on naming a log that went, which has nothing more to read)
+                    let of = t.get(&stream);
+                    let went = |w: &str, e| {
+                        of.is_some_and(|s| {
+                            s.log_of(w, e).is_none()
+                                && (s.forgot || s.logs.newest(w).is_some_and(|n| n > e))
+                        })
+                    };
+                    cursor.retain(|(w, e, _)| !went(w, *e));
+                    let logs = of.into_iter().flat_map(|s| &s.logs);
                     let has: HashSet<_> = logs.map(|l| (l.writer.to_string(), l.epoch)).collect();
                     names_its_writers(&stream, &cursor, &has)?;
                 }
@@ -2923,7 +2939,7 @@ mod props {
             };
             let s = Stream {
                 name: "s".into(), floor, tail: (0, 0), next_lid: 0,
-                logs: logs.iter().map(log).collect(), own: None, bytes: 0, from: (0, 0),
+                logs: logs.iter().map(log).collect::<Vec<_>>().into(), forgot: false, looked: 0, own: None, bytes: 0, from: (0, 0),
             };
             let mut got: Cursor = past.iter()
                 .map(|((w, e), n)| (log_id("s", &w.to_string(), *e), *n)).collect();
