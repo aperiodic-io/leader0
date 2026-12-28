@@ -23,19 +23,12 @@ impl<A: Addon> LocalNode<A> {
         bytes: Bytes,
     ) -> (Option<Bytes>, Vec<BatchId>) {
         let n = next.entry(log.clone()).or_insert(0);
-        // (a contested batch waits as one not here yet does, held until it is settled:
-        // `contest`, `settled_held`)
-        let hidden = first_seq >= self.hidden_end(&log);
         match first_seq.cmp(n) {
             std::cmp::Ordering::Greater => {
                 (held.entry(log).or_default()).insert(first_seq, end_seq);
                 return (None, vec![]);
             }
             std::cmp::Ordering::Less => return (None, vec![]), // below where the feed joined the log
-            std::cmp::Ordering::Equal if hidden => {
-                (held.entry(log).or_default()).insert(first_seq, end_seq);
-                return (None, vec![]);
-            }
             std::cmp::Ordering::Equal => {}
         }
         *n = end_seq;
@@ -43,7 +36,7 @@ impl<A: Addon> LocalNode<A> {
         (Some(bytes), then)
     }
 
-    /// What `log` releases from where the feed is due in it (`next`), up to a contested batch:
+    /// What `log` releases from where the feed is due in it (`next`):
     /// durable before the feed began, but past the gap the feed joined the log at (the client
     /// takes the log in sequence from the first batch it saw, so it is due: skipping it stalled
     /// the log on the client for good, crates/models/src/livefeed.rs), or held.
@@ -57,10 +50,8 @@ impl<A: Addon> LocalNode<A> {
         let n = next.entry(log.clone()).or_insert(0);
         let mut then = vec![];
         let h = held.entry(log.clone()).or_default();
-        let hidden = self.hidden_end(log);
-        while let Some(end) = (self.store.durable_below(log, *n, start))
-            .or_else(|| h.get(n).copied())
-            .filter(|_| *n < hidden)
+        while let Some(end) =
+            (self.store.durable_below(log, *n, start)).or_else(|| h.get(n).copied())
         {
             h.remove(n);
             then.push(BatchId {
@@ -73,22 +64,6 @@ impl<A: Addon> LocalNode<A> {
             held.remove(log);
         }
         then
-    }
-
-    /// What the feed's held logs release now that a contested batch they wait at is settled.
-    pub(super) fn settled_held(
-        &self,
-        start: leader0_storage::Lsn,
-        next: &mut HashMap<LogId, u64>,
-        held: &mut HashMap<LogId, BTreeMap<u64, u64>>,
-    ) -> Vec<BatchId> {
-        let logs: Vec<LogId> = (held.iter())
-            .filter(|(l, h)| next.get(*l).is_some_and(|n| h.contains_key(n)))
-            .map(|(l, _)| l.clone())
-            .collect();
-        (logs.iter())
-            .flat_map(|l| self.release(start, next, held, l))
-            .collect()
     }
 
     /// Who a hello's body says the connection is, if it may be.
@@ -231,15 +206,9 @@ impl<A: Addon> LocalNode<A> {
         // the request is parsed: its bytes are gone, and the answer's room comes first
         drop((f, body));
         let bound = answer_bound(&c);
-        // (the peers' budget before the connection's room: `PeerAnswers::admit`)
-        let held = match ident {
-            Ident::Peer(peer, _) if bulk(&c) => Some(self.peer_answers.admit(peer, bound).await),
-            _ => None,
-        };
         let room = out.room(bound).await;
         let _admitted = self.admit_control(&c, ident)?;
-        let mut f = self.serve_control(c, id, ident).await?;
-        f.body = peer_answers::roomy(f.body, held);
+        let f = self.serve_control(c, id, ident).await?;
         Ok((f, room))
     }
 
@@ -469,15 +438,8 @@ impl<A: Addon> LocalNode<A> {
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             let mut out = BytesMut::new();
             self.expire(&log.stream, crate::store::now_ms());
-            // (a reader's stops at the first contested batch; a peer's repair takes it, settled
-            // with its peers after: the Replication model's mesh/MC_contested_stalls, where a log
-            // with two contents hidden, neither acknowledged, stalled for good)
-            let batches = match matches!(ident, Ident::Peer(..)) {
-                true => {
-                    (self.store).log_batches_below(log, *from_seq, max, leader0_storage::Lsn::MAX)
-                }
-                false => self.log_batches_shared(log, *from_seq, max, leader0_storage::Lsn::MAX),
-            };
+            let batches =
+                (self.store).log_batches_below(log, *from_seq, max, leader0_storage::Lsn::MAX);
             let batches = batches.map_err(anyhow::Error::msg)?;
             // An owner's fetch of an owner log is refused unless every number from it up to the
             // first batch answered (or the end the owner fetches to; with none named, the end of

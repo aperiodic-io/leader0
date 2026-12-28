@@ -147,8 +147,10 @@ impl<A: Addon> LocalNode<A> {
     async fn fetch_for_copy(&self, log: &LogId, from: u64) -> Result<(Vec<u64>, Bytes)> {
         let next = || self.store.ids(log, from, 1).map_err(anyhow::Error::msg);
         let was = next()?;
-        let here = (self.log_batches_shared(log, from, BYTES, leader0_storage::Lsn::MAX))
-            .map_err(anyhow::Error::msg)?;
+        let here = (self
+            .store
+            .log_batches_below(log, from, BYTES, leader0_storage::Lsn::MAX))
+        .map_err(anyhow::Error::msg)?;
         let mut of = vec![];
         for (b, lsn) in here {
             of.push((self.store.time_at(lsn).unwrap_or(0), Batch::parse(b)?));
@@ -689,24 +691,6 @@ mod model {
         node.gate.look(None, None);
         ask(&node, TAKE, &[batch(&l, 0)]).await.unwrap();
         assert_eq!(given(&node, &l).await, [0]);
-    }
-
-    /// Why: a node holds back a batch whose bytes its peers do not agree on. "No more" at it was
-    /// taken for the log's end, and what follows was left behind with no word of it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_says_no_more_only_where_it_holds_no_more() {
-        let d = tempfile::tempdir().unwrap();
-        let node = open(d.path(), |_| ()).await;
-        let l = log("a/s", "w");
-        append(&node, &l, &[0, 1, 2]).await;
-        let held_back = Batch::parse(batch(&l, 1)).unwrap();
-        node.contest(&held_back);
-        assert_eq!(node.fetch_for_copy(&l, 0).await.unwrap().0.len(), 1);
-        let e = node.fetch_for_copy(&l, 1).await.unwrap_err();
-        assert!(e.to_string().contains("repair"), "{e}");
-        node.settle(&held_back.id);
-        assert_eq!(given(&node, &l).await, [0, 1, 2]);
-        assert_eq!(node.fetch_for_copy(&l, 3).await.unwrap().0.len(), 0);
     }
 
     /// Why: an owned stream's next owner builds its state from the checkpoint on. The target's

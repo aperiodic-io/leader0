@@ -5385,37 +5385,6 @@ mod model_export {
         Overtaken,
     }
 
-    /// Why: a table's rows stay (Delta's log is the export's record): a batch a peer holds
-    /// other bytes under, contested here (`LocalNode::contest`), is exported by no pass, nor
-    /// what follows it in its log, until it is settled (the review of an earlier change, M2).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_contested_batch_is_exported_once_settled_and_not_before() {
-        let (data, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let node = LocalNode::open(config(data.path(), dir.path()))
-            .await
-            .unwrap();
-        let log = LogId {
-            stream: "s".into(),
-            writer: "w".into(),
-            epoch: 1,
-        };
-        let mut batches = vec![];
-        for seq in 0..3u64 {
-            let n = format!("{{\"n\":{seq}}}");
-            let b = Batch::encode_keyed(&log, seq, &[(1_796_428_800_000_000, b"", n.as_bytes())])
-                .unwrap();
-            assert!(node.append(1, b.clone()).await.is_success());
-            batches.push(Batch::parse(b).unwrap());
-        }
-        node.contest(&batches[1]);
-        node.export_pass_at(crate::store::now_ms()).await.unwrap();
-        let seqs = |t: Vec<Event>| t.into_iter().map(|e| e.1).collect::<Vec<_>>();
-        assert_eq!(seqs(table(dir.path()).await), [0]);
-        node.settle(&batches[1].id);
-        node.export_pass_at(crate::store::now_ms()).await.unwrap();
-        assert_eq!(seqs(table(dir.path()).await), [0, 1, 2]);
-    }
-
     /// Two nodes that export to one table, each its own writer's log: `a` read it, then `b`
     /// committed on, and the log was cleaned up to `b`'s checkpoint, the last commit `a` read
     /// left there if `kept` (its delete failed, or is yet to come). With what was appended.

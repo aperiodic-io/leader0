@@ -132,7 +132,7 @@ impl<A: Addon> Host for LocalNode<A> {
             };
             got.extend(chunk.parsed()?.into_iter().map(|b| (None, b)));
         } else {
-            let read = self.log_batches_shared(log, at, max, synced);
+            let read = self.store.log_batches_below(log, at, max, synced);
             for (bytes, lsn) in read.map_err(anyhow::Error::msg)? {
                 got.push((self.store.time_at(lsn), Batch::parse(bytes)?));
             }

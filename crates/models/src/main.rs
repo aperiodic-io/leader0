@@ -72,7 +72,6 @@ mod otlp;
 mod owned_group;
 mod owned_local;
 mod owned_replica;
-mod peer_answers;
 mod restore;
 mod router;
 mod router_lease;
@@ -135,7 +134,6 @@ fn all_cases() -> Vec<Case> {
     out.extend(owned_group::cases());
     out.extend(owned_local::cases());
     out.extend(owned_replica::cases());
-    out.extend(peer_answers::cases());
     out.extend(restore::cases());
     out.extend(storage::cases());
     out.extend(cell_again::cases());
@@ -240,7 +238,6 @@ mod tests {
                 ("owned_group", owned_group::cases().len(), 4),
                 ("owned_local", owned_local::cases().len(), 6),
                 ("owned_replica", owned_replica::cases().len(), 10),
-                ("peer_answers", peer_answers::cases().len(), 6),
                 ("restore", restore::cases().len(), 9),
                 ("seed", seed::cases().len(), 4),
                 ("file_store", file_store::cases().len(), 9),

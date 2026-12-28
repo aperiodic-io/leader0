@@ -914,8 +914,9 @@ pub fn next_run<A: Addon>(
     synced: leader0_storage::Lsn,
 ) -> Result<Option<Run>> {
     let (mut range, mut run) = (None, vec![]);
-    // (to the first contested batch: the archive is a restore's)
-    let below = node.log_batches_shared(log, at.max(local), CHUNK_BYTES, synced);
+    let below = node
+        .store
+        .log_batches_below(log, at.max(local), CHUNK_BYTES, synced);
     for (bytes, lsn) in below.map_err(anyhow::Error::msg)? {
         let b = Batch::parse(bytes)?;
         let (first, end) = (b.id.first_seq, b.end_seq());
@@ -2035,8 +2036,7 @@ impl<'a, A: Addon> Sync<'a, A> {
         let left = (node.store)
             .log_batches_below(log, at.max(local), 1, leader0_storage::Lsn::MAX)
             .map_err(anyhow::Error::msg)?;
-        let contested = node.hidden_end(log) != u64::MAX;
-        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced) && !contested)
+        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced))
     }
 
     /// `item` of `log` to wait for its pack, what waits put first if the item would take its
