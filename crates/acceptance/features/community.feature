@@ -20,6 +20,9 @@ Feature: The Community edition is one node that keeps one copy
       | 3 copies                                    | target_copies 3 of 1      |
       | an object store with a tenant's destination | object_store.destinations |
       | an object store with a takeover bound       | object_store.takeover_ms  |
+      | the mesh's replacement of nodes             | replace_after_ms          |
+      | the mesh's replacement of voters            | replace_voters_after_ms   |
+      | the mesh's lists through a log              | place_through_log         |
 
   Scenario: A Community node takes no plain writer of a class its config makes owned, and an owner writes it
     A class of streams owned in the node's config takes no plain writer's batch, as a cluster's

@@ -12,6 +12,12 @@ Feature: A cluster is Core: two nodes keep two copies, with no tenant in it
     And the operator initialising 3 nodes writes configs that ask for 3 copies
 
   @cluster
+  Scenario: init writes one to three nodes, and refuses more by name
+    Given a 1-node cluster with 1 MiB segments
+    Then the operator initialising 4 nodes from port 7000 is told a cell is of one to three nodes
+    And the operator initialising 3 nodes from port 65534 is told the last port is 65535
+
+  @cluster
   Scenario: One node runs on its own, and the demo writes to it without being told the copies
     Given a 1-node cluster with 1 MiB segments
     Then the operator's demo of 3 events is acknowledged at 1 copy
