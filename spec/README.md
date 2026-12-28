@@ -3846,6 +3846,12 @@ with its leader killed (its disk kept or lost) and streams deleted (6 random run
 fails if a new leader takes no id from its log, and one where retention overtakes the export). Not verified: a kill in the middle of a commit
 there (the scenarios of `features/export*.feature` do that), and Iceberg (the same reading side).
 
+**A cell's readers (`crates/cell/src/jobs.rs`, `Node::ask`).** The readers' threads take each token's or tenant's
+reads in its order, none past its part, and the next is another's if one waits (`jobs::props`); a read that panics is
+that read's error, and its lane goes on (`a_job_that_panics_leaves_its_lane_as_it_was`). One question to the leader
+stands for all requests that came before it was asked: what `CellAsks` says of one holds for those earlier, for what
+was acknowledged by then was too when it was asked (`node::model_node`: `a_node_asks_for_each_that_waits_and_no_more`).
+
 **A cell's archive on real processes.** `features/archive.feature`: everything acknowledged gets to the
 bucket through kills and a store that is away; the leader killed, also as it puts, or frozen, and a cell
 restored from the bucket holds each batch once; a damaged or missing object refuses the restore and is
