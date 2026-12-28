@@ -498,6 +498,8 @@ pub struct Core<R> {
     /// `held` was let in so.
     guess: bool,
     doubt: bool,
+    /// Why no node leads, as said last.
+    told_why: Option<String>,
     /// A change of members was applied in this round.
     changed: bool,
     pub watched: FxHashSet<u32>,
@@ -729,6 +731,7 @@ impl<R> Core<R> {
             floors: BTreeMap::new(),
             away: BTreeMap::new(),
             went_on: 0,
+            told_why: None,
             alone: ALONE,
             said: (0, 0),
             says: (0, 0),
@@ -869,6 +872,48 @@ impl<R> Core<R> {
     /// Whether it waits for the others' word, or for a log as new as they said that they have.
     pub fn waits_for_peers(&self) -> bool {
         !self.unheard.is_empty() || self.lacks(self.end())
+    }
+
+    /// Why no node leads, where an emptied data directory is behind it: its new disk has no vote
+    /// till a leader takes it in (rule `new_name`), and there is none without the others.
+    fn waits_why(&self) -> Option<String> {
+        if self.leader().is_some() {
+            return None;
+        }
+        let voters = self.members().voters;
+        // (the members it was formed with, as one says them, till it has the cell's files)
+        let formed = self.peers.values().flat_map(|s| &s.formed);
+        let mut had = voters.iter().chain(formed);
+        if !voters.contains(&self.me) && had.any(|&v| node_of(v) == self.cfg.node && v != self.me) {
+            return Some(
+                "this node's data directory is new and its cell had the node already: it has no \
+                 vote, and waits for a leader to take it in"
+                    .into(),
+            );
+        }
+        let new = |&(&n, s): &(&u32, &Said)| {
+            !voters.contains(&s.id) && voters.iter().any(|&v| node_of(v) == n)
+        };
+        let (&emptied, _) = self.peers.iter().find(new)?;
+        let away = voters.iter().filter(|&&v| {
+            let n = node_of(v);
+            v != self.me && n != emptied && self.peers.get(&n).is_none_or(|s| s.id != v)
+        });
+        let away: Vec<u32> = away.map(|&v| node_of(v)).collect();
+        Some(format!(
+            "node {emptied}'s data directory was emptied: its new disk has no vote till a leader \
+             takes it in, and no majority is there for one without nodes {away:?}"
+        ))
+    }
+
+    /// `waits_why`, when it is not what was said last.
+    pub fn tells_why(&mut self) -> Option<String> {
+        let why = self.waits_why();
+        if why == self.told_why {
+            return None;
+        }
+        self.told_why.clone_from(&why);
+        why
     }
 
     /// Whether a log that ends there may lack what this node once said it has (rule `takes_end`).

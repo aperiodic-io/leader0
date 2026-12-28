@@ -1262,7 +1262,7 @@ pub async fn token_prefix(w: &mut Mesh, i: usize, tenant: String, prefix: String
 }
 
 #[when(
-    regex = r#"^node (\d+)'s config asks for (?:(\d+) copies|(the control plane)|an object store (with a tenant's destination|with a takeover bound)|the mesh's (replacement of nodes|replacement of voters|lists through a log)), with a data directory that does not exist yet$"#
+    regex = r#"^node (\d+)'s config asks for (?:(\d+) copies|(the control plane)|an object store (with a tenant's destination|with a takeover bound)|the mesh's (replacement of nodes|replacement of voters|lists through a log|number of voters)), with a data directory that does not exist yet$"#
 )]
 pub async fn ask_enterprise(
     w: &mut Mesh,
@@ -1277,6 +1277,7 @@ pub async fn ask_enterprise(
         "replacement of nodes" => v["replace_after_ms"] = 60_000.into(),
         "replacement of voters" => v["replace_voters_after_ms"] = 60_000.into(),
         "lists through a log" => v["place_through_log"] = true.into(),
+        "number of voters" => v["control_voters"] = 5.into(),
         _ => {}
     }
     if let Ok(n) = copies.parse::<u8>() {

@@ -203,7 +203,8 @@ Feature: A cell acknowledges what a majority has, and keeps serving through node
     Then every acknowledged batch is readable from node 0
 
   # An empty disk cannot tell what it was told before, so it counts for nothing until a majority
-  # of the nodes besides it takes it in: with another node down, the cell waits for that one.
+  # of the nodes besides it takes it in: with another node down, the cell waits for that one, and
+  # says so.
   @cluster
   Scenario: A node replaced by an empty one while another is down takes part once that one is back
     Given a 3-node cluster with 1 MiB segments
@@ -211,7 +212,9 @@ Feature: A cell acknowledges what a majority has, and keeps serving through node
     And nodes 1 and 2 are killed
     And node 2's data directory is wiped
     And node 2 is started
-    And 1 writers each send stream "s" a batch with 2 copies that is not acknowledged
+    Then node 2's log says "waits for a leader" within 30 seconds
+    And node 0's log says "node 2's data directory was emptied" within 30 seconds
+    When 1 writers each send stream "s" a batch with 2 copies that is not acknowledged
     When node 1 is started
     Then within 30 seconds node 2 holds every acknowledged batch
     When node 0 is killed

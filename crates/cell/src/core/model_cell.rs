@@ -1904,6 +1904,42 @@ fn a_node_on_an_older_copy_of_its_disk_tells_no_reader_that_it_has_all() {
     }
 }
 
+/// Why: an emptied node and the one that is left wait for the third, and an operator reads why on
+/// both, once.
+#[test]
+fn a_node_that_waits_on_an_emptied_one_says_why_once() {
+    let mut s = Sim::new(2);
+    let lead = s.settle();
+    let (gone, emptied) = ((lead + 1) % N, (lead + 2) % N);
+    assert_eq!(s.core(lead).tells_why(), None);
+    s.stop(gone);
+    s.wipe(emptied);
+    s.start(emptied);
+    let mut said = [vec![], vec![]];
+    for _ in 0..2000 {
+        s.turn(&[]);
+        for (i, n) in [lead, emptied].into_iter().enumerate() {
+            said[i].extend(s.core(n).tells_why());
+        }
+    }
+    let v = s.core(lead).members().voters;
+    let c = s.core(lead);
+    let [by_lead, by_emptied] = said;
+    let why = format!("node {emptied}'s data directory was emptied");
+    assert!(
+        by_lead.len() == 1 && by_lead[0].starts_with(&why),
+        "{by_lead:?}"
+    );
+    assert!(
+        by_lead[0].ends_with(&format!("without nodes [{gone}]")),
+        "{by_lead:?}"
+    );
+    assert!(
+        by_emptied.len() == 1 && by_emptied[0].contains("waits for a leader"),
+        "{by_emptied:?}"
+    );
+}
+
 /// Why: a node that starts has the others say what they have, for its disk may be an older copy. With
 /// one gone for good it would wait for ever, and the cell with it: it goes on after a while (rule
 /// `goes_on`), and no sooner. Till then it tells no reader that it has all there is (`tells_late`).

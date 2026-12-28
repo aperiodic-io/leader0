@@ -7690,3 +7690,12 @@ fn a_client_that_holds_nothing_is_not_closed_for_it() {
     n.shed();
     assert_eq!(n.conns.keys().copied().collect::<Vec<_>>(), [idle]);
 }
+
+/// Why: an operator who sets a number of voters counts on which nodes vote, and every node of a
+/// cell does.
+#[test]
+fn a_number_of_voters_is_refused_by_name() {
+    let mut cfg = NodeConfig::single(0, "127.0.0.1:0", "d".into(), "t".into());
+    cfg.control_voters = Some(5);
+    assert_eq!(unserved(&cfg), ["control_voters"]);
+}

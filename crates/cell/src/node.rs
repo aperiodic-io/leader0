@@ -707,10 +707,10 @@ fn unserved(cfg: &NodeConfig) -> Vec<String> {
         target_copies: _, rpc_timeout_ms: _, max_conns: _, segment_size: _, retention_bytes: _, tls: _,
         retention_ms: _, retention_interval_ms: _, gap_held_ms: _, tail_cache_bytes: _, max_held_batches_per_feed: _,
         fallocate_spares: _, require_encrypted_volume: _, storage_failpoints: _,
-        // the mesh's own: its repair, copies, summaries, group commit, and its control plane's votes
+        // the mesh's own: its repair, copies, summaries, group commit, and its control plane's timing
         repair_interval_ms: _, peer_idle_ms: _, copy_ratio: _, dormant_after_ms: _, hot_streams_bytes: _,
         summary_cache_bytes: _, commit_delay_us: _, commit_siblings: _, replicate_frames_in_flight: _,
-        control_heartbeat_ms: _, control_election_ms: _, control_voters: _, hold_checkpoint: _,
+        control_heartbeat_ms: _, control_election_ms: _, control_voters, hold_checkpoint: _,
         hold_control_commit: _, alone: _,
         // how soon or how much, which this build does its own way
         drain_timeout_ms: _, write_timeout_ms: _, flush_bytes: _, feed_wake_batch_ms: _,
@@ -736,6 +736,7 @@ fn unserved(cfg: &NodeConfig) -> Vec<String> {
         ("node_key", node_key.is_some()),
         ("require_node_keys", *require_node_keys),
         ("place_through_log", *place_through_log),
+        ("control_voters", control_voters.is_some()),
         ("audit", *audit && !crate::edition::is_set()),
         ("replace_after_ms", replace_after_ms.is_some()),
         ("replace_voters_after_ms", replace_voters_after_ms.is_some()),
@@ -1920,6 +1921,7 @@ impl Node {
                 self.end_feeds();
             }
             self.store()?;
+            (self.core.tells_why().into_iter()).for_each(|why| say!("{why}"));
         }
         if self.core.leader().is_some() {
             self.knew = self.mono;
