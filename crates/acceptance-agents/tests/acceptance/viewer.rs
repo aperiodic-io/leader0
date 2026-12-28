@@ -39,17 +39,25 @@ fn allows(got: &str, origin: &str) -> bool {
 }
 
 #[given(
-    regex = r#"^the service's gateway where tenant "(\w+)" holds a token for "([\w/]+)", giving share links and answering pages from "([^"]+)"$"#
+    regex = r#"^the service's gateway where tenant "(\w+)" holds a token for "([\w/]+)", giving share links and answering pages from "([^"]+)"(?:, reading them with token "([\w-]+)")?$"#
 )]
-async fn gateway_with_shares(w: &mut Mesh, tenant: String, prefix: String, origin: String) {
+async fn gateway_with_shares(
+    w: &mut Mesh,
+    tenant: String,
+    prefix: String,
+    origin: String,
+    shares: String,
+) {
     let tokens = serde_json::json!([{"token": format!("tok-{tenant}"), "prefixes": [prefix]}]);
-    gateway_sharing(w, tokens, origin).await;
+    gateway_sharing(w, tokens, origin, shares).await;
 }
 
-async fn gateway_sharing(w: &mut Mesh, tokens: serde_json::Value, origin: String) {
+/// The gateway, giving share links; `shares`: the token their reads reach the nodes with
+/// (`node_tokens.shares`), if not the gateway's own.
+async fn gateway_sharing(w: &mut Mesh, tokens: serde_json::Value, origin: String, shares: String) {
     w.gateway_port = NEXT_PORT.fetch_add(2, Ordering::Relaxed);
     w.http_port = Some(w.gateway_port + 1);
-    let cfg = serde_json::json!({
+    let mut cfg = serde_json::json!({
         "listen_tcp": format!("127.0.0.1:{}", w.gateway_port),
         "listen_http": format!("127.0.0.1:{}", w.gateway_port + 1),
         "nodes": w.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
@@ -58,6 +66,9 @@ async fn gateway_sharing(w: &mut Mesh, tokens: serde_json::Value, origin: String
         "share_secret": "a secret of the operator's, 32 bytes or more",
         "cors_origins": [origin],
     });
+    if !shares.is_empty() {
+        cfg["node_tokens"] = serde_json::json!({ "shares": shares });
+    }
     let file = w.root().join("gateway.json");
     std::fs::write(file, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     w.start_gateway().await;
