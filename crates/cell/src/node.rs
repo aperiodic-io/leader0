@@ -23,9 +23,6 @@ use bytes::Bytes;
 use leader0_node::metrics::{Histogram, SECONDS};
 use leader0_node::node::{NodeConfig, Recovering, StreamConfig};
 use leader0_node::store::Recovery;
-use std::borrow::Cow;
-use std::fs::File;
-use std::sync::mpsc::RecvTimeoutError;
 use leader0_wire::keys::constant_time_eq;
 use leader0_wire::keys::{Presented, digest};
 use leader0_wire::proto::*;
@@ -33,13 +30,16 @@ use leader0_wire::serve::{Limiter, TokenConfig};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -1161,18 +1161,21 @@ impl Node {
         // (the directory is held from here on, and no port before it is)
         let held = hold(&core_cfg, Duration::from_secs(1))?;
         let rec = Arc::<Recovery>::default();
-        let ticks = report(
-            rec.clone(),
-            Duration::from_millis(cfg.recovery_progress_ms),
-        );
+        let ticks = report(rec.clone(), Duration::from_millis(cfg.recovery_progress_ms));
         // (the metrics port answers from here on: a node that recovers is alive, and not ready)
-        let early = cfg.listen_metrics.map(|a| Recovering::listen(a, rec.clone()));
+        let early = cfg
+            .listen_metrics
+            .map(|a| Recovering::listen(a, rec.clone()));
         let early = early.transpose()?;
         let core = Core::open_held(core_cfg.clone(), rand::random(), held, &rec)?;
         let committed = raft::Storage::initial_state(&core.wal.store)?
             .hard_state
             .commit;
-        rec.phase("log replay", "entries", committed.saturating_sub(core.applied));
+        rec.phase(
+            "log replay",
+            "entries",
+            committed.saturating_sub(core.applied),
+        );
         let replay = Some(Replay {
             from: core.applied,
             to: committed,
