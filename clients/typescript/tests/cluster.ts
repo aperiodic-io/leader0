@@ -104,7 +104,7 @@ export class Cluster {
   /** A cluster of n nodes, not started; null if the binary runs one node only (the Community node). */
   static async init(bin: string, n: number): Promise<Cluster | null> {
     const c = new Cluster(bin);
-    const args = ["init", "--nodes", String(n), "--dir", c.dir, "--base-port", String(await freeBase(n)), "--segment-mb", "1"];
+    const args = ["init", "--nodes", String(n), "--dir", c.dir, "--base-port", String(await freeBase(n)), "--segment-mb", "4"]; // (a batch is at most half a segment: C06)
     try {
       execFileSync(bin, args, { stdio: "pipe" });
     } catch (e) {
@@ -133,7 +133,6 @@ export class Cluster {
   async start(i: number): Promise<void> {
     const path = join(this.dir, `node-${i}.json`);
     const cfg = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    cfg.streams = { state: { compacted: true } };
     cfg.dedup_window_ms = 300000;
     // (every SDK's test cluster: a claim waits this long for its peers' promises, and at
     // 300 ms a busy runner failed claims)

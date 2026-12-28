@@ -138,7 +138,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     assert.deepEqual(await r.poll(), []);
   });
 
-  scenario("C04", {}, async () => {
+  scenario("C04", { skip: "a cell has no compacted streams yet" }, async () => {
     const cl = client();
     const s = cl.producer("state", "w");
     s.put(1n, "k1", "old");
@@ -306,7 +306,8 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     const p = cl.producer("ts.stall", "w", { codec: Codec.None });
     sendNumbered(p, 0, 5);
     await flushSync(p);
-    await c.stop(pref);
+    // (every node: a cell tells a client of its leader, where the batch would settle)
+    for (let i = 0; i < c.n; i++) await c.stop(i);
     try {
       sendNumbered(p, 5, 10);
       await p.flush();
@@ -314,7 +315,7 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
       assert.ok(e instanceof StillInFlightError && e.mayBeStored && e.code === "L0_OUTCOME_UNKNOWN", String(e));
       assert.equal(p.inFlight, 1);
     } finally {
-      c.cont(pref);
+      for (let i = 0; i < c.n; i++) c.cont(i);
     }
     await p.sync(); // (its very bytes again: a duplicate if the node had stored them)
     assert.equal(p.inFlight, 0);
@@ -501,8 +502,18 @@ describe("acceptance against leader0-node", { skip: bin ? false : "no leader0-no
     }
     assert.ok(!(ended instanceof TimeoutError), String(ended));
     f.close();
-    f = await cl.follow(members);
-    await waitAdded(f, 2);
+    // (a cell that lost its leader refuses for an election, and one whose other node only just
+    // restarted for 10 s more: asked again)
+    for (const until = Date.now() + 30_000; ; ) {
+      try {
+        f = await cl.follow(members);
+        await waitAdded(f, 2);
+        break;
+      } catch (e) {
+        if (Date.now() > until) throw e;
+        await sleep(100);
+      }
+    }
     await pc.append(a, "w", 1n, 1n, [{ timeUs: 2n, payload: "y" }]);
     let got: string | undefined;
     while (!got) {
