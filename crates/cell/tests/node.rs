@@ -777,7 +777,10 @@ async fn a_cell_and_today_s_node_each_refuse_the_other_s_directory_by_name() {
     let mut said = String::new();
     out.read_to_string(&mut said).unwrap();
     assert!(
-        said.contains("a data directory of leader0 0.10 or before"),
+        said.contains(
+            "a data directory of leader0 0.10 or before: this release does not read it. Copy it \
+             from a running 0.10 (docs/ARCHITECTURE.md, \"Copying a prefix into another cluster\")"
+        ) && !said.contains("corrupt"),
         "{said}"
     );
     assert_eq!(files(&old), was);

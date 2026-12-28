@@ -131,8 +131,9 @@ fn mark(dir: &Path) -> Result<()> {
             let format = was.strip_prefix(b"PCMF").and_then(|f| op::u32_at(f, 0));
             ensure!(
                 !format.is_some_and(|f| f < 1000),
-                "{} is a data directory of leader0 0.10 or before, which this release does not \
-                 read: copy its streams from the running cluster",
+                "{}: a data directory of leader0 0.10 or before: this release does not read it. \
+                 Copy it from a running 0.10 (docs/ARCHITECTURE.md, \"Copying a prefix into \
+                 another cluster\")",
                 dir.display()
             );
             anyhow::bail!(
