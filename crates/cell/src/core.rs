@@ -18,6 +18,7 @@ use crate::table::{Done, Keep, Limits, Rec, Table};
 use crate::wal::{READ, Store, Wal};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use leader0_node::store::Recovery;
 use protobuf::Message as _;
 use raft::eraftpb::{ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType};
 use raft::eraftpb::{HardState, Message, MessageType};
@@ -314,6 +315,22 @@ fn without(g: &[u8]) -> Vec<u8> {
     left
 }
 
+/// Holds the node's directory `dir`, which one process at a time does.
+pub fn lock(dir: &Path) -> Result<File> {
+    // (first of all: what a crash left is taken away by who opens it, and to another process what
+    // this node just put there looks like it)
+    std::fs::create_dir_all(dir)?;
+    let lock = File::create(dir.join("LOCK"))?;
+    let got = lock.try_lock().map_err(std::io::Error::from);
+    let held = matches!(&got, Err(e) if e.kind() == ErrorKind::WouldBlock);
+    ensure!(
+        !held,
+        leader0_storage::Error::Locked(dir.display().to_string())
+    );
+    got?;
+    Ok(lock)
+}
+
 pub(crate) struct Wait<R> {
     req: R,
     kind: Kind,
@@ -574,19 +591,14 @@ impl<R> Core<R> {
     /// The node on `cfg.dir`, as a crash left it or new. `rand`: random, for a new disk's name
     /// and this run's requests.
     pub fn open(cfg: Config, rand: u64) -> Result<Core<R>> {
+        let held = lock(&cfg.dir)?;
+        Core::open_held(cfg, rand, held, &Recovery::default())
+    }
+
+    /// `open` of a directory that `lock` holds, which says in `rec` how far it is.
+    pub fn open_held(cfg: Config, rand: u64, lock: File, rec: &Recovery) -> Result<Core<R>> {
         let keys = cfg.dedup.map(Keys::new);
         let dir = &cfg.dir;
-        // (first of all: what a crash left is taken away below, and to another process what this
-        // node just put there looks like it)
-        std::fs::create_dir_all(dir)?;
-        let lock = File::create(dir.join("LOCK"))?;
-        let got = lock.try_lock().map_err(std::io::Error::from);
-        let held = matches!(&got, Err(e) if e.kind() == ErrorKind::WouldBlock);
-        ensure!(
-            !held,
-            leader0_storage::Error::Locked(dir.display().to_string())
-        );
-        got?;
         // (rule `start_syncs`: the process before may have ended between a name and its sync, and
         // what is gone by from here on is not to go with the power)
         File::open(dir)?.sync_all()?;
@@ -616,6 +628,7 @@ impl<R> Core<R> {
             }
             Err(e) => return Err(e.into()),
         };
+        rec.phase("snapshot", "entries", 0);
         let (head, table) = match seg::list(dir, "snap")?.last() {
             Some(&n) => seg::load(&seg::name(dir, "snap", n))?,
             None => {
@@ -632,7 +645,14 @@ impl<R> Core<R> {
         };
         let segs = Segs::open(dir, &head, table.left.oldest)?;
         let snap = std::fs::metadata(seg::name(dir, "snap", head.seg)).map_or(0, |m| m.len());
-        let wal = Wal::open(cfg.log.clone(), head.conf, (head.upto, head.term))?;
+        rec.steps.total.store(head.upto, Relaxed);
+        rec.at(head.upto);
+        // (the log counts its segments itself)
+        rec.phase("log segments", "segments", 0);
+        let mut log = cfg.log.clone();
+        log.progress = rec.steps.clone();
+        let wal = Wal::open(log, head.conf, (head.upto, head.term))?;
+        rec.done();
         // (`form` writes to it before the disk says that it is of a cell. Without it the node would
         // vote again in terms it voted in, and miss entries that it said it had)
         ensure!(

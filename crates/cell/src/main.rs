@@ -273,9 +273,13 @@ fn cluster(p: &Path) -> Result<Cell> {
     Ok(c)
 }
 
-/// Has what other crates log on stderr: errors (a replaced certificate that does not read).
+/// Has what other crates log on stderr: errors (a replaced certificate that does not read), and
+/// the lines of a recovery.
 fn says() {
-    let said = Targets::new().with_default(LevelFilter::ERROR);
+    // (and how far a start's recovery is)
+    let said = Targets::new()
+        .with_default(LevelFilter::ERROR)
+        .with_target("leader0_node::store", LevelFilter::INFO);
     let out = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     tracing_subscriber::registry()
         .with(out.with_filter(said))

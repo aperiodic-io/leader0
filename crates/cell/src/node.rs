@@ -21,7 +21,11 @@ use crate::wal::Store;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use leader0_node::metrics::{Histogram, SECONDS};
-use leader0_node::node::{NodeConfig, StreamConfig};
+use leader0_node::node::{NodeConfig, Recovering, StreamConfig};
+use leader0_node::store::Recovery;
+use std::borrow::Cow;
+use std::fs::File;
+use std::sync::mpsc::RecvTimeoutError;
 use leader0_wire::keys::constant_time_eq;
 use leader0_wire::keys::{Presented, digest};
 use leader0_wire::proto::*;
@@ -502,6 +506,8 @@ pub struct Node {
     /// It applied all that was committed when it asked the leader, once since it started: what it
     /// showed before then it shows again (rule `first_barrier`).
     pub caught: bool,
+    /// None once the start applied what was committed when it began.
+    replay: Option<Replay>,
     pub feeds: FxHashMap<u64, Feed>,
     /// What a key opens, as it was last looked up: at which entry applied, and when.
     pub scope: std::cell::RefCell<Option<Opened>>,
@@ -622,11 +628,11 @@ fn hello(cfg: &NodeConfig, incarnation: Option<u64>) -> Bytes {
     serde_json::to_vec(&h).expect("JSON").into()
 }
 
-/// Opens the node's files, once whoever held them (its own run before) lets go.
-fn open(cfg: &Config, patience: Duration) -> Result<Core<Req>> {
+/// Holds the node's directory, once whoever held it (its own run before) lets go.
+fn hold(cfg: &Config, patience: Duration) -> Result<File> {
     let until = now() + patience;
     loop {
-        match Core::open(cfg.clone(), rand::random()) {
+        match crate::core::lock(&cfg.dir) {
             Err(e) if matches!(e.downcast_ref(), Some(leader0_storage::Error::Locked(_))) => {
                 if now() >= until {
                     bail!("another node holds this data directory: {e:#}");
@@ -636,6 +642,34 @@ fn open(cfg: &Config, patience: Duration) -> Result<Core<Req>> {
             r => return r,
         }
     }
+}
+
+/// Opens the node's files (`hold`).
+fn open(cfg: &Config, patience: Duration) -> Result<Core<Req>> {
+    let held = hold(cfg, patience)?;
+    Core::open_held(cfg.clone(), rand::random(), held, &Recovery::default())
+}
+
+/// The log's entries that a start applies again, past its snapshot: what `/health` and the log
+/// say of them till they are.
+struct Replay {
+    from: u64,
+    to: u64,
+    rec: Arc<Recovery>,
+    /// Its drop ends the thread that says how far it is.
+    _ticks: Sender<()>,
+}
+
+/// Says every `every` how far `rec` is, till the sender is dropped.
+fn report(rec: Arc<Recovery>, every: Duration) -> Sender<()> {
+    let (stop, ticks) = channel::<()>();
+    std::thread::spawn(move || {
+        let mut last = None;
+        while !every.is_zero() && ticks.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+            rec.log(&mut last);
+        }
+    });
+    stop
 }
 
 /// As the metrics' format has a label's value.
@@ -1125,7 +1159,26 @@ impl Node {
         let mut core_cfg = core_cfg(&cfg)?;
         core_cfg.archive = archive.as_ref().map(|a| a.0);
         // (the directory is held from here on, and no port before it is)
-        let core = open(&core_cfg, Duration::from_secs(1))?;
+        let held = hold(&core_cfg, Duration::from_secs(1))?;
+        let rec = Arc::<Recovery>::default();
+        let ticks = report(
+            rec.clone(),
+            Duration::from_millis(cfg.recovery_progress_ms),
+        );
+        // (the metrics port answers from here on: a node that recovers is alive, and not ready)
+        let early = cfg.listen_metrics.map(|a| Recovering::listen(a, rec.clone()));
+        let early = early.transpose()?;
+        let core = Core::open_held(core_cfg.clone(), rand::random(), held, &rec)?;
+        let committed = raft::Storage::initial_state(&core.wal.store)?
+            .hard_state
+            .commit;
+        rec.phase("log replay", "entries", committed.saturating_sub(core.applied));
+        let replay = Some(Replay {
+            from: core.applied,
+            to: committed,
+            rec,
+            _ticks: ticks,
+        });
         let export = crate::export::open(&cfg)?;
         let cut = core.wal.log.stats();
         if cut.recovery_truncated_bytes > 0 {
@@ -1143,7 +1196,7 @@ impl Node {
         let addr = cfg.listen_tcp.context("no listen_tcp")?;
         let mut listen = TcpListener::bind(addr).with_context(|| format!("listen on {addr}"))?;
         (poll.registry()).register(&mut listen, LISTEN, Interest::READABLE)?;
-        let mut metrics = cfg.listen_metrics.map(TcpListener::bind).transpose()?;
+        let mut metrics = early.map(|e| TcpListener::from_std(e.stop()));
         if let Some(l) = &mut metrics {
             poll.registry().register(l, METRICS, Interest::READABLE)?;
         }
@@ -1243,6 +1296,7 @@ impl Node {
             made: 0,
             size: 0,
             caught: false,
+            replay,
             feeds: FxHashMap::default(),
             scope: Default::default(),
             by_row: FxHashMap::default(),
@@ -1339,6 +1393,7 @@ impl Node {
                 self.came(b)?;
             }
             self.read()?;
+            self.replayed();
             if self.now >= *tick {
                 // (stopped for a while itself, it does not take its peers for dead)
                 let late = (self.now - *tick).as_nanos() / TICK.as_nanos();
@@ -2236,6 +2291,15 @@ impl Node {
         }
     }
 
+    fn replayed(&mut self) {
+        let Some(r) = &self.replay else { return };
+        r.rec.at(self.core.applied.min(r.to).saturating_sub(r.from));
+        if self.core.applied >= r.to {
+            r.rec.done();
+            self.replay = None;
+        }
+    }
+
     fn flush(&mut self) {
         // (it may have stood still in this turn: rule `at_answer`)
         self.core.mono = crate::clock::mono();
@@ -2648,13 +2712,16 @@ impl Node {
     // ---- metrics ----
 
     /// Why `/ready` says no, if it does.
-    fn unready(&self) -> Option<&'static str> {
+    fn unready(&self) -> Option<Cow<'static, str>> {
+        if let Some(at) = self.replay.as_ref().and_then(|r| r.rec.status()) {
+            return Some(format!("recovering: {at}").into());
+        }
         if self.core.leader().is_none() {
-            return Some("no leader");
+            return Some("no leader".into());
         }
         // (`caught` once since it started, or since it took a peer's files: not "nothing behind",
         // which is never so for long under load)
-        (!self.caught || self.copying || !self.core.fresh()).then_some("behind")
+        (!self.caught || self.copying || !self.core.fresh()).then_some("behind".into())
     }
 
     /// The leader that a client may go to by this node's word, and the term it is in: none while this node is

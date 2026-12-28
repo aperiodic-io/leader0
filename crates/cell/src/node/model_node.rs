@@ -4448,10 +4448,10 @@ fn a_node_is_not_ready_till_it_has_caught_up() {
     });
     assert_eq!(n.unready(), None);
     n.caught = false;
-    assert_eq!(n.unready(), Some("behind"));
+    assert_eq!(n.unready().as_deref(), Some("behind"));
     n.caught = true;
     n.copying = true;
-    assert_eq!(n.unready(), Some("behind"));
+    assert_eq!(n.unready().as_deref(), Some("behind"));
 }
 
 /// Why: a node says who it is without a time when its cell is formed. Taken for its clock, that

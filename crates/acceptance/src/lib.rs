@@ -5674,8 +5674,8 @@ pub fn plain(log: &str) -> String {
 /// The lines of the node's last start in its log.
 pub fn last_start(log: &str) -> Vec<&str> {
     let lines: Vec<&str> = log.lines().collect();
-    // (a start's first line of its recovery: the log's segments)
-    let first = |l: &&str| l.contains(" recovered ") && field(l, "phase") == Some("log segments");
+    // (a start's first line of its recovery: its snapshot)
+    let first = |l: &&str| l.contains(" recovered ") && field(l, "phase") == Some("snapshot");
     let from = lines.iter().rposition(first).unwrap_or(0);
     lines[from..].to_vec()
 }
@@ -5686,10 +5686,9 @@ pub async fn recovery_logged(w: &mut Mesh, i: usize) {
     let lines = last_start(&log);
     // a line a phase once it is done, with what it took
     for phase in [
+        "snapshot",
         "log segments",
-        "index replay",
-        "compacted replay",
-        "dedup window",
+        "log replay",
     ] {
         let done =
             (lines.iter()).find(|l| l.contains(" recovered ") && field(l, "phase") == Some(phase));
@@ -5709,16 +5708,6 @@ pub async fn recovery_logged(w: &mut Mesh, i: usize) {
         assert!(field(l, "phase").is_some() && n("per_s").is_some(), "{l}");
         assert!(done <= total, "{l}");
     }
-    // the dedup window's records are all of the log here (written within it): a line of
-    // that phase on the way says so
-    let held = w.status(i).await.unwrap().batches;
-    if let Some(l) = (on_the_way.iter()).find(|l| field(l, "phase") == Some("dedup window")) {
-        assert_eq!(field(l, "unit"), Some("records"), "{l}");
-        assert!(
-            field(l, "total").unwrap().parse::<u64>().unwrap() >= held,
-            "{l}"
-        );
-    }
 }
 
 #[when(regex = r"^node (\d+) is killed (\d+) times while it starts$")]
@@ -5737,16 +5726,17 @@ pub async fn killed_starting(w: &mut Mesh, i: usize, times: u32) {
 pub async fn replayed_fewer(w: &mut Mesh, i: usize, n: u64) {
     let log = plain(&w.node_log(i));
     let lines = last_start(&log);
-    let replay = |l: &&&str| l.contains(" recovered ") && field(l, "phase") == Some("index replay");
-    let line = lines
-        .iter()
-        .find(replay)
-        .unwrap_or_else(|| panic!("no index replay:\n{log}"));
-    let steps: u64 = field(line, "steps").unwrap().parse().unwrap();
+    let steps = |phase| {
+        let is = |l: &&&str| l.contains(" recovered ") && field(l, "phase") == Some(phase);
+        let line = lines.iter().find(is);
+        let line = line.unwrap_or_else(|| panic!("no {phase}:\n{log}"));
+        field(line, "steps").unwrap().parse::<u64>().unwrap()
+    };
+    let (snapshot, replay) = (steps("snapshot"), steps("log replay"));
     let held = w.status(i).await.unwrap().batches;
     assert!(
-        steps < n && n < held,
-        "{steps} records replayed of {held}: {line}"
+        snapshot > 0 && replay < n && n < held,
+        "{replay} entries replayed past snapshot {snapshot}, of {held} batches:\n{log}"
     );
 }
 
@@ -5802,6 +5792,11 @@ pub async fn probes_said(w: &mut Mesh, _i: usize) {
     // while it recovers: alive (a liveness probe leaves it be), not serving (no traffic yet),
     // and both say how far it is
     let recovering = |p: &(&str, u16, String)| p.2.starts_with("recovering");
+    // (a node that has its log then waits for a leader, and to have all of its cell's: no
+    // traffic yet either)
+    let not_yet = |p: &(&str, u16, String)| {
+        recovering(p) || p.2.starts_with("no leader") || p.2.starts_with("behind")
+    };
     let live: Vec<_> = (w.probed.iter()).filter(|p| p.0 == "/live").collect();
     let health: Vec<_> = (w.probed.iter()).filter(|p| p.0 == "/health").collect();
     assert!(
@@ -5814,7 +5809,7 @@ pub async fn probes_said(w: &mut Mesh, _i: usize) {
     );
     let unready: Vec<_> = health.iter().filter(|p| p.1 == 503).collect();
     assert!(
-        !unready.is_empty() && unready.iter().all(|p| recovering(p)),
+        unready.iter().any(|p| recovering(p)) && unready.iter().all(|p| not_yet(p)),
         "{all}"
     );
     assert!(
