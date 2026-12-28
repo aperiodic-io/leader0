@@ -5,14 +5,16 @@ use crate::old::Old;
 use crate::seg::{Seg, Segs};
 use crate::table::{Rec, Sees, Table};
 use crate::wal::Store;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use leader0_wire::proto::{Batch, Event};
+use leader0_wire::proto::{Batch, Event, MAX_FRAME_BYTES};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// A read stops once it has this much, whatever the reader asked for.
 pub const MOST: usize = 16 << 20;
+/// The most of the events of an answer by time: a frame, and room for what else it says.
+const ANSWER: usize = MAX_FRAME_BYTES - (1 << 20);
 
 /// A writer log as a read has it.
 #[derive(Clone, Debug)]
@@ -273,7 +275,7 @@ impl<'a> Batches<'a> {
         }
         let (at, end) = (r.off as usize, r.off as usize + r.len as usize);
         let b = &self.last.1;
-        anyhow::ensure!(end <= b.len(), "corrupt: an index past entry {}", r.idx);
+        ensure!(end <= b.len(), "corrupt: an index past entry {}", r.idx);
         Ok(Some(b.slice(at..end)))
     }
 
@@ -331,25 +333,50 @@ pub fn page(at: Place, recs: &[Rec], max: usize) -> Result<(Vec<(Bytes, u64)>, b
     Ok((out, true))
 }
 
-/// The stream's first `limit` events by (time, writer, epoch, sequence) from time `from` on.
+/// What an event takes of an answer's JSON, about: a byte that is no text takes up to six there.
+fn said(e: &Event) -> usize {
+    let p = String::from_utf8_lossy(&e.payload);
+    let p = p.bytes().map(|b| match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+        ..32 => 6,
+        _ => 1,
+    });
+    128 + e.stream.len() + e.writer.len() + p.sum::<usize>()
+}
+
+/// The stream's first `limit` events by (time, writer, epoch, sequence) from time `from` on, or as many
+/// of the first as one answer has room for.
 pub fn by_time(at: Place, recs: &[Rec], from: u64, limit: usize) -> Result<Vec<Event>> {
     type Order = (u64, String, u64, u64);
-    let (mut first, mut bytes) = (BTreeMap::<Order, Event>::new(), 0);
+    let (mut first, mut bytes) = (BTreeMap::<Order, (Event, usize)>::new(), 0);
+    // (the first that found no room: none from there on is taken, or the answer would skip it)
+    let mut cut: Option<Order> = None;
     let mut read = Batches::new(at);
     for r in recs {
         let Some(b) = read.get(r)? else { continue };
         for e in Batch::parse(b)?.try_events()? {
-            if e.event_time_us < from {
+            let order = (e.event_time_us, e.writer.clone(), e.epoch, e.seq);
+            if e.event_time_us < from || cut.as_ref().is_some_and(|c| order >= *c) {
                 continue;
             }
-            bytes += e.payload.len();
-            first.insert((e.event_time_us, e.writer.clone(), e.epoch, e.seq), e);
-            while first.len() > limit || (bytes > MOST && first.len() > 1) {
-                bytes -= first.pop_last().map_or(0, |x| x.1.payload.len());
+            let n = said(&e);
+            bytes += n;
+            if let Some((_, was)) = first.insert(order, (e, n)) {
+                bytes -= was;
+            }
+            while first.len() > limit || (bytes > ANSWER && first.len() > 1) {
+                if let Some((order, (_, n))) = first.pop_last() {
+                    bytes -= n;
+                    cut = Some(order);
+                }
             }
         }
     }
-    Ok(first.into_values().collect())
+    ensure!(
+        bytes <= ANSWER,
+        "an event too large for one answer by time: read it with a consumer"
+    );
+    Ok(first.into_values().map(|e| e.0).collect())
 }
 
 pub type Latest = (Vec<(Vec<u8>, Vec<u8>)>, Vec<(u64, String, u64, u64)>);
@@ -373,7 +400,7 @@ pub fn latest(at: Place, recs: &[Rec], max: usize) -> Result<Latest> {
         .iter()
         .map(|(k, (_, p))| 4 * (k.len() + p.len()) + 96)
         .sum();
-    anyhow::ensure!(
+    ensure!(
         size <= max,
         "the newest values are too large for Latest (about {size} bytes of answer, past a \
          frame's {max}): read the stream from a consumer"

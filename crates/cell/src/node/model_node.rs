@@ -7969,3 +7969,30 @@ fn status_names_the_first_logs_in_their_order() {
         .collect();
     assert_eq!(got, [("a", "w3"), ("b", "w0"), ("b", "w1"), ("b", "w2")]);
 }
+
+/// Why: a byte that is no text takes six in a read's answer, which is one frame: a node gives the
+/// first events that fit, or refuses one that never would, and serves on.
+#[test]
+fn a_read_by_time_is_no_larger_than_a_frame() {
+    let cell = Cell::new(1, |c| c.segment_size = 16 << 20);
+    let mut to = cell.to(0);
+    let zeros = |s: &str, first: u64, len: usize| {
+        Batch::encode(&log(s, "w", 1), first, &[(first, &vec![0u8; len][..])]).unwrap()
+    };
+    for i in 0..6 {
+        assert_eq!(to.store(1, &zeros("some", i, 1 << 20)), AckStatus::Ok);
+    }
+    assert_eq!(to.store(1, &zeros("one", 0, 4 << 20)), AckStatus::Ok);
+    let read = |stream: &str| Control::Read {
+        stream: stream.into(),
+        from_time_us: 0,
+        limit: 10,
+    };
+    let ControlResp::Read { events, .. } = to.tell(&read("some")).unwrap() else {
+        panic!("not a read's answer")
+    };
+    let got: Vec<_> = events.iter().map(|e| e.seq).collect();
+    assert_eq!(got, [0, 1]);
+    let why = to.tell(&read("one")).unwrap_err();
+    assert!(why.contains("too large for one answer"), "{why}");
+}

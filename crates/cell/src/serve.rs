@@ -297,7 +297,11 @@ fn place<'a>(v: &'a View, segs: &'a Segs, store: &'a Store) -> Place<'a> {
 
 fn json(r: &ControlResp) -> Got {
     let failed = |e: serde_json::Error| (Kind::Error, e.to_string().into_bytes());
-    let (kind, b) = r.encode().map_or_else(failed, |b| (Kind::ControlResp, b));
+    let (mut kind, mut b) = r.encode().map_or_else(failed, |b| (Kind::ControlResp, b));
+    // (a frame's header is 9 bytes of it)
+    if b.len() + 9 > MAX_FRAME_BYTES {
+        (kind, b) = (Kind::Error, b"the answer is too large for one frame".to_vec());
+    }
     Got::Frame(kind, vec![b.into()])
 }
 
