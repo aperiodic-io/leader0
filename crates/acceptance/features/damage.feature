@@ -10,12 +10,14 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
 
   # (node 1 runs no retention pass, which would checkpoint past the record: its one checkpoint
   # is its start's, before the writer's batches, so the cut record is past it, as a crash's torn
-  # write is)
+  # write is. Node 1 follows: a node that led is not known to the next leader by what it had, and
+  # takes a lost last record again as after any torn write)
   @cluster
   Scenario Outline: A final record the disk kept to byte <kept> is cut, and the node that lost what it said it had is replaced
     Given a 3-node cluster with 1 MiB segments
     When the operator sets "retention_interval_ms" to 3600000 in node 1's config
     And node 1 is killed and restarted
+    And node 1 does not lead
     And a writer appends 600 batches of 4000 bytes with 3 copies
     And node 1 is stopped
     And node 1's active segment is cut <kept> bytes into its last record
@@ -53,7 +55,8 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
   @cluster
   Scenario: Acknowledged records the disk lost off the end of a node's log are refused, and a replaced copy is filled from its peers
     Given a 3-node cluster with 1 MiB segments
-    When a writer appends 600 batches of 4000 bytes with 3 copies
+    When node 1 does not lead
+    And a writer appends 600 batches of 4000 bytes with 3 copies
     And node 1 is stopped
     And node 1 is started
     And node 1 is stopped

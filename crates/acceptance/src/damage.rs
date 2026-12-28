@@ -139,3 +139,26 @@ pub async fn damage_manifest(w: &mut Mesh, i: usize, slots: String) {
         patch(&path, o + 28, &[0xEE; 8]);
     }
 }
+
+/// A node that leads is killed, and started once another does: it follows from then on, and the
+/// leader after it knows what it tells it that it has.
+#[when(regex = r"^node (\d+) does not lead$")]
+pub async fn not_leading(w: &mut Mesh, i: usize) {
+    if drain::leader(w).await != i {
+        return;
+    }
+    w.kill(i);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let others = (0..w.n).filter(|&n| n != i).collect::<Vec<_>>();
+    'led: loop {
+        for &n in &others {
+            if archive::gauge(w, n, "leader0_control_leader").await == 1.0 {
+                break 'led;
+            }
+        }
+        assert!(std::time::Instant::now() < until, "no other node leads");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    w.start(i);
+    w.wait_ready(i).await;
+}
