@@ -154,8 +154,9 @@ Feature: A single node keeps the promises a cluster keeps
     Then every acknowledged batch is held by all 1 nodes
 
   @storage
+  # (a cell takes a batch of half a segment at most)
   Scenario: A batch stored under larger segments is acknowledged again once the segments are smaller
-    Given a 1-node cluster with 2 MiB segments
+    Given a 1-node cluster with 4 MiB segments
     Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds
     When every node is stopped and started again with 1 MiB segments
     Then a batch of 1100000 bytes with a dedup key and 1 copies is acknowledged within 20 seconds

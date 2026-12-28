@@ -7641,6 +7641,30 @@ fn a_client_that_takes_none_of_its_answer_is_dropped() {
     assert!(got < 10, "{got} answers");
 }
 
+/// Why: a byte-identical retry is a duplicate, also once the operator has made the segments smaller
+/// than the batch: refused, its writer would take it for lost and write it under another name.
+#[test]
+fn a_batch_stored_under_larger_segments_is_a_duplicate_under_smaller_ones() {
+    let mut cell = Cell::new(1, |c| c.segment_size = 4 << 20);
+    let l = log("s", "w", 1);
+    let large = big(&l, 0, 1_100_000);
+    assert_eq!(cell.to(0).store(1, &large), AckStatus::Ok);
+    cell.stop(0);
+    cell.cfgs[0].segment_size = 1 << 20;
+    cell.start(0);
+    let mut to = cell.to(0);
+    // (not `store`, which takes a duplicate after an unknown for the first try's)
+    until("it says what it holds", || {
+        let status = to.append(1, &large).status;
+        status != AckStatus::Unknown && {
+            assert_eq!(status, AckStatus::Duplicate);
+            true
+        }
+    });
+    assert_eq!(to.store(1, &big(&l, 0, 1_100_001)), AckStatus::Conflict);
+    assert_eq!(to.store(1, &big(&l, 1, 1_100_000)), AckStatus::Rejected);
+}
+
 #[test]
 fn a_client_that_holds_nothing_is_not_closed_for_it() {
     let (_dir, mut n, _to, idle) = lone(|_| {});

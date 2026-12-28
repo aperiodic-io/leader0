@@ -532,6 +532,30 @@ impl Node {
                     };
                     self.put(t, Op::Append, vec![], batch, req);
                 }
+                Ok((copies, _, batch, crc)) if self.may_be_held(t, &batch) => {
+                    // (a delete may be what it has not applied: its client asks again)
+                    if !(self.caught && self.core.fresh()) {
+                        let status = AckStatus::Unknown;
+                        self.ack(
+                            frame,
+                            at,
+                            Ack {
+                                status,
+                                ..none(crc)
+                            },
+                        );
+                        continue;
+                    }
+                    let idx = self.core.applied;
+                    let who = Who::Same {
+                        frame,
+                        at,
+                        copies: copies.max(1),
+                        idx,
+                        crc,
+                    };
+                    self.same(who, &batch, batch_ident(&batch));
+                }
                 Ok((.., crc)) => self.ack(frame, at, none(crc)),
                 Err(_) => self.ack(frame, at, none(0)),
             }
@@ -734,6 +758,16 @@ impl Node {
         // (last: nothing is decompressed for one that may not have it stored)
         self.inflated += Batch::raw_len_of(batch);
         b.readable()
+    }
+
+    /// Whether `batch`, larger than a segment takes now, may be in the log from a run with larger
+    /// ones: then it is not logged, and what is there says whether it is a duplicate of it.
+    fn may_be_held(&self, t: usize, batch: &Bytes) -> bool {
+        let held = |h: Head| {
+            let log = self.core.table.get(h.stream)?.log_of(h.writer, h.epoch)?;
+            Some(log.next >= h.end() && self.may(t, Need::Write(h.stream)))
+        };
+        batch.len() > self.core.batch_most() && Head::of(batch).and_then(held) == Some(true)
     }
 
     pub fn ack(&mut self, frame: u64, at: usize, ack: Ack) {
