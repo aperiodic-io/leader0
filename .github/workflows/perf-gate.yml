@@ -25,11 +25,10 @@ jobs:
   # Wall-clock throughput, the pull request against its merge base, every row's runs on one runner,
   # alternating (bench/perf-gate/gate.py), and every row in one job: in three, each built both
   # sides, a quarter of the gate's minutes, to end 13 minutes sooner. The rows:
-  # storage group commit, a 3-node mesh durable and with
-  # write caching, one record a batch through the SDK's window from one producer and from 16,
-  # follows and a catch-up reader, owned healthy appends and cold takeovers, one owned stream
-  # against one plain stream (one producer, batches of 100, durable: msg/s and ack p99), more
-  # streams than fit in RAM on one node (ack p99), and the
+  # storage group commit, a 3-node cluster from 6 writers and from 128, one record a batch through
+  # the SDK's window from one producer and from 16, bursts, follows and a catch-up reader, owned
+  # healthy appends and cold takeovers, one owned stream against one plain stream (one producer,
+  # batches of 100: msg/s and ack p99), many streams on one node (ack p99), all durable, and the
   # Go SDK's batch path. It runs the built binaries: fsync, syscalls, threads, the network. The base's
   # binaries are kept per merge base and workflow: the next push with the same base builds only the
   # head's.

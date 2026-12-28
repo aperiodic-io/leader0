@@ -93,11 +93,18 @@ def wait_port(port, timeout=120):
     raise RuntimeError(f"port {port} not ready")
 
 
-def mesh(bindir, work, port, producers=6, bench=None, batch=0, latency=False):
-    """A 3-node cluster's acked msg/s at 2 copies. `batch`: records a batch from the bench's own
-    writers, one batch in flight each. `bench`: the directory of the leader0-bench to drive it with
-    (default `bindir`'s). `latency`: the bench's writers report their acks' p50 and p99
-    (`ack_p50_us`, `ack_p99_us`)."""
+def mesh(bindir, work, port, producers=6, single=False, bench=None, burst=0, follow=0,
+         batch=0, catchup=False, latency=False):
+    """A 3-node cluster's acked msg/s at 2 copies, every batch fsynced before its ack. Also the
+    nodes' CPU per message. `single`: one record a batch from the SDK's producer, its window of
+    batches in flight. `burst`: with `single`, bursts of that many flushes, each burst synced (a
+    feed handler with no linger). `batch`: records a batch from the bench's own writers, one batch
+    in flight each. `follow`: one record a batch from the bench's own writers over that many
+    streams, and one feed of them all (the SDKs' Follow). `bench`: the directory of the
+    leader0-bench to drive it with (default `bindir`'s). `catchup`: a backlog of 3 streams written
+    first (5 s of batches of 100), then 10 live feeds of them with a reader replaying them from
+    their start and a slow feed beside them. `latency`: the bench's writers report their acks' p50
+    and p99 (`ack_p50_us`, `ack_p99_us`)."""
     d = tempfile.mkdtemp(dir=work)
     procs = []
     bench = bench or bindir
@@ -113,11 +120,25 @@ def mesh(bindir, work, port, producers=6, bench=None, batch=0, latency=False):
         for i in range(3):
             wait_port(port + i)
         out = f"{d}/r.jsonl"
-        extra = ["--batch", str(batch)] if batch else []
+        cpu0 = sum(cpu_secs(p.pid) for p in procs)
+        extra = ["--batch", "1", "--pipelined"] if single else []
+        extra += ["--burst", str(burst)] if burst else []
+        extra += ["--batch", str(batch)] if batch else []
         extra += ["--latency"] if latency else []
+        extra += ["--batch", "1", "--topics", str(follow), "--subscribers", "1", "--follow"] if follow else []
+        if catchup:
+            run([f"{bench}/leader0-bench", "mesh", "--cluster", f"{d}/cluster.json", "--copies", "2",
+                 "--producers", "64", "--batch", "100", "--duration", "5", "--warmup", "0", "--topics", "3",
+                 "--json", f"{d}/backlog.jsonl"], 120, d)
+            extra += ["--batch", "20", "--rate", "500", "--topics", "3", "--subscribers", "10", "--follow",
+                      "--catchup", "1", "--slow-subscribers", "1"]
         run([f"{bench}/leader0-bench", "mesh", "--cluster", f"{d}/cluster.json", "--copies", "2", "--producers", str(producers),
              "--duration", "6", "--warmup", "1", "--json", out] + extra, 180, d)
-        return json.loads(open(out).read().strip().splitlines()[-1])
+        r = json.loads(open(out).read().strip().splitlines()[-1])
+        # the nodes' CPU over the bench's 1 s warmup and 6 s run, per message acked in the run's
+        # rate: the same bias on both sides
+        r["node_cpu_us_per_msg"] = (sum(cpu_secs(p.pid) for p in procs) - cpu0) * 1e6 / max(r["msgs_per_sec"] * 7, 1)
+        return r
     finally:
         for p in procs:
             p.send_signal(signal.SIGKILL)
@@ -172,6 +193,29 @@ def single_stream(bindir, work, port, bench):
     return ro["msgs_per_sec"], ro["ack_p99_us"], rm["msgs_per_sec"], rm["ack_p99_us"]
 
 
+def many_streams(bindir, work, port, bench):
+    """The ack p99 (ms, from when an append was due) of 2,000 appends a second to 160,000 streams on
+    one node, 1% to any of them: what a node's table of many streams holds up. `bench`: the
+    driver's directory."""
+    d = tempfile.mkdtemp(dir=work)
+    node = None
+    try:
+        subprocess.run([f"{bindir}/leader0-node", "init", "--nodes", "1", "--dir", d, "--base-port", str(port),
+                        "--segment-mb", "64"], check=True, capture_output=True, timeout=60)
+        node = subprocess.Popen([f"{bindir}/leader0-node", "serve", "--config", f"{d}/node-0.json"],
+                                stdout=subprocess.DEVNULL, stderr=open(f"{d}/n0.log", "w"))
+        wait_port(port)
+        out = f"{d}/r.jsonl"
+        run([f"{bench}/leader0-bench", "streams", "--cluster", f"{d}/cluster.json", "--copies", "1", "--size", "200",
+             "--streams", "160000", "--active", "16000", "--rate", "2000", "--duration", "6", "--json", out], 120, d)
+        return json.loads(open(out).read().strip().splitlines()[-1])["ack"]["p99_ms"]
+    finally:
+        if node:
+            node.send_signal(signal.SIGKILL)
+            node.wait()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def pipelines(bindir, flag="--pipelined"):
     """Whether `bindir`'s leader0-bench has `flag` (`--pipelined`: drives the SDK's producer;
     `--burst`): a merge base from before it has none, and its runs that need it take the head's
@@ -196,6 +240,12 @@ def go_sdk(bindir, work):
     out = run([f"{bindir}/go-sdk.test", "-test.run=^$", "-test.bench=^BenchmarkProducerAndSubscriberPath$",
                "-test.benchtime=1s", "-test.count=3"], 120, work).stdout
     return go_mb_per_s(out)
+
+
+def cpu_secs(pid):
+    """A process's user and system CPU so far, in seconds (`/proc/<pid>/stat` fields 14-15)."""
+    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
 
 
 def median(xs):
@@ -246,12 +296,27 @@ def main():
     global HEAD
     HEAD = a.head
     work = tempfile.mkdtemp(prefix="perf-gate-")
+    single_bench = {d: (d if pipelines(d) else a.head) for d in (a.base, a.head)}
+    if single_bench[a.base] != a.base:
+        print("the base's leader0-bench has no --pipelined: its single-record runs use the head's", flush=True)
+    burst_bench = {d: (d if pipelines(d, "--burst") else a.head) for d in (a.base, a.head)}
+    if burst_bench[a.base] != a.base:
+        print("the base's leader0-bench has no --burst: its burst runs use the head's", flush=True)
+    follow_bench = {d: (d if pipelines(d, "--follow") else a.head) for d in (a.base, a.head)}
+    catchup_bench = {d: (d if pipelines(d, "--catchup") else a.head) for d in (a.base, a.head)}
+    if catchup_bench[a.base] != a.base:
+        print("the base's leader0-bench has no --catchup: its catch-up runs use the head's", flush=True)
     owned_bench = {d: (d if pipelines(d, "--takeovers") else a.head) for d in (a.base, a.head)}
     if owned_bench[a.base] != a.base:
         print("the base's leader0-bench has no owned target: its runs use the head's", flush=True)
     latency_bench = {d: (d if pipelines(d, "--latency") else a.head) for d in (a.base, a.head)}
     if latency_bench[a.base] != a.base:
         print("the base's leader0-bench has no --latency: its single-stream runs use the head's", flush=True)
+    streams_bench = {d: (d if pipelines(d, "--steps") else a.head) for d in (a.base, a.head)}
+    if streams_bench[a.base] != a.base:
+        print("the base's leader0-bench has no streams target: its many-streams runs use the head's", flush=True)
+    if follow_bench[a.base] != a.base:
+        print("the base's leader0-bench has no --follow: its follow runs use the head's", flush=True)
     # (a merge base whose Go SDK has no benchmark, or no test binary: its row is the head's)
     has_go = lambda d: os.path.exists(f"{d}/go-sdk.test") and go_sdk(d, work) is not None
     go_dir = {d: (d if has_go(d) else a.head) for d in (a.base, a.head)}
@@ -260,6 +325,12 @@ def main():
     rolls_dir = {d: (d if has_rolls(d, work) else a.head) for d in (a.base, a.head)}
     if rolls_dir[a.base] != a.base:
         print("the base's throughput has no rolls mode: its row compares the head with itself", flush=True)
+    def single(b, k, producers):
+        return (mesh(b, work, 18000 + 10 * k, producers=producers, single=True,
+                     bench=single_bench[b])["msgs_per_sec"],)
+    def many_writers(b, k):
+        r = mesh(b, work, 18000 + 10 * k, producers=128)
+        return r["msgs_per_sec"], max(r["producer_max_stall_ms"]), r["node_cpu_us_per_msg"]
     # a run's values, and each one's row: (name, threshold, whether less is better)
     groups = [
         (lambda b, k: (storage(b, work),), [("storage group-commit MB/s (4 producers, 27 KB)", a.threshold, False)]),
@@ -269,6 +340,34 @@ def main():
          [("storage write-caching slowest deferred fsync ms across rolls (lower is better)", 0.5, True)]),
         (lambda b, k: (mesh(b, work, 18000 + 10 * k)["msgs_per_sec"],),
          [("mesh durable-2 msg/s (3 nodes, 6 producers)", a.threshold, False)]),
+        # many writers: batches waiting on each other in the log. The same run's worst producer's
+        # longest wait for an ack (one event, noisier than a rate: it fails at twice worse), and
+        # the nodes' CPU per message
+        (many_writers, [("durable-2 msg/s (3 nodes, 128 producers)", a.threshold, False),
+                        ("durable-2 worst ack stall ms (lower is better)", 0.5, True),
+                        ("durable-2 node CPU us/msg (lower is better)", 0.08, True)]),
+        # one record a batch through the SDK's window, as a feed handler sends each message as it
+        # comes: one writer log alone, and 16 of them
+        (lambda b, k: single(b, k, 1), [("durable-2 single-record msg/s (1 producer)", a.threshold, False)]),
+        (lambda b, k: single(b, k, 16), [("durable-2 single-record msg/s (16 producers)", a.threshold, False)]),
+        # a feed handler's bursts with no linger: 1,000 single-record flushes, then a sync
+        (lambda b, k: (mesh(b, work, 18000 + 10 * k, producers=16, single=True, burst=1000,
+                            bench=burst_bench[b])["msgs_per_sec"],),
+         [("durable-2 burst msg/s (16 producers, bursts of 1,000 single-record flushes)", a.threshold, False)]),
+        # the nodes' CPU per batch of one record, each its own batch on the wire
+        (lambda b, k: (mesh(b, work, 18000 + 10 * k, producers=128, batch=1)["node_cpu_us_per_msg"],),
+         [("durable-2 node CPU us/batch (128 producers, one record a batch; lower is better)", a.threshold, True)]),
+        # a Follow (one feed of several streams) under a flood of one-record batches: what it
+        # delivers, and how late
+        (lambda b, k: (lambda r: (r["sub_msgs_per_sec_each"], r["e2e_us_p99"] / 1000))(
+            mesh(b, work, 18000 + 10 * k, producers=128, follow=3, bench=follow_bench[b])),
+         [("durable-2 follow delivered msg/s (128 producers, one record a batch, 3 streams)", a.threshold, False),
+          ("durable-2 follow e2e p99 ms (lower is better)", 0.5, True)]),
+        # live feeds beside a reader replaying a backlog from its start, and a slow feed
+        (lambda b, k: (lambda r: (r["msgs_per_sec"], r["e2e_us_p99"] / 1000))(
+            mesh(b, work, 18000 + 10 * k, producers=32, catchup=True, bench=catchup_bench[b])),
+         [("durable-2 msg/s beside a reader catching up (32 producers, 10 live feeds)", a.threshold, False),
+          ("durable-2 live feed e2e p99 ms beside a reader catching up (lower is better)", 0.5, True)]),
         # an owned stream's healthy appends through an owner (mutation of Control::Own: its
         # copy, mark, checkpoint and batch) and the latency of a cold takeover (promise, sync,
         # own). The owner runs on a node and each append is a majority's durable copy.
@@ -286,6 +385,9 @@ def main():
           ("owned single-stream ack p99 us (lower is better)", 0.5, True),
           ("plain single-stream msg/s (3 nodes, 1 writer, batches of 100, durable-2)", a.threshold, False),
           ("plain single-stream ack p99 us (lower is better)", 0.5, True)]),
+        # many streams on one node. It fails at a third worse
+        (lambda b, k: (many_streams(b, work, 18000 + 10 * k, streams_bench[b]),),
+         [("many streams ack p99 ms (1 node, 160,000 streams; lower is better)", 0.25, True)]),
         # the Go SDK's producer and subscriber CPU path, which the Rust leader0-bench above never runs
         (lambda b, k: (go_sdk(go_dir[b], work),), [("Go SDK batch path MB/s (4,096 events of 200 B)", a.threshold, False)]),
     ]
