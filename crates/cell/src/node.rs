@@ -2918,8 +2918,8 @@ impl Node {
             put("leader0_dedup_entries{state=\"pending\"}", 0);
             put("leader0_dedup_memory_bytes", k.bytes());
             let capped = |of: &str| format!("leader0_dedup_capped_ids_total{{dropped=\"{of}\"}}");
-            put(&capped("window"), k.capped);
-            put(&capped("second"), 0);
+            put(&capped("window"), k.capped - k.capped_now);
+            put(&capped("second"), k.capped_now);
         }
         put("leader0_leads", self.core.leads() as u64);
         put("leader0_term", self.core.term());

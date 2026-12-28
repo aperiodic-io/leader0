@@ -105,6 +105,8 @@ pub struct Keys {
     pub dropped: u64,
     /// Keys that a cap took within the window.
     pub capped: u64,
+    /// Those of them that came in the second they were taken in.
+    pub capped_now: u64,
     /// When one did last, and how old the youngest was, lately.
     short: Option<(u64, u64)>,
     /// When that was last told of.
@@ -126,6 +128,7 @@ impl Keys {
             quiet: 0,
             dropped: 0,
             capped: 0,
+            capped_now: 0,
             short: None,
             said_s: None,
         }
@@ -234,6 +237,7 @@ impl Keys {
         self.len -= 1;
         if !old {
             self.capped += 1;
+            self.capped_now += (age == 0) as u64;
             let lately = (self.short).filter(|s| s.0 + self.window.secs() >= now_s);
             self.short = Some((now_s, lately.map_or(age, |s| s.1.min(age))));
         }
@@ -625,6 +629,8 @@ mod model {
         for (i, (s, said)) in [(100, 100), (159, 100), (160, 160)].into_iter().enumerate() {
             show(&mut k, 0, 2 + i as u64, s, &[3 + i as u8]);
             assert_eq!((k.len, k.capped), (2, 1 + i as u64));
+            // (only the first took a key of the second it came in)
+            assert_eq!(k.capped_now, 1);
             assert_eq!(k.said_s, Some(said), "at {s}");
         }
     }
