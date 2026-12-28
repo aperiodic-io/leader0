@@ -12,7 +12,7 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
   # is its start's, before the writer's batches, so the cut record is past it, as a crash's torn
   # write is)
   @cluster
-  Scenario Outline: A final record the disk kept to byte <kept> is cut, and repair fills it from the peers
+  Scenario Outline: A final record the disk kept to byte <kept> is cut, and the node that lost what it said it had is replaced
     Given a 3-node cluster with 1 MiB segments
     When the operator sets "retention_interval_ms" to 3600000 in node 1's config
     And node 1 is killed and restarted
@@ -21,8 +21,11 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And node 1's active segment is cut <kept> bytes into its last record
     And node 1 is started
     Then node 1's log says "recovery truncated the end of the log"
-    And node 1's metrics count the bytes its recovery cut from the end of its log, and no record that still read
-    When repair has run on every node
+    And node 1 exits with status 70 within 30 seconds
+    And node 1's log says "its disk lost what it had synced"
+    When node 1's data directory is wiped
+    And node 1 is started
+    And repair has run on every node
     Then every acknowledged batch is readable from node 1
     And every acknowledged batch is readable from node 0
     And every acknowledged batch is readable from node 2
@@ -45,8 +48,8 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
       | 2000 |
 
   # A disk that loses records it synced leaves a log that reads as one that ends early. The
-  # node's streams database says how far the log reached at its last checkpoint (at the end of
-  # each start and each retention pass): a log that ends before it is refused.
+  # node's snapshot, or what it told its leader it has, says how far the log reached: a log that
+  # ends before that is refused.
   @cluster
   Scenario: Acknowledged records the disk lost off the end of a node's log are refused, and a replaced copy is filled from its peers
     Given a 3-node cluster with 1 MiB segments
@@ -55,7 +58,9 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And node 1 is started
     And node 1 is stopped
     And node 1's active segment loses its last 20 records
-    Then node 1 refuses to start, saying "the streams database covers the log up to lsn"
+    And node 1 is started
+    Then node 1 exits with status 70 within 30 seconds
+    And node 1's log says "its disk lost what it had synced"
     When node 1's data directory is wiped
     And node 1 is started
     And repair has run on every node
@@ -79,20 +84,19 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     Then every acknowledged batch is readable from node 1
     And node 1 holds exactly the writer's 600 batches
 
-  # (the start reads a sealed segment's index, not the segment: a sealed segment cut short
-  # is found by the reads it fails, each one, and by a scrub, which takes each batch back from
-  # a peer, as for a record damaged in it: features/scrub.feature)
+  # (the start reads a sealed segment's index, not the segment: a sealed segment cut short is
+  # found by the reads of it, which take each batch from a peer, and by a scrub, as for a record
+  # damaged in it: features/scrub.feature)
   @cluster
-  Scenario: A node whose oldest sealed segment is cut short fails the reads of what it lost, and a scrub restores them from its peers
+  Scenario: A node whose oldest sealed segment is cut short serves what it lost from its peers, and a scrub restores it
     Given a 3-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 3 copies
     And node 1 is stopped
     And node 1's oldest sealed segment is cut short in the middle of a record
     And node 1 is started
-    Then a read from node 1 fails for the batches its disk lost, and serves every other whole
-    And a scrub of node 1 restores every damaged batch it finds
+    Then every acknowledged batch is readable from node 1
+    And node 1's log says "a peer is asked for it"
     And a scrub of node 1 finds no damaged batch
-    And every acknowledged batch is readable from node 1
 
   @node
   Scenario: A node whose sealed segment's index file is damaged rebuilds it from the segment
@@ -104,22 +108,14 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     Then every acknowledged batch is readable from node 0
     And a scrub of node 0 finds no damaged batch
 
-  # (put at the end for it, the consumer would go past every batch it was never given)
+  # (a running node answers from its table in memory: it reads no index file)
   @node
-  Scenario: A consumer that seeks by time on a node that cannot read its index is told so, and is placed once the node has rebuilt it
-    Given a 1-node cluster with 1 MiB segments
-    When a writer appends 600 batches of 4000 bytes with 1 copy
-    And node 0's index of its oldest sealed segment is emptied while it runs
-    Then a consumer that seeks to the first batch by time on node 0 is refused, saying "reading"
-    And with no restart a consumer that seeks to the first batch by time on node 0 starts at the first batch
-
-  @node
-  Scenario Outline: A consumer of a node whose index is <damage> is given an error, not an end, and reads on once the node has rebuilt it
+  Scenario Outline: A consumer of a node whose index is <damage> while it runs reads on, and seeks by time to the first batch
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 600 batches of 4000 bytes with 1 copy
     And node 0's index of its oldest sealed segment is <damage> while it runs
-    Then a consumer that reads from the start on node 0 is given an error, not an end
-    And with no restart a consumer that reads from the start on node 0 is given the first batch
+    Then with no restart a consumer that reads from the start on node 0 is given the first batch
+    And with no restart a consumer that seeks to the first batch by time on node 0 starts at the first batch
 
     Examples:
       | damage  |
@@ -150,29 +146,11 @@ Feature: One node's damaged files are detected and repaired from the healthy maj
     And node 2 refuses to start, saying "corrupt"
     And every acknowledged batch is readable from node 0
     When 1 writers each send stream "after-damage" a batch with 3 copies that is not acknowledged
+    # (two of three disks emptied are no majority to take them in: the operator's way on is
+    # `leader0-node form` of the node that is left)
     When node 1's data directory is wiped
     And node 2's data directory is wiped
     And node 1 is started
     And node 2 is started
-    And repair has run on every node
-    Then every acknowledged batch is readable from node 1
-    And every acknowledged batch is readable from node 2
-
-  # (a start reads each owned stream's fence and mark from its copy's record: one that does
-  # not read is refused, never left out, which forgot the fence and took a plain writer's batch
-  # on the stream)
-  @cluster
-  Scenario: A node whose copy of an owned stream is damaged in its streams database refuses to start, and a replaced copy takes the owner's events
-    Given a 3-node cluster with 1 MiB segments
-    When owner "first" takes stream "session-1" over
-    And owner "first" appends 10 events to stream "session-1"
-    And node 1 is stopped
-    And node 1's copy of owned stream "session-1" is damaged in its streams database
-    Then node 1 refuses to start, saying "its copy's record is damaged"
-    When node 1's data directory is wiped
-    And node 1 is started
-    And owner "second" takes stream "session-1" over
-    And owner "second" appends 5 events to stream "session-1"
-    Then a new writer of stream "session-1" is refused by node 1
-    And owner "second" reads every acknowledged event of stream "session-1" at its number, 15 of them
-    And owner "first"'s next append to stream "session-1" is refused, as another owner took over
+    Then node 1's log says "waits for a leader" within 30 seconds
+    And node 0's log says "data directory was emptied" within 30 seconds
