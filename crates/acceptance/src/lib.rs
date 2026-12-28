@@ -1884,9 +1884,9 @@ pub async fn consumer_opened_frozen(w: &mut Mesh, stream: String, n: usize) {
 /// Every node but `i` stopped: a consumer from the stream's start reads it alone (and an empty
 /// poll, with the others down, cannot say it is caught up: that ends it).
 #[then(
-    regex = r#"^a consumer of stream "([\w/-]+)" reading node (\d+) alone delivers (\d+) events?(?:, and skips (\d+))?$"#
+    regex = r#"^a consumer of stream "([\w/-]+)" reading node (\d+) alone delivers (\d+) events?, and skips (\d+)$"#
 )]
-pub async fn consumer_reads_one(w: &mut Mesh, stream: String, i: usize, n: usize, skipped: String) {
+pub async fn consumer_reads_one(w: &mut Mesh, stream: String, i: usize, n: usize, skipped: u64) {
     for j in (0..w.n).filter(|&j| j != i) {
         stop(w, j).await;
     }
@@ -1900,10 +1900,7 @@ pub async fn consumer_reads_one(w: &mut Mesh, stream: String, i: usize, n: usize
             Err(e) => panic!("{e:#}"),
         }
     }
-    assert_eq!(got, n);
-    if let Ok(skipped) = skipped.parse::<u64>() {
-        assert_eq!(r.duplicates_skipped(), skipped);
-    }
+    assert_eq!((got, r.duplicates_skipped()), (n, skipped));
 }
 
 /// What node `i` holds of the stream, its events in all, once it holds them.

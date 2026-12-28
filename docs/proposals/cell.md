@@ -177,6 +177,10 @@ object store's packs, which are read and do nothing. A restore from the archive 
 - **A bound on what retention copies forward (`copy_ratio`).** Until it is back an operator cannot bound those copies, and is not warned that streams retain most of the cap. Scenarios removed: "A node says at its start that its streams retain most of its cap"; "A node told to bound its copies copies forward no more than it takes in"; "A node whose class of streams retains more than its copies allow says so when it first cuts one"; "A node whose streams retain more than its copies allow cuts them, with no copy_ratio set".
 - **Some metrics (appends per token prefix, index entries in memory, what appends waited for, peer links).** Until they are back an operator cannot see which tenant sends the traffic, what the index takes, what held up an append, or whether a peer's link is up. Scenarios removed: "A tenant's traffic is counted under its prefix, and no token is in the metrics"; "A node counts what its index holds in RAM"; "A node says what its appends waited for and who held it up"; "A node closes its idle connections to its peers, says they are up, and opens them again for an append".
 
+## Known limits
+
+- **An event sent again under its dedup key just after a new leader took over may be stored twice**; a consumer of the SDK still delivers it once.
+
 ## Not decided here
 
 - Which features of today the first release of the cell may lack. The engine has no compacted

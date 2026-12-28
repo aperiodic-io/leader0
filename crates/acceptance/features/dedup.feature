@@ -182,10 +182,9 @@ Feature: Key-based dedup is the operator's choice
     And 17 seconds pass
     Then a consumer of stream "raw" that delivered its first event, then reads on from its third node alone once it is started and repaired, delivers 1 event in all, and skips 0
 
-  # The second copy is sent while the leader may be frozen, and read long after the window.
-  # Whether it is stored once is not said: a leader new to its term leaves no event out till it has
-  # applied what the log had when it came to lead, so the batch that waited for the election may be
-  # stored again. The consumer delivers the event once either way.
+  # The second copy is sent while node 0, which may have led, is frozen, and read long after the
+  # window. A write to another stream comes first: a leader new to its term leaves no event out till
+  # it has applied what the log had when it came to lead (docs/proposals/cell.md, Known limits).
   @cluster
   Scenario: A node read alone long after a dedup id was sent twice through a failover delivers it once
     Given a 3-node cluster with 4 MiB segments
@@ -202,10 +201,11 @@ Feature: Key-based dedup is the operator's choice
     And writer "a" appends an event with dedup key "t1" to stream "raw" through node 0
     And stream "raw" comes to hold 1 event on node 2
     And node 0 is frozen
+    And writer "c" appends an event with dedup key "t0" to stream "other" through node 1
     And writer "b" appends an event with dedup key "t1" to stream "raw" through node 1
     And the frozen nodes run again
     And 17 seconds pass
-    Then a consumer of stream "raw" reading node 2 alone delivers 1 event
+    Then a consumer of stream "raw" reading node 2 alone delivers 1 event, and skips 0
 
   @cluster
   Scenario: A consumer resumed on a node that missed an event of its dedup window is not given the event's later copy
