@@ -97,7 +97,7 @@ in the pull request.
 | Config suite (other tools against a `dev` gateway; needs `uv`, Node 22) | `cargo build -p leader0-gateway-community -p leader0-node-agents && integrations/config-suite/run.py` (name tools to run some) |
 | Protocol models (`crates/models`) | `cargo run --release --locked -p leader0-models -- pr` (`nightly` for the bigger bounds) |
 | The real threads under shuttle | `RUSTFLAGS='-D warnings --cfg shuttle' cargo test -p leader0-storage -p leader0-node --lib model_shuttle` |
-| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-cluster --lib`, `-p leader0-node --lib --features export`, `-p leader0-object --lib`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
+| Kani proofs | `env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing` (also `-p leader0-wire`, `-p leader0-kafka -Z stubbing`, `-p leader0-node --lib --features export`, `-p leader0-object --lib`, `-p leader0-otlp --lib`; kani-verifier 0.68.0) |
 | Fuzz targets (nightly toolchain, cargo-fuzz) | `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60` (`cargo fuzz list`) |
 | Formal-coverage gate | `cargo llvm-cov nextest --workspace --exclude leader0-models -E 'test(/(^\|::)(props\|model)(_[a-z_]+)?::/)' --lcov --output-path formal.lcov && scripts/formal-gate.py formal.lcov origin/main` |
 | Coverage gate | `cargo llvm-cov nextest --workspace --lcov --output-path lcov.info && scripts/coverage-gate.sh lcov.info` |
@@ -114,14 +114,14 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 - **Ack means durable.** Nothing is acknowledged before the bytes are on stable storage: the
   storage group commit returns only after `fdatasync` succeeds. An fsync error is fatal: the log
   refuses all further writes (`Error::Fatal`), and the node must restart and recover. Never retry
-  an fsync and then ack. This covers the node's database (`streams.redb`: its checkpoint, the
-  owned streams' copies, the placement) as well as its log: a failed write of it fences the node
+  an fsync and then ack. This covers the one-node binary's database (`streams.redb`: its checkpoint,
+  the owned streams' copies) as well as its log: a failed write of it fences the node
   the same way (`summary::Db::fence_with`).
-  The one exception is opt-in write caching (`flush_delay_ms > 0`, Redpanda's
-  `write_caching_default`). A batch is acknowledged once written on
-  `target_copies` nodes, durability rests on the replicas until the deferred fsync (within the
-  delay, before a segment is sealed), and a failed deferred fsync is just as fatal. The default
-  (`0`) keeps the rule above.
+  Neither `leader0-node` nor `leader0-node-single` has an exception: both refuse write caching
+  (`flush_delay_ms > 0`). The store and the WAL still have its path, for a node opened as an
+  Enterprise one (`LocalNode::open_as`, which tests do): there a batch is acknowledged once
+  written, durable at the deferred fsync (within the delay, before a segment is sealed), and a
+  failed deferred fsync is just as fatal.
 - **Records are self-validating.** Every record carries magic, length, CRC-32C, the segment
   generation and the start offset of its group. Recovery truncates only a torn final group and
   fails closed on damage that is followed by a later group.
@@ -141,21 +141,20 @@ Each invariant has tests that fail if it breaks. Keep them failing for the right
 | `crates/object` | `leader0-object`: the object store (S3, a directory, memory) by the names the nodes call it; the other crates take it as `object_store` |
 | `crates/wire` | `leader0-wire`: the wire protocol, RPC framing, transport, the control plane's commands, and what a server of the protocol checks (`keys`, `serve`: its feature `serve`) |
 | `crates/node` | `leader0-node`: the local node (WAL, stream store, summaries, tiering, dedup), the one-node binary `leader0-node-single` and the export's compactor beside the nodes, `leader0-export-compactor` |
-| `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` (the clustered one is `leader0-node-core-agents`, `crates/cluster` with its feature `agents`) |
+| `crates/wire-agents`, `crates/node-agents` | the agents' wire (context extents, forks) and their addon to the node (`Agents`: the extents class, the event read, forks, the traces export), with its binary `leader0-node-single-agents` |
 | `crates/gateway` | `leader0-gateway`: the tenants' door to the nodes, in the nodes' frames, over HTTP and to Kafka clients; who may do what is its `admit::Admit` hook (`admit::Operator`: the operator's tokens) |
 | `crates/otlp`, `crates/proxy`, `crates/durable`, `crates/agents` | the gateway's products, each an `http::Adapter`: OTLP/HTTP, the model providers' proxy, Durable Streams, and MCP (with its tasks) and A2A; their tests open doors with leader0-gateway's `testkit` feature |
 | `crates/gateway-community` | the gateway's process: the products its doors serve (`PRODUCTS`), its arguments, `dev` (which starts a node process), and the binary `leader0-gateway-community` |
 | `crates/router` | the agent trace router: a tenant's spans delivered to its OTLP/HTTP destinations (a library: a gateway starts it) |
 | `crates/cli` | the `leader0` command: the HTTP door from a shell |
-| `crates/acceptance` | `leader0-acceptance`: the acceptance suite: its scenarios (`features/`), their runner, World and steps; no dependency on `leader0-cluster` |
+| `crates/acceptance` | `leader0-acceptance`: the acceptance suite: its scenarios (`features/`), their runner, World and steps; no dependency on a cluster's crate |
 | `crates/cell` | `leader0-cell`: the engine of one replicated log, and its binary `leader0-node` |
-| `crates/cluster` | `leader0-cluster`: the engine of releases up to 0.10 (its node is `leader0-node-mesh`), to be deleted: replication, repair, placement, moves, the Raft control plane, the archive |
 | `crates/testkit` | `leader0-testkit`: a node process for a test of what stands in front of the nodes, which links none |
-| `crates/acceptance-agents` | the agents' acceptance scenarios (`features/cluster`: the ones of several nodes), on that World and its steps |
+| `crates/acceptance-agents` | the agents' acceptance scenarios (`features/`, of one node), on that World and its steps |
 | `crates/kafka` | `leader0-kafka`: the experimental Kafka listener, a binary beside the nodes (docs/KAFKA-COMPATIBILITY.md) |
 | `crates/bench`, `bench/perf-gate` | `leader0-bench`, the driver of the wall-clock perf gate and of many streams, and the gate that compares a pull request with its merge base |
 | `bench/scale` | what a node of 500,000 streams is defined by, measured on one node or three (`scale.yml`, by hand) |
-| `bench/session`, `bench/agentflow`, `bench/traces-export` | benches run by hand: a session's requests stored as extents and a small writer beside large ones, an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
+| `bench/agentflow`, `bench/traces-export` | benches run by hand: an agent workflow platform on Leader0 and on PostgreSQL (a workspace of its own), and what the traces export stores of what it was sent |
 | `crates/models` | `leader0-models`: the protocol models and their checker |
 | `integrations/config-suite` | the tools that need configuration only, each run as `docs/integrations/` prints it and read back (its README) |
 | `clients/` | the SDKs (Rust, Go, C, C++, Python, TypeScript), the Rust SDK's agent features (`rust-agents`) and the trace codec behind its C ABI (`codec`; the codec itself is `leader0-wire`'s) |

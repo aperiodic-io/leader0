@@ -17,8 +17,15 @@ Raft. [proposals/cell.md](proposals/cell.md) says why, and what is not built.
 * One thread polls the sockets and orders; the log is written and reads are served beside it.
 * A leader's death stops writes for an election. Clients send their batches again, and each is
   stored once.
+* **Known limit: a node that starts while another is down waits about 10 s.** With node B down,
+  node C stops and starts again: C neither votes nor follows until it has heard every other member,
+  or has waited about 10 s with the third there (`ALONE`, `Core::waits_for_peers`,
+  `crates/cell/src/core.rs`). A alone is no majority, so writes stall up to about 10 s after C is
+  back, or until B is. It guards against a disk put back from an older copy: what that disk lost is
+  then still with the node that C waits to hear.
 
-The sections below were written for the engine of releases up to 0.10 (`crates/cluster`), which any
+The sections below were written for the engine of releases up to 0.10, whose crate is no longer
+in this repository, and which any
 node of a cluster of up to 128 takes writes on. Where they say otherwise than the section above, of
 who orders, how many copies a stream has, repair, placement, moves, the control plane's voters or
 the files on a node's disk, the section above holds for this release.
@@ -71,14 +78,14 @@ on arrival play no part in read order.
 | `transport.rs` | TCP, and TLS ("TLS"). |
 | `client.rs` | The writer owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
 
-Tests are in `crates/{storage,wire,node,cluster}/src` (unit) and `crates/cluster/tests/cluster.rs`
-(multi-node over real TCP sockets). Run them with `cargo test`.
+Tests are in `crates/{storage,wire,node,cell}/src` (unit) and `crates/cell/tests` (over real TCP
+sockets). Run them with `cargo test`.
 
 ## What a node keeps in RAM
 
 A node retains tens of millions of small batches (a market-data deployment keeps ~74 GiB per node, and
 its producers flush one batch per writer log every 100 ms), so RAM per retained batch decides
-whether it fits its pod. `crates/cluster/tests/memory.rs` measures it and fails past a budget.
+whether it fits its pod.
 
 | Kept in RAM | Why |
 |---|---|
@@ -1147,6 +1154,9 @@ stays). A cluster with no control plane has none of this. A snapshot that holds 
 format 9, which the release before refuses by name; one that never had any is as before.
 
 ### Copying a prefix into another cluster
+
+Releases up to 0.10 had this command; this release does not. Nothing copies streams into a cell
+yet ([Not built yet](#not-built-yet)): keep the 0.10 cluster.
 
 `leader0-node copy --from old.json --cluster new.json --prefix a/` copies every stream of a prefix
 from one cluster into another, so that its writers and readers go on there where they were. The
@@ -3030,7 +3040,8 @@ object store's packs, which are read and do nothing. A restore from the archive 
 - **Compacted streams, postponed (`compacted`, `compacted_stream_bytes_max`).** Until they are back a stream cannot keep the newest value of each key: it is kept by age and size alone. Scenarios removed: "A compacted stream at its cap refuses a new key and takes an overwrite of no more bytes"; "A stream past a cap lowered across a restart still serves its values, and only growth is refused"; "The newest values of a stream too large for one answer say to read it from a consumer"; "A consumer reads every put of a compacted stream's key, on a node with a dedup window"; "The archive holds every put of a compacted stream's key, and a restore gives back the newest"; "Dedup ids on many streams, a compacted stream of many keys, many reader groups"; "The newest values hold a put that node <node> missed"; "A value deleted while node <node> was down does not come back"; "A node that refuses a damaged compacted snapshot is recovered from its peers, as the runbook says". They come back with the feature.
 - **Write caching (`flush_delay_ms`).** Until it is back every append waits for a disk sync: no lower latency is to be had by giving that up. Scenarios removed: "With write caching, a subscriber that stops reading while 900 batches are written gets each of them once and in order when it reads again"; "With write caching, what a node acknowledged and lost in a power cut is still on its peers"; "With write caching, two nodes that lose power at the same moment lose nothing the third still holds"; "With write caching, a node back from a power cut tells no reader that it has all of a stream until it followed its peers"; "With write caching and one copy, a power cut loses batches the node acknowledged"; "A node that lost power under write caching starts though its operator has turned write caching off"; "Damage followed by later data stops the node, though its operator has turned write caching on"; "Appends are answered within seconds while a capped log rolls and retention copies forward"; "A write-caching node whose config does not name the spare fill writes no spare of zeros and keeps acknowledging across rolls"; "A node whose fsync fails while a client holds its drain exits 70 at the deadline". They come back with the feature.
 - **A cap on a stream's writer logs (`max_writer_logs_per_stream`).** Until it is back nothing stops one stream from gathering writer logs without end. Scenarios removed: "A stream at its cap refuses a new writer and takes its writers' retries, across a restart". They come back with the feature.
-- **`copy` into a cell.** Until it is back the streams of a running cluster cannot be moved into a cell. Scenarios removed: "Writers and readers go on in the other cluster where they were"; "A stream whose beginning retention took is read to its end in the other cluster". They come back with the feature.
+- **The agents' features on more than one node** (context extents, forks, the extents event read, the traces export: `leader0-node-single-agents` alone). `leader0-node` has none of them and refuses their settings and requests by name. Until they are back an operator who needs them runs one node, and loses what the other two give: writes and reads stop while it is down, and a lost disk takes what the object store's archive does not have yet. Scenarios removed: the agents' scenarios of several nodes; those of the Kafka listener and of the Claude Agent SDK and LangGraph stores run on one node.
+- **`copy` into a cell.** Until it is back the streams of a running cluster cannot be moved into a cell: keep the 0.10 cluster. Scenarios removed: "Writers and readers go on in the other cluster where they were"; "A stream whose beginning retention took is read to its end in the other cluster". They come back with the feature.
 - **A one-node file backup and its restore (`backup`).** Until it is back one node has no backup to a file: its copy off the node is the object store's archive. Scenarios removed: "The operator backs up a stopped Community node, wipes it, and restores it: every acknowledged event and the saved positions come back"; "A restore killed in the middle leaves a node that refuses to start until the restore is run again, which finishes it"; "A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone"; "A backup file <how> is refused, and the node is left empty"; "The operator backs up a stopped node that has an object store: the file holds its disk, and says the store is not in it". They come back with the feature.
 - **Fair group filling between prefixes.** Until it is back one busy prefix can make a small writer under another wait behind its backlog. Scenarios removed: "A small writer is acknowledged ahead of a neighbour's backlog of several groups". They come back with the feature.
 - **A bound on when deleted bytes leave the disk and the store (`delete_within_ms`, and a store's retention).** Until it is back there is no promise when deleted or expired bytes are gone from the disk or the store, and the store is told of neither a delete nor retention. Near a full disk a delete frees no room soon: it waits for the log's oldest segments to go. Scenarios removed: "A delete's rewrite of old batches past a dedup key's hides it from no restart within the window"; "A delete reaches the store as a mark, and the packs are rid of the deleted stream's bytes"; "Retention reaches the store as a mark, and the packs are rid of what it dropped"; "Writes are refused near a full disk, taken again once a delete frees room, and nothing acknowledged is lost". They come back with the feature.

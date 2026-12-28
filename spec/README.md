@@ -1,10 +1,14 @@
 # Formal verification
 
+**The mesh is deleted** (`crates/cluster` and its protocol models). A row or section below that
+names a file of `crates/cluster`, or a model that `crates/models/src` no longer has, records what
+was checked for releases up to 0.10: nothing in this tree runs it.
+
 What is checked, with which tool, to what bound, and what is left out. Every check runs in CI
 on each pull request (`leader0-models`, the Rust model checker of `crates/models`, Core's models,
 and a build's own models on its runner, which a public tree does not hold, in the `tla` job; Kani in `kani`, a crate's proofs again when the files they reach change; the property and model tests in `test`). This tree has no `nightly.yml`:
 what this file says of a nightly job (bigger bounds, more seeds, every mutant) is run by hand here,
-and `scale.yml`, dispatched by hand, runs only `leader0-cluster`'s scenarios tagged `@memory`,
+and `scale.yml`, dispatched by hand, runs only the scenarios tagged `@memory`,
 `@stress` or `@nightly` and the many-streams bench. `formal-coverage` fails a pull request whose changed code no property or model
 test runs (below). The TLA+ specs and TLC went in an earlier change: each protocol model is a Rust model in
 `crates/models`, named here by the model and its file (`Retire` in
@@ -14,8 +18,8 @@ that the tree lacks.
 **What this tree holds.** A path marked `private:` is another tree's, whole or in part: its row
 records what is checked there, and this tree cannot run it. What it runs: the protocol models of
 `crates/models`, the property and model tests (`props`, `model` modules) of `crates/storage`,
-`crates/node`, `crates/wire`, `crates/cluster`, the agents' crates and the clients, the Kani proofs in
-`crates/storage`, `crates/wire`, `crates/node`, `crates/kafka`, `crates/cluster`,
+`crates/node`, `crates/wire`, `crates/cell`, the agents' crates and the clients, the Kani proofs in
+`crates/storage`, `crates/wire`, `crates/node`, `crates/kafka`,
 `crates/otlp` and `clients/codec`, and the fuzz targets in `fuzz/`. The agents' (context extents, forks, the traces
 export, the SDK's agent features, the gateway and its products) are in
 [a section of their own](#the-agents-context-extents-forks-and-their-protocols).
@@ -203,7 +207,7 @@ cargo run --release --locked -p leader0-models -- pr       # all 610 PR model co
 cargo run --release --locked -p leader0-models -- nightly  # also the 43 nightly configs
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 env -u RUSTFLAGS cargo kani -p leader0-storage -Z stubbing
-# also: -p leader0-wire, "leader0-kafka -Z stubbing", "leader0-cluster --lib",
+# also: -p leader0-wire, "leader0-kafka -Z stubbing",
 # "leader0-node --lib --features export", "leader0-object --lib", and the products' (ci.yml's `kani` matrix)
 ```
 

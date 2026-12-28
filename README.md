@@ -43,7 +43,9 @@ release, a one-node file backup, fair group filling between prefixes, `delete_wi
 each node, tiered streams, an upload limit and separate packs for the object store, idle streams
 leaving memory, `copy_ratio`, and some metrics. A panicking request does not fail alone: one bad
 request can take the node down. Releases up to 0.10 had these; they refuse this release's data
-directory, and this release refuses theirs.
+directory, and this release refuses theirs. Until `copy` is built, keep a 0.10 cluster for its streams.
+The agents' features (context extents, forks, the traces export) run on one node alone, the
+`leader0-node-single-agents` build: on it writes and reads stop while the node is down.
 
 ## Quickstart: a three-node Docker cluster
 
@@ -306,7 +308,6 @@ Start with the [documentation home](https://leader0.com/docs/), then choose a pa
 | Path | Contents |
 | --- | --- |
 | `crates/cell` | `leader0-node`: the node of a cluster, one replicated log |
-| `crates/cluster` | The engine of releases up to 0.10, to be deleted |
 | `crates/node` | Streams, deduplication, retention and the single-node binary |
 | `crates/storage` | Segment log, group commit, indexes and crash recovery |
 | `crates/wire` | Wire protocol, RPC framing and transport, and what a server of the protocol checks |

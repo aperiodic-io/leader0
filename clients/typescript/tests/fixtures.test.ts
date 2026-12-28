@@ -82,7 +82,7 @@ test("a batch of an earlier format is refused by name, not as damage", () => {
   }
 });
 
-// the inputs crates/cluster/tests/go_fixtures.rs encodes
+// the inputs crates/wire/tests/go_fixtures.rs encodes
 const STREAM = "raw.trades.x";
 const WRITER = "producer-a";
 const EPOCH = 1700000000123456789n;
