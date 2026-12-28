@@ -211,10 +211,6 @@ pub struct Checkpoint {
     /// these.
     pub segs: Vec<(Lsn, Lsn, (u64, u64, u64))>,
     pub dead: Vec<Lsn>,
-    /// Repair's position in each peer's log: (peer, its incarnation, next LSN).
-    pub peers: Vec<(u32, u64, u64)>,
-    /// This node's boots, oldest first: (incarnation, where its log ended when it opened).
-    pub boots: Vec<(u64, u64)>,
     /// What deletes doom (`Store::doomed`): the log up to each LSN holds bytes of a stream
     /// deleted at that time (ms), the LSNs rising and the times with them.
     pub doomed: Vec<(Lsn, u64)>,
@@ -560,17 +556,10 @@ pub fn encode_checkpoint(c: &Checkpoint) -> Vec<u8> {
             w.u64(x);
         }
     }
-    w.u64(c.peers.len() as u64);
-    for &(p, inc, next) in &c.peers {
-        for x in [p as u64, inc, next] {
-            w.u64(x);
-        }
-    }
-    w.u64(c.boots.len() as u64);
-    for &(inc, lsn) in &c.boots {
-        w.u64(inc);
-        w.u64(lsn);
-    }
+    // (the positions in peers' logs and this node's boots, which a node with no peers has none
+    // of: their counts stay, for the format)
+    w.u64(0);
+    w.u64(0);
     w.u64(c.doomed.len() as u64);
     for &(lsn, at) in &c.doomed {
         w.u64(lsn);
@@ -599,12 +588,13 @@ pub fn decode_checkpoint(b: &[u8]) -> Option<Checkpoint> {
         c.segs
             .push((r.u64()?, r.u64()?, (r.u64()?, r.u64()?, r.u64()?)));
     }
-    for _ in 0..r.u64()? {
-        let p = u32::try_from(r.u64()?).ok()?;
-        c.peers.push((p, r.u64()?, r.u64()?));
-    }
-    for _ in 0..r.u64()? {
-        c.boots.push((r.u64()?, r.u64()?));
+    // (an older node's positions in peers' logs, and its boots: read past)
+    for words in [3, 2] {
+        for _ in 0..r.u64()? {
+            for _ in 0..words {
+                r.u64()?;
+            }
+        }
     }
     if v >= 8 {
         for _ in 0..r.u64()? {
@@ -1611,31 +1601,25 @@ mod props {
                 ),
                 0..4,
             ),
-            prop::collection::vec((any::<u32>(), any::<u64>(), any::<u64>()), 0..4),
-            prop::collection::vec((any::<u64>(), any::<u64>()), 0..4),
             (
                 prop::collection::vec((any::<u64>(), any::<u64>()), 0..3),
                 prop_oneof![Just(0u64), any::<u64>()],
             ),
         )
-            .prop_map(
-                |(x, ram, dead, segs, peers, boots, (doomed, residue))| Checkpoint {
-                    cold_end: x[0],
-                    contiguous: x[1],
-                    floor: x[2],
-                    totals: (x[3], x[4], x[5]),
-                    ram,
-                    dead,
-                    segs: segs
-                        .into_iter()
-                        .map(|(b, e, t)| (b, e, (t[0], t[1], t[2])))
-                        .collect(),
-                    peers,
-                    boots,
-                    doomed,
-                    residue,
-                },
-            )
+            .prop_map(|(x, ram, dead, segs, (doomed, residue))| Checkpoint {
+                cold_end: x[0],
+                contiguous: x[1],
+                floor: x[2],
+                totals: (x[3], x[4], x[5]),
+                ram,
+                dead,
+                segs: segs
+                    .into_iter()
+                    .map(|(b, e, t)| (b, e, (t[0], t[1], t[2])))
+                    .collect(),
+                doomed,
+                residue,
+            })
     }
 
     /// `s` as it reads back: each log's newest time as its segments say.
@@ -2014,7 +1998,7 @@ mod props {
         let new = Checkpoint {
             cold_end: 9,
             contiguous: 9,
-            boots: vec![(1, 9)],
+            floor: 1,
             ..Default::default()
         };
         let sum = |bytes| StreamSum {

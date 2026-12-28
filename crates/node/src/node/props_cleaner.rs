@@ -602,7 +602,6 @@ fn hurt(ops: Vec<Hurt>) -> Result<(), TestCaseError> {
                 }
                 let _ = node.store.tail(0, Some(s), 1 << 20);
                 let _ = node.store.read(s, 0, 1 << 20);
-                let _ = node.store.inventory(0, 1 << 16, 1 << 16, |_, _| false);
             }
         }
         Ok(())

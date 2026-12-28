@@ -560,9 +560,8 @@ impl<A: Addon> LocalNode<A> {
                 }
             }
         }
-        // this boot, on disk before any peer follows it
+        // what recovery found, on disk before any request
         let incarnation = rand::random::<u64>().max(1);
-        store.boot(incarnation, wal.reader.next_lsn());
         let p = store.begin_checkpoint();
         let synced = wal.sync().await.map(|_| ());
         store.end_checkpoint(p, synced)?;

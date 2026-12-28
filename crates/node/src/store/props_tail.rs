@@ -279,37 +279,6 @@ fn a_feed_past_its_stream_s_absorbed_batches_reads_no_run_of_them() {
     assert_eq!(got.len(), 1, "its newest absorbed batch, at its position");
 }
 
-/// Why: repair follows a peer's log a page at a time (`Store::inventory`) until it is at
-/// the page's end. A page whose index does not read answered an empty page at `from`, as
-/// if there were nothing: the peer asked again at once, and again, for as long as it did
-/// not read. It is an error, which ends the peer's repair pass till the next.
-#[test]
-fn an_inventory_page_whose_index_does_not_read_is_an_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut log, s) = open(&dir, false);
-    let b = super::model_release::batch("s", 1, 0);
-    assert!(matches!(s.reserve(&b), Reserve::New));
-    let lsn = write(&mut log, &b).0;
-    s.mark_durable(&b, lsn);
-    assert!(log.seal_active().unwrap());
-    log.wait_index().unwrap();
-    let idx = std::fs::read_dir(dir.path().join("log"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.to_string_lossy().ends_with(".idx"))
-        .unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&idx)
-        .unwrap()
-        .set_len(0)
-        .unwrap();
-    assert!(
-        s.inventory(0, 256, 256, |_, _| false).is_err(),
-        "an empty page at its start"
-    );
-}
-
 /// Why: a read by event time (`Store::read`) says what it covers, and a reader takes what
 /// it does not hold to be in none of it. An index that does not read logged an error and
 /// gave a partial list with the whole coverage: it is an error.
@@ -392,11 +361,10 @@ fn a_log_whose_index_does_not_read_is_an_error_not_a_short_answer() {
     assert!(cursor(0).is_err(), "{:?}", cursor(0));
 }
 
-/// Why: the same of a dormant stream's summary: one that does not read left the stream's logs
-/// out of the inventory a peer's repair follows, and answered a fetch of them, and a hand-off's
+/// Why: a dormant stream's summary that does not read answered a fetch of its logs, and a
 /// look at what it holds (`ids`), with nothing.
 #[test]
-fn a_stream_whose_summary_does_not_read_is_an_error_to_repair() {
+fn a_stream_whose_summary_does_not_read_is_an_error_to_a_fetch() {
     let dir = tempfile::tempdir().unwrap();
     let (mut log, s) = open(&dir, false);
     let b = super::model_release::batch("s", 1, 0);
@@ -414,35 +382,15 @@ fn a_stream_whose_summary_does_not_read_is_an_error_to_repair() {
     s.evict(idle, 0);
     assert!(!s.streams_in_ram().contains(&"s".to_string()), "out of RAM");
     s.db.set_failpoint(Some("summary:read"));
-    let named = s.inventory(0, 256, 256, |_, _| false);
     let read = s.log_batches(&b.id.log, 0, 1 << 20);
     let ids = s.ids(&b.id.log, 0, 10);
     let cursor = s.read_cursor("s", &Cursor::new(), 1 << 20);
     s.db.set_failpoint(None);
-    // (named up to its record, so that a peer that lacks it asks for it, and others go on)
-    let (_, _, named) = named.unwrap();
-    assert_eq!(named.len(), 1, "left out: a peer goes past it");
-    assert_eq!((named[0].contiguous, named[0].high), (0, 1));
     assert!(ids.is_err(), "{ids:?}");
     assert!(read.is_err(), "{read:?}");
     assert!(cursor.is_err(), "{cursor:?}");
     // and once it reads, all of it
-    let (_, _, named) = s.inventory(0, 256, 256, |_, _| false).unwrap();
-    assert_eq!((named.len(), named[0].high), (1, 1));
     assert_eq!(s.log_batches(&b.id.log, 0, 1 << 20).unwrap().len(), 1);
-}
-
-/// Why: an index read that gives nothing where the log is durable moves a page nowhere:
-/// read again, it gives nothing again, and the page never ends. It is the same error.
-#[test]
-fn an_inventory_page_whose_index_reads_nothing_is_an_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_log, s) = open(&dir, false);
-    let b = super::model_release::batch("s", 1, 0);
-    assert!(matches!(s.reserve(&b), Reserve::New));
-    s.mark_durable(&b, 0); // (durable at lsn 0, which the log does not hold)
-    assert_eq!(s.durable_len(), 1);
-    assert!(s.inventory(0, 256, 256, |_, _| false).is_err());
 }
 
 proptest! {

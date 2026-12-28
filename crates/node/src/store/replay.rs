@@ -36,7 +36,6 @@ impl Store {
         let known = AtomicU64::new(0);
         let s = Store {
             inner: Timed::default(),
-            peers: Mutex::default(),
             watchers: Mutex::default(),
             reader,
             db,
@@ -66,10 +65,6 @@ impl Store {
             (inner.batches, inner.events, inner.bytes) = cp.totals;
             inner.segs = cp.segs.into_iter().map(|(b, e, t)| (b, (e, t))).collect();
             inner.dead = Arc::new(cp.dead.into_iter().filter(|&l| l >= first).collect());
-            *s.peers.lock() = PeerState {
-                peers: cp.peers.into_iter().map(|(p, i, n)| (p, (i, n))).collect(),
-                boots: cp.boots,
-            };
             inner.doomed = cp.doomed.into_iter().filter(|&(l, _)| l >= first).collect();
             inner.residue = Some(cp.residue).filter(|&t| t > 0);
             // (a log trimmed before the batches it held are back, those in RAM at the
