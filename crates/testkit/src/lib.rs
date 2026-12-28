@@ -383,6 +383,37 @@ fn newer_than(bin: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The tokens the node behind the relay was presented, one a connection.
+pub type Seen = std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>;
+
+/// A relay to `node`, as a gateway's `nodes` names it, and the tokens its connections' hellos
+/// presented.
+pub async fn seen_by(node: SocketAddr) -> (String, Seen) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("tcp://{}", l.local_addr().unwrap());
+    let seen = Seen::default();
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = l.accept().await {
+            let seen = keep.clone();
+            tokio::spawn(async move {
+                let mut buf = bytes::BytesMut::new();
+                let read = leader0_wire::rpc::read_frame(&mut from, &mut buf).await;
+                let Ok(Some(hello)) = read else { return };
+                let h: leader0_wire::proto::Hello = serde_json::from_slice(&hello.body).unwrap();
+                seen.lock().unwrap().insert(h.token);
+                let mut to = TcpStream::connect(node).await.unwrap();
+                let mut out = bytes::BytesMut::new();
+                hello.encode_into(&mut out);
+                out.extend_from_slice(&buf);
+                to.write_all(&out).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+            });
+        }
+    });
+    (at, seen)
+}
+
 #[cfg(test)]
 mod props {
     use super::*;
