@@ -4967,6 +4967,35 @@ fn a_tenant_with_no_share_is_not_moved_here() {
     );
 }
 
+/// Why: a feed at its stream's end is sent what comes as it comes, while its client has room. Only one whose client
+/// has its fill queued goes on from the log: else every feed would read again what was just shown.
+#[test]
+fn a_feed_whose_client_has_room_is_sent_what_comes() {
+    let (_dir, mut n, mut to, t) = lone(|_| {});
+    let l = log("s", "w", 1);
+    let client = std::thread::spawn(move || {
+        assert_eq!(to.store(1, &batch(&l, 0, 1, 0)), AckStatus::Ok);
+        let id = to.subscribe("s", vec![]).unwrap();
+        assert!(!to.pushed(id).is_empty());
+        to
+    });
+    until("it is at the end", || {
+        n.turn().unwrap();
+        client.is_finished() && n.feeds.values().all(|f| f.behind.is_none())
+    });
+    let _to = client.join().unwrap();
+    let next = batch(&log("s", "w", 1), 1, 1, 0);
+    let had = n.conns[&t].wire.queued;
+    n.show(0, &next, &[]);
+    let id = *n.feeds.keys().next().unwrap();
+    assert!(n.feeds[&id].behind.is_none() && n.conns[&t].wire.queued > had);
+    // (and one whose client has its fill queued is not)
+    n.conns.get_mut(&t).unwrap().wire.queued = FEED_OUT + 1;
+    n.show(0, &next, &[]);
+    assert!(n.feeds[&id].behind.is_some());
+    assert_eq!(n.conns[&t].wire.queued, FEED_OUT + 1);
+}
+
 /// Why: a client may have many feeds of one stream at its end, and read none of them. Each was sent every batch of
 /// a group as it was applied, before the node looked whether the client reads: a group's bytes for each feed, a
 /// gigabyte or more for one connection. A feed whose client has its fill queued goes on from the log.
