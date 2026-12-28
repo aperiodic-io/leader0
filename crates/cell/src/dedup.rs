@@ -45,7 +45,7 @@ struct Seen {
 }
 
 /// The most keys in one piece of a stream's: none is ever copied to where there is room for more.
-const PIECE: usize = 1024;
+const PIECE: usize = 64;
 
 /// A key that is of more seconds to come is of a clock that was wrong: how old it is nobody knows, so
 /// it is none (`Left::back`).
@@ -86,6 +86,18 @@ impl Its {
             self.base = self.from;
         }
     }
+}
+
+/// Into one of the maps of `Keys::by_key`. A full one is made again for what it has, and a quarter more:
+/// left to itself, one whose keys come and go doubles, and holds mostly the slots of those that went.
+fn put(map: &mut FxHashMap<u64, u64>, key: u64, n: u64) {
+    if map.len() == map.capacity() {
+        let room = map.len() + map.len() / 4 + 4;
+        let mut next = FxHashMap::with_capacity_and_hasher(room, Default::default());
+        next.extend(map.drain());
+        *map = next;
+    }
+    map.insert(key, n);
 }
 
 pub struct Keys {
@@ -159,7 +171,7 @@ impl Keys {
                     s: now_s as u32,
                     lid: r.lid,
                 };
-                self.by_key[part(*key)].insert(*key, its.push(e));
+                put(&mut self.by_key[part(*key)], *key, its.push(e));
             }
             self.len += keys.len();
             // (what comes in is made up for, and some more)
@@ -765,6 +777,65 @@ mod model {
             assert!(its.get(i).is_none());
         }
         assert!(its.pieces.is_empty());
+    }
+
+    /// Why: a cap on all leaves each of many streams with a few keys, and what stays allocated for a stream
+    /// goes by what it has, not by what it had: else thousands of them take the node's memory.
+    #[test]
+    fn a_stream_that_keeps_few_of_its_keys_takes_little() {
+        let mut its = Its::default();
+        let e = Seen {
+            key: 0,
+            idx: 0,
+            upto: 0,
+            s: 0,
+            lid: 0,
+        };
+        (0..2000).for_each(|_| {
+            its.push(e);
+        });
+        (0..1900).for_each(|_| its.pop());
+        let room: usize = its.pieces.iter().map(Vec::capacity).sum();
+        assert!(room <= its.len() + 128, "{room} for {}", its.len());
+    }
+
+    /// Why: at a cap keys come and go all the time, and a map that grows by the slots of those that went
+    /// takes the node's memory: what it holds room for goes by the keys it has.
+    #[test]
+    fn maps_at_the_cap_hold_room_for_what_they_have() {
+        let mut k = Keys::new(Window {
+            all: 300_000,
+            each: usize::MAX,
+            ms: 600_000,
+        });
+        for row in 0..1000u32 {
+            let keys: Vec<Vec<u8>> = (0..2000u32)
+                .map(|e| [row.to_le_bytes(), e.to_le_bytes()].concat())
+                .collect();
+            let evs: Vec<(u64, &[u8], &[u8])> =
+                keys.iter().map(|k| (0, &k[..], &b"x"[..])).collect();
+            let log = LogId {
+                stream: format!("s{row}"),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let r = Rec {
+                lid: 0,
+                count: 2000,
+                first: 0,
+                idx: 1,
+                seen: 1,
+                off: 0,
+                len: 1,
+                ident: 1,
+                accept_ms: 100_000,
+                upto: 1,
+                prev: (0, 0),
+            };
+            k.shown(row, &r, Batch::encode_keyed(&log, 0, &evs).unwrap());
+        }
+        let slots: usize = k.by_key.iter().map(|m| m.capacity()).sum();
+        assert!(slots <= 2 * k.len, "{slots} slots for {} keys", k.len);
     }
 
     /// Why: a map that grows hashes all of its own again, while the node serves nobody: it is of a 256th.
