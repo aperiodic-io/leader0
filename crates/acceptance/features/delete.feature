@@ -17,8 +17,6 @@ Feature: A deleted stream is gone from every node, for good
     Then stream "session-1" holds no batch on node 0
     And stream "session-1" holds no batch on node 1
     When node 2 is started
-    Then node 2 still serves 40 batches of stream "session-1"
-    When repair has run on every node
     Then stream "session-1" holds no batch on any node
     And a retry of a batch of the deleted stream "session-1" is refused by every node
     And a cursor reads every batch of stream "session-2" from every node

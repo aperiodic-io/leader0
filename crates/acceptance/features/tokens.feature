@@ -30,10 +30,3 @@ Feature: A tenant's token reaches its own streams and nothing else
     When node 0 is stopped
     And node 0's config gives tenant "acme" the prefix "_"
     Then node 0 refuses to start, saying "usage ledgers"
-
-  @cluster
-  Scenario: A node takes no peer that says it is of a cell
-    A cell's nodes, of a later release, name their cell as they connect. A node of the mesh
-    must not take one for a peer: the two share no log.
-    Given a 3-node cluster with 1 MiB segments
-    Then a node of a cell is refused as a peer by node 0

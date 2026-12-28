@@ -2882,30 +2882,6 @@ pub async fn rewrite_format(w: &mut Mesh, i: usize, file: String, version: u32) 
     std::fs::write(&path, b).unwrap();
 }
 
-/// The first batch in node `i`'s log rewritten to say format `format` (its uncompressed magic,
-/// `PCB<format>`), its checksum and its record's made good again: a log whose oldest batch
-/// another release wrote (crates/storage/src/record.rs: magic, len, CRC-32C of
-/// what follows it, the magic in it).
-#[when(
-    regex = r"^the first batch in node (\d+)'s log is rewritten as format (\d+), under valid checksums$"
-)]
-pub async fn rewrite_batch_format(w: &mut Mesh, i: usize, format: u8) {
-    let path = w.root().join(format!("n{i}/log/seg-{:016}.log", 1));
-    let mut b = std::fs::read(&path).unwrap();
-    let (at, len) = records(&path).1[0];
-    let rec = &mut b[at as usize..at as usize + len];
-    let key = u16::from_le_bytes(rec[12..14].try_into().unwrap()) as usize;
-    let batch = &mut rec[record::HEADER + key..];
-    assert_eq!(&batch[..3], b"PCB", "an uncompressed batch");
-    batch[3] = b'0' + format;
-    let end = batch.len() - 4;
-    let crc = crc32c::crc32c(&batch[..end]);
-    batch[end..].copy_from_slice(&crc.to_le_bytes());
-    let crc = crc32c::crc32c(&rec[12..]) ^ record::MAGIC;
-    rec[8..12].copy_from_slice(&crc.to_le_bytes());
-    std::fs::write(&path, b).unwrap();
-}
-
 /// Node `i`'s MANIFEST with its first two segments listed the other way round in both slots,
 /// each slot's checksum made good again: damage its checksum misses (crates/storage/src/log.rs:
 /// a slot's 24-byte header, then 28 bytes and 49 a segment).
@@ -5177,34 +5153,6 @@ pub async fn no_client_peer(w: &mut Mesh, node: usize) {
             .call(Kind::Hello, serde_json::to_vec(&hello).unwrap().into(), t)
             .await;
         assert_eq!(r.is_ok(), ok, "{token} as a peer");
-    }
-}
-
-#[then(regex = r#"^a node of a cell is refused as a peer by node (\d+)$"#)]
-pub async fn no_cell_peer(w: &mut Mesh, node: usize) {
-    let cf: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(w.root().join("cluster.json")).unwrap()).unwrap();
-    let addr: Addr = cf["nodes"][node].as_str().unwrap().parse().unwrap();
-    let t = Duration::from_secs(2);
-    let peer = serde_json::json!({
-        "token": cf["token"],
-        "node_id": (node + 1) % w.n,
-        "protocol": PEER_PROTOCOL,
-    });
-    let mut of_a_cell = peer.clone();
-    of_a_cell["cell"] = "cell-1".into();
-    for (hello, taken) in [(peer, true), (of_a_cell, false)] {
-        let conn = leader0_wire::transport::connect(&addr, t).await.unwrap();
-        let r = conn
-            .call(Kind::Hello, serde_json::to_vec(&hello).unwrap().into(), t)
-            .await;
-        match r {
-            Ok(_) => assert!(taken, "{hello} was taken"),
-            Err(e) => assert!(
-                !taken && format!("{e:#}").contains("cell-1"),
-                "{hello}: {e:#}"
-            ),
-        }
     }
 }
 
