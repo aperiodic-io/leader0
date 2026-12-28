@@ -203,6 +203,97 @@ pub async fn behind(w: &mut Mesh, secs: u64, name: String) {
     }
 }
 
+/// A cell's leader alone archives, so it alone has passes that fail.
+#[then(
+    regex = r"^within (\d+) seconds a node's metrics count failed passes of the archive, and every node's how far it is behind$"
+)]
+pub async fn leader_behind(w: &mut Mesh, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (mut failed, mut lags) = (0.0, vec![]);
+        for i in up(w) {
+            failed += gauge(w, i, "leader0_archive_failures_total").await;
+            lags.push(gauge(w, i, "leader0_archive_lag_seconds").await);
+        }
+        if failed > 0.0 && lags.iter().all(|l| *l > 1.0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{failed} failures, {lags:?} s behind"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Every node of the cell killed and its disk lost, and an empty cell started in its place, with a
+/// bucket of its own. Returns the lost cell's node config, which names its bucket.
+async fn lose_the_cell(w: &Mesh) -> PathBuf {
+    let lost = w.root().join("lost.json");
+    std::fs::copy(w.root().join("node-0.json"), &lost).unwrap();
+    let next = w.root().join("archive-next");
+    std::fs::create_dir_all(&next).unwrap();
+    let url = format!("file://{}", next.display());
+    reconfigure(w, |v| v["object_store"]["url"] = url.clone().into()).await;
+    for i in 0..w.n {
+        std::fs::remove_dir_all(w.root().join(format!("n{i}"))).unwrap();
+    }
+    start_all(w).await;
+    lost
+}
+
+/// The operator's restore of the lost cell's bucket into the cluster that runs now.
+fn restore_cell(w: &Mesh, lost: &Path) -> std::process::Output {
+    let cluster = w.root().join("cluster.json");
+    let more = ["--cluster", cluster.to_str().unwrap(), "--no-moves"];
+    restore(lost, &more).output().unwrap()
+}
+
+#[then(regex = r"^an empty cell restored from the archive holds every acknowledged batch once$")]
+pub async fn restored_cell(w: &mut Mesh) {
+    let lost = lose_the_cell(w).await;
+    let out = restore_cell(w, &lost);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("restored "),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("      ({})", said.trim().lines().last().unwrap_or_default());
+    for i in 0..w.n {
+        for ws in &w.writers {
+            let seqs: Vec<u64> = (0..ws.acked).collect();
+            assert_eq!(w.fetch(i, ws, &seqs).await.len() as u64, ws.acked);
+            let s = w.status(i).await.unwrap();
+            let log = s
+                .logs
+                .iter()
+                .find(|f| f.log.writer == ws.name && f.log.stream == ws.stream);
+            let log = log.expect("the writer's log");
+            assert_eq!((log.contiguous, log.high), (ws.acked, ws.acked), "node {i}");
+        }
+    }
+}
+
+#[then(
+    regex = r"^a restore of the archive into an empty cell is refused, naming the object it cannot read, and stores nothing$"
+)]
+pub async fn cell_restore_refused(w: &mut Mesh) {
+    let lost = lose_the_cell(w).await;
+    let out = restore_cell(w, &lost);
+    let err = String::from_utf8_lossy(&out.stderr);
+    // (a damaged object, or one that is gone)
+    let named = err.contains("in the archive") || err.contains("the archive has no run");
+    assert!(
+        !out.status.success() && named && err.contains("run"),
+        "{}{err}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    for i in 0..w.n {
+        assert!(w.status(i).await.unwrap().logs.is_empty(), "node {i}");
+    }
+}
+
 #[then(regex = r"^the nodes' metrics count sequences the archive never held$")]
 pub async fn skipped(w: &mut Mesh) {
     let mut all = 0.0;
@@ -236,7 +327,13 @@ pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
     }
     // (a pack's staging file, `<name>#<n>`, is no object: the store's listing leaves it out,
     // as a PUT cut short by a kill leaves it)
-    packs.retain(|p| p.components().any(|c| c.as_os_str() == "pack"));
+    // (a cell's are under `run*/`, beside their run's state)
+    let cells = |p: &Path| {
+        let run = p.parent().and_then(|d| d.file_name());
+        run.is_some_and(|n| n.to_string_lossy().starts_with("run"))
+            && p.extension().is_none_or(|x| x != "state")
+    };
+    packs.retain(|p| p.components().any(|c| c.as_os_str() == "pack") || cells(p));
     packs.retain(|p| {
         !p.file_name()
             .is_some_and(|n| n.to_string_lossy().contains('#'))
@@ -256,6 +353,8 @@ pub fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
                     off,
                     len,
                 } => {
+                    // (a cell's chunk says nothing of where its log begins)
+                    let begin = if cells(pack) { 0 } else { begin };
                     s.chunks.push(Held {
                         from,
                         to,

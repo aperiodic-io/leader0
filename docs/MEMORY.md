@@ -180,7 +180,7 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
     logged); a put that does not grow it, a retry, a peer's copy and repair never are, so a map
     already past it still serves and only shrinks or holds. `Latest` past one frame (about
     4 MiB of keys and values, JSON) says to read the stream from a consumer, before it builds an
-    answer (`features/compacted-cap.feature`). A value pins the batch it came in, which the cap
+    answer. A value pins the batch it came in, which the cap
     does not count.
 11. **Reader groups** are unbounded for streams without an age limit. *Bounded for tenants*
     (Enterprise, `tenants`): a tenant's class may set `position_groups_max`, the reader groups its
