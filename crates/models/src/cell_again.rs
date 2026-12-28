@@ -18,7 +18,7 @@
 //!   - `asks_first`: the command is refused while another node of the cell answers.
 //!   - `older_stops`: a cell that hears its heir takes nothing more.
 //!
-//! With `copies` the command may be given on an older copy of a disk (docs/runbooks/cell.md, Restore), its node's
+//! With `copies` the command may be given on an older copy of a disk (docs/runbooks/replace-a-node.md, 3), its node's
 //! id in it, while the disks of the cell that it is a copy of come back.
 
 use crate::checker::{Case, CheckResult, Model, check_safety};

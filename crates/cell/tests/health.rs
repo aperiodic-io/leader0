@@ -1,4 +1,4 @@
-//! What docs/runbooks/cell.md tells an operator to look at and to expect while nodes are down, on
+//! What docs/runbooks/replace-a-node.md ("What a whole cell shows") tells an operator to look at and to expect while nodes are down, on
 //! the node's binary and the SDK.
 #![allow(clippy::disallowed_methods)]
 mod common;

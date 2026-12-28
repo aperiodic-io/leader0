@@ -1,5 +1,5 @@
 //! `CellMost`: a cell takes no more tenants than the signed file of the node that is asked allows
-//! (docs/runbooks/entitlement.md). Each node has a file of its own,
+//! (its entitlement file). Each node has a file of its own,
 //! which an operator replaces when they like; one that expired allows none more. What a node makes of its file is the `Entitlement`
 //! model's. The code is `Own::logs` and `Tenants::{apply, capped}` in crates/cell/src/tenants.rs.
 //!   - `Same`: nodes that applied the same hold the same tenants.
