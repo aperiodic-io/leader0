@@ -7951,3 +7951,21 @@ fn a_subscribe_refused_ends_the_feed_of_its_request() {
     assert_eq!((f.kind, f.req_id), (Kind::Error, id));
     until("no row", || rows(&cell) == 0);
 }
+
+/// Why: a status names no more than `STATUS_LOGS` logs, and they are the first of all there are, in
+/// their order, whatever order they were written in: an operator looks for a writer by its place.
+#[test]
+fn status_names_the_first_logs_in_their_order() {
+    let cell = Cell::new(1, |_| {});
+    let mut to = cell.to(0);
+    for (s, w) in [("b", "w2"), ("b", "w1"), ("a", "w3"), ("b", "w0")] {
+        assert_eq!(to.store(1, &batch(&log(s, w, 1), 0, 1, 0)), AckStatus::Ok);
+    }
+    let ControlResp::Status(s) = to.tell(&Control::Status).unwrap() else {
+        panic!("no status")
+    };
+    let got: Vec<_> = (s.logs.iter())
+        .map(|f| (&*f.log.stream, &*f.log.writer))
+        .collect();
+    assert_eq!(got, [("a", "w3"), ("b", "w0"), ("b", "w1"), ("b", "w2")]);
+}

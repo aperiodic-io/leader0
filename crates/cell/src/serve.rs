@@ -1905,12 +1905,20 @@ impl Node {
         for r in &t.fill.recs {
             held = (held.0 + 1, held.1 + r.count as u64, held.2 + r.len as u64);
         }
-        let logs = t
-            .streams
-            .iter()
-            .flat_map(|s| s.logs.iter().map(move |l| (s, l)));
-        let first = logs.clone().take(STATUS_LOGS).map(|(s, l)| Frontier {
-            log: log_id(&s.name, &l.writer, l.epoch),
+        // (the first of all in their order, which is not the table's: they are chosen, and those sorted)
+        // ponytail: a reference a log, on the loop; a heap of `STATUS_LOGS` if a node has millions
+        let logs = t.streams.iter();
+        let mut logs: Vec<_> = logs
+            .flat_map(|s| s.logs.iter().map(move |l| ((&*s.name, &*l.writer, l.epoch), l)))
+            .collect();
+        let logs_total = logs.len() as u64;
+        if logs.len() > STATUS_LOGS {
+            logs.select_nth_unstable_by_key(STATUS_LOGS, |l| l.0);
+            logs.truncate(STATUS_LOGS);
+        }
+        logs.sort_unstable_by_key(|l| l.0);
+        let first = logs.into_iter().map(|((stream, writer, epoch), l)| Frontier {
+            log: log_id(stream, writer, epoch),
             contiguous: l.next,
             high: l.high(),
         });
@@ -1928,7 +1936,7 @@ impl Node {
             segments: sealed.len() as u64 + 1,
             recovery_scanned_bytes: self.core.scanned,
             logs: first.collect(),
-            logs_total: logs.count() as u64,
+            logs_total,
             streams_hot: hot,
             streams_dormant: t.named() as u64 - hot,
             dedup_dropped: keys.map_or(0, |k| k.dropped),
