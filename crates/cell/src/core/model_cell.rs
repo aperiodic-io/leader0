@@ -1922,8 +1922,6 @@ fn a_node_that_waits_on_an_emptied_one_says_why_once() {
             said[i].extend(s.core(n).tells_why());
         }
     }
-    let v = s.core(lead).members().voters;
-    let c = s.core(lead);
     let [by_lead, by_emptied] = said;
     let why = format!("node {emptied}'s data directory was emptied");
     assert!(
