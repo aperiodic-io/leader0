@@ -169,6 +169,8 @@ pub struct Conn {
     /// It may have whole frames in hand: they wait for it to read its answers, or for its turn.
     held: bool,
     heard: Instant,
+    /// Since when its socket took nothing of what is queued.
+    stuck: Option<Instant>,
     dirty: bool,
     /// It was given something that this node has, in this turn: till when that may be shown.
     shown: Option<u64>,
@@ -1882,6 +1884,9 @@ impl Node {
                 }
             }
         }
+        if every(20) {
+            self.drop_stuck();
+        }
         if every(100) {
             self.end_held();
             self.core.table.sweep(PIECE);
@@ -2015,6 +2020,7 @@ impl Node {
             own: 0,
             held: false,
             heard: self.now,
+            stuck: None,
             dirty: false,
             shown: None,
             closing: false,
@@ -2189,11 +2195,29 @@ impl Node {
         }
     }
 
+    /// Closes the clients that took nothing of their answers for `write_timeout_ms`: what those
+    /// hold is given back, and a node that stops waits for them no longer.
+    fn drop_stuck(&mut self) {
+        let most = Duration::from_millis(self.cfg.write_timeout_ms);
+        let stuck = |c: &Conn| c.stuck.is_some_and(|at| self.now - at >= most);
+        let all = self.conns.iter().filter(|(_, c)| c.of_client() && stuck(c));
+        for t in all.map(|(&t, _)| t).collect::<Vec<_>>() {
+            self.close(t, "it took none of its answers for write_timeout_ms");
+        }
+    }
+
     fn write(&mut self, t: usize) {
         let Some(c) = self.conns.get_mut(&t) else {
             return;
         };
-        match c.wire.flush() {
+        let queued = c.wire.queued;
+        let flushed = c.wire.flush();
+        if c.wire.queued == 0 {
+            c.stuck = None;
+        } else if c.wire.queued < queued || c.stuck.is_none() {
+            c.stuck = Some(self.now);
+        }
+        match flushed {
             Err(e) => self.close(t, &e.to_string()),
             Ok(()) if c.closing && c.wire.queued == 0 => self.close(t, "done"),
             Ok(()) => {

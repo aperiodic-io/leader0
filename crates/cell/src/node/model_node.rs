@@ -6058,6 +6058,7 @@ fn a_leader_says_that_it_leads_for_so_long_and_between_frames() {
         rest: None,
         held: false,
         heard: now(),
+        stuck: None,
         dirty: false,
         scraped: false,
         closing: false,
@@ -6116,6 +6117,7 @@ fn a_client_is_stopped_past_its_bounds_not_at_them() {
         rest: None,
         held: false,
         heard: now(),
+        stuck: None,
         dirty: false,
         scraped: false,
         closing: false,
@@ -7590,6 +7592,28 @@ fn the_feeds_of_a_connection_read_no_more_at_once_than_it_may_queue() {
 
 /// Why: what a payer holds is not lowered as its connections are closed, so once all of its that hold
 /// something were, those that hold nothing came next: idle clients cut for reading too little.
+/// Why: a client that takes nothing of its answers holds their memory, and a node that stops is
+/// held up by it, for as long as it likes to.
+#[test]
+fn a_client_that_takes_none_of_its_answer_is_dropped() {
+    let cell = Cell::new(1, |c| {
+        c.segment_size = 64 << 20;
+        c.write_timeout_ms = 300;
+    });
+    fifteen(&cell, "s");
+    let mut deaf = cell.to(0);
+    for _ in 0..10 {
+        deaf.put(Kind::Control, &whole("s")).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    until("it is dropped", || {
+        cell.metric(0, "leader0_unsent_bytes") == 0
+    });
+    // (what the socket had is read, and then its end: not all that was asked)
+    let got = std::iter::from_fn(|| deaf.frame().ok()).count();
+    assert!(got < 10, "{got} answers");
+}
+
 #[test]
 fn a_client_that_holds_nothing_is_not_closed_for_it() {
     let (_dir, mut n, _to, idle) = lone(|_| {});
