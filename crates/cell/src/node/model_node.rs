@@ -1738,6 +1738,54 @@ fn lists_go_in_pieces_and_leave_none_out() {
     assert!(n.lists.is_empty() && n.conns[&t].waits == 0);
 }
 
+/// Why: a list keeps the first of the names it has seen, and one more to say that there are more. Streams are in
+/// the table as they came: in order, a stream past the first page was never kept, and the list said there were
+/// none.
+#[test]
+fn a_list_of_streams_that_came_in_order_says_there_are_more() {
+    let (_dir, mut n, mut to, _) = lone(|_| {});
+    let asks = std::thread::spawn(move || {
+        for i in 0..10 {
+            assert_eq!(
+                to.store(1, &batch(&log(&format!("s/{i:02}"), "w", 1), 0, 1, 0)),
+                AckStatus::Ok
+            );
+        }
+        let list = |limit| Control::Streams {
+            prefix: "".into(),
+            after: "".into(),
+            limit,
+            local: false,
+            have: None,
+        };
+        let mut lists = vec![];
+        for limit in [5, 9, 10] {
+            let r = loop {
+                match to.tell(&list(limit)) {
+                    Ok(ControlResp::Streams { names, more, .. })
+                        if names.len() == limit as usize =>
+                    {
+                        break (names, more);
+                    }
+                    _ => {}
+                }
+            };
+            lists.push(r);
+        }
+        lists
+    });
+    until("they are listed", || {
+        n.turn().unwrap();
+        asks.is_finished()
+    });
+    let lists = asks.join().unwrap();
+    let all: Vec<_> = (0..10).map(|i| format!("s/{i:02}")).collect();
+    for ((names, more), limit) in lists.into_iter().zip([5, 9, 10]) {
+        assert_eq!(names, all[..limit], "{limit}");
+        assert_eq!(more, limit < 10, "{limit}");
+    }
+}
+
 /// Why: a read is of a batch at least, however little is asked for, and small ones are many: what is
 /// held is what they gave, not what they said. What a client that is gone asked goes with it, and
 /// what it is refused in is held like any answer.
@@ -4861,6 +4909,74 @@ fn a_tenant_with_no_share_is_not_moved_here() {
         !e.clone().is_err_and(|e| e.contains("has no share")),
         "{e:?}"
     );
+}
+
+/// Why: a client may have many feeds of one stream at its end, and read none of them. Each was sent every batch of
+/// a group as it was applied, before the node looked whether the client reads: a group's bytes for each feed, a
+/// gigabyte or more for one connection. A feed whose client has its fill queued goes on from the log.
+#[test]
+fn live_feeds_of_a_client_that_does_not_read_go_on_from_the_log() {
+    const FEEDS: usize = 120;
+    let (_dir, mut n, mut to, t) = lone(|c| c.segment_size = 16 << 20);
+    let at = n.cfg.listen_tcp.unwrap();
+    // (two writers, their batches in turn in one group: each feed has each one's once, in its order)
+    let logs = [log("s", "w", 1), log("s", "v", 1)];
+    let all: Vec<_> = (0..3002)
+        .map(|i| (i % 2, batch(&logs[i % 2], i as u64 / 2, 1, 0)))
+        .collect();
+    let rest: Vec<_> = all[2..].iter().map(|b| encode_append(1, &b.1)).collect();
+    let (go, may) = std::sync::mpsc::channel::<()>();
+    let client = std::thread::spawn(move || {
+        assert_eq!(to.store(1, &all[0].1), AckStatus::Ok);
+        assert_eq!(to.store(1, &all[1].1), AckStatus::Ok);
+        let ids: Vec<_> = (0..FEEDS)
+            .map(|_| to.subscribe("s", vec![]).unwrap())
+            .collect();
+        may.recv().unwrap();
+        let mut at: HashMap<(u64, usize), usize> = (ids.iter())
+            .flat_map(|&id| [((id, 0), 0), ((id, 1), 1)])
+            .collect();
+        let place: HashMap<&[u8], usize> = (all.iter().enumerate())
+            .map(|(i, b)| (&b.1[..], i))
+            .collect();
+        for _ in 0..all.len() * FEEDS {
+            let f = loop {
+                let f = to.frame().unwrap();
+                if f.kind == Kind::Push && !f.body.is_empty() {
+                    break f;
+                }
+            };
+            let i = place[&f.body[..]];
+            let at = at.get_mut(&(f.req_id, all[i].0)).unwrap();
+            assert_eq!(i, *at, "feed {}", f.req_id);
+            *at += 2;
+        }
+        assert!(at.values().all(|&n| n >= all.len()));
+    });
+    until("all are at the end", || {
+        n.turn().unwrap();
+        n.feeds.len() == FEEDS && n.feeds.values().all(|f| f.behind.is_none())
+    });
+    let writes = std::thread::spawn(move || {
+        let h = serde_json::json!({ "token": "own", "protocol": PEER_PROTOCOL });
+        let mut w = To::bare(at);
+        w.put(Kind::Hello, h.to_string().as_bytes()).unwrap();
+        w.put(Kind::AppendMany, &encode_append_many(&rest)).unwrap();
+        w
+    });
+    until("they go on from the log", || {
+        n.turn().unwrap();
+        let queued = n.conns[&t].wire.queued;
+        assert!(queued <= FEED_OUT + (64 << 10), "{queued} queued");
+        writes.is_finished() && n.core.table.streams[0].logs.iter().all(|l| l.next == 1501)
+    });
+    let _w = writes.join().unwrap();
+    go.send(()).unwrap();
+    until("all is read", || {
+        n.turn().unwrap();
+        client.is_finished()
+    });
+    client.join().unwrap();
 }
 
 fn lone_of(shares: Shares, with: impl Fn(&mut NodeConfig)) -> (tempfile::TempDir, Node, To, usize) {

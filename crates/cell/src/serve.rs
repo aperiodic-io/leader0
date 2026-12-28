@@ -2390,13 +2390,7 @@ impl Node {
     /// The first of `rest` is of `row`, and does not read: its feeds go on from the log, which has
     /// it put back or says why not, and from what is not shown yet of the row's other logs.
     pub fn unread(&mut self, row: u32, rest: &[(u32, Rec, Option<Bytes>)]) {
-        let logs = &self.core.table.streams[row as usize].logs;
-        let at = logs.iter().map(|l| {
-            let mine = rest.iter().filter(|x| (x.0, x.1.lid) == (row, l.lid));
-            let first = mine.map(|x| x.1.first).min().unwrap_or(l.next);
-            ((l.writer.to_string(), l.epoch), first)
-        });
-        let at: HashMap<_, _> = at.collect();
+        let at = self.from(row, rest);
         for id in self.feeds_of(row) {
             if let Some(f) = self.feeds.get_mut(&id).filter(|f| f.behind.is_none()) {
                 f.behind = Some((at.clone(), false));
@@ -2422,8 +2416,21 @@ impl Node {
             .for_each(|(to, why)| self.end_feed(to, why.into()));
     }
 
-    /// A batch readers see now.
-    pub fn show(&mut self, row: u32, b: &Bytes) {
+    /// Where each log of `row` is for who was shown what is before `rest`, the group's batches from one of it.
+    fn from(&self, row: u32, rest: &[(u32, Rec, Option<Bytes>)]) -> HashMap<(String, u64), u64> {
+        // ponytail: a look through the rest of the group for each batch that a feed falls behind at; once
+        // for all its feeds, and each feed falls once
+        let logs = &self.core.table.streams[row as usize].logs;
+        let at = logs.iter().map(|l| {
+            let mine = rest.iter().filter(|x| (x.0, x.1.lid) == (row, l.lid));
+            let first = mine.map(|x| x.1.first).min().unwrap_or(l.next);
+            ((l.writer.to_string(), l.epoch), first)
+        });
+        at.collect()
+    }
+
+    /// The first of `rest`, `b` of `row`, is a batch readers see now.
+    pub fn show(&mut self, row: u32, b: &Bytes, rest: &[(u32, Rec, Option<Bytes>)]) {
         let mut head = None;
         let mut read = |past: &Cursor| {
             let head = head.get_or_insert_with(|| {
@@ -2431,6 +2438,7 @@ impl Node {
             });
             (head.as_ref()).is_some_and(|(log, end)| position(past, log) >= Some(*end))
         };
+        let mut at = None;
         for id in self.feeds_of(row) {
             let Some(to) = (self.feeds.get(&id))
                 .filter(|f| f.behind.is_none() && (f.past.is_empty() || !read(&f.past)))
@@ -2438,6 +2446,20 @@ impl Node {
             else {
                 continue;
             };
+            // (its client has its fill queued: it goes on from the log, from this batch. Else a group's bytes
+            // were queued for each feed)
+            if self
+                .conns
+                .get(&to.0)
+                .is_some_and(|c| c.wire.queued > FEED_OUT)
+            {
+                let at = at.get_or_insert_with(|| self.from(row, rest)).clone();
+                if let Some(f) = self.feeds.get_mut(&id) {
+                    f.behind = Some((at, false));
+                    self.behind.push(id);
+                }
+                continue;
+            }
             self.show_to(to, Kind::Push, std::slice::from_ref(b));
         }
     }

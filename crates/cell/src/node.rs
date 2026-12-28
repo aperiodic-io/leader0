@@ -1694,7 +1694,7 @@ impl Node {
         // (a reader hears of a batch with its writer, not after all of the group's)
         for i in 0..out.shown.len() {
             match &out.shown[i] {
-                (row, _, Some(b)) => self.show(*row, b),
+                (row, _, Some(b)) => self.show(*row, b, &out.shown[i..]),
                 (row, ..) => self.unread(*row, &out.shown[i..]),
             }
         }
