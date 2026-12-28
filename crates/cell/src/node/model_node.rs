@@ -5924,7 +5924,7 @@ fn the_log_says_what_kept_a_node_from_its_peers() {
 /// that its cell went on without it ends.
 #[test]
 fn a_copy_that_does_not_fit_is_not_begun_and_a_cells_heir_ends_the_node() {
-    let (_dir, mut n, _to, _) = lone(|_| {});
+    let (tmp, mut n, _to, _) = lone(|_| {});
     let mut said = n.core.say();
     (said.id, said.whole) = (7, 1 << 50);
     n.core.peers.insert(5, said.clone());
@@ -5944,7 +5944,7 @@ fn a_copy_that_does_not_fit_is_not_begun_and_a_cells_heir_ends_the_node() {
     n.send_copy(t).unwrap();
     // nor for one that this node has none to give
     let (mut far, t) = joined(&mut n, End::Peer(5));
-    let dir = std::mem::replace(&mut n.core_cfg.dir, "/nowhere".into());
+    let dir = std::mem::replace(&mut n.core_cfg.dir, tmp.path().join("nowhere"));
     n.send_copy(t).unwrap();
     let mut got = vec![];
     far.read_to_end(&mut got).unwrap();
