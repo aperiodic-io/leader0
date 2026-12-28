@@ -7,13 +7,39 @@
 //!   MODELS_CACHE_DIR=<dir> leader0-models ...
 #![forbid(unsafe_code)]
 
+mod a2a;
+mod agui;
 mod append_many;
 mod archive;
 mod archive_pack;
 mod caching_restart;
+mod cell_again;
+mod cell_asks;
+mod cell_bucket;
+mod cell_cut;
+mod cell_dedup;
+mod cell_disk;
+mod cell_gap;
+mod cell_give;
+mod cell_groups;
+mod cell_held;
+mod cell_lease;
+mod cell_leave;
+mod cell_log;
+mod cell_members;
+mod cell_most;
+mod cell_move;
+mod cell_owed;
+mod cell_restore;
+mod cell_retire;
+mod cell_rewind;
+mod cell_room;
+mod cell_told;
+mod checkpoint_saver;
 mod chunked_dedup;
 mod chunked_read;
 mod client;
+mod client_agents;
 mod consumers;
 mod control;
 mod cursor;
@@ -21,19 +47,26 @@ mod db_log;
 mod dedup_gap;
 mod dedup_read;
 mod deletes;
+mod door_room;
+mod durable;
 mod early_ack;
 mod editions;
 mod emptiest;
 mod export;
 mod export_compactor;
 mod export_iceberg;
+mod extents;
+mod failover;
 mod file_store;
+mod follow;
+mod fork;
 mod frozen;
 mod gate;
 mod groups;
 mod holders;
 mod identity;
 mod import;
+mod journal;
 mod kafka;
 mod labels;
 mod latest;
@@ -42,12 +75,14 @@ mod list_pull;
 mod list_streams;
 mod lists;
 mod livefeed;
+mod mailbox;
 mod manifest_chain;
 mod mesh_a;
 mod mesh_b;
 mod multifeed;
 mod multirelay;
 mod node_keys;
+mod otlp;
 mod owned;
 mod owned_config;
 mod owned_coordinator;
@@ -58,20 +93,27 @@ mod owned_settle;
 mod owned_skew;
 mod owned_writer;
 mod owner_rpc;
+mod parallel_repair;
 mod peer_answers;
 mod peer_link;
 mod rebalance;
 mod repairskip;
 mod replicate_many;
 mod restore;
+mod router;
+mod router_lease;
 mod scrub;
 mod seed;
+mod session;
+mod session_store;
 mod skips;
 mod start_time;
 mod storage;
 mod store;
+mod stream_state;
 mod suspend;
 mod sync;
+mod tasks;
 mod tiered;
 mod traces_reader;
 mod voter_swap;
@@ -80,25 +122,6 @@ mod wal;
 
 // The agents' (crates/wire-agents, crates/node-agents, clients/codec, clients/rust-agents), and the
 // protocols their gateway's doors speak.
-mod a2a;
-mod agui;
-mod checkpoint_saver;
-mod client_agents;
-mod door_room;
-mod durable;
-mod extents;
-mod follow;
-mod fork;
-mod journal;
-mod mailbox;
-mod otlp;
-mod parallel_repair;
-mod router;
-mod router_lease;
-mod session;
-mod session_store;
-mod stream_state;
-mod tasks;
 
 // (the models' `crate::checker`)
 use leader0_models::checker::{self, Case};
@@ -176,6 +199,29 @@ fn all_cases() -> Vec<Case> {
     out.extend(restore::cases());
     out.extend(scrub::cases());
     out.extend(storage::cases());
+    out.extend(cell_again::cases());
+    out.extend(cell_asks::cases());
+    out.extend(cell_bucket::cases());
+    out.extend(cell_cut::cases());
+    out.extend(cell_dedup::cases());
+    out.extend(cell_disk::cases());
+    out.extend(cell_gap::cases());
+    out.extend(cell_give::cases());
+    out.extend(cell_groups::cases());
+    out.extend(cell_held::cases());
+    out.extend(cell_lease::cases());
+    out.extend(cell_leave::cases());
+    out.extend(cell_log::cases());
+    out.extend(cell_members::cases());
+    out.extend(cell_most::cases());
+    out.extend(cell_move::cases());
+    out.extend(cell_owed::cases());
+    out.extend(cell_restore::cases());
+    out.extend(cell_retire::cases());
+    out.extend(cell_rewind::cases());
+    out.extend(cell_room::cases());
+    out.extend(cell_told::cases());
+    out.extend(failover::cases());
     out.extend(store::cases());
     out.extend(emptiest::cases());
     out.extend(import::cases());
@@ -291,6 +337,29 @@ mod tests {
                 ("skips", skips::cases().len(), 8),
                 ("start_time", start_time::cases().len(), 7),
                 ("storage", storage::cases().len(), 28),
+                ("cell_again", cell_again::cases().len(), 11),
+                ("cell_asks", cell_asks::cases().len(), 9),
+                ("cell_bucket", cell_bucket::cases().len(), 10),
+                ("cell_cut", cell_cut::cases().len(), 25),
+                ("cell_dedup", cell_dedup::cases().len(), 7),
+                ("cell_disk", cell_disk::cases().len(), 11),
+                ("cell_gap", cell_gap::cases().len(), 7),
+                ("cell_give", cell_give::cases().len(), 8),
+                ("cell_groups", cell_groups::cases().len(), 15),
+                ("cell_held", cell_held::cases().len(), 8),
+                ("cell_lease", cell_lease::cases().len(), 12),
+                ("cell_leave", cell_leave::cases().len(), 11),
+                ("cell_log", cell_log::cases().len(), 111),
+                ("cell_members", cell_members::cases().len(), 21),
+                ("cell_most", cell_most::cases().len(), 7),
+                ("cell_move", cell_move::cases().len(), 25),
+                ("cell_owed", cell_owed::cases().len(), 7),
+                ("cell_restore", cell_restore::cases().len(), 11),
+                ("cell_retire", cell_retire::cases().len(), 7),
+                ("cell_rewind", cell_rewind::cases().len(), 25),
+                ("cell_room", cell_room::cases().len(), 13),
+                ("cell_told", cell_told::cases().len(), 17),
+                ("failover", failover::cases().len(), 35),
                 ("store", store::cases().len(), 39),
                 ("import", import::cases().len(), 10),
                 ("suspend", suspend::cases().len(), 11),
