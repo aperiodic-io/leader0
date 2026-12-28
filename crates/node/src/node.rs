@@ -402,7 +402,7 @@ pub struct LocalNode<A: Addon = NoAddon> {
     /// What the rewrite for a delete would copy, while it waits for room on the volume (0:
     /// it does not wait): `leader0_deleted_rewrite_waiting_bytes`.
     pub rewrite_waits: AtomicU64,
-    /// This boot, for peers following its log (`Control::Inventory`; `Store::boot`).
+    /// This boot, which its own requests say (`Ident::Peer`).
     pub incarnation: u64,
     /// The config has a class (a `streams` key ending in `*`): streams not named in it may
     /// have a retention too.

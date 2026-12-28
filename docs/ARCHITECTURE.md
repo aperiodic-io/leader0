@@ -3012,13 +3012,6 @@ What Iggy's VSR provides and the mesh deliberately does not:
 * **Reads that never go backwards across nodes.** A read from one node covers what
   that node has. After repair, all nodes agree. A reader that needs a particular
   receipt has to pass the ids it requires (planned; frontiers are already available).
-  What a node has includes a batch not yet acknowledged; one under an identity a peer holds
-  other bytes under is read by no one once the node learns of it, until a majority settles
-  which bytes stand (`LocalNode::contest`, spec/README.md: `Replication`, `MC_contested`).
-  It learns of it from a peer's Conflict answer, one round trip after it stored the bytes:
-  until that answer arrives it serves them to any reader, a live subscriber included, and
-  hides them only after. A read that must never see bytes that end up replaced would have to
-  wait for the append's acknowledgement (read committed: not built, `MC_contested_committed`).
 
 ## Not built yet
 

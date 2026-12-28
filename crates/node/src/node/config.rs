@@ -816,7 +816,7 @@ pub struct StreamConfig {
     /// restarts; the event key is the compaction key, and the stream is never deduplicated.
     #[serde(default)]
     pub compacted: bool,
-    /// The nodes that hold the stream (`placement::nodes_of`). None: the node's `target_copies`.
+    /// The nodes that hold the stream. None: the node's `target_copies`.
     /// Every node of a cluster needs the same value, or they disagree on where the stream is.
     #[serde(default)]
     pub copies: Option<u8>,

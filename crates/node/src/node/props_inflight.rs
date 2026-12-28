@@ -33,7 +33,7 @@ proptest! {
         let appends: Vec<Bytes> = batches.iter().map(|b| encode_append(1, b)).collect();
         let many = Frame::new(Kind::AppendMany, 1, encode_append_many(&appends));
         prop_assert_eq!(decompressed_bytes(&many, ident), raw(all));
-        let other = Frame::new(Kind::Replicate, 1, encode_replicate(1, &batches[0]));
+        let other = Frame::new(Kind::Replicate, 1, batches[0].clone());
         prop_assert_eq!(decompressed_bytes(&other, ident), 0);
     }
 }

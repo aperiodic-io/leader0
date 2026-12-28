@@ -2,7 +2,9 @@
 
 **The mesh is deleted** (`crates/cluster` and its protocol models). A row or section below that
 names a file of `crates/cluster`, or a model that `crates/models/src` no longer has, records what
-was checked for releases up to 0.10: nothing in this tree runs it.
+was checked for releases up to 0.10: nothing in this tree runs it. The same holds of a test or a
+function of the mesh that `crates/node` or `crates/wire` no longer has (placement, repair,
+settlement of contested batches, the inventory and replicate codecs).
 
 What is checked, with which tool, to what bound, and what is left out. Every check runs in CI
 on each pull request (`leader0-models`, the Rust model checker of `crates/models`, Core's models,

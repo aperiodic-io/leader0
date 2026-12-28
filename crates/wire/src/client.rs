@@ -1732,62 +1732,6 @@ mod props {
         });
     }
 
-    /// Why: a node answers an inventory in binary (`ControlResp::encode`) and every
-    /// other control request in JSON, so a client reads the answer by its encoding: an
-    /// operator's client asking for an inventory reads it, as it reads any other answer.
-    #[test]
-    fn a_control_answer_reads_back_in_binary_or_json() {
-        use tokio::io::AsyncWriteExt;
-        let inv = Inventory {
-            incarnation: 7,
-            next: 9,
-            end: 11,
-            logs: vec![],
-        };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = format!("tcp://{}", l.local_addr().unwrap())
-                .parse()
-                .unwrap();
-            let answer = inv.clone();
-            tokio::spawn(async move {
-                let (mut c, _) = l.accept().await.unwrap();
-                let mut buf = bytes::BytesMut::new();
-                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
-                    let (kind, body) = match f.kind {
-                        Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec()),
-                        _ => match serde_json::from_slice(&f.body).unwrap() {
-                            Control::Inventory { .. } => {
-                                let r = ControlResp::Inventory(answer.clone());
-                                (Kind::ControlResp, r.encode().unwrap())
-                            }
-                            _ => (Kind::ControlResp, ControlResp::Committed.encode().unwrap()),
-                        },
-                    };
-                    let mut out = bytes::BytesMut::new();
-                    Frame::new(kind, f.req_id, body.into()).encode_into(&mut out);
-                    c.write_all(&out).await.unwrap();
-                }
-            });
-            let client = MeshClient::new(vec![addr], String::new()).unwrap();
-            let ask = Control::Inventory {
-                from: 0,
-                max: 1,
-                incarnation: 0,
-                format: INVENTORY_FORMAT,
-                asker: 0,
-                placement: None,
-            };
-            let ControlResp::Inventory(got) = client.control(0, &ask).await.unwrap() else {
-                panic!("not an inventory")
-            };
-            assert_eq!(got, inv);
-            let got = client.control(0, &Control::Status).await.unwrap();
-            assert!(matches!(got, ControlResp::Committed), "{got:?}");
-        });
-    }
-
     /// A node that refuses every dial: its port bound and not listened on, so nothing else is
     /// given it while the socket is held (a port let go went to the test's next node).
     fn refusing() -> (tokio::net::TcpSocket, Addr) {

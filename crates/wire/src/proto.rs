@@ -827,7 +827,7 @@ pub enum Kind {
     /// those as batches without times, counted.
     TimedBatches = 17,
     /// Several replicates to one peer in one frame, each with its batch's accept time (    /// the batched-appends plan, item 4; crates/models/src/replicate_many.rs),
-    /// `encode_replicate_timed`'s body, answered by one `Ack` frame of one ack per batch, in
+    /// Each batch with its accept time, answered by one `Ack` frame of one ack per batch, in
     /// order (`encode_acks`). Each batch is taken exactly as a `Replicate` of it would be: only
     /// the frame is shared. Every peer speaks it (protocol 7 on: `OLDEST_PEER_PROTOCOL`).
     ReplicateTimed = 18,
@@ -923,7 +923,6 @@ pub fn decode_append(mut body: Bytes) -> Result<(u8, Bytes)> {
     Ok((copies, body))
 }
 
-/// Replicate body: u32 origin node | batch
 /// A hand-off's copy (`Node::hand_off_stream`) is a replicate whose origin has this bit: its
 /// node takes it as repair takes a copy, not fenced (the CursorBound model in crates/models/src/cursor.rs, Repair). A
 /// node of a version before it refuses it (not its peer's id), and the hand-off is tried again.
@@ -936,13 +935,6 @@ pub const MAX_NODES: usize = 128;
 
 /// The most failure domains a stream's copies are in: an append counts them in a `u64`.
 pub const MAX_DOMAINS: usize = 64;
-
-pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
-    let mut b = BytesMut::with_capacity(4 + batch.len());
-    b.put_u32_le(origin);
-    b.put_slice(batch);
-    b.freeze()
-}
 
 /// The protocol this version speaks, in a node's answer to a hello, a peer's or a client's
 /// (`u32`, little endian; the gateway's frames door says it too). A node of a version before it
@@ -1055,43 +1047,6 @@ pub fn hello_protocol(hello: &[u8]) -> Result<u32> {
          the side that connects"
     );
     Ok(v)
-}
-
-/// `Kind::ReplicateTimed`'s body: `u32 origin | repeated (u32 len | u64 accept_ms | batch)`, at
-/// least one part, each with its time and a batch: when each batch was accepted (`Batch::accept_ms`),
-/// which the peer logs it with. The origin may carry `HANDOFF`, as `encode_replicate`'s.
-pub fn encode_replicate_timed<'a, I>(origin: u32, batches: I) -> Bytes
-where
-    I: IntoIterator<Item = (&'a Bytes, u64)>,
-    I::IntoIter: Clone,
-{
-    let batches = batches.into_iter();
-    let n: usize = batches.clone().map(|(b, _)| 12 + b.len()).sum();
-    let mut b = BytesMut::with_capacity(4 + n);
-    b.put_u32_le(origin);
-    for (x, t) in batches {
-        b.put_u32_le(8 + x.len() as u32);
-        b.put_u64_le(t);
-        b.put_slice(x);
-    }
-    b.freeze()
-}
-
-/// `encode_replicate_timed`'s origin and each batch with its accept time, each a slice of `body`.
-pub fn decode_replicate_timed(body: Bytes) -> Result<(u32, Vec<(u64, Bytes)>)> {
-    let (origin, parts) = replicate_timed_parts(&body).context("a damaged replicate frame")?;
-    let at = |r: std::ops::Range<usize>| {
-        let t = u64::from_le_bytes(body[r.start..r.start + 8].try_into().unwrap());
-        (t, body.slice(r.start + 8..r.end))
-    };
-    Ok((origin, parts.into_iter().map(at).collect()))
-}
-
-/// The parts of a `Kind::ReplicateTimed` body, each a time and a batch (Kani: `proofs`).
-fn replicate_timed_parts(b: &[u8]) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
-    let origin = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
-    let parts = parts(b, 4, MAX_PARTS_PER_FRAME)?;
-    parts.iter().all(|r| r.len() > 8).then_some((origin, parts))
 }
 
 /// The parts of `b` from `at` on, `repeated (u32 len | part)`, where each lies in it: at least
@@ -1250,12 +1205,6 @@ pub fn acks_for(f: Frame, protocol: u32) -> Frame {
         Ack::read(a).put_mask(&mut b);
     }
     Frame::new(f.kind, f.req_id, b.freeze())
-}
-
-pub fn decode_replicate(mut body: Bytes) -> Result<(u32, Bytes)> {
-    ensure!(body.len() >= 4, "short replicate");
-    let origin = body.get_u32_le();
-    Ok((origin, body))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1741,16 +1690,15 @@ pub enum Control {
         log: LogId,
         batches: Vec<(u64, u64)>,
     },
-    /// Repair: the frontiers of the logs with a batch in this node's log from LSN `from`, at
-    /// most `max` records of it (`Store::inventory`). `incarnation`: the boot of this node the
+    /// A mesh node's repair, refused by name: the frontiers of the logs with a batch in this node's log from LSN `from`, at
+    /// most `max` records of it. `incarnation`: the boot of this node the
     /// asker last followed; after another, LSNs past where its log ended at that boot's open
     /// may hold other records, so it answers from there at the latest.
     Inventory {
         from: u64,
         max: u32,
         incarnation: u64,
-        /// The binary format of the answer the asker reads (`INVENTORY_FORMAT`). Another, or
-        /// none (0: a node before the binary format, which read JSON), is refused.
+        /// The binary format of the answer the asker reads.
         #[serde(default)]
         format: u8,
         /// The asker's identity in what this node records it holds (`Node::asker`: its boot,
@@ -2152,7 +2100,6 @@ pub enum ControlResp {
         #[serde(default)]
         floor: u64,
     },
-    Inventory(Inventory),
     Deleted {
         epoch: u64,
     },
@@ -2350,8 +2297,8 @@ mod node_lists {
     }
 }
 
-/// The placement scheme this version computes (`placement::nodes_of`): rendezvous hashing by
-/// xxh3-64 of the stream's name seeded with the node's id, one node per failure domain.
+/// A mesh list's placement scheme: rendezvous hashing by xxh3-64 of the stream's name seeded
+/// with the node's id, one node per failure domain.
 pub const PLACEMENT_SCHEME: u8 = 1;
 
 /// Scheme 1's placement with owned classes (`Rules::owned`): a list that names any is of
@@ -2360,7 +2307,7 @@ pub const PLACEMENT_SCHEME: u8 = 1;
 pub const PLACEMENT_SCHEME_OWNED: u8 = 2;
 
 /// Placement groups (`Rules::groups`), with or without owned classes: a stream is on nodes of one
-/// group, which its name chooses from the groups' ids and weights (`placement::group_of`), and in
+/// group, which its name chooses from the groups' ids and weights (by rendezvous hashing), and in
 /// the group as in a cluster of scheme 1. A node of a release before refuses the list, as it
 /// would place its streams over every node.
 pub const PLACEMENT_SCHEME_GROUPS: u8 = 3;
@@ -2391,13 +2338,13 @@ pub struct Rules {
     /// list that drops one (`adopt_clean`). Empty, and left out, in a list of scheme 1.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub owned: std::collections::BTreeMap<String, bool>,
-    /// The placement groups, by id, ascending (`placement::check`). Empty, and left out, in a
+    /// The placement groups, by id, ascending. Empty, and left out, in a
     /// list of no groups. (A list and not a map: these rules are read flattened, where a map's
     /// integer keys do not read.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
     /// Each node's failure domain is `region/zone/rack`, and a stream's nodes in its group are
-    /// spread over the group's zones, one a rack (`placement::nodes_by_zone`). False, and left
+    /// spread over the group's zones, one a rack. False, and left
     /// out, where a domain is a name that says nothing of another.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zones: bool,
@@ -2597,105 +2544,15 @@ pub struct InventoryPlacement {
     pub lists: Vec<(u64, u64)>,
 }
 
-/// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
-/// asks for by the request's `format`. An ask for another (a node before it asked for JSON)
-/// is refused, and so is an answer in JSON (`Inventory::decode`).
-pub const INVENTORY_FORMAT: u8 = 1;
-const INVENTORY_MAGIC: &[u8; 3] = b"PCI";
-
-/// An answer to `Control::Inventory`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Inventory {
-    /// This boot of the node.
-    pub incarnation: u64,
-    /// The next LSN to ask for, and the end of what is durable now.
-    pub next: u64,
-    pub end: u64,
-    pub logs: Vec<Frontier>,
-}
-
 impl ControlResp {
-    /// The answer's body: an inventory in binary (`INVENTORY_FORMAT`), any other in JSON.
+    /// The answer's body.
     pub fn encode(&self) -> serde_json::Result<Vec<u8>> {
-        match self {
-            ControlResp::Inventory(inv) => Ok(inv.encode()),
-            r => serde_json::to_vec(r),
-        }
+        serde_json::to_vec(self)
     }
 
-    /// An answer's body as `encode` wrote it: an inventory in binary, any other in JSON (an
-    /// inventory in JSON is refused, as `Inventory::decode` refuses it).
+    /// An answer's body as `encode` wrote it.
     pub fn decode(b: &[u8]) -> Result<ControlResp> {
-        match b.starts_with(INVENTORY_MAGIC) {
-            true => Ok(ControlResp::Inventory(Inventory::decode(b)?)),
-            false => match serde_json::from_slice(b)? {
-                ControlResp::Inventory(_) => Err(Inventory::decode(b).unwrap_err()),
-                r => Ok(r),
-            },
-        }
-    }
-}
-
-impl Inventory {
-    /// `"PCI" | u8 INVENTORY_FORMAT | u64 incarnation | u64 next | u64 end | u32 n |
-    /// n × (log key | u64 contiguous | u64 high)`, little-endian, the log key
-    /// `encode_log_key`'s.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(32 + 64 * self.logs.len());
-        v.extend_from_slice(INVENTORY_MAGIC);
-        v.push(INVENTORY_FORMAT);
-        for x in [self.incarnation, self.next, self.end] {
-            v.extend_from_slice(&x.to_le_bytes());
-        }
-        v.extend_from_slice(&(self.logs.len() as u32).to_le_bytes());
-        for f in &self.logs {
-            put_log_key(&mut v, &f.log);
-            v.extend_from_slice(&f.contiguous.to_le_bytes());
-            v.extend_from_slice(&f.high.to_le_bytes());
-        }
-        v
-    }
-
-    /// An answer in binary of `INVENTORY_FORMAT`; another version, or one in JSON, is refused.
-    pub fn decode(b: &[u8]) -> Result<Inventory> {
-        let Some(mut c) = b.strip_prefix(INVENTORY_MAGIC) else {
-            bail!(
-                "an inventory in JSON or of no format: this node reads format {INVENTORY_FORMAT}"
-            );
-        };
-        let v = c.first().copied();
-        ensure!(
-            v == Some(INVENTORY_FORMAT),
-            "an inventory of format {v:?}: this node reads {INVENTORY_FORMAT}"
-        );
-        ensure!(c.len() >= 29, "truncated inventory");
-        c.advance(1);
-        let (incarnation, next, end) = (c.get_u64_le(), c.get_u64_le(), c.get_u64_le());
-        let n = c.get_u32_le() as usize;
-        // (a frontier is 30 bytes at the least: a claimed count allocates no more than that)
-        let mut logs = Vec::with_capacity(n.min(c.len() / 30));
-        for _ in 0..n {
-            let (stream, writer) = (take_str(&mut c)?, take_str(&mut c)?);
-            ensure!(c.len() >= 24, "truncated inventory");
-            let log = LogId {
-                stream,
-                writer,
-                epoch: c.get_u64_le(),
-            };
-            let (contiguous, high) = (c.get_u64_le(), c.get_u64_le());
-            logs.push(Frontier {
-                log,
-                contiguous,
-                high,
-            });
-        }
-        ensure!(c.is_empty(), "bytes after an inventory");
-        Ok(Inventory {
-            incarnation,
-            next,
-            end,
-            logs,
-        })
+        Ok(serde_json::from_slice(b)?)
     }
 }
 
@@ -3266,34 +3123,6 @@ mod props {
         }
     }
 
-    proptest! {
-        /// Why: a peer's replicate of protocol 7 carries each batch's accept time beside
-        /// it, which the peer logs with it, so every node holds a batch by the same time. The
-        /// times come back with their batches as sent; a frame cut short is refused or is the
-        /// parts before the cut, and a part too short for its time and a batch is refused.
-        #[test]
-        fn timed_replicates_come_back_as_sent_and_damaged_ones_are_refused(
-            origin in any::<u32>(),
-            parts in prop::collection::vec((any::<u64>(), prop::collection::vec(any::<u8>(), 1..32)), 1..8),
-            cut in any::<usize>(),
-        ) {
-            let bs: Vec<(u64, Bytes)> = parts.iter().map(|(t, b)| (*t, Bytes::from(b.clone()))).collect();
-            let body = encode_replicate_timed(origin, bs.iter().map(|(t, b)| (b, *t)));
-            let (o, got) = decode_replicate_timed(body.clone()).unwrap();
-            prop_assert_eq!(o, origin);
-            prop_assert_eq!(&got, &bs);
-            let short = 4 + cut % (body.len() - 4);
-            if let Ok((_, g)) = decode_replicate_timed(body.slice(..short)) {
-                prop_assert!(g.len() < bs.len() && g[..] == bs[..g.len()]);
-            }
-            let mut b = BytesMut::new();
-            b.put_u32_le(origin);
-            b.put_u32_le(8);
-            b.put_u64_le(1);
-            prop_assert!(decode_replicate_timed(b.freeze()).is_err());
-        }
-    }
-
     /// Why: a node of a version before `ReadCursor::times` reads a request that asks for them
     /// as one that does not (it answers `Kind::Batches`), and one that does not ask sends the
     /// request as it always was: no rollout refuses a reader.
@@ -3321,10 +3150,10 @@ mod props {
         assert!(matches!(read, Control::ReadCursor { times: false, .. }));
     }
 
-    /// Why: a frame of appends or replicates is a vector of its parts, a task each and an
+    /// Why: a frame of appends is a vector of its parts, a task each and an
     /// ack each: a 16 MiB frame of 5-byte parts was 3.4 million of them (160 MB of vectors
     /// before a byte was checked) and an answer past what a frame holds. One of
-    /// `MAX_PARTS_PER_FRAME` parts reads, one more is refused, from a client and a peer.
+    /// `MAX_PARTS_PER_FRAME` parts reads, one more is refused, from a client.
     #[test]
     fn a_frame_carries_at_most_max_parts_per_frame() {
         for n in [MAX_PARTS_PER_FRAME, MAX_PARTS_PER_FRAME + 1] {
@@ -3335,8 +3164,6 @@ mod props {
                 ok,
                 "{n}"
             );
-            let timed = encode_replicate_timed(1, parts.iter().map(|b| (b, 0)));
-            assert_eq!(decode_replicate_timed(timed).is_ok(), ok, "{n}");
         }
     }
 
@@ -3823,48 +3650,14 @@ mod props {
     }
 
     proptest! {
-        /// Why: a `ReplicateTimed` frame carries many streams' batches to a peer, which stores
-        /// each as its own `Replicate` and answers one ack per batch; the origin credits batch i
-        /// from ack i alone (crates/models/src/replicate_many.rs, `ack_per_batch`). A frame
-        /// misread hands the peer other bytes than the origin sent (a batch split or two run
-        /// together), and an answer misread credits a batch with another's ack. Each reads back
-        /// what was written; cut short it is refused or a frame of the batches before the cut; with
-        /// a byte after it, it is refused; a damaged byte is
-        /// refused or read as exactly the bytes it now is (no byte skipped or read twice); an
-        /// answer of another count of acks is refused whole; any bytes never panic.
+        /// Why: an answer of acks misread credits an append with another's ack. It reads back
+        /// what was written; an answer of another count of acks is refused whole; any bytes
+        /// never panic.
         #[test]
-        fn a_frame_of_replicates_and_its_acks_read_back_and_damage_is_refused_or_read_as_it_is(
-            origin in any::<u32>(),
-            batches in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..40), 1..6),
+        fn a_frame_s_acks_read_back_and_damage_is_refused_or_read_as_it_is(
             acks in prop::collection::vec(ack(), 0..6),
-            cut in any::<prop::sample::Index>(),
-            at in any::<prop::sample::Index>(),
-            flip in 1u8..,
             junk in prop::collection::vec(any::<u8>(), 0..80),
         ) {
-            let batches: Vec<(u64, Bytes)> =
-                batches.into_iter().zip(0..).map(|(b, t)| (t, Bytes::from(b))).collect();
-            let enc = |bs: &[(u64, Bytes)]| encode_replicate_timed(origin, bs.iter().map(|(t, b)| (b, *t)));
-            let b = enc(&batches);
-            prop_assert_eq!(decode_replicate_timed(b.clone()).unwrap(), (origin, batches.clone()));
-            prop_assert_eq!(Kind::from_u8(Kind::ReplicateTimed as u8).unwrap(), Kind::ReplicateTimed);
-            let empty = [batches.clone(), vec![(0, Bytes::new())]].concat();
-            prop_assert!(decode_replicate_timed(enc(&empty)).is_err());
-            // (cut where a batch ends, it is a frame of the batches before: the frame's own
-            // length is what keeps a frame whole)
-            if let Ok((o, read)) = decode_replicate_timed(b.slice(..cut.index(b.len()))) {
-                prop_assert!(o == origin && read.len() < batches.len());
-                prop_assert_eq!(&read[..], &batches[..read.len()]);
-            }
-            prop_assert!(decode_replicate_timed(Bytes::from([&b[..], &[0]].concat())).is_err());
-            let mut d = b.to_vec();
-            d[at.index(b.len())] ^= flip;
-            if let Ok((o, read)) = decode_replicate_timed(Bytes::from(d.clone())) {
-                prop_assert!(read.iter().all(|(_, b)| !b.is_empty()), "an empty batch read");
-                prop_assert_eq!(&encode_replicate_timed(o, read.iter().map(|(t, b)| (b, *t)))[..], &d[..]);
-            }
-            let _ = decode_replicate_timed(Bytes::from(junk.clone()));
-
             let a = encode_acks(&acks);
             prop_assert_eq!(&decode_acks(a.clone(), acks.len()).unwrap(), &acks);
             prop_assert!(decode_acks(a.clone(), acks.len() + 1).is_err());
@@ -3961,29 +3754,6 @@ mod props {
             prop_assert_eq!(id_digest(&a), id_digest(&a.clone()));
             prop_assume!(a != b);
             prop_assert_ne!(id_digest(&a), id_digest(&b));
-        }
-
-        /// Why: the origin encodes a frame straight from the replicates waiting for it (their
-        /// batch and where its ack goes), without a vector of cloned handles first. The
-        /// peer reads the frame by its bytes, so they must be exactly those of the encoder before
-        /// the change, kept here as the reference, for any batches.
-        #[test]
-        fn a_frame_encoded_from_its_waiters_is_the_bytes_of_the_frame_of_their_batches(
-            origin in any::<u32>(),
-            batches in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..300), 1..12),
-        ) {
-            let batches: Vec<Bytes> = batches.into_iter().map(Bytes::from).collect();
-            let mut reference = BytesMut::new();
-            reference.put_u32_le(origin);
-            for (x, t) in batches.iter().zip(0u64..) {
-                reference.put_u32_le(8 + x.len() as u32);
-                reference.put_u64_le(t);
-                reference.put_slice(x);
-            }
-            let waiters: Vec<(Bytes, u64, usize)> =
-                batches.iter().cloned().zip(0..).map(|(b, t)| (b, t, 0)).collect();
-            let encoded = encode_replicate_timed(origin, waiters.iter().map(|(b, t, _)| (b, *t)));
-            prop_assert_eq!(&encoded[..], &reference[..]);
         }
 
         /// Why: a feed is of one stream from a cursor, and nothing else: one with a position
@@ -4119,72 +3889,7 @@ mod props {
         }
     }
 
-    fn inventory() -> impl Strategy<Value = Inventory> {
-        let log = ("[a-z/]{1,20}", "[_a-z]{1,20}", any::<u64>());
-        let log = log.prop_map(|(stream, writer, epoch)| LogId {
-            stream,
-            writer,
-            epoch,
-        });
-        let frontier =
-            (log, any::<u64>(), any::<u64>()).prop_map(|(log, contiguous, high)| Frontier {
-                log,
-                contiguous,
-                high,
-            });
-        let logs = prop::collection::vec(frontier, 0..6);
-        (any::<u64>(), any::<u64>(), any::<u64>(), logs).prop_map(
-            |(incarnation, next, end, logs)| Inventory {
-                incarnation,
-                next,
-                end,
-                logs,
-            },
-        )
-    }
-
-    proptest! {
-        /// Why: repair fetches what a peer's inventory says it holds and this node lacks, and
-        /// moves its place in the peer's log to the answer's `next`. An answer misread names
-        /// other logs or sequences (a batch never fetched, or one fetched that is not there)
-        /// or skips LSNs. The binary format reads back what was written; one in JSON (of a
-        /// release before the binary one, which no release kept since sends) is refused,
-        /// saying so; cut short, with bytes after it, or of another version it is refused; a
-        /// damaged byte is refused or read as exactly the bytes it now is (no byte read twice
-        /// or skipped); any bytes never panic.
-        #[test]
-        fn an_inventory_reads_back_in_binary_and_json_or_damage_is_refused(
-            inv in inventory(),
-            cut in any::<prop::sample::Index>(),
-            at in any::<prop::sample::Index>(),
-            flip in 1u8..,
-            junk in prop::collection::vec(any::<u8>(), 0..80),
-        ) {
-            let b = inv.encode();
-            prop_assert_eq!(&Inventory::decode(&b).unwrap(), &inv);
-            let ControlResp::Inventory(read) = ControlResp::decode(&b).unwrap() else {
-                panic!("not an inventory")
-            };
-            prop_assert_eq!(&read, &inv);
-            let json = serde_json::to_vec(&ControlResp::Inventory(inv.clone())).unwrap();
-            let e = Inventory::decode(&json).unwrap_err().to_string();
-            prop_assert!(e.contains("JSON") && e.contains("reads format 1"), "{}", e);
-            prop_assert!(ControlResp::decode(&json).is_err(), "an inventory in JSON read");
-            prop_assert!(Inventory::decode(&b[..cut.index(b.len())]).is_err());
-            prop_assert!(Inventory::decode(&[&b[..], &[0]].concat()).is_err());
-            let mut v = b.clone();
-            v[3] = INVENTORY_FORMAT + 1;
-            let e = Inventory::decode(&v).unwrap_err().to_string();
-            prop_assert!(e.contains("format"), "{}", e);
-            let mut d = b.clone();
-            d[at.index(b.len())] ^= flip;
-            if let Ok(read) = Inventory::decode(&d) {
-                prop_assert_eq!(read.encode(), d);
-            }
-            let _ = Inventory::decode(&[&b[..4], &junk[..]].concat());
-            let _ = Inventory::decode(&junk);
-        }
-    }
+    proptest! {}
 
     proptest! {
         /// Why: a node refuses a plain append to an owner log by the writer its header names
@@ -4348,25 +4053,6 @@ mod props {
                 assert_eq!(read, of);
             }
         }
-    }
-
-    #[test]
-    fn an_inventory_is_answered_in_binary_and_any_other_answer_in_json() {
-        // Why: the JSON costs more than all other control traffic at 50k streams, so an
-        // inventory goes in binary; an answer of another kind stays JSON.
-        let inv = Inventory {
-            incarnation: 1,
-            next: 2,
-            end: 3,
-            logs: vec![],
-        };
-        let body = ControlResp::Inventory(inv.clone()).encode().unwrap();
-        assert!(body.starts_with(b"PCI\x01"));
-        assert_eq!(Inventory::decode(&body).unwrap(), inv);
-        assert_eq!(
-            ControlResp::Committed.encode().unwrap(),
-            br#"{"op":"committed"}"#
-        );
     }
 
     #[test]
@@ -4734,17 +4420,15 @@ mod props {
         }
 
         #[test]
-        fn append_replicate_and_log_keys_round_trip(
-            log in log(), copies: u8, origin: u32,
+        fn append_and_log_keys_round_trip(
+            log in log(), copies: u8,
             batch in prop::collection::vec(any::<u8>(), 0..8),
             junk in prop::collection::vec(any::<u8>(), 0..24),
         ) {
             let batch = Bytes::from(batch);
             prop_assert_eq!(decode_append(encode_append(copies, &batch)).unwrap(), (copies, batch.clone()));
-            prop_assert_eq!(decode_replicate(encode_replicate(origin, &batch)).unwrap(), (origin, batch));
             prop_assert_eq!(decode_log_key(&encode_log_key(&log)).unwrap(), log);
             let _ = decode_append(Bytes::from(junk.clone()));
-            let _ = decode_replicate(Bytes::from(junk.clone()));
             if let Ok(l) = decode_log_key(&junk) {
                 prop_assert_eq!(encode_log_key(&l), junk);
             }
@@ -5036,28 +4720,6 @@ mod proofs {
                 let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
                 at += 4 + len;
                 assert!(at <= n);
-            }
-            assert!(at == n);
-        }
-    }
-
-    /// `decode_replicate_timed`'s parse of a peer's bytes never panics, and takes only a frame of
-    /// its form: an origin, then parts that each hold a time and a non-empty batch, lie inside it
-    /// one after another with their length before each, and cover all of it.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn replicate_timed_parts_take_only_their_form() {
-        let b: [u8; 22] = kani::any();
-        let n: usize = kani::any();
-        kani::assume(n <= b.len());
-        let b = &b[..n];
-        if let Some((origin, parts)) = replicate_timed_parts(b) {
-            assert!(origin == u32::from_le_bytes(b[..4].try_into().unwrap()));
-            assert!(!parts.is_empty());
-            let mut at = 4;
-            for r in &parts {
-                assert!(r.start == at + 4 && r.end > r.start + 8 && r.end <= n);
-                at = r.end;
             }
             assert!(at == n);
         }

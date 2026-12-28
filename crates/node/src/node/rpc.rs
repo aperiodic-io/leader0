@@ -542,14 +542,6 @@ impl<A: Addon> LocalNode<A> {
             Control::Read { stream, .. } => Some(stream.clone()),
             _ => None,
         };
-        if let Control::Inventory { format, .. } = c {
-            // (0: a node before the binary format, which read JSON)
-            ensure!(
-                format == INVENTORY_FORMAT,
-                "an inventory asked for in format {format}: this node answers in format \
-                 {INVENTORY_FORMAT}"
-            );
-        }
         let resp = Bytes::from(self.control(c, ident).await?.encode()?);
         if let Some(stream) = read {
             self.count(&stream, |c| c.read_bytes += resp.len() as u64);
