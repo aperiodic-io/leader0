@@ -362,8 +362,12 @@ impl Count {
         Count { kept, ..self }
     }
 
-    /// Entry `idx` is applied: what it takes of its tenants' shares.
+    /// Entry `idx` is applied: what it takes of its tenants' shares. Nothing when there are no
+    /// shares: nobody is refused, and the snapshot holds no pieces.
     pub fn add(&mut self, idx: u64, b: &[u8]) -> u64 {
+        if self.shares.none() {
+            return 0;
+        }
         if self.pieces.is_empty() || self.last >= self.shares.piece {
             self.pieces.push_back((idx, Arc::default()));
             self.last = 0;
@@ -482,21 +486,24 @@ impl Tail {
 
     /// The ops of group `g` that are over their tenant's share are refused in it: whoever asked is
     /// answered as the entry is applied, for the first place of a request in the log decides. Returns
-    /// what the others take, and the refusals, for `logged`.
+    /// what the others take, and the refusals, for `logged`. The buffer is left unchanged when
+    /// nothing is refused.
     pub fn admit(&self, count: &Count, g: &mut Vec<u8>) -> Bytes {
         let (shares, mut new) = (&count.shares, Bytes::new());
         if shares.none() {
             return new;
         }
-        let mut had = Bytes::new();
-        let mut out = g[..op::GROUP_HEAD].to_vec();
         let ops = costs(shares, g);
         let entry = ENTRY.div_ceil(ops.len().max(1) as u64);
-        for (o, who, n, _) in ops {
+        // (first pass: what each op takes, and whether it is refused)
+        let mut had = Bytes::new();
+        let mut refused = Vec::with_capacity(ops.len());
+        for (o, who, n, _) in &ops {
             let Some(who) = who else {
-                out.extend_from_slice(&g[o.at - op::OP_HEAD..o.at + o.len]);
+                refused.push(false);
                 continue;
             };
+            let who = *who;
             if !had.contains_key(who) {
                 for w in [who.into(), apart(who), places(who)] {
                     let tail = self.entries.iter().filter_map(|e| e.1.get(&w));
@@ -507,15 +514,24 @@ impl Tail {
             let has = |w: &str| had[w] + new.get(w).unwrap_or(&0);
             // (the cell's own batch is a record that is owed, and counted: were it refused, it would be
             // written again for ever, and a delete that waits for it would make no room)
-            if !o.is_cell_s() && !shares.fits(who, o.kind, &g[o.at..o.at + o.len], has, n) {
+            let full = !o.is_cell_s() && !shares.fits(who, o.kind, &g[o.at..o.at + o.len], has, *n);
+            refused.push(full);
+            charge(&mut new, o.kind, who, if full { FULL + entry } else { *n });
+        }
+        if !refused.iter().any(|&r| r) {
+            return new;
+        }
+        // (second pass: rebuild the buffer, for an op is dropped)
+        let mut out = g[..op::GROUP_HEAD].to_vec();
+        for ((o, who, _, _), full) in ops.iter().zip(refused.iter()) {
+            if *full {
+                let who = who.as_ref().unwrap();
                 let number = Shares::number(who).to_le_bytes();
                 let of = &[&number[..], &[o.kind as u8]];
                 op::put(&mut out, Kind::Full, o.origin, o.tag, of);
-                charge(&mut new, o.kind, who, FULL + entry);
-                continue;
+            } else {
+                out.extend_from_slice(&g[o.at - op::OP_HEAD..o.at + o.len]);
             }
-            charge(&mut new, o.kind, who, n);
-            out.extend_from_slice(&g[o.at - op::OP_HEAD..o.at + o.len]);
         }
         *g = out;
         new
@@ -721,7 +737,7 @@ mod props {
         fn what_is_kept_counts_for_no_more_than_it_did_in_the_log(
             lens in prop::collection::vec(0..300usize, 1..60),
         ) {
-            let s = shares(&[], 0, 1);
+            let s = shares(&[("s", u64::MAX)], 0, 1);
             let mut g = vec![0; op::GROUP_HEAD];
             let mut dir = seg::DIR as u64;
             for len in lens {
@@ -733,7 +749,7 @@ mod props {
             count.add(1, &g);
             let mut kept = Bytes::new();
             Count::keep(&mut kept, &s, "s", dir);
-            prop_assert!(kept[""] <= count.of(""), "{} kept, {} logged", kept[""], count.of(""));
+            prop_assert!(kept["s"] <= count.of("s"), "{} kept, {} logged", kept["s"], count.of("s"));
         }
 
         /// Why: a move's import has many batches in one op. Counted as one, small ones took a third more once they were
@@ -742,7 +758,7 @@ mod props {
         fn what_is_kept_of_an_import_counts_for_no_more_than_the_import(
             lens in prop::collection::vec(prop::collection::vec(0..300usize, 1..40), 1..5),
         ) {
-            let s = shares(&[], 0, 1);
+            let s = shares(&[("s", u64::MAX)], 0, 1);
             let (mut b, mut kept) = (crate::mv::import_head(1, "t"), 0);
             for lens in lens {
                 let all: Vec<_> = lens.into_iter().map(|n| batch("s", n)).collect();
@@ -754,7 +770,7 @@ mod props {
             op::put(&mut g, Kind::Import, 0, 0, &[&b]);
             let mut count = Count::default().read(s);
             count.add(1, &g);
-            prop_assert!(kept as u64 <= count.of(""), "{kept} kept, {} logged", count.of(""));
+            prop_assert!(kept as u64 <= count.of("s"), "{kept} kept, {} logged", count.of("s"));
         }
 
         /// Why: `retention_bytes` goes by the log's size on the disk. Were it to grow by more than is counted,
@@ -771,7 +787,7 @@ mod props {
             };
             let mut wal = crate::wal::Wal::open(cfg, Default::default(), (0, 0)).unwrap();
             let before = wal.stats().log_bytes;
-            let mut count = Count::default();
+            let mut count = Count::default().read(shares(&[("s", u64::MAX)], u64::MAX, 1));
             for (i, ops) in (1..).zip(&groups) {
                 let mut g = vec![0; op::GROUP_HEAD];
                 for (k, len) in ops {
@@ -790,7 +806,7 @@ mod props {
             let s = wal.stats();
             let heads = s.segments as u64 * leader0_storage::SEG_HEADER;
             let on_disk = s.log_bytes - before.min(heads);
-            let has = count.of("");
+            let has = count.of("s");
             prop_assert!(on_disk <= has + heads, "{on_disk} bytes on disk, {has} counted");
             let ops = groups.iter().flatten().count() as u64;
             let more = 40 * groups.len() as u64 + (BATCH - op::OP_HEAD as u64) * ops;
@@ -1057,7 +1073,8 @@ mod props {
         assert_eq!(has, [true, true, true, false, false, false]);
     }
 
-    /// Why: with no share set nobody is refused, however much there is.
+    /// Why: with no share set nobody is refused, however much there is, and no accounting work is
+    /// done: the count stays empty, and the snapshot holds no pieces.
     #[test]
     fn with_no_shares_nobody_is_refused() {
         let mut count = Count::default();
@@ -1065,13 +1082,57 @@ mod props {
         op::put(&mut g, Kind::Append, 0, 0, &[&batch("s", 9000)]);
         let was = g.clone();
         count.add(1, &g);
-        assert!(count.of("") > 9000);
+        assert_eq!(count.of(""), 0, "no accounting work when shares are off");
+        assert_eq!(count.pieces.len(), 0, "no pieces grown when shares are off");
         assert_eq!(Tail::default().admit(&count, &mut g), Bytes::new());
         assert_eq!(
             (g, count.over(Kind::Append, &[], &batch("s", 9))),
             (was, None)
         );
         assert_eq!(count.shares.all().count(), 0);
+    }
+
+    /// Why: `Tail::admit` with nothing refused returns the buffer unchanged: no allocation, no copy.
+    #[test]
+    fn admit_with_nothing_refused_returns_the_same_bytes() {
+        let s = shares(&[("a/", 1 << 20)], 1 << 20, 1 << 16);
+        let count = Count::default().read(s);
+        let tail = Tail::default();
+        let mut g = vec![0; op::GROUP_HEAD];
+        op::put(&mut g, Kind::Append, 1, 0, &[&batch("a/x", 100)]);
+        op::put(&mut g, Kind::Append, 1, 1, &[&batch("a/y", 200)]);
+        let was = g.clone();
+        let cap = g.capacity();
+        let new = tail.admit(&count, &mut g);
+        assert_eq!(g, was, "the buffer is unchanged when nothing is refused");
+        assert_eq!(g.capacity(), cap, "no allocation when nothing is refused");
+        assert!(!new.is_empty(), "the ops are counted");
+        // (and the same bytes come out the other side)
+        let got = op::ops(&g, op::GROUP_HEAD).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].kind, Kind::Append);
+        assert_eq!(got[1].kind, Kind::Append);
+    }
+
+    /// Why: `Tail::admit` rebuilds the buffer only when an op is dropped.
+    #[test]
+    fn admit_rebuilds_the_buffer_only_when_an_op_is_dropped() {
+        let s = shares(&[("a/", 4000)], 0, 1);
+        let mut count = Count::default().read(s);
+        // (fill the share so the next write is refused)
+        let mut full = vec![0; op::GROUP_HEAD];
+        op::put(&mut full, Kind::Append, 1, 0, &[&batch("a/x", 3900)]);
+        count.add(1, &full);
+        let (head, body) = body(Kind::Append, "a/x", 100);
+        assert!(count.over(Kind::Append, &head, &body).is_some());
+        let mut g = vec![0; op::GROUP_HEAD];
+        op::put(&mut g, Kind::Append, 1, 0, &[&head, &body]);
+        let was = g.clone();
+        let new = Tail::default().admit(&count, &mut g);
+        assert_ne!(g, was, "the buffer is rebuilt when an op is refused");
+        let got = op::ops(&g, op::GROUP_HEAD).unwrap();
+        assert_eq!(got[0].kind, Kind::Full);
+        assert!(!new.is_empty());
     }
 
     /// Why: the batches of a tenant that is moved here fill the same log. And what the cell logs itself is
