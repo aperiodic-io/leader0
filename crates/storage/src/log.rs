@@ -5758,6 +5758,30 @@ mod props_bounds {
         assert!(file.read(bad.len() as u64 - 1, 2).is_err());
     }
 
+    /// Why: a rebuild reads its segment's records. Where the disk will not give them, it writes
+    /// nothing, and says the disk's error, not damage it did not find.
+    #[test]
+    fn an_index_whose_segment_does_not_read_is_not_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = encode_index(1, 1, 0, &[]);
+        let (idx, seg) = (dir.path().join("i"), dir.path().join("s"));
+        fs::write(&idx, &b).unwrap();
+        fs::write(&seg, vec![0u8; 2 * SEG_HEADER as usize]).unwrap();
+        // (open to write only: each read of it fails)
+        let records = Arc::new(OpenOptions::new().write(true).open(&seg).unwrap());
+        let open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&idx)
+            .unwrap();
+        let file = IdxFile::of(open, &b, &records);
+        match file.0.rebuild() {
+            Err(Error::Io(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&idx).unwrap(), b, "written over");
+    }
+
     /// Why: the bound refuses what no append writes, nothing more: a record of `MAX_RECORD` bytes,
     /// the largest `append` takes, reads back from its sealed segment's index.
     #[test]
