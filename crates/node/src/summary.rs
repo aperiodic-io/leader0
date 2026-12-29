@@ -1506,6 +1506,30 @@ mod props {
             }
         }
 
+        /// Why: a checkpoint of this version written by a node with peers holds its positions
+        /// in their logs and its boots, which a node of this build reads past, not for damage.
+        #[test]
+        fn a_checkpoint_with_a_peer_s_positions_reads_past_them(
+            c in checkpoint(),
+            positions in prop::collection::vec(any::<[u64; 3]>(), 0..4),
+            boots in prop::collection::vec(any::<[u64; 2]>(), 0..4),
+        ) {
+            let body = |c: &Checkpoint| {
+                let b = encode_checkpoint(c);
+                b[..b.len() - 4].to_vec()
+            };
+            // (the bytes before the two counts: a checkpoint's whose last two counts and residue are 0)
+            let before = body(&Checkpoint { doomed: vec![], residue: 0, ..c.clone() });
+            let before = &before[..before.len() - 4];
+            let mut w = W(before.to_vec());
+            w.u64(positions.len() as u64);
+            positions.iter().flatten().for_each(|&x| w.u64(x));
+            w.u64(boots.len() as u64);
+            boots.iter().flatten().for_each(|&x| w.u64(x));
+            w.0.extend_from_slice(&body(&c)[before.len() + 2..]);
+            prop_assert_eq!(decode_checkpoint(&w.done()), Some(c));
+        }
+
         #[test]
         fn a_checkpoint_round_trips_and_damage_is_refused(c in checkpoint()) {
             let b = encode_checkpoint(&c);
