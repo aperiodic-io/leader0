@@ -7077,3 +7077,44 @@ fn a_node_not_yet_formed_drops_a_raft_message() {
     c.heard(from, Peer::Raft(Box::new(m), 0, 0), out).unwrap();
     assert!(c.raft.is_none() && !c.formed());
 }
+
+/// Why: the cell's own batches are numbered by its own writer, the same on each of its nodes and on
+/// no other cell's (`edition::writer`), and one may be due by the leader's clock: an edition is
+/// asked for its next with both.
+#[test]
+fn an_edition_is_asked_for_the_cell_s_batch_with_the_leader_s_clock_and_the_cell_s_writer() {
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+    struct Asks(Asked);
+    impl crate::edition::State for Asks {
+        fn apply(&mut self, _: &[u8], _: (u64, u64)) -> anyhow::Result<Result<(), String>> {
+            Ok(Ok(()))
+        }
+        fn save(&self) -> Vec<u8> {
+            vec![]
+        }
+        fn any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn due(&self, _: &dyn Fn(&str) -> bool, now_ms: u64, writer: &str) -> Option<Bytes> {
+            self.0.lock().unwrap().push((now_ms, writer.into()));
+            None
+        }
+    }
+    let (mut s, l, _) = Sim::led(0);
+    let asked = Asked::default();
+    s.core(l).table.edition = Box::new(Asks(asked.clone()));
+    let from = s.now;
+    (0..200).for_each(|_| s.beat(&[0, 1, 2]));
+    let asked = asked.lock().unwrap().clone();
+    let writer = crate::edition::writer(&s.core(l).disk.formed);
+    assert!(
+        !writer.is_empty() && asked.iter().all(|(_, w)| *w == writer),
+        "{asked:?}"
+    );
+    // (the clock its tick was given)
+    let clock = asked.iter().map(|a| a.0);
+    assert!(
+        !asked.is_empty() && clock.into_iter().all(|ms| ms > from && ms <= s.now),
+        "{asked:?}"
+    );
+}

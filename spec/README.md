@@ -544,6 +544,22 @@ it, and then has it, is `who_makes_room_in_a_full_share_has_it_in_a_quiet_cell`,
 `who_is_full_may_write_what_makes_room` and
 `what_is_kept_counts_for_no_more_than_it_did_in_the_log`.
 
+## What an edition hears of the cell's log: `edition::State`
+
+An edition may keep a count of what the log takes, and write batches of its own under the cell's
+writer. What it is told, and when, is the engine's; what it makes of it is the edition's.
+
+| Promise | Check |
+|---|---|
+| `stored`: each client's batch the log takes is heard of once, on every node alike, as its entry is applied: one that waited at a gap with the one that fills it, never a retry (a duplicate, or an owner's batch stored already), never the cell's own | `table::model_table::an_edition_hears_of_each_batch_the_log_takes_once` |
+| `wrote`: the cell's own batch is told as the log took it: stored, waiting at a gap, or a duplicate of one it took | the same |
+| `due`: asked with the clock its leader's tick was given and the cell's writer | `core::model_cell::an_edition_is_asked_for_the_cell_s_batch_with_the_leader_s_clock_and_the_cell_s_writer` |
+| `writer`: the same on each of a cell's nodes, whatever the order of its Raft ids, and another for another cell's | `edition::model::each_cell_writes_its_own_batches_under_a_writer_of_its_own` |
+
+Core's own edition keeps no count and writes no batch, so a Core cell's log and what it applies
+are the same as before; no format or protocol version changes. Not verified here: what an edition
+does with the counts (an edition's own models and tests).
+
 ## Storage: `crates/models/src/storage.rs`
 
 ### `SegmentLog`: one active segment
