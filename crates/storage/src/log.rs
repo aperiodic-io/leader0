@@ -4792,7 +4792,7 @@ mod props_empty_segment {
         /// Why: recovery fails closed. A segment file the manifest does not list among its
         /// segments is swept only if it holds no record (an empty one the open dropped); one
         /// that holds a record is damage (a manifest that lost it), refused, the file kept;
-        /// one that starts where a listed segment starts too lies in no gap, and is refused.
+        /// one that starts where a listed segment starts is refused too.
         #[test]
         fn an_unlisted_segment_that_holds_a_record_is_refused_not_swept(
             n in 1usize..4,
@@ -5181,7 +5181,7 @@ mod props_manifest {
     }
 
     /// Why: a log is one contiguous run of segments. A manifest that lists a gap between two
-    /// segments (one an earlier release dropped from the middle of the log) is not whole and is
+    /// segments (as a drop from the middle of the log would leave) is not whole and is
     /// refused on open as `Corrupt`, never read as a log with a hole in it.
     #[test]
     fn a_manifest_that_lists_a_gap_is_refused_on_open() {
@@ -5199,10 +5199,7 @@ mod props_manifest {
             .unwrap();
         let e = Log::open(cfg).err().expect("a manifest with a gap opened");
         assert!(matches!(e, Error::Corrupt(_)), "{e}");
-        assert!(
-            e.to_string().contains("does not end where"),
-            "{e}"
-        );
+        assert!(e.to_string().contains("does not end where"), "{e}");
     }
 }
 

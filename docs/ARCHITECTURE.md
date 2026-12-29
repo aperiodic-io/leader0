@@ -553,12 +553,9 @@ form of the rule, with the credit counted since the node's start and no cap on i
   already. A cut raises the log's floor, so repair does not bring the batches back.
 
 Not built: copies in segments of their own and a drop of the emptiest segment, which would
-remove the rewriting and so the trade (an earlier change). Modelled first (`CopyBound` (`crates/models/src/store.rs`),
-`MC_copybound_emptiest`): at a stream retaining 7 of a cap of 8 it copies no more than the
-node takes in and cuts nothing, where the oldest-first drop copies more. It drops segments
-from the middle of the log, which the storage log allows (`Log::begin_drop_segments`) and the
-store and the node do not use yet; `Emptiest` (`crates/models/src/emptiest.rs`) models that, and
-says what each needs (spec/README.md).
+remove the rewriting and so the trade. A capped log drops only its oldest segments: the storage
+log's drop from the middle, which nothing used, was deleted (leader0#311).
+[proposals/node-scale-up.md](proposals/node-scale-up.md) proposes it.
 
 1. Each stream's own retention runs first: it forgets the stream's oldest batches, oldest first
    by (append time, sequence, LSN), logically (`Store::trim_stream`).

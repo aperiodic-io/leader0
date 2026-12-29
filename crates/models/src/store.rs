@@ -2091,7 +2091,7 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         },
-        // The same bounds with today's oldest-first drop and everything retained copied.
+        // Today's oldest-first drop with everything retained copied.
         Case {
             name: "store/MC_copybound_oldest",
             spec: "CopyBound",
