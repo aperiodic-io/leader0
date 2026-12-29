@@ -176,13 +176,6 @@ pub struct Floor {
     pub sure: u64,
 }
 
-impl Floor {
-    pub fn max(self, b: Floor) -> Floor {
-        let (ms, sure) = (self.ms.max(b.ms), self.sure.max(b.sure));
-        Floor { ms, sure }
-    }
-}
-
 /// Whether a floor is due to rise, of streams that keep what is no older than `age`: in steps of `every`,
 /// till it is past the cell's newest batch, and no more after that: a cell that nobody writes to is
 /// to rest (rules `past_last`, `to_last`).
@@ -307,6 +300,33 @@ pub mod model {
     fn a_build_with_no_edition_has_deleted_no_tenant() {
         let t = load_of(None, b"").unwrap();
         assert!(t.deleted().is_empty() && t.tenants().is_empty());
+    }
+
+    /// Why: an edition that keeps nothing of suspensions (its own state, none of Core's) is to have
+    /// suspended nothing, take only no prefixes as carried, and refuse and hide no stream for them.
+    #[test]
+    fn an_edition_with_no_suspensions_holds_none_and_hides_nothing() {
+        struct Bare;
+        impl State for Bare {
+            fn apply(&mut self, _: &[u8], _: (u64, u64)) -> Result<Result<(), String>> {
+                Ok(Ok(()))
+            }
+            fn save(&self) -> Vec<u8> {
+                vec![]
+            }
+            fn any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let mut b = Bare;
+        assert!(b.any().downcast_ref::<Bare>().is_some());
+        assert!(b.suspension("a").is_none() && b.suspended().is_empty());
+        assert!(b.refuses("a/s", Kind::Append, false).is_none() && b.hides("a/s").is_none());
+        assert!(b.carry(&[]));
+        let held = [("a".to_string(), Suspension { token: 1, level: None })];
+        assert!(!b.carry(&held));
+        let core = load_of(None, b"").unwrap();
+        assert!(core.any().downcast_ref::<Core>().is_some());
     }
 
     /// What Core's state has of each prefix ever suspended: the run's token and what it left.
