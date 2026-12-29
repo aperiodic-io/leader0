@@ -3857,6 +3857,11 @@ that read's error, and its lane goes on (`a_job_that_panics_leaves_its_lane_as_i
 stands for all requests that came before it was asked: what `CellAsks` says of one holds for those earlier, for what
 was acknowledged by then was too when it was asked (`node::model_node`: `a_node_asks_for_each_that_waits_and_no_more`).
 
+**A cell's read of a page (`View::paged`).** It keeps only the records its page takes, and the page and whether there
+is more are those of a read that keeps all (`read::model`: `a_read_is_every_batch_past_its_cursor`, `check_paged`). Not
+verified: a read of a whole stream (by time, `ends`, `cursor_at`, `latest`) holds all of its records, one at a time a
+thread.
+
 **A cell's archive on real processes.** `features/archive.feature`: everything acknowledged gets to the
 bucket through kills and a store that is away; the leader killed, also as it puts, or frozen, and a cell
 restored from the bucket holds each batch once; a damaged or missing object refuses the restore and is

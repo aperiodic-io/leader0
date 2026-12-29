@@ -8,7 +8,7 @@ use crate::wal::Store;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use leader0_wire::proto::{Batch, Event, MAX_FRAME_BYTES};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// A read stops once it has this much, whatever the reader asked for.
@@ -38,7 +38,10 @@ pub struct View {
     /// How many of them want more.
     wants: usize,
     /// Newest first.
-    recs: Vec<Rec>,
+    recs: VecDeque<Rec>,
+    /// The bytes of a page that it keeps records for (`paged`), the bytes of those, and whether it
+    /// let go of newer ones for that.
+    most: (u64, u64, bool),
     next: (u32, u32),
     sees: Sees,
     /// Retention took one, and all before it (`Left::ms`).
@@ -58,17 +61,28 @@ impl View {
         stream: &str,
         range: impl Fn(&crate::table::Log) -> (u64, u64),
     ) -> Option<View> {
-        View::begin(t, stream, range, (0, 0))
+        View::begin(t, stream, range, (0, 0), u64::MAX)
+    }
+
+    /// `of`, for one page of `most` bytes: it keeps the oldest records that the page can take, and
+    /// the next.
+    pub fn paged(
+        t: &Table,
+        stream: &str,
+        range: impl Fn(&crate::table::Log) -> (u64, u64),
+        most: usize,
+    ) -> Option<View> {
+        View::begin(t, stream, range, (0, 0), most as u64)
     }
 
     /// Every batch of the stream that readers saw after the one whose place (`Rec::upto`) is `past`.
     pub fn past(t: &Table, stream: &str, past: u64) -> Option<View> {
-        View::begin(t, stream, |_| (0, u64::MAX), (past, 0))
+        View::begin(t, stream, |_| (0, u64::MAX), (past, 0), u64::MAX)
     }
 
     /// Every batch of the stream that readers saw by an entry past `entry`.
     pub fn since(t: &Table, stream: &str, entry: u64) -> Option<View> {
-        View::begin(t, stream, |_| (0, u64::MAX), (0, entry))
+        View::begin(t, stream, |_| (0, u64::MAX), (0, entry), u64::MAX)
     }
 
     fn begin(
@@ -76,6 +90,7 @@ impl View {
         stream: &str,
         range: impl Fn(&crate::table::Log) -> (u64, u64),
         (past, since): (u64, u64),
+        most: u64,
     ) -> Option<View> {
         let s = t.get(stream)?;
         let logs = s.logs.iter().map(|l| {
@@ -95,7 +110,8 @@ impl View {
             stream: stream.into(),
             wants: logs.iter().filter(|l| l.left > 0).count(),
             logs,
-            recs: vec![],
+            recs: VecDeque::new(),
+            most: (most, 0, false),
             next: s.tail,
             sees: t.sees(s),
             gone: false,
@@ -144,7 +160,17 @@ impl View {
         if from < to {
             l.left -= to - from;
             self.wants -= (l.left == 0) as usize;
-            self.recs.push(r);
+            self.recs.push_back(r);
+            self.most.1 += r.len as u64;
+            // (records come newest first, and a page takes the oldest: one whose older ones fill the
+            // page is never read)
+            while let Some(n) = self.recs.front().filter(|_| self.recs.len() > 1)
+                && self.most.1 - n.len as u64 > self.most.0
+            {
+                self.most.1 -= n.len as u64;
+                self.most.2 = true;
+                self.recs.pop_front();
+            }
         }
     }
 
@@ -174,17 +200,24 @@ impl View {
     pub fn rest(self, segs: &Segs) -> Result<(Vec<Rec>, bool)> {
         let mut v = self;
         v.walk(segs)?;
-        v.recs.reverse();
-        Ok((v.recs, !v.past.1))
+        Ok((v.recs.into_iter().rev().collect(), !v.past.1))
     }
 
     /// Every record wanted, each log's in its sequence, the logs' together as readers came to
     /// see them: a batch that waited for a gap to fill comes when the gap's did.
-    pub fn records(mut self, segs: &Segs) -> Result<(Vec<Rec>, Vec<Want>)> {
+    pub fn records(self, segs: &Segs) -> Result<(Vec<Rec>, Vec<Want>)> {
+        let (recs, logs, _) = self.records_cut(segs)?;
+        Ok((recs, logs))
+    }
+
+    /// `records`, and whether it let go of some past them for its page (`paged`).
+    pub fn records_cut(mut self, segs: &Segs) -> Result<(Vec<Rec>, Vec<Want>, bool)> {
         self.walk(segs)?;
-        let mut recs = self.recs;
-        recs.reverse();
-        Ok((recs, self.logs))
+        Ok((
+            self.recs.into_iter().rev().collect(),
+            self.logs,
+            self.most.2,
+        ))
     }
 
     /// On to the records before those come upon, of one place.
@@ -620,7 +653,7 @@ mod model {
         /// (rule `log_then_old`).
         #[test]
         fn a_read_is_every_batch_past_its_cursor(
-            steps in prop::collection::vec(step(), 1..80), from in 0u64..9,
+            steps in prop::collection::vec(step(), 1..80), from in 0u64..9, most in 1usize..600,
         ) {
             let dir = tempfile::tempdir().unwrap();
             let cfg = leader0_storage::Config { segment_size: 5 << 10, spares: 0, ..leader0_storage::Config::new(dir.path().join("log")) };
@@ -668,6 +701,7 @@ mod model {
                     shown.insert((s, r.lid, r.first), (r, bytes));
                 }
                 check(&t, (true, begin(&t, from)), &segs, &wal, &shown)?;
+                check_paged(&t, most, &segs, &wal)?;
             }
         }
     }
@@ -937,6 +971,37 @@ mod model {
         segs.sealed(seg::seal(dir.path(), (&wal.store, &segs), &h, &|_| true).unwrap());
         let (recs, _) = v.records(&segs).unwrap();
         assert_eq!(recs.iter().map(|r| r.first).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    /// A page of a view that keeps only what the page takes is the page of one that keeps all, and
+    /// says as well whether there is more.
+    fn check_paged(t: &Table, most: usize, segs: &Segs, wal: &Wal) -> Result<(), TestCaseError> {
+        for n in STREAMS {
+            // (each log whole: a page of what a cursor at its start reads)
+            let range = |l: &crate::table::Log| (0, l.next);
+            let (Some(all), Some(some)) = (View::of(t, n, range), View::paged(t, n, range, most))
+            else {
+                continue;
+            };
+            let at = Place {
+                stream: n,
+                segs,
+                store: &wal.store,
+            };
+            let all = all.records(segs).unwrap().0;
+            let (some, _, cut) = some.records_cut(segs).unwrap();
+            let (whole, part) = (
+                page(at, &all, most).unwrap(),
+                page(at, &some, most).unwrap(),
+            );
+            prop_assert_eq!(&whole.0, &part.0, "{}", n);
+            prop_assert_eq!(whole.1, part.1 && !cut, "{}", n);
+            // (what it keeps is that page and the one past it at the most)
+            let bytes: usize = some.iter().map(|r| r.len as usize).sum();
+            let last = some.last().map_or(0, |r| r.len as usize);
+            prop_assert!(bytes - last <= most, "{} keeps {} for {}", n, bytes, most);
+        }
+        Ok(())
     }
 
     /// Reads of all the streams from `from` on, begun.
