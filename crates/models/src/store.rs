@@ -417,9 +417,6 @@ mod copy_bound {
         Taken,
         Pass,
         None,
-        /// The root fix of an earlier change: copies go to segments of their own, and a pass drops the
-        /// freest segment (the most room the stream does not hold, the oldest of those).
-        Emptiest,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -490,36 +487,6 @@ mod copy_bound {
         out
     }
 
-    fn free(e: &SegEntry) -> u16 {
-        u16::from(e.used) - e.live.count_ones() as u16
-    }
-
-    /// `Clean` of the spec: drops the freest segment (the oldest of those) and copies what the
-    /// stream holds in it to a segment of its own, until the log is within the cap. Returns the
-    /// new length and how many events were copied. The stream holds no more than `retain` <=
-    /// `cap`, so while the log is over the cap some segment has room and the loop ends.
-    fn clean(segs: &mut [SegEntry], mut len: usize, cap: u16) -> (usize, u16) {
-        let mut copied = 0u16;
-        while used_sum(&segs[..len]) > cap {
-            let i = (0..len)
-                .max_by_key(|&i| (free(&segs[i]), std::cmp::Reverse(i)))
-                .expect("a log over its cap has a segment");
-            let g = segs[i];
-            segs.copy_within(i + 1..len, i);
-            len -= 1;
-            let n = g.live.count_ones() as u16;
-            if n != 0 {
-                segs[len] = SegEntry {
-                    live: g.live,
-                    used: n as u8,
-                };
-                len += 1;
-                copied += n;
-            }
-        }
-        (len, copied)
-    }
-
     impl CopyBound {
         fn earned(&self, credit: u16) -> u16 {
             if self.capped {
@@ -534,7 +501,7 @@ mod copy_bound {
             match self.rule {
                 Rule::Taken => newest(held, earned),
                 Rule::Pass => newest(held, used_sum(&segs[..n]) / 2),
-                Rule::None | Rule::Emptiest => held,
+                Rule::None => held,
             }
         }
 
@@ -613,21 +580,6 @@ mod copy_bound {
                     let keep = newest(live_union(&own[..all_len]), u16::from(self.retain));
                     for seg in &mut own[..all_len] {
                         seg.live &= keep;
-                    }
-
-                    if self.rule == Rule::Emptiest {
-                        let (len, c) = clean(&mut own, all_len, self.cap);
-                        let mut new_log = [SegEntry::ZERO; MAX_SEGS];
-                        new_log[..len].copy_from_slice(&own[..len]);
-                        out.push(State {
-                            log_len: len as u8,
-                            log: new_log,
-                            next: s.next + k,
-                            taken: s.taken + self.seg,
-                            copied: s.copied + c,
-                            ..*s
-                        });
-                        continue;
                     }
 
                     let n = self.drops(&own[..all_len], earned);
@@ -2139,36 +2091,7 @@ pub fn cases() -> Vec<Case> {
                 })
             },
         },
-        // The root fix of an earlier change (an earlier change): copies in segments of their own, the freest dropped.
-        Case {
-            name: "store/MC_copybound_emptiest",
-            spec: "CopyBound",
-            source_file: file!(),
-            expect: None,
-            nightly: false,
-            run: || {
-                check_safety(&copy_bound::CopyBound {
-                    rewrites: 0,
-                    rewrite_spends: false,
-                    cap: 8,
-                    seg: 2,
-                    retain: 7,
-                    mix: MIX_012,
-                    steps: 14,
-                    restarts: 0,
-                    seeded: true,
-                    capped: true,
-                    rule: copy_bound::Rule::Emptiest,
-                    check_within_cap: true,
-                    check_writes_once_more: false,
-                    check_no_hoard: false,
-                    check_keeps_what_fits: false,
-                    check_copies_once: true,
-                    check_keeps_all: true,
-                })
-            },
-        },
-        // The same bounds with today's oldest-first drop and everything retained copied.
+        // Today's oldest-first drop with everything retained copied.
         Case {
             name: "store/MC_copybound_oldest",
             spec: "CopyBound",
