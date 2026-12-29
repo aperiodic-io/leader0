@@ -26,6 +26,8 @@ mod model_lease;
 mod model_move;
 #[cfg(test)]
 mod model_sim;
+#[cfg(test)]
+mod model_threads;
 
 type Ended = Result<Option<anyhow::Error>>;
 
@@ -60,7 +62,9 @@ impl Up {
             let of = Some(of.load(Relaxed)).filter(|&n| n > 0)?;
             Some(of.saturating_sub(leader0_node::node::du(&dir)))
         };
+        let refused = refused(&cfg.data_dir);
         let at = std::thread::spawn(move || {
+            super::REFUSED.with(|r| *r.borrow_mut() = Some(refused));
             let stop = || {
                 while f.load(Relaxed) && !s.load(Relaxed) {
                     std::thread::sleep(Duration::from_millis(5));
@@ -93,6 +97,14 @@ impl Drop for Up {
             let _ = self.end();
         }
     }
+}
+
+/// The threads the node of a data directory is refused (`spawn_named`), as its test sets them.
+fn refused(dir: &std::path::Path) -> Arc<parking_lot::Mutex<Vec<&'static str>>> {
+    type Of = HashMap<std::path::PathBuf, Arc<parking_lot::Mutex<Vec<&'static str>>>>;
+    static OF: std::sync::LazyLock<parking_lot::Mutex<Of>> =
+        std::sync::LazyLock::new(Default::default);
+    OF.lock().entry(dir.to_path_buf()).or_default().clone()
 }
 
 /// Free ports, none of the range that the system hands out: between the look and the node's start
@@ -188,6 +200,11 @@ impl Cell {
 
     fn start(&mut self, n: usize) {
         self.up[n] = Some(Up::new(self.cfgs[n].clone(), self.archive.clone()));
+    }
+
+    /// Has the system refuse node `n` the threads of these names, from now on (`spawn_named`).
+    fn refuse(&self, n: usize, names: &[&'static str]) {
+        *refused(&self.cfgs[n].data_dir).lock() = names.to_vec();
     }
 
     fn freeze(&self, n: usize, on: bool) {

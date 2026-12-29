@@ -629,6 +629,33 @@ const NEVER: &str = "never.test";
 #[cfg(test)]
 static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Starts the node's thread `name`: every thread a node starts goes through here, so that a test
+/// can have the system refuse one (`REFUSED`), as one that ran out of threads does.
+fn spawn_named<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<T>> {
+    #[cfg(test)]
+    if REFUSED.with(|r| {
+        r.borrow()
+            .as_ref()
+            .is_some_and(|r| r.lock().contains(&name))
+    }) {
+        return Err(io::Error::other(format!(
+            "no thread {name:?}: a test refuses it"
+        )));
+    }
+    std::thread::Builder::new().name(name.into()).spawn(f)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The names of the threads that `spawn_named` refuses to the node whose loop is on this
+    /// thread, as its test sets them while it runs.
+    pub static REFUSED: std::cell::RefCell<Option<Arc<parking_lot::Mutex<Vec<&'static str>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn resolve(addr: &str) -> Result<std::net::SocketAddr> {
     let a = addr.split_once("://").map_or(addr, |x| x.1);
     #[cfg(test)]
@@ -1255,7 +1282,7 @@ impl Node {
         threads.extend((0..READERS).map(|_| ("read", take_read.clone())));
         for (name, take) in threads {
             let (tx, waker) = (back.0.clone(), waker.clone());
-            (std::thread::Builder::new().name(name.into())).spawn(move || {
+            spawn_named(name, move || {
                 loop {
                     let job = take.lock().recv();
                     let Ok((job, segs, store)) = job else {
@@ -1278,7 +1305,7 @@ impl Node {
         }
         let (writer, take) = channel::<Arc<Writer>>();
         let (tx, wakes) = (back.0.clone(), waker.clone());
-        (std::thread::Builder::new().name("log".into())).spawn(move || {
+        spawn_named("log", move || {
             for w in take {
                 while w.write() {
                     let _ = tx.send(Back::Wrote);
@@ -1290,7 +1317,7 @@ impl Node {
         })?;
         let still = Arc::new(Lent::default());
         let lent = Arc::downgrade(&still);
-        (std::thread::Builder::new().name("still".into())).spawn(move || {
+        spawn_named("still", move || {
             while let Some(l) = lent.upgrade() {
                 l.lock().iter_mut().for_each(|s| s.say(now()));
                 drop(l);
@@ -1718,7 +1745,7 @@ impl Node {
         let segs = self.core.segs.clone();
         let (free, beside) = (self.room_of.clone(), self.core.beside());
         let (tx, waker, run) = (self.back.0.clone(), self.waker.clone(), self.run);
-        let t = (std::thread::Builder::new().name("seal".into())).spawn(move || {
+        let t = spawn_named("seal", move || {
             let room = |n| free().is_none_or(|f| f >= beside + n);
             let i = seg::seal(&dir, (&store, &segs), &h, &room);
             drop(store);
@@ -1743,7 +1770,7 @@ impl Node {
         let (tx, waker, run) = (self.back.0.clone(), self.waker.clone(), self.run);
         let (tls, wait) = (self.tls.clone(), Duration::from_secs(10));
         let (free, keep) = (self.room_of.clone(), self.core.a_step());
-        (std::thread::Builder::new().name("copy".into())).spawn(move || {
+        spawn_named("copy", move || {
             let got = (|| {
                 let s = std::net::TcpStream::connect_timeout(&resolve(&addr)?, wait)?;
                 s.set_read_timeout(Some(wait))?;
@@ -1777,7 +1804,7 @@ impl Node {
         let s = tls::blocking(s, c.wire.tls.take());
         let (dir, store) = (self.core_cfg.dir.clone(), self.core.wal.store.clone());
         let (upto, cell) = (self.core.applied, self.core.say());
-        (std::thread::Builder::new().name("send-copy".into())).spawn(move || {
+        spawn_named("send-copy", move || {
             let mut w = io::BufWriter::with_capacity(1 << 20, s);
             let sent = copy::send(&dir, &store, upto, &cell, &mut w);
             if let Err(e) = sent.and_then(|()| Ok(w.flush()?)) {
@@ -1890,7 +1917,7 @@ impl Node {
             stop: stop.clone(),
         };
         let (tx, waker, run) = (self.back.0.clone(), self.waker.clone(), self.run);
-        let t = (std::thread::Builder::new().name("scrub".into())).spawn(move || {
+        let t = spawn_named("scrub", move || {
             let say = |b| {
                 let _ = tx.send(b);
                 let _ = waker.wake();
@@ -1918,7 +1945,7 @@ impl Node {
         };
         self.storing = true;
         let (tx, waker) = (self.back.0.clone(), self.waker.clone());
-        (std::thread::Builder::new().name("archive".into())).spawn(move || {
+        spawn_named("archive", move || {
             // (one that dies says so too: nothing is dropped till it has it all)
             let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a(&s)));
             let got = got.unwrap_or_else(|_| Err(anyhow::anyhow!("it panicked")));
@@ -2269,7 +2296,7 @@ impl Node {
                 let _ = tx.send(Back::Found(n, resolve(&addr)));
                 let _ = waker.wake();
             };
-            match std::thread::Builder::new().name("name".into()).spawn(look) {
+            match spawn_named("name", look) {
                 Ok(_) => drop(self.looking.insert(n)),
                 Err(e) => self.unlinked(n, &e.to_string()),
             }

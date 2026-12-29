@@ -281,13 +281,12 @@ scrub that ends in an error (`model_node::each_outcome_has_its_answer`), a peer'
 takes from no peer (`model_cell`), the export's database fenced under a running node, the wait for
 a directory the node's last run holds and a replay's report of how far it is (`model_node`), a
 scrub's races with retention (`scrub::model`), a stream summary whose unused word is not 0
-(`node/src/summary.rs`) and an index rebuilt from a segment that does not read
-(`storage/src/log.rs`). Left:
-
-- **A thread the system will not start** (`node.rs`: the one that looks a peer's name up, a
-  scrub's, and the others the node starts as it needs them). The standard library has no seam to
-  refuse a spawn, and a node that ran out of threads is one the tests would have to starve of
-  them: the node says so (a peer unlinked, an operator's ask answered with the error).
+(`node/src/summary.rs`), an index rebuilt from a segment that does not read
+(`storage/src/log.rs`), and a thread the system will not start (`node.rs`: every thread a node
+starts goes through `spawn_named`, which a test has refuse the names it sets;
+`model_node::model_threads`: a peer's lookup dialled again later, a scrub's ask answered with the
+error, a node without its own threads that does not start, a seal, a copy or an archive put that
+stops the node, a copy asked for that closes the asker alone).
 
 ### The C and C++ SDKs (`clients/c`, `clients/cpp`)
 
