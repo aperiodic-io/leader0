@@ -194,3 +194,19 @@ for bad in ("3/3", "-1/3", "0/0", "0/15", "1", "a/b"):
     else:
         raise AssertionError(f"--shard {bad} must be refused")
 print("perf-gate shards: ok")
+
+
+# A run whose node refused writes for want of disk is no number: the gate says so and stops, as a
+# 0 msg/s that read as the head's was not (the 16-producer single-record row on a full runner).
+import tempfile as _tf  # noqa: E402
+with _tf.TemporaryDirectory() as d:
+    open(os.path.join(d, "n0.log"), "w").write("1 node 0 serves on 127.0.0.1:1\n")
+    _gate.refused_for_room(d)
+    open(os.path.join(d, "n1.log"), "w").write(
+        "2 clients' writes are refused till there is room: this node's disk has 5 bytes free\n")
+    try:
+        _gate.refused_for_room(d)
+        raise AssertionError("a run on a full disk was taken for a number")
+    except RuntimeError as e:
+        assert "n1.log" in str(e) and "disk filled" in str(e), e
+print("perf-gate refuses a run on a full disk: ok")

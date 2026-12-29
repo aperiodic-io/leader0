@@ -50,6 +50,18 @@ def run(cmd, timeout, d):
                            f"stderr:\n{said(e.stderr)}\nfiles in {d}:\n" + "\n".join(files[:200])) from None
 
 
+def refused_for_room(d):
+    """Raises if a node of the run in `d` refused writes for want of disk (`n<i>.log`): the run
+    measured the runner's free disk, not the path, and is no number to compare."""
+    for f in sorted(os.listdir(d)):
+        if f.startswith("n") and f.endswith(".log"):
+            for line in open(os.path.join(d, f), errors="replace"):
+                if "refused till there is room" in line:
+                    free = shutil.disk_usage(d).free
+                    raise RuntimeError(f"{f}: {line.strip()} (the runner has {free} bytes free): "
+                                       "the disk filled, so this run's numbers are not the path's")
+
+
 def storage(bindir, work):
     d = tempfile.mkdtemp(dir=work)
     try:
@@ -135,6 +147,7 @@ def mesh(bindir, work, port, producers=6, single=False, bench=None, burst=0, fol
         run([f"{bench}/leader0-bench", "mesh", "--cluster", f"{d}/cluster.json", "--copies", "2", "--producers", str(producers),
              "--duration", "6", "--warmup", "1", "--json", out] + extra, 180, d)
         r = json.loads(open(out).read().strip().splitlines()[-1])
+        refused_for_room(d)
         # the nodes' CPU over the bench's 1 s warmup and 6 s run, per message acked in the run's
         # rate: the same bias on both sides
         r["node_cpu_us_per_msg"] = (sum(cpu_secs(p.pid) for p in procs) - cpu0) * 1e6 / max(r["msgs_per_sec"] * 7, 1)
