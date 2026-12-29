@@ -1744,5 +1744,86 @@ mod props {
             format!("{refused:#}"),
             "s: refused: the cell is not at that step"
         );
+        // (a run again sends nothing of what the cell has already)
+        let mut has = says(|asked| match asked {
+            Asked::Of(Ask::From { names }) => json(&Said::From(vec![(1, 0); names.len()])),
+            Asked::Batches => panic!("a part the cell has is sent again"),
+            _ => vec![],
+        });
+        let mut got = Restored::default();
+        send(&mut has, &state, batches.clone(), &mut got, CHUNK).unwrap();
+        assert_eq!((got.streams, got.batches), (1, 2));
+    }
+
+    /// Why: a restore goes on from its hold only: a cell that refuses it, or answers another kind,
+    /// has nothing of this run, and the run stops there, saying why.
+    #[test]
+    fn a_hold_that_the_cell_refuses_or_does_not_answer_stops_the_run() {
+        for (answer, want) in [
+            (
+                Said::Step(Err(mv::Why::Older)),
+                "the cell refuses: a later run was here",
+            ),
+            (Said::From(vec![]), "not what was asked"),
+        ] {
+            let mut cell = says(move |asked| match asked {
+                Asked::Of(Ask::Step(_)) => json(&answer),
+                _ => panic!("asked past its hold"),
+            });
+            let mut got = Restored::default();
+            let e = fill(&mut cell, State::default(), vec![], &mut got, 0, CHUNK).unwrap_err();
+            assert_eq!(format!("{e:#}"), want);
+        }
+    }
+
+    /// Why: a node of this build answers each ask with its own kind. A cell that answers another
+    /// (of another build) is not one a restore goes on with: each ask says so, never takes the
+    /// answer for one it can read.
+    #[test]
+    fn each_ask_refuses_an_answer_of_another_kind() {
+        let odd = |asked: Asked| match asked {
+            Asked::Command => {
+                serde_json::to_vec(&ControlResp::Suspended { refused: None }).unwrap()
+            }
+            Asked::Of(Ask::Mark { .. }) => json(&Said::From(vec![])),
+            Asked::Of(_) | Asked::Batches => json(&Said::Mark(0, None, 1 << 22)),
+        };
+        let not = |e: anyhow::Error| assert_eq!(format!("{e:#}"), "not what was asked");
+        let tenant = Command::CreateTenant { id: "a".into() };
+        not(says(odd).command(tenant).unwrap_err());
+        not(crate::mover::has(&mut says(odd), &["a/".into()]).unwrap_err());
+        not(cell_of(&mut says(odd)).unwrap_err());
+        not(mark(&mut says(odd), "a").unwrap_err());
+        // (how far the cell has each stream, and what it said of a part sent)
+        let row = Row {
+            name: "s".into(),
+            aged: Default::default(),
+            floor: 0,
+            newest: (0, 0),
+            own: None,
+            logs: vec![RowLog {
+                writer: "w".into(),
+                epoch: 1,
+                start: 0,
+                next: 1,
+                last: (0, 0),
+                held: Default::default(),
+            }],
+        };
+        let state = State {
+            page: Page {
+                rows: vec![row],
+                ..Page::default()
+            },
+            ..State::default()
+        };
+        let one = || vec![(batch("w", 0), 0)];
+        let mut got = Restored::default();
+        not(send(&mut says(odd), &state, one(), &mut got, CHUNK).unwrap_err());
+        let sent = |asked: Asked| match asked {
+            Asked::Of(Ask::From { names }) => json(&Said::From(vec![(0, 0); names.len()])),
+            _ => json(&Said::From(vec![])),
+        };
+        not(send(&mut says(sent), &state, one(), &mut got, CHUNK).unwrap_err());
     }
 }

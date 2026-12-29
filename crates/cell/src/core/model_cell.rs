@@ -1723,6 +1723,23 @@ fn a_log_that_ends_before_what_the_leader_counts_on_is_said_to() {
     let e = says(term + 1, ends + 1).unwrap_err();
     assert!(e.is::<Short>(), "{e:#}");
     assert!(e.to_string().starts_with("corrupt: "), "{e:#}");
+    // (and a message that Raft takes from no peer is that peer's fault, not this node's: its
+    // connection is closed, and the node goes on)
+    let mut m = Message {
+        to: c.me,
+        from,
+        term: term + 1,
+        ..Message::default()
+    };
+    m.set_msg_type(MessageType::MsgHup);
+    let e = c
+        .heard(lead, Peer::Raft(Box::new(m), 0, 0), out)
+        .unwrap_err();
+    assert!(
+        !e.is::<Short>() && !e.is::<leader0_storage::Error>(),
+        "{e:#}"
+    );
+    assert!(format!("{e:#}").starts_with("a message of a peer"), "{e:#}");
 }
 
 /// Why: a node that was behind the log copies a peer's files, and the cell takes writes meanwhile. It

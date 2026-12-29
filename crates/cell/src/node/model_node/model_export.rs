@@ -257,6 +257,89 @@ fn a_cell_s_host_reads_one_log_at_a_time_and_nothing_of_a_node_that_stops() {
     assert!(held.is_empty() && e.is_some());
 }
 
+/// Why: the exporter reads a log's dedup ids from where the log begins on this node. Of one whose
+/// start retention took, that is the first batch it kept: a read from before it that gave nothing
+/// would have the exporter take the log for one that holds nothing.
+#[test]
+fn a_cell_s_host_reads_a_log_whose_start_went_from_the_first_it_kept() {
+    use leader0_node::export::Host;
+    let x = StreamConfig {
+        export: true,
+        retention_bytes: Some(1000),
+        ..Default::default()
+    };
+    let (dir, mut n, mut to, _) = lone(|c| {
+        c.retention_interval_ms = 20;
+        c.streams = [("x".into(), x.clone())].into();
+    });
+    let l = log("x", "w", 1);
+    for i in 0..40 {
+        to.put(Kind::Append, &encode_append(1, &batch(&l, i, 1, 0)))
+            .unwrap();
+    }
+    let kept = |n: &Node| {
+        let v = crate::read::View::of(&n.core.table, "x", |l| (0, l.next))?;
+        let (recs, _) = v.records(&n.core.segs).ok()?;
+        recs.first().map(|r| r.first)
+    };
+    until("retention took its start", || {
+        n.turn().unwrap();
+        let next = n.core.table.get("x").map(|s| s.logs[0].next);
+        next == Some(40) && kept(&n).is_some_and(|f| f > 0)
+    });
+    let first = kept(&n).unwrap();
+    let db = leader0_node::summary::Db::open(&dir.path().join("a.redb"), 1 << 20).unwrap();
+    let (tx, asks) = std::sync::mpsc::channel::<crate::export::Ask>();
+    let tx = parking_lot::Mutex::new(tx);
+    let send = Box::new(move |f| tx.lock().send(f).is_ok());
+    let host = crate::export::host(n.cfg.clone(), db, send);
+    let calls = std::thread::spawn(move || {
+        let got = host.batches(&l, 0, 1).unwrap();
+        assert_eq!(
+            got.iter().map(|b| &b.0).collect::<Vec<_>>(),
+            [&batch(&l, first, 1, 0)]
+        );
+    });
+    while !calls.is_finished() {
+        if let Ok(f) = asks.recv_timeout(Duration::from_millis(10)) {
+            f(&n);
+        }
+    }
+    calls.join().unwrap();
+}
+
+/// Why: the export's ids are a database of the node's. A write of it that failed fences it
+/// (`Db::fence_with`, the export's `fatal`): it may have lost what it wrote, and the node stops, as
+/// at an fsync of its log that fails (Ack means durable), to recover at its next start.
+#[test]
+fn a_node_whose_export_database_is_fenced_stops() {
+    let out = tempfile::tempdir().unwrap();
+    let export: ExportConfig = serde_json::from_value(serde_json::json!({
+        "url": format!("file://{}", out.path().join("table").display()), "interval_ms": 20,
+    }))
+    .unwrap();
+    let x = StreamConfig {
+        export: true,
+        ..Default::default()
+    };
+    let (_dir, mut n, _to, _) = lone(|c| {
+        c.export = Some(export.clone());
+        c.streams = [("x".into(), x.clone())].into();
+    });
+    n.turn().unwrap();
+    let fatal = n.export.as_ref().expect("it exports").fatal.clone();
+    fatal.store(true, std::sync::atomic::Ordering::Release);
+    let end = now() + Duration::from_secs(20);
+    let e = loop {
+        if let Err(e) = n.turn() {
+            break e;
+        }
+        assert!(now() < end, "it goes on");
+    };
+    let fatal = matches!(e.downcast_ref(), Some(leader0_storage::Error::Fatal(_)));
+    assert!(fatal, "{e:#}");
+}
+
 /// Why: a stream to export and nothing to export it to is refused before anything is written, and
 /// one that keeps its log for less than the dedup window is said to start with.
 #[test]

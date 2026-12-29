@@ -5227,6 +5227,11 @@ fn a_node_that_stops_waits_for_the_reads_it_took() {
 #[test]
 fn each_outcome_has_its_answer() {
     let (_dir, mut n, mut to, t) = lone(|_| {});
+    // (a scrub that ends in an error says the error)
+    n.scrubbed((t, 1), Err(anyhow::anyhow!("the disk does not read")));
+    n.flush();
+    let f = to.frame().unwrap();
+    assert!(f.kind == Kind::Error && String::from_utf8_lossy(&f.body).contains("does not read"));
     let mut tell = |n: &mut Node, req: Req, done: Option<Done>| {
         n.done(crate::core::Answer {
             req,
@@ -5284,6 +5289,11 @@ fn each_outcome_has_its_answer() {
     n.inflight += 5;
     let f = tell(&mut n, Req::Move((t, 1), 5), None);
     assert!(f.kind == Kind::Error && String::from_utf8_lossy(&f.body).contains("no majority"));
+    // (and an operator's suspension, or command, is told it may be done or not)
+    for req in [Req::Suspend((t, 1)), Req::Command((t, 1))] {
+        let f = tell(&mut n, req, None);
+        assert!(f.kind == Kind::Error && String::from_utf8_lossy(&f.body).contains("no majority"));
+    }
     for (done, want) in [
         (None, OwnerCode::Unknown),
         (refused(Refusal::Deleted(3)), OwnerCode::Deleted),
@@ -7331,6 +7341,22 @@ fn a_node_of_core_suspends_a_prefix_and_resumes_it() {
     let taken = |r: ControlResp| matches!(r, ControlResp::Suspended { refused: None });
     assert!(taken(ask(&mut n, &mut to, suspend(Some(Level::Writes), 2))));
     assert!(is_quiet(ask(&mut n, &mut to, quiet(2))));
+    // (a mover of a tenant under the prefix is told that it holds others too, and one of the
+    // prefix itself is given the suspension to carry)
+    for (prefix, shorter) in [("a/s/", true), ("a/", false)] {
+        let held = crate::moves::Ask::Held {
+            prefixes: vec![prefix.into()],
+            also: vec![],
+        };
+        n.mover_read((t, 10), held);
+        n.flush();
+        let body = to.frame().unwrap().body;
+        let said: crate::moves::Said = serde_json::from_slice(&body[1..]).unwrap();
+        let crate::moves::Said::Held { of, shorter: s } = said else {
+            panic!("{said:?}")
+        };
+        assert_eq!((of.len(), s), (!shorter as usize, shorter), "{prefix}");
+    }
     assert_eq!(append(&mut n, &mut to, "a/s", 1), AckStatus::Unknown);
     assert_eq!(append(&mut n, &mut to, "b/s", 0), AckStatus::Ok);
     // (a run that died, whose command arrives late)
@@ -8804,4 +8830,48 @@ fn a_retry_that_the_leader_refuses_for_its_share_is_told_it_is_stored() {
     assert_eq!(f.req_id, 8);
     let said = String::from_utf8_lossy(&f.body).to_string();
     assert!(said.contains("Stored") || said.contains("stored"), "{said}");
+}
+
+/// Why: a start that applies much of its log again says how far it is, every so often, and no more
+/// once it is done: the thread that says it ends with its replay, or a node holds one for each
+/// start for as long as it runs.
+#[test]
+fn a_replay_says_how_far_it_is_till_it_ends() {
+    for every in [Duration::ZERO, Duration::from_millis(2)] {
+        let rec = Arc::new(Recovery::default());
+        rec.phase("replay", "entries", 10);
+        let ticks = report(rec.clone(), every);
+        std::thread::sleep(Duration::from_millis(20));
+        drop(ticks);
+        until("its thread ends", || Arc::strong_count(&rec) == 1);
+    }
+}
+
+/// Why: a node started again may find its directory held still by its run before, which lets go
+/// of it as it ends. It waits for it so long, and then says that another holds it, not that its
+/// files are bad.
+#[test]
+fn a_start_waits_so_long_for_the_directory_that_its_run_before_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = crate::core::lock(dir.path()).unwrap();
+    let began = now();
+    let e = hold(dir.path(), Duration::from_millis(50)).unwrap_err();
+    assert!(
+        now() - began >= Duration::from_millis(50),
+        "it did not wait"
+    );
+    let e = format!("{e:#}");
+    assert!(e.contains("another node holds this data directory"), "{e}");
+    // (past the while that a look at the lock waits)
+    let goes = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(held);
+    });
+    let began = now();
+    hold(dir.path(), Duration::from_secs(20)).unwrap();
+    assert!(
+        now() - began >= Duration::from_millis(1400),
+        "it did not wait"
+    );
+    goes.join().unwrap();
 }

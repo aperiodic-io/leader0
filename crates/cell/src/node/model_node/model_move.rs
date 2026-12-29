@@ -1106,6 +1106,78 @@ fn says(all: Vec<Vec<u8>>) -> crate::mover::Cell {
     c
 }
 
+/// Why: a tenant suspended in its source is suspended in its target too, from when the source takes
+/// no more of it: else a move lifts the suspension. A target that holds no more suspensions says
+/// so, and the run stops before the source closes.
+#[test]
+fn a_run_carries_the_source_s_suspensions_or_stops_at_a_target_that_holds_no_more() {
+    use crate::moves::Said;
+    use crate::mv::{Mark, Page, Phase, Why};
+    let json = |s: Said| [&[0][..], &serde_json::to_vec(&s).unwrap()].concat();
+    let mark = Mark {
+        prefixes: vec![],
+        token: 1,
+        phase: Phase::Import {
+            src: (1, 0),
+            rows: "".into(),
+            whole: false,
+        },
+    };
+    let none = || json(Said::Mark(1, None, 1 << 20));
+    let held = |of| json(Said::Held { of, shorter: false });
+    let ok = || json(Said::Step(Ok(mark.clone())));
+    let rows = || json(Said::Rows(Page::default()));
+    let none_left = || json(Said::List(vec![]));
+    let level = leader0_wire::control::Suspension {
+        token: 3,
+        level: None,
+    };
+    let suspended = vec![("acme/".to_string(), level)];
+    let run = |carry: Vec<u8>| {
+        // (its mark, its hold, its first rows and pass, the fence, its last pass and rows, what it
+        // holds, and its close)
+        let src = vec![
+            none(),
+            none(),
+            held(vec![]),
+            rows(),
+            none_left(),
+            ok(),
+            none_left(),
+            rows(),
+            held(suspended.clone()),
+            ok(),
+        ];
+        // (its mark, the hold, the rows taken, what it holds, the carry, and its open)
+        let dst = vec![none(), ok(), ok(), held(vec![]), carry, ok()];
+        let mut asked = vec![];
+        let got = Mover {
+            tenant: "acme".into(),
+            prefixes: TENANT.map(Into::into).into(),
+            token: 1,
+            src: says(src),
+            dst: says(dst),
+            told: &mut |what| {
+                asked.push(what.to_string());
+                Ok(())
+            },
+        }
+        .run();
+        (got, asked)
+    };
+    let (got, asked) = run(ok());
+    assert_eq!(got.unwrap().born, 1);
+    assert_eq!(
+        asked.iter().filter(|a| *a == "carry").count(),
+        1,
+        "{asked:?}"
+    );
+    let (got, asked) = run(json(Said::Step(Err(Why::Full))));
+    let e = format!("{:#}", got.unwrap_err());
+    assert!(e.contains("carry: refused: that cell takes no more"), "{e}");
+    assert!(!asked.iter().any(|a| a == "close"), "{asked:?}");
+}
+
 /// Why: a cell that answers what it was not asked, or refuses, is one the mover must not go on
 /// from: every later step takes the ones before it for done. The operator is told which it was.
 #[test]
@@ -1297,6 +1369,25 @@ fn a_run_ends_at_an_answer_it_cannot_go_on_from() {
     .reopen()
     .unwrap();
     assert_eq!(asked.last().map(|s| &s[..]), Some("reopen"));
+    // (and a source is not retired after a target that says what its archive has as another kind)
+    let serves = || {
+        json(Said::Mark(
+            2,
+            Some(mark(Phase::Serves { born: 1 })),
+            1 << 22,
+        ))
+    };
+    let e = Mover {
+        tenant: "acme".into(),
+        prefixes: TENANT.map(Into::into).into(),
+        token: 1,
+        src: says(vec![serves()]),
+        dst: says(vec![serves(), odd()]),
+        told: &mut |_| Ok(()),
+    }
+    .retire(0, Duration::ZERO)
+    .unwrap_err();
+    assert_eq!(format!("{e:#}"), odd_one);
 }
 
 /// Why: a commit is an entry, and the log says whether the tenant is here by then. A node that

@@ -908,6 +908,14 @@ mod model {
             // a page is a start of it, and never none of what there is
             let page = batches(at, &recs, 1).unwrap();
             prop_assert_eq!(page.first(), first.as_ref());
+            // (and a read by time that is given a record twice has its events once, and counts
+            // the room they take once)
+            let twice = [&recs[..], &recs[..]].concat();
+            for limit in [1, 3, usize::MAX] {
+                let once = by_time(at, &recs, 0, limit).map_err(|e| format!("{e:#}"));
+                let again = by_time(at, &twice, 0, limit).map_err(|e| format!("{e:#}"));
+                prop_assert_eq!(again, once);
+            }
         }
         Ok(())
     }
