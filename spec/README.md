@@ -3886,9 +3886,9 @@ the target after. **Invariants** `Whole`
 |---|---|---|
 | `past_gap`: the log is copied past its gaps | `Whole` | `LocalNode::fetch_for_copy` |
 | `begins`: each node is told what is gone | `Reads` | `Import::Settle` |
-| `batches_first`: once it has the batches | `Whole` | `cluster::import::copy_stream` |
+| `batches_first`: once it has the batches | `Whole` | `copier::copy_stream` (`crates/cell`) |
 | `gap_stays`: a gap between two ranges that are gone is not taken for gone | `Taken` | `HeldLog::gone`, `Store::gone_between` |
-| `agreed`: gone is what a majority of the stream's nodes had, not what one says is | `Taken` | `cluster::import::agreed` |
+| `agreed`: gone is what a majority of the stream's nodes had, not what one says is | `Taken` | `copier::agreed` (`crates/cell`) |
 | `every`: every node is told | `Reads` | `copy_stream` |
 | `on_disk`: a node answers once it is on disk | `Reads` | `LocalNode::settle_copied` |
 | `floors`: the deletes are copied | `Deleted` | the same |
@@ -3904,6 +3904,43 @@ gone, what only the object store holds, the write gate, a checkpoint kept, a bat
 Not verified: a batch acknowledged by one node alone (a writer that asks for one copy) in a gap that
 the stream's other nodes took for gone, which the target refuses (the copy counts it); and an owned stream copied while its owner writes: the last copy is
 under a suspension.
+
+## A prefix copied into a cell: `CellCopy` (`crates/models/src/cell_copy.rs`)
+
+**Model.** `leader0-node copy` into a cell as its copier sends it: a stream's batches to each node,
+then what is gone below them (its Settle). One writer's log; the source writes and its retention
+takes the oldest; runs begin and die at any point, each request applied later, more than once or
+never; the operator resumes the prefix at any time, before a run's Settle too; or (`bare`) every
+run with no token into a target under no suspension, whose waiting batches hold retention back for
+patience (`carry::PATIENCE_MS`, 10 minutes on the leader's clock) and not longer (a client's holds
+nothing back). **Invariants** `Lost` (the last run's batches are all read once it is applied),
+`Once`, `Quiet` (nothing of a run that is over is applied), `Waits` (nothing waits for good once
+resumed, or once patience passed). Three batches, two runs: `MC_copy` 11,966 states, `MC_copy_bare`
+12,835.
+
+**Rules, each a switch with a config that turns it off and fails:**
+
+| Rule | Fails | Code |
+|---|---|---|
+| `token`: a request is applied only under the suspension it names | `Quiet` | `Table::gated` |
+| `waits`: a copy's batch past a gap waits while its stream is under a suspension, and is not forgotten | `Lost` | `Table::copied_from_by`, `Core::over` |
+| `settles`: the Settle moves the log to where the source's begins, and what waited shows | `Lost` | `Table::settle` |
+| `lets_go`: once resumed, or once patience passed, what waits is forgotten when it is due | `Waits` | `Table::forget` |
+| `once`: a batch that is there is not stored again | `Once` | `Table::take_copied` |
+| `patience` (`bare`): a copy's waiting batches hold retention back while the newest of their stream's came within patience | `Lost` | `Table::copied_from_by`, `Core::over` |
+
+**The code against it.** `carry::model` checks the table against the same rules step by step
+(with patience always passed, so a run's suspension alone keeps what waits; each rule off fails
+it); `node::model_node::model_copy` copies between cells with `copier::copy` and the command as it
+is typed, and holds a batch past patience on the leader's clock, then a run again sends it;
+`copier::props` checks `agreed` against each sequence by itself; `tests/copy.rs` and
+`copy.feature` copy between cells of real nodes, one of the target's killed during a copy.
+
+Not verified: a copy run with no token, into a target under no suspension, whose copier stops for
+longer than patience is told the copy is done though the stream lacks what was forgotten (`slow`).
+Such a copy is not the last one, and a run again sends what the target lacks. Not in it: compacted
+streams' values (a cell serves no compacted stream yet), an owned stream's handover (`Import::Own`),
+and the copier's own order.
 
 ## A suspended tenant stands still: `Frozen` (`crates/models/src/frozen.rs`)
 

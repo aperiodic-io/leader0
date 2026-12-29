@@ -15,6 +15,7 @@ mod archive_pack;
 mod cell_again;
 mod cell_asks;
 mod cell_bucket;
+mod cell_copy;
 mod cell_cut;
 mod cell_dedup;
 mod cell_disk;
@@ -139,6 +140,7 @@ fn all_cases() -> Vec<Case> {
     out.extend(cell_again::cases());
     out.extend(cell_asks::cases());
     out.extend(cell_bucket::cases());
+    out.extend(cell_copy::cases());
     out.extend(cell_cut::cases());
     out.extend(cell_dedup::cases());
     out.extend(cell_disk::cases());
@@ -246,6 +248,7 @@ mod tests {
                 ("cell_again", cell_again::cases().len(), 11),
                 ("cell_asks", cell_asks::cases().len(), 9),
                 ("cell_bucket", cell_bucket::cases().len(), 10),
+                ("cell_copy", cell_copy::cases().len(), 9),
                 ("cell_cut", cell_cut::cases().len(), 25),
                 ("cell_dedup", cell_dedup::cases().len(), 7),
                 ("cell_disk", cell_disk::cases().len(), 11),
