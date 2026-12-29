@@ -85,7 +85,7 @@ pub async fn copies(w: &mut Mesh, prefix: String) {
 }
 
 /// A copy that the death of a node of the other cluster ends: the node is killed with `kill -9`
-/// while the copy runs, and the copy fails or ends as it may.
+/// while the copy runs, and the copy fails for it.
 #[when(
     regex = r#"^node (\d+) of the other cluster is killed during a copy of prefix "([\w/-]+)" there$"#
 )]
@@ -93,40 +93,31 @@ pub async fn killed_during_copy(w: &mut Mesh, node: usize, prefix: String) {
     let from = w.root().join("cluster.json");
     let other = w.other.as_mut().unwrap();
     let to = other.root().join("cluster.json");
-    let mut wait = Duration::from_millis(400);
-    loop {
-        let mut copy = std::process::Command::new(node_bin());
-        copy.args(["copy", "--prefix", &prefix, "--from"])
-            .arg(&from);
-        copy.args(["--token", TOKEN, "--cluster"]).arg(&to);
-        let mut run = copy
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        tokio::time::sleep(wait).await;
-        let during = run.try_wait().unwrap().is_none();
-        if during {
-            other.kill(node);
-        }
-        let _ = run.wait();
-        if during {
-            return;
-        }
-        // (it ended before the node died: once more, the node killed sooner)
-        other.kill(node);
-        other.start(node);
-        wait /= 2;
-        assert!(
-            wait >= Duration::from_millis(10),
-            "every copy ended before its node died"
-        );
-    }
+    let mut copy = std::process::Command::new(node_bin());
+    copy.args(["copy", "--prefix", &prefix, "--from"])
+        .arg(&from);
+    copy.args(["--token", TOKEN, "--cluster"]).arg(&to);
+    let mut run = copy
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let during = run.try_wait().unwrap().is_none();
+    other.kill(node);
+    let status = run.wait().unwrap();
+    assert!(
+        during,
+        "the copy ended before its node died: the scenario's stream is too small"
+    );
+    assert!(!status.success(), "a copy whose node died says it is done");
 }
 
 #[when(regex = r#"^node (\d+) of the other cluster is started$"#)]
 pub async fn started_there(w: &mut Mesh, node: usize) {
-    w.other.as_mut().unwrap().start(node);
+    let other = w.other.as_mut().unwrap();
+    other.start(node);
+    other.wait_ready(node).await;
 }
 
 #[when("every node of the other cluster is killed and started")]

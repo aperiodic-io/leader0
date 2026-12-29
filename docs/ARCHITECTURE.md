@@ -1198,10 +1198,11 @@ format 9, which the release before refuses by name; one that never had any is as
 A cell is copied into, and from, as a cluster of releases up to 0.10 was. Each request of a copy
 is an op of the target cell's log (`carry.rs`, the CellCopy model in `crates/models/src/cell_copy.rs`):
 batches past a gap wait there until the copy's word of what is gone below them comes, and while
-the prefix is under the copy's suspension retention keeps them. A copy run under no suspension
+the prefix is under the copy's suspension retention keeps them, and so the whole log's: a run
+that died is to be run again or resumed, or the disks fill. A copy run under no suspension
 keeps them 10 minutes from the newest it sent; one forgotten after that is sent again by a run
-again. This release's copier (`copier.rs`) asks every node of the source, whose every node holds
-every stream.
+again. This release's copier (`copier.rs`) is that of releases up to 0.10; a cell answers its
+questions of placement as one placement whose every node holds every stream.
 
 `leader0-node copy --from old.json --cluster new.json --prefix a/` copies every stream of a prefix
 from one cluster into another, so that its writers and readers go on there where they were. The

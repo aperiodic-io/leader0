@@ -36,12 +36,12 @@ Feature: An operator copies a prefix's streams into another cluster
     And the writer appends 10 more batches
     Then every node is whole to the end of the writer's stream, and no longer holds its beginning
 
-  # A node of the other cluster killed while the copy runs: the operator starts it and runs the
-  # copy again, which goes on from what the other cluster has, and no acknowledged batch is lost.
+  # A node of the other cluster killed while the copy runs, which fails for it: the operator starts
+  # it and runs the copy again, which goes on from what the other cluster has, and no acknowledged batch is lost.
   Scenario: A copy that a node's death cut short is run again, and the other cluster has every acknowledged batch
     Given a 3-node cluster with 4 MiB segments, where the nodes keep the control plane
     And another cluster like it
-    When a writer appends 600 batches of 10000 bytes to stream "a/s" with 2 copies
+    When a writer appends 2000 batches of 10000 bytes to stream "a/s" with 2 copies
     And the operator suspends the reads and writes to prefix "a/" in the other cluster
     And the operator suspends the writes to prefix "a/"
     And node 2 of the other cluster is killed during a copy of prefix "a/" there

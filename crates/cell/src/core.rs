@@ -1747,7 +1747,7 @@ impl<R> Core<R> {
         // before `young` is of segments older than patience)
         let patience = Some(now_ms.saturating_sub(crate::carry::PATIENCE_MS));
         let young = self.wal.retire(None, patience).unwrap_or(0);
-        // (one whose entry cannot be read is not known to be a copy's: it waits for patience)
+        // (one whose entry cannot be read is taken for a copy's, and kept till it is read)
         let mut known = self.by_copy.borrow_mut();
         let oldest = self.table.left.oldest;
         known.retain(|k, _| k.0 >= oldest);
@@ -1761,7 +1761,7 @@ impl<R> Core<R> {
             let e = self.wal.store.entry(r.idx).ok().flatten();
             let is = e.map(|e| Table::by_copy(&e, r));
             is.inspect(|&is| _ = known.borrow_mut().insert(key, is));
-            is.unwrap_or(false)
+            is.unwrap_or(true)
         };
         // (whether an entry has a copy's batch: of a log's last shown, at `(entry, u32::MAX)`)
         let copied_at = |idx: u64| {

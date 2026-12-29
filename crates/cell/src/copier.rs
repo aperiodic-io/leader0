@@ -4,8 +4,8 @@
 //! where each log begins; the deletes; the owned streams' copies; and the readers' positions.
 //! Copied again, it goes on from what the target has. The target takes each request as an op of
 //! its log (`carry`; the CellCopy model, crates/models/src/cell_copy.rs). This is the copier of
-//! releases up to 0.10, less what only their placement needed: a cell's every node holds every
-//! stream, so each is asked.
+//! releases up to 0.10 (the Import model, crates/models/src/import.rs): a cell answers its
+//! questions of placement as a cluster of one placement whose every node holds every stream.
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -13,7 +13,8 @@ use futures::{StreamExt, TryStreamExt};
 use leader0_wire::client::MeshClient;
 use leader0_wire::import::{HeldLog, Import, Imported, Position, Settle};
 use leader0_wire::proto::{
-    Batch, Control, Kind, LogId, decode_timed_batches, encode_owner, encode_timed_batches,
+    Batch, Control, ControlResp, Kind, LogId, decode_timed_batches, encode_owner,
+    encode_timed_batches,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -29,7 +30,8 @@ pub struct Copied {
     /// Batches sent to the target's nodes, and their bytes: each once, however many nodes took it.
     pub batches: u64,
     pub bytes: u64,
-    /// Of those, the ones that no node of the target took: its retention had them already.
+    /// Of those, the ones that no node of the target took: its retention had them already. (A
+    /// cell's nodes say none: one takes such a batch as a batch it has)
     pub refused: u64,
     pub positions: usize,
 }
@@ -72,6 +74,7 @@ pub async fn copy(
     prefix: &str,
     token: Option<u64>,
 ) -> Result<Copied> {
+    settled(to).await?;
     let mut names = streams(from, prefix).await?;
     let theirs = |n: &str| n != prefix && leader0_wire::keys::is_audit(n.as_bytes());
     names.retain(|n| !theirs(n));
@@ -107,18 +110,50 @@ pub async fn copy(
     Ok(done)
 }
 
+/// The ids of the cluster's nodes, each settled in its list: until then a stream's nodes by the
+/// list may hold less of it than those before them.
+async fn settled(c: &MeshClient) -> Result<BTreeSet<u32>> {
+    let mut all = BTreeSet::new();
+    for at in 0..c.node_count() {
+        let (nodes, settled) = match c
+            .control(
+                at,
+                &Control::Placement {
+                    have: None,
+                    last: None,
+                },
+            )
+            .await
+        {
+            Ok(ControlResp::Placement { nodes, settled, .. }) => (nodes, settled),
+            // (one node alone has no placement, and says so)
+            Err(_) if c.node_count() == 1 => continue,
+            Err(e) => return Err(e.context("a node does not say whether it is settled")),
+            Ok(r) => bail!("unexpected {r:?}"),
+        };
+        ensure!(
+            settled,
+            "a node is still taking over streams from others (`leader0-node placement`): copy \
+             again once it is done"
+        );
+        all.extend(nodes.iter().map(|n| n.id));
+    }
+    Ok(all)
+}
+
 /// The names of every stream with `prefix` any of the cluster's nodes knows: each is asked.
 async fn streams(c: &MeshClient, prefix: &str) -> Result<BTreeSet<String>> {
-    let mut all = BTreeSet::new();
+    let (mut all, mut said) = (BTreeSet::new(), BTreeSet::new());
     for at in 0..c.node_count() {
         let mut after = String::new();
         loop {
             let prefix = prefix.into();
-            let Imported::Streams { names, more, .. } =
+            let Imported::Streams { node, names, more } =
                 ask(c, at, &Import::Streams { prefix, after }).await?
             else {
                 bail!("not a list of streams");
             };
+            said.insert(node);
             after = names.last().cloned().unwrap_or_default();
             all.extend(names);
             if !more {
@@ -126,6 +161,12 @@ async fn streams(c: &MeshClient, prefix: &str) -> Result<BTreeSet<String>> {
             }
         }
     }
+    let nodes = settled(c).await?;
+    let missing: Vec<&u32> = nodes.difference(&said).collect();
+    ensure!(
+        missing.is_empty(),
+        "nodes {missing:?} are in the source and not in --from: it has to name every one"
+    );
     Ok(all)
 }
 
@@ -158,10 +199,10 @@ struct Held {
     own: Option<Box<Control>>,
 }
 
-/// What each node holds of the stream: all of them say (each of a cell's holds every stream).
+/// What each of the stream's nodes holds of it: all of them say.
 async fn held(c: &MeshClient, stream: &str) -> Result<Vec<Held>> {
     let mut all = vec![];
-    for node in 0..c.node_count() {
+    for (node, _) in c.nodes_of(stream, 0).await? {
         all.push(held_by(c, node, stream).await?);
     }
     Ok(all)
